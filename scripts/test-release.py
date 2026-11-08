@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import runpy
 import shutil
 import subprocess
 import tarfile
@@ -45,7 +44,6 @@ PUBLISHED_ERROR = "Published releases must never be modified"
 INVENTORY_ERROR = "Asset inventory mismatch"
 UPLOAD_ERROR = "simulated interrupted upload"
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github/workflows"
-SMOKE_WORKER_WARNING = "The code tool is unavailable"
 SMOKE_STARTUP_ERROR = "resolve data directory: Permission denied"
 CURATED_NOTES = (
     "- One highlight.\n\n### Changes\n\n- **Version-specific.** User-facing changes.\n"
@@ -57,16 +55,10 @@ STABLE_CHANNEL = "caudra update --channel stable"
 LEAD_ERROR = "highlights"
 GENERATED_ERROR = "generated section"
 PAGE_HEADING_ERROR = "### headings"
-WORKER_ACTION = WORKFLOWS.parent / "actions/code-worker/action.yml"
-MUSL_WORKER_ACTION = WORKFLOWS.parent / "actions/musl-worker/action.yml"
+JS_GUEST_ACTION = WORKFLOWS.parent / "actions/js-guest/action.yml"
+JS_GUEST_USE = "uses: ./.github/actions/js-guest"
+GUEST_FETCH = "cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml"
 CACHE_ACTION_VERSION = "v6.1.0"
-WORKER_CACHE_PATHS = (
-    "target/code-worker/bin",
-    "target/code-worker/symbols",
-    "target/code-worker/build-fingerprint",
-    "target/code-worker/source-manifest-path",
-    "${{ steps.identity.outputs.source }}",
-)
 ALPINE_CACHE_PATHS = (
     "${{ runner.temp }}/alpine-cargo/registry/cache",
     "${{ runner.temp }}/alpine-cargo/git/db",
@@ -152,7 +144,7 @@ class ReleaseTests(unittest.TestCase):
             "ATTRIBUTION.txt": b"inventory\n",
             "policy.json": b"{}\n",
             "graphs/artifact/Cargo.lock": b"version = 4\n",
-            "graphs/worker/Cargo.lock": b"version = 4\n",
+            "graphs/guest/Cargo.lock": b"version = 4\n",
             "rust-runtime/COPYRIGHT-library.html": b"runtime legal report\n",
         }
         graphs = [
@@ -160,13 +152,13 @@ class ReleaseTests(unittest.TestCase):
                 "name": name,
                 "package": package,
                 "version": version,
-                "default_features": name != "worker",
+                "default_features": True,
                 "lockfile": f"graphs/{name}/Cargo.lock",
                 "packages": ["fixture"],
             }
             for name, package, version in (
                 ("artifact", "caudra", TAG[1:]),
-                ("worker", "monty-runtime", "1.0.0"),
+                ("guest", "workcell-js-guest", "0.1.0"),
             )
         ]
         evidence["manifest.json"] = json.dumps(
@@ -184,7 +176,7 @@ class ReleaseTests(unittest.TestCase):
                 ],
                 "rust_runtime": [
                     {
-                        "graphs": ["artifact", "worker"],
+                        "graphs": ["artifact", "guest"],
                         "report": "rust-runtime/COPYRIGHT-library.html",
                         "files": [{"path": "rust-runtime/COPYRIGHT-library.html"}],
                     }
@@ -236,10 +228,6 @@ class ReleaseTests(unittest.TestCase):
                     if target.endswith("windows-msvc")
                     else "caudra": b"binary fixture",
                 }
-                if name.endswith("-symbols.tar.gz"):
-                    payload[
-                        "monty.exe" if target.endswith("windows-msvc") else "monty"
-                    ] = b"worker symbols fixture"
                 if name.endswith(".zip"):
                     with zipfile.ZipFile(path, "w") as archive:
                         for member, data in payload.items():
@@ -1032,21 +1020,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 release[f"verify-{workflow}"],
             )
 
-    def test_native_jobs_select_supported_python_before_scripts_and_worker(self):
+    def test_native_jobs_select_supported_python_before_scripts_and_guest(self):
         setup = (
             "uses: actions/setup-python@v7\n"
             "        with:\n"
             '          python-version: "3.15.1"\n'
         )
-        worker = "uses: ./.github/actions/code-worker"
         for workflow in ("rust", "release"):
             _, jobs = self.workflow(workflow)
             for job, body in jobs.items():
-                if worker not in body:
+                if JS_GUEST_USE not in body:
                     continue
                 with self.subTest(workflow=workflow, job=job):
                     self.assertEqual(body.count(setup), 1)
-                    self.assertLess(body.index(setup), body.index(worker))
+                    self.assertLess(body.index(setup), body.index(JS_GUEST_USE))
                     for invocation in re.finditer(r"\bpython3\s", body):
                         self.assertLess(body.index(setup), invocation.start())
 
@@ -1134,9 +1121,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     + guards.strip(),
                 )
                 self.assertLess(body.index(provision), body.index(suite))
-                self.assertLess(
-                    body.index(suite), body.index("uses: ./.github/actions/code-worker")
-                )
+                self.assertLess(body.index(suite), body.index(JS_GUEST_USE))
 
     def test_release_requires_reusable_rust_nix_and_python_before_drafting(self):
         header, jobs = self.workflow("release")
@@ -1186,7 +1171,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("if: inputs.source-sha == ''", changes)
                 for job, body in jobs.items():
                     if job not in ("changes", "ci-pass"):
-                        self.assertIn("needs: changes", body)
+                        self.assertRegex(body, r"needs: (changes|\[changes, )")
                         self.assertIn("if: needs.changes.outputs.code == 'true'", body)
                     for checkout in body.split("uses: actions/checkout@v7")[1:]:
                         self.assertTrue(
@@ -1227,6 +1212,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             set(rust),
             {
                 "changes",
+                "web-assets",
                 "fmt",
                 "fmt-lua",
                 "lint",
@@ -1249,16 +1235,23 @@ class ReleaseWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(command, rust["macos"])
         for job in ("lint", "windows"):
-            self.assertIn("make code-worker", rust[job])
+            self.assertIn(JS_GUEST_USE, rust[job])
             self.assertIn(
                 "cargo clippy --locked --all --tests -- -D warnings", rust[job]
             )
-        self.assertIn("make test ARGS=--locked", rust["test"])
+            self.assertIn(
+                "cargo clippy --locked --all --tests --features caudra-serve/web-ui -- -D warnings",
+                rust[job],
+            )
+            self.assertIn("uses: ./.github/actions/web-ui", rust[job])
+        for job in ("test", "build", "macos"):
+            self.assertIn("uses: ./.github/actions/web-ui", rust[job])
+        self.assertIn("make test-all ARGS=--locked", rust["test"])
         self.assertIn("cargo run --locked -p caudra-docgen -- --check", rust["test"])
         self.assertEqual(rust["test"].count("name: Run make gen-docs-check"), 1)
         self.assertIn("make check build workcell-build ARGS=--locked", rust["build"])
         self.assertIn("check-native test-optional-features", rust["workcell-native"])
-        self.assertIn("mcp,bundled-worker --test execution", rust["workcell-native"])
+        self.assertIn("--features mcp --test execution", rust["workcell-native"])
         for body in rust.values():
             for command in re.findall(
                 r"cargo (?:clippy|check|test|run|build) [^\n]+", body
@@ -1291,7 +1284,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         ).read_text()
         commands = (
             "RUN cargo fetch --locked \\\n",
-            'cargo fetch --locked --manifest-path "$(cat /out/source-manifest-path)"',
+            GUEST_FETCH,
             "cargo build --locked --release --package workcell-mcp",
             "python3 scripts/build-attribution.py",
         )
@@ -1304,10 +1297,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         _, jobs = self.workflow("release")
         commands = (
             "cargo fetch --locked --manifest-path Cargo.toml",
-            'cargo fetch --locked --manifest-path "$(cat target/code-worker/source-manifest-path)"',
+            GUEST_FETCH,
             (
                 "cargo build --locked --release -p caudra -p caudra-workcell "
-                "--bin caudra --bin embedded-worker-smoke --target ${{ matrix.target }}"
+                "--features caudra-serve/web-ui "
+                "--bin caudra --bin js-runtime-smoke --target ${{ matrix.target }}"
             ),
             "python3 scripts/build-attribution.py \\",
         )
@@ -1323,18 +1317,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     self.assertEqual(lines.count(command), 1, command)
                 positions = [lines.index(command) for command in commands]
                 self.assertEqual(positions, sorted(positions))
-                if job == "build-linux":
-                    self.assertLess(
-                        jobs[job].index("uses: ./.github/actions/musl-worker"),
-                        jobs[job].index("Build in Alpine container"),
-                    )
-                else:
-                    self.assertLess(
-                        lines.index(
-                            "python3 scripts/build-code-worker.py --target ${{ matrix.target }}"
-                        ),
-                        positions[1],
-                    )
+                build = (
+                    "Build in Alpine container"
+                    if job == "build-linux"
+                    else "- name: Build\n"
+                )
+                self.assertLess(jobs[job].index(JS_GUEST_USE), jobs[job].index(build))
 
     def test_built_binary_version_must_match_release_tag(self):
         _, jobs = self.workflow("release")
@@ -1343,58 +1331,38 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn("${GITHUB_REF_NAME#v}", jobs[job])
         self.assertIn("-e GITHUB_REF_NAME", jobs["build-linux"])
 
-    def test_native_worker_cache_is_shared_and_saved_before_workspace_cleanup(self):
-        action = WORKER_ACTION.read_text()
-        restore, validate_and_save = action.split("    - shell: bash\n", 1)
+    def test_guest_cache_is_shared_and_restored_before_any_cargo_build(self):
+        action = JS_GUEST_ACTION.read_text()
+        restore, build_and_save = action.split("    - shell: bash\n      run: |\n", 1)
         self.assertIn(f"uses: actions/cache/restore@{CACHE_ACTION_VERSION}", restore)
         self.assertNotIn("restore-keys:", restore)
-        self.assertNotIn("if:", restore)
-        validate, save = validate_and_save.split(
-            f"uses: actions/cache/save@{CACHE_ACTION_VERSION}", 1
-        )
-        self.assertIn("python3 scripts/build-code-worker.py", validate)
-        self.assertIn("TIME_WORKER: ${{ inputs.timing }}", validate)
-        self.assertIn(
-            "python3 scripts/time-command.py worker python3 scripts/build-code-worker.py",
-            validate,
-        )
-        self.assertNotIn("if:", validate)
-        self.assertIn("if: steps.cache.outputs.cache-hit != 'true'", save)
-        self.assertIn("key: ${{ steps.cache.outputs.cache-primary-key }}", save)
-        paths = re.findall(r"(?m)^          (\S.+)$", restore + save)
-        self.assertEqual(paths, list(WORKER_CACHE_PATHS) * 2)
+        self.assertIn("python3 scripts/build-js-guest.py", build_and_save)
         for identity in (
-            '["rustc", "-vV"]',
-            'worker["fingerprint"](toolchain, target)',
-            "Path.cwd()",
-            "cargo_home",
-            "hashFiles('.cargo/config.toml', '.github/actions/code-worker/action.yml')",
-            "/registry/src/*/monty-runtime-{worker['VERSION']}",
+            "rust-toolchain.toml",
+            "scripts/build-js-guest.py",
+            "workcell/crates/js-guest/**",
+            ".github/actions/js-guest/action.yml",
         ):
-            self.assertIn(identity, action)
+            self.assertIn(identity, restore)
         for isolated_key in ("github.ref", "github.sha", "github.job", "runner.temp"):
             self.assertNotIn(isolated_key, action)
         _, rust = self.workflow("rust")
         _, release = self.workflow("release")
-        for job in ("lint", "test", "workcell-native", "build", "macos", "windows"):
+        for job, body in (
+            *((job, rust[job]) for job in ("lint", "test", "workcell-native", "build")),
+            *((job, rust[job]) for job in ("macos", "windows")),
+            ("build-other", release["build-other"]),
+        ):
             with self.subTest(job=job):
-                self.assertEqual(
-                    rust[job].count("uses: ./.github/actions/code-worker"), 1
-                )
+                self.assertEqual(body.count(JS_GUEST_USE), 1)
                 self.assertLess(
-                    rust[job].index("uses: Swatinem/rust-cache@v2"),
-                    rust[job].index("uses: ./.github/actions/code-worker"),
+                    body.index("uses: Swatinem/rust-cache@v2"), body.index(JS_GUEST_USE)
                 )
-        native = release["build-other"]
-        self.assertLess(
-            native.index("uses: Swatinem/rust-cache@v2"),
-            native.index("uses: ./.github/actions/code-worker"),
-        )
-        self.assertLess(
-            native.index("uses: ./.github/actions/code-worker"),
-            native.index("      - name: Build\n"),
-        )
-        self.assertIn('".github/actions/code-worker/**"', rust["changes"])
+                compile = re.search(r"(cargo|make) (build|check|clippy|test|-C)", body)
+                if compile is None:
+                    self.fail(f"{job} compiles nothing")
+                self.assertLess(body.index(JS_GUEST_USE), compile.start())
+        self.assertIn('".github/actions/js-guest/**"', rust["changes"])
         self.assertIn('".cargo/config.toml"', rust["changes"])
 
     def test_native_release_dependency_cache_is_stable_and_survives_failure(self):
@@ -1416,7 +1384,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         for job in ("build-linux", "build-other"):
             self.assertNotIn("permissions:", release[job])
-        for path in (WORKER_ACTION, MUSL_WORKER_ACTION, WORKFLOWS / "release.yml"):
+        for path in (JS_GUEST_ACTION, WORKFLOWS / "release.yml"):
             with self.subTest(path=path):
                 text = path.read_text()
                 self.assertEqual(
@@ -1458,7 +1426,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "LICENSE NOTICE.md THIRD_PARTY_LICENSES licenses", "".join(jobs.values())
         )
 
-    def test_release_builds_worker_smoke_with_the_application_and_executes_it_directly(
+    def test_release_builds_runtime_smoke_with_the_application_and_executes_it_directly(
         self,
     ):
         _, jobs = self.workflow("release")
@@ -1468,7 +1436,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(body.count("cargo build "), 1)
                 self.assertIn(
                     "cargo build --locked --release -p caudra -p caudra-workcell "
-                    "--bin caudra --bin embedded-worker-smoke "
+                    "--features caudra-serve/web-ui "
+                    "--bin caudra --bin js-runtime-smoke "
                     "--target ${{ matrix.target }} --timings",
                     body,
                 )
@@ -1477,160 +1446,62 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     "cargo test",
                     "cargo nextest",
                     "smoke-build",
-                    "--features",
                     "test-support",
                 ):
                     self.assertNotIn(forbidden, body)
+                self.assertEqual(
+                    set(re.findall(r"--features (\S+)", body)),
+                    {"caudra-serve/web-ui", "web-ui"},
+                )
+                self.assertIn(
+                    "uses: ./.github/actions/web-ui\n        with:\n"
+                    '          notices: "true"',
+                    body,
+                )
                 for step in re.split(r"(?m)^      - ", body):
                     if step.startswith("name: Package"):
-                        self.assertNotIn("embedded-worker-smoke", step)
+                        self.assertNotIn("js-runtime-smoke", step)
                         self.assertNotIn("$smoke", step)
                 self.assertIn("path: target/cargo-timings/", body)
         self.assertIn(
             "time-command.py smoke-execute "
-            "target/${{ matrix.target }}/release/embedded-worker-smoke",
+            "target/${{ matrix.target }}/release/js-runtime-smoke",
             jobs["build-linux"],
         )
         self.assertRegex(
             jobs["build-other"],
             r'if \[\[ "\$\{\{ runner.os \}\}" == "Windows" \]\]; then\n'
             r'            binary="[^"\n]+/caudra.exe"\n'
-            r'            smoke="target/\$\{\{ matrix.target \}\}/release/embedded-worker-smoke.exe"',
+            r'            smoke="target/\$\{\{ matrix.target \}\}/release/js-runtime-smoke.exe"',
         )
         self.assertIn(
-            'smoke="target/${{ matrix.target }}/release/embedded-worker-smoke"',
+            'smoke="target/${{ matrix.target }}/release/js-runtime-smoke"',
             jobs["build-other"],
         )
         self.assertIn('time-command.py smoke-execute "$smoke"', jobs["build-other"])
-        self.assertIn('WORKCELL_REQUIRE_CODE_WORKER: "1"', self.workflow("release")[0])
 
-    def test_musl_cache_keeps_worker_identity_and_source_without_build_targets(self):
+    def test_release_binaries_serve_the_embedded_web_ui(self):
+        _, jobs = self.workflow("release")
+        self.assertIn(
+            "python3 scripts/serve-smoke.py target/${{ matrix.target }}/release/caudra\n",
+            jobs["build-linux"],
+        )
+        self.assertIn('python3 scripts/serve-smoke.py "$binary"\n', jobs["build-other"])
+
+    def test_alpine_build_embeds_the_runner_built_guest(self):
         _, jobs = self.workflow("release")
         body = jobs["build-linux"]
-        cache = MUSL_WORKER_ACTION.read_text()
-        self.assertNotIn("restore-keys:", cache)
-        self.assertIn("steps.identity.outputs.key", cache)
-        self.assertIn("scripts/build-code-worker.py", cache)
-        self.assertIn("musl-worker-v2-alpine-3.24.3-", cache)
         self.assertIn('"$ALPINE_IMAGE" sh -c', body)
-        self.assertIn("source-manifest-path", cache)
-        self.assertIn("steps.identity.outputs.source", cache)
-        paths = re.findall(r"(?m)^        path: \|\n((?:          .+\n)+)", cache)
-        self.assertEqual(
-            [textwrap.dedent(block).splitlines() for block in paths],
-            [list(WORKER_CACHE_PATHS)] * 2,
+        self.assertIn("ALPINE_IMAGE: ${{ steps.alpine.outputs.image }}", body)
+        self.assertIn("RUST_TOOLCHAIN: ${{ steps.alpine.outputs.toolchain }}", body)
+        self.assertLess(
+            body.index(JS_GUEST_USE), body.index("Build in Alpine container")
         )
-        self.assertIn('worker["validate_version"](Path("Cargo.lock"))', cache)
-        self.assertIn('python3 scripts/build-code-worker.py --target "$TARGET"', cache)
-        self.assertNotIn("code-worker-build", cache)
-        self.assertNotIn("target/release", cache)
-        self.assertIn("uses: ./.github/actions/musl-worker", body)
-        self.assertIn("ALPINE_IMAGE: ${{ steps.worker.outputs.image }}", body)
-        for text in (body, cache):
-            self.assertIn(
-                '"$GITHUB_WORKSPACE/target/code-worker/source:/cargo/registry/src"',
-                text,
-            )
-
-    def test_musl_warmer_only_produces_from_trusted_main_on_github(self):
-        header, jobs = self.workflow("worker-cache")
-        self.assertIn("workflow_dispatch:", header)
-        self.assertIn("branches: [main]", header)
-        self.assertNotIn("pull_request", header)
-        self.assertIn(
-            "github.repository == 'caudra/caudra' && github.ref == 'refs/heads/main'",
-            jobs["warm"],
-        )
-        self.assertIn("uses: ./.github/actions/musl-worker", jobs["warm"])
-        self.assertIn("runner: ubuntu-24.04\n", jobs["warm"])
-        self.assertIn("runner: ubuntu-24.04-arm\n", jobs["warm"])
-        self.assertNotIn("vars.CAUDRA_RUNNER_PROFILE", jobs["warm"])
-        self.assertNotIn("cargo build", jobs["warm"])
-
-    def test_intel_warmer_uses_the_release_cache_from_trusted_main(self):
-        header, jobs = self.workflow("worker-cache")
-        warmer = jobs["warm-intel"]
-        self.assertIn(
-            "github.repository == 'caudra/caudra' && github.ref == 'refs/heads/main'",
-            warmer,
-        )
-        runners = runpy.run_path(str(WORKFLOWS.parent.parent / "scripts/ci-runners.py"))
-        self.assertIn(f"runs-on: {runners['GITHUB']['macos_x64']}", warmer)
-        self.assertIn("ref: ${{ github.sha }}", warmer)
-        self.assertIn("persist-credentials: false", warmer)
-        self.assertIn("CAUDRA_RUNNER_PROFILE: github", warmer)
-        self.assertIn('timing: "true"', warmer)
-        steps = (
-            "uses: actions/setup-python@v7",
-            'python-version: "3.15.1"',
-            "run: rustup show",
-            "uses: ./.github/actions/code-worker",
-        )
-        positions = [warmer.index(step) for step in steps]
-        self.assertEqual(positions, sorted(positions))
-        for trigger in (
-            '"rust-toolchain.toml"',
-            '"scripts/build-code-worker.py"',
-            '".cargo/**"',
-            '".github/actions/code-worker/**"',
+        for variable, file in (
+            ("WORKCELL_JS_GUEST_WASM", "js-guest.wasm"),
+            ("WORKCELL_TYPESCRIPT_JS_GZ", "typescript.js.gz"),
         ):
-            self.assertIn(trigger, header)
-        self.assertNotIn("cargo build", warmer)
-        self.assertNotIn("pull_request", header)
-
-    def test_worker_identity_reuses_hosts_but_separates_flags_toolchains_and_paths(
-        self,
-    ):
-        script = WORKER_ACTION.read_text().split("      run: |\n", 1)[1]
-        script = textwrap.dedent(script.split("    - uses:", 1)[0])
-        toolchain = (
-            "rustc 1.99.0\ncommit-hash: original\nhost: x86_64-unknown-linux-gnu\n"
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            output = root / "output"
-            identity_script = root / "identity.py"
-            identity_script.write_text(script)
-
-            def identity(ref, flags="", compiler=toolchain, cargo_home=root / "cargo"):
-                output.write_text("")
-                with (
-                    patch.dict(
-                        os.environ,
-                        {
-                            "GITHUB_OUTPUT": str(output),
-                            "CARGO_HOME": str(cargo_home),
-                            "GITHUB_REF": ref,
-                            "RUSTFLAGS": flags,
-                        },
-                    ),
-                    patch("subprocess.check_output", return_value=compiler),
-                ):
-                    runpy.run_path(str(identity_script))
-                return dict(
-                    line.split("=", 1) for line in output.read_text().splitlines()
-                )
-
-            main = identity("refs/heads/main")
-            self.assertEqual(main, identity(f"refs/tags/{TAG}"))
-            self.assertNotEqual(
-                main["key"], identity("refs/heads/main", "-C opt-level=2")["key"]
-            )
-            self.assertNotEqual(
-                main["key"],
-                identity(
-                    "refs/heads/main", compiler=toolchain.replace("original", "changed")
-                )["key"],
-            )
-            self.assertNotEqual(
-                main["key"],
-                identity("refs/heads/main", cargo_home=root / "relocated")["key"],
-            )
-            self.assertTrue(
-                main["source"].startswith(
-                    f"{(root / 'cargo').as_posix()}/registry/src/*/monty-runtime-"
-                )
-            )
+            self.assertIn(f"-e {variable}=/workspace/target/js-guest/{file}", body)
 
     def test_alpine_cache_contains_only_downloads_with_compatible_identity(self):
         _, release = self.workflow("release")
@@ -1648,9 +1519,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             )
         self.assertIn("alpine-cargo-v1-3.24.3-${{ matrix.target }}-", restore)
         self.assertIn("hashFiles('rust-toolchain.toml', '.cargo/config.toml')", restore)
-        self.assertIn(
-            "hashFiles('Cargo.lock', 'scripts/build-code-worker.py')", restore
-        )
+        self.assertIn("hashFiles('Cargo.lock')", restore)
         self.assertNotIn("github.ref", restore)
         self.assertIn("!cancelled()", save)
         self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", save)
@@ -1741,7 +1610,7 @@ class NixSmokeTests(unittest.TestCase):
     def test_package_builds_keep_locked_dependency_resolution(self):
         text = (WORKFLOWS.parent.parent / "flake.nix").read_text()
         overrides = re.findall(r'cargoExtraArgs = "([^"]+)";', text)
-        self.assertEqual(len(overrides), 2)
+        self.assertEqual(len(overrides), 3)
         for arguments in overrides:
             self.assertIn("--locked", arguments.split())
 
@@ -1763,6 +1632,14 @@ class NixSmokeTests(unittest.TestCase):
             'exit "$SMOKE_STATUS"\n'
         )
         binary.chmod(0o755)
+        self.serve_record = self.root / "serve-smoke"
+        serve_smoke = self.root / "scripts/serve-smoke.py"
+        serve_smoke.parent.mkdir()
+        serve_smoke.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(self.serve_record)!r}).write_text(sys.argv[1])\n"
+        )
         phases = re.findall(
             r"installCheckPhase = ''\n(.*?)\n\s*'';",
             (WORKFLOWS.parent.parent / "flake.nix").read_text(),
@@ -1809,14 +1686,16 @@ class NixSmokeTests(unittest.TestCase):
             arguments, "--model openai/gpt-5.1 tools --enabled-only --names"
         )
         self.assertEqual(
+            self.serve_record.read_text(), str(self.root / "out/bin/caudra")
+        )
+        self.assertEqual(
             self.hooks.read_text().splitlines(), ["preInstallCheck", "postInstallCheck"]
         )
 
-    def test_missing_worker_and_command_failures_report_captured_output(self):
+    def test_missing_code_tool_and_command_failures_report_captured_output(self):
         for stdout, stderr, status in (
             ("file_read", "", 0),
             ("code_map", "", 0),
-            ("code", SMOKE_WORKER_WARNING, 0),
             ("code", SMOKE_STARTUP_ERROR, 7),
         ):
             with self.subTest(stdout=stdout, stderr=stderr, status=status):

@@ -22,13 +22,13 @@ pub use pump::LearnerProbe;
 pub use pump::{Learner, LearnerDeps, LearnerHandle};
 
 /// One step of a learner run, for a frontend that shows the run as it goes.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct LearnerActivity {
     pub run_id: i64,
     pub step: LearnerStep,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LearnerStep {
     /// The run handed the learner this prompt.

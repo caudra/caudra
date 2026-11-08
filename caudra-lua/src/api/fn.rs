@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -10,11 +10,11 @@ use std::time::Duration;
 use caudra_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
 
-use crate::api::fs::expand_tilde;
+use crate::api::fs::make_absolute;
 use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
-use crate::runtime::{active_task_id, job_task_id, with_jobs};
+use crate::runtime::{active_task_id, job_task_id, with_jobs, working_dir};
 
 const RAW_READER_CHUNK_SIZE: usize = 16 * 1024;
 const LINE_FRAGMENT_MAX_BYTES: usize = 64 * 1024;
@@ -361,7 +361,7 @@ impl JobStore {
         &mut self,
         owner: JobOwner,
         cmd: &str,
-        cwd: Option<String>,
+        cwd: Option<PathBuf>,
         env: Option<HashMap<String, String>>,
         on_stdout: Option<RegistryKey>,
         on_stderr: Option<RegistryKey>,
@@ -377,7 +377,7 @@ impl JobStore {
 
         configure_process_group(&mut command);
 
-        if let Some(dir) = cwd.as_deref().map(expand_tilde) {
+        if let Some(dir) = cwd {
             if !dir.is_dir() {
                 return Err(format!("cwd is not a directory: {}", dir.display()));
             }
@@ -705,7 +705,8 @@ fn kill_job(meta: &mut JobMeta) {
 ///
 /// @param cmd string Shell command to run.
 /// @param opts table? Optional settings:
-///   `cwd` (string?) working directory (tilde is expanded).
+///   `cwd` (string?) working directory (tilde is expanded). It defaults to
+///     the directory `caudra.uv.cwd` returns, and a relative `cwd` starts there.
 ///   `env` (table?) extra environment variables, `{ VAR = "value" }`.
 ///   `on_stdout` (function?) called with `(job_id, line)` for each stdout line.
 ///   `on_stderr` (function?) called with `(job_id, line)` for each stderr line.
@@ -782,6 +783,10 @@ fn jobstart(
         None => (None, None, None, None, None, None, false),
     };
 
+    let cwd = match cwd {
+        Some(dir) => Some(make_absolute(lua, &dir)?),
+        None => working_dir(lua).ok(),
+    };
     with_jobs(lua, |store| {
         store.start(
             owner, &cmd, cwd, env, on_stdout, on_stderr, on_error, on_exit, raw_chunks,

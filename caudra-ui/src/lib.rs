@@ -15,6 +15,7 @@ pub use components::command::{BUILTIN_COMMANDS, BuiltinCommand, ChatScope};
 pub use components::docs_link::DocsTopic;
 pub use components::keybindings;
 mod config_problems;
+mod diff_worker;
 mod exit_summary;
 pub use exit_summary::ExitSummary;
 mod highlight;
@@ -23,6 +24,7 @@ mod inline_image;
 mod input_document;
 mod loading_screen;
 mod markdown;
+mod off_loop;
 mod pane_signals;
 mod provenance;
 mod render_worker;
@@ -30,18 +32,20 @@ pub mod repaint;
 pub mod sandbox;
 mod selection;
 pub mod splash;
-mod storage_writer;
 mod theme;
 pub use theme::{BUNDLED_THEMES, DEFAULT_THEME, THEME_PAIRS};
 mod tty_query;
 pub mod update;
+mod worker_pool;
 
 mod agent;
 mod event_loop;
 mod input;
 mod terminal;
+#[cfg(test)]
+mod test_host;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -67,7 +71,7 @@ use caudra_storage::sessions::{
     HistoryReadLimits, HistoryReadReport, SessionCursor, SessionLease, SessionRelocation,
 };
 use caudra_storage::version::UpdateChannel;
-use caudra_workspace::{WorkspaceChangeService, WorkspaceSession};
+use caudra_workspace::WorkspaceSession;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use flume::Receiver;
@@ -109,12 +113,6 @@ pub type PermissionAuthorityFactory = Arc<
         + Send
         + Sync,
 >;
-
-/// The change records of a local session directory, `None` where the runtime
-/// keeps none. Doing no I/O, it is called whenever a session or its directory
-/// changes.
-pub type ChangeServiceFactory =
-    Arc<dyn Fn(&Path) -> Option<Arc<dyn WorkspaceChangeService>> + Send + Sync>;
 
 /// Enqueues bounded discovery, never performs it on the UI thread. Dropping the
 /// reply receiver cancels interest; replies are proposals, not permission rules.
@@ -264,9 +262,15 @@ pub(crate) fn push_history_message(session: &mut AppSession, message: Message) {
 }
 
 pub(crate) use agent::AgentCommand;
-pub use event_loop::{EventLoopParams, SettingsReloader};
+pub use components::link_modal::{HubPhase, LinkCondition, LinkStatus, LinkedHub};
+pub use event_loop::{
+    EventLoopParams, LinkCommand, LinkControl, LinkedTabs, ModelsListed, SettingsReloader,
+    TabHandoff, TabOpener,
+};
 
 pub struct SessionTab {
+    /// Process-only privacy, carried across UI reloads and never saved.
+    pub link_private: bool,
     pub session: AppSession,
     pub lease: Arc<caudra_storage::sessions::SessionLease>,
     /// The cursor the load produced, when this tab came from storage. The
@@ -385,10 +389,16 @@ pub fn run(mut params: EventLoopParams, initial_prompt: Option<String>) -> Resul
         let auto_theme = event_loop::start_theme(&params.ui_config, &mut params.startup_warnings);
         let backdrop = draw_backdrop(&mut terminal);
         let loading = startup_loading(&params, backdrop.as_ref());
+        // Here rather than in a tab's agent, whose first count would load it
+        // on the executor an adopted host answers on.
+        let waiting = Instant::now();
+        caudra_providers::tokens::load();
+        let tokenizer_ms = waiting.elapsed().as_millis() as u64;
         let el = event_loop::EventLoop::new(&mut terminal, params, auto_theme, loading)?;
         tracing::info!(
             terminal_ms,
             color_compat_ms,
+            tokenizer_ms,
             event_loop_new_ms = lap(),
             total_ms = started.elapsed().as_millis() as u64,
             "ui startup phases"

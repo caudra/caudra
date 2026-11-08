@@ -203,7 +203,7 @@ I/O kind, and numeric OS error. Native error messages and path lists are never s
 
 Project-asset discovery is a fixed, versioned server allowlist. It covers recognized project
 instruction files, one-level skill `SKILL.md` sources in the documented compatibility directories,
-`.caudra/workflows/*.rhai`, immediate Markdown files in exactly `.caudra/commands`,
+`.caudra/workflows/*.ts` and `*.js`, immediate Markdown files in exactly `.caudra/commands`,
 `.claude/commands`, and `.opencode/commands`, and the exact `.caudra/permissions.toml` source; it has no
 project-controlled extension mechanism. Discovery and reads reuse confined traversal, stat, symlink
 rejection, protected-path policy, text bounds, and content revisions. Discovery admits at most 256
@@ -382,23 +382,20 @@ application policy layer, not an OS security boundary: allowed programs can stil
 behavior, so isolation remains mandatory for untrusted commands.
 
 The code tool group is the one place where Workcell adds isolation rather than assuming it. Snippets
-run in a separate `monty` worker process, never in the server process. The worker is given no
-filesystem access, no network access, no ability to spawn processes, and an explicitly empty
-environment, so `os.getenv` and `os.environ` observe nothing from the host and file access raises
-`PermissionError`. Each call is fed a fresh interpreter state, so nothing persists between calls.
-Workcell overrides Monty's system-clock, entropy, and sleep defaults: those operations suspend
-and are refused, process-time reads return zero, and the virtual timezone is UTC. No mounts or host
-functions are installed. Explicitly seeded random computation and arithmetic on supplied dates
-remain local to the interpreter.
-Snippets are bounded by a caller-supplied timeout capped at 30 seconds, a 256 MiB memory ceiling
-enforced by the worker's global allocator, bounded captured output, and a cap on interpreter
-suspensions. The timeout bounds both an entire feed and each turn, so a suspension cannot reset the
-snippet's execution budget. Shared wire values are costed before expanding them into JSON or repr;
-an oversized expansion is omitted with an explicit notice. A worker that exhausts memory, overflows
-its stack, or otherwise aborts terminates only itself; the supervising server replaces it. This is
-process isolation for a language runtime, not an
-OS sandbox: the worker still runs with the identity and namespace of the deployment, so operator
-isolation remains mandatory.
+run in QuickJS-NG compiled to WebAssembly and executed by Wasmtime inside the server process. The
+guest module imports nothing but the host functions Workcell defines: console output, seeded random
+bytes, and the interrupt poll. It has no WASI, so there is no filesystem, network, process, or
+environment access to grant. Each call instantiates a fresh copy of a prepared snapshot, so nothing
+persists between calls. `Date.now()` is fixed at the call's start time, the timezone is UTC, and
+`Math.random` draws from a generator seeded with that time.
+Snippets are bounded by a caller-supplied timeout capped at 30 seconds, a budget of interrupt polls
+that QuickJS cannot catch, a 64 MiB linear-memory cap that traps when growth fails, a 256 KiB
+QuickJS stack, and bounded captured output. Wasmtime's epoch interruption is the wall-clock
+backstop for native paths that never poll. Every host function runs under `catch_unwind`, and an
+instance that traps, overflows its stack, or is interrupted is discarded rather than reused, so a
+failing snippet ends only its own call. The TypeScript checker runs in its own guest under the same
+isolation. This is language-runtime isolation inside the server's address space, not an OS sandbox:
+operator isolation remains mandatory.
 
 The optional filesystem indexer parses strict UTF-8 source in-process. Calls read through the normal
 filesystem policy, then run tree-sitter and the bundled first-party extractor logic in `spawn_blocking`
@@ -545,22 +542,15 @@ appropriate. Protocol headers are routing and consistency checks, not authentica
 - Selected transfers check identity and content before publication or streaming, but cannot isolate
   the filesystem from external writers. Clients must verify downloaded length and digest before
   publishing locally, and replacement retains the revision-check/rename race described above.
-- Monty has a version-coupled worker protocol. Workcell pins the
-  `monty-pool` dependency and the installed worker to the same release and they must be upgraded
-  together; the build fails when the pins diverge and the pool reports any remaining skew as a fatal
-  error on the first checkout. Treat interpreter escape as possible and do not rely on the code tool
-  as the only barrier protecting anything sensitive to the deployment.
-- An explicit `--code-worker` path is authoritative. Without one, discovery checks beside the server,
-  then the verified embedded worker, then `PATH`. Embedded bytes are digest-checked and extracted into
-  a private content-addressed cache under an interprocess lease. The `PATH` fallback still trusts the
-  deployment's `PATH`; configure an explicit worker where it is not fully controlled. Set
-  `--code-worker-cache` when the platform cache is unavailable, not writable, or not executable. The
-  configured cache must be controlled by the Workcell process identity and not shared with less-trusted
-  users.
-- The `monty-pool` client links a TLS stack and a WebSocket implementation into the server binary to
-  support a remote worker transport that Workcell never configures. Workcell only ever constructs the
-  local subprocess transport, so that code is unreachable at runtime, but it is present in the binary
-  and contributes third-party unsafe code that `forbid(unsafe_code)` in this workspace does not cover.
-- The code worker's isolation comes from what the interpreter is not given, not from a kernel boundary.
-  A defect in Monty's builtins or in Workcell's suspension handling could expose host capability that
-  the design intends to withhold.
+- QuickJS-NG no longer publishes CVEs. The code tool's isolation rests on WebAssembly memory safety,
+  Wasmtime and its Cranelift compiler, and the poll and epoch limits. Wasmtime, Cranelift, and the
+  QuickJS C sources contribute third-party unsafe and native code that `forbid(unsafe_code)` in this
+  workspace does not cover. Workcell's own FFI is confined to `crates/js-guest`, which runs inside the
+  sandbox and denies undocumented unsafe blocks under its own lints. Outside the sandbox,
+  `crates/js-runtime` has one unsafe call: `Module::deserialize` on the guest that its `build.rs`
+  compiled with the same Wasmtime version. Wasmtime trusts that machine code, so the artifact must
+  only ever come from the build, never from a file or the network.
+- The code tool's isolation comes from what the guest is not given, not from a kernel boundary. A
+  defect in Wasmtime or in Workcell's host functions could expose host capability that the design
+  intends to withhold. Treat interpreter escape as possible and do not rely on the code tool as the
+  only barrier protecting anything sensitive to the deployment.

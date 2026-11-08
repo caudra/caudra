@@ -13,7 +13,7 @@ Direct Workcell connections are experimental and off by default. Turn them on wi
 
 ## Prepare the server
 
-Use a compatible Workcell build with a working Python execution worker. A generic MCP endpoint or a read-only Workcell server is insufficient. Caudra requires the full first-party catalog with matching schemas, contract and result versions, annotations, and presentation metadata. That catalog includes Workcell's own isolated `code` tool, so the server keeps its `code` tool group. Caudra checks that tool but does not offer it to the model: Python runs in Caudra's own [`code`](/docs/code/#where-snippets-run) tool, on your machine.
+Use a compatible Workcell build. A generic MCP endpoint or a read-only Workcell server is insufficient. Caudra requires the full first-party catalog with matching schemas, contract and result versions, annotations, and presentation metadata. That catalog includes Workcell's own isolated `code` tool, so the server keeps its `code` tool group. Caudra checks that tool but does not offer it to the model: snippets run in Caudra's own [`code`](/docs/code/#where-snippets-run) tool, on your machine.
 
 Live discovery must advertise these capabilities. Capability contracts use version `v1`, and declared limits must pass Caudra's bounds checks. Listed methods and guarantees must be enabled unless stated otherwise.
 
@@ -155,7 +155,7 @@ Supported remote assets are:
 | Instructions | `AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md`, `COPILOT.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `CONVENTIONS.md`, `GEMINI.md`, and `CODING_AGENT.md`, plus `.github/copilot-instructions.md` and `.caudra/instructions`. Directory scope determines applicability |
 | Skills       | One-level `<name>/SKILL.md` under `.caudra/skills`, `.claude/skills`, `.opencode/skills`, or `.agents/skills`                                                                                                                                                                 |
 | Commands     | Immediate Markdown files under `.caudra/commands`, `.claude/commands`, or `.opencode/commands`. They are prompt templates, not client shell scripts                                                                                                                           |
-| Workflows    | `.caudra/workflows/*.rhai`, loaded only while `experimental.workflows` is on. Scripts require client approval before execution                                                                                                                                                |
+| Workflows    | `.caudra/workflows/*.ts` and `*.js`, loaded only while `experimental.workflows` is on. Scripts require client approval before execution                                                                                                                                       |
 | Permissions  | The exact `.caudra/permissions.toml` file. Restrictive rules apply immediately. Allows require review                                                                                                                                                                         |
 
 Skill and command directories use the order shown above, selecting the highest-priority remote tier. Project entries override same-named global entries. Instructions and skill text are model context, not permission grants.

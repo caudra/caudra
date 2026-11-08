@@ -13,6 +13,7 @@ use caudra_agent::learning::apply::{self, Dropped, Reverted};
 use caudra_agent::learning::pump::FAILED;
 use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerStep};
 use caudra_agent::memory::store::{MemoryStore, now_ms};
+use caudra_agent::session::control::LearnerControl;
 use caudra_config::LearningTarget;
 use caudra_providers::Message;
 use caudra_storage::StateDir;
@@ -210,6 +211,7 @@ impl App {
             &HashMap::new(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Path::new(&self.state.session.cwd),
         );
         let mut chat = self.learner_chat();
         chat.load_messages(display);
@@ -256,19 +258,30 @@ impl App {
         }
     }
 
+    pub(crate) fn run_learner(&mut self) -> Result<bool, String> {
+        self.prepare_learner_run()?;
+        Ok(self.learner_handle().is_some_and(|handle| handle.run_now()))
+    }
+
+    /// Publishes the conversation's permissions, which a learner run reads, while the session
+    /// has a learner.
+    pub(crate) fn prepare_learner_run(&mut self) -> Result<(), String> {
+        if self.learner_handle().is_some() {
+            self.publish_conversation_permissions()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn handle_learn_action(&mut self, action: LearnAction) -> Vec<Action> {
         match action {
             LearnAction::Consumed => {}
             LearnAction::Close => self.learn_inspector.close(),
             LearnAction::Flash(message) => self.flash(message.into()),
             LearnAction::RunNow => {
-                let flash = match self.learner_handle() {
-                    None => OFF_HERE.to_owned(),
-                    Some(handle) => match self.publish_conversation_permissions() {
-                        Err(error) => format!("{RUN_UNSAVED}{error}"),
-                        Ok(()) if handle.run_now() => RUN_STARTED.to_owned(),
-                        Ok(()) => OFF_HERE.to_owned(),
-                    },
+                let flash = match self.run_learner() {
+                    Err(error) => format!("{RUN_UNSAVED}{error}"),
+                    Ok(true) => RUN_STARTED.to_owned(),
+                    Ok(false) => OFF_HERE.to_owned(),
                 };
                 self.flash(flash);
             }

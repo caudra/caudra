@@ -6,6 +6,7 @@
 //! schema and how an outcome reads back as a tool result.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use caudra_config::{AgentConfig, resolve_task_background};
 use caudra_storage::thinking::StoredThinking;
@@ -277,7 +278,7 @@ struct TaskCall {
 }
 
 impl ToolInvocation for TaskCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(self.description.clone()))
     }
 

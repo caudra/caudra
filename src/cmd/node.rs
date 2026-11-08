@@ -1,0 +1,129 @@
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use caudra_agent::worktree::Backend;
+use caudra_serve::{
+    HeadlessNode, HostSessions, LinkStore, LiveNodePolicy, NodeLabel, NodeParts, NodePolicy,
+    Projects, Roots, StatusFeed, print_line,
+};
+use caudra_storage::{StateDir, hold_instance, paths};
+use color_eyre::Result;
+use color_eyre::eyre::Context;
+
+use super::HeldToExit;
+use super::acp::{self, Served, ServedGuards};
+use super::link::failed;
+use super::serve::{PeerTerminals, SharedHost, told_to};
+use crate::cli::Cli;
+use crate::setup;
+
+/// A hub may start sessions on a `caudra node` unless `[link]` says not.
+const NODE_ALLOWS_NEW_SESSIONS: bool = true;
+
+/// `caudra node`: serves this machine to the hubs it paired with, inside
+/// `roots`, or `[link] roots`, or the current directory, until stopped, as
+/// `name` to a hub that has no name for it yet. Exits at once, before any
+/// dial, when the link storage refuses.
+pub fn run(
+    roots: Vec<PathBuf>,
+    hubs: Vec<String>,
+    name: Option<NodeLabel>,
+    cli: &Cli,
+    held: &mut HeldToExit,
+) -> Result<ExitCode> {
+    let started = Instant::now();
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    let store = match LinkStore::open(storage.persistent_path()) {
+        Ok(store) => store,
+        Err(refused) => return Ok(failed(&refused.into())),
+    };
+    let hold = hold_instance(&storage).context("register this Caudra as running")?;
+    let served = acp::prepare(None, cli, storage, setup::MODE_NODE, started)?;
+    let (
+        parts,
+        ServedGuards {
+            ephemeral_root,
+            logging,
+        },
+    ) = node_parts(served, roots, hubs, name)?;
+    let node = match HeadlessNode::start(store, parts) {
+        Ok(node) => node,
+        Err(error) => return Ok(failed(&error)),
+    };
+    print_line(node.ready_lines());
+    match node.wait() {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) => {
+            if error.sessions_may_run() {
+                if let Some(root) = ephemeral_root {
+                    root.leave_behind();
+                }
+                held.hold((logging, hold));
+            }
+            Ok(failed(&error))
+        }
+    }
+}
+
+/// What `caudra node` serves its hubs with, from what `acp::prepare` set up,
+/// and the guards to hold while it runs: the host of its sessions, held to
+/// its `[link]` policy inside `roots`, else `[link] roots`, else the current
+/// directory.
+fn node_parts(
+    served: Served,
+    roots: Vec<PathBuf>,
+    hubs: Vec<String>,
+    name: Option<NodeLabel>,
+) -> Result<(NodeParts, ServedGuards)> {
+    let Served {
+        params,
+        storage,
+        worktrees,
+        guards,
+        serve: _,
+        browser,
+        link,
+    } = served;
+    let roots = match (roots.is_empty(), link.roots.is_empty()) {
+        (false, _) => roots,
+        (true, false) => link.roots,
+        (true, true) => vec![env::current_dir().context("resolve the current directory")?],
+    };
+    let roots = Arc::new(Roots::new(&roots).context("resolve the node's roots")?);
+    let policy = LiveNodePolicy::from(NodePolicy {
+        allow_new_sessions: link.allow_new_sessions.unwrap_or(NODE_ALLOWS_NEW_SESSIONS),
+        roots,
+        max_permission_mode: link.max_permission_mode,
+        services: link.services,
+    });
+    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
+    let host = Arc::new(SharedHost::for_hubs(host, policy.clone()));
+    let projects = Projects::new(
+        storage.clone(),
+        Backend::select(&worktrees, None),
+        Arc::clone(&host) as Arc<dyn HostSessions>,
+    )
+    .browsing(
+        browser.executable,
+        paths::cache_dir().context("resolve the cache directory")?,
+        browser.allow_unsandboxed,
+    );
+    let parts = NodeParts {
+        state_dir: storage,
+        acp: host,
+        projects,
+        status,
+        policy,
+        hubs: if hubs.is_empty() { link.hubs } else { hubs },
+        auto_local: link.auto_local,
+        label: name,
+    };
+    Ok((parts, guards))
+}
+
+#[cfg(all(test, unix))]
+mod e2e;

@@ -1,0 +1,11 @@
+=== before
+export function add(a: number, b: number): number {
+  const [-sum-] = a + b;
+  return [-sum-];
+}
+=== after
+export function add(a: number, b: number): number {
+  const {+total+} = a + b;
+{+  console.debug(total);
++}  return {+total+};
+}

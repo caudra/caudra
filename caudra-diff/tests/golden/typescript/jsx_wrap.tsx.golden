@@ -1,0 +1,20 @@
+=== before
+export function Profile({ user }: Props) {
+  return (
+    <>
+[_      _]<Avatar src={user.avatar} />
+[_      _]<Name value={user.name} />
+    </>
+  );
+}
+=== after
+export function Profile({ user }: Props) {
+  return (
+    <>
+{+      <div className="profile">
++}[_        _]<Avatar src={user.avatar} />
+[_        _]<Name value={user.name} />
+{+      </div>
++}    </>
+  );
+}

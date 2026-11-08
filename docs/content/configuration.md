@@ -71,7 +71,7 @@ timeout_secs = 180
 max_file_size_mb = 4
 ```
 
-All fields are optional. A file starts with `version = 5`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
+All fields are optional. A file starts with `version = 6`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
 
 For every setting in one file, with its type, default, and description, see [Reference configs](/docs/reference-configs/#caudra-toml) or run [`caudra config example`](/docs/cli/#caudra-config).
 
@@ -117,9 +117,11 @@ headers = { authorization = "Bearer {file:~/.secrets/otel-token}" }
 
 While the terminal UI runs, Caudra watches its config files, skill and command directories, and [system prompt profiles](/docs/system-prompts/). It applies an edit shortly after you save it. One line in the footer then says what reloaded, what still needs `/reload` or a restart, and which file failed to load. For `caudra.toml` it names the tables whose values changed. It names files and keys and never shows a value from them. A save that changed nothing says nothing, and so do Caudra's own writes, such as turning a server off in `/mcp`. Headless runs and ACP read configuration once, at startup.
 
+A tab that works in another directory, such as one a linked hub opened, has its own project files watched too. An edit to that directory's `permissions.toml`, `mcp.toml`, or command directories applies to the tabs there and leaves the others alone. Its `caudra.toml` does not apply to those tabs: settings come from the global file and the project the TUI runs in.
+
 | What changed | When it applies |
 |--------------|-----------------|
-| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
+| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` and [`[images]`](#images) settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
 | `permissions.toml` | Before the next tool call. |
 | `mcp.toml` | At once. New servers start, even when Caudra started with none. Removed and disabled servers stop, and changed servers restart. The other servers keep running. |
 | `providers.toml` | The next time Caudra reads it, such as when a model list opens. An edit to the active [decision endpoint](/docs/providers/#decision-endpoints) applies at once, and removing its table turns decisions off. |
@@ -201,9 +203,9 @@ You add the `analytics` server of the [HTTP example](/docs/mcp/#http) to `~/.con
 Call these with the `code` tool: `await <server>.<tool>(...)`. This list is complete: do not guess other names.
 
 ## analytics (connected, 1 tool)
-- run_query(*, sql: str) -> Any: Run a read-only SQL query against the warehouse.
+- run_query(input: { sql: string }): Promise<any>: Run a read-only SQL query against the warehouse.
 ## github (connected, 1 tool)
-- list_issues(*, owner: str, repo: str) -> Any: List the open issues of a repository.
+- list_issues(input: { owner: string; repo: string }): Promise<any>: List the open issues of a repository.
 </system-reminder>
 ```
 
@@ -282,6 +284,7 @@ automations = true
 | `lua_plugins` | `false` | Every use of Lua: [plugins](/docs/plugins/), the [Lua API](/docs/lua-api/), global and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still turns Lua off for one run. |
 | `cross_session_messaging` | `false` | Local [cross-session messaging](/docs/messaging/): the `list_sessions`, `send_message`, `publish_message`, `read_topic`, and `work_assignment` tools, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, live session inboxes, consumer groups, and the message history. Both processes must opt in. |
 | `automations` | `false` | [Automations](/docs/automations/): scripts that act on session events when their conditions hold, within the limits in [`[automations]`](#automations), and the `caudra-automation-dev` skill. Messaging triggers and actions also need `cross_session_messaging`, and workflow triggers and actions also need `workflows`. |
+| `serve` | `false` | The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. A TUI shares live controls and session status with linked hubs, and hands sessions over only while this is on. |
 
 Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error. `caudra remote` and `/remote` work when either `sandboxes` or `remote_workcell` is on, and each session checks the switch for its own source.
 
@@ -433,7 +436,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `read` | 3 | `file_read` |
 | `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan` |
 | `web` | 3 | `webfetch`, `websearch` |
-| `other` | 3 | `automation`, `batch`, `execution_environment`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment`, `workflow` |
+| `other` | 3 | `automation`, `batch`, `browser`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment`, `workflow` |
 
 ### `agent`
 
@@ -463,7 +466,6 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `shell_output_filter` | bool | `true` | - | Filter completed model-facing shell output with built-in rules |
 | `shell_workdir_redirect` | bool | `true` | - | Refuse shell commands with a leading literal `cd ... &&` in favor of the shell `workdir` parameter. Set to `false` to disable this nudge independently of `shell_native_redirect` |
 | `shell_native_redirect` | string | `enforce` | - | What happens when a shell command only re-implements a native tool, such as bare `rg` or `cat`: `enforce` refuses it and names the tool to call instead, `annotate` only logs the finding, `off` disables the check. A command using any flag the native tool cannot express is never affected |
-| `image_model` | string | `sunburst` | - | GPT Image 2.5 model behind `image_generate`: `sunburst` is the most capable and the better editor, `flare` is faster at the same price |
 | `cache_warming` | string | `off` | - | Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read; global config only |
 | `resume_interrupted` | string | `auto` | - | What reopening a session does with work Caudra stopping cut off (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed |
 | `resume_max_age_hours` | u64 | `24` | 1 | Hours after which `resume_interrupted = "auto"` asks before resuming interrupted work instead of resuming it |
@@ -719,6 +721,16 @@ Every field also has an environment variable, shown in the Env column, and the v
 
 Inside a Herdr pane, `auto` asks Herdr to create and remove worktrees, so each one opens as a grouped Herdr workspace. Inside an Orca terminal, `auto` asks Orca, so each one appears in Orca's worktree list. `directory` applies only to worktrees git creates. See [Worktrees](/docs/worktrees/) for what `/worktree` does with each backend.
 
+### `[images]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `model` | string | the first backend you are signed in to | Image model behind `image_generate`, as `<backend>/<model>`, such as `chatgpt/gpt-image-2.5-sunburst`, `openai/gpt-image-2.5-flare` or `bfl/flux-2-pro`. A model picked on the Images page of `/model` takes precedence |
+
+`image_generate` runs on the model picked on the Images page of `/model`, else on `model`, else on the default model of the first backend you are signed in to. See [Image endpoints](/docs/providers/#image-endpoints) for the backends, their prices, and endpoints of your own.
+
+Global-only: a project `caudra.toml` that sets `[images]`, even an empty table, fails to load, because the model decides what image calls cost and whose key pays.
+
 ### `[websearch]`
 
 | Field | Type | Default | Env | Description |
@@ -899,6 +911,41 @@ An `http` URL to a listed target stays `http`, because a local server often has 
 
 With a proxy set in `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`, a request to a listed target goes through the proxy unless `NO_PROXY` names its host. The proxy then resolves the name, so a special-use name such as `localhost` passes only through an `allow_private_hosts` entry. Each fetch reads the list once, when it starts, and an edit applies to the next fetch in every open session. See [Hot reload](#hot-reload).
 
+### `[serve]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `allowed_hosts` | string[] | `[]` | More host names the web server answers to on any port, besides localhost and the addresses it listens on, such as a Tailscale MagicDNS name `"box.tailnet.ts.net"`. Any other name gets 421 |
+| `allowed_origins` | string[] | `[]` | Origins of pages that may send the web server requests that change something and open its sockets, besides the server's own, such as a TLS proxy at `"https://box.tailnet.ts.net"`. Any other origin gets 403 |
+
+The [web server](/docs/serve/) is experimental and needs `serve = true` under [`[experimental]`](#experimental-features). `caudra serve` answers to `localhost`, to loopback addresses, and to the addresses it listens on. A browser that reaches it under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` lists that name, so a page on another site cannot point a DNS name at your machine and read the server. A request that changes something, and every socket, must come from a page the server served, or from an origin `allowed_origins` lists, such as a TLS proxy in front of the server. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The server reads it when it starts.
+
+```toml
+[serve]
+allowed_hosts = ["box.tailnet.ts.net"]
+allowed_origins = ["https://box.tailnet.ts.net"]
+```
+
+### `[link]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `hubs` | string[] | `[]` | The hubs paired with `caudra link` that this process links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked |
+| `allow_new_sessions` | bool | `true` for `caudra node`, `false` for the TUI | Lets a hub start sessions here, each in one of `roots`. Off, a hub only reaches sessions this process already runs |
+| `roots` | string[] | the directory the process starts in | Absolute paths of the directories a hub may start sessions in and reach files, searches, terminals, and browser file URLs under. A symlink that leads out of them is refused. `caudra node --root` replaces them |
+| `max_permission_mode` | string | `auto` | The highest permission mode a session a hub starts or changes runs in. A hub asking for more is refused, and `caudra serve --yolo` or `--auto` never raises it |
+| `services` | string[] | `["workbench", "terminal", "browser"]` | What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, and `browser`. A hub asking for one left out gets 403 |
+| `auto_local` | bool | `true` | Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket |
+
+This table sets what a hub may do on this machine once it is [linked](/docs/serve/#linked-processes-experimental). Linking is experimental and needs `serve = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot widen what a hub reaches. `caudra node` reads it when it starts.
+
+```toml
+[link]
+roots = ["/home/me/projects"]
+max_permission_mode = "ask"
+services = ["workbench", "terminal"]
+```
+
 ## Plugins
 
 The `plugins` table turns bundled features and plugins on or off and passes options to them. All bundled features are on by default. Set `enabled = false` to turn one off.
@@ -982,7 +1029,7 @@ Each TOML config file starts with a top-level `version`, the version of its form
 
 | File | Version | Without `version` | Newer than this build reads |
 |------|---------|-------------------|-----------------------------|
-| `caudra.toml` | 5 | Read as version 1 | Caudra stops with an error |
+| `caudra.toml` | 6 | Read as version 1 | Caudra stops with an error |
 | `permissions.toml` | 2 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
 | `providers.toml` | 1 | Read as version 1 | Caudra stops with an error |
@@ -1023,7 +1070,7 @@ reads like this after the upgrade:
 # My settings
 
 # Added by Caudra 0.2.0-preview.12 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 5
+version = 6
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 0.2.0-preview.12 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.

@@ -1,0 +1,630 @@
+//! `caudra node`, a process with no server of its own that serves its
+//! sessions, files, terminals and browser to the hubs it links to, and the
+//! `caudra link` commands that pair this machine with a hub and forget one.
+
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(unix))]
+use std::env;
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use caudra_agent::session::persist::SessionWriter;
+use caudra_config::LinkService;
+use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
+use caudra_link::identity::random_id;
+use caudra_link::{HubPin, Invitation, LinkError, TrustState};
+use caudra_storage::StateDir;
+use caudra_storage::sessions::PermissionMode;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+use jiff::Timestamp;
+use tokio::runtime::{Builder, Runtime};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use super::channels::{HostedSessions, Served};
+use super::command::timestamp;
+use super::controls::{DialTasks, LinkActivity, LinkedControl};
+use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use super::policy::LiveNodePolicy;
+use super::registry::node_id;
+use super::{hello, now_ms};
+use crate::acp_socket::{SOCKET_LIMITS, Sockets};
+use crate::auth::{Auth, Secret};
+use crate::browser::{self, Browsers};
+use crate::devices::Devices;
+use crate::instance::SERVE_DIRECTORY;
+#[cfg(unix)]
+use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
+use crate::node::{LocalNode, NODES_PREFIX, Node, NodeState};
+use crate::projects::Changing;
+use crate::roots::Roots;
+use crate::take_over::TakeOvers;
+use crate::terminal::Terminals;
+use crate::{
+    AcpConnector, Projects, ServeError, StatusFeed, StopSignals, finish_worktree_changes,
+    hear_stop_requests, print_line, sessions_stopped, stop_runtime, stop_sessions,
+};
+
+/// The line a started node prints before the hubs it links to. Scripts
+/// wait for it.
+pub const NODE_READY_LINE: &str = "Caudra node ready";
+pub const NO_PAIRED_HUB_LINE: &str = "No hub is paired with this machine. On the hub, run caudra serve pair --node, then run the caudra link command it prints here.";
+const THREAD_NAME: &str = "caudra-node";
+const WORKER_THREADS: usize = 2;
+const LINKING_LINE: &str = "Linking to";
+const ROOTS_LINE: &str = "Hubs reach sessions, files, and terminals under";
+const REVOKED_LINE: &str = "revoked this machine, so caudra node no longer dials it";
+const REMOVED_LINE: &str = "was removed with caudra link remove, so its link closed";
+const PAIRED: &str = "paired";
+const PENDING: &str = "pending";
+const REVOKED: &str = "revoked";
+const EXPIRED: &str = "expired";
+#[cfg(not(unix))]
+const HOST_NAME_VAR: &str = "COMPUTERNAME";
+
+#[derive(Debug, thiserror::Error)]
+pub enum NodeError {
+    #[error("this machine's link storage refused: {0}")]
+    Storage(LinkError),
+    #[error(transparent)]
+    Link(LinkError),
+    #[error("{NO_PAIRED_HUB_LINE}")]
+    NoHubs,
+    #[error(
+        "no hub named {0} is paired with this machine. caudra link list shows the ones that are"
+    )]
+    NoSuchHub(String),
+    #[error("more than one hub is labelled {0}. Name one by the id caudra link list shows")]
+    AmbiguousHub(String),
+    #[error(
+        "hub {0} revoked this machine. Run caudra link remove {0}, then pair again with a new invitation"
+    )]
+    RevokedHub(String),
+    #[error(transparent)]
+    Serve(#[from] ServeError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl From<LinkError> for NodeError {
+    fn from(error: LinkError) -> Self {
+        if error.is_storage_refusal() {
+            Self::Storage(error)
+        } else {
+            Self::Link(error)
+        }
+    }
+}
+
+impl NodeError {
+    /// Whether [`HeadlessNode::wait`] stopped with sessions that may still
+    /// run, as a server's stop can.
+    pub fn sessions_may_run(&self) -> bool {
+        matches!(self, Self::Serve(_))
+    }
+}
+
+/// Pairs this machine with the hub the invitation `url` names, labelled
+/// `label` or else by its address, and answers what `caudra link` prints.
+pub fn pair_hub(store: &LinkStore, url: &str, label: Option<&str>) -> Result<String, NodeError> {
+    let pin = pair_pin(store, url, label)?;
+    Ok(format!(
+        "Paired with hub {} ({}). Run caudra node to serve it.",
+        pin.label, pin.id
+    ))
+}
+
+pub(super) fn pair_pin(
+    store: &LinkStore,
+    url: &str,
+    label: Option<&str>,
+) -> Result<HubPin, NodeError> {
+    let invitation = Invitation::parse(url)?;
+    if let Some(pin) = store.pin(&invitation.hub.to_string())?
+        && pin.revoked_at.is_some()
+    {
+        return Err(NodeError::RevokedHub(pin.label));
+    }
+    let label = label.map_or_else(|| address(invitation.dial_address()), str::to_owned);
+    Ok(Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(dial::pair(store, &invitation, &label))?)
+}
+
+/// What `caudra link list` prints: the id, label, and address of each hub
+/// this machine paired with.
+pub fn hub_lines(store: &LinkStore) -> Result<String, NodeError> {
+    lines(store.pins()?, |pin| {
+        format!("{}  {}  {}", pin.id, pin.label, pin.url)
+    })
+}
+
+/// What `caudra link status` prints for hub `name`, or for every hub: its
+/// label and whether this machine still links to it.
+pub fn hub_status(store: &LinkStore, name: Option<&str>) -> Result<String, NodeError> {
+    let pins = store.pins()?;
+    let pins = match name {
+        Some(name) => vec![named(&pins, name)?.clone()],
+        None => pins,
+    };
+    let now = now_ms();
+    lines(pins, |pin| {
+        format!("{}  {}", pin.label, trust_state(pin, now))
+    })
+}
+
+/// Forgets hub `name` here, so `caudra node` closes its link to it and never
+/// dials it again, and a new invitation pairs it again. Answers what `caudra
+/// link remove` prints.
+pub fn remove_hub(store: &LinkStore, name: &str) -> Result<String, NodeError> {
+    let pin = named(&store.pins()?, name)?.clone();
+    if !store.remove(&pin.id)? {
+        return Err(NodeError::NoSuchHub(name.to_owned()));
+    }
+    Ok(format!(
+        "Removed hub {} ({}). caudra node no longer links to it, and a new invitation pairs it again.",
+        pin.label, pin.id
+    ))
+}
+
+fn lines(pins: Vec<HubPin>, line: impl Fn(&HubPin) -> String) -> Result<String, NodeError> {
+    if pins.is_empty() {
+        return Ok(NO_PAIRED_HUB_LINE.to_owned());
+    }
+    Ok(pins.iter().map(line).collect::<Vec<_>>().join("\n"))
+}
+
+/// The pin `name` names, by id or else by its one label.
+fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, NodeError> {
+    if let Some(pin) = pins.iter().find(|pin| pin.id == name) {
+        return Ok(pin);
+    }
+    let mut labelled = pins.iter().filter(|pin| pin.label == name);
+    match (labelled.next(), labelled.next()) {
+        (Some(pin), None) => Ok(pin),
+        (Some(_), Some(_)) => Err(NodeError::AmbiguousHub(name.to_owned())),
+        (None, _) => Err(NodeError::NoSuchHub(name.to_owned())),
+    }
+}
+
+fn trust_state(pin: &HubPin, now: u64) -> String {
+    match (pin.revoked_at, pin.expires_at, &pin.state) {
+        (Some(revoked), _, _) => format!("{REVOKED} {}", timestamp(revoked)),
+        (None, Some(expiry), _) if expiry <= now => format!("{EXPIRED} {}", timestamp(expiry)),
+        (None, _, TrustState::Pending) => PENDING.to_owned(),
+        (None, _, TrustState::Active) => format!("{PAIRED} {}", timestamp(pin.created_at)),
+    }
+}
+
+/// How a pin is labelled when pairing names no label: the host and port it
+/// dials.
+fn address(url: &Url) -> String {
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        _ => url.to_string(),
+    }
+}
+
+/// What a node lets the hubs it links to do.
+#[derive(Clone, Debug)]
+pub struct NodePolicy {
+    /// Where a hub's sessions, files, searches, terminals, and browser file
+    /// URLs must stay.
+    pub roots: Arc<Roots>,
+    pub allow_new_sessions: bool,
+    pub max_permission_mode: PermissionMode,
+    pub services: BTreeSet<LinkService>,
+}
+
+/// The sessions, services, policy, and hub selection of a linked process.
+pub struct NodeParts {
+    pub state_dir: StateDir,
+    pub acp: Arc<dyn AcpConnector>,
+    pub projects: Projects,
+    pub status: StatusFeed,
+    pub policy: LiveNodePolicy,
+    /// The paired hubs to link to, by id or label; every one not revoked
+    /// when empty.
+    pub hubs: Vec<String>,
+    /// Links to the server of this state on this machine too.
+    pub auto_local: bool,
+    /// What the node calls itself to a hub that has no name for it yet,
+    /// else this machine's host name.
+    pub label: Option<NodeLabel>,
+}
+
+/// A process serving its host to hubs on a runtime of its own. Disconnecting
+/// it closes remote services but leaves the host's sessions running.
+pub struct LinkedProcess {
+    runtime: Runtime,
+    stop: CancellationToken,
+    control: LinkedControl,
+    roots: Arc<Roots>,
+    acp: Arc<dyn AcpConnector>,
+    terminals: Arc<Terminals>,
+    changing: Arc<Changing>,
+    browsers: Arc<Browsers>,
+    policy: LiveNodePolicy,
+}
+
+impl LinkedProcess {
+    /// Serves a TUI's adopted host without taking ownership of its sessions
+    /// or process signals. Having no selected hubs is allowed.
+    pub fn tui(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
+        Self::start(store, parts, ProcessKind::Tui)
+    }
+
+    fn start(store: LinkStore, parts: NodeParts, kind: ProcessKind) -> Result<Self, NodeError> {
+        let NodeParts {
+            state_dir,
+            acp,
+            projects,
+            status,
+            policy,
+            hubs,
+            auto_local,
+            label,
+        } = parts;
+        let selected = hubs;
+        let hubs = chosen(&store, &selected, auto_local, &state_dir)?;
+        if hubs.is_empty() && kind == ProcessKind::Headless {
+            return Err(NodeError::NoHubs);
+        }
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(WORKER_THREADS)
+            .thread_name(THREAD_NAME)
+            .enable_all()
+            .build()?;
+        let stop = CancellationToken::new();
+        let roots = Arc::new(Roots::live(policy.clone()));
+        let projects = projects.within(Arc::clone(&roots));
+        let (terminals, changing, browsers) = (
+            projects.terminals(),
+            projects.changing(),
+            projects.browsers(),
+        );
+        if kind == ProcessKind::Headless {
+            let _context = runtime.enter();
+            let signals = StopSignals::register()?;
+            runtime.spawn(hear_stop_requests(
+                signals,
+                stop.clone(),
+                Arc::clone(&changing),
+            ));
+        }
+        runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
+        browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
+        let devices = Devices::load(
+            &state_dir.persistent_path().join(SERVE_DIRECTORY),
+            stop.clone(),
+            Timestamp::now(),
+        )?;
+        let identity = store.identity().public().clone();
+        let node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
+            auth: Arc::new(Auth::new(Secret::generate()?, devices)),
+            stop: stop.clone(),
+            sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
+            host: Arc::clone(&acp),
+            terminals: Arc::clone(&terminals),
+            state_dir: state_dir.clone(),
+            take_overs: TakeOvers::new(status.terminals()),
+            projects,
+            prefix: format!("{NODES_PREFIX}{}", node_id(&identity)),
+            policy: Some(policy.clone()),
+        }));
+        let sessions = Arc::new(HostedSessions {
+            host: Arc::clone(&acp),
+            feed: status,
+        });
+        let holder = Holder {
+            instance: random_id()?,
+            kind: kind.clone(),
+        };
+        let dialer = Arc::new(Dialer {
+            hello: Hello {
+                label: label.or_else(host_label),
+                policy: policy.snapshot().wire(),
+                ..hello(&identity, holder.instance.clone(), kind)
+            },
+            store: Arc::new(store),
+            policy: policy.clone(),
+            activity: LinkActivity::default(),
+            served: Box::new(move || Served {
+                node: Arc::clone(&node),
+                sessions: Arc::clone(&sessions) as _,
+                holder: holder.clone(),
+            }),
+            stop: stop.clone(),
+        });
+        let control = LinkedControl {
+            dialer,
+            runtime: runtime.handle().clone(),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+            selected,
+            auto_local,
+            state_dir,
+        };
+        control.start(hubs);
+        Ok(Self {
+            runtime,
+            stop,
+            control,
+            roots,
+            acp,
+            terminals,
+            changing,
+            browsers,
+            policy,
+        })
+    }
+
+    pub fn policy(&self) -> LiveNodePolicy {
+        self.policy.clone()
+    }
+
+    pub fn control(&self) -> LinkedControl {
+        self.control.clone()
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), NodeError> {
+        self.control.set_enabled(enabled)
+    }
+
+    pub fn update_policy(&self, policy: NodePolicy, paused: bool) -> Result<(), NodeError> {
+        self.policy.update(policy, paused)?;
+        Ok(())
+    }
+
+    /// Closes every link and remote service without shutting down the host.
+    pub fn disconnect(self) -> Result<(), NodeError> {
+        self.stop.cancel();
+        let links = self.control.take_tasks();
+        let refused = self.runtime.block_on(async move {
+            let mut refused = Ok(());
+            for (hub, linking) in links {
+                match linking.await {
+                    Ok(Err(error)) => refused = Err(error),
+                    Err(error) => tracing::error!(%hub, %error, "the dial to a hub panicked"),
+                    Ok(Ok(_)) => {}
+                }
+            }
+            refused
+        });
+        self.runtime.block_on(self.browsers.stop_all());
+        self.finish()?;
+        Ok(refused?)
+    }
+
+    fn finish(self) -> Result<(), ServeError> {
+        self.terminals.close_every();
+        match finish_worktree_changes(&self.changing) {
+            Ok(()) => stop_runtime(self.runtime),
+            Err(unfinished) => {
+                self.runtime.shutdown_background();
+                Err(unfinished)
+            }
+        }
+    }
+}
+
+/// A headless process that owns its sessions and stops them when its links end.
+pub struct HeadlessNode(LinkedProcess);
+
+impl HeadlessNode {
+    /// Dials the selected hubs and serves them within `parts.policy`. Fails
+    /// before dialing if a named hub is unknown or revoked, or none is selected.
+    pub fn start(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
+        LinkedProcess::start(store, parts, ProcessKind::Headless).map(Self)
+    }
+
+    /// What a started node prints: [`NODE_READY_LINE`], each hub it links
+    /// to, and where those hubs may reach.
+    pub fn ready_lines(&self) -> String {
+        let mut lines = vec![NODE_READY_LINE.to_owned()];
+        lines.extend(
+            self.0
+                .control
+                .hubs()
+                .iter()
+                .map(|hub| format!("{LINKING_LINE} {hub}")),
+        );
+        let roots: Vec<String> = self
+            .0
+            .roots
+            .paths()
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
+        lines.push(format!("{ROOTS_LINE} {}", roots.join(", ")));
+        lines.join("\n")
+    }
+
+    /// Blocks until a stop is requested, every hub it paired with revoked
+    /// it or was removed, or its link storage refused, then stops its
+    /// sessions, terminals, and browsers.
+    pub fn wait(self) -> Result<(), NodeError> {
+        let process = self.0;
+        let links = process.control.take_tasks();
+        let refused = process.runtime.block_on(ended(links, process.stop.clone()));
+        process.runtime.block_on(process.browsers.stop_all());
+        let writer = SessionWriter::running(&process.control.state_dir);
+        let sessions = stop_sessions(Arc::clone(&process.acp));
+        let runtime_stopped = process.finish();
+        let stopped =
+            sessions_stopped(sessions, SOCKET_LIMITS.stop_deadline, writer).and(runtime_stopped);
+        match (refused, stopped) {
+            (Err(refusal), Ok(())) => Err(refusal.into()),
+            (Err(refusal), Err(unclean)) => {
+                tracing::error!(%refusal, "the link storage refused, and the stop was unclean");
+                Err(unclean.into())
+            }
+            (Ok(()), stopped) => Ok(stopped?),
+        }
+    }
+
+    /// Requests the stop [`Self::wait`] waits for.
+    pub fn stopper(&self) -> CancellationToken {
+        self.0.stop.clone()
+    }
+}
+
+/// The hubs a node links to: those `names` name, or every one not revoked,
+/// and with `auto_local` the server of `state_dir` on this machine.
+pub(super) fn chosen(
+    store: &LinkStore,
+    names: &[String],
+    auto_local: bool,
+    state_dir: &StateDir,
+) -> Result<Vec<Hub>, NodeError> {
+    let pins = store.pins()?;
+    let now = now_ms();
+    let paired: BTreeMap<String, String> = if names.is_empty() {
+        pins.iter()
+            .filter(|pin| pin.authorize(now).is_ok())
+            .map(|pin| (pin.id.clone(), pin.label.clone()))
+            .collect()
+    } else {
+        names
+            .iter()
+            .map(|name| {
+                let pin = named(&pins, name)?;
+                if pin.authorize(now).is_err() {
+                    return Err(NodeError::RevokedHub(pin.label.clone()));
+                }
+                Ok((pin.id.clone(), pin.label.clone()))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    let mut hubs: Vec<Hub> = paired
+        .into_iter()
+        .map(|(id, label)| Hub::Paired { id, label })
+        .collect();
+    #[cfg(unix)]
+    if auto_local {
+        hubs.push(Hub::Local(
+            state_dir
+                .persistent_path()
+                .join(SOCKET_DIRECTORY)
+                .join(SOCKET_FILE),
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = (auto_local, state_dir);
+    Ok(hubs)
+}
+
+/// This machine's host name as a node's name, unless it makes no valid one.
+pub(crate) fn host_label() -> Option<NodeLabel> {
+    #[cfg(unix)]
+    let host = rustix::system::uname().nodename().to_str().ok()?.to_owned();
+    #[cfg(not(unix))]
+    let host = env::var(HOST_NAME_VAR).ok()?;
+    host.parse().ok()
+}
+
+/// Waits for every dial to end, printing how each hub's ended, and stops
+/// the rest once each paired hub's did. A refusal of the link storage stops
+/// them all at once.
+async fn ended(links: DialTasks, stop: CancellationToken) -> Result<(), LinkError> {
+    let mut paired = links
+        .iter()
+        .filter(|(hub, _)| matches!(hub, Hub::Paired { .. }))
+        .count();
+    let mut linking: FuturesUnordered<_> = links
+        .into_iter()
+        .map(|(hub, linking)| async move { (hub, linking.await) })
+        .collect();
+    let mut refused = Ok(());
+    while let Some((hub, end)) = linking.next().await {
+        match end {
+            Ok(Ok(HubEnd::Revoked)) => print_line(format!("{hub} {REVOKED_LINE}")),
+            Ok(Ok(HubEnd::Removed)) => print_line(format!("{hub} {REMOVED_LINE}")),
+            Ok(Ok(HubEnd::Stopped)) => {}
+            Ok(Err(refusal)) => {
+                stop.cancel();
+                refused = Err(refusal);
+            }
+            Err(error) => tracing::error!(%hub, %error, "the dial to a hub panicked"),
+        }
+        if matches!(hub, Hub::Paired { .. }) {
+            paired -= 1;
+            if paired == 0 {
+                stop.cancel();
+            }
+        }
+    }
+    refused
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use caudra_link::{HubPin, HubTrust, NodeIdentity, TrustState};
+    use caudra_storage::StateDir;
+    use test_case::test_case;
+
+    use super::{Hub, LinkStore, NodeError, chosen};
+    use crate::test_server::private_dir;
+
+    const FIRST_HUB: &str = "first";
+    const SECOND_HUB: &str = "second";
+    const REVOKED_HUB: &str = "revoked";
+    const HUB_URL: &str = "http://127.0.0.1:1";
+
+    fn pin(label: &str) -> HubPin {
+        let identity = NodeIdentity::generate().unwrap();
+        HubPin {
+            id: identity.public().fingerprint().to_string(),
+            identity: identity.public().clone(),
+            label: label.to_owned(),
+            url: HUB_URL.to_owned(),
+            state: TrustState::Active,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: (label == REVOKED_HUB).then_some(0),
+        }
+    }
+
+    #[test_case(false, false; "empty_hubs_selects_all_non_revoked_pins")]
+    #[test_case(true, false; "explicit_hub_label_narrows_selection")]
+    #[test_case(true, true; "explicit_hub_id_narrows_selection")]
+    fn startup_selects_only_the_configured_paired_hubs(explicit: bool, by_id: bool) {
+        let temp = private_dir();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let trust = HubTrust::open(temp.path()).unwrap();
+        let first = pin(FIRST_HUB);
+        for pin in [&first, &pin(SECOND_HUB), &pin(REVOKED_HUB)] {
+            trust.save(pin).unwrap();
+        }
+        let store = LinkStore::open(temp.path()).unwrap();
+        let names = if explicit {
+            vec![if by_id { first.id } else { first.label }]
+        } else {
+            Vec::new()
+        };
+
+        let hubs = chosen(&store, &names, false, &state).unwrap();
+
+        let labels: BTreeSet<_> = hubs
+            .into_iter()
+            .map(|hub| match hub {
+                Hub::Paired { label, .. } => label,
+                #[cfg(unix)]
+                Hub::Local(_) => panic!("auto_local is disabled"),
+            })
+            .collect();
+        let expected = if explicit {
+            vec![FIRST_HUB]
+        } else {
+            vec![FIRST_HUB, SECOND_HUB]
+        };
+        assert_eq!(labels, expected.into_iter().map(str::to_owned).collect());
+        assert!(matches!(
+            chosen(&store, &[REVOKED_HUB.to_owned()], false, &state),
+            Err(NodeError::RevokedHub(label)) if label == REVOKED_HUB
+        ));
+    }
+}

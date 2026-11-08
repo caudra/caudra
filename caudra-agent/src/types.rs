@@ -3,11 +3,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::mem;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use caudra_automation::snapshot::AutomationEvent;
 use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
+use caudra_providers::images::ImageCost;
 use caudra_providers::{
     AgentError, AutomationEventOrigin, AutopilotOrigin, Billing, ContentBlock, DocumentSource,
     ImageSource, Message, PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerMessageOrigin, Role,
@@ -18,7 +20,7 @@ use caudra_storage::background::{JobKind, JobOwner, ShellJobMetadata};
 use caudra_storage::cache_warming::{CacheWarmEpisode, HitSamples};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::CaudraId;
-use caudra_storage::media::MediaStore;
+use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::sessions::UnrecordedCall;
 use caudra_storage::token_calibration::StoredCalibration;
 use caudra_storage::tool_ledger::ToolOutcome;
@@ -28,12 +30,12 @@ use caudra_workflow::{
     AgentRosterEntry, LogLine, PhaseRecord, RosterState, RunSnapshot, RunStatus, RunUsage,
 };
 use caudra_workspace::LocalDocumentRef;
-use flume::Sender;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 use strum::Display;
 
+use crate::agent::aside::{AsideEvent, AsideStep};
 use crate::agent::{GoalResult, GoalVerdict};
 use crate::autopilot::{
     AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
@@ -48,10 +50,13 @@ use crate::peers::{
     handle_address, literal,
 };
 use crate::permissions::PermissionRequest;
+use crate::session::{EnvelopeSender, SessionStateChange, WeakEnvelopeSender};
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, ToolFailure};
 
 pub const NO_FILES_FOUND: &str = "No files found";
+pub const IMAGE_NOT_VISIBLE_NOTE: &str =
+    "image pixels are not visible from here; call the view_image tool directly";
 pub const INDEX_TRUNCATED: &str = "[truncated]";
 /// The `run_id` every [`AgentEvent::Workflow`] envelope carries. Workflow runs
 /// outlive agent turns, so they never belong to one. One below the UI's
@@ -61,9 +66,10 @@ pub const BACKGROUND_EVENT_RUN_ID: u64 = u64::MAX - 2;
 /// The `run_id` the memory summarizer's events carry. It works between turns,
 /// so they belong to none.
 pub const MEMORY_EVENT_RUN_ID: u64 = u64::MAX - 3;
-/// The `run_id` of an autopilot event a headless frontend raised itself, such
-/// as an engagement a control started or an interrupt ended. It is no run's.
-pub const AUTOPILOT_EVENT_RUN_ID: u64 = u64::MAX - 4;
+/// The `run_id` of an event a headless frontend raised itself, such as an
+/// autopilot engagement a control started or guidance it sent a task. It is
+/// no run's.
+pub const HOST_EVENT_RUN_ID: u64 = u64::MAX - 4;
 /// The `run_id` continual learning's events carry. It runs between turns, so
 /// they belong to none.
 pub const LEARNING_EVENT_RUN_ID: u64 = u64::MAX - 5;
@@ -423,12 +429,15 @@ pub struct QuestionOption {
 }
 
 /// Who answered a permission prompt or a question.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answerer {
     #[default]
     User,
     Autopilot,
+    Controller {
+        label: String,
+    },
 }
 
 impl Answerer {
@@ -546,13 +555,11 @@ impl QuestionReply {
     }
 }
 
-/// The run has parked on a question. The front end that shows the form answers
-/// through the user-response channel, which the asking tool holds locked for
-/// the duration, so no id is needed to route the reply back. A deferred
-/// question is the exception: nothing is parked, and its answer goes to the
-/// background job named in [`QuestionDelivery::Deferred`].
+/// A form addressed by `request_id`, independently of its tool call or agent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QuestionEvent {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
     pub questions: Vec<AskedQuestion>,
     /// `None` for the agent's own `question` tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -948,7 +955,7 @@ impl SourceCodeGraphRow {
     }
 }
 
-fn is_zero(value: &usize) -> bool {
+pub(crate) fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
@@ -2231,6 +2238,17 @@ pub enum ToolOutput {
     SavedImage {
         path: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media: Option<StoredMedia>,
+        /// The model that drew it and what that cost, absent from saves
+        /// before image models had a class of their own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generated: Option<ImageProvenance>,
+    },
+    HtmlRender {
+        media: StoredMedia,
+        title: Option<String>,
+        bytes: u64,
     },
     /// A workflow run the transcript follows live and restores settled.
     WorkflowRun(Box<WorkflowRunCard>),
@@ -2240,6 +2258,25 @@ pub enum ToolOutput {
     Mcp(McpOutput),
     /// An `code` snippet: its code, every server call it made, and how it ended.
     Code(CodeOutput),
+}
+
+/// Which image model drew a generated image, as `<backend>/<model>`, and
+/// what it cost, for the card's header.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageProvenance {
+    pub model: String,
+    pub cost: ImageCost,
+}
+
+impl ImageProvenance {
+    /// `openai/gpt-image-2.5-flare · $0.04`, or the model alone when the cost
+    /// is unknown.
+    pub fn header(&self) -> String {
+        match self.cost.label() {
+            Some(cost) => format!("{} · {cost}", self.model),
+            None => self.model.clone(),
+        }
+    }
 }
 
 /// How far a search reached before a bound stopped it. Both counts are lower
@@ -2275,6 +2312,19 @@ fn lines_remaining_after(total: usize, start_line: usize, shown: usize) -> usize
 
 /// Lines are what the rest of the annotations count, so a write reports them
 /// too. Sessions written before the line split only carry the byte count.
+fn wrote(byte_count: usize, lines: &[String], path: &str) -> String {
+    format!("wrote {} to {path}", written_size(byte_count, lines))
+}
+
+/// `path` named from `root` when the reader's directory is known, else as
+/// it was written.
+fn named(path: &str, root: Option<&Path>) -> String {
+    root.map_or_else(
+        || path.to_owned(),
+        |root| crate::tools::relative_path(path, root),
+    )
+}
+
 fn written_size(byte_count: usize, lines: &[String]) -> String {
     match (lines.len(), byte_count) {
         (0, 0) => EMPTY_LABEL.to_owned(),
@@ -2284,6 +2334,13 @@ fn written_size(byte_count: usize, lines: &[String]) -> String {
 }
 
 impl ToolOutput {
+    /// What a model reads of an output whose text names a local path, the
+    /// path named from `root`, the session's directory. `None` for every
+    /// output whose text names no path of its own.
+    pub fn rooted_text(&self, root: &Path) -> Option<String> {
+        matches!(self, Self::WriteCode { .. }).then(|| self.as_text_in(root))
+    }
+
     /// How long the call took by its own measure, stored with the output so a restored card keeps
     /// its clock: a command's own time, a `code` run's wall time, or a
     /// background command's time once its job settles. An agent task's card
@@ -2343,6 +2400,10 @@ impl ToolOutput {
             Self::WriteCode {
                 byte_count, lines, ..
             } => Some(written_size(*byte_count, lines)),
+            Self::SavedImage {
+                generated: Some(generated),
+                ..
+            } => Some(generated.header()),
             Self::Diff { before, after, .. } => Some(crate::diff::stat(before, after)),
             Self::Patch { files } => Some(crate::diff::format_stat(
                 files.iter().map(|f| f.additions).sum(),
@@ -2519,7 +2580,8 @@ impl ToolOutput {
         }
     }
 
-    pub fn structured_display_text(&self) -> Option<String> {
+    /// The display text of an output Rust draws, its paths named from `root`.
+    pub fn structured_display_text(&self, root: Option<&Path>) -> Option<String> {
         match self {
             Self::Diff { .. }
             | Self::ReadCode { .. }
@@ -2538,7 +2600,7 @@ impl ToolOutput {
             | Self::WorkflowRun(_)
             | Self::Mcp(_)
             | Self::Code(_)
-            | Self::Tasks(_) => Some(self.as_display_text()),
+            | Self::Tasks(_) => Some(self.display_text(root)),
             _ => None,
         }
     }
@@ -2562,7 +2624,31 @@ impl ToolOutput {
         }
     }
 
+    /// The text a model reads, a written file named by the path it was
+    /// written to.
     pub fn as_text(&self) -> String {
+        self.text(None)
+    }
+
+    /// [`Self::as_text`] with a written file named from `root`, the
+    /// session's directory.
+    pub fn as_text_in(&self, root: &Path) -> String {
+        self.text(Some(root))
+    }
+
+    /// The text a reader sees, a written file named by the path it was
+    /// written to.
+    pub fn as_display_text(&self) -> String {
+        self.display_text(None)
+    }
+
+    /// [`Self::as_display_text`] with a written file named from `root`, the
+    /// session's directory.
+    pub fn as_display_text_in(&self, root: &Path) -> String {
+        self.display_text(Some(root))
+    }
+
+    fn text(&self, root: Option<&Path>) -> String {
         match self {
             Self::Tasks(cards) => {
                 json!(cards.iter().map(TaskCard::model_value).collect::<Vec<_>>()).to_string()
@@ -2582,7 +2668,7 @@ impl ToolOutput {
                 out
             }
             Self::ReadCode { instructions, .. } => {
-                let mut out = self.as_display_text();
+                let mut out = self.display_text(root);
                 if let Some(blocks) = instructions {
                     append_instructions(&mut out, blocks);
                 }
@@ -2590,17 +2676,17 @@ impl ToolOutput {
             }
             Self::Index(IndexOutput::File { instructions, .. })
             | Self::Index(IndexOutput::Directory { instructions, .. }) => {
-                let mut out = self.as_display_text();
+                let mut out = self.display_text(root);
                 if let Some(blocks) = instructions {
                     append_instructions(&mut out, blocks);
                 }
                 out
             }
-            _ => self.as_display_text(),
+            _ => self.display_text(root),
         }
     }
 
-    pub fn as_display_text(&self) -> String {
+    fn display_text(&self, root: Option<&Path>) -> String {
         match self {
             Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => t.text.clone(),
             Self::Mcp(output) => output.display_text(),
@@ -2694,12 +2780,7 @@ impl ToolOutput {
                 before,
                 after,
                 summary,
-            } => crate::diff::unified_text(
-                before,
-                after,
-                summary,
-                &crate::tools::relative_path(path),
-            ),
+            } => crate::diff::unified_text(before, after, summary, &named(path, root)),
             Self::Patch { files } => files
                 .iter()
                 .map(|f| f.patch.as_str())
@@ -2738,10 +2819,7 @@ impl ToolOutput {
                 path,
                 byte_count,
                 lines,
-            } => {
-                let display = crate::tools::relative_path(path);
-                format!("wrote {} to {display}", written_size(*byte_count, lines))
-            }
+            } => wrote(*byte_count, lines, &named(path, root)),
             Self::GrepResult { entries, .. } => {
                 let mut out = String::new();
                 for (i, entry) in entries.iter().enumerate() {
@@ -2766,6 +2844,10 @@ impl ToolOutput {
             Self::Batch { text, .. } | Self::Image { text, .. } | Self::SavedImage { text, .. } => {
                 text.clone()
             }
+            Self::HtmlRender { media, title, .. } => json!({
+                "media": media, "url": crate::tools::native::html_render::url(media), "title": title
+            })
+            .to_string(),
             Self::Instructions { blocks } => {
                 let mut out = String::new();
                 append_instructions(&mut out, blocks);
@@ -2845,6 +2927,18 @@ const UNKNOWN_TOOL: &str = "unknown";
 const MODEL_SUFFIX_SEPARATOR: &str = "\n\n";
 
 impl ToolDoneEvent {
+    /// The result as text a calling plugin can read, `Err` when the call failed.
+    pub fn text_result(&self) -> Result<String, String> {
+        let text = match (&self.model_output, &self.output) {
+            (_, ToolOutput::Image { text, .. }) if !self.is_error => {
+                format!("{text} ({IMAGE_NOT_VISIBLE_NOTE})")
+            }
+            (Some(model_output), _) => model_output.clone(),
+            (None, output) => output.as_text(),
+        };
+        if self.is_error { Err(text) } else { Ok(text) }
+    }
+
     /// Whether the result carries an image or PDF not yet in the media store.
     pub(crate) fn holds_unstored_media(&self) -> bool {
         let image =
@@ -3126,11 +3220,46 @@ pub enum AutopilotEvent {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CompactOutcome {
+    Done,
+    Failed { reason: String },
+    Cancelled,
+}
+
+impl CompactOutcome {
+    pub fn of(result: &Result<(), AgentError>) -> Self {
+        match result {
+            Ok(()) => Self::Done,
+            Err(AgentError::Cancelled) => Self::Cancelled,
+            Err(error) => Self::Failed {
+                reason: error.to_string(),
+            },
+        }
+    }
+}
+
+/// Who steered a task: a user reads as the task's user, the agent that
+/// started it as its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuidanceOrigin {
+    User,
+    Agent,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     UserExchangeAdmitted {
         group_id: CaudraId,
+    },
+    /// The PDFs an admitted user's message carries once the media store holds
+    /// them, the ones it was sent with and the ones its mentions attached.
+    /// Follows its [`AgentEvent::UserExchangeAdmitted`], when it carries any.
+    UserDocumentsStored {
+        group_id: CaudraId,
+        documents: Vec<DocumentSource>,
     },
     TaskAdmitted(TaskCard),
     /// The assistant message the deltas that follow belong to, under the id
@@ -3215,7 +3344,13 @@ pub enum AgentEvent {
     Question(Box<QuestionEvent>),
     /// The form this agent opened will never be answered: the server withdrew
     /// it, or the call that asked ended. A front end closes it.
-    QuestionClosed,
+    QuestionClosed {
+        request_id: String,
+    },
+    QuestionResolved {
+        request_id: String,
+        by: Answerer,
+    },
     GoalEvaluating {
         evaluation: u32,
     },
@@ -3337,6 +3472,7 @@ pub enum AgentEvent {
     },
     QueueItemConsumed {
         id: crate::QueueItemId,
+        message_id: Option<CaudraId>,
         text: String,
         #[serde(skip)]
         images: Vec<ImageSource>,
@@ -3344,15 +3480,31 @@ pub enum AgentEvent {
     QueueBatchConsumed {
         items: Vec<QueueConsumedItem>,
     },
-    /// The agent queued guidance on a running task's steering queue, which a
-    /// task chat shows as waiting until the task consumes it. With
-    /// `interrupt` it is the task's replacement and drops `superseded`.
+    QueueItemRemoved {
+        id: crate::QueueItemId,
+        message_id: Option<CaudraId>,
+    },
+    QueueCompactStarted {
+        id: crate::QueueItemId,
+        message_id: CaudraId,
+    },
+    QueueCompactFinished {
+        id: crate::QueueItemId,
+        message_id: CaudraId,
+        outcome: CompactOutcome,
+    },
+    /// Guidance was queued on a running task's steering queue, which a task
+    /// chat shows as waiting until the task consumes it. With `interrupt` it
+    /// is the task's replacement and drops `superseded`.
     TaskGuidanceQueued {
         task_id: String,
         id: crate::QueueItemId,
         text: String,
         interrupt: bool,
         superseded: Option<crate::QueueItemId>,
+        /// Kept off the structured wire, whose clients parse the event strictly.
+        #[serde(skip_serializing)]
+        origin: GuidanceOrigin,
     },
     QueueDrained,
     Done {
@@ -3361,7 +3513,13 @@ pub enum AgentEvent {
         reason: DoneReason,
     },
     Compacting,
-    CompactionDone,
+    /// The history was swapped for its compaction, which carried it to
+    /// `rewrite_generation`. Every event sent before this one was produced in
+    /// an older generation.
+    CompactionDone {
+        #[serde(skip)]
+        rewrite_generation: u64,
+    },
     /// The project's memory changed outside a turn: the background summarizer
     /// stored a line. An open memory inspector reloads.
     MemoryChanged,
@@ -3406,6 +3564,12 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         thinking: Option<String>,
     },
+    /// A controller changed what every controller of the session shows, sent
+    /// under [`HOST_EVENT_RUN_ID`] once the change is applied.
+    SessionState(Box<SessionStateChange>),
+    /// What the session's automation runtime fired, or asked its frontends to
+    /// show, sent under [`HOST_EVENT_RUN_ID`] so every subscriber gets it.
+    Automation(Box<AutomationEvent>),
     /// The conversation moved to another provider's model, because its own
     /// provider's subscriptions ran low or because it came back. Every later
     /// request of the run goes to `to`.
@@ -3423,8 +3587,17 @@ pub enum AgentEvent {
         by: Option<Answerer>,
     },
     StreamReset,
-    AuthRequired,
+    AuthRequired {
+        request_id: String,
+    },
     AuthRestored,
+    /// A side question's run started, took a step, or ended. It never enters
+    /// the conversation.
+    Aside(Box<AsideEvent>),
+    /// A side question's run as the session's own front ends draw it. It
+    /// never leaves the process, so serializing it fails.
+    #[serde(skip)]
+    AsideStep(AsideStep),
     /// A stall is being answered. The counts let one row report the budget
     /// draining instead of the same line arriving once per attempt.
     Nudge {
@@ -3509,15 +3682,22 @@ impl From<AutopilotEvent> for AgentEvent {
     }
 }
 
+impl From<SessionStateChange> for AgentEvent {
+    fn from(change: SessionStateChange) -> Self {
+        Self::SessionState(Box::new(change))
+    }
+}
+
 impl From<DecisionNote> for AgentEvent {
     fn from(note: DecisionNote) -> Self {
         Self::Decision(Box::new(note))
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct QueueConsumedItem {
     pub id: crate::QueueItemId,
+    pub message_id: Option<CaudraId>,
     pub text: String,
     #[serde(skip)]
     pub images: Vec<ImageSource>,
@@ -3526,9 +3706,10 @@ pub struct QueueConsumedItem {
 /// Append-only buffer for streaming tool output to the UI. Writers append
 /// under a Mutex, readers get a cheap Arc clone via `read_if_dirty()`.
 pub struct SharedBuf {
-    committed: Mutex<Arc<Vec<SnapshotLine>>>,
+    id: u64,
+    committed: Mutex<BufferState>,
     dirty: AtomicBool,
-    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    observers: Mutex<Vec<(ObserverId, Observer)>>,
     /// Opaque click handler owned by the Lua layer. It lives on the buffer
     /// itself, not on any one handle, so every handle wrapping this buf,
     /// even a foreign wrapper in another task, reaches the same handler.
@@ -3539,9 +3720,10 @@ pub struct SharedBuf {
 impl SharedBuf {
     pub fn new() -> Self {
         Self {
-            committed: Mutex::new(Arc::new(Vec::new())),
+            id: NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed),
+            committed: Mutex::new(BufferState::default()),
             dirty: AtomicBool::new(false),
-            on_change: Mutex::new(None),
+            observers: Mutex::new(Vec::new()),
             click: Mutex::new(None),
             notifying: AtomicBool::new(false),
         }
@@ -3559,38 +3741,68 @@ impl SharedBuf {
         *self.click.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Fires synchronously after every `append`/`set_lines`, on the
-    /// mutating thread. The callback must not mutate this buffer; recursive
-    /// notifications are silently dropped. One slot only: a second call
-    /// replaces the previous watcher.
+    /// The buffer's id, unique in this process, which a remote front end
+    /// addresses it by.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Adds a watcher that fires synchronously after every
+    /// `append`/`set_lines`, on the mutating thread, beside every other
+    /// watcher. A watcher must not mutate this buffer; recursive
+    /// notifications are silently dropped. It keeps everything it captured
+    /// alive until [`Self::unobserve`] removes it.
+    pub fn observe(&self, f: impl Fn() + Send + Sync + 'static) -> ObserverId {
+        let id = ObserverId(NEXT_OBSERVER_ID.fetch_add(1, Ordering::Relaxed));
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Arc::new(f)));
+        id
+    }
+
+    /// The Lua `change` slot: one watcher among the observers, which a
+    /// second call replaces.
     pub fn set_on_change(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+        let mut observers = self.observers.lock().unwrap_or_else(|e| e.into_inner());
+        observers.retain(|(observer, _)| *observer != ObserverId::ON_CHANGE);
+        observers.push((ObserverId::ON_CHANGE, Arc::new(f)));
     }
 
     /// A watcher keeps everything it captured alive for as long as it is
     /// installed, so owners must clear it once the watching task retires.
     pub fn clear_on_change(&self) {
-        *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.unobserve(ObserverId::ON_CHANGE);
+    }
+
+    pub fn unobserve(&self, id: ObserverId) {
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(observer, _)| *observer != id);
     }
 
     fn notify_change(&self) {
         if self.notifying.swap(true, Ordering::AcqRel) {
             return;
         }
-        let cb = self
-            .on_change
+        let observers: Vec<Observer> = self
+            .observers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = cb {
-            cb();
+            .iter()
+            .map(|(_, observer)| Arc::clone(observer))
+            .collect();
+        for observer in observers {
+            observer();
         }
         self.notifying.store(false, Ordering::Release);
     }
 
     pub fn append(&self, line: SnapshotLine) {
         let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::make_mut(&mut guard).push(line);
+        Arc::make_mut(&mut guard.lines).push(line);
+        guard.revision += 1;
         drop(guard);
         self.dirty.store(true, Ordering::Release);
         self.notify_change();
@@ -3598,7 +3810,9 @@ impl SharedBuf {
 
     pub fn set_lines(&self, lines: Vec<SnapshotLine>) {
         let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Arc::new(lines);
+        guard.lines = Arc::new(lines);
+        guard.revision += 1;
+        guard.replacements += 1;
         drop(guard);
         self.dirty.store(true, Ordering::Release);
         self.notify_change();
@@ -3608,6 +3822,7 @@ impl SharedBuf {
         self.committed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .lines
             .len()
     }
 
@@ -3617,15 +3832,23 @@ impl SharedBuf {
 
     pub fn read(&self) -> Arc<Vec<SnapshotLine>> {
         let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(&guard)
+        Arc::clone(&guard.lines)
+    }
+
+    /// The lines with the revision they stand at, read together. Leaves the
+    /// dirty flag alone, like [`Self::take`].
+    pub fn state(&self) -> BufferState {
+        self.committed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn read_if_dirty(&self) -> Option<Arc<Vec<SnapshotLine>>> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Some(Arc::clone(&guard))
+        Some(self.read())
     }
 
     /// A copy for a tool reply. Leaves the dirty flag alone: only the UI
@@ -3633,10 +3856,32 @@ impl SharedBuf {
     /// events are stale), which would strand the last repaint a tool made
     /// on its way out. Re-reading the same lines once costs nothing.
     pub fn take(&self) -> BufferSnapshot {
-        let guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        BufferSnapshot::from_arc(Arc::clone(&guard))
+        BufferSnapshot::from_arc(self.read())
     }
 }
+
+/// A [`SharedBuf`]'s lines and how far it has moved: `revision` counts every
+/// change, `replacements` the ones that replaced the lines rather than
+/// appending to them.
+#[derive(Debug, Clone, Default)]
+pub struct BufferState {
+    pub lines: Arc<Vec<SnapshotLine>>,
+    pub revision: u64,
+    pub replacements: u64,
+}
+
+/// One watcher of a [`SharedBuf`], for [`SharedBuf::unobserve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObserverId(u64);
+
+impl ObserverId {
+    const ON_CHANGE: Self = Self(0);
+}
+
+type Observer = Arc<dyn Fn() + Send + Sync>;
+
+static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Default for SharedBuf {
     fn default() -> Self {
@@ -3735,7 +3980,7 @@ pub struct InlineStyle {
     pub reversed: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TurnCompleteEvent {
     pub message: Message,
     pub usage: TokenUsage,
@@ -4179,8 +4424,6 @@ pub struct SubagentInfo {
     #[serde(rename = "parent_fast", skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
     #[serde(skip)]
-    pub answer_tx: Option<flume::Sender<String>>,
-    #[serde(skip)]
     pub steer_tx: Option<crate::SteeringQueue>,
     /// Lets the owner move the running task to another model or level, or
     /// cut its backoff short.
@@ -4204,7 +4447,7 @@ pub struct WorkflowProvenance {
 
 #[derive(Debug, Clone)]
 pub struct EventSender {
-    tx: Sender<Envelope>,
+    tx: EnvelopeSender,
     run_id: u64,
     workflow: Option<WorkflowProvenance>,
     task: Option<Arc<TaskProvenance>>,
@@ -4218,9 +4461,9 @@ pub struct TaskProvenance {
 }
 
 impl EventSender {
-    pub fn new(tx: Sender<Envelope>, run_id: u64) -> Self {
+    pub fn new(tx: impl Into<EnvelopeSender>, run_id: u64) -> Self {
         Self {
-            tx,
+            tx: tx.into(),
             run_id,
             workflow: None,
             task: None,
@@ -4244,9 +4487,9 @@ impl EventSender {
     }
 
     /// The same run and provenance on another channel.
-    pub fn rebind(&self, tx: Sender<Envelope>) -> Self {
+    pub fn rebind(&self, tx: impl Into<EnvelopeSender>) -> Self {
         Self {
-            tx,
+            tx: tx.into(),
             run_id: self.run_id,
             workflow: self.workflow.clone(),
             task: self.task.clone(),
@@ -4284,7 +4527,7 @@ impl EventSender {
         self.workflow.as_ref()
     }
 
-    pub fn raw_tx(&self) -> &Sender<Envelope> {
+    pub fn raw_tx(&self) -> &EnvelopeSender {
         &self.tx
     }
 
@@ -4297,9 +4540,40 @@ impl EventSender {
             task: self.task.clone(),
         }
     }
+
+    /// The same run and provenance, without keeping the channel open.
+    pub fn downgrade(&self) -> WeakEventSender {
+        WeakEventSender {
+            tx: self.tx.downgrade(),
+            run_id: self.run_id,
+            workflow: self.workflow.clone(),
+            task: self.task.clone(),
+        }
+    }
 }
 
-#[derive(Debug, Serialize)]
+/// An [`EventSender`] whose channel closes once every [`EventSender`] on it
+/// is gone, whatever this one still has to say.
+pub struct WeakEventSender {
+    tx: WeakEnvelopeSender,
+    run_id: u64,
+    workflow: Option<WorkflowProvenance>,
+    task: Option<Arc<TaskProvenance>>,
+}
+
+impl WeakEventSender {
+    /// `None` once the channel closed.
+    pub fn upgrade(self) -> Option<EventSender> {
+        Some(EventSender {
+            tx: self.tx.upgrade()?,
+            run_id: self.run_id,
+            workflow: self.workflow,
+            task: self.task,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Envelope {
     #[serde(flatten)]
     pub event: AgentEvent,
@@ -4321,6 +4595,7 @@ mod tests {
     use caudra_storage::id::SessionRef;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_workspace::PlanRef;
+    use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -5162,7 +5437,7 @@ mod tests {
             output.annotation(TokenScale::UNIT)
         );
         assert_eq!(
-            restored.structured_display_text(),
+            restored.structured_display_text(None),
             Some(output.as_display_text())
         );
     }
@@ -5283,7 +5558,7 @@ mod tests {
     #[test]
     fn a_skill_displays_its_body_as_written() {
         assert_eq!(
-            skill().structured_display_text(),
+            skill().structured_display_text(None),
             Some(format!("{SKILL_LOCATION}\n{SKILL_BODY}"))
         );
     }
@@ -5544,7 +5819,7 @@ mod tests {
     #[test_case(ToolOutput::Markdown, "webfetch", token_label(estimate_tokens(WEB_RESULT)) ; "a_fetched_page_counts_tokens")]
     #[test_case(ToolOutput::Plain, "webfetch", token_label(estimate_tokens(WEB_RESULT)) ; "a_page_fetched_as_text_counts_tokens")]
     #[test_case(ToolOutput::Markdown, "websearch", token_label(estimate_tokens(WEB_RESULT)) ; "search_results_count_tokens")]
-    #[test_case(ToolOutput::Plain, "code", format!("4 lines{CARD_ANNOTATION_SEPARATOR}{}", token_label(estimate_tokens(WEB_RESULT))) ; "a_python_result_counts_lines")]
+    #[test_case(ToolOutput::Plain, "code", format!("4 lines{CARD_ANNOTATION_SEPARATOR}{}", token_label(estimate_tokens(WEB_RESULT))) ; "a_code_result_counts_lines")]
     fn a_text_result_is_sized_by_its_kind(
         variant: fn(TextOutput) -> ToolOutput,
         kind: &str,
@@ -5580,9 +5855,40 @@ mod tests {
         assert_eq!(DoneReason::from(stop), DoneReason::EndTurn);
     }
 
+    fn counting_observer(buf: &SharedBuf) -> (ObserverId, Arc<AtomicUsize>) {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fired);
+        let id = buf.observe(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        (id, fired)
+    }
+
+    #[test]
+    fn every_observer_sees_every_change() {
+        let buf = SharedBuf::new();
+        let (_, first) = counting_observer(&buf);
+        let (_, second) = counting_observer(&buf);
+        buf.append(SnapshotLine { spans: vec![] });
+        buf.set_lines(Vec::new());
+        assert_eq!(first.load(Ordering::SeqCst), 2);
+        assert_eq!(second.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn unobserve_stops_only_that_observer() {
+        let buf = SharedBuf::new();
+        let (stopped, removed) = counting_observer(&buf);
+        let (_, kept) = counting_observer(&buf);
+        buf.append(SnapshotLine { spans: vec![] });
+        buf.unobserve(stopped);
+        buf.append(SnapshotLine { spans: vec![] });
+        assert_eq!(removed.load(Ordering::SeqCst), 1);
+        assert_eq!(kept.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn clear_on_change_stops_notifications() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let buf = SharedBuf::new();
         let fired = Arc::new(AtomicUsize::new(0));
         let f = Arc::clone(&fired);
@@ -5594,6 +5900,33 @@ mod tests {
         buf.clear_on_change();
         buf.append(SnapshotLine { spans: vec![] });
         assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn set_on_change_replaces_only_the_change_slot() {
+        let buf = SharedBuf::new();
+        let (_, observer) = counting_observer(&buf);
+        let replaced = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&replaced);
+        buf.set_on_change(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        buf.set_on_change(|| {});
+        buf.append(SnapshotLine { spans: vec![] });
+        assert_eq!(replaced.load(Ordering::SeqCst), 0);
+        assert_eq!(observer.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_buffer_counts_its_changes_and_replacements() {
+        let buf = SharedBuf::new();
+        buf.append(SnapshotLine { spans: vec![] });
+        buf.append(SnapshotLine { spans: vec![] });
+        buf.set_lines(Vec::new());
+        let state = buf.state();
+        assert_eq!((state.revision, state.replacements), (3, 1));
+        assert!(state.lines.is_empty());
+        assert_ne!(buf.id(), SharedBuf::new().id());
     }
 
     #[test]
@@ -5644,6 +5977,20 @@ mod tests {
         assert!(display.contains("- old"));
         assert!(display.contains("+ new"));
         assert_eq!(output.as_text(), "Updated value");
+    }
+
+    const SESSION_ROOT: &str = "/elsewhere/project";
+    const WRITTEN_FILE: &str = "/elsewhere/project/src/main.rs";
+
+    #[test_case(ToolOutput::WriteCode { path: WRITTEN_FILE.into(), byte_count: 5, lines: vec!["keep".into()] }, "wrote 1 line to src/main.rs" ; "write")]
+    #[test_case(ToolOutput::Diff { path: WRITTEN_FILE.into(), before: "old\n".into(), after: "new\n".into(), summary: String::new() }, "--- src/main.rs" ; "diff")]
+    fn a_written_file_is_named_from_the_session_directory(output: ToolOutput, expected: &str) {
+        assert!(
+            output
+                .as_display_text_in(Path::new(SESSION_ROOT))
+                .contains(expected)
+        );
+        assert!(output.as_display_text().contains(WRITTEN_FILE));
     }
 
     #[test]
@@ -6244,8 +6591,10 @@ mod tests {
 
     fn saved_image() -> ToolOutput {
         ToolOutput::SavedImage {
+            media: None,
             path: SAVED_IMAGE_PATH.into(),
             text: SAVED_IMAGE_TEXT.into(),
+            generated: None,
         }
     }
 
@@ -6254,11 +6603,49 @@ mod tests {
         let stored = serde_json::to_string(&saved_image()).unwrap();
         let restored: ToolOutput = serde_json::from_str(&stored).unwrap();
 
-        let ToolOutput::SavedImage { path, text } = restored else {
+        let ToolOutput::SavedImage { path, text, .. } = restored else {
             panic!("expected a saved image, got {restored:?}");
         };
         assert_eq!(path, SAVED_IMAGE_PATH);
         assert_eq!(text, SAVED_IMAGE_TEXT);
+    }
+
+    const IMAGE_MODEL: &str = "openai/gpt-image-2.5-flare";
+
+    #[test_case(ImageCost::Reported(0.04), "openai/gpt-image-2.5-flare · $0.04"; "reported")]
+    #[test_case(ImageCost::Estimated(0.04), "openai/gpt-image-2.5-flare · ≈$0.04"; "estimated")]
+    #[test_case(ImageCost::Subscription, "openai/gpt-image-2.5-flare · plan"; "plan")]
+    #[test_case(ImageCost::Unpriced, IMAGE_MODEL; "unpriced")]
+    fn a_generated_image_is_annotated_with_its_model_and_cost(cost: ImageCost, expected: &str) {
+        let output = ToolOutput::SavedImage {
+            media: None,
+            path: SAVED_IMAGE_PATH.into(),
+            text: SAVED_IMAGE_TEXT.into(),
+            generated: Some(ImageProvenance {
+                model: IMAGE_MODEL.into(),
+                cost,
+            }),
+        };
+        let restored: ToolOutput =
+            serde_json::from_str(&serde_json::to_string(&output).unwrap()).unwrap();
+        assert_eq!(
+            restored.annotation(TokenScale::default()).as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_save_from_before_image_models_loads_without_provenance() {
+        let stored =
+            json!({ "SavedImage": { "path": SAVED_IMAGE_PATH, "text": SAVED_IMAGE_TEXT } });
+        let restored: ToolOutput = serde_json::from_value(stored).unwrap();
+        assert!(matches!(
+            restored,
+            ToolOutput::SavedImage {
+                generated: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -6605,7 +6992,7 @@ mod tests {
         Some((RETRYING_LABEL, None))
         ; "retrying"
     )]
-    #[test_case(AgentEvent::CompactionDone, None ; "unrelated_event_leaves_it_unchanged")]
+    #[test_case(AgentEvent::CompactionDone { rewrite_generation: 1 }, None ; "unrelated_event_leaves_it_unchanged")]
     #[test_case(AgentEvent::Nudge { attempt: 1, limit: 3 }, None ; "nudge_leaves_it_unchanged")]
     fn activity_reads_the_childs_own_events(
         event: AgentEvent,
@@ -6772,8 +7159,14 @@ mod tests {
     fn a_workflow_sender_stamps_every_event_it_sends() {
         let (sender, rx) = workflow_sender();
 
-        sender.send(AgentEvent::AuthRequired).unwrap();
-        sender.try_send(AgentEvent::AuthRequired);
+        sender
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
+            .unwrap();
+        sender.try_send(AgentEvent::AuthRequired {
+            request_id: String::new(),
+        });
 
         let stamped: Vec<Envelope> = rx.drain().collect();
         assert_eq!(stamped.len(), 2);
@@ -6794,7 +7187,9 @@ mod tests {
 
         sender
             .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired,
+                event: AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                },
                 subagent: None,
                 run_id: 1,
                 workflow: None,
@@ -6803,7 +7198,9 @@ mod tests {
             .unwrap();
         sender
             .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired,
+                event: AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                },
                 subagent: None,
                 run_id: 1,
                 workflow: Some(foreign.clone()),
@@ -6821,7 +7218,12 @@ mod tests {
         let (sender, _rx) = workflow_sender();
         let (tx, rx) = flume::unbounded();
 
-        sender.rebind(tx).send(AgentEvent::AuthRequired).unwrap();
+        sender
+            .rebind(tx)
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
+            .unwrap();
 
         let envelope = rx.try_recv().unwrap();
         assert_eq!(envelope.run_id, sender.run_id());
@@ -6831,7 +7233,11 @@ mod tests {
     #[test]
     fn provenance_serializes_flattened_under_workflow_keys() {
         let (sender, rx) = workflow_sender();
-        sender.send(AgentEvent::AuthRequired).unwrap();
+        sender
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
+            .unwrap();
 
         let json = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
 
@@ -6846,7 +7252,9 @@ mod tests {
     fn an_envelope_without_provenance_serializes_without_workflow_keys() {
         let (tx, rx) = flume::unbounded();
         EventSender::new(tx, 1)
-            .send(AgentEvent::AuthRequired)
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
             .unwrap();
 
         let json = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
@@ -6871,7 +7279,11 @@ mod tests {
         let sender = EventSender::new(tx, 1).with_task(origin.clone());
         let (tx, rx) = flume::unbounded();
         let rebound = sender.rebind(tx);
-        rebound.send(AgentEvent::AuthRequired).unwrap();
+        rebound
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
+            .unwrap();
         let envelope = rx.recv().unwrap();
         assert_eq!(envelope.task.as_deref(), Some(&origin));
         assert_eq!(envelope.run_id, BACKGROUND_EVENT_RUN_ID);
@@ -6879,7 +7291,9 @@ mod tests {
         assert_eq!(value["task"]["session_id"], origin.session_id.to_string());
         rebound
             .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired,
+                event: AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                },
                 subagent: None,
                 run_id: 1,
                 workflow: None,
@@ -6895,7 +7309,9 @@ mod tests {
         };
         rebound
             .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired,
+                event: AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                },
                 subagent: None,
                 run_id: BACKGROUND_EVENT_RUN_ID,
                 workflow: None,
@@ -7083,5 +7499,90 @@ mod tests {
             serde_json::from_value::<AnswerSheet>(stored).unwrap(),
             sheet
         );
+    }
+
+    #[test_case(false ; "success")]
+    #[test_case(true ; "error")]
+    fn text_result_excludes_model_suffix(is_error: bool) {
+        let done = ToolDoneEvent {
+            id: "t1".into(),
+            tool: Arc::from("test"),
+            output: ToolOutput::Plain("visible output".into()),
+            is_error,
+            annotation: None,
+            written_path: None,
+            written_paths: Vec::new(),
+            remote_written_paths: false,
+            output_ref: None,
+            output_limits: None,
+            model_suffix: None,
+            model_output: None,
+            model_output_from_ref: false,
+            documents: Vec::new(),
+            accounting: ToolAccounting::default(),
+        }
+        .with_model_suffix(Some("model-only context".into()));
+
+        let result = done.text_result();
+        if is_error {
+            assert_eq!(result.unwrap_err(), "visible output");
+        } else {
+            assert_eq!(result.unwrap(), "visible output");
+        }
+    }
+
+    #[test]
+    fn text_result_returns_bounded_presentation_after_dispatch_limiting() {
+        let mut done = ToolDoneEvent {
+            id: "t1".into(),
+            tool: Arc::from("test"),
+            output: ToolOutput::Plain("x".repeat(2_000).into()),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            written_paths: Vec::new(),
+            remote_written_paths: false,
+            output_ref: None,
+            output_limits: None,
+            model_suffix: Some("model-only context".into()),
+            model_output: None,
+            model_output_from_ref: false,
+            documents: Vec::new(),
+            accounting: ToolAccounting::default(),
+        };
+        let mut ctx = crate::tools::test_support::stub_ctx(&crate::AgentMode::Build);
+        ctx.config.max_output_lines = 10;
+        ctx.config.max_output_bytes = 220;
+        smol::block_on(crate::tool_output::limit(&mut done, &ctx));
+
+        let flattened = done.text_result().unwrap();
+        assert!(flattened.len() <= ctx.config.max_output_bytes);
+        assert!(!flattened.contains("model-only context"));
+        assert!(flattened.contains("Full output was unavailable"));
+    }
+
+    #[test]
+    fn text_result_prefers_exact_model_output() {
+        let mut done = ToolDoneEvent {
+            id: "t1".into(),
+            tool: Arc::from("test"),
+            output: ToolOutput::Plain("presentation".into()),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            written_paths: Vec::new(),
+            remote_written_paths: false,
+            output_ref: None,
+            output_limits: None,
+            model_suffix: None,
+            model_output: Some("exact model output".into()),
+            model_output_from_ref: false,
+            documents: Vec::new(),
+            accounting: ToolAccounting::default(),
+        };
+
+        assert_eq!(done.text_result().unwrap(), "exact model output");
+        done.is_error = true;
+        assert_eq!(done.text_result().unwrap_err(), "exact model output");
     }
 }

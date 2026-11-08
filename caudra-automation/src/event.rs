@@ -1,12 +1,10 @@
 //! The events automations react to. Serialised, an event is the tagged JSON a firing stores and
-//! the `event` map a script reads: untrusted fields are `{"$untrusted": value}` and absent ones
-//! are `null`, which scripts see as `()`.
+//! the `event` object a script reads: untrusted fields are `{"$untrusted": value}`, which
+//! scripts see as `Untrusted` handles, and absent ones are `null`.
 
-use rhai::Dynamic;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::state::{StateError, from_tagged};
 use crate::untrusted::Untrusted;
 
 /// The most of a turn's final response an `idle` event carries.
@@ -370,11 +368,6 @@ impl Event {
         serde_json::to_value(self).expect(PLAIN_JSON)
     }
 
-    /// The `event` map a script reads.
-    pub fn to_dynamic(&self) -> Result<Dynamic, StateError> {
-        from_tagged(&self.to_tagged())
-    }
-
     /// Cuts the largest untrusted texts, reading a structured `result` as its JSON text, until
     /// the compact tagged JSON takes at most `max_bytes`. Returns whether anything was cut.
     pub fn fit(&mut self, max_bytes: usize) -> bool {
@@ -453,7 +446,6 @@ pub fn cap_text(mut text: String, max: usize) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use rhai::Map as ScriptMap;
     use serde_json::json;
     use test_case::test_case;
 
@@ -491,7 +483,6 @@ mod tests {
     const FILLER: &str = "x";
     const COMMON_FIELDS: [&str; 3] = ["fire_id", "at", "session"];
     const MUST_PARSE: &str = "a stored event parses";
-    const MUST_CONVERT: &str = "an event converts";
     const MUST_SERIALIZE: &str = "a value serializes";
     const NOT_A_MAP: &str = "expected a map";
     const NOT_TEXT: &str = "expected untrusted text";
@@ -830,21 +821,14 @@ mod tests {
     fn script_view_shows_autopilot_only_while_engaged(autopilot: Option<AutopilotView>) {
         let mut shown = event(armed_detail());
         shown.session.autopilot = autopilot.clone();
-        let view = shown
-            .to_dynamic()
-            .expect(MUST_CONVERT)
-            .try_cast::<ScriptMap>()
-            .expect(NOT_A_MAP);
-        let session = view["session"].read_lock::<ScriptMap>().expect(NOT_A_MAP);
+        let view = shown.to_tagged();
+        let seen = &view["session"][AUTOPILOT_FIELD];
         let Some(autopilot) = autopilot else {
-            assert!(session[AUTOPILOT_FIELD].is_unit());
+            assert!(seen.is_null());
             return;
         };
-        let seen = session[AUTOPILOT_FIELD]
-            .read_lock::<ScriptMap>()
-            .expect(NOT_A_MAP);
-        assert_eq!(seen["owns_goal"].as_bool(), Ok(autopilot.owns_goal));
-        assert_eq!(seen["waiting"].as_bool(), Ok(autopilot.waiting));
+        assert_eq!(seen["owns_goal"], json!(autopilot.owns_goal));
+        assert_eq!(seen["waiting"], json!(autopilot.waiting));
     }
 
     #[test]
@@ -885,26 +869,18 @@ mod tests {
 
     #[test]
     fn script_view_marks_untrusted_and_absent_fields() {
-        let view = event(message_received_detail())
-            .to_dynamic()
-            .expect(MUST_CONVERT)
-            .try_cast::<ScriptMap>()
-            .expect(NOT_A_MAP);
+        let view = event(message_received_detail()).to_tagged();
         for untrusted in ["text", "sender_title", "sender_cwd"] {
-            assert!(view[untrusted].is::<Untrusted>(), "{untrusted}");
+            assert!(view[untrusted].get(UNTRUSTED_TAG).is_some(), "{untrusted}");
         }
         for absent in ["topic", "sender_label"] {
-            assert!(view[absent].is_unit(), "{absent}");
+            assert!(view[absent].is_null(), "{absent}");
         }
-        assert_eq!(
-            view["trigger"].clone().into_string().as_deref(),
-            Ok("message_received")
-        );
-        assert_eq!(view["at"].as_int(), Ok(AT));
-        assert_eq!(view["consumed"].as_bool(), Ok(true));
-        let session = view["session"].read_lock::<ScriptMap>().expect(NOT_A_MAP);
-        assert!(session["title"].is::<Untrusted>());
-        assert!(session["goal"].is::<ScriptMap>());
+        assert_eq!(view["trigger"], json!("message_received"));
+        assert_eq!(view["at"], json!(AT));
+        assert_eq!(view["consumed"], json!(true));
+        assert!(view["session"]["title"].get(UNTRUSTED_TAG).is_some());
+        assert!(view["session"]["goal"].is_object());
     }
 
     #[test_case(FILLER; "plain")]

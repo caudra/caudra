@@ -9,41 +9,66 @@
 //! an insertion, which is the difference between a five-line insertion and a
 //! thirty-line wall for the commonest edit a coding agent makes.
 
-use std::fmt::Write;
+use std::fmt::{self, Display, Formatter, Write};
 use std::ops::Range;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use similar::{
-    Algorithm, ChangeTag, DiffOp, InlineChangeMode, InlineChangeOptions, TextDiff,
-    capture_diff_slices, group_diff_ops,
-};
+use similar::{ChangeTag, TextDiff};
 
-const CONTEXT_LINES: usize = 3;
-const ALGORITHM: Algorithm = Algorithm::Patience;
-/// Below `similar`'s default of `0.5`, inline refinement gives up on exactly
-/// the lopsided replacements worth refining: a line rewritten around a kept
-/// core, or a handful of removals answered by many more insertions.
-const INLINE_MIN_RATIO: f32 = 0.25;
-/// An unchanged run this short between two changed ones reads as noise rather
-/// than as something kept. VS Code drops it in
-/// `removeVeryShortMatchingTextBetweenLongDiffs`; `similar` has no equivalent.
-const MIN_EQUAL_RUN: usize = 3;
+use syntax::Budget;
+
+mod line;
+mod line_moves;
+mod syntax;
+
+pub use line::compute_hunks;
+pub use syntax::language::Grammar;
+
+const MOVED_FROM: &str = "moved from L";
+const MOVED_TO: &str = "moved to L";
+const WHITESPACE_ONLY: &str = "whitespace only";
+const FORMATTING_ONLY: &str = "formatting only";
+const MOVED_ONLY: &str = "moved";
+const REWRITTEN: &str = "rewritten";
+const REFORMATTED: &str = "lines reformatted";
+
+/// The fewest rows a renderer folds into one summary row. A shorter run would
+/// save one or two rows at the price of a click to read them, and a run as
+/// short as the three context lines around it is quicker read than opened.
+pub const MIN_FOLDED_LINES: usize = 4;
+
+/// Links the two ends of one moved block: every span of it carries the same id
+/// on both sides, and its [`MovePair`] says where each end sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MoveId(u32);
+
+/// What a renderer paints a span as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpanKind {
+    Plain,
+    /// Text that differs from the counterpart line.
+    Changed,
+    /// A margin that differs from the counterpart line's.
+    Whitespace,
+    Moved(MoveId),
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiffSpan {
     pub text: String,
-    pub emphasized: bool,
+    pub kind: SpanKind,
 }
 
 impl DiffSpan {
-    fn plain(text: &str) -> Self {
+    pub(crate) fn plain(text: &str) -> Self {
         Self {
             text: text.to_owned(),
-            emphasized: false,
+            kind: SpanKind::Plain,
         }
     }
 
-    fn one(text: &str) -> Vec<Self> {
+    pub(crate) fn one(text: &str) -> Vec<Self> {
         vec![Self::plain(text)]
     }
 }
@@ -73,6 +98,112 @@ impl DiffLine {
             Self::Removed(_) => (true, false),
         }
     }
+
+    fn is_moved(&self) -> bool {
+        match self {
+            Self::Added(spans) | Self::Removed(spans) => is_moved_line(spans),
+            Self::Unchanged(_) | Self::Reindented { .. } => false,
+        }
+    }
+}
+
+/// What one line of a diff amounts to. Every changed line that did not move
+/// is exactly one of blank, format, or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineClass {
+    Unchanged,
+    Moved,
+    Blank,
+    /// Only its layout changed: a reindent, or a line whose every token the
+    /// syntax engine matched, so only its line breaks or spacing moved.
+    Format,
+    Content,
+}
+
+impl LineClass {
+    pub fn of(line: &DiffLine, engine: Engine) -> Self {
+        let spans = match line {
+            DiffLine::Unchanged(_) => return Self::Unchanged,
+            DiffLine::Reindented { .. } => return Self::Format,
+            DiffLine::Removed(spans) | DiffLine::Added(spans) => spans,
+        };
+        if is_moved_line(spans) {
+            Self::Moved
+        } else if spans.iter().all(|span| span.text.trim().is_empty()) {
+            Self::Blank
+        } else if changes_content(spans, engine) {
+            Self::Content
+        } else {
+            Self::Format
+        }
+    }
+}
+
+/// Whether a removed or added line changes content rather than layout: it
+/// emphasizes non-whitespace text, or it is a line-engine whole-line insertion
+/// or deletion, which the line engine leaves entirely plain.
+fn changes_content(spans: &[DiffSpan], engine: Engine) -> bool {
+    spans
+        .iter()
+        .any(|span| matches!(span.kind, SpanKind::Changed) && !span.text.trim().is_empty())
+        || (matches!(engine, Engine::Line(_))
+            && spans
+                .iter()
+                .all(|span| matches!(span.kind, SpanKind::Plain)))
+}
+
+/// The maximal runs of `lines` that only changed layout. A blank line, changed
+/// or not, may sit inside a run but never opens or closes one.
+pub fn format_runs(lines: &[DiffLine], engine: Engine) -> Vec<Range<usize>> {
+    let mut runs = Vec::new();
+    let mut open: Option<Range<usize>> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let class = LineClass::of(line, engine);
+        let blank = class == LineClass::Blank
+            || matches!(line, DiffLine::Unchanged(text) if text.trim().is_empty());
+        match (class, open.as_mut()) {
+            (LineClass::Format, Some(run)) => run.end = index + 1,
+            (LineClass::Format, None) => open = Some(index..index + 1),
+            _ if blank => {}
+            _ => runs.extend(open.take()),
+        }
+    }
+    runs.extend(open);
+    runs
+}
+
+/// The summary row a folded run is drawn as.
+pub fn reformatted(rows: usize) -> String {
+    format!("{rows} {REFORMATTED}")
+}
+
+/// What a hunk's changed lines amount to, for a reader deciding how closely to
+/// look at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeKind {
+    Whitespace,
+    Formatting,
+    Moved,
+    Rewritten,
+    Edited,
+}
+
+impl ChangeKind {
+    pub(crate) fn of(lines: &[DiffLine]) -> Self {
+        let mut changed = lines
+            .iter()
+            .filter(|line| !matches!(line, DiffLine::Unchanged(_)));
+        if changed
+            .clone()
+            .all(|line| matches!(line, DiffLine::Reindented { .. }))
+        {
+            Self::Whitespace
+        } else if changed.all(DiffLine::is_moved) {
+            Self::Moved
+        } else {
+            Self::Edited
+        }
+    }
 }
 
 /// A contiguous group of changes plus surrounding context. `before_start` and
@@ -84,252 +215,153 @@ pub struct DiffHunk {
     pub before_start: usize,
     pub after_start: usize,
     pub lines: Vec<DiffLine>,
+    pub kind: ChangeKind,
+    /// The first line of the innermost definition around the hunk's first
+    /// change whose header the hunk's context does not already show.
+    pub scope: Option<String>,
 }
 
-/// The refinement `similar` runs inside a replaced range, tuned to match what
-/// VS Code does after its own character-level pass: whole-word units rather
-/// than characters (`extendDiffsToEntireWordIfAppropriate`) and a semantic
-/// cleanup that drops short matches (`removeShortMatches`).
-fn inline_options() -> InlineChangeOptions {
-    let mut options = InlineChangeOptions::new();
-    options
-        .algorithm(ALGORITHM)
-        .mode(InlineChangeMode::UnicodeWords)
-        .semantic_cleanup(true)
-        .min_ratio(INLINE_MIN_RATIO);
-    options
+/// The two ends of one moved block, as 1-indexed line ranges of each file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovePair {
+    pub id: MoveId,
+    pub before_lines: Range<usize>,
+    pub after_lines: Range<usize>,
 }
 
-pub fn compute_hunks(before: &str, after: &str) -> Vec<DiffHunk> {
-    let before_lines: Vec<&str> = before.lines().collect();
-    let after_lines: Vec<&str> = after.lines().collect();
-    let before_keys: Vec<&str> = before_lines.iter().map(|line| line.trim()).collect();
-    let after_keys: Vec<&str> = after_lines.iter().map(|line| line.trim()).collect();
-
-    let ops = capture_diff_slices(ALGORITHM, &before_keys, &after_keys);
-    let ops = mark_whitespace_changes(ops, &before_lines, &after_lines);
-    group_diff_ops(ops, CONTEXT_LINES)
-        .into_iter()
-        .filter_map(|group| {
-            let first = group.first()?;
-            let mut lines = Vec::new();
-            for op in &group {
-                push_op(&mut lines, *op, &before_lines, &after_lines);
-            }
-            Some(DiffHunk {
-                before_start: first.old_range().start + 1,
-                after_start: first.new_range().start + 1,
-                lines,
-            })
-        })
-        .collect()
+/// Why the line engine drew a diff rather than a syntax-aware one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackReason {
+    NoGrammar,
+    FileTooLarge,
+    LineTooLong,
+    Minified,
+    TreeNodes,
+    ErrorRatio,
+    MatchNodes,
+    WorkLimit,
+    ParseDeadline,
+    DiffDeadline,
+    Parser,
 }
 
-/// Splits every equal run at the lines whose raw bytes differ, so a change made
-/// only of whitespace still reaches the grouper as a change.
-///
-/// Without this, re-indenting a block produces no hunk at all: the trimmed keys
-/// the alignment ran on are identical, and `group_diff_ops` keeps only the
-/// groups that contain one.
-fn mark_whitespace_changes(ops: Vec<DiffOp>, before: &[&str], after: &[&str]) -> Vec<DiffOp> {
-    let mut out = Vec::with_capacity(ops.len());
-    for op in ops {
-        let DiffOp::Equal {
-            old_index,
-            new_index,
-            len,
-        } = op
-        else {
-            out.push(op);
-            continue;
-        };
-        let differs = |offset: usize| before[old_index + offset] != after[new_index + offset];
-        let mut start = 0;
-        while start < len {
-            let changed = differs(start);
-            let mut end = start + 1;
-            while end < len && differs(end) == changed {
-                end += 1;
-            }
-            out.push(match changed {
-                true => DiffOp::Replace {
-                    old_index: old_index + start,
-                    old_len: end - start,
-                    new_index: new_index + start,
-                    new_len: end - start,
-                },
-                false => DiffOp::Equal {
-                    old_index: old_index + start,
-                    new_index: new_index + start,
-                    len: end - start,
-                },
-            });
-            start = end;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Syntax(Grammar),
+    Line(FallbackReason),
+}
+
+/// What a reader is shown: the hunks, and the blocks that moved between them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Diff {
+    pub hunks: Vec<DiffHunk>,
+    pub moves: Vec<MovePair>,
+    pub engine: Engine,
+}
+
+impl Diff {
+    /// What a renderer labels the whole change with, when every hunk is the
+    /// same kind of change and that kind is not an ordinary edit.
+    pub fn badge(&self) -> Option<&'static str> {
+        let (first, rest) = self.hunks.split_first()?;
+        if rest.iter().any(|hunk| hunk.kind != first.kind) {
+            return None;
+        }
+        match first.kind {
+            ChangeKind::Whitespace => Some(WHITESPACE_ONLY),
+            ChangeKind::Formatting => Some(FORMATTING_ONLY),
+            ChangeKind::Moved => Some(MOVED_ONLY),
+            ChangeKind::Rewritten => Some(REWRITTEN),
+            ChangeKind::Edited => None,
         }
     }
-    out
-}
 
-fn push_op(out: &mut Vec<DiffLine>, op: DiffOp, before: &[&str], after: &[&str]) {
-    match op {
-        DiffOp::Equal {
-            old_index,
-            new_index,
-            len,
-        } => {
-            for offset in 0..len {
-                let (old, new) = (before[old_index + offset], after[new_index + offset]);
-                out.push(match old == new {
-                    true => DiffLine::Unchanged(old.to_owned()),
-                    false => reindented(old, new),
-                });
-            }
-        }
-        DiffOp::Delete {
-            old_index, old_len, ..
-        } => out.extend(
-            before[old_index..old_index + old_len]
-                .iter()
-                .map(|line| DiffLine::Removed(DiffSpan::one(line))),
-        ),
-        DiffOp::Insert {
-            new_index, new_len, ..
-        } => out.extend(
-            after[new_index..new_index + new_len]
-                .iter()
-                .map(|line| DiffLine::Added(DiffSpan::one(line))),
-        ),
-        DiffOp::Replace {
-            old_index,
-            old_len,
-            new_index,
-            new_len,
-        } => push_replace(
-            out,
-            &before[old_index..old_index + old_len],
-            &after[new_index..new_index + new_len],
-        ),
-    }
-}
-
-/// The two sides of a replaced range, refined against each other so a rewritten
-/// line marks only the words that moved.
-///
-/// The range is diffed again on raw lines because the alignment above ran on
-/// trimmed keys, which says which lines correspond but not what within them
-/// changed.
-fn push_replace(out: &mut Vec<DiffLine>, before: &[&str], after: &[&str]) {
-    if is_reindent(before, after) {
-        out.extend(before.iter().zip(after).map(|(old, new)| match old == new {
-            true => DiffLine::Unchanged((*old).to_owned()),
-            false => reindented(old, new),
-        }));
-        return;
-    }
-
-    let (old_text, new_text) = (joined(before), joined(after));
-    let diff = TextDiff::configure()
-        .algorithm(ALGORITHM)
-        .diff_lines(&old_text, &new_text);
-
-    for change in diff.iter_all_inline_changes_with_options(inline_options()) {
-        let mut spans: Vec<DiffSpan> = change
-            .iter_strings_lossy()
-            .map(|(emphasized, text)| DiffSpan {
-                text: text.trim_end_matches('\n').to_owned(),
-                emphasized,
-            })
-            .collect();
-        merge_short_equal_runs(&mut spans);
-        out.push(match change.tag() {
-            ChangeTag::Equal => {
-                DiffLine::Unchanged(spans.into_iter().map(|span| span.text).collect())
-            }
-            ChangeTag::Delete => DiffLine::Removed(spans),
-            ChangeTag::Insert => DiffLine::Added(spans),
-        });
-    }
-}
-
-fn joined(lines: &[&str]) -> String {
-    lines.iter().fold(String::new(), |mut out, line| {
-        out.push_str(line);
-        out.push('\n');
-        out
-    })
-}
-
-/// Whether a replaced range is nothing but whitespace moving: the same lines
-/// in the same order, each one agreeing with its counterpart once trimmed.
-fn is_reindent(before: &[&str], after: &[&str]) -> bool {
-    before.len() == after.len()
-        && before
+    /// The runs of each hunk's lines a renderer may draw as one summary row:
+    /// [`format_runs`] of at least [`MIN_FOLDED_LINES`] rows. Only the syntax
+    /// engine's rows fold, and never in a language whose margins carry
+    /// meaning, where a reindent can change what the code does.
+    pub fn folds(&self) -> Vec<Vec<Range<usize>>> {
+        let foldable = matches!(self.engine, Engine::Syntax(grammar) if !grammar.margin_matters());
+        self.hunks
             .iter()
-            .zip(after)
-            .all(|(old, new)| old.trim() == new.trim())
-}
-
-/// Two lines that agree once trimmed, so the only thing to mark is the
-/// whitespace that differs. Computed directly rather than by diffing, because
-/// the shape is known: the same core between possibly different margins.
-fn reindented(before: &str, after: &str) -> DiffLine {
-    let side = |line: &str, other: &str| {
-        let (lead, core, trail) = split_margins(line);
-        let (other_lead, _, other_trail) = split_margins(other);
-        [
-            DiffSpan {
-                text: lead.to_owned(),
-                emphasized: lead != other_lead,
-            },
-            DiffSpan::plain(core),
-            DiffSpan {
-                text: trail.to_owned(),
-                emphasized: trail != other_trail,
-            },
-        ]
-        .into_iter()
-        .filter(|span| !span.text.is_empty())
-        .collect()
-    };
-    DiffLine::Reindented {
-        before: side(before, after),
-        after: side(after, before),
+            .map(|hunk| match foldable {
+                true => format_runs(&hunk.lines, self.engine)
+                    .into_iter()
+                    .filter(|run| run.len() >= MIN_FOLDED_LINES)
+                    .collect(),
+                false => Vec::new(),
+            })
+            .collect()
     }
 }
 
-fn split_margins(line: &str) -> (&str, &str, &str) {
-    let core = line.trim();
-    let Some(start) = line.find(core).filter(|_| !core.is_empty()) else {
-        return (line, "", "");
-    };
-    (&line[..start], core, &line[start + core.len()..])
+/// The diff a renderer draws. Supported paths use syntax matching within a
+/// bounded budget; unsupported or unaffordable inputs use the line engine.
+pub fn diff(path: Option<&Path>, before: &str, after: &str) -> Diff {
+    diff_within(path, before, after, Budget::default())
 }
 
-/// Absorbs an unchanged run too short to read as kept text into the changed
-/// runs either side of it, so a rewritten line marks one region instead of
-/// scattering highlights across the characters two versions happen to share.
-fn merge_short_equal_runs(spans: &mut Vec<DiffSpan>) {
-    for index in 1..spans.len().saturating_sub(1) {
-        let bridged = spans[index - 1].emphasized
-            && spans[index + 1].emphasized
-            && !spans[index].emphasized
-            && spans[index].text.chars().count() < MIN_EQUAL_RUN;
-        if bridged {
-            spans[index].emphasized = true;
+/// `diff` held to its size and work limits but not to the clock, so a test
+/// gets the same answer on a slow or unoptimised build.
+#[cfg(feature = "test-support")]
+pub fn diff_untimed(path: Option<&Path>, before: &str, after: &str) -> Diff {
+    diff_within(path, before, after, Budget::deterministic())
+}
+
+fn diff_within(path: Option<&Path>, before: &str, after: &str, budget: Budget) -> Diff {
+    let (result, parsed) = syntax::diff(path, before, after, budget);
+    let mut diff = result.unwrap_or_else(|reason| {
+        let mut hunks = compute_hunks(before, after);
+        let moves = line_moves::line_moves(&mut hunks);
+        Diff {
+            hunks,
+            moves,
+            engine: Engine::Line(reason),
+        }
+    });
+    if let (Some(parsed), Some(path)) = (parsed, path) {
+        parsed.annotate(path, before, after, &mut diff.hunks);
+    }
+    diff
+}
+
+/// Where the other end of a moved block sits, which the first line of each end
+/// names so the move reads without its colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Counterpart {
+    /// Drawn on the after side: the line the block started on before.
+    From(usize),
+    /// Drawn on the before side: the line the block starts on now.
+    To(usize),
+}
+
+impl Display for Counterpart {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::From(line) => write!(f, "{MOVED_FROM}{line}"),
+            Self::To(line) => write!(f, "{MOVED_TO}{line}"),
         }
     }
-    coalesce(spans);
 }
 
-fn coalesce(spans: &mut Vec<DiffSpan>) {
-    let mut merged: Vec<DiffSpan> = Vec::with_capacity(spans.len());
-    for span in spans.drain(..) {
-        match merged.last_mut() {
-            Some(last) if last.emphasized == span.emphasized => last.text.push_str(&span.text),
-            _ => merged.push(span),
-        }
+/// The counterpart a removed line (`before` only) or an added line (`after`
+/// only) names when it opens one end of a move. Numbers are 1-indexed.
+pub fn counterpart(
+    moves: &[MovePair],
+    before: Option<usize>,
+    after: Option<usize>,
+) -> Option<Counterpart> {
+    match (before, after) {
+        (Some(line), None) => moves
+            .iter()
+            .find(|pair| pair.before_lines.start == line)
+            .map(|pair| Counterpart::To(pair.after_lines.start)),
+        (None, Some(line)) => moves
+            .iter()
+            .find(|pair| pair.after_lines.start == line)
+            .map(|pair| Counterpart::From(pair.before_lines.start)),
+        _ => None,
     }
-    *spans = merged;
 }
 
 /// Added and removed line counts, in the units git reports. Walks the raw
@@ -401,11 +433,32 @@ pub fn unified_text(before: &str, after: &str, summary: &str, display_path: &str
 /// The character ranges a renderer paints in the emphasis colour, for the side
 /// of the line it is drawing.
 pub fn emphasis_ranges(spans: &[DiffSpan]) -> Vec<Range<usize>> {
+    char_ranges(spans, |kind| {
+        matches!(kind, SpanKind::Changed | SpanKind::Whitespace)
+    })
+}
+
+/// The character ranges a renderer paints as moved code.
+pub fn moved_ranges(spans: &[DiffSpan]) -> Vec<Range<usize>> {
+    char_ranges(spans, |kind| matches!(kind, SpanKind::Moved(_)))
+}
+
+/// Whether a renderer may mark and band the whole line as moved.
+pub fn is_moved_line(spans: &[DiffSpan]) -> bool {
+    spans
+        .iter()
+        .any(|span| matches!(span.kind, SpanKind::Moved(_)))
+        && spans
+            .iter()
+            .all(|span| span.text.trim().is_empty() || matches!(span.kind, SpanKind::Moved(_)))
+}
+
+fn char_ranges(spans: &[DiffSpan], wanted: impl Fn(SpanKind) -> bool) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     for span in spans {
         let end = start + span.text.chars().count();
-        if span.emphasized && end > start {
+        if wanted(span.kind) && end > start {
             ranges.push(start..end);
         }
         start = end;
@@ -421,10 +474,155 @@ pub fn span_text(spans: &[DiffSpan]) -> String {
 mod tests {
     use super::*;
     use test_case::test_case;
+    use workcell_source_languages::Language;
 
     const REPLACED_LINE_STAT: &str = "+2 -1";
     const REINDENT_ALIGNS: &str = "a re-indented line must stay aligned, not be re-emitted";
     const PATCH_ROUND_TRIPS: &str = "a patch must rebuild both sides byte for byte";
+    const MOVE_BAND: &str = "a move band requires every non-trivia span to be moved";
+    const BADGE: &str = "a diff is badged only when every hunk is the same unusual kind";
+    const RUNS: &str = "a run is maximal, may hold blank lines, and never starts or ends on one";
+    const FOLDS: &str = "only long syntax-engine runs fold, and never where margins carry meaning";
+    const RUST: Engine = Engine::Syntax(Grammar::Language(Language::Rust));
+    const LINE: Engine = Engine::Line(FallbackReason::NoGrammar);
+
+    fn spans(parts: &[(&str, SpanKind)]) -> Vec<DiffSpan> {
+        parts
+            .iter()
+            .map(|&(text, kind)| DiffSpan {
+                text: text.to_owned(),
+                kind,
+            })
+            .collect()
+    }
+
+    /// One line per character: `F` reindented, `b` a blank insertion, `u` an
+    /// unchanged blank, `k` unchanged code, `c` a content insertion.
+    fn lines(shape: &str) -> Vec<DiffLine> {
+        shape
+            .chars()
+            .map(|class| match class {
+                'F' => DiffLine::Reindented {
+                    before: DiffSpan::one("x"),
+                    after: spans(&[("  ", SpanKind::Whitespace), ("x", SpanKind::Plain)]),
+                },
+                'b' => DiffLine::Added(DiffSpan::one("")),
+                'u' => DiffLine::Unchanged(String::new()),
+                'k' => DiffLine::Unchanged("x".to_owned()),
+                _ => DiffLine::Added(spans(&[("x", SpanKind::Changed)])),
+            })
+            .collect()
+    }
+
+    fn diff_of(shape: &str, engine: Engine) -> Diff {
+        Diff {
+            hunks: vec![DiffHunk {
+                before_start: 1,
+                after_start: 1,
+                lines: lines(shape),
+                kind: ChangeKind::Edited,
+                scope: None,
+            }],
+            moves: Vec::new(),
+            engine,
+        }
+    }
+
+    #[test_case(DiffLine::Unchanged("x".to_owned()), RUST => LineClass::Unchanged; "unchanged")]
+    #[test_case(lines("F").remove(0), RUST => LineClass::Format; "reindented")]
+    #[test_case(lines("F").remove(0), LINE => LineClass::Format; "line engine reindented")]
+    #[test_case(DiffLine::Added(spans(&[("x", SpanKind::Moved(MoveId(0)))])), RUST => LineClass::Moved; "moved")]
+    #[test_case(DiffLine::Removed(spans(&[("  ", SpanKind::Changed)])), RUST => LineClass::Blank; "blank")]
+    #[test_case(DiffLine::Added(spans(&[("x", SpanKind::Changed)])), RUST => LineClass::Content; "changed token")]
+    #[test_case(DiffLine::Added(spans(&[("x", SpanKind::Plain), (" ", SpanKind::Changed)])), RUST => LineClass::Format; "matched tokens")]
+    #[test_case(DiffLine::Added(DiffSpan::one("x")), LINE => LineClass::Content; "line engine whole line")]
+    fn classifies_a_line(line: DiffLine, engine: Engine) -> LineClass {
+        LineClass::of(&line, engine)
+    }
+
+    #[test_case("", &[]; "empty")]
+    #[test_case("FFFF", &[(0, 4)]; "whole hunk")]
+    #[test_case("bFFb", &[(1, 3)]; "blank edges trimmed")]
+    #[test_case("uFbuFu", &[(1, 5)]; "blanks inside kept")]
+    #[test_case("FFcFF", &[(0, 2), (3, 5)]; "content splits")]
+    #[test_case("FkF", &[(0, 1), (2, 3)]; "unchanged code splits")]
+    #[test_case("cbuc", &[]; "blanks alone")]
+    fn finds_format_runs(shape: &str, expected: &[(usize, usize)]) {
+        let expected: Vec<Range<usize>> = expected.iter().map(|&(start, end)| start..end).collect();
+        assert_eq!(format_runs(&lines(shape), RUST), expected, "{RUNS}");
+    }
+
+    #[test_case(RUST, "FFFF", 1; "rust")]
+    #[test_case(Engine::Syntax(Grammar::Tsx), "FFbFF", 1; "tsx with a blank")]
+    #[test_case(RUST, "FFF", 0; "short run")]
+    #[test_case(LINE, "FFFF", 0; "line engine")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Python)), "FFFF", 0; "python")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::BazelBuild)), "FFFF", 0; "bazel build")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::BazelModule)), "FFFF", 0; "bazel module")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::BazelBzl)), "FFFF", 0; "starlark")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Scala)), "FFFF", 0; "scala")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Yaml)), "FFFF", 0; "yaml")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Markdown)), "FFFF", 0; "markdown")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Make)), "FFFF", 0; "makefile")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::TlaPlus)), "FFFF", 0; "tla plus")]
+    fn folds_only_long_runs_where_margins_are_layout(engine: Engine, shape: &str, folds: usize) {
+        assert_eq!(diff_of(shape, engine).folds()[0].len(), folds, "{FOLDS}");
+    }
+
+    #[test_case("a.rs", "fn f() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n", "fn f() {\n    if c {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n    }\n}\n", 0; "rust wrap adds content")]
+    #[test_case("a.rs", "fn f() {\n    g(1, 2, 3, 4);\n}\n", "fn f() {\n    g(\n        1,\n        2,\n        3,\n        4,\n    );\n}\n", 1; "a trailing comma ends the run")]
+    #[test_case("a.rs", "fn f() {\n    g(1, 2, 3, 4)\n}\n", "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n", 1; "rust reflow")]
+    #[test_case("a.py", "def f():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n", "def f():\n    if x:\n        a = 1\n        b = 2\n        c = 3\n        d = 4\n", 0; "python reindent")]
+    fn folds_a_real_diff(path: &str, before: &str, after: &str, folds: usize) {
+        let diff = diff_within(
+            Some(Path::new(path)),
+            before,
+            after,
+            Budget::deterministic(),
+        );
+        assert_eq!(diff.folds().concat().len(), folds, "{FOLDS}: {diff:?}");
+    }
+
+    #[test_case(&[ChangeKind::Whitespace, ChangeKind::Whitespace], Some(WHITESPACE_ONLY); "every hunk agrees")]
+    #[test_case(&[ChangeKind::Moved, ChangeKind::Edited], None; "hunks disagree")]
+    #[test_case(&[ChangeKind::Edited], None; "ordinary edit")]
+    #[test_case(&[], None; "no change")]
+    fn a_badge_needs_every_hunk_to_agree(kinds: &[ChangeKind], expected: Option<&str>) {
+        let diff = Diff {
+            hunks: kinds
+                .iter()
+                .map(|&kind| DiffHunk {
+                    before_start: 1,
+                    after_start: 1,
+                    lines: Vec::new(),
+                    kind,
+                    scope: None,
+                })
+                .collect(),
+            moves: Vec::new(),
+            engine: Engine::Line(FallbackReason::NoGrammar),
+        };
+        assert_eq!(diff.badge(), expected, "{BADGE}");
+    }
+
+    #[test_case(SpanKind::Plain, "x", false; "kept code")]
+    #[test_case(SpanKind::Changed, "x", false; "edited code")]
+    #[test_case(SpanKind::Whitespace, "  ", true; "changed indentation")]
+    #[test_case(SpanKind::Plain, "\t", true; "kept indentation")]
+    #[test_case(SpanKind::Moved(MoveId(0)), "x", true; "whole move")]
+    fn whole_line_move_rule(kind: SpanKind, text: &str, expected: bool) {
+        let spans = [
+            DiffSpan {
+                text: "moved".to_owned(),
+                kind: SpanKind::Moved(MoveId(0)),
+            },
+            DiffSpan {
+                text: text.to_owned(),
+                kind,
+            },
+        ];
+        assert_eq!(is_moved_line(&spans), expected, "{MOVE_BAND}");
+    }
 
     /// The two edit shapes reach the stat by different routes, so they are
     /// pinned to the same answer for the same change.
@@ -533,17 +731,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_reindented_line_marks_only_the_margin() {
-        let DiffLine::Reindented { before, after } = reindented("  keep", "      keep") else {
-            unreachable!("constructed as a reindent")
-        };
-
-        assert_eq!(emphasis_ranges(&before), vec![0..2]);
-        assert_eq!(emphasis_ranges(&after), vec![0..6]);
-        assert_eq!(span_text(&after), "      keep");
-    }
-
     /// Every hunk must rebuild both snapshots over the range it covers, or the
     /// patch a model reads would not describe the bytes on disk.
     #[test_case("fn f() {\n    let a = 1;\n}\n", "fn f() {\n    if c {\n        let a = 1;\n    }\n}\n" ; "wrapped block")]
@@ -571,64 +758,6 @@ mod tests {
         assert_eq!(side(["+ ", "  "]), after, "{PATCH_ROUND_TRIPS}");
     }
 
-    #[test]
-    fn a_short_kept_run_between_two_changes_is_absorbed() {
-        let mut spans = vec![
-            DiffSpan {
-                text: "old".into(),
-                emphasized: true,
-            },
-            DiffSpan::plain("_"),
-            DiffSpan {
-                text: "new".into(),
-                emphasized: true,
-            },
-        ];
-        merge_short_equal_runs(&mut spans);
-
-        assert_eq!(
-            spans,
-            vec![DiffSpan {
-                text: "old_new".into(),
-                emphasized: true
-            }]
-        );
-    }
-
-    #[test]
-    fn a_long_kept_run_survives() {
-        let mut spans = vec![
-            DiffSpan {
-                text: "old".into(),
-                emphasized: true,
-            },
-            DiffSpan::plain(" kept "),
-            DiffSpan {
-                text: "new".into(),
-                emphasized: true,
-            },
-        ];
-        let original = spans.clone();
-        merge_short_equal_runs(&mut spans);
-
-        assert_eq!(spans, original);
-    }
-
-    #[test]
-    fn a_leading_margin_is_never_absorbed() {
-        let mut spans = vec![
-            DiffSpan::plain("  "),
-            DiffSpan {
-                text: "x".into(),
-                emphasized: true,
-            },
-        ];
-        let original = spans.clone();
-        merge_short_equal_runs(&mut spans);
-
-        assert_eq!(spans, original);
-    }
-
     /// A rewritten line keeps the words it shares, which is what tells a reader
     /// the line was edited rather than replaced.
     #[test]
@@ -639,7 +768,9 @@ mod tests {
         };
 
         assert!(
-            spans.iter().any(|span| span.emphasized && span.text == "c"),
+            spans
+                .iter()
+                .any(|span| span.kind == SpanKind::Changed && span.text == "c"),
             "only the word that changed carries emphasis: {spans:?}"
         );
         assert_eq!(span_text(spans), "let total = a + c;");

@@ -205,6 +205,10 @@ fn login_slug(
     storage: &StateDir,
 ) -> Result<()> {
     let route = login_route(slug, decision, method, hostname.is_some())?;
+    let name = match name {
+        None if !decision => accounts::pick_account(slug)?,
+        name => name,
+    };
     let login = match route {
         LoginRoute::Decision(target) => return login_decision(target, storage),
         LoginRoute::ApiKey => return login_api_key_slug(slug, name, storage),
@@ -494,9 +498,13 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
             };
             login_slug(slug, false, method, None, None, storage)?;
         }
-        LoginChoice::CustomSlug(index) => login_provider(custom_slugs[index], None, storage)?,
+        LoginChoice::CustomSlug(index) => {
+            let slug = custom_slugs[index];
+            login_provider(slug, accounts::pick_account(slug)?, storage)?
+        }
         LoginChoice::Catalog(index) => {
-            login_catalog_provider(&catalog_entries[index], None, storage)?
+            let entry = &catalog_entries[index];
+            login_catalog_provider(entry, accounts::pick_account(&entry.slug)?, storage)?
         }
         LoginChoice::Decision(choice) => configure_decision(choice, decision_entries, storage)?,
     }
@@ -843,7 +851,7 @@ fn prompt_custom_decision() -> Result<(String, DecisionEndpointDef)> {
 
 /// One trimmed line from stdin. Closed input is an error, so a re-prompting
 /// loop never spins on a pipe that has ended.
-fn prompt_line(prompt: &str) -> Result<String> {
+pub(super) fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut input = String::new();
@@ -1119,6 +1127,7 @@ pub fn auth_status(storage: &StateDir, refresh: bool) -> Result<()> {
         "{}",
         render_decision_status(&decisions::decision_rows(storage, &config)?)
     );
+    print!("{}", super::images::render_status(storage, &config));
     let catalog_entries = catalog_providers();
     if !catalog_entries.is_empty() {
         println!("  \x1b[1mCatalog Providers (models.dev):\x1b[0m");
@@ -1834,6 +1843,7 @@ pub fn skills(cli: &Cli, name: Option<&str>, names: bool, json: bool, dirs: bool
         let serve = SkillServe {
             model_policy: Arc::new(config.provider.model_policy.clone()),
             task_model_choice: config.agent.task_model_choice,
+            root: cwd,
         };
         match skill::load(reg, name, &serve) {
             Ok(body) => println!("{body}"),
@@ -2153,7 +2163,7 @@ mod auth_tests {
         const FILE: &str = "source.rs";
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join(FILE), SOURCE).unwrap();
-        let host = WorkcellHost::new(root.path(), None).unwrap();
+        let host = WorkcellHost::new(root.path()).unwrap();
         let registry = ToolRegistry::new();
         host.register(&registry).unwrap();
         let mut ctx = cli_tool_ctx(root.path());

@@ -50,7 +50,7 @@ pub fn learner_host(mut host: WorkflowHostContext) -> WorkflowHostContext {
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
     host.config.memory_nudges = false;
-    host.user_response_rx = None;
+    host.answers = None;
     host.subagent_history = SubagentHistoryStore::default();
     host.jobs = None;
     host.plan = None;

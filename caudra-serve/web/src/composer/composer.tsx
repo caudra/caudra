@@ -1,0 +1,641 @@
+import type { AvailableCommand } from "@agentclientprotocol/sdk"
+import { ArrowUpIcon, PlusIcon, FileTextIcon, PaperclipIcon, SquareIcon } from "lucide-react"
+import {
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type Ref
+} from "react"
+import { toast } from "sonner"
+
+import type { ChatSession } from "@/chat/types"
+import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
+import { BTW_FEATURE } from "@/acp/btw"
+import { QUEUE_LANES_FEATURE } from "@/acp/controls"
+import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
+import { Attachments } from "@/composer/attachments"
+import {
+  ATTACHMENTS_TOO_LARGE,
+  EMPTY_DRAFT,
+  IMAGE_TYPES,
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENT_BYTES,
+  MAX_TEXT_BYTES,
+  draftRefusal,
+  fileMention,
+  hasPrompt,
+  readAttachment,
+  largePaste,
+  textAttachment,
+  type Attachment,
+  type Delivery
+} from "@/composer/draft"
+import { OwnerQueue } from "@/composer/owner-queue"
+import { Pickers } from "@/composer/pickers"
+import { ForkWarning } from "@/sessions/fork-button"
+import {
+  commandSuggestions,
+  complete,
+  sessionSuggestions,
+  tokenRanges,
+  triggerAt,
+  type Suggestion,
+  type TokenRange
+} from "@/composer/suggestions"
+import {
+  findResource,
+  MCP_CONNECTING,
+  mcpTarget,
+  resourceAttachments,
+  resourceSuggestions,
+  useMcpResources,
+  type McpTarget
+} from "@/mcp/resources"
+import McpPicker from "@/mcp/picker"
+import { Button } from "@/components/ui/button"
+import { Textarea } from "@/components/ui/textarea"
+import { projectsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
+import type { ListedSession } from "@/sessions/api"
+
+import "@/composer/composer.css"
+
+export const HELD_PLACEHOLDER = "Open in another process. Take it over or close it there to continue."
+export const CLOSED_PLACEHOLDER = "Closed. Reopen it to go on."
+const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
+const NO_COMMANDS: AvailableCommand[] = []
+const NO_SESSIONS: ListedSession[] = []
+const NO_HISTORY: string[] = []
+const SEARCH_DELAY_MS = 120
+const BTW_PROMPT = /^\/btw(?:\s+([\s\S]*))?$/
+const DELIVERY_LABELS: Record<Delivery, string> = { queue: "Queue", steer: "Steer", interrupt: "Interrupt" }
+
+function deliveryOf(value: string): Delivery {
+  return value === "steer" || value === "interrupt" ? value : "queue"
+}
+const BTW_COMMAND: AvailableCommand = {
+  name: "btw",
+  description: "Ask a side question that never enters the conversation",
+  input: { hint: "question" }
+}
+
+function Highlights({ text, tokens, ref }: { text: string; tokens: TokenRange[]; ref: Ref<HTMLDivElement> }) {
+  return (
+    <div ref={ref} className="composer-backdrop" aria-hidden dir="auto">
+      {tokens.map((token, index) => [
+        text.slice(tokens[index - 1]?.end ?? 0, token.start),
+        <mark key={token.start} data-kind={token.kind}>
+          {text.slice(token.start, token.end)}
+        </mark>
+      ])}
+      {text.slice(tokens.at(-1)?.end ?? 0)}{" "}
+    </div>
+  )
+}
+
+export function Composer({ session, ready }: { session: ChatSession; ready: boolean }) {
+  const store = useContext(StoreContext)!
+  const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
+  const setDraft = useApp((state) => state.setDraft)
+  const submitDraft = useApp((state) => state.submitDraft)
+  const listedCommands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
+  const btw = useApp((state) => sessionFeatures(state, session.id).includes(BTW_FEATURE))
+  const setBtwOpen = useApp((state) => state.setBtwOpen)
+  const askBtw = useApp((state) => state.askBtw)
+  const commands = useMemo(
+    () =>
+      btw && !listedCommands.some((command) => command.name === BTW_COMMAND.name)
+        ? [...listedCommands, BTW_COMMAND]
+        : listedCommands,
+    [btw, listedCommands]
+  )
+  const listed = useApp((state) => state.listed ?? NO_SESSIONS)
+  const projectTree = useApp((state) => projectsOf(state, session.node))
+  const findFiles = useApp((state) => state.findFiles)
+  const history = useApp((state) => state.promptHistory[session.id] ?? NO_HISTORY)
+  const storageError = useApp((state) => state.draftStorageError)
+  const delivery = useApp((state) => state.delivery)
+  const setDelivery = useApp((state) => state.setDelivery)
+  const pdf = useApp((state) => sessionFeatures(state, session.id).includes(PDF_FEATURE))
+  const lanes = useApp((state) => sessionFeatures(state, session.id).includes(QUEUE_LANES_FEATURE))
+  const chosen = lanes || delivery !== "interrupt" ? delivery : "queue"
+  const stop = useApp((state) => state.stop)
+  const mcp = useApp((state) => sessionFeatures(state, session.id).includes(MCP_RESOURCES_FEATURE))
+  const mcpRead = useApp((state) => state.mcpRead)
+  const addContext = useApp((state) => state.addContext)
+  const [mcpOpen, setMcpOpen] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const backdrop = useRef<HTMLDivElement>(null)
+  const upload = useRef<HTMLInputElement>(null)
+  const uploadPdf = useRef<HTMLInputElement>(null)
+  const listId = useId()
+  const [cursor, setCursor] = useState(draft.text.length)
+  const [dismissed, setDismissed] = useState(true)
+  const [selected, setSelected] = useState(0)
+  const [historyIndex, setHistoryIndex] = useState(-1)
+  const [reading, setReading] = useState(0)
+  const [paths, setPaths] = useState<string[]>([])
+  const [filesError, setFilesError] = useState<string | null>(null)
+  const [knownFiles, setKnownFiles] = useState<ReadonlySet<string>>(() => new Set())
+  const running = session.turn !== null
+  const locked =
+    session.readiness === "held"
+      ? HELD_PLACEHOLDER
+      : session.readiness === "closed"
+        ? CLOSED_PLACEHOLDER
+        : null
+  const trigger = dismissed || locked ? null : triggerAt(draft.text, cursor)
+  const worktree = projectTree
+    ?.flatMap((project) => project.worktrees ?? [])
+    .filter((tree) => session.cwd === tree.root || session.cwd?.startsWith(`${tree.root}/`))
+    .toSorted((a, b) => b.root.length - a.root.length)[0]
+  const fileQuery = trigger?.kind === "mention" ? trigger.query : null
+  const resources = useMcpResources(session.id, fileQuery !== null || mcpOpen)
+  const known = useMemo(
+    () => ({
+      commands: new Set(commands.map((command) => command.name)),
+      sessions: new Set(listed.map((listedSession) => listedSession.id)),
+      files: knownFiles
+    }),
+    [commands, listed, knownFiles]
+  )
+  const tokens = useMemo(() => tokenRanges(draft.text, known), [draft.text, known])
+
+  useLayoutEffect(() => {
+    const textarea = input.current
+    if (!textarea) return
+    const resize = () => {
+      textarea.style.height = "auto"
+      textarea.style.height = `${textarea.scrollHeight}px`
+      if (backdrop.current) backdrop.current.scrollTop = textarea.scrollTop
+    }
+    resize()
+    if (typeof ResizeObserver === "undefined") return
+    let width = textarea.clientWidth
+    const observer = new ResizeObserver(() => {
+      if (width === textarea.clientWidth) return
+      width = textarea.clientWidth
+      resize()
+    })
+    observer.observe(textarea)
+    return () => observer.disconnect()
+  }, [draft.text])
+
+  useEffect(() => {
+    setPaths([])
+    setFilesError(null)
+    if (fileQuery === null || !worktree || !session.cwd) return
+    const prefix = session.cwd === worktree.root ? "" : `${session.cwd.slice(worktree.root.length + 1)}/`
+    const abort = new AbortController()
+    const timer = setTimeout(() => {
+      void findFiles(worktree.id, fileQuery, abort.signal, worktree.node)
+        .then((found) => {
+          if (abort.signal.aborted) return
+          const visible = found.filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length))
+          setPaths(visible)
+          setKnownFiles((previous) => new Set([...previous, ...visible]))
+        })
+        .catch(() => {
+          if (!abort.signal.aborted)
+            setFilesError("File suggestions are unavailable. You can still type a path.")
+        })
+    }, SEARCH_DELAY_MS)
+    return () => {
+      clearTimeout(timer)
+      abort.abort()
+    }
+  }, [fileQuery, worktree?.id, session.cwd, findFiles])
+
+  function attach(attachments: Attachment[]) {
+    const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
+    const next = { ...current, attachments: [...current.attachments, ...attachments] }
+    const refusal = draftRefusal(next)
+    if (refusal) toast.error(refusal)
+    else setDraft(session.id, next)
+  }
+
+  async function readFiles(files: File[]) {
+    const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
+    if (
+      current.attachments.filter((item) => item.kind !== "context").length + files.length > MAX_ATTACHMENTS ||
+      [...current.attachments, ...files].reduce((size, item) => size + item.size, 0) > MAX_ATTACHMENT_BYTES
+    ) {
+      toast.error(ATTACHMENTS_TOO_LARGE)
+      return
+    }
+    setReading((count) => count + 1)
+    try {
+      const attachments: Attachment[] = []
+      for (const file of files) {
+        try {
+          attachments.push(await readAttachment(file, pdf))
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : "Could not read the file.")
+        }
+      }
+      if (attachments.length) attach(attachments)
+    } finally {
+      setReading((count) => count - 1)
+    }
+  }
+
+  useEffect(() => {
+    const chat = root.current?.closest('[data-testid="chat"]')
+    if (!chat || locked) return
+    const over = (event: Event) => {
+      if ((event as DragEvent).dataTransfer?.types.includes("Files")) event.preventDefault()
+    }
+    const drop = (event: Event) => {
+      const files = [...((event as DragEvent).dataTransfer?.files ?? [])]
+      if (!files.length) return
+      event.preventDefault()
+      void readFiles(files)
+    }
+    chat.addEventListener("dragover", over)
+    chat.addEventListener("drop", drop)
+    return () => {
+      chat.removeEventListener("dragover", over)
+      chat.removeEventListener("drop", drop)
+    }
+  }, [session.id, locked, pdf])
+
+  async function attachResource(target: McpTarget) {
+    try {
+      const read = await mcpRead(session.id, target.server, target.uri)
+      const { contexts, images } = resourceAttachments(
+        target.server,
+        findResource(resources, target) ?? { uri: target.uri, name: target.uri },
+        read
+      )
+      if (!contexts.length && !images.length) toast.error("The resource is empty.")
+      for (const context of contexts) addContext(session.id, context)
+      if (images.length) attach(images)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not read the resource.")
+    }
+  }
+
+  const suggestions: Suggestion[] = !trigger
+    ? []
+    : trigger.kind === "command"
+      ? commandSuggestions(commands, trigger.query)
+      : [
+          ...paths.map((path) => ({
+            id: path,
+            label: path,
+            detail: "File",
+            insert: `@${path.includes(" ") ? JSON.stringify(path) : path}`
+          })),
+          ...resourceSuggestions(resources, trigger.query),
+          ...sessionSuggestions(listed, trigger.query, session.id)
+        ]
+  const activeIndex = Math.min(selected, Math.max(0, suggestions.length - 1))
+
+  useEffect(() => {
+    document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView?.({ block: "nearest" })
+  }, [listId, activeIndex])
+
+  function updateText(text: string, position: number) {
+    setDraft(session.id, { ...draft, text })
+    setCursor(position)
+    setSelected(0)
+    setHistoryIndex(-1)
+    setDismissed(false)
+  }
+
+  function choose(suggestion: Suggestion) {
+    if (!trigger) return
+    const resource = mcpTarget(suggestion)
+    if (resource) {
+      updateText(draft.text.slice(0, trigger.start) + draft.text.slice(trigger.end), trigger.start)
+      setDismissed(true)
+      void attachResource(resource)
+      return
+    }
+    if (suggestion.detail === "File" && session.cwd) {
+      const attachment = fileMention(session.cwd, suggestion.id)
+      if (!attachment) {
+        toast.error("Choose a file inside this session's worktree.")
+        return
+      }
+      const text = draft.text.slice(0, trigger.start) + draft.text.slice(trigger.end)
+      const next = { text, attachments: [...draft.attachments, attachment] }
+      const refusal = draftRefusal(next)
+      if (refusal) {
+        toast.error(refusal)
+        return
+      }
+      setDraft(session.id, next)
+      setCursor(trigger.start)
+      setDismissed(true)
+      requestAnimationFrame(() => {
+        input.current?.focus()
+        input.current?.setSelectionRange(trigger.start, trigger.start)
+      })
+      return
+    }
+    const next = complete(draft.text, trigger, suggestion.insert)
+    updateText(next.text, next.cursor)
+    setDismissed(true)
+    requestAnimationFrame(() => {
+      input.current?.focus()
+      input.current?.setSelectionRange(next.cursor, next.cursor)
+    })
+  }
+
+  function submit(opposite = false) {
+    if (!ready || reading > 0) return
+    const aside = btw ? BTW_PROMPT.exec(draft.text.trim()) : null
+    if (aside) {
+      setDraft(session.id, { ...draft, text: "" })
+      setCursor(0)
+      setBtwOpen(session.id)
+      if (aside[1]?.trim()) void askBtw(session.id, aside[1].trim())
+      return
+    }
+    const refusal = draftRefusal(draft)
+    if (refusal) {
+      toast.error(refusal)
+      return
+    }
+    const action = opposite ? (chosen === "queue" ? "steer" : "queue") : chosen
+    if (submitDraft(session.id, draft, action)) {
+      setDismissed(true)
+      setHistoryIndex(-1)
+      setCursor(0)
+      input.current?.focus()
+    } else if (hasPrompt(draft))
+      toast.error(
+        running && draft.text.trim().startsWith("/compact")
+          ? "/compact cannot be queued. Choose Steer or wait for the turn to finish."
+          : "The message could not be sent. Check the connection and try again."
+      )
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing) return
+    if (trigger && event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+      setDismissed(true)
+      return
+    }
+    if (trigger && suggestions.length && !event.metaKey && !event.ctrlKey) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault()
+        setSelected(
+          (activeIndex + (event.key === "ArrowDown" ? 1 : -1) + suggestions.length) % suggestions.length
+        )
+        return
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        event.preventDefault()
+        choose(suggestions[activeIndex])
+        return
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault()
+      submit(event.metaKey || event.ctrlKey)
+      return
+    }
+    if (
+      draft.attachments.length === 0 &&
+      (draft.text === "" || historyIndex >= 0) &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      event.preventDefault()
+      const next = recall(history, historyIndex, event.key === "ArrowUp" ? 1 : -1)
+      setDraft(session.id, { ...draft, text: next.text })
+      setHistoryIndex(next.index)
+      setDismissed(true)
+    }
+  }
+
+  return (
+    <div ref={root} className="composer" data-testid="composer">
+      <ForkWarning sessionId={session.id} />
+      <OwnerQueue sessionId={session.id} />
+      {trigger && (
+        <div className="composer-popup">
+          <div className="flex items-center justify-between px-3 py-2 text-xs text-muted-foreground">
+            <span>{trigger.kind === "command" ? "Commands" : "Files and sessions"}</span>
+            <span>Esc to close</span>
+          </div>
+          <ul id={listId} role="listbox" aria-label={trigger.kind === "command" ? "Commands" : "Mentions"}>
+            {suggestions.map((item, index) => (
+              <li key={item.id} role="presentation">
+                {item.group && item.group !== suggestions[index - 1]?.group && (
+                  <p className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">{item.group}</p>
+                )}
+                <button
+                  id={`${listId}-${index}`}
+                  type="button"
+                  role="option"
+                  aria-selected={index === activeIndex}
+                  className={`flex min-h-11 w-full flex-col px-3 py-2 text-left ${index === activeIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"}`}
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={() => choose(item)}
+                >
+                  <span className="w-full truncate text-sm">{item.label}</span>
+                  <span className="w-full truncate text-xs text-muted-foreground">{item.detail}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          {trigger.kind === "mention" && resources?.connecting && (
+            <p className="px-3 pb-2 text-xs text-muted-foreground" role="status">
+              {MCP_CONNECTING}
+            </p>
+          )}
+          {!suggestions.length && (
+            <p className="px-3 pb-3 text-sm text-muted-foreground">
+              {filesError ??
+                (trigger.kind === "command"
+                  ? "No matching commands."
+                  : "No matches. You can still type a path or session ID.")}
+            </p>
+          )}
+        </div>
+      )}
+      <Attachments
+        attachments={draft.attachments}
+        remove={(id) =>
+          setDraft(session.id, { ...draft, attachments: draft.attachments.filter((item) => item.id !== id) })
+        }
+      />
+      <form
+        className="p-3"
+        onSubmit={(event) => {
+          event.preventDefault()
+          submit()
+        }}
+      >
+        <div className="composer-field">
+          <Highlights ref={backdrop} text={draft.text} tokens={tokens} />
+          <Textarea
+            ref={input}
+            dir="auto"
+            maxLength={MAX_TEXT_BYTES}
+            value={draft.text}
+            onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
+            onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
+            onKeyDown={onKeyDown}
+            onScroll={(event) => {
+              if (backdrop.current) backdrop.current.scrollTop = event.currentTarget.scrollTop
+            }}
+            onCompositionStart={(event) => {
+              event.currentTarget.dataset.composing = ""
+            }}
+            onCompositionEnd={(event) => {
+              delete event.currentTarget.dataset.composing
+            }}
+            onBlur={() => setDismissed(true)}
+            onFocus={() => setDismissed(false)}
+            disabled={locked !== null}
+            onPaste={(event) => {
+              const files = [...event.clipboardData.files]
+              if (files.length) {
+                event.preventDefault()
+                void readFiles(files)
+                return
+              }
+              const text = event.clipboardData.getData("text/plain")
+              if (largePaste(text)) {
+                event.preventDefault()
+                attach([textAttachment(text)])
+              }
+            }}
+            placeholder={
+              locked ?? (running ? "Add a follow-up. Queue for later or steer this turn." : PROMPT_PLACEHOLDER)
+            }
+            className="composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-2"
+            data-testid="prompt"
+            aria-label="Message"
+            enterKeyHint="send"
+            aria-autocomplete="list"
+            aria-controls={trigger ? listId : undefined}
+            aria-expanded={trigger !== null}
+            aria-activedescendant={trigger && suggestions.length ? `${listId}-${activeIndex}` : undefined}
+          />
+        </div>
+        <div className="mt-2 flex min-w-0 items-center gap-1">
+          <input
+            ref={upload}
+            type="file"
+            accept={IMAGE_TYPES.join(",")}
+            multiple
+            className="hidden"
+            aria-label="Attach images"
+            onChange={(event) => {
+              void readFiles([...(event.target.files ?? [])])
+              event.target.value = ""
+            }}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            className="size-11 shrink-0"
+            disabled={locked !== null}
+            aria-label="Attach images"
+            onClick={() => upload.current?.click()}
+          >
+            <PaperclipIcon />
+          </Button>
+          <input
+            ref={uploadPdf}
+            type="file"
+            accept="application/pdf"
+            multiple
+            hidden
+            disabled={!pdf}
+            onChange={(event) => {
+              void readFiles([...(event.target.files ?? [])])
+              event.target.value = ""
+            }}
+          />
+          <span title={pdf ? "Attach PDF" : NEWER_SERVER}>
+            <Button
+              type="button"
+              variant="ghost"
+              className="size-11 shrink-0"
+              aria-label={pdf ? "Attach PDF" : `Attach PDF · ${NEWER_SERVER}`}
+              disabled={locked !== null || !pdf}
+              onClick={() => uploadPdf.current?.click()}
+            >
+              <FileTextIcon />
+            </Button>
+          </span>
+          {mcp && (
+            <Button
+              type="button"
+              variant="ghost"
+              className="size-11 shrink-0"
+              disabled={locked !== null}
+              aria-label="Attach MCP resource"
+              title="Attach MCP resource"
+              onClick={() => setMcpOpen(true)}
+            >
+              <PlusIcon />
+            </Button>
+          )}
+          <McpPicker open={mcpOpen} onOpenChange={setMcpOpen} listing={resources} pick={(target) => void attachResource(target)} />
+          <Pickers options={session.configOptions} omitted={session.configOmitted} ready={ready} />
+          {running && locked === null && (
+            <>
+              <select
+                className="h-11 max-w-24 rounded-lg border bg-background px-2 text-base"
+                aria-label="Follow-up action"
+                value={chosen}
+                onChange={(event) => setDelivery(deliveryOf(event.target.value))}
+              >
+                <option value="queue">{DELIVERY_LABELS.queue}</option>
+                <option value="steer">{DELIVERY_LABELS.steer}</option>
+                {lanes && <option value="interrupt">{DELIVERY_LABELS.interrupt}</option>}
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                className="size-11 shrink-0"
+                onClick={stop}
+                disabled={!ready}
+                data-testid="stop"
+                aria-label="Stop"
+              >
+                <SquareIcon className="size-3 fill-current" />
+              </Button>
+            </>
+          )}
+          <Button
+            type="submit"
+            className="h-11 shrink-0"
+            disabled={!ready || !hasPrompt(draft) || reading > 0}
+            data-testid="send"
+            title={running ? "Ctrl+Enter or Cmd+Enter uses the other action" : "Enter sends"}
+          >
+            <ArrowUpIcon />
+            <span>{running ? DELIVERY_LABELS[chosen] : "Send"}</span>
+          </Button>
+        </div>
+        {reading > 0 && (
+          <p className="pt-1 text-xs text-muted-foreground" role="status">
+            Reading files…
+          </p>
+        )}
+        {storageError && (
+          <p className="pt-1 text-xs text-destructive" role="status">
+            {storageError}
+          </p>
+        )}
+        {draft.attachments.some((item) => item.kind !== "context") && (
+          <p className="pt-1 text-xs text-muted-foreground">Attachments stay in this tab until sent.</p>
+        )}
+      </form>
+    </div>
+  )
+}

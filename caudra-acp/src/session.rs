@@ -1,69 +1,147 @@
 use std::collections::HashSet;
 use std::mem;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
     AvailableCommand, AvailableCommandsUpdate, CompactionId, CompactionStatus, ConfigOptionUpdate,
-    ContentBlock, CurrentModeUpdate, EmbeddedResourceResource, Error as AcpError, ImageContent,
-    PromptRequest, RequestId, SessionConfigOption, SessionId, SessionModeId, SessionUpdate,
-    StopReason, TextContent,
+    ContentBlock, EmbeddedResourceResource, Error as AcpError, ImageContent, Meta, PromptRequest,
+    SessionConfigOption, SessionId, SessionInfoUpdate, SessionUpdate, StopReason, TextContent,
 };
+use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
-use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
+use caudra_agent::code::render::RenderHost;
+use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::mentions::{self, Mention};
+use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::choice::Reasoning;
+use caudra_agent::session::control::{
+    AgentCommand, AutomationControl, CancelOutcome, CancelTarget, ControlReply, QueueRequest,
+    SessionCommand, SessionControl,
+};
+use caudra_agent::session::session_queue::SessionQueue;
+use caudra_agent::session::{
+    NativeSubscription, RunCancels, SessionEvent, SessionResourceSlot, SessionSnapshot,
+};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
-use caudra_agent::types::AgentEvent;
-use caudra_agent::{
-    AgentInput, AgentMode, Envelope, ImageMediaType, ImageSource, McpPromptRef, Message,
-    QueueItemId, SteeringQueue, mentions,
+use caudra_agent::types::{
+    AgentEvent, Answerer, BACKGROUND_EVENT_RUN_ID, CompactOutcome, HOST_EVENT_RUN_ID,
+    LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID,
 };
+use caudra_agent::{
+    AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
+};
+use caudra_automation::request::SessionSignal;
+use caudra_automation::snapshot::{AutomationEvent, PauseSource};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
-use caudra_providers::{ThinkingConfig, add_cost};
+use caudra_providers::pdf::{MAX_PROMPT_PDF_BASE64, pdf_pages_over_budget, pdfs_too_large};
+use caudra_providers::{
+    DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig, Timeouts, add_cost, provider,
+};
+use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::CaudraId;
+use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
-use flume::{Receiver, Sender, WeakSender};
+use caudra_storage::sessions::SessionLease;
+use flume::{Receiver, WeakSender};
+use serde_json::{Value, json};
 use smol::{Timer, future};
-use tracing::{debug, warn};
+use tracing::warn;
+use url::Url;
 
 use crate::asks::{
-    ClientUpdates, request_permission, resolve_presented_permission, update_presented_permission,
-    withdraw_asks,
+    ClientUpdates, NATIVE_PERMISSION_RESOLVED, NATIVE_QUESTION_RESOLVED, PermissionAsker,
+    present_native_question, present_permission_update, request_permission,
+    resolve_presented_permission, resolve_presented_question, withdraw_asks,
 };
+use crate::btw::{self, Btw};
 use crate::child_work::{
-    ChildContext, ChildTier, ChildWork, Children, StopOutcome, UNKNOWN_SUBAGENT, watch_tasks,
+    ChildContext, ChildTier, ChildWork, Children, StopOutcome, TaskEnds, UNKNOWN_SUBAGENT,
+    watch_tasks,
 };
 use crate::commands::{CommandCatalog, Invocation};
 use crate::errors::{
-    AUTH_REQUIRED_DETAILS, PROMPT_ACTIVE, STEER_COMPACT, agent_failure, auth_required,
-    invalid_params, invalid_request, invalid_target, session_ended,
+    AUTH_REQUIRED_DETAILS, agent_failure, auth_required, control_error, invalid_params,
+    invalid_target, session_ended,
 };
 use crate::methods::SessionSettings;
-use crate::outbound::{Outbound, PendingState, Written};
+use crate::outbound::{
+    Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, Pending, PendingState,
+};
+use crate::owner::{AdoptedSession, Owner, SessionView};
 use crate::plan_drafts::PlanDrafts;
+use crate::prompt_queue::{announce_queue, queue_listing};
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
-use crate::turn::{DRAIN_TIMEOUT, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit};
-use crate::{AcpRuntime, locked, methods, translate};
+use crate::turn::{DRAIN_TIMEOUT, PromptDirective, TurnEnd, Turns};
+use crate::{AcpRuntimeGuard, locked, methods, structured, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
+pub(crate) const LINK_OUTSIDE_TREE: &str =
+    "a file resource link must name a file in the session's directory";
+const FILE_SCHEME: &str = "file";
+const EVENT_TYPE: &str = "type";
+pub(crate) const AUTOMATION_FIRED: &str = "automation_fired";
+pub(crate) const AUTOMATION_NOTICE: &str = "automation_notice";
+const ABSORBED: &str = "absorbed";
+/// The agent reads a prompt's text, images and PDFs and would drop any other
+/// binary unread, so a prompt carrying one is refused instead.
+pub(crate) const BINARY_RESOURCE: &str = "Caudra cannot pass a binary resource to the model";
+const UNTYPED_BLOB: &str = "no MIME type";
+/// The runs the agent tags its work between turns with, which no stored turn
+/// holds.
+const BETWEEN_TURNS: [u64; 5] = [
+    WORKFLOW_EVENT_RUN_ID,
+    BACKGROUND_EVENT_RUN_ID,
+    MEMORY_EVENT_RUN_ID,
+    HOST_EVENT_RUN_ID,
+    LEARNING_EVENT_RUN_ID,
+];
 
 /// What a prompt asks the agent for.
-enum Submission {
+pub(crate) enum Submission {
     Turn(Box<AgentInput>),
     Compact,
+}
+
+/// The session's mode as its client last set it, which workflow agents,
+/// automation runs and autopilot's check-ins start in until a prompt sets
+/// the agent's own.
+#[derive(Clone, Default)]
+pub(crate) struct LiveMode(Arc<Mutex<AgentMode>>);
+
+impl LiveMode {
+    pub(crate) fn new(mode: AgentMode) -> Self {
+        Self(Arc::new(Mutex::new(mode)))
+    }
+
+    pub(crate) fn get(&self) -> AgentMode {
+        locked(&self.0).clone()
+    }
+
+    pub(crate) fn set(&self, mode: AgentMode) {
+        *locked(&self.0) = mode;
+    }
+
+    pub(crate) fn resolver(&self) -> ModeResolver {
+        let mode = self.clone();
+        Arc::new(move || mode.get())
+    }
 }
 
 /// One live session: its agent, the MCP servers it started, and the runtime
 /// it was resolved against.
 pub(crate) struct SessionState {
-    pub(crate) handle: InteractiveHandle,
-    pub(crate) mcp: Option<McpHandle>,
-    pub(crate) current_mode: AgentMode,
+    pub(crate) owner: Owner,
+    pub(crate) mcp: Live<McpHandle>,
+    /// The servers in `mcp` are a native tab's, which its front end shuts down.
+    pub(crate) shares_mcp: bool,
+    pub(crate) current_mode: LiveMode,
     /// Outlives mode switches, so each return to Plan revises the same plan.
     pub(crate) plan: Option<PlanTarget>,
     pub(crate) model: Model,
@@ -81,21 +159,73 @@ pub(crate) struct SessionState {
     /// The slash commands the client was last told, likewise.
     pub(crate) commands: Vec<AvailableCommand>,
     pub(crate) pending: PendingState,
+    /// Reaches every connection attached to the session.
+    pub(crate) outbound: Outbound,
     /// Resolves the relative paths an `@` mention names in a prompt.
     pub(crate) cwd: PathBuf,
     pub(crate) remote: bool,
-    pub(crate) runtime: AcpRuntime,
+    pub(crate) runtime: SessionView,
     /// What the builtin skills this session loads tailor their text to.
     pub(crate) model_policy: Arc<ModelPolicy>,
+    pub(crate) btw: Btw,
 }
 
 impl SessionState {
+    pub(crate) fn adopted(session: AdoptedSession, model_policy: Arc<ModelPolicy>) -> Self {
+        Self {
+            owner: Owner::adopted(
+                session.control,
+                session.events,
+                session.resources,
+                session.fork,
+            ),
+            mcp: Live::from(session.mcp),
+            shares_mcp: false,
+            current_mode: LiveMode::new(session.mode),
+            plan: None,
+            model: session.model,
+            thinking: session.thinking,
+            fast: session.fast,
+            boolean_options: true,
+            updates: ClientUpdates {
+                compaction: true,
+                notices: true,
+            },
+            child_tier: ChildTier::Vendor,
+            children: Children::default(),
+            announced: Vec::new(),
+            commands: Vec::new(),
+            pending: Arc::new(Mutex::new(Pending {
+                turns: Turns::adopted(),
+                ..Pending::default()
+            })),
+            outbound: Outbound::unattached(),
+            cwd: session.cwd,
+            remote: session.remote,
+            runtime: session.runtime,
+            model_policy,
+            btw: Btw::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headless(&self) -> &InteractiveHandle {
+        self.owner
+            .spawned()
+            .expect("the fixture owns a spawned session")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headless_mut(&mut self) -> &mut InteractiveHandle {
+        self.owner.spawned_mut()
+    }
+
     pub(crate) fn id(&self) -> SessionId {
-        SessionId::from(self.handle.session_id.to_string())
+        SessionId::from(self.owner.session().to_string())
     }
 
     pub(crate) fn mode_id(&self) -> &'static str {
-        if self.current_mode.is_planning() {
+        if self.current_mode.get().is_planning() {
             methods::MODE_PLAN
         } else {
             methods::MODE_BUILD
@@ -109,7 +239,7 @@ impl SessionState {
             thinking: &self.thinking,
             fast: self.fast,
             mode_id: self.mode_id(),
-            permission_mode: &self.handle.permissions.mode(),
+            permission_mode: &self.owner.permissions().mode(),
             boolean_options: self.boolean_options,
         })
     }
@@ -122,15 +252,12 @@ impl SessionState {
 
     /// Tells the client the options changed, unless they did not, and returns
     /// them whole.
-    pub(crate) fn announce_options(
-        &mut self,
-        outbound: &Outbound,
-        model_specs: &[String],
-    ) -> Vec<SessionConfigOption> {
+    pub(crate) fn announce_options(&mut self, model_specs: &[String]) -> Vec<SessionConfigOption> {
         let options = self.config_options(model_specs);
         if options != self.announced {
             let update = ConfigOptionUpdate::new(options.clone());
-            outbound.session_update(&self.id(), SessionUpdate::ConfigOptionUpdate(update));
+            self.outbound
+                .session_update(&self.id(), SessionUpdate::ConfigOptionUpdate(update));
             self.announced.clone_from(&options);
         }
         options
@@ -138,7 +265,18 @@ impl SessionState {
 
     /// Tells the client which slash commands the session offers, unless that
     /// did not change since it was last told.
-    pub(crate) fn announce_commands(&mut self, outbound: &Outbound) {
+    pub(crate) fn announce_commands(&mut self) {
+        let outbound = self.outbound.clone();
+        self.tell_commands(&outbound);
+    }
+
+    /// For a client that opened the session again and holds no list yet.
+    pub(crate) fn reannounce_commands(&mut self, connection: &Outbound) {
+        self.commands.clear();
+        self.tell_commands(connection);
+    }
+
+    fn tell_commands(&mut self, outbound: &Outbound) {
         let commands = self.catalog().commands();
         if commands != self.commands {
             let update = AvailableCommandsUpdate::new(commands.clone());
@@ -147,103 +285,48 @@ impl SessionState {
         }
     }
 
-    /// For a client that opened the session again and holds no list yet.
-    pub(crate) fn reannounce_commands(&mut self, outbound: &Outbound) {
-        self.commands.clear();
-        self.announce_commands(outbound);
-    }
-
     fn catalog(&self) -> CommandCatalog {
-        CommandCatalog::of(&self.runtime.registry, self.mcp.as_ref())
+        CommandCatalog::of(&self.runtime.registry, self.mcp.current().as_ref())
     }
 
     pub(crate) fn offers_fast(&self) -> bool {
         self.boolean_options && self.model.supports_fast()
     }
 
-    /// Where `session/set_mode` and the `mode` option both land.
-    pub(crate) fn set_mode(&mut self, mode_id: &str, outbound: &Outbound) -> Result<(), AcpError> {
-        self.switch_mode(mode_id)?;
-        let update = CurrentModeUpdate::new(SessionModeId::from(mode_id.to_owned()));
-        outbound.session_update(&self.id(), SessionUpdate::CurrentModeUpdate(update));
-        Ok(())
-    }
-
-    pub(crate) fn switch_mode(&mut self, mode_id: &str) -> Result<(), AcpError> {
-        let mode = methods::mode_id_to_agent_mode_for_session(
-            mode_id,
-            &self.cwd,
-            self.runtime.workspace_session.as_ref(),
-            self.runtime.local_documents.as_deref(),
-            self.handle.session_id.as_str(),
-            self.plan.as_ref(),
-        )
-        .ok_or_else(|| invalid_params(&format!("unknown mode: {mode_id}")))?;
-        if let Some(plan) = mode.plan_target() {
-            self.plan = Some(plan);
-        }
-        self.current_mode = mode;
-        Ok(())
-    }
-
-    /// Registers `id` as the turn's answer before the agent can finish it.
-    /// While one is still owed an answer, a prompt delivered as a steer joins
-    /// the running turn and any other is refused.
-    pub(crate) fn prompt(&self, id: RequestId, request: &PromptRequest) -> Result<(), AcpError> {
-        let directive = PromptDirective::of(request.meta.as_ref());
-        let mut pending = locked(&self.pending);
-        if pending.agent_gone {
-            return Err(session_ended());
-        }
-        if let Some(owed) = pending.prompt.as_mut() {
-            // A client steers by cancelling and prompting again at once, so
-            // that prompt waits for the cancelled turn instead of being refused.
-            if owed.cancelled
-                && !directive.steer
-                && owed.next.is_none()
-                && let Submission::Turn(input) = self.submission(&request.prompt)?
-            {
-                owed.next = Some(Leftover::new(id, directive.identity, *input));
-                return Ok(());
-            }
-            if !directive.steer || owed.cancelled {
-                return Err(invalid_request(PROMPT_ACTIVE));
-            }
-            let Submission::Turn(input) = self.submission(&request.prompt)? else {
-                return Err(invalid_request(STEER_COMPACT));
-            };
-            owed.steers.push(Steer {
-                request: id,
-                identity: directive.identity,
-                item: self.handle.steering.push(*input),
-                consumed: false,
-            });
-            return Ok(());
-        }
-        let submission = self.submission(&request.prompt)?;
-        let sent = match submission {
-            Submission::Turn(input) => self.handle.input_tx.send(*input).is_ok(),
-            Submission::Compact => self.handle.compact_tx.send(()).is_ok(),
-        };
-        if !sent {
-            return Err(session_ended());
-        }
-        pending.prompt = Some(OwedPrompt::new(id, directive.identity));
-        Ok(())
+    /// Hands the prompt to the session's queue. While a turn is owed an
+    /// answer, a prompt delivered as a steer joins it, one delivered to the
+    /// queue waits for a turn of its own, an interrupt replaces it, and in a
+    /// session Caudra runs itself any other is refused, as
+    /// [`crate::turn::Turns::admits`] says.
+    pub(crate) fn prompt(&self, caller: Caller, request: &PromptRequest) -> Result<(), AcpError> {
+        let directive = PromptDirective::of(request.meta.as_ref())?;
+        self.queue_prompt(caller, directive, &request.prompt)
     }
 
     /// A prompt naming an offered slash command runs it as the TUI does;
-    /// any other text is a turn as typed.
-    fn submission(&self, blocks: &[ContentBlock]) -> Result<Submission, AcpError> {
-        let (message, images) = extract_prompt_content(blocks);
+    /// any other text is a turn as typed, stored under `message_id` when the
+    /// client named one.
+    pub(crate) fn submission(
+        &self,
+        blocks: &[ContentBlock],
+        message_id: Option<CaudraId>,
+    ) -> Result<Submission, AcpError> {
+        let link_root = (!self.remote)
+            .then(|| self.cwd.canonicalize().ok())
+            .flatten();
+        let content = extract_prompt_content(blocks, link_root.as_deref())?;
+        if !content.documents.is_empty() {
+            check_page_budget(&content.documents, &self.reading_model())?;
+        }
         let catalog = self.catalog();
-        let (preamble, prompt) = match catalog.route(&message) {
+        let (preamble, prompt) = match catalog.route(&content.text) {
             None => (Vec::new(), None),
             Some(Invocation::Compact) => return Ok(Submission::Compact),
             Some(Invocation::Skill(name)) => {
                 let serve = SkillServe {
                     model_policy: Arc::clone(&self.model_policy),
                     task_model_choice: self.runtime.config.task_model_choice,
+                    root: self.cwd.clone(),
                 };
                 let body = skill::load(&self.runtime.registry, name, &serve)
                     .map_err(|error| invalid_params(&error))?;
@@ -265,31 +348,34 @@ impl SessionState {
                 (Vec::new(), Some(Box::new(prompt)))
             }
         };
-        Ok(Submission::Turn(Box::new(AgentInput {
+        let mut input = AgentInput {
             preamble,
             prompt,
-            ..self.input(message, images)
-        })))
+            documents: content.documents,
+            ..self.input(content.text, content.images, message_id)
+        };
+        for mention in content.linked {
+            if !input.mentions.contains(&mention) {
+                input.mentions.push(mention);
+            }
+        }
+        Ok(Submission::Turn(Box::new(input)))
     }
 
-    fn input(&self, message: String, images: Vec<ImageSource>) -> AgentInput {
-        let mentions = if self.remote {
-            mentions::scan_remote(&message)
-                .into_iter()
-                .map(|(_, mention)| mention)
-                .collect()
-        } else {
-            mentions::scan(&message, |path| self.cwd.join(path).exists())
-                .into_iter()
-                .map(|(_, mention)| mention)
-                .collect()
-        };
+    pub(crate) fn input(
+        &self,
+        message: String,
+        images: Vec<ImageSource>,
+        message_id: Option<CaudraId>,
+    ) -> AgentInput {
         AgentInput {
+            mentions: mentions_in(&message, &self.cwd, self.remote),
             message,
-            mode: self.current_mode.clone(),
+            message_id: Some(message_id.unwrap_or_else(CaudraId::generate)),
+            mode: self.current_mode.get(),
             plan: self.plan.clone(),
             images,
-            mentions,
+            documents: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),
             thinking: self.thinking.clone(),
@@ -299,13 +385,14 @@ impl SessionState {
         }
     }
 
-    pub(crate) fn set_model(&mut self, model: Model) -> Result<(), AcpError> {
-        self.handle
-            .model_tx
-            .send(model.clone())
-            .map_err(|_| session_ended())?;
-        self.follow_model(model);
-        Ok(())
+    /// The session's model as its provider adjusts it, as the agent runs it,
+    /// which alone says whether it reads PDFs.
+    fn reading_model(&self) -> Model {
+        let mut model = self.model.clone();
+        if let Err(error) = provider::adjust_model(&mut model, Timeouts::default()) {
+            warn!(model = %model.id, %error, "PDF support unknown");
+        }
+        model
     }
 
     /// Moves the session onto `model`, which the agent already runs.
@@ -314,41 +401,104 @@ impl SessionState {
         self.fit_reasoning();
     }
 
-    /// As the TUI reconciles a model switch: what the model cannot honour
-    /// turns off, and a level it can stays as asked, snapped on each turn.
     pub(crate) fn fit_reasoning(&mut self) {
-        if !self.model.supports_thinking() {
-            self.thinking = ThinkingConfig::Off;
-        }
-        if !self.model.supports_fast() {
-            self.fast = false;
-        }
+        let fitted = Reasoning::fitted(mem::take(&mut self.thinking), self.fast, &self.model);
+        self.thinking = fitted.thinking;
+        self.fast = fitted.fast;
     }
 
     /// Withdraws every question the turn still has before the client, whose
-    /// answers are dropped on arrival, and stops the agent. A prompt no run
-    /// took yet is withdrawn too and answered at once; otherwise the event
-    /// pump answers it `cancelled` once the turn drains.
-    pub(crate) fn cancel(&self, outbound: &Outbound) {
-        withdraw_asks(self, outbound);
-        let mut pending = locked(&self.pending);
-        let unstarted = self.handle.pending_inputs.withdraw() > 0;
-        match pending.prompt.take() {
-            Some(owed) if unstarted => {
-                owed.abandon(outbound, &self.handle.steering, TurnEnd::cancelled());
-            }
-            Some(mut owed) => {
-                if let Some(next) = owed.next.take() {
-                    next.answer(outbound, &Ok(StopReason::Cancelled));
-                }
-                owed.cancelled = true;
-                pending.prompt = Some(owed);
+    /// answers are dropped on arrival, and stops the agent. The queue
+    /// empties, as the TUI's does: each prompt in it leaves announced, which
+    /// answers it `cancelled`, and the event pump answers the running turn's
+    /// `cancelled` once it drains. As a stop in the TUI does, it ends
+    /// autopilot and holds the session's automations until the next prompt.
+    pub(crate) fn cancel(&self) {
+        self.stop_turn(true, |handle| {
+            let _ = handle.cancel_tx.try_send(());
+        });
+    }
+
+    /// What [`Self::cancel`] does, with `stop` reaching the agent. Without
+    /// `drops_queue`, the prompts waiting in the queue stay owed and wait on.
+    fn stop_turn(&self, drops_queue: bool, stop: impl FnOnce(&InteractiveHandle)) {
+        let handle = match &self.owner {
+            Owner::Spawned { handle, .. } => handle,
+            Owner::Adopted { .. } => return,
+        };
+        withdraw_asks(self, &handle.cancels);
+        if drops_queue {
+            let mut pending = locked(&self.pending);
+            if pending.turns.cancel(&self.outbound) {
                 pending.cancel_signal.raise();
             }
-            None => {}
+            drop(pending);
+            if handle.cancels.current().is_some() {
+                handle.queue.call_off();
+            }
+            handle.queue.withdraw_prompts();
         }
-        drop(pending);
-        let _ = self.handle.cancel_tx.try_send(());
+        stop(handle);
+        handle.end_autopilot(AutopilotStopper::Interrupt);
+        handle.automation_signal(SessionSignal::Pause {
+            by: PauseSource::User,
+        });
+    }
+
+    pub(crate) fn cancel_from(
+        &self,
+        connection: ConnectionId,
+        run_id: Option<u64>,
+        caller: Option<Caller>,
+    ) {
+        if let Owner::Adopted { .. } = &self.owner {
+            return crate::adopted::cancel(self, connection, run_id, caller);
+        }
+        let current = locked(&self.pending).announced_run;
+        let outcome = match (run_id, self.owner.spawned()) {
+            (Some(run_id), Some(handle)) => self.cancel_run(handle, run_id, current),
+            _ => {
+                let running = self.busy();
+                self.cancel();
+                current
+                    .filter(|_| running)
+                    .map_or(CancelOutcome::Idle, |run_id| CancelOutcome::Cancelled {
+                        run_id,
+                    })
+            }
+        };
+        crate::adopted::reply_cancel(&self.outbound, caller, Ok(outcome));
+    }
+
+    /// The agent decides whether `run_id` is still to stop, so a cancel meant
+    /// for a run that ended never reaches the next one, and one naming a run
+    /// not started yet waits for it. Stopping the announced run ends its
+    /// prompt and the queue as [`Self::cancel`] does; a run the session
+    /// started on its own goes alone, and the prompts queued behind it wait on.
+    fn cancel_run(
+        &self,
+        handle: &InteractiveHandle,
+        run_id: u64,
+        announced: Option<u64>,
+    ) -> CancelOutcome {
+        let prompted = !handle.cancels.automatic(run_id);
+        let outcome = handle.cancel_run(CancelTarget::Run(run_id));
+        if announced == Some(run_id) && outcome == (CancelOutcome::Cancelled { run_id }) {
+            self.stop_turn(prompted, |_| {});
+        }
+        outcome
+    }
+
+    /// Forgets `connection`. In a session another owner runs, its retry is
+    /// answered `cancelled` and its prompts leave the owner's queue. In one
+    /// Caudra runs itself, its prompts are the session's and wait on in the
+    /// queue for every connection, as a reloading browser tab expects.
+    pub(crate) fn detach(&self, connection: ConnectionId) {
+        self.outbound.detach(|id| id == connection);
+        match &self.owner {
+            Owner::Adopted { .. } => crate::adopted::detach(self, connection),
+            Owner::Spawned { .. } => locked(&self.pending).turns.forget_controller(connection),
+        }
     }
 
     /// Stops one running subagent, leaving the turn that delegated to it
@@ -356,9 +506,16 @@ impl SessionState {
     /// is left alone and answered with how it ended.
     pub(crate) fn cancel_subagent(&self, subagent_id: &str) -> Result<StopOutcome, AcpError> {
         if self.children.running(subagent_id) {
-            self.handle
-                .subagent_cancels
-                .cancel_or_precancel(subagent_id.to_owned());
+            match &self.owner {
+                Owner::Spawned { handle, .. } => handle
+                    .subagent_cancels
+                    .cancel_or_precancel(subagent_id.to_owned()),
+                Owner::Adopted { control, .. } => control
+                    .run_command(AgentCommand::CancelSubagent {
+                        tool_use_id: subagent_id.to_owned(),
+                    })
+                    .map_err(control_error)?,
+            }
             return Ok(StopOutcome::Stopped);
         }
         self.children
@@ -369,93 +526,150 @@ impl SessionState {
             .ok_or_else(|| invalid_target(&format!("{UNKNOWN_SUBAGENT}: {subagent_id}")))
     }
 
-    /// Whether `id` is a `session/prompt` this session still owes an answer,
-    /// as the prompt, a steer that joined its turn, or the prompt waiting
-    /// behind a cancel.
-    pub(crate) fn owes(&self, id: &RequestId) -> bool {
-        locked(&self.pending).prompt.as_ref().is_some_and(|owed| {
-            owed.request == *id
-                || owed.steers.iter().any(|steer| steer.request == *id)
-                || owed.next.as_ref().is_some_and(|next| next.request() == id)
-        })
+    /// Whether the session runs a turn, or waits on its client to answer a
+    /// question.
+    pub(crate) fn busy(&self) -> bool {
+        let pending = locked(&self.pending);
+        pending.turns.busy() || !pending.asks.is_empty()
+    }
+
+    /// Whether `caller` is a `session/prompt` this session still owes an
+    /// answer.
+    pub(crate) fn owes(&self, caller: &Caller) -> bool {
+        locked(&self.pending).turns.owes(caller)
     }
 
     /// Stops the agent and its MCP servers. The event pump dies with the
-    /// agent, so the prompt it owed an answer to is answered here or the
-    /// client waits on it forever.
-    pub(crate) async fn stop(self, outbound: &Outbound) -> AcpRuntime {
-        if let Some(owed) = locked(&self.pending).prompt.take() {
-            owed.abandon(outbound, &self.handle.steering, TurnEnd::cancelled());
-        }
-        let InteractiveHandle {
-            input_tx,
-            cancel_tx,
-            task,
-            ..
-        } = self.handle;
-        let _ = cancel_tx.try_send(());
-        drop(input_tx);
-        task.await;
-        if let Some(mcp) = self.mcp {
+    /// agent, so every prompt the session owes is answered here or its
+    /// client waits on it forever: `cancelled` when the session stopped its
+    /// own agent, and as ended when another owner keeps running it, whose
+    /// queue gives back the prompts its controllers left there first.
+    /// Answers the runtime it ran on, and the session's lease, for the
+    /// caller to keep until that has stopped too.
+    pub(crate) async fn stop(
+        self,
+    ) -> Option<(Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>)> {
+        let end = match &self.owner {
+            Owner::Adopted { .. } => {
+                let _ = crate::adopted::withdraw_all(&self).recv_async().await;
+                Err(session_ended())
+            }
+            Owner::Spawned { .. } => Ok(StopReason::Cancelled),
+        };
+        locked(&self.pending).turns.close(&self.outbound, &end);
+        let stopped = self.owner.stop().await?;
+        if let Some(mcp) = self.mcp.current().filter(|_| !self.shares_mcp) {
             mcp.shutdown().await;
         }
-        self.runtime
+        Some(stopped)
+    }
+
+    pub(crate) fn start_pump(&mut self, server: WeakSender<Incoming>, initial_cost: Option<f64>) {
+        let task = smol::spawn(self.event_pump(server, initial_cost).run());
+        match &mut self.owner {
+            Owner::Spawned { .. } => task.detach(),
+            Owner::Adopted { pump, .. } => *pump = Some(task),
+        }
     }
 
     pub(crate) fn event_pump(
-        &self,
-        outbound: Outbound,
+        &mut self,
         server: WeakSender<Incoming>,
         initial_cost: Option<f64>,
     ) -> EventPump {
+        let background = self.owner.background();
+        let ends = background
+            .clone()
+            .filter(|_| self.child_tier == ChildTier::Vendor)
+            .map(|tasks| TaskEnds::new(tasks, self.id()));
+        let source = self.pump_source();
         EventPump {
-            events: self.handle.event_rx.clone(),
-            runs: self.handle.run_rx.clone(),
-            cancel: self.handle.cancel_tx.clone(),
-            input: self.handle.input_tx.downgrade(),
-            steering: self.handle.steering.clone(),
+            events: self.owner.pump_events(),
+            source,
             drain_timeout: DRAIN_TIMEOUT,
             session_id: self.id(),
-            outbound,
+            outbound: self.outbound.clone(),
             server,
             pending: Arc::clone(&self.pending),
+            permissions: Arc::clone(self.owner.permissions()),
             registry: Arc::clone(&self.runtime.registry),
             cwd: self.cwd.clone(),
             home: paths::home(),
             initial_cost,
             updates: self.updates.clone(),
-            child: ChildWork::new(self.child_tier, self.id(), self.children.clone()),
-            background: self
-                .handle
-                .background
-                .clone()
-                .filter(|_| self.child_tier == ChildTier::Vendor),
+            child: ChildWork::new(self.child_tier, self.id(), self.children.clone(), ends),
+            background,
         }
+    }
+
+    pub(crate) fn pump_source(&self) -> PumpSource {
+        match &self.owner {
+            Owner::Spawned { handle, .. } => PumpSource::Spawned {
+                runs: handle.run_rx.clone(),
+                cancels: Arc::clone(&handle.cancels),
+                queue: handle.queue.clone(),
+                media: MediaStore::new(&handle.state_dir),
+            },
+            Owner::Adopted {
+                control, resources, ..
+            } => PumpSource::Adopted {
+                control: Arc::clone(control),
+                resources: resources.live.clone(),
+                media: MediaStore::new(&resources.storage),
+            },
+        }
+    }
+}
+
+/// The `_caudra/event` that tells the session's clients a firing once it has ended, or a notice
+/// as its script sent it.
+fn automation_notice(event: &AutomationEvent) -> Option<Value> {
+    match event {
+        AutomationEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
+            let mut event = json!(firing);
+            event[EVENT_TYPE] = json!(AUTOMATION_FIRED);
+            if let Some(absorbed) = absorbed {
+                event[ABSORBED] = json!(absorbed);
+            }
+            Some(event)
+        }
+        AutomationEvent::Notice {
+            automation,
+            fire_id,
+            text,
+        } => Some(json!({
+            EVENT_TYPE: AUTOMATION_NOTICE,
+            "automation": automation,
+            "fire_id": fire_id,
+            "text": text,
+        })),
+        AutomationEvent::Firing { .. }
+        | AutomationEvent::Session(_)
+        | AutomationEvent::Automation(_)
+        | AutomationEvent::Outbox(_)
+        | AutomationEvent::SaveSession => None,
     }
 }
 
 /// What wakes the event pump other than an agent event.
 enum Wake {
+    Boundary(SessionSnapshot),
     /// The client cancelled the owed prompt, so its drain wait starts.
     Cancelled,
     /// The cancelled turn did not end within the drain wait.
     Drained,
     /// The agent's events stopped for good.
     Ended,
+    /// A run started, which may say something before its first event does.
+    Announced(Box<InteractiveRun>),
+    /// The agent announces no more runs.
+    Unannounced,
 }
 
 /// Turns one session's agent events into the client's session updates.
 pub(crate) struct EventPump {
-    pub(crate) events: Receiver<Envelope>,
-    /// Each run as it starts, ahead of its events, saying whether a prompt
-    /// started it or the agent did on its own.
-    pub(crate) runs: Receiver<InteractiveRun>,
-    /// Stops a run the client was told failed, so it does not carry on unseen.
-    pub(crate) cancel: Sender<()>,
-    /// Where a steer no turn took starts the next one. Weak, so the agent
-    /// still sees its input close when the session stops.
-    pub(crate) input: WeakSender<AgentInput>,
-    pub(crate) steering: SteeringQueue,
+    pub(crate) events: NativeSubscription,
+    pub(crate) source: PumpSource,
     /// How long a cancelled turn may take to report its end.
     pub(crate) drain_timeout: Duration,
     pub(crate) session_id: SessionId,
@@ -464,6 +678,8 @@ pub(crate) struct EventPump {
     /// the main loop owns them.
     pub(crate) server: WeakSender<Incoming>,
     pub(crate) pending: PendingState,
+    /// What settles a permission request no connection could be sent.
+    pub(crate) permissions: Arc<PermissionManager>,
     /// The session's own tools, which name the kind each call reports.
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) cwd: PathBuf,
@@ -471,49 +687,151 @@ pub(crate) struct EventPump {
     pub(crate) initial_cost: Option<f64>,
     pub(crate) updates: ClientUpdates,
     pub(crate) child: ChildWork,
-    /// The shells to report, for a client that reads `_caudra/task/*`.
+    /// The tasks to report: their transcript saves, and to a client that
+    /// reads `_caudra/*` their shells and subagent ends too.
     pub(crate) background: Option<BackgroundTasks>,
 }
 
+pub(crate) enum PumpSource {
+    Spawned {
+        runs: Receiver<InteractiveRun>,
+        cancels: Arc<RunCancels>,
+        queue: SessionQueue,
+        /// Where the echo of a prompt a run took keeps its images.
+        media: MediaStore,
+    },
+    Adopted {
+        control: Arc<dyn SessionControl>,
+        resources: SessionResourceSlot,
+        media: MediaStore,
+    },
+}
+
+impl PumpSource {
+    async fn announced(&self) -> Wake {
+        match self {
+            Self::Spawned { runs, .. } => runs
+                .recv_async()
+                .await
+                .map_or(Wake::Unannounced, |run| Wake::Announced(Box::new(run))),
+            Self::Adopted { .. } => future::pending().await,
+        }
+    }
+
+    fn waiting(&self) -> Vec<InteractiveRun> {
+        match self {
+            Self::Spawned { runs, .. } => runs.try_iter().collect(),
+            Self::Adopted { .. } => Vec::new(),
+        }
+    }
+
+    /// Tells every connection attached to session `sid` what its queue
+    /// holds now. Another owner's queue is announced once it lists it.
+    fn announce_queue(&self, outbound: &Outbound, sid: &SessionId) {
+        match self {
+            Self::Spawned { queue, .. } => {
+                announce_queue(outbound, sid, &queue_listing(queue.listing()));
+            }
+            Self::Adopted { control, .. } => {
+                let (reply, listed) = ControlReply::channel();
+                if control
+                    .request(SessionCommand::Queue(QueueRequest::List { reply }).into())
+                    .is_err()
+                {
+                    return;
+                }
+                let (outbound, sid) = (outbound.clone(), sid.clone());
+                smol::spawn(async move {
+                    if let Ok(Ok(listing)) = listed.recv_async().await {
+                        announce_queue(&outbound, &sid, &queue_listing(listing));
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn cancel(&self, run_id: u64) {
+        match self {
+            Self::Spawned { cancels, .. } => {
+                cancels.cancel(CancelTarget::Run(run_id));
+            }
+            Self::Adopted { control, .. } => {
+                let _ = control.request(
+                    SessionCommand::CancelRun {
+                        target: CancelTarget::Run(run_id),
+                        reply: ControlReply::ignored(),
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+}
+
 impl EventPump {
-    /// Holds every event back until `announced` settles, so nothing about a
-    /// session reaches the client before the response that names it.
-    pub(crate) fn spawn(self, announced: Written) {
-        smol::spawn(async move {
-            announced.wait().await;
-            self.run().await;
-        })
-        .detach();
+    #[cfg(test)]
+    fn with_cancels(mut self, run_cancels: Arc<RunCancels>) -> Self {
+        if let PumpSource::Spawned { cancels, .. } = &mut self.source {
+            *cancels = run_cancels;
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn with_runs(mut self, receiver: Receiver<InteractiveRun>) -> Self {
+        if let PumpSource::Spawned { runs, .. } = &mut self.source {
+            *runs = receiver;
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn(self) {
+        smol::spawn(self.run()).detach();
     }
 
     async fn run(self) {
         let Self {
             events,
-            runs,
-            cancel,
-            input,
-            steering,
+            source,
             drain_timeout,
             session_id: sid,
             outbound,
             server,
             pending,
+            permissions,
             registry,
-            cwd,
+            mut cwd,
             home,
             initial_cost,
             updates,
             mut child,
-            background,
+            mut background,
         } = self;
-        let _task_watch = background
-            .map(|background| smol::spawn(watch_tasks(background, outbound.clone(), sid.clone())));
+        let render_outbound = outbound.clone();
+        let _render_host = sid
+            .0
+            .parse()
+            .ok()
+            .map(|session| RenderHost::new(session, move || render_outbound.renders_html()));
+        let mut ends = child.task_ends();
+        let watch = |background: &Option<BackgroundTasks>, ends: &Option<TaskEnds>| {
+            background.as_ref().map(|background| {
+                smol::spawn(watch_tasks(
+                    background.clone(),
+                    outbound.clone(),
+                    sid.clone(),
+                    ends.clone(),
+                ))
+            })
+        };
+        let mut task_watch = watch(&background, &ends);
         let turn = TurnOutput {
             outbound: &outbound,
             sid: &sid,
             pending: &pending,
-            steering: &steering,
-            input: &input,
+            source: &source,
         };
         let cancelled = locked(&pending).cancel_signal.clone();
         let mut cost_total = initial_cost;
@@ -526,7 +844,8 @@ impl EventPump {
         let mut announced = OpenCalls::new();
         // The plan a streaming `todo_write` is writing, and the last one stored.
         let mut plans = PlanDrafts::default();
-        // The assistant message being streamed, which names its chunks.
+        // The assistant message being streamed, which names its chunks until
+        // its turn or run ends, so no later message reuses a stopped one's id.
         let mut reply: Option<MessageCursor> = None;
         // The run serving the owed prompt, once its start or one of its
         // events named it.
@@ -537,43 +856,134 @@ impl EventPump {
         let mut answerless: HashSet<u64> = HashSet::new();
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
+        let mut runs_announced = true;
+        let mut cards = structured::Stream::new(&cwd);
+        // The first run of the session's current loop: a turn of one before
+        // it that still reports ended at a boundary since.
+        let mut first_run_id = events.snapshot.first_run_id;
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
-                async { events.recv_async().await.map_err(|_| Wake::Ended) },
+                async {
+                    match events.recv_event_async().await {
+                        Ok(SessionEvent::Envelope(event)) => {
+                            if matches!(source, PumpSource::Adopted { .. }) {
+                                outbound.event_sequence(&sid, event.sequence);
+                            }
+                            Ok(event.into_envelope())
+                        }
+                        Ok(SessionEvent::Boundary(snapshot)) => Err(Wake::Boundary(snapshot)),
+                        Err(_) => Err(Wake::Ended),
+                    }
+                },
                 future::or(
                     async {
                         cancelled.raised().await;
                         Err(Wake::Cancelled)
                     },
-                    async {
-                        match drain_deadline {
-                            Some(deadline) => {
-                                Timer::at(deadline).await;
-                                Err(Wake::Drained)
+                    future::or(
+                        async {
+                            match drain_deadline {
+                                Some(deadline) => {
+                                    Timer::at(deadline).await;
+                                    Err(Wake::Drained)
+                                }
+                                None => future::pending().await,
                             }
-                            None => future::pending().await,
-                        }
-                    },
+                        },
+                        async {
+                            if !runs_announced {
+                                return future::pending().await;
+                            }
+                            Err(source.announced().await)
+                        },
+                    ),
                 ),
             )
             .await;
+            let (started, wake) = match wake {
+                Err(Wake::Announced(run)) => (Some(*run), None),
+                Err(Wake::Unannounced) => {
+                    runs_announced = false;
+                    (None, None)
+                }
+                wake => (None, Some(wake)),
+            };
             // A run is announced before its first event, so every run whose
             // events or drain are handled below is known here.
-            for run in runs.try_iter() {
+            for run in started.into_iter().chain(source.waiting()) {
+                locked(&pending).announced_run = Some(run.run_id);
+                if run.closes_interruption {
+                    outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));
+                }
                 if run.automatic {
                     answerless.insert(run.run_id);
                 } else if turn_run.is_none() && turn.owed() {
                     turn_run = Some(run.run_id);
                 }
             }
+            let Some(wake) = wake else {
+                continue;
+            };
             let Envelope {
                 event,
                 subagent,
                 run_id,
                 ..
             } = match wake {
+                Ok(envelope)
+                    if envelope.subagent.is_none()
+                        && envelope.task.is_none()
+                        && envelope.workflow.is_none()
+                        && envelope.run_id < first_run_id =>
+                {
+                    continue;
+                }
                 Ok(envelope) => envelope,
+                Err(Wake::Boundary(snapshot)) => {
+                    if matches!(source, PumpSource::Spawned { .. }) {
+                        continue;
+                    }
+                    if let Some(moved) = snapshot.cwd.as_ref().filter(|moved| **moved != cwd) {
+                        cwd.clone_from(moved);
+                        if let Some(server) = server.upgrade() {
+                            let _ = server.send(Incoming::Relocated {
+                                session: sid.clone(),
+                                cwd: cwd.clone(),
+                            });
+                        }
+                    }
+                    outbound.boundary(&sid, &snapshot);
+                    first_run_id = snapshot.first_run_id;
+                    if let PumpSource::Adopted { resources, .. } = &source {
+                        locked(&pending)
+                            .turns
+                            .boundary(snapshot.first_run_id, &outbound);
+                        let current = resources.load().background.clone();
+                        let unchanged = match (&background, &current) {
+                            (Some(before), Some(after)) => before.same_runtime(after),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !unchanged {
+                            drop(task_watch.take());
+                            background = current;
+                            child.replace_background(background.clone());
+                            ends = child.task_ends();
+                            task_watch = watch(&background, &ends);
+                        }
+                    }
+                    turn_run = None;
+                    answerless.clear();
+                    drain_deadline = None;
+                    announced.clear();
+                    plans = PlanDrafts::default();
+                    reply = None;
+                    compaction = None;
+                    turn_spend = translate::TurnSpend::default();
+                    cards = structured::Stream::new(&cwd);
+                    continue;
+                }
                 Err(Wake::Cancelled) => {
                     if turn.cancelled() {
                         drain_deadline.get_or_insert_with(|| Instant::now() + drain_timeout);
@@ -590,8 +1000,9 @@ impl EventPump {
                         drain_timeout_ms = drain_timeout.as_millis(),
                         "cancelled turn did not end in time; answering its prompt cancelled"
                     );
-                    answerless.extend(turn_run.take());
-                    turn.settle_open_calls(&mut announced, &mut plans, true);
+                    let run = turn_run.take();
+                    answerless.extend(run);
+                    turn.settle_open_calls(&mut announced, &mut plans, true, run);
                     let spend = mem::take(&mut turn_spend);
                     turn.answer(TurnEnd::Stopped {
                         stop: StopReason::Cancelled,
@@ -599,26 +1010,96 @@ impl EventPump {
                     });
                     continue;
                 }
+                Err(Wake::Announced(_) | Wake::Unannounced) => continue,
                 Err(Wake::Ended) => {
-                    turn.settle_open_calls(&mut announced, &mut plans, true);
+                    if let Some(ends) = &ends {
+                        ends.release_all(&outbound);
+                    }
+                    turn.settle_open_calls(&mut announced, &mut plans, true, None);
                     let mut owed = locked(&pending);
                     owed.agent_gone = true;
-                    if let Some(prompt) = owed.prompt.take() {
-                        prompt.abandon(&outbound, &steering, TurnEnd::Failed(session_ended()));
-                    }
+                    owed.turns.close(&outbound, &Err(session_ended()));
                     return;
                 }
             };
+            let run = session_run(run_id);
             // Subagent stream events stay out of the transcript, but their
             // turns and side calls still spend session money.
             add_cost(&mut cost_total, billed_cost(&event));
             if let AgentEvent::TurnComplete(tc) = &event {
                 turn_spend.add(tc);
             }
+            if let AgentEvent::Aside(aside) = &event {
+                let (method, params) = btw::published(&sid, aside);
+                outbound.notify_ext(method, params);
+                continue;
+            }
+            if let AgentEvent::Automation(automation) = &event {
+                if let Some(event) = automation_notice(automation) {
+                    outbound.notify_ext(
+                        structured::EVENT_METHOD,
+                        json!({ "sessionId": sid, "runId": null, "event": event }),
+                    );
+                }
+                continue;
+            }
+            if let AgentEvent::SessionState(_) | AgentEvent::AsideStep(_) = &event {
+                continue;
+            }
+            if matches!(source, PumpSource::Adopted { .. }) {
+                match &event {
+                    AgentEvent::Question(question) => {
+                        present_native_question(
+                            &outbound,
+                            &pending,
+                            &sid,
+                            question,
+                            subagent.as_ref().map(|info| info.task_id.as_str()),
+                        );
+                        continue;
+                    }
+                    AgentEvent::QuestionResolved { request_id, by } => {
+                        resolve_presented_question(&outbound, &pending, request_id);
+                        outbound.notify_ext(
+                            NATIVE_QUESTION_RESOLVED,
+                            json!({
+                                "sessionId": sid,
+                                "requestId": request_id,
+                                "status": "answered",
+                                "by": by,
+                            }),
+                        );
+                        continue;
+                    }
+                    AgentEvent::QuestionClosed { request_id } => {
+                        resolve_presented_question(&outbound, &pending, request_id);
+                        outbound.notify_ext(
+                            NATIVE_QUESTION_RESOLVED,
+                            json!({
+                                "sessionId": sid,
+                                "requestId": request_id,
+                                "status": "closed",
+                                "by": null,
+                            }),
+                        );
+                        continue;
+                    }
+                    AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
+                        resolve_presented_permission(&outbound, &pending, request_id);
+                        outbound.notify_ext(
+                            NATIVE_PERMISSION_RESOLVED,
+                            json!({"sessionId": sid, "requestId": request_id, "by": by}),
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if let Some(info) = &subagent {
                 let ctx = ChildContext {
                     outbound: &outbound,
                     pending: &pending,
+                    permissions: &permissions,
                     registry: &registry,
                     cwd: &cwd,
                     home: home.as_deref(),
@@ -627,29 +1108,84 @@ impl EventPump {
                 child.observe(&ctx, info, event, Instant::now());
                 continue;
             }
+            if let Some(ends) = &ends {
+                ends.release_settled(&outbound);
+            }
             let answers = !answerless.contains(&run_id);
             if answers && turn_run.is_none() && is_run_activity(&event) && turn.owed() {
                 turn_run = Some(run_id);
             }
 
-            let update = match event {
+            let card_fields = cards.observe(&event, &registry, &outbound, &sid, run);
+            let mut update = match event {
+                AgentEvent::UserExchangeAdmitted { group_id } => {
+                    turn.admitted(group_id, run_id, &registry, &cwd, home.as_deref());
+                    continue;
+                }
                 AgentEvent::MessageStarted { id, .. } => {
                     reply = Some(MessageCursor::new(id.to_string()));
                     continue;
                 }
-                AgentEvent::QueueItemConsumed { id, .. } => {
-                    turn.consume_steers(&[id]);
+                AgentEvent::QueueItemConsumed {
+                    message_id,
+                    text,
+                    images,
+                    ..
+                } => {
+                    turn.consumed(message_id, Some((text.as_str(), images.as_slice())), run_id);
                     continue;
                 }
                 AgentEvent::QueueBatchConsumed { items } => {
-                    let ids: Vec<_> = items.iter().map(|item| item.id).collect();
-                    turn.consume_steers(&ids);
+                    for item in &items {
+                        let taken = (item.text.as_str(), item.images.as_slice());
+                        turn.consumed(item.message_id, Some(taken), run_id);
+                    }
                     continue;
                 }
+                AgentEvent::QueueItemRemoved { message_id, .. } => {
+                    if let Some(message_id) = message_id {
+                        locked(&pending).turns.withdrawn(message_id, &outbound);
+                    }
+                    source.announce_queue(&outbound, &sid);
+                    continue;
+                }
+                AgentEvent::QueueCompactStarted { message_id, .. } => {
+                    turn.consumed(Some(message_id), None, run_id);
+                    continue;
+                }
+                AgentEvent::QueueCompactFinished {
+                    message_id,
+                    outcome,
+                    ..
+                } => {
+                    if let Some(id) = compaction.take() {
+                        let (status, error) = match &outcome {
+                            CompactOutcome::Done => (CompactionStatus::Completed, None),
+                            CompactOutcome::Cancelled => (CompactionStatus::Cancelled, None),
+                            CompactOutcome::Failed { reason } => {
+                                (CompactionStatus::Failed, Some(reason.clone()))
+                            }
+                        };
+                        turn.update(
+                            translate::compaction_update(&id, status, error),
+                            answers,
+                            run,
+                        );
+                    }
+                    locked(&pending)
+                        .turns
+                        .compact_finished(message_id, outcome, &outbound);
+                    continue;
+                }
+                AgentEvent::UserDocumentsStored {
+                    group_id,
+                    documents,
+                } => match translate::documents_update(&documents, &group_id.to_string()) {
+                    Some(update) => update,
+                    None => continue,
+                },
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
-                // The call is announced once its arguments name it, so a bare
-                // `ToolPending` has nothing to say yet.
                 AgentEvent::ToolPending { .. } => continue,
                 AgentEvent::ToolInputDelta {
                     id,
@@ -660,14 +1196,26 @@ impl EventPump {
                     ..
                 } => {
                     let plan = plans.advance(&id, todos, complete);
-                    if plan.is_none() && preview.is_none() {
+                    if plan.is_none()
+                        && preview.is_none()
+                        && (!announced.contains_key(&id) || card_fields.get("preview").is_none())
+                    {
                         continue;
                     }
                     interrupt(&mut reply);
                     if let Some(plan) = plan {
-                        turn.update(plan, answers);
+                        turn.update(plan, answers, run);
                     }
                     let Some(preview) = preview else {
+                        if card_fields.get("preview").is_some() && announced.contains_key(&id) {
+                            let mut update = translate::tool_delta(&id, &name);
+                            structured::extend(&mut update, card_fields);
+                            structured::extend(
+                                &mut update,
+                                json!({ structured::STRUCTURED_ONLY: true }),
+                            );
+                            turn.update(update, answers, run);
+                        }
                         continue;
                     };
                     let first = announced
@@ -696,7 +1244,7 @@ impl EventPump {
                     // A finished todo_write is the agent's plan changing, which
                     // ACP reports separately from the call that caused it.
                     if let Some(plan) = plans.finished(&event.id, &event.output) {
-                        turn.update(plan, answers);
+                        turn.update(plan, answers, run);
                     }
                     translate::tool_done(&event, &cwd, home.as_deref())
                 }
@@ -705,20 +1253,35 @@ impl EventPump {
                     translate::usage_update(&event, cost_total)
                 }
                 AgentEvent::PermissionRequest(request) => {
-                    request_permission(&outbound, &pending, &sid, &announced, *request);
+                    let asker = PermissionAsker {
+                        outbound: &outbound,
+                        pending: &pending,
+                        permissions: &permissions,
+                    };
+                    request_permission(&asker, &sid, &announced, *request);
                     continue;
                 }
                 AgentEvent::PermissionRequestUpdated(request) => {
-                    update_presented_permission(&outbound, &pending, &sid, &announced, &request);
+                    present_permission_update(&outbound, &pending, &sid, &request, None);
                     continue;
                 }
-                AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
                     resolve_presented_permission(&outbound, &pending, &request_id);
+                    // The client answered every other prompt itself.
+                    if by == Some(Answerer::Autopilot) {
+                        outbound.notify_ext(
+                            NATIVE_PERMISSION_RESOLVED,
+                            json!({"sessionId": sid, "requestId": request_id, "by": by}),
+                        );
+                    }
                     continue;
                 }
                 AgentEvent::SessionTitle {
                     title: Some(title), ..
-                } => translate::session_info(title, None),
+                } => {
+                    turn.session_info(translate::session_info(title, None), answers);
+                    continue;
+                }
                 AgentEvent::Compacting if updates.compaction => {
                     let id = CompactionId::new(CaudraId::generate().to_string());
                     let update =
@@ -726,7 +1289,7 @@ impl EventPump {
                     compaction = Some(id);
                     update
                 }
-                AgentEvent::CompactionDone => match compaction.take() {
+                AgentEvent::CompactionDone { .. } => match compaction.take() {
                     Some(id) => {
                         translate::compaction_update(&id, CompactionStatus::Completed, None)
                     }
@@ -738,12 +1301,17 @@ impl EventPump {
                     delay_ms,
                 } if updates.notices => translate::retry_notice(attempt, message, delay_ms),
                 AgentEvent::Done { reason, .. } => {
+                    reply = None;
                     if let Some(id) = compaction.take() {
                         let status = translate::compaction_outcome(&reason);
-                        turn.update(translate::compaction_update(&id, status, None), answers);
+                        turn.update(
+                            translate::compaction_update(&id, status, None),
+                            answers,
+                            run,
+                        );
                     }
                     let spend = mem::take(&mut turn_spend);
-                    turn.settle_open_calls(&mut announced, &mut plans, answers);
+                    turn.settle_open_calls(&mut announced, &mut plans, answers, run);
                     if answers {
                         drain_deadline = None;
                         turn_run = None;
@@ -761,15 +1329,16 @@ impl EventPump {
                     continue;
                 }
                 AgentEvent::Error { message } => {
+                    reply = None;
                     if let Some(id) = compaction.take() {
                         let failed = translate::compaction_update(
                             &id,
                             CompactionStatus::Failed,
                             Some(message.clone()),
                         );
-                        turn.update(failed, answers);
+                        turn.update(failed, answers, run);
                     }
-                    turn.settle_open_calls(&mut announced, &mut plans, answers);
+                    turn.settle_open_calls(&mut announced, &mut plans, answers, run);
                     if answers {
                         drain_deadline = None;
                         turn_run = None;
@@ -777,17 +1346,22 @@ impl EventPump {
                     }
                     continue;
                 }
+                AgentEvent::QuestionResolved { request_id, .. }
+                | AgentEvent::QuestionClosed { request_id } => {
+                    resolve_presented_question(&outbound, &pending, &request_id);
+                    continue;
+                }
                 // The agent waits for new credentials, which the client cannot
                 // see; it is told to sign in and the run stops rather than
                 // resuming behind an answered prompt, whose own end then
                 // answers nothing.
-                AgentEvent::AuthRequired => {
+                AgentEvent::AuthRequired { .. } => {
                     if turn.owed() {
-                        turn.settle_open_calls(&mut announced, &mut plans, true);
+                        turn.settle_open_calls(&mut announced, &mut plans, true, run);
                         drain_deadline = None;
                         answerless.extend(turn_run.take());
                         turn.answer(TurnEnd::Failed(auth_required(AUTH_REQUIRED_DETAILS)));
-                        let _ = cancel.try_send(());
+                        source.cancel(run_id);
                     }
                     continue;
                 }
@@ -800,77 +1374,167 @@ impl EventPump {
                     }
                     continue;
                 }
-                AgentEvent::Workflow(event) => {
-                    debug!(
-                        ?event,
-                        "workflow event dropped: ACP sessions run no workflows"
-                    );
-                    continue;
-                }
                 _ => continue,
             };
-            turn.update(update, answers);
+            structured::extend(&mut update, card_fields);
+            turn.update(update, answers, run);
         }
     }
 }
 
+/// The text and images a run took of a queued prompt.
+type Taken<'a> = (&'a str, &'a [ImageSource]);
+
 /// Where the pump reports the owed prompt's turn: its updates carry the
 /// prompt's id, and its end answers the prompt and its steers.
-struct TurnOutput<'a> {
-    outbound: &'a Outbound,
-    sid: &'a SessionId,
-    pending: &'a PendingState,
-    steering: &'a SteeringQueue,
-    input: &'a WeakSender<AgentInput>,
+pub(crate) struct TurnOutput<'a> {
+    pub(crate) outbound: &'a Outbound,
+    pub(crate) sid: &'a SessionId,
+    pub(crate) pending: &'a PendingState,
+    pub(crate) source: &'a PumpSource,
 }
 
 impl TurnOutput<'_> {
     fn owed(&self) -> bool {
-        locked(self.pending).prompt.is_some()
+        locked(self.pending).turns.active()
     }
 
     fn cancelled(&self) -> bool {
-        locked(self.pending)
-            .prompt
-            .as_ref()
-            .is_some_and(|owed| owed.cancelled)
+        locked(self.pending).turns.cancelled()
     }
 
-    /// Sends `update`, naming the owed prompt only when its run serves it.
-    fn update(&self, update: SessionUpdate, owned: bool) {
-        let meta = owned.then(|| locked(self.pending).update_meta()).flatten();
-        self.outbound.session_update_meta(self.sid, update, meta);
+    /// Sends `update` of `run`, naming the owed prompt only when its run
+    /// serves it.
+    fn update(&self, update: SessionUpdate, owned: bool, run: Option<u64>) {
+        self.outbound
+            .run_update(self.sid, run, update, self.meta(owned), None);
+    }
+
+    /// Sends `update` that tells of the session itself, such as its title,
+    /// which may land after its run ended and storage holds the run.
+    fn session_info(&self, update: SessionInfoUpdate, owned: bool) {
+        self.outbound
+            .session_info(self.sid, update, self.meta(owned));
+    }
+
+    fn meta(&self, owned: bool) -> Option<Meta> {
+        owned.then(|| locked(self.pending).turns.meta()).flatten()
+    }
+
+    /// A session another owner runs shows the prompt stored under `group`
+    /// as its history holds it, once `run` took it in.
+    fn admitted(
+        &self,
+        group: CaudraId,
+        run: u64,
+        registry: &ToolRegistry,
+        cwd: &Path,
+        home: Option<&Path>,
+    ) {
+        let PumpSource::Adopted {
+            resources, media, ..
+        } = self.source
+        else {
+            self.admit(group, run, None);
+            return;
+        };
+        let admission = locked(self.pending).turns.admitted(group, run);
+        let (skips, meta) = match admission {
+            Some(admission) => {
+                self.outbound
+                    .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
+                (admission.echo_skips, Some(admission.meta))
+            }
+            None => (None, None),
+        };
+        let snapshot = resources.load().history.load_full();
+        let items = snapshot
+            .messages
+            .iter()
+            .filter(|item| item.group_id == group)
+            .cloned()
+            .collect();
+        match History::restored(items) {
+            Ok(history) => {
+                for update in translate::replay_history(registry, &history, cwd, home, Some(media))
+                {
+                    if matches!(update, SessionUpdate::UserMessageChunk(_)) {
+                        self.outbound
+                            .run_update(self.sid, Some(run), update, meta.clone(), skips);
+                    }
+                }
+            }
+            Err(error) => warn!(%group, %error, "admitted prompt could not be projected"),
+        }
     }
 
     /// Calls still open when their turn ends never finish, so the client is
     /// told they failed before it reads the turn's answer. A plan one of them
     /// was still writing is withdrawn with it.
-    fn settle_open_calls(&self, open: &mut OpenCalls, plans: &mut PlanDrafts, owned: bool) {
+    fn settle_open_calls(
+        &self,
+        open: &mut OpenCalls,
+        plans: &mut PlanDrafts,
+        owned: bool,
+        run: Option<u64>,
+    ) {
         for update in translate::cancel_open_calls(open) {
-            self.update(update, owned);
+            self.update(update, owned, run);
         }
         if let Some(plan) = plans.abandon() {
-            self.update(plan, owned);
+            self.update(plan, owned, run);
         }
     }
 
-    fn consume_steers(&self, items: &[QueueItemId]) {
-        if let Some(owed) = locked(self.pending).prompt.as_mut() {
-            for steer in &mut owed.steers {
-                steer.consumed |= items.contains(&steer.item);
+    /// Marks the prompt stored under `message_id` taken out of the queue by
+    /// `run`, which took `taken` of it, and announces the queue, unless the
+    /// prompt was sent to start a turn and never waited there.
+    fn consumed(&self, message_id: Option<CaudraId>, taken: Option<Taken<'_>>, run: u64) {
+        let waited = message_id.and_then(|message_id| self.admit(message_id, run, taken));
+        if waited != Some(false) {
+            self.source.announce_queue(self.outbound, self.sid);
+        }
+    }
+
+    /// Marks the prompt stored under `group` taken in by `run`. In a session
+    /// Caudra runs itself, the connections its echo reaches are shown
+    /// `taken`, what the run took, whatever edit reached the queue before it,
+    /// after the start of its turn when it leads one. Whether it was sent to
+    /// wait in the queue, when the session owes it an answer.
+    fn admit(&self, group: CaudraId, run: u64, taken: Option<Taken<'_>>) -> Option<bool> {
+        let admission = locked(self.pending).turns.admitted(group, run)?;
+        if let PumpSource::Spawned { media, .. } = self.source {
+            if admission.starts {
+                self.outbound
+                    .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
+            }
+            let skips = admission.echo_skips;
+            if let Some((text, images)) = taken
+                && skips.is_none_or(|skipped| self.outbound.reaches_beyond(skipped))
+            {
+                for update in translate::prompt_echo(group, text, images, media) {
+                    self.outbound.run_update(
+                        self.sid,
+                        Some(run),
+                        update,
+                        Some(admission.meta.clone()),
+                        skips,
+                    );
+                }
             }
         }
+        Some(admission.waited)
     }
 
-    /// Answers the owed prompt, under the same lock that hands a steer the
-    /// turn never took the next turn, so no prompt slips in between.
+    /// Answers every prompt the ended turn took in.
     fn answer(&self, end: TurnEnd) {
-        let mut pending = locked(self.pending);
-        if let Some(owed) = pending.prompt.take() {
-            let leftovers = owed.finish(self.outbound, self.steering, end);
-            pending.prompt = resubmit(leftovers, self.outbound, self.steering, self.input);
-        }
+        locked(self.pending).turns.finish(self.outbound, end);
     }
+}
+
+/// The session run an event belongs to, unless it is work between turns.
+fn session_run(run_id: u64) -> Option<u64> {
+    (!BETWEEN_TURNS.contains(&run_id)).then_some(run_id)
 }
 
 /// Events only a running turn sends, which name the run serving it.
@@ -878,6 +1542,7 @@ fn is_run_activity(event: &AgentEvent) -> bool {
     matches!(
         event,
         AgentEvent::MessageStarted { .. }
+            | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::ToolStart(_)
             | AgentEvent::TurnComplete(_)
             | AgentEvent::Done { .. }
@@ -896,30 +1561,120 @@ fn interrupt(message: &mut Option<MessageCursor>) {
     }
 }
 
-fn extract_prompt_content(blocks: &[ContentBlock]) -> (String, Vec<ImageSource>) {
-    let mut text = String::new();
-    let mut images = Vec::new();
+/// The `@` mentions `message` names in `cwd`, or on the remote workspace.
+pub(crate) fn mentions_in(message: &str, cwd: &Path, remote: bool) -> Vec<Mention> {
+    let found = if remote {
+        mentions::scan_remote(message)
+    } else {
+        mentions::scan(message, |path| cwd.join(path).exists())
+    };
+    found.into_iter().map(|(_, mention)| mention).collect()
+}
+
+/// What a prompt's blocks give the agent.
+#[derive(Debug, Default)]
+struct PromptContent {
+    text: String,
+    images: Vec<ImageSource>,
+    documents: Vec<DocumentSource>,
+    /// The files its resource links name in the session's directory.
+    linked: Vec<Mention>,
+}
+
+/// A prompt's text, images and PDFs, and the files its resource links name
+/// in `root`, which the agent reads as it reads an `@` mention, the link
+/// written into the text as one.
+fn extract_prompt_content(
+    blocks: &[ContentBlock],
+    root: Option<&Path>,
+) -> Result<PromptContent, AcpError> {
+    let mut content = PromptContent::default();
+    let mut pdf_base64 = 0;
 
     for block in blocks {
         match block {
-            ContentBlock::Text(TextContent { text: t, .. }) => append(&mut text, t),
+            ContentBlock::Text(TextContent { text, .. }) => append(&mut content.text, text),
             ContentBlock::Image(ImageContent {
                 data, mime_type, ..
-            }) => images.push(ImageSource::new(
+            }) => content.images.push(ImageSource::new(
                 image_media_type(mime_type),
                 Arc::from(data.as_str()),
             )),
-            ContentBlock::Resource(res) => {
-                if let EmbeddedResourceResource::TextResourceContents(trc) = &res.resource {
-                    append(&mut text, &format!("--- {} ---\n{}", trc.uri, trc.text));
+            ContentBlock::Resource(res) => match &res.resource {
+                EmbeddedResourceResource::TextResourceContents(trc) => {
+                    append(
+                        &mut content.text,
+                        &format!("--- {} ---\n{}", trc.uri, trc.text),
+                    );
+                }
+                EmbeddedResourceResource::BlobResourceContents(blob)
+                    if blob.mime_type.as_deref() == Some(PDF_MEDIA_TYPE) =>
+                {
+                    pdf_base64 += blob.blob.len();
+                    if pdf_base64 > MAX_PROMPT_PDF_BASE64 {
+                        return Err(invalid_params(&pdfs_too_large()));
+                    }
+                    let document = DocumentSource::attached(&blob.uri, &blob.blob)
+                        .map_err(|error| invalid_params(&format!("{}: {error}", blob.uri)))?;
+                    content.documents.push(document);
+                }
+                EmbeddedResourceResource::BlobResourceContents(blob) => {
+                    return Err(unreadable(blob.mime_type.as_deref()));
+                }
+                _ => return Err(unreadable(None)),
+            },
+            ContentBlock::ResourceLink(link) => {
+                match root
+                    .map(|root| linked_file(root, &link.uri))
+                    .transpose()?
+                    .flatten()
+                {
+                    Some(mention) => {
+                        append(&mut content.text, &mention.raw);
+                        content.linked.push(mention);
+                    }
+                    None => append(&mut content.text, &format!("[Resource: {}]", link.uri)),
                 }
             }
-            ContentBlock::ResourceLink(rl) => append(&mut text, &format!("[Resource: {}]", rl.uri)),
             _ => {}
         }
     }
 
-    (text, images)
+    Ok(content)
+}
+
+fn unreadable(mime: Option<&str>) -> AcpError {
+    invalid_params(&format!(
+        "{BINARY_RESOURCE}: {}",
+        mime.unwrap_or(UNTYPED_BLOB)
+    ))
+}
+
+/// Refuses PDFs `model` reads but could not take in one request, which the
+/// request would otherwise cut to notes. A model that reads no PDF gets a
+/// note for each instead.
+fn check_page_budget(documents: &[DocumentSource], model: &Model) -> Result<(), AcpError> {
+    let pages = documents.iter().map(|document| document.page_count).sum();
+    match pdf_pages_over_budget(pages, model) {
+        Some(refusal) => Err(invalid_params(&refusal)),
+        None => Ok(()),
+    }
+}
+
+/// The file a `file:` link names, as a mention relative to `root`, which it
+/// must lie in. A link to anything else is not a file to read.
+fn linked_file(root: &Path, uri: &str) -> Result<Option<Mention>, AcpError> {
+    let Some(path) = Url::parse(uri)
+        .ok()
+        .filter(|url| url.scheme() == FILE_SCHEME)
+        .and_then(|url| url.to_file_path().ok())
+    else {
+        return Ok(None);
+    };
+    let outside = || invalid_params(&format!("{LINK_OUTSIDE_TREE}: {uri}"));
+    let path = path.canonicalize().map_err(|_| outside())?;
+    let relative = path.strip_prefix(root).map_err(|_| outside())?;
+    Ok(path.is_file().then(|| Mention::new(relative, None)))
 }
 
 fn append(text: &mut String, part: &str) {
@@ -940,35 +1695,63 @@ fn image_media_type(mime: &str) -> ImageMediaType {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::fs;
     use std::iter;
     use std::path::Path;
+    use std::sync::Mutex;
 
     use agent_client_protocol_schema::v1::ErrorCode;
+    use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
+    use caudra_agent::session::{
+        SelectedMode, SessionEvents, SessionGoal, SessionReadResources, SessionSelection,
+        SessionStateChange,
+    };
     use caudra_agent::tools::{ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
-    use caudra_agent::types::{ToolStartEvent, TurnCompleteEvent};
-    use caudra_agent::{DoneReason, History, SubagentInfo, steering_queue};
+    use caudra_agent::types::{
+        AnswerKind, Answerer, AskedQuestion, QuestionDelivery, QuestionEvent, QuestionSource,
+        ToolDoneEvent, ToolStartEvent, TurnCompleteEvent,
+    };
+    use caudra_agent::{
+        DoneReason, EventSender, History, StoredSession, SubagentEnd, SubagentHistoryStore,
+        SubagentInfo,
+    };
+    use caudra_automation::meta::TriggerKind;
+    use caudra_automation::snapshot::{FiringStatus, FiringSummary};
     use caudra_config::FeatureFlags;
+    use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
         Billing, ContentBlock as MsgBlock, Role, TokenUsage, expand_message_in,
     };
     use caudra_storage::id::{CaudraId, SessionRef};
-    use caudra_storage::sessions::StoredMode;
+    use caudra_storage::sessions::{PermissionMode, StoredMode};
     use caudra_storage::usage_ledger::LedgerPurpose;
+    use caudra_storage::{StateDir, background::ShellJobMetadata};
+    use caudra_terminal_host::status::PaneState;
     use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
-    use crate::asks::permission_scope_summary;
+    use crate::activity::{ActivityChange, ActivitySink, SessionActivity};
+    use crate::asks::{NATIVE_QUESTION, permission_scope_summary};
+    use crate::child_work::SUBAGENT_FINISHED;
     use crate::errors::DATA_DETAILS;
-    use crate::outbound::AskKind;
-    use crate::restore::{restored_mode, restored_plan};
-    use crate::test_support::{
-        ADVISORY_PROBABILITY, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, PLAN_FILE, PROMPT_ID,
-        TestServer, no_server, owed, stored_local_plan,
+    use crate::lifecycle::{STOP_WITHIN, close_session};
+    use crate::outbound::{
+        AskKind, BOUNDARY_METHOD, CANCEL_REQUEST_METHOD, ConnectionId, Frame,
+        REQUEST_RESOLVED_METHOD,
     };
-    use crate::turn::{META_DURATION_MS, META_PROMPT_ID, PromptIdentity};
+    use crate::restore::{restored_mode, restored_plan};
+    use crate::server::SessionSlot;
+    use crate::test_support::{
+        ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC,
+        PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block,
+        caller, no_server, owe, owe_named, permission_manager, settled, state_dir,
+        stored_local_plan,
+    };
+    use crate::turn::{META_DURATION_MS, META_PROMPT_ID};
 
     const PLAN_CONTENT: &str = "# Plan\nShip it.";
     const SESSION_REQUEST_PERMISSION: &str = "session/request_permission";
@@ -976,6 +1759,8 @@ mod tests {
     const READ_KIND: &str = "read";
     const TITLE: &str = "Rename foo to bar";
     const END_MARKER: &str = "end of events";
+    const REPLY_TEXT: &str = "partial reply";
+    const SUMMARY_TEXT: &str = "conversation summary";
     const COMPACTION_FAILURE: &str = "summary request failed";
     const RETRY_MESSAGE: &str = "overloaded";
     const RETRY_ATTEMPT: u32 = 2;
@@ -1000,21 +1785,36 @@ mod tests {
     const TURN_COST: f64 = 0.5;
     const CLIENT_PROMPT_ID: &str = "client-prompt-7";
     const SECOND_PROMPT: i64 = 9;
+    const ENVELOPE_RUN: u64 = 0;
     const STALE_RUN: u64 = 4;
     const AUTOMATIC_RUN: u64 = 6;
+    /// How long a run's announcement may take to reach the connections.
+    const ANNOUNCED_WITHIN: Duration = Duration::from_secs(10);
     const PROMPTED_RUN: u64 = 7;
     const TOOL_CALL: &str = "tool_call";
     const TOOL_CALL_UPDATE: &str = "tool_call_update";
     const END_TURN: &str = "end_turn";
     const STALE_END_ANSWERS_NOTHING: &str =
         "the cancelled run's late end must not answer the prompt that followed it";
+    const PUMP_DID_NOT_CLOSE: &str = "event pump did not close after its publisher closed";
+    const PRIVATE_ANSWER: &str = "private-native-answer-never-broadcast";
+    const SECRET_NAME: &str = "DEPLOY_TOKEN";
+    const NATIVE_QUESTION_FRAME: &str = "native question frame";
+    const BACKGROUND_SWAP: &str = "replacement background task completion";
+    const SHELL_TIMEOUT_MS: u64 = 5_000;
+    const SHELL_MODE: &str = "build";
+    const AUTOMATION: &str = "notifier";
+    const FIRE_ID: &str = "fire-1";
+    const GOAL_CONDITION: &str = "the tests pass";
+    const EACH_ONCE_IN_ORDER: &str =
+        "every subscriber must get each state change and automation event once, in order";
 
     fn envelope(event: AgentEvent) -> Envelope {
         Envelope {
             event,
             task: None,
             subagent: None,
-            run_id: 0,
+            run_id: ENVELOPE_RUN,
             workflow: None,
         }
     }
@@ -1052,18 +1852,21 @@ mod tests {
         }
     }
 
-    fn test_pump(events: Receiver<Envelope>, outbound: Outbound) -> EventPump {
+    fn test_pump(events: NativeSubscription, outbound: Outbound) -> EventPump {
         let session_id = SessionId::from(SessionRef::generate().to_string());
         EventPump {
             events,
-            runs: flume::unbounded().1,
-            cancel: flume::unbounded().0,
-            input: flume::unbounded().0.downgrade(),
-            steering: steering_queue().0,
+            source: PumpSource::Spawned {
+                runs: flume::unbounded().1,
+                cancels: Arc::default(),
+                queue: AgentQueue::detached().queue,
+                media: MediaStore::new(&state_dir()),
+            },
             drain_timeout: DRAIN_TIMEOUT,
             outbound,
             server: no_server(),
             pending: PendingState::default(),
+            permissions: permission_manager(),
             registry: Arc::default(),
             cwd: PathBuf::new(),
             home: None,
@@ -1073,10 +1876,516 @@ mod tests {
                 ChildTier::Projected,
                 session_id.clone(),
                 Children::default(),
+                None,
             ),
             background: None,
             session_id,
         }
+    }
+
+    async fn native_question_frame(frames: &Receiver<Frame>) -> Value {
+        settled(NATIVE_QUESTION_FRAME, frames.recv_async())
+            .await
+            .unwrap()
+            .message()
+    }
+
+    #[test_case(false; "previously_unavailable")]
+    #[test_case(true; "replacement_runtime")]
+    fn adopted_task_reads_and_notifications_follow_the_replacement_background(present: bool) {
+        smol::block_on(Box::pin(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let temp = TempDir::new().unwrap();
+            let storage = StateDir::from_path(temp.path().to_path_buf());
+            let mut stored = StoredSession::new(FAST_SPEC, temp.path().to_str().unwrap());
+            stored.id = test.session().owner.session().id();
+            stored.save(&storage).unwrap();
+            let resources = match &test.session().owner {
+                Owner::Adopted { resources, .. } => resources.live.clone(),
+                _ => unreachable!(),
+            };
+            let retired = if present {
+                Some(
+                    BackgroundTasks::spawn(storage.clone(), stored.id)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            resources.replace(Arc::new(SessionReadResources {
+                background: retired.clone(),
+                ..(*resources.load()).clone()
+            }));
+            test.server.outbound.structured(true);
+            test.session().outbound.structured(true);
+            test.session_mut().child_tier = ChildTier::Vendor;
+            let events = test.session().owner.events().clone();
+            let pump = smol::spawn(test.session_mut().event_pump(no_server(), None).run());
+            let replacement = BackgroundTasks::spawn(storage, stored.id).await.unwrap();
+            let current = Arc::new(SessionReadResources {
+                background: Some(replacement.clone()),
+                ..(*resources.load()).clone()
+            });
+            events.reset_with(Some(stored.id), PROMPTED_RUN, 0, None, || {
+                resources.replace(current)
+            });
+            let boundary = native_question_frame(&test.frames).await;
+            assert_eq!(boundary["method"], BOUNDARY_METHOD);
+            let outbound = test.session().outbound.clone();
+            let (reading, subscription) =
+                outbound.begin_live_replay(&test.server.outbound, &test.sid, &events);
+            outbound
+                .attach_live_snapshot(
+                    &test.server.outbound,
+                    &test.sid,
+                    Vec::new(),
+                    subscription.snapshot.sequence,
+                    HashSet::new(),
+                )
+                .unwrap();
+            drop(reading);
+            let (release, released) = flume::bounded::<()>(1);
+            let card = replacement
+                .main_scope()
+                .admit_shell(
+                    ShellJobMetadata {
+                        call_id: TASK_CALL.into(),
+                        root_call_id: TASK_CALL.into(),
+                        command: TITLE.into(),
+                        workdir: temp.path().to_string_lossy().into(),
+                        timeout_ms: SHELL_TIMEOUT_MS,
+                        mode: SHELL_MODE.into(),
+                        eta: None,
+                    },
+                    &SubagentHistoryStore::default(),
+                    move |cancel, _| async move {
+                        let _ = cancel.race(released.recv_async()).await;
+                        ToolDoneEvent::error(TASK_CALL.into(), TITLE)
+                    },
+                )
+                .await
+                .unwrap();
+            test.server.handle_message(json!({"id": PROMPT_ID, "method": "_caudra/task/list", "params": {"sessionId": test.sid}}));
+            let listed = loop {
+                let frame = native_question_frame(&test.frames).await;
+                if frame["id"] == PROMPT_ID {
+                    break frame;
+                }
+            };
+            assert_eq!(listed["result"]["tasks"][0]["task_id"], card.task_id);
+            events
+                .publish(Envelope {
+                    event: AgentEvent::SubagentFinished {
+                        end: SubagentEnd::Completed {
+                            output: TITLE.into(),
+                        },
+                    },
+                    subagent: Some(SubagentInfo {
+                        parent_tool_use_id: TASK_CALL.into(),
+                        task_id: card.task_id.clone(),
+                        name: TITLE.into(),
+                        prompt: None,
+                        model: None,
+                        thinking: None,
+                        fast: false,
+                        steer_tx: None,
+                        control: None,
+                    }),
+                    run_id: PROMPTED_RUN,
+                    task: None,
+                    workflow: None,
+                })
+                .unwrap();
+            events
+                .publish(Envelope {
+                    run_id: PROMPTED_RUN,
+                    ..envelope(AgentEvent::TextDelta {
+                        text: END_MARKER.into(),
+                    })
+                })
+                .unwrap();
+            loop {
+                let frame = native_question_frame(&test.frames).await;
+                assert_ne!(frame["method"], SUBAGENT_FINISHED);
+                if frame["params"]["update"]["content"]["text"] == END_MARKER {
+                    break;
+                }
+            }
+            release.send(()).unwrap();
+            let saved = settled(BACKGROUND_SWAP, async {
+                loop {
+                    let frame = test.frames.recv_async().await.unwrap().message();
+                    if frame["method"] == SUBAGENT_FINISHED {
+                        break frame;
+                    }
+                }
+            })
+            .await;
+            assert_eq!(saved["params"]["subagentId"], card.task_id);
+            assert!(replacement.status(&card.task_id).is_ok());
+            if let Some(retired) = retired {
+                assert!(retired.snapshot().card(&card.task_id).is_none());
+                retired.shutdown().await.unwrap();
+            }
+            events.close();
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+            replacement.shutdown().await.unwrap();
+        }));
+    }
+
+    fn native_question(delivery: QuestionDelivery) -> QuestionEvent {
+        QuestionEvent {
+            questions: vec![
+                AskedQuestion {
+                    question: TITLE.into(),
+                    answer: AnswerKind::Secret {
+                        name: SECRET_NAME.into(),
+                        placeholder: None,
+                        replaces: false,
+                    },
+                    ..AskedQuestion::default()
+                },
+                AskedQuestion {
+                    question: TITLE.into(),
+                    answer: AnswerKind::Boolean,
+                    optional: true,
+                    ..AskedQuestion::default()
+                },
+            ],
+            source: Some(QuestionSource::Mcp {
+                server: SHELL_TOOL.into(),
+                kind: None,
+                message: TITLE.into(),
+                url: None,
+            }),
+            delivery,
+            ..QuestionEvent::default()
+        }
+    }
+
+    #[test_case(false, false, QuestionDelivery::Blocking; "acp_answers_blocking")]
+    #[test_case(true, false, QuestionDelivery::Blocking; "native_answers_blocking")]
+    #[test_case(false, false, QuestionDelivery::Deferrable; "acp_answers_deferrable")]
+    #[test_case(true, false, QuestionDelivery::Deferred { task_id: TASK_CALL.into(), docked: true }; "native_answers_deferred")]
+    #[test_case(false, true, QuestionDelivery::Blocking; "acp_answers_subagent")]
+    #[test_case(true, true, QuestionDelivery::Blocking; "native_answers_subagent")]
+    fn adopted_native_questions_replay_and_resolve_without_broadcasting_answers(
+        native_wins: bool,
+        subagent: bool,
+        delivery: QuestionDelivery,
+    ) {
+        smol::block_on(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let pump = EventPump {
+                events,
+                ..test.session_mut().event_pump(no_server(), None)
+            };
+            let pump = smol::spawn(pump.run());
+            let (broker_tx, broker_rx) = flume::unbounded();
+            let sender = EventSender::new(broker_tx, PROMPTED_RUN);
+            let broker = test.session().owner.answers();
+            let mut question = native_question(delivery);
+            let answer = broker.ask(&sender, question.clone()).await;
+            question.request_id = answer.request_id().to_owned();
+            let mut asked = broker_rx.try_recv().unwrap();
+            asked.subagent = subagent.then(|| SubagentInfo {
+                parent_tool_use_id: TASK_CALL.into(),
+                task_id: TASK_CALL.into(),
+                name: TITLE.into(),
+                prompt: None,
+                model: None,
+                thinking: None,
+                fast: false,
+                steer_tx: None,
+                control: None,
+            });
+            let child = asked.subagent.clone();
+            publisher.send(asked).unwrap();
+            let opener = native_question_frame(&test.frames).await;
+            assert_eq!(opener["method"], NATIVE_QUESTION);
+            assert_eq!(opener["params"]["sessionId"], json!(test.sid));
+            assert_eq!(opener["params"]["question"], json!(question));
+            assert_eq!(
+                opener["params"]["subagentId"],
+                json!(subagent.then_some(TASK_CALL))
+            );
+
+            let (other, other_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&other].outbound)
+                    .is_empty()
+            );
+            assert_eq!(native_question_frame(&other_frames).await, opener);
+            let id = opener["id"].as_i64().unwrap();
+            test.server.handle_response(
+                &json!({"id": id, "error": {"code": -32601, "message": NATIVE_QUESTION}}),
+            );
+            assert!(broker.is_pending(answer.request_id()));
+            assert!(locked(&test.session().pending).asks.contains_key(&id));
+
+            let raw = json!({"id": id, "result": {"reply": PRIVATE_ANSWER}});
+            let by = if native_wins {
+                assert!(broker.answer(answer.request_id(), PRIVATE_ANSWER.into()));
+                Answerer::User
+            } else {
+                test.server.server.handle_response(other, &raw);
+                Answerer::Controller {
+                    label: format!("ACP {other}"),
+                }
+            };
+            test.server.handle_response(&raw);
+            test.server.server.handle_response(other, &raw);
+            assert!(!broker.answer(answer.request_id(), TITLE.into()));
+            assert_eq!(answer.try_recv().unwrap(), PRIVATE_ANSWER);
+            assert!(answer.try_recv().is_err());
+            let mut resolved = broker_rx.try_recv().unwrap();
+            assert!(
+                matches!(&resolved.event, AgentEvent::QuestionResolved { by: winner, .. } if *winner == by)
+            );
+            resolved.subagent = child;
+            publisher.send(resolved).unwrap();
+
+            for frames in [&test.frames, &other_frames] {
+                let dismissal = native_question_frame(frames).await;
+                // An ACP response may dismiss the cards before the native winner's event is pumped.
+                assert_eq!(dismissal["method"], REQUEST_RESOLVED_METHOD);
+                assert_eq!(dismissal["params"]["requestId"], id);
+                let resolved = native_question_frame(frames).await;
+                assert_eq!(resolved["method"], NATIVE_QUESTION_RESOLVED);
+                assert_eq!(
+                    resolved["params"],
+                    json!({
+                        "sessionId": test.sid,
+                        "requestId": answer.request_id(),
+                        "status": "answered",
+                        "by": by,
+                    })
+                );
+                assert!(!dismissal.to_string().contains(PRIVATE_ANSWER));
+                assert!(!resolved.to_string().contains(PRIVATE_ANSWER));
+                assert!(frames.is_empty());
+            }
+            assert!(locked(&test.session().pending).asks.is_empty());
+            let (late, late_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&late].outbound)
+                    .is_empty()
+            );
+            assert!(late_frames.is_empty());
+            drop(sender);
+            drop(answer);
+            drop(publisher);
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+        });
+    }
+
+    #[test_case(true; "answered_natively")]
+    #[test_case(false; "withdrawn_natively")]
+    fn adopted_native_questions_dismiss_cards_without_an_acp_response(answered: bool) {
+        smol::block_on(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let (other, other_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&other].outbound)
+                    .is_empty()
+            );
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let pump = smol::spawn(
+                EventPump {
+                    events,
+                    ..test.session_mut().event_pump(no_server(), None)
+                }
+                .run(),
+            );
+            let sender = EventSender::new(publisher, PROMPTED_RUN);
+            let broker = test.session().owner.answers();
+            let answer = broker
+                .ask(&sender, native_question(QuestionDelivery::Blocking))
+                .await;
+            let request_id = answer.request_id().to_owned();
+            let opener = native_question_frame(&test.frames).await;
+            assert_eq!(native_question_frame(&other_frames).await, opener);
+            if answered {
+                assert!(broker.answer(&request_id, PRIVATE_ANSWER.into()));
+                assert_eq!(answer.try_recv().unwrap(), PRIVATE_ANSWER);
+            }
+            drop(answer);
+            for frames in [&test.frames, &other_frames] {
+                let dismissal = native_question_frame(frames).await;
+                assert_eq!(dismissal["method"], CANCEL_REQUEST_METHOD);
+                assert_eq!(dismissal["params"]["requestId"], opener["id"]);
+                let resolved = native_question_frame(frames).await;
+                assert_eq!(resolved["method"], NATIVE_QUESTION_RESOLVED);
+                assert_eq!(
+                    resolved["params"],
+                    json!({
+                        "sessionId": test.sid,
+                        "requestId": request_id,
+                        "status": if answered { "answered" } else { "closed" },
+                        "by": answered.then_some(Answerer::User),
+                    })
+                );
+                assert!(!resolved.to_string().contains(PRIVATE_ANSWER));
+            }
+            assert!(locked(&test.session().pending).asks.is_empty());
+            drop(sender);
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+        });
+    }
+
+    #[test_case((); "session_runtime_events_are_forwarded_in_order")]
+    fn runtime_events_reach_the_pump(_: ()) {
+        smol::block_on(async {
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let (outbound, frames) = Outbound::channel();
+            outbound.structured(true);
+            let pump = test_pump(events, outbound);
+            let mut expected = Vec::new();
+            for (event, value) in structured::tests::runtime_events() {
+                publisher.send(envelope(event)).unwrap();
+                expected.push(value);
+            }
+            drop(publisher);
+            future::race(pump.run(), async {
+                Timer::after(ANNOUNCED_WITHIN).await;
+                panic!("{PUMP_DID_NOT_CLOSE}");
+            })
+            .await;
+            let actual: Vec<_> = frames
+                .try_iter()
+                .map(|frame| frame.message())
+                .map(|message| {
+                    assert_eq!(message["method"], structured::EVENT_METHOD);
+                    message["params"]["event"].clone()
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        });
+    }
+
+    fn completed_firing() -> AutomationEvent {
+        AutomationEvent::Firing {
+            firing: Box::new(FiringSummary {
+                fire_id: FIRE_ID.into(),
+                automation: AUTOMATION.into(),
+                digest: String::new(),
+                trigger: TriggerKind::Armed,
+                trigger_index: 0,
+                event_key: None,
+                consumed: false,
+                status: FiringStatus::Completed,
+                reason: None,
+                error: None,
+                repeats: 1,
+                attempts: 0,
+                polls: 0,
+                state_outcome: None,
+                queued_at: 0,
+                deferred_until: None,
+                started_at: None,
+                finished_at: None,
+                action_count: 0,
+                first_action: None,
+            }),
+            absorbed: None,
+        }
+    }
+
+    /// What a subscriber shows of a state change or an automation event.
+    fn mirrored(event: &AgentEvent) -> Value {
+        match event {
+            AgentEvent::SessionState(change) => json!(change),
+            AgentEvent::Automation(event) => json!(event),
+            other => panic!("only state and automation events are published here: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_subscribers_and_the_pump_each_get_every_change_once_in_order() {
+        smol::block_on(async {
+            let (publisher, hub, events) = SessionEvents::channel(Default::default());
+            let natives = [hub.subscribe_envelopes(), hub.subscribe_envelopes()];
+            let (outbound, frames) = Outbound::channel();
+            outbound.structured(true);
+            let pump = test_pump(events, outbound);
+            let notice = AutomationEvent::Notice {
+                automation: AUTOMATION.into(),
+                fire_id: Some(FIRE_ID.into()),
+                text: NOTICE.into(),
+            };
+            let published: Vec<AgentEvent> = vec![
+                SessionStateChange::Selection(SessionSelection {
+                    mode: Some(SelectedMode::Build),
+                    model: FAST_SPEC.into(),
+                    thinking: None,
+                    fast: true,
+                })
+                .into(),
+                AgentEvent::Automation(Box::new(notice.clone())),
+                SessionStateChange::PermissionMode {
+                    mode: PermissionMode::Yolo,
+                }
+                .into(),
+                AgentEvent::Automation(Box::new(completed_firing())),
+                SessionStateChange::Goal {
+                    goal: Some(SessionGoal {
+                        number: 1,
+                        condition: GOAL_CONDITION.into(),
+                    }),
+                }
+                .into(),
+                SessionStateChange::Title {
+                    title: TITLE.into(),
+                }
+                .into(),
+            ];
+            let expected: Vec<_> = published.iter().map(mirrored).collect();
+            for event in published {
+                publisher
+                    .send(Envelope {
+                        run_id: HOST_EVENT_RUN_ID,
+                        ..envelope(event)
+                    })
+                    .unwrap();
+            }
+            drop(publisher);
+            future::race(pump.run(), async {
+                Timer::after(ANNOUNCED_WITHIN).await;
+                panic!("{PUMP_DID_NOT_CLOSE}");
+            })
+            .await;
+
+            for native in &natives {
+                let seen: Vec<_> = iter::from_fn(|| native.try_recv().ok())
+                    .map(|envelope| mirrored(&envelope.event))
+                    .collect();
+                assert_eq!(seen, expected, "{EACH_ONCE_IN_ORDER}");
+            }
+            let told: Vec<_> = frames
+                .try_iter()
+                .map(|frame| frame.message())
+                .map(|message| {
+                    assert_eq!(message["method"], structured::EVENT_METHOD);
+                    message["params"]["event"].clone()
+                })
+                .collect();
+            let automations = [notice, completed_firing()]
+                .iter()
+                .map(|event| automation_notice(event).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(told, automations, "{EACH_ONCE_IN_ORDER}");
+        });
     }
 
     /// Every frame `events` send through the pump `configure` sets up.
@@ -1085,9 +2394,9 @@ mod tests {
         events: Vec<AgentEvent>,
     ) -> Vec<Value> {
         smol::block_on(async {
-            let (event_tx, events_rx) = flume::unbounded();
+            let (event_tx, _, events_rx) = SessionEvents::channel(Default::default());
             let (outbound, out_rx) = Outbound::channel();
-            configure(test_pump(events_rx, outbound)).spawn(Written::settled());
+            configure(test_pump(events_rx, outbound)).spawn();
             let end = AgentEvent::TextDelta {
                 text: END_MARKER.into(),
             };
@@ -1096,7 +2405,7 @@ mod tests {
             }
             let mut seen = Vec::new();
             loop {
-                let message = out_rx.recv_async().await.unwrap().message;
+                let message = out_rx.recv_async().await.unwrap().message();
                 if message["params"]["update"]["content"]["text"] == END_MARKER {
                     return seen;
                 }
@@ -1122,12 +2431,55 @@ mod tests {
             .collect()
     }
 
-    /// A pump owing `PROMPT_ID` an answer, and the receiver its cancel lands on.
-    fn prompted() -> (PendingState, Receiver<()>, Sender<()>) {
+    #[test_case(true; "structured_client")]
+    #[test_case(false; "plain_client")]
+    fn structured_live_outputs_are_capability_gated(enabled: bool) {
+        for output in structured::tests::outputs() {
+            let kind = structured::tests::variant(&output);
+            let expected = serde_json::to_value(&output).unwrap();
+            let mut start = shell_start(kind);
+            if let AgentEvent::ToolStart(start) = &mut start {
+                start.output = Some(output.clone());
+            }
+            let mut finished = ToolDoneEvent::error(kind.into(), String::new());
+            finished.tool = Arc::from(SHELL_TOOL);
+            finished.output = output;
+            finished.is_error = false;
+            let frames = pump_frames(
+                |pump| {
+                    pump.outbound.structured(enabled);
+                    pump
+                },
+                vec![start, AgentEvent::ToolDone(Box::new(finished))],
+            );
+            let update = frames
+                .iter()
+                .find(|frame| frame["params"]["update"]["status"] == "completed")
+                .unwrap();
+            let output = update.pointer("/params/update/_meta/caudra/output");
+            assert_eq!(output, enabled.then_some(&expected), "{kind}");
+            assert_eq!(
+                update.pointer("/params/update/_meta/caudra/card").is_some(),
+                enabled,
+                "{kind}"
+            );
+            let start = frames
+                .iter()
+                .find(|frame| frame["params"]["update"]["sessionUpdate"] == "tool_call")
+                .unwrap();
+            assert_eq!(
+                start.pointer("/params/update/_meta/caudra/output"),
+                enabled.then_some(&expected),
+                "{kind}"
+            );
+        }
+    }
+
+    /// A pump's pending state, owing `PROMPT_ID` an answer.
+    fn prompted() -> PendingState {
         let pending = PendingState::default();
-        locked(&pending).prompt = Some(owed(PROMPT_ID));
-        let (cancel_tx, cancel_rx) = flume::unbounded();
-        (pending, cancel_rx, cancel_tx)
+        owe(&pending, PROMPT_ID);
+        pending
     }
 
     fn shell_start(id: &str) -> AgentEvent {
@@ -1250,17 +2602,41 @@ mod tests {
         assert_eq!(live, chunks(&replayed));
     }
 
+    #[test_case(vec![done(DoneReason::Cancelled)] ; "stopped_turn")]
+    #[test_case(vec![failed()] ; "failed_turn")]
+    #[test_case(vec![turn_complete(TURN_COST), done(DoneReason::EndTurn)] ; "completed_turn")]
+    fn a_summary_after_a_turn_ended_never_reuses_its_reply_id(end: Vec<AgentEvent>) {
+        let pending = prompted();
+        let reply = CaudraId::generate();
+        let events = streamed_blocks(reply, &[said(REPLY_TEXT)])
+            .into_iter()
+            .chain(end)
+            .chain([
+                AgentEvent::Compacting,
+                AgentEvent::TextDelta {
+                    text: SUMMARY_TEXT.into(),
+                },
+            ])
+            .collect();
+        let frames = pump_frames(|pump| EventPump { pending, ..pump }, events);
+
+        let chunks = chunks(frames.iter().map(|frame| &frame["params"]["update"]));
+        let [(_, reply_id, _), (_, summary_id, summary)] = chunks.as_slice() else {
+            panic!("the reply's chunk, then the summary's: {chunks:?}");
+        };
+        assert_eq!(*reply_id, reply.to_string());
+        assert_eq!(*summary, SUMMARY_TEXT);
+        assert!(summary_id.is_string(), "{summary_id}");
+        assert_ne!(summary_id, reply_id);
+    }
+
     #[test_case(done(DoneReason::Cancelled), "result" ; "cancelled_turn")]
     #[test_case(done(DoneReason::EndTurn), "result" ; "ended_turn")]
     #[test_case(failed(), "error" ; "failed_turn")]
     fn calls_left_open_fail_before_the_prompt_is_answered(end: AgentEvent, answer: &str) {
-        let (pending, _cancel_rx, cancel) = prompted();
+        let pending = prompted();
         let frames = pump_frames(
-            |pump| EventPump {
-                pending,
-                cancel,
-                ..pump
-            },
+            |pump| EventPump { pending, ..pump },
             vec![shell_start(OPEN_CALL), end],
         );
 
@@ -1285,13 +2661,9 @@ mod tests {
 
     #[test]
     fn a_refusal_ends_the_prompt_as_refused() {
-        let (pending, _cancel_rx, cancel) = prompted();
+        let pending = prompted();
         let frames = pump_frames(
-            |pump| EventPump {
-                pending,
-                cancel,
-                ..pump
-            },
+            |pump| EventPump { pending, ..pump },
             vec![done(DoneReason::Refusal)],
         );
         assert_eq!(frames[0]["result"]["stopReason"], REFUSAL);
@@ -1300,13 +2672,9 @@ mod tests {
     #[test_case(AUTH_FAILURE, i32::from(ErrorCode::AuthRequired) ; "auth_failure")]
     #[test_case(COMPACTION_FAILURE, i32::from(ErrorCode::InternalError) ; "other_failure")]
     fn a_failed_turn_answers_with_its_text(message: &str, code: i32) {
-        let (pending, _cancel_rx, cancel) = prompted();
+        let pending = prompted();
         let frames = pump_frames(
-            |pump| EventPump {
-                pending,
-                cancel,
-                ..pump
-            },
+            |pump| EventPump { pending, ..pump },
             vec![AgentEvent::Error {
                 message: message.into(),
             }],
@@ -1322,20 +2690,20 @@ mod tests {
     /// prompt is answered and the run stopped.
     #[test]
     fn a_rejected_credential_mid_turn_asks_for_sign_in_and_stops_the_run() {
-        let (pending, cancel_rx, cancel) = prompted();
+        let pending = prompted();
+        let cancels = Arc::new(RunCancels::default());
+        let run = cancels.arm(ENVELOPE_RUN);
         let frames = pump_frames(
-            |pump| EventPump {
-                pending,
-                cancel,
-                ..pump
-            },
-            vec![AgentEvent::AuthRequired],
+            |pump| EventPump { pending, ..pump }.with_cancels(Arc::clone(&cancels)),
+            vec![AgentEvent::AuthRequired {
+                request_id: String::new(),
+            }],
         );
 
         let error = &frames[0]["error"];
         assert_eq!(error["code"], i32::from(ErrorCode::AuthRequired));
         assert_eq!(error["data"][DATA_DETAILS], AUTH_REQUIRED_DETAILS);
-        assert_eq!(cancel_rx.try_recv(), Ok(()));
+        assert!(run.token().is_cancelled());
     }
 
     #[test]
@@ -1361,8 +2729,8 @@ mod tests {
     }
 
     #[test_case(ClientUpdates::default(), vec![titled()], vec![format!("{SESSION_INFO_UPDATE} {TITLE}")] ; "title_needs_no_capability")]
-    #[test_case(ClientUpdates::default(), vec![AgentEvent::Compacting, AgentEvent::CompactionDone], vec![] ; "compaction_without_capability")]
-    #[test_case(capable(), vec![AgentEvent::Compacting, AgentEvent::CompactionDone], vec![compaction(IN_PROGRESS), compaction(COMPLETED)] ; "auto_compaction")]
+    #[test_case(ClientUpdates::default(), vec![AgentEvent::Compacting, AgentEvent::CompactionDone { rewrite_generation: 1 }], vec![] ; "compaction_without_capability")]
+    #[test_case(capable(), vec![AgentEvent::Compacting, AgentEvent::CompactionDone { rewrite_generation: 1 }], vec![compaction(IN_PROGRESS), compaction(COMPLETED)] ; "auto_compaction")]
     #[test_case(capable(), vec![AgentEvent::Compacting, done(DoneReason::EndTurn)], vec![compaction(IN_PROGRESS), compaction(COMPLETED)] ; "manual_compaction_ends_with_its_run")]
     #[test_case(capable(), vec![AgentEvent::Compacting, done(DoneReason::Cancelled)], vec![compaction(IN_PROGRESS), compaction(CANCELLED)] ; "cancelled_compaction")]
     #[test_case(capable(), vec![AgentEvent::Compacting, failed()], vec![compaction(IN_PROGRESS), compaction(&format!("{FAILED} {COMPACTION_FAILURE}"))] ; "failed_compaction")]
@@ -1394,38 +2762,18 @@ mod tests {
     #[test_case(UNKNOWN_COMMAND, false ; "unknown_command_is_a_turn")]
     fn a_slash_prompt_reaches_the_entry_point_it_names(text: &str, compacts: bool) {
         let mut test = TestServer::with_session();
-        let (input_tx, input_rx) = flume::unbounded();
-        let (compact_tx, compact_rx) = flume::unbounded();
         let session = test.session_mut();
-        session.handle.input_tx = input_tx;
-        session.handle.compact_tx = compact_tx;
+        let inputs = AgentQueue::attach(session.headless_mut());
         let request = PromptRequest::new(
             session.id(),
             vec![ContentBlock::Text(TextContent::new(text))],
         );
 
-        session.prompt(RequestId::Number(1), &request).unwrap();
+        session.prompt(caller(1), &request).unwrap();
 
-        assert_eq!(compact_rx.try_recv().is_ok(), compacts);
-        let turn = input_rx.try_recv().ok().map(|input| input.message);
+        assert_eq!(inputs.compactions(), usize::from(compacts));
+        let turn = inputs.next_prompt().map(|input| input.message);
         assert_eq!(turn.as_deref(), (!compacts).then_some(text));
-    }
-
-    #[test]
-    fn plan_mode_reuses_the_session_plan_across_switches() {
-        let mut test = TestServer::with_session();
-        let session = test.session_mut();
-        let plan = PlanTarget::Local(PathBuf::from(PLAN_FILE));
-        session.plan = Some(plan.clone());
-        for (mode_id, expected) in [
-            (methods::MODE_PLAN, AgentMode::planning(plan.clone())),
-            (methods::MODE_BUILD, AgentMode::Build),
-            (methods::MODE_PLAN, AgentMode::planning(plan.clone())),
-        ] {
-            session.switch_mode(mode_id).unwrap();
-            assert_eq!(session.current_mode, expected);
-            assert_eq!(session.plan.as_ref(), Some(&plan));
-        }
     }
 
     #[test_case(Some(StoredMode::Plan), true; "plan_session")]
@@ -1439,23 +2787,23 @@ mod tests {
         let plan = restored_plan(
             Some(&stored_local_plan(&path)),
             None,
-            &AcpRuntime::default(),
+            &SessionView::default(),
             &session_ref,
         );
         assert_eq!(plan, Some(PlanTarget::Local(path.clone())));
         let mut test = TestServer::with_session();
         let session = test.session_mut();
-        session.current_mode = restored_mode(stored, plan.as_ref());
+        session
+            .current_mode
+            .set(restored_mode(stored, plan.as_ref()));
         session.plan = plan;
-        assert_eq!(session.current_mode.is_planning(), planning);
-        session.switch_mode(methods::MODE_PLAN).unwrap();
-        assert_eq!(session.current_mode, AgentMode::Plan(path));
+        assert_eq!(session.current_mode.get().is_planning(), planning);
     }
 
     #[test]
     fn subagent_permission_is_forwarded_with_full_structured_details() {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (outbound, out_rx) = Outbound::channel();
             let pending = PendingState::default();
             let scope = format!("line one\n{}", "x".repeat(512));
@@ -1480,7 +2828,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             });
@@ -1489,7 +2836,7 @@ mod tests {
                 cwd: PathBuf::from("/project"),
                 ..test_pump(events, outbound)
             }
-            .spawn(Written::settled());
+            .spawn();
             event_tx
                 .send(Envelope {
                     event: AgentEvent::PermissionRequest(Box::new(request.clone())),
@@ -1500,7 +2847,7 @@ mod tests {
                 })
                 .unwrap();
 
-            let message = out_rx.recv_async().await.unwrap().message;
+            let message = out_rx.recv_async().await.unwrap().message();
             assert_eq!(message["method"], SESSION_REQUEST_PERMISSION);
             assert_eq!(message["params"]["toolCall"]["title"], action);
             assert_eq!(message["params"]["toolCall"]["rawInput"], input);
@@ -1525,7 +2872,7 @@ mod tests {
                     workflow: None,
                 })
                 .unwrap();
-            let update = out_rx.recv_async().await.unwrap().message;
+            let update = out_rx.recv_async().await.unwrap().message();
             assert_eq!(update["method"], "session/update");
             assert_eq!(update["params"]["update"]["toolCallId"], TASK_CALL);
             assert!(
@@ -1550,12 +2897,13 @@ mod tests {
                 (test.sid.clone(), Value::from(READ_KIND)),
                 (other, Value::Null),
             ] {
-                let (event_tx, events) = flume::unbounded();
-                let mut pump =
-                    test.active(&sid)
-                        .event_pump(test.server.outbound.clone(), no_server(), None);
+                let (event_tx, _, events) = SessionEvents::channel(Default::default());
+                let Some(SessionSlot::Active(state)) = test.server.sessions.get_mut(&sid) else {
+                    panic!("active session")
+                };
+                let mut pump = state.event_pump(no_server(), None);
                 pump.events = events;
-                pump.spawn(Written::settled());
+                pump.spawn();
                 event_tx
                     .send(Envelope {
                         event: AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -1576,36 +2924,10 @@ mod tests {
                     })
                     .unwrap();
                 feeds.push(event_tx);
-                let update = test.frames.recv_async().await.unwrap().message;
+                let update = test.frames.recv_async().await.unwrap().message();
                 assert_eq!(update["params"]["sessionId"], sid.0.as_ref());
                 assert_eq!(update["params"]["update"]["kind"], expected);
             }
-        });
-    }
-
-    #[test]
-    fn nothing_about_a_session_precedes_its_announcing_response() {
-        smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
-            let (outbound, out_rx) = Outbound::channel();
-            let (announced_tx, announced) = Written::gate();
-            test_pump(events, outbound).spawn(announced);
-            event_tx
-                .send(Envelope {
-                    event: AgentEvent::TextDelta {
-                        text: PLAN_CONTENT.into(),
-                    },
-                    task: None,
-                    subagent: None,
-                    run_id: 0,
-                    workflow: None,
-                })
-                .unwrap();
-            drop(event_tx);
-            assert!(out_rx.is_empty());
-            announced_tx.send(()).unwrap();
-            let update = out_rx.recv_async().await.unwrap().message;
-            assert_eq!(update["params"]["update"]["content"]["text"], PLAN_CONTENT);
         });
     }
 
@@ -1620,10 +2942,7 @@ mod tests {
     #[test]
     fn a_turn_names_its_prompt_on_every_update_and_its_answer() {
         let pending = PendingState::default();
-        locked(&pending).prompt = Some(OwedPrompt::new(
-            RequestId::Number(PROMPT_ID),
-            PromptIdentity::new(CLIENT_PROMPT_ID.into()),
-        ));
+        owe_named(&pending, PROMPT_ID, CLIENT_PROMPT_ID);
         let frames = pump_frames(
             |pump| EventPump { pending, ..pump },
             vec![
@@ -1653,11 +2972,230 @@ mod tests {
         assert_eq!(caudra["usage"]["costUsd"], TURN_COST);
     }
 
+    /// An event of no run, such as a background task's, between two of a
+    /// running turn's leaves that run kept whole for a connection attaching
+    /// before storage holds it.
+    #[test]
+    fn an_event_between_a_runs_events_leaves_the_run_kept_whole() {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (opener, opener_frames) = Outbound::channel();
+            let outbound = opener.session();
+            outbound.keep_runs(SavedRun::default());
+            test_pump(events, outbound.clone()).spawn();
+            for (text, run) in [
+                (TITLE, PROMPTED_RUN),
+                (PLAN_CONTENT, BACKGROUND_EVENT_RUN_ID),
+                (END_MARKER, PROMPTED_RUN),
+            ] {
+                let delta = AgentEvent::TextDelta { text: text.into() };
+                event_tx.send(run_envelope(delta, run)).unwrap();
+            }
+            while opener_frames.recv_async().await.unwrap().message()["params"]["update"]["content"]
+                ["text"]
+                != END_MARKER
+            {}
+
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            outbound
+                .attach(&late, &SessionId::from(String::new()), || Ok(Vec::new()))
+                .unwrap();
+
+            let kept: Vec<Value> = late_frames
+                .queue
+                .drain()
+                .map(|frame| frame.message()["params"]["update"]["content"]["text"].clone())
+                .collect();
+            assert_eq!(kept, [TITLE, END_MARKER]);
+        });
+    }
+
+    /// What a subagent does is kept for no connection attaching later, even
+    /// when its event names the session run it came in, since no run holds
+    /// it.
+    #[test]
+    fn a_subagents_event_naming_a_session_run_is_kept_for_no_connection_attaching_later() {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (opener, opener_frames) = Outbound::channel();
+            let outbound = opener.session();
+            outbound.keep_runs(SavedRun::default());
+            test_pump(events, outbound.clone()).spawn();
+            let subagent = SubagentInfo {
+                parent_tool_use_id: TASK_CALL.into(),
+                task_id: TASK_CALL.into(),
+                name: TITLE.into(),
+                prompt: None,
+                model: None,
+                thinking: None,
+                fast: false,
+                steer_tx: None,
+                control: None,
+            };
+            let child_call = Envelope {
+                subagent: Some(subagent),
+                ..run_envelope(shell_start(OPEN_CALL), PROMPTED_RUN)
+            };
+            let title = AgentEvent::TextDelta { text: TITLE.into() };
+            let end = AgentEvent::TextDelta {
+                text: END_MARKER.into(),
+            };
+            event_tx.send(run_envelope(title, PROMPTED_RUN)).unwrap();
+            event_tx.send(child_call).unwrap();
+            event_tx.send(run_envelope(end, PROMPTED_RUN)).unwrap();
+            let shown = kinds_until_end(&opener_frames).await;
+
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            outbound
+                .attach(&late, &SessionId::from(String::new()), || Ok(Vec::new()))
+                .unwrap();
+
+            let kept: Vec<Value> = late_frames
+                .queue
+                .drain()
+                .map(|frame| frame.message()["params"]["update"]["content"]["text"].clone())
+                .collect();
+            assert_eq!(shown.len(), 2, "the opener is shown the subagent's call");
+            assert_eq!(kept, [TITLE, END_MARKER]);
+        });
+    }
+
+    /// Keeps what each session does, by session, as a host shows it, and
+    /// forgets a session once told it ended.
+    fn showing(shown: &Arc<Mutex<HashMap<String, SessionActivity>>>) -> ActivitySink {
+        let shown = Arc::clone(shown);
+        Arc::new(move |change| match change {
+            ActivityChange::Doing(activity) => {
+                locked(&shown).insert(activity.session.clone(), activity);
+            }
+            ActivityChange::Ended { session } => {
+                locked(&shown).remove(&session);
+            }
+        })
+    }
+
+    /// A subagent's event the pump still holds as its session closes reports
+    /// nothing once the close told the session ended: what a host shows keeps
+    /// nothing of it, and what the session opened again does stands.
+    #[test_case(false ; "closed")]
+    #[test_case(true ; "opened_again")]
+    fn an_event_held_past_the_close_reports_nothing(opened_again: bool) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let shown = Arc::new(Mutex::new(HashMap::new()));
+        test.session()
+            .outbound
+            .report_activity(&sid, showing(&shown));
+        let (held, _, events) = SessionEvents::channel(Default::default());
+        let pump = EventPump {
+            events,
+            ..test.session_mut().event_pump(no_server(), None)
+        };
+        let subagent = SubagentInfo {
+            parent_tool_use_id: TASK_CALL.into(),
+            task_id: TASK_CALL.into(),
+            name: TITLE.into(),
+            prompt: None,
+            model: None,
+            thinking: None,
+            fast: false,
+            steer_tx: None,
+            control: None,
+        };
+        let late = Envelope {
+            subagent: Some(subagent),
+            ..envelope(AgentEvent::TextDelta { text: TITLE.into() })
+        };
+        held.send(late).unwrap();
+        drop(held);
+        let Some(SessionSlot::Active(state)) = test.server.sessions.remove(&sid) else {
+            panic!("the test session is active");
+        };
+        assert!(
+            smol::block_on(close_session(*state, STOP_WITHIN))
+                .stopped()
+                .is_none()
+        );
+        let (reopened, _frames) = Outbound::channel();
+        if opened_again {
+            reopened.report_activity(&sid, showing(&shown));
+        }
+
+        smol::block_on(pump.run());
+
+        let expected: HashMap<String, SessionActivity> = opened_again
+            .then(|| SessionActivity {
+                session: sid.0.to_string(),
+                state: PaneState::Idle,
+                subagents: Vec::new(),
+            })
+            .into_iter()
+            .map(|activity| (activity.session.clone(), activity))
+            .collect();
+        assert_eq!(*locked(&shown), expected);
+    }
+
+    /// The updates that reach `frames` up to the end marker, by kind.
+    async fn kinds_until_end(frames: &Receiver<Frame>) -> Vec<Value> {
+        let mut kinds = Vec::new();
+        loop {
+            let mut update =
+                frames.recv_async().await.unwrap().message()["params"]["update"].take();
+            if update["content"]["text"] == END_MARKER {
+                return kinds;
+            }
+            kinds.push(update["sessionUpdate"].take());
+        }
+    }
+
+    /// A title lands after its run ended and storage holds the run. It names
+    /// the session, so it reaches a connection whose load held that run as
+    /// well as the one that prompted it, once each.
+    #[test]
+    fn a_title_landing_after_its_run_was_stored_reaches_every_connection() {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (opener, opener_frames) = Outbound::channel();
+            let outbound = opener.session();
+            let saved = SavedRun::default();
+            outbound.keep_runs(saved.clone());
+            test_pump(events, outbound.clone()).spawn();
+            let reply = AgentEvent::TextDelta {
+                text: PLAN_CONTENT.into(),
+            };
+            event_tx.send(run_envelope(reply, PROMPTED_RUN)).unwrap();
+            event_tx
+                .send(run_envelope(done(DoneReason::EndTurn), PROMPTED_RUN))
+                .unwrap();
+            opener_frames.recv_async().await.unwrap();
+            saved.begin().stored(PROMPTED_RUN);
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            outbound
+                .attach(&late, &SessionId::from(String::new()), || Ok(Vec::new()))
+                .unwrap();
+
+            let end = AgentEvent::TextDelta {
+                text: END_MARKER.into(),
+            };
+            event_tx.send(run_envelope(titled(), PROMPTED_RUN)).unwrap();
+            event_tx.send(run_envelope(end, PROMPTED_RUN + 1)).unwrap();
+
+            let titled = [Value::from(SESSION_INFO_UPDATE)];
+            assert_eq!(kinds_until_end(&opener_frames).await, titled);
+            assert_eq!(kinds_until_end(&late_frames.queue).await, titled);
+        });
+    }
+
     fn started_run(run_id: u64, automatic: bool) -> InteractiveRun {
         InteractiveRun {
             run_id,
             started: Instant::now(),
             automatic,
+            started_by: None,
+            closes_interruption: false,
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
             automation_events: Vec::new(),
@@ -1672,27 +3210,24 @@ mod tests {
     #[test_case(DoneReason::Cancelled ; "automatic_run_cancelled")]
     fn a_run_the_agent_started_on_its_own_answers_no_prompt(automatic_end: DoneReason) {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (run_tx, runs) = flume::unbounded();
             let (outbound, out_rx) = Outbound::channel();
             let pending = PendingState::default();
-            locked(&pending).prompt = Some(OwedPrompt::new(
-                RequestId::Number(PROMPT_ID),
-                PromptIdentity::new(CLIENT_PROMPT_ID.into()),
-            ));
+            owe_named(&pending, PROMPT_ID, CLIENT_PROMPT_ID);
             EventPump {
                 pending,
-                runs,
                 ..test_pump(events, outbound)
             }
-            .spawn(Written::settled());
+            .with_runs(runs)
+            .spawn();
 
             run_tx.send(started_run(AUTOMATIC_RUN, true)).unwrap();
             for event in [shell_start(OPEN_CALL), done(automatic_end)] {
                 event_tx.send(run_envelope(event, AUTOMATIC_RUN)).unwrap();
             }
             for kind in [TOOL_CALL, TOOL_CALL_UPDATE] {
-                let frame = out_rx.recv_async().await.unwrap().message;
+                let frame = out_rx.recv_async().await.unwrap().message();
                 let update = &frame["params"]["update"];
                 assert_eq!(update["sessionUpdate"], kind, "{frame}");
                 assert_eq!(update["toolCallId"], OPEN_CALL, "{frame}");
@@ -1706,15 +3241,68 @@ mod tests {
             ] {
                 event_tx.send(run_envelope(event, PROMPTED_RUN)).unwrap();
             }
-            let chunk = out_rx.recv_async().await.unwrap().message;
+            let chunk = out_rx.recv_async().await.unwrap().message();
             assert_eq!(chunk["params"]["update"]["content"]["text"], TITLE);
             assert_eq!(
                 chunk["params"]["_meta"][translate::META_NAMESPACE][META_PROMPT_ID],
                 CLIENT_PROMPT_ID
             );
-            let answered = out_rx.recv_async().await.unwrap().message;
+            let answered = out_rx.recv_async().await.unwrap().message();
             assert_eq!(answered["id"], PROMPT_ID);
             assert_eq!(answered["result"]["stopReason"], END_TURN);
+        });
+    }
+
+    /// A run the agent starts on its own, which no turn-started announces,
+    /// tells every attached connection when it closes what the session opened
+    /// on cut off, before the run says anything, as it may first wait on its
+    /// model or MCP servers.
+    #[test]
+    fn an_automatic_run_that_closes_the_interruption_tells_every_connection() {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (run_tx, runs) = flume::unbounded();
+            let (opener, opener_frames) = Outbound::channel();
+            let outbound = opener.session();
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            let sid = SessionId::from(SessionRef::generate().to_string());
+            outbound.attach(&late, &sid, || Ok(Vec::new())).unwrap();
+            EventPump {
+                session_id: sid.clone(),
+                ..test_pump(events, outbound)
+            }
+            .with_runs(runs)
+            .spawn();
+
+            run_tx
+                .send(InteractiveRun {
+                    closes_interruption: true,
+                    ..started_run(AUTOMATIC_RUN, true)
+                })
+                .unwrap();
+
+            for frames in [&opener_frames, &late_frames.queue] {
+                let ended = future::or(
+                    async { Some(frames.recv_async().await.unwrap().message()) },
+                    async {
+                        Timer::after(ANNOUNCED_WITHIN).await;
+                        None
+                    },
+                )
+                .await
+                .expect("the interruption ended before the run's first event");
+                assert_eq!(ended["method"], INTERRUPTION_ENDED_METHOD, "{ended}");
+                assert_eq!(ended["params"]["sessionId"], sid.0.as_ref(), "{ended}");
+            }
+            let reply = AgentEvent::TextDelta {
+                text: END_MARKER.into(),
+            };
+            event_tx.send(run_envelope(reply, AUTOMATIC_RUN)).unwrap();
+            for frames in [&opener_frames, &late_frames.queue] {
+                let reply = frames.recv_async().await.unwrap().message();
+                assert_eq!(reply["params"]["update"]["content"]["text"], END_MARKER);
+            }
         });
     }
 
@@ -1723,35 +3311,34 @@ mod tests {
     #[test]
     fn a_cancelled_turn_that_never_ends_is_answered_after_the_drain_wait() {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (outbound, out_rx) = Outbound::channel();
-            let (pending, _cancel_rx, cancel) = prompted();
+            let pending = prompted();
             EventPump {
                 pending: Arc::clone(&pending),
-                cancel,
                 drain_timeout: Duration::ZERO,
                 ..test_pump(events, outbound)
             }
-            .spawn(Written::settled());
+            .spawn();
             event_tx
                 .send(run_envelope(shell_start(OPEN_CALL), STALE_RUN))
                 .unwrap();
-            let created = out_rx.recv_async().await.unwrap().message;
+            let created = out_rx.recv_async().await.unwrap().message();
             assert_eq!(created["params"]["update"]["toolCallId"], OPEN_CALL);
 
             {
                 let mut owed = locked(&pending);
-                owed.prompt.as_mut().unwrap().cancelled = true;
+                owed.turns.cancel(&Outbound::unattached());
                 owed.cancel_signal.raise();
             }
 
-            let settled = out_rx.recv_async().await.unwrap().message;
+            let settled = out_rx.recv_async().await.unwrap().message();
             assert_eq!(settled["params"]["update"]["status"], FAILED);
-            let answered = out_rx.recv_async().await.unwrap().message;
+            let answered = out_rx.recv_async().await.unwrap().message();
             assert_eq!(answered["id"], PROMPT_ID);
             assert_eq!(answered["result"]["stopReason"], CANCELLED);
 
-            locked(&pending).prompt = Some(owed(SECOND_PROMPT));
+            owe(&pending, SECOND_PROMPT);
             event_tx
                 .send(run_envelope(done(DoneReason::Cancelled), STALE_RUN))
                 .unwrap();
@@ -1763,12 +3350,183 @@ mod tests {
                     STALE_RUN + 1,
                 ))
                 .unwrap();
-            let next = out_rx.recv_async().await.unwrap().message;
+            let next = out_rx.recv_async().await.unwrap().message();
             assert_eq!(next["params"]["update"]["content"]["text"], END_MARKER);
-            assert!(
-                locked(&pending).prompt.is_some(),
-                "{STALE_END_ANSWERS_NOTHING}"
-            );
+            assert!(locked(&pending).turns.busy(), "{STALE_END_ANSWERS_NOTHING}");
         });
+    }
+
+    const LINK_TEXT: &str = "summarise";
+    const LINKED_FILE: &str = "linked notes.md";
+    const LINKED_DIRECTORY: &str = "docs";
+    const WEB_LINK: &str = "https://example.com/notes.md";
+
+    /// A session directory holding [`LINKED_FILE`] and [`LINKED_DIRECTORY`],
+    /// canonical as a link root is, beside a file outside it.
+    fn linked_tree() -> (TempDir, PathBuf, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().join(LINKED_DIRECTORY);
+        fs::create_dir_all(root.join(LINKED_DIRECTORY)).unwrap();
+        fs::write(root.join(LINKED_FILE), LINK_TEXT).unwrap();
+        let outside = root.parent().unwrap().join(LINKED_FILE);
+        fs::write(&outside, LINK_TEXT).unwrap();
+        (temp, root, outside)
+    }
+
+    fn file_uri(path: &Path) -> String {
+        Url::from_file_path(path).unwrap().to_string()
+    }
+
+    fn prompt_linking(uri: &str) -> Vec<ContentBlock> {
+        serde_json::from_value(json!([
+            {"type": "text", "text": LINK_TEXT},
+            {"type": "resource_link", "name": LINKED_FILE, "uri": uri},
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_file_link_in_the_tree_is_read_as_a_mention() {
+        let (_temp, root, _) = linked_tree();
+        let mention = Mention::new(LINKED_FILE, None);
+
+        let content = extract_prompt_content(
+            &prompt_linking(&file_uri(&root.join(LINKED_FILE))),
+            Some(&root),
+        )
+        .unwrap();
+
+        assert_eq!(content.text, format!("{LINK_TEXT}\n{}", mention.raw));
+        assert_eq!(content.linked, [mention]);
+    }
+
+    /// What is no file in a local tree stays the marker it always was.
+    #[test_case(|_| WEB_LINK.to_owned(), true ; "web_link")]
+    #[test_case(|root| file_uri(&root.join(LINKED_DIRECTORY)), true ; "directory_in_the_tree")]
+    #[test_case(|root| file_uri(&root.join(LINKED_FILE)), false ; "remote_session")]
+    fn a_link_to_no_local_file_stays_a_marker(uri: fn(&Path) -> String, local: bool) {
+        let (_temp, root, _) = linked_tree();
+        let uri = uri(&root);
+
+        let content =
+            extract_prompt_content(&prompt_linking(&uri), local.then_some(root.as_path())).unwrap();
+
+        assert_eq!(content.text, format!("{LINK_TEXT}\n[Resource: {uri}]"));
+        assert!(content.linked.is_empty());
+    }
+
+    #[test_case(|_, outside| outside.to_owned() ; "outside_the_tree")]
+    #[test_case(|root, _| root.join(LINKED_DIRECTORY).join("..").join("..").join(LINKED_FILE) ; "climbing_out")]
+    #[test_case(|root, _| root.join("missing.md") ; "no_such_file")]
+    fn a_file_link_outside_the_tree_is_refused(path: fn(&Path, &Path) -> PathBuf) {
+        let (_temp, root, outside) = linked_tree();
+        let uri = file_uri(&path(&root, &outside));
+
+        let refused = extract_prompt_content(&prompt_linking(&uri), Some(&root)).unwrap_err();
+
+        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        assert_eq!(
+            refused.data,
+            Some(json!(format!("{LINK_OUTSIDE_TREE}: {uri}")))
+        );
+    }
+
+    const NOT_PDF_DATA: &str = "aGVsbG8=";
+
+    fn blob_prompt(blobs: &[Value]) -> Vec<ContentBlock> {
+        let text = json!({"type": "text", "text": LINK_TEXT});
+        serde_json::from_value(json!(iter::once(&text).chain(blobs).collect::<Vec<_>>())).unwrap()
+    }
+
+    fn refusal(blobs: &[Value]) -> Value {
+        let refused = extract_prompt_content(&blob_prompt(blobs), None).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        refused.data.unwrap()
+    }
+
+    #[test_case(Some(ZIP_MIME), ZIP_MIME ; "zip")]
+    #[test_case(None, UNTYPED_BLOB ; "untyped")]
+    fn a_binary_resource_other_than_a_pdf_is_refused_naming_its_type(
+        mime: Option<&str>,
+        named: &str,
+    ) {
+        assert_eq!(
+            refusal(&[blob_block(PDF_DATA, mime)]),
+            json!(format!("{BINARY_RESOURCE}: {named}"))
+        );
+    }
+
+    #[test]
+    fn a_pdf_resource_reaches_the_agent_as_a_document() {
+        let content = extract_prompt_content(
+            &blob_prompt(&[blob_block(PDF_DATA, Some(PDF_MEDIA_TYPE))]),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(content.text, LINK_TEXT);
+        let [document] = content.documents.as_slice() else {
+            panic!("one document: {:?}", content.documents);
+        };
+        assert_eq!(
+            (document.url.as_str(), document.filename.as_deref()),
+            (PDF_URI, Some(PDF_NAME))
+        );
+        assert_eq!(document.page_count, 1);
+        assert_eq!(document.data.as_deref(), Some(PDF_DATA));
+    }
+
+    #[test]
+    fn a_pdf_resource_that_is_no_pdf_is_refused() {
+        assert_eq!(
+            refusal(&[blob_block(NOT_PDF_DATA, Some(PDF_MEDIA_TYPE))]),
+            json!(format!("{PDF_URI}: {}", AttachedPdfError::NotPdf))
+        );
+    }
+
+    /// The cap holds for the prompt's PDFs together, and is checked before
+    /// any of them is decoded.
+    #[test]
+    fn pdfs_past_the_size_cap_are_refused() {
+        let half = format!("{PDF_DATA}{}", "A".repeat(MAX_PROMPT_PDF_BASE64 / 2));
+        let pdfs = [&half, &half].map(|data| blob_block(data, Some(PDF_MEDIA_TYPE)));
+
+        let refused = refusal(&pdfs);
+
+        assert!(
+            refused.as_str().unwrap().starts_with(PDFS_TOO_LARGE),
+            "{refused}"
+        );
+    }
+
+    /// A model that reads PDFs refuses more pages than one request holds; a
+    /// model that reads none takes any, each as a note.
+    #[test_case(true, 0, true ; "within_the_budget")]
+    #[test_case(true, 1, false ; "past_the_budget")]
+    #[test_case(false, 1, true ; "a_model_without_pdf_input")]
+    fn the_page_budget_bounds_a_prompts_pdfs(supports_pdf: bool, extra: usize, accepted: bool) {
+        let mut model = Model::from_spec(FAST_SPEC).unwrap();
+        model.supports_pdf = true;
+        let budget = model.pdf_page_budget();
+        model.supports_pdf = supports_pdf;
+        let document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
+        let documents = [
+            DocumentSource {
+                page_count: budget - 1 + extra,
+                ..document.clone()
+            },
+            document,
+        ];
+
+        let checked = check_page_budget(&documents, &model);
+
+        assert_eq!(checked.is_ok(), accepted);
+        if let Err(refused) = checked {
+            let detail = refused.data.unwrap();
+            assert!(
+                detail.as_str().unwrap().starts_with(PDF_PAGES_OVER_BUDGET),
+                "{detail}"
+            );
+        }
     }
 }

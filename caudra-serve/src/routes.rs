@@ -1,0 +1,607 @@
+use std::mem;
+use std::net::SocketAddr;
+use std::process;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, delete, get, post};
+use axum::{Extension, Json, Router};
+use http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, PROXY_AUTHORIZATION,
+    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+};
+use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use hyper::upgrade::OnUpgrade;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
+#[cfg(feature = "web-ui")]
+use crate::assets::pages;
+use crate::auth::{
+    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, require_cli,
+    require_credential, require_known_host, require_same_origin,
+};
+use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
+use crate::lifetime::Lifetime;
+use crate::link::{self, HUB_HEADER_PREFIX, Selection};
+use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
+#[cfg(not(feature = "web-ui"))]
+use crate::placeholder::pages;
+use crate::status::{self, STATUS_PATH, StatusHub};
+use crate::{Peer, SIGNED_IN_LINE, print_line};
+
+pub(crate) const INFO_PATH: &str = "/api/info";
+pub(crate) const SHUTDOWN_PATH: &str = "/api/shutdown";
+pub(crate) const LOGIN_CODE_PATH: &str = "/api/login-code";
+pub const LOGIN_PATH: &str = "/auth/login";
+/// The field of a login request that carries the code.
+pub const LOGIN_CODE_FIELD: &str = "code";
+const NO_STORE: &str = "no-store";
+pub(crate) const ONLY_OWN_RESOURCES: &str =
+    "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub(crate) const NO_SNIFF: &str = "nosniff";
+pub(crate) const NO_REFERRER: &str = "no-referrer";
+const LOGIN_BODY_LIMIT: usize = 1024;
+const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
+pub(crate) const UNKNOWN_NODE: &str = "No node with this id is linked to this server\n";
+pub(crate) const NODE_OFFLINE: &str =
+    "This node is paired but not linked now; start Caudra on it and try again\n";
+const INVALID_NODE_PATH: &str = "The path within the node is not a valid URI\n";
+const ROUTING_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const INVALID_DIRECTORY_REQUEST: &str = "Send a JSON object naming the directory\n";
+
+#[derive(Clone, Serialize)]
+pub(crate) struct ServerInfo {
+    pub version: String,
+    pub pid: u32,
+    pub started_at: Timestamp,
+    /// Sessions live in a root that goes with the server, which a `caudra`
+    /// started from a terminal does not find.
+    pub ephemeral: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LoginRequest {
+    pub code: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct LoginReply {
+    pub token: DeviceToken,
+}
+
+/// A fresh login code, which server minted it, and where other devices reach
+/// that server, so one call both proves the server is the process its record
+/// names and signs a browser in, on this machine or another.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LoginCodeReply {
+    pub pid: u32,
+    pub code: LoginCode,
+    #[serde(default)]
+    pub addresses: Vec<SocketAddr>,
+    /// False from a server too old to say, which then reads as loopback
+    /// only, as it did.
+    #[serde(default)]
+    pub listens_beyond_loopback: bool,
+}
+
+pub(crate) struct AppState {
+    pub auth: Arc<Auth>,
+    pub info: ServerInfo,
+    pub stop: CancellationToken,
+    pub sockets: Arc<Sockets>,
+    pub nodes: Nodes,
+    pub status: StatusHub,
+    pub hosts: Hosts,
+    pub allowed_origins: Vec<String>,
+    /// Where other devices reach the server: none for one on loopback.
+    pub pair_addresses: Vec<SocketAddr>,
+    /// The address the server listens on.
+    pub bound: SocketAddr,
+    pub listens_beyond_loopback: bool,
+}
+
+pub(crate) fn router(state: AppState) -> Router {
+    let state = Arc::new(state);
+    let command_line = Router::new()
+        .route(LOGIN_CODE_PATH, post(login_code))
+        .route(SHUTDOWN_PATH, post(shutdown))
+        .route_layer(middleware::from_fn(require_cli));
+    let api = Router::new()
+        .route(INFO_PATH, get(info))
+        .route(TICKET_PATH, post(acp_socket::ticket))
+        .route(STATUS_PATH, get(status::stream))
+        .route(
+            DEVICES_PATH,
+            get(devices::list).delete(devices::sign_out_all),
+        )
+        .route(DEVICE_PATH, delete(devices::sign_out))
+        .merge(link::routes())
+        .merge(command_line)
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_credential,
+        ));
+    let same_origin = pages(Router::new())
+        .route(
+            LOGIN_PATH,
+            post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
+        )
+        .route(ACP_PATH, get(acp_socket::upgrade))
+        .merge(api)
+        .with_state(Arc::clone(&state))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_same_origin,
+        ));
+    Router::new()
+        .route(NODE_ROUTE, any(forward))
+        .route(link::LINK_PATH, get(link::upgrade))
+        .with_state(Arc::clone(&state))
+        .merge(same_origin)
+        .layer(middleware::from_fn_with_state(state, require_known_host))
+        .layer(middleware::from_fn(harden_responses))
+}
+
+/// Hands a request under `/api/n/<node>/` to that node.
+async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let caller = auth::caller(&state, &request);
+    match addressed(&state.nodes, caller, request).await {
+        Ok((node, request)) => node.http(request).await,
+        Err(refusal) => *refusal,
+    }
+}
+
+/// The node `request`'s path names, and the request as that node takes it:
+/// its path made relative to the node's prefix, `caller` attached in place
+/// of everything else the hub's stack put on it but the connection's
+/// lifetime and the upgrade, and none of the browser's credentials or of
+/// the headers only the hub may set.
+async fn addressed(
+    nodes: &Nodes,
+    caller: Caller,
+    mut request: Request,
+) -> Result<(Arc<dyn Node>, Request), Box<Response>> {
+    let (id, path) = request
+        .uri()
+        .path()
+        .strip_prefix(NODES_PREFIX)
+        .and_then(|within| within.split_once('/'))
+        .map(|(id, path)| (id.to_owned(), path.to_owned()))
+        .unwrap_or_default();
+    let Query(selection) = Query::<Selection>::try_from_uri(request.uri())
+        .map_err(|error| Box::new(error.into_response()))?;
+    let mutation =
+        !request.method().is_safe() || request.headers().contains_key(http::header::UPGRADE);
+    let mut selection = selection.for_http(&path, mutation);
+    if id != SELF_NODE
+        && caller.principal.is_some()
+        && request.method() == Method::POST
+        && matches!(path.as_str(), "projects" | "terminals")
+    {
+        #[derive(Deserialize)]
+        struct Directory {
+            cwd: Option<String>,
+            path: Option<String>,
+        }
+        let body = to_bytes(
+            mem::replace(request.body_mut(), Body::empty()),
+            ROUTING_BODY_LIMIT,
+        )
+        .await
+        .map_err(|_| Box::new(StatusCode::PAYLOAD_TOO_LARGE.into_response()))?;
+        let directory: Directory = serde_json::from_slice(&body).map_err(|_| {
+            Box::new((StatusCode::BAD_REQUEST, INVALID_DIRECTORY_REQUEST).into_response())
+        })?;
+        selection.cwd = directory.cwd.or(directory.path);
+        *request.body_mut() = Body::from(body);
+    }
+    let node = reach(nodes, &id, &selection, caller.principal.as_ref()).await?;
+    let relative = match request.uri().query() {
+        Some(query) => format!("/{path}?{query}"),
+        None => format!("/{path}"),
+    };
+    let uri = relative
+        .parse::<Uri>()
+        .map_err(|_| Box::new((StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response()))?;
+    let (mut parts, body) = request.into_parts();
+    let mut extensions = Extensions::new();
+    extensions.insert(caller);
+    if let Some(lifetime) = parts.extensions.remove::<Lifetime>() {
+        extensions.insert(lifetime);
+    }
+    if let Some(upgrade) = parts.extensions.remove::<OnUpgrade>() {
+        extensions.insert(upgrade);
+    }
+    strip_credentials(&mut parts.headers);
+    parts.uri = uri;
+    parts.extensions = extensions;
+    Ok((node, Request::from_parts(parts, body)))
+}
+
+/// The node `id` names, or what a request for one the hub cannot reach
+/// hears: only that it lacks a credential, unless it carries one, so no one
+/// learns which ids are paired.
+pub(crate) async fn reach(
+    nodes: &Nodes,
+    id: &str,
+    selection: &Selection,
+    principal: Option<&Principal>,
+) -> Result<Arc<dyn Node>, Box<Response>> {
+    let refusal = match (nodes.lookup(id, selection).await, principal) {
+        (NodeLookup::Found(node), _) => return Ok(node),
+        (_, None) => auth::unauthorized(),
+        (NodeLookup::Offline, Some(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, NODE_OFFLINE).into_response()
+        }
+        (NodeLookup::Unknown, Some(_)) => (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response(),
+        (NodeLookup::Refused(refusal), Some(_)) => refusal.into_response(),
+    };
+    Err(Box::new(refusal))
+}
+
+/// Drops what proves who the browser is to the hub, which no node needs,
+/// and every header only the hub may set for a node.
+fn strip_credentials(headers: &mut HeaderMap) {
+    for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
+        headers.remove(name);
+    }
+    let reserved: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with(HUB_HEADER_PREFIX))
+        .cloned()
+        .collect();
+    for name in reserved {
+        headers.remove(name);
+    }
+}
+
+/// Caching and the CSP default to the strictest values; only the web UI's
+/// own files set theirs.
+async fn harden_responses(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (CACHE_CONTROL, NO_STORE),
+        (CONTENT_SECURITY_POLICY, ONLY_OWN_RESOURCES),
+    ] {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    }
+    for (name, value) in [
+        (X_CONTENT_TYPE_OPTIONS, NO_SNIFF),
+        (REFERRER_POLICY, NO_REFERRER),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+async fn info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
+    Json(state.info.clone())
+}
+
+/// The one route without a credential: it trades a login code for a device
+/// token. Each sign-in shows on the server's terminal, so a code that leaked
+/// does not go unnoticed.
+async fn login(
+    State(state): State<Arc<AppState>>,
+    Extension(peer): Extension<Peer>,
+    Extension(lifetime): Extension<Lifetime>,
+    headers: HeaderMap,
+    Json(request): Json<LoginRequest>,
+) -> Result<Json<LoginReply>, LoginRefusal> {
+    let label = device_label(&headers);
+    let now = Instant::now();
+    let auth = Arc::clone(&state.auth);
+    let signing_in = label.clone();
+    let token = devices::off_workers(&lifetime, move || {
+        auth.redeem(&request.code, signing_in, now)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "a sign-in did not finish");
+        Err(LoginRefusal::NotSaved)
+    })?;
+    print_line(format_args!("{SIGNED_IN_LINE}: {label} from {peer}"));
+    Ok(Json(LoginReply { token }))
+}
+
+async fn login_code(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<LoginCodeReply>, StatusCode> {
+    match state.auth.mint_login_code(Instant::now()) {
+        Ok(code) => Ok(Json(LoginCodeReply {
+            pid: process::id(),
+            code,
+            addresses: state.pair_addresses.clone(),
+            listens_beyond_loopback: state.listens_beyond_loopback,
+        })),
+        Err(error) => {
+            tracing::error!(%error, "no login code");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
+    tracing::info!(source = "api", "stop requested");
+    state.stop.cancel();
+    StatusCode::ACCEPTED
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Mutex;
+
+    use futures_lite::future;
+    use futures_util::FutureExt;
+    use futures_util::future::BoxFuture;
+    use http::Method;
+    use http::header::{AUTHORIZATION, ORIGIN, UPGRADE};
+    use test_case::test_case;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+    use caudra_link::CloseCode;
+    use tokio::sync::oneshot;
+
+    use crate::acp_socket::{BEARER_SCHEME, WEBSOCKET};
+    use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
+    use crate::media::PREFIX;
+    use crate::node::{AcpClient, SELF_PREFIX};
+    #[cfg(not(feature = "web-ui"))]
+    use crate::placeholder::SCRIPT_PATH;
+    #[cfg(not(feature = "web-ui"))]
+    use crate::test_server::PAGE_PATH;
+    use crate::test_server::TestServer;
+    use crate::{LOOPBACK_ONLY, NO_REACHABLE_ADDRESS, REBIND_ADVICE, no_pair_line};
+
+    const EPHEMERAL_FIELD: &str = "ephemeral";
+    const TICKET_FIELD: &str = "ticket";
+    const LEAKED_TICKET: &str = "nEvErLoGgEdTiCkEtnEvErLoGgEdTiCkEtnEvErLoG";
+    const MEDIA_HASH: &str = "4d1e5c0f9b2a7d3e8c6f0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556";
+    const WORKTREE_PLAY: &str = "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play";
+    const DOM_FRAME: &str = "/api/n/self/browser/project/dom/frame/capability";
+    const DEVTOOLS: &str = "/api/n/self/browser/project/devtools/tab";
+    const UNROUTED: &str = "unrouted";
+    const ANOTHER_ORIGIN: &str = "http://elsewhere.example";
+    const OPAQUE_ORIGIN: &str = "null";
+    const UNLINKED_NODE_PROJECTS: &str = "/api/n/elsewhere/projects";
+    const SELF_PROJECTS: &str = "/api/n/self/projects";
+    const UNPREFIXED_PROJECTS: &str = "/api/projects";
+    const NODE_TARGET: &str = "/terminals/1/ticket?cursor=3";
+    const SPOOFED_CONTROLLER: &str = "caudra-controller";
+    const KEPT_HEADER: &str = "x-kept";
+    const SOME_VALUE: &str = "someone";
+
+    /// The command line's answer when a server has no link to print: a
+    /// server on a wildcard may yet have no address another device reaches,
+    /// which is not the same as one on loopback.
+    #[test_case(Ipv4Addr::LOCALHOST.into(), LOOPBACK_ONLY ; "loopback_bind")]
+    #[test_case(Ipv4Addr::UNSPECIFIED.into(), NO_REACHABLE_ADDRESS ; "wildcard_bind")]
+    fn pair_without_a_link_says_why_then_how_to_rebind(ip: IpAddr, why: &str) {
+        let server = TestServer::start_bound(ip);
+
+        let reply = server.send_without_origin(Method::POST, LOGIN_CODE_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+        let reply: LoginCodeReply = serde_json::from_str(&reply.body).unwrap();
+
+        assert_eq!(
+            no_pair_line(reply.listens_beyond_loopback),
+            format!("{why} {REBIND_ADVICE}")
+        );
+    }
+
+    #[test_case(false ; "persistent")]
+    #[test_case(true ; "ephemeral")]
+    fn info_says_whether_sessions_go_with_the_server(ephemeral: bool) {
+        let server = if ephemeral {
+            TestServer::start_ephemeral()
+        } else {
+            TestServer::start()
+        };
+
+        let reply = server.send(Method::GET, INFO_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(info[EPHEMERAL_FIELD], ephemeral);
+    }
+
+    #[test]
+    fn api_responses_are_never_cached_framed_or_sniffed() {
+        assert_hardened(INFO_PATH);
+    }
+
+    #[cfg(not(feature = "web-ui"))]
+    #[test_case(PAGE_PATH ; "page")]
+    #[test_case(SCRIPT_PATH ; "script")]
+    fn placeholder_is_never_cached_framed_or_sniffed(path: &str) {
+        assert_hardened(path);
+    }
+
+    /// A ticket travels in the query of a frame or playback route and in the path of a DevTools
+    /// socket. Requests carry one each way, also to a path no route matches. The server logs
+    /// the ones it refuses, and no log line holds a ticket.
+    #[test]
+    fn ticketed_requests_never_log_their_tickets() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(Level::TRACE)
+                .with_ansi(false)
+                .with_writer(|| LOGS.make_writer())
+                .finish(),
+        )
+        .unwrap();
+        let server = TestServer::start();
+        let device = format!("{BEARER_SCHEME} {}", server.device_token());
+        let origin = server.origin();
+        let frame = format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}/frame");
+        let minted = server
+            .server
+            .auth
+            .mint_workbench_ticket(frame.clone(), Principal::Cli, Instant::now())
+            .unwrap();
+        let tickets = [minted.expose(), LEAKED_TICKET];
+
+        for ticket in tickets {
+            let query = format!("?{TICKET_FIELD}={ticket}");
+            let devtools_socket = || vec![(ORIGIN, OPAQUE_ORIGIN), (UPGRADE, WEBSOCKET)];
+            for (method, path, headers) in [
+                (Method::GET, format!("{frame}{query}"), vec![]),
+                (
+                    Method::POST,
+                    format!("{frame}{query}"),
+                    vec![(ORIGIN, ANOTHER_ORIGIN)],
+                ),
+                (
+                    Method::GET,
+                    format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}/play{query}"),
+                    vec![],
+                ),
+                (Method::GET, format!("{WORKTREE_PLAY}{query}"), vec![]),
+                (
+                    Method::GET,
+                    format!("{DOM_FRAME}{query}"),
+                    vec![(ORIGIN, OPAQUE_ORIGIN)],
+                ),
+                (
+                    Method::GET,
+                    format!("{DEVTOOLS}/{ticket}"),
+                    devtools_socket(),
+                ),
+                (
+                    Method::GET,
+                    format!("{DEVTOOLS}/{ticket}/{UNROUTED}"),
+                    devtools_socket(),
+                ),
+                (Method::GET, format!("{INFO_PATH}{query}"), vec![]),
+                (
+                    Method::POST,
+                    format!("{LOGIN_CODE_PATH}{query}"),
+                    vec![(ORIGIN, origin.as_str()), (AUTHORIZATION, device.as_str())],
+                ),
+            ] {
+                server.send_without_origin(method, &path, |request| {
+                    headers.into_iter().fold(request, |request, (name, value)| {
+                        request.header(name, value)
+                    })
+                });
+            }
+        }
+
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        for refusal in [
+            FOREIGN_ORIGIN_REFUSED,
+            NO_CREDENTIAL_REFUSED,
+            CLI_ONLY_REFUSED,
+        ] {
+            assert!(logs.contains(refusal), "no {refusal:?} in {logs}");
+        }
+        for ticket in tickets {
+            assert!(!logs.contains(ticket), "{ticket} logged in {logs}");
+        }
+    }
+
+    #[test_case(UNLINKED_NODE_PROJECTS, StatusCode::NOT_FOUND, UNKNOWN_NODE ; "unknown_node")]
+    #[test_case(UNPREFIXED_PROJECTS, StatusCode::NOT_FOUND, "" ; "path_outside_every_node")]
+    fn node_service_outside_a_known_node_is_not_found(path: &str, status: StatusCode, said: &str) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, path, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        assert_eq!((reply.status, reply.body.as_str()), (status, said));
+    }
+
+    /// Whether a node by that id is linked or not, a request without a
+    /// credential hears only that it has none.
+    #[test_case(UNLINKED_NODE_PROJECTS ; "unknown_node")]
+    #[test_case(SELF_PROJECTS ; "own_node")]
+    fn node_service_without_a_credential_is_unauthorized_whatever_the_node(path: &str) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, path, |request| request);
+
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn node_request_reaches_its_node_relative_to_its_prefix_with_only_the_caller() {
+        let probe = Arc::new(Probe::default());
+        let nodes = Nodes::of_self(Arc::clone(&probe) as Arc<dyn Node>);
+        let request = Request::builder()
+            .uri(format!("{SELF_PREFIX}{NODE_TARGET}"))
+            .extension(HubOnly)
+            .header(AUTHORIZATION, SOME_VALUE)
+            .header(COOKIE, SOME_VALUE)
+            .header(PROXY_AUTHORIZATION, SOME_VALUE)
+            .header(SPOOFED_CONTROLLER, SOME_VALUE)
+            .header(KEPT_HEADER, SOME_VALUE)
+            .body(Body::empty())
+            .unwrap();
+        let caller = Caller {
+            principal: Some(Principal::Cli),
+            same_origin: true,
+        };
+
+        let (node, request) = future::block_on(addressed(&nodes, caller, request)).unwrap();
+        drop(node.http(request));
+
+        let handed = probe.0.lock().unwrap().take().unwrap();
+        assert_eq!(handed.uri(), NODE_TARGET);
+        let caller = handed.extensions().get::<Caller>().unwrap();
+        assert_eq!(
+            (caller.principal.as_ref(), caller.same_origin),
+            (Some(&Principal::Cli), true)
+        );
+        assert!(handed.extensions().get::<HubOnly>().is_none());
+        let headers: Vec<&str> = handed.headers().keys().map(HeaderName::as_str).collect();
+        assert_eq!(headers, [KEPT_HEADER]);
+    }
+
+    /// What the hub's stack puts on a request and no node may see.
+    #[derive(Clone)]
+    struct HubOnly;
+
+    /// A node that keeps the last request it was handed.
+    #[derive(Default)]
+    struct Probe(Mutex<Option<Request>>);
+
+    impl Node for Probe {
+        fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+            None
+        }
+
+        fn http(&self, request: Request) -> BoxFuture<'static, Response> {
+            *self.0.lock().unwrap() = Some(request);
+            ready(StatusCode::OK.into_response()).boxed()
+        }
+    }
+
+    fn assert_hardened(path: &str) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, path, |request| request);
+
+        assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], ONLY_OWN_RESOURCES);
+        assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
+        assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
+    }
+}

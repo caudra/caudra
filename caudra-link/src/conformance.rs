@@ -1,0 +1,1413 @@
+use bytes::{Bytes, BytesMut};
+use caudra_storage::private_file::PrivateFileError;
+use futures::{
+    Future, Sink, SinkExt, Stream, StreamExt,
+    channel::oneshot,
+    future::{BoxFuture, Either, join, poll_fn, select},
+    io::{AsyncReadExt, AsyncWriteExt},
+    task::AtomicWaker,
+};
+use std::{
+    collections::BTreeSet,
+    io,
+    pin::Pin,
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    task::{Context, Poll, Waker},
+    thread,
+    time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+use tempfile::{Builder, TempDir};
+use test_case::test_case;
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+use tokio_tungstenite::accept_async_with_config;
+use tokio_util::codec::Decoder;
+use url::Url;
+
+use crate::{
+    Acceptor, Channel, ChannelKind, CloseCode, HubAuthenticator, HubPin, HubTrust, Invitation,
+    Link, LinkError, LinkOptions, MAX_HANDSHAKE, MAX_PLAINTEXT, MAX_RECORD, NodeIdentity,
+    OpenHeader, PIPE_CAPACITY, PublicIdentity, Result, Session, TrustState, WIRE_VERSION,
+    clock::{Clock, SystemClock},
+    control::{
+        Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, NodeLabel, PING_INTERVAL,
+        Policy, ProcessKind, read_json, write_json,
+    },
+    handshake::HANDSHAKE_DEADLINE,
+    identity::{Encoded, Locator, random_id},
+    invitation::Invitations,
+    transport::{Frames, RecordCodec, WebSocketTransport, memory_pair},
+};
+
+const DEADLINE: Duration = Duration::from_secs(30);
+const NOW_MS: u64 = 1_800_000_000_000;
+const PAYLOAD: &[u8] = b"ordered link payload";
+const CONTROLLER: &str = "browser-device";
+const REQUEST: &str = "request";
+const APP_VERSION: &str = "test";
+const TEST_ADDRESS: &str = "https://localhost/api/link";
+const NATIVE_PROTOCOL: u32 = 7;
+const REKEY_TEST_BYTES: u64 = (MAX_PLAINTEXT * 2) as u64;
+const GOOD: u8 = 0;
+const TAMPER: u8 = 1;
+const REPLAY: u8 = 2;
+const OVERSIZED: u8 = 3;
+const EMPTY: u8 = 4;
+const DIRECTORY_MODE: u32 = 0o700;
+const KEPT_HUB: &str = "kept-hub";
+const REMOVED_HUB: &str = "removed-hub";
+const CONCURRENT_WRITES: usize = 32;
+const UNAVAILABLE: &str = "Caudra processes cannot link to this server.";
+const GROUP_WRITABLE_MODE: u32 = 0o775;
+const STATE_PARENT: &str = "/home/user/.local/state";
+const PRE_PID_WIRE_VERSION: u16 = 2;
+const PROCESS_ID: u32 = 3141;
+const PID_FIELD: &str = "pid";
+const POLICY_FIELD: &str = "policy";
+const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
+const LINK_DISABLED_WIRE: &str = "\"link_disabled\"";
+const WS_POLICY_CLOSE: u16 = 1008;
+
+fn private_tempdir() -> io::Result<TempDir> {
+    let mut builder = Builder::new();
+    #[cfg(unix)]
+    builder.permissions(Permissions::from_mode(DIRECTORY_MODE));
+    builder.tempdir()
+}
+
+#[test]
+fn link_disabled_has_a_stable_wire_code_and_browser_reason() {
+    let code = CloseCode::LinkDisabled;
+    assert_eq!(serde_json::to_string(&code).unwrap(), LINK_DISABLED_WIRE);
+    assert_eq!(
+        serde_json::from_str::<CloseCode>(LINK_DISABLED_WIRE).unwrap(),
+        code
+    );
+    assert_eq!(code.websocket_code(), WS_POLICY_CLOSE);
+    assert_eq!(code.websocket_reason(), LINK_DISABLED_REASON);
+}
+
+#[tokio::test]
+async fn link_disabled_channel_close_reaches_the_other_peer() {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+        let running = running(node, hub).await;
+        let (node, mut hub) = channel_pair(&running.node, &running.hub).await;
+
+        node.abort(CloseCode::LinkDisabled).unwrap();
+
+        let error = hub.read(&mut [0; 1]).await.unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<LinkError>()
+                .unwrap()
+                .close_code(),
+            CloseCode::LinkDisabled
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Clone)]
+enum TransportCase {
+    Memory,
+    #[cfg(unix)]
+    Unix,
+    WebSocket,
+}
+
+impl TransportCase {
+    async fn pair(&self) -> Result<(Frames, Frames)> {
+        match self {
+            Self::Memory => Ok(memory_pair()),
+            #[cfg(unix)]
+            Self::Unix => {
+                use crate::transport::{Transport, UnixTransport};
+                use tokio::net::UnixListener;
+                let directory = private_tempdir()?;
+                let path = directory.path().join("link.sock");
+                let listener = UnixListener::bind(&path)?;
+                let adapter = UnixTransport {
+                    verify_uid: |_| Ok(()),
+                };
+                let (node, hub) = futures::try_join!(adapter.dial(&path), async {
+                    let (stream, _) = listener.accept().await?;
+                    adapter.accept(stream).await
+                })?;
+                Ok((node, hub))
+            }
+            Self::WebSocket => {
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let address =
+                    Url::parse(&format!("ws://{}/api/link", listener.local_addr()?)).unwrap();
+                futures::try_join!(WebSocketTransport.dial(&address), async {
+                    let (stream, _) = listener.accept().await?;
+                    let socket =
+                        accept_async_with_config(stream, Some(WebSocketTransport::config()))
+                            .await
+                            .map_err(std::io::Error::other)?;
+                    WebSocketTransport.from_socket(socket)
+                })
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Authority {
+    invitations: Mutex<Invitations>,
+    nodes: Mutex<Vec<PublicIdentity>>,
+    revoked: AtomicBool,
+    fail_persistence: AtomicBool,
+}
+
+impl HubAuthenticator for Arc<Authority> {
+    fn invitation<'a>(&'a self, locator: &'a Locator) -> BoxFuture<'a, Result<[u8; 32]>> {
+        Box::pin(async move {
+            self.invitations
+                .lock()
+                .unwrap()
+                .lookup(locator, Instant::now())
+        })
+    }
+
+    fn commit_pair<'a>(
+        &'a self,
+        locator: &'a Locator,
+        peer: &'a PublicIdentity,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.invitations
+                .lock()
+                .unwrap()
+                .redeem(locator, Instant::now(), || {
+                    if self.fail_persistence.load(Ordering::Acquire) {
+                        return Err(LinkError::Authentication);
+                    }
+                    self.nodes.lock().unwrap().push(peer.clone());
+                    Ok(())
+                })
+        })
+    }
+
+    fn authorize<'a>(&'a self, peer: &'a PublicIdentity) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.revoked.load(Ordering::Acquire) {
+                return Err(LinkError::Closed(CloseCode::Revoked));
+            }
+            if self.nodes.lock().unwrap().contains(peer) {
+                Ok(())
+            } else {
+                Err(LinkError::Authentication)
+            }
+        })
+    }
+}
+
+struct Fixture {
+    node: NodeIdentity,
+    acceptor: Acceptor<Arc<Authority>>,
+    invitation: Invitation,
+    trust: HubTrust,
+    authority: Arc<Authority>,
+    _directory: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let node = NodeIdentity::generate().unwrap();
+        let hub = NodeIdentity::generate().unwrap();
+        let invitation = Invitation::generate(
+            Url::parse(TEST_ADDRESS).unwrap(),
+            hub.public().fingerprint(),
+        )
+        .unwrap();
+        let authority = Arc::new(Authority::default());
+        authority
+            .invitations
+            .lock()
+            .unwrap()
+            .insert(&invitation, Instant::now())
+            .unwrap();
+        let directory = private_tempdir().unwrap();
+        let trust = HubTrust::open(directory.path()).unwrap();
+        Self {
+            node,
+            acceptor: Acceptor::new(hub, authority.clone()),
+            invitation,
+            trust,
+            authority,
+            _directory: directory,
+        }
+    }
+
+    async fn pair_frames(&self, frames: (Frames, Frames)) -> Result<(Session, Session)> {
+        futures::try_join!(
+            Session::pair(frames.0, &self.node, &self.invitation, &self.trust, NOW_MS),
+            self.acceptor.accept(frames.1)
+        )
+    }
+
+    async fn pair(&self, transport: &TransportCase) -> Result<(Session, Session)> {
+        self.pair_frames(transport.pair().await?).await
+    }
+}
+
+fn hello(identity: &PublicIdentity) -> Hello {
+    Hello {
+        node_key: identity.ed25519_public.clone(),
+        noise_key: identity.x25519_public.clone(),
+        instance: random_id().unwrap(),
+        process_kind: ProcessKind::Headless,
+        pid: PROCESS_ID,
+        app_version: APP_VERSION.into(),
+        link_versions: BTreeSet::from([WIRE_VERSION]),
+        native_version: Some(NATIVE_PROTOCOL),
+        features: BTreeSet::from(["native".into(), "http".into()]),
+        required_features: BTreeSet::new(),
+        policy: Policy::default(),
+        label: None,
+    }
+}
+
+fn options(identity: &PublicIdentity) -> LinkOptions {
+    LinkOptions {
+        hello: hello(identity),
+        link_epoch: Counter(42),
+        authorize: Arc::new(|header| {
+            if header.controller == CONTROLLER {
+                Ok(())
+            } else {
+                Err(LinkError::Closed(CloseCode::PolicyDenied))
+            }
+        }),
+    }
+}
+
+struct Running {
+    node: Link,
+    hub: Link,
+    node_driver: JoinHandle<Result<()>>,
+    hub_driver: JoinHandle<Result<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.node_driver.abort();
+        self.hub_driver.abort();
+    }
+}
+
+async fn running(node: Session, hub: Session) -> Running {
+    running_with_clock(node, hub, Box::new(SystemClock)).await
+}
+
+async fn running_with_clock(node: Session, hub: Session, clock: Box<dyn Clock>) -> Running {
+    let node_options = options(&node.local);
+    let hub_options = options(&hub.local);
+    let (node, node_driver) = Link::start_with_clock(node, node_options, clock).unwrap();
+    let (hub, hub_driver) = Link::start(hub, hub_options).unwrap();
+    let running = Running {
+        node,
+        hub,
+        node_driver: tokio::spawn(node_driver),
+        hub_driver: tokio::spawn(hub_driver),
+    };
+    let (node, hub) = futures::try_join!(running.node.ready(), running.hub.ready()).unwrap();
+    assert_eq!(node.selected, hub.selected);
+    assert_eq!(node.selected.link_epoch, Counter(42));
+    running
+}
+
+async fn channel_pair(node: &Link, hub: &Link) -> (Channel, Channel) {
+    futures::try_join!(
+        node.open(OpenHeader::new(
+            ChannelKind::Acp,
+            REQUEST.into(),
+            CONTROLLER.into()
+        )),
+        async {
+            let (header, responder) = hub.accept().await?;
+            assert_eq!(header.controller, CONTROLLER);
+            responder.accept().await
+        }
+    )
+    .unwrap()
+}
+
+async fn conformance(transport: TransportCase) {
+    let fixture = Fixture::new();
+    let (mut node, mut hub) = fixture.pair(&transport).await.unwrap();
+    assert_eq!(fixture.trust.list().unwrap()[0].state, TrustState::Active);
+    node.records.set_rekey_bytes(REKEY_TEST_BYTES);
+    hub.records.set_rekey_bytes(REKEY_TEST_BYTES);
+    for byte in 0..8 {
+        let payload = Bytes::from(vec![byte; MAX_PLAINTEXT]);
+        node.records.send(payload.clone()).await.unwrap();
+        assert_eq!(hub.records.next().await.unwrap().unwrap(), payload);
+        hub.records.send(payload.clone()).await.unwrap();
+        assert_eq!(node.records.next().await.unwrap().unwrap(), payload);
+    }
+    let running = running(node, hub).await;
+    let (mut node_channel, mut hub_channel) = channel_pair(&running.node, &running.hub).await;
+    node_channel.write_all(PAYLOAD).await.unwrap();
+    node_channel.close().await.unwrap();
+    let mut received = Vec::new();
+    hub_channel.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, PAYLOAD);
+    hub_channel.write_all(PAYLOAD).await.unwrap();
+    hub_channel.close().await.unwrap();
+    received.clear();
+    node_channel.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, PAYLOAD);
+
+    let (mut stalled, _unread) = channel_pair(&running.node, &running.hub).await;
+    let (started, receive_started) = oneshot::channel();
+    let producer = tokio::spawn(async move {
+        let block = vec![0; MAX_PLAINTEXT];
+        for _ in 0..PIPE_CAPACITY / MAX_PLAINTEXT / 2 {
+            stalled.write_all(&block).await.unwrap();
+        }
+        let _ = started.send(());
+        stalled.write_all(&vec![0; PIPE_CAPACITY * 4]).await
+    });
+    receive_started.await.unwrap();
+    let (mut independent, mut reader) = channel_pair(&running.hub, &running.node).await;
+    independent.write_all(PAYLOAD).await.unwrap();
+    independent.flush().await.unwrap();
+    let mut received = vec![0; PAYLOAD.len()];
+    reader.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, PAYLOAD);
+    let message = Message::PolicyAck {
+        revision: Counter(5),
+    };
+    running.node.control().send(message.clone()).unwrap();
+    assert_eq!(running.hub.control().recv().await.unwrap(), message);
+    assert!(!producer.is_finished());
+    producer.abort();
+    assert!(producer.await.unwrap_err().is_cancelled());
+
+    let mut unknown = running.node.raw_stream().await.unwrap();
+    let mut header = OpenHeader::new(ChannelKind::Acp, REQUEST.into(), CONTROLLER.into());
+    header.kind = "unknown-kind".into();
+    write_json(&mut unknown, &header, MAX_HANDSHAKE)
+        .await
+        .unwrap();
+    let response: serde_json::Value = read_json(&mut unknown, MAX_HANDSHAKE).await.unwrap();
+    assert_eq!(response["type"], "refused");
+    assert_eq!(response["code"], "protocol_error");
+    assert!(matches!(
+        running.node.control().recv().await.unwrap(),
+        Message::ChannelClosed {
+            code: CloseCode::ProtocolError,
+            ..
+        }
+    ));
+
+    let refused = running
+        .node
+        .open(OpenHeader::new(
+            ChannelKind::Http,
+            REQUEST.into(),
+            "untrusted".into(),
+        ))
+        .await;
+    assert!(matches!(
+        refused,
+        Err(LinkError::Closed(CloseCode::PolicyDenied))
+    ));
+    running.node.close(CloseCode::Revoked);
+    assert!(running.node.control().recv().await.is_err());
+    drop(running);
+
+    let (node_frames, hub_frames) = transport.pair().await.unwrap();
+    let pin = fixture.acceptor.identity().fingerprint().to_string();
+    let (node, hub) = futures::try_join!(
+        Session::reconnect(node_frames, &fixture.node, &fixture.trust, &pin, NOW_MS),
+        fixture.acceptor.accept(hub_frames)
+    )
+    .unwrap();
+    assert_eq!(node.peer, *fixture.acceptor.identity());
+    assert_eq!(hub.peer, *fixture.node.public());
+    fixture.authority.revoked.store(true, Ordering::Release);
+    let (node_frames, hub_frames) = transport.pair().await.unwrap();
+    let (node, hub) = futures::join!(
+        Session::reconnect(node_frames, &fixture.node, &fixture.trust, &pin, NOW_MS),
+        fixture.acceptor.accept(hub_frames)
+    );
+    assert!(
+        matches!(node, Err(LinkError::Closed(CloseCode::Revoked))),
+        "{:?}",
+        node.err()
+    );
+    assert!(matches!(hub, Err(LinkError::Closed(CloseCode::Revoked))));
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn a_hub_drops_a_key_it_never_paired_without_a_word(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        fixture.pair(&transport).await.unwrap();
+        let stranger = NodeIdentity::generate().unwrap();
+        let pin = fixture.acceptor.identity().fingerprint().to_string();
+        let (node_frames, hub_frames) = transport.pair().await.unwrap();
+
+        let (node, hub) = futures::join!(
+            Session::reconnect(node_frames, &stranger, &fixture.trust, &pin, NOW_MS),
+            fixture.acceptor.accept(hub_frames)
+        );
+
+        assert!(
+            matches!(hub, Err(LinkError::Authentication)),
+            "{:?}",
+            hub.err()
+        );
+        let dropped = node.err().map(|error| error.close_code());
+        assert_eq!(dropped, Some(CloseCode::LinkLost));
+    })
+    .await
+    .unwrap();
+}
+
+#[test_case("Build box", true ; "a_name")]
+#[test_case(&"n".repeat(MAX_LABEL_CHARS), true ; "the_longest_name")]
+#[test_case(&"n".repeat(MAX_LABEL_CHARS + 1), false ; "a_longer_name")]
+#[test_case("", false ; "nothing")]
+#[test_case("   ", false ; "only_spaces")]
+#[test_case("build\nbox", false ; "a_control_character")]
+fn a_node_label_is_short_printable_text(label: &str, valid: bool) {
+    let identity = NodeIdentity::generate().unwrap();
+    let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
+    wire["v"] = WIRE_VERSION.into();
+    wire["label"] = label.into();
+
+    let decoded = Message::decode(&serde_json::to_vec(&wire).unwrap());
+
+    assert_eq!(label.parse::<NodeLabel>().is_ok(), valid);
+    match decoded {
+        Ok(Message::Hello(decoded)) => {
+            assert!(valid);
+            assert_eq!(decoded.label.as_ref().map(NodeLabel::as_str), Some(label));
+        }
+        _ => assert!(!valid, "{decoded:?}"),
+    }
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn all_transports_conform(transport: TransportCase) {
+    timeout(DEADLINE, conformance(transport)).await.unwrap();
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn concurrent_redemption_has_one_winner(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let first = transport.pair().await.unwrap();
+        let second = transport.pair().await.unwrap();
+        let other = private_tempdir().unwrap();
+        let trust = HubTrust::open(other.path()).unwrap();
+        let (a, b, c, d) = futures::join!(
+            Session::pair(
+                first.0,
+                &fixture.node,
+                &fixture.invitation,
+                &fixture.trust,
+                NOW_MS
+            ),
+            fixture.acceptor.accept(first.1),
+            Session::pair(second.0, &fixture.node, &fixture.invitation, &trust, NOW_MS),
+            fixture.acceptor.accept(second.1),
+        );
+        assert_eq!(usize::from(a.is_ok()) + usize::from(c.is_ok()), 1);
+        assert_eq!(usize::from(b.is_ok()) + usize::from(d.is_ok()), 1);
+        assert_eq!(fixture.authority.nodes.lock().unwrap().len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_hub_answering_http_instead_of_linking_is_refused_with_what_it_said() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address =
+            Url::parse(&format!("ws://{}/api/link", listener.local_addr().unwrap())).unwrap();
+        let answering = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let answer = format!(
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: {}\r\n\r\n{UNAVAILABLE}\n",
+                UNAVAILABLE.len() + 1
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+
+        let refused = WebSocketTransport.dial(&address).await.err();
+
+        answering.await.unwrap();
+        assert!(
+            matches!(&refused, Some(LinkError::Refused { status: 503, said }) if said == UNAVAILABLE),
+            "{refused:?}"
+        );
+        assert!(!refused.unwrap().is_storage_refusal());
+    })
+    .await
+    .unwrap();
+}
+
+#[test_case(LinkError::Storage(PrivateFileError::DirectoryPermissions { path: STATE_PARENT.into(), mode: GROUP_WRITABLE_MODE }), true; "a_group_writable_directory")]
+#[test_case(LinkError::CorruptStore("link/hubs.json"), true; "a_corrupt_store")]
+#[test_case(LinkError::Storage(PrivateFileError::Busy), false; "another_writer_holding_the_lock")]
+#[test_case(LinkError::Closed(CloseCode::LinkLost), false; "a_lost_link")]
+#[test_case(LinkError::Authentication, false; "a_hub_that_refused_the_keys")]
+fn only_storage_that_waiting_does_not_clear_is_a_storage_refusal(error: LinkError, refusal: bool) {
+    assert_eq!(error.is_storage_refusal(), refusal);
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn wrong_psk_pin_and_persistence_fail_closed(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let mut wrong_psk = Invitation::generate(
+            Url::parse(TEST_ADDRESS).unwrap(),
+            fixture.invitation.hub.clone(),
+        )
+        .unwrap();
+        wrong_psk.locator = fixture.invitation.locator.clone();
+        let mut wrong_pin = Invitation::parse(&fixture.invitation.pairing_url()).unwrap();
+        wrong_pin.hub = fixture.node.public().fingerprint();
+        for invitation in [&wrong_psk, &wrong_pin] {
+            let (a, b) = transport.pair().await.unwrap();
+            let (node, hub) = futures::join!(
+                Session::pair(a, &fixture.node, invitation, &fixture.trust, NOW_MS),
+                fixture.acceptor.accept(b)
+            );
+            assert!(node.is_err());
+            assert!(hub.is_err());
+            assert!(fixture.authority.nodes.lock().unwrap().is_empty());
+        }
+        fixture
+            .authority
+            .fail_persistence
+            .store(true, Ordering::Release);
+        assert!(fixture.pair(&transport).await.is_err());
+        assert_eq!(fixture.trust.list().unwrap()[0].state, TrustState::Pending);
+    })
+    .await
+    .unwrap();
+}
+
+struct FaultFrames {
+    inner: Frames,
+    fault: Arc<AtomicU8>,
+    previous: Option<Bytes>,
+}
+
+impl Stream for FaultFrames {
+    type Item = Result<Bytes>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl Sink<Bytes> for FaultFrames {
+    type Error = LinkError;
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.inner).poll_ready(cx)
+    }
+    fn start_send(mut self: Pin<&mut Self>, mut record: Bytes) -> Result<()> {
+        let original = record.clone();
+        match self.fault.load(Ordering::Acquire) {
+            TAMPER => {
+                let mut bytes = record.to_vec();
+                bytes[0] ^= 1;
+                record = bytes.into();
+            }
+            REPLAY => record = self.previous.clone().unwrap(),
+            OVERSIZED => record = vec![0; MAX_RECORD].into(),
+            EMPTY => record = Bytes::new(),
+            GOOD => {}
+            _ => unreachable!(),
+        }
+        self.previous = Some(original);
+        Pin::new(&mut self.inner).start_send(record)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn records_fail_closed(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        for failure in [TAMPER, REPLAY, OVERSIZED, EMPTY] {
+            let fixture = Fixture::new();
+            let (a, b) = transport.pair().await.unwrap();
+            let fault = Arc::new(AtomicU8::new(GOOD));
+            let a = Box::new(FaultFrames {
+                inner: a,
+                fault: fault.clone(),
+                previous: None,
+            });
+            let (mut node, mut hub) = fixture.pair_frames((a, b)).await.unwrap();
+            node.records
+                .send(Bytes::from_static(PAYLOAD))
+                .await
+                .unwrap();
+            assert_eq!(hub.records.next().await.unwrap().unwrap(), PAYLOAD);
+            fault.store(failure, Ordering::Release);
+            let sent = node.records.send(Bytes::from_static(PAYLOAD)).await;
+            if failure == EMPTY {
+                assert!(sent.is_err());
+            } else {
+                sent.unwrap();
+            }
+            assert!(hub.records.next().await.unwrap().is_err());
+            assert!(hub.records.next().await.is_none());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test_case(0; "empty")]
+#[test_case(MAX_RECORD + 1; "oversized")]
+#[test_case(u32::MAX as usize; "overflow")]
+fn framing_rejects_before_allocating(length: usize) {
+    let mut bytes = BytesMut::from(&(length as u32).to_be_bytes()[..]);
+    let capacity = bytes.capacity();
+    assert!(RecordCodec.decode(&mut bytes).is_err());
+    assert_eq!(bytes.capacity(), capacity);
+}
+
+#[test_case(PRE_PID_WIRE_VERSION, PID_FIELD, CloseCode::VersionMismatch; "v2_hello_without_pid")]
+#[test_case(WIRE_VERSION, PID_FIELD, CloseCode::ProtocolError; "v3_requires_pid")]
+#[test_case(PRE_PID_WIRE_VERSION, POLICY_FIELD, CloseCode::VersionMismatch; "v2_hello_without_policy")]
+#[test_case(WIRE_VERSION, POLICY_FIELD, CloseCode::ProtocolError; "v3_requires_policy")]
+fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
+    let identity = NodeIdentity::generate().unwrap();
+    let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
+    wire["v"] = version.into();
+    wire.as_object_mut().unwrap().remove(missing);
+
+    let error = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+
+    assert_eq!(error.close_code(), expected);
+}
+
+#[test_case(0; "zero")]
+#[test_case(u32::MAX; "largest")]
+fn process_id_is_display_information_not_identity(pid: u32) {
+    let identity = NodeIdentity::generate().unwrap();
+    let local = hello(identity.public());
+    let peer = Hello {
+        pid,
+        ..local.clone()
+    };
+
+    peer.verify_identity(identity.public()).unwrap();
+    assert_eq!(
+        local.negotiate(&peer, Counter(0)).unwrap().link_version,
+        WIRE_VERSION
+    );
+    let message = Message::Hello(peer);
+    assert_eq!(
+        Message::decode(&message.encode().unwrap()).unwrap(),
+        message
+    );
+}
+
+#[test_case(false; "supported")]
+#[test_case(true; "native_mismatch")]
+fn hello_negotiation_checks_features_and_native_version(mismatch: bool) {
+    let identity = NodeIdentity::generate().unwrap();
+    let local = hello(identity.public());
+    let mut peer = local.clone();
+    peer.app_version = "different-app".into();
+    peer.features.insert("optional-extension".into());
+    if mismatch {
+        peer.native_version = Some(NATIVE_PROTOCOL + 1);
+    }
+    let selected = local.negotiate(&peer, Counter(42));
+    if mismatch {
+        assert!(selected.is_err());
+    } else {
+        let selected = selected.unwrap();
+        assert_eq!(selected.link_version, WIRE_VERSION);
+        assert_eq!(selected.features, local.features);
+    }
+    peer.required_features.insert("missing".into());
+    assert!(local.negotiate(&peer, Counter(42)).is_err());
+    peer.link_versions.clear();
+    assert!(local.negotiate(&peer, Counter(42)).is_err());
+}
+
+#[test]
+fn heartbeat_uses_authenticated_progress_and_times_out_without_sleeping() {
+    let now = Instant::now();
+    let mut heartbeat = Heartbeat::new(now);
+    assert!(heartbeat.tick(now).unwrap().is_none());
+    assert!(matches!(
+        heartbeat.tick(now + PING_INTERVAL).unwrap(),
+        Some(Message::Ping { .. })
+    ));
+    heartbeat.progress(now + PING_INTERVAL);
+    assert!(heartbeat.tick(now + LIVENESS_TIMEOUT).is_ok());
+    assert!(matches!(
+        heartbeat.tick(now + LIVENESS_TIMEOUT + PING_INTERVAL),
+        Err(LinkError::Closed(CloseCode::LinkLost))
+    ));
+}
+
+#[tokio::test]
+async fn urgent_lane_bypasses_bulk_and_status_coalesces() {
+    let queue = MessageQueue::default();
+    let status = |revision| Message::Status {
+        session: "s".into(),
+        revision: Counter(revision),
+        run_id: Counter(0),
+        epoch: Counter(0),
+        state: "idle".into(),
+        needs_attention: false,
+        queue_revision: Counter(0),
+    };
+    queue.push(status(2)).unwrap();
+    queue.push(status(1)).unwrap();
+    queue.push(status(3)).unwrap();
+    let urgent = Message::PolicyAck {
+        revision: Counter(2),
+    };
+    queue.push(urgent.clone()).unwrap();
+    assert_eq!(queue.pop().await.unwrap(), urgent);
+    assert_eq!(queue.pop().await.unwrap(), status(3));
+}
+
+#[test]
+fn inventory_is_atomic_bounded_and_excludes_private_sessions() {
+    let session = InventorySession {
+        session: "s".into(),
+        title: "t".into(),
+        project: "p".into(),
+        holder: Holder {
+            instance: random_id().unwrap(),
+            kind: ProcessKind::Tui,
+        },
+        private: false,
+    };
+    let mut inventory = Inventory::default();
+    let chunk = Message::Inventory {
+        revision: Counter(1),
+        part: Counter(0),
+        last: false,
+        sessions: vec![session.clone()],
+    };
+    assert!(inventory.push(&chunk).unwrap().is_none());
+    let last = Message::Inventory {
+        revision: Counter(1),
+        part: Counter(1),
+        last: true,
+        sessions: vec![session.clone()],
+    };
+    assert_eq!(inventory.push(&last).unwrap().unwrap().1.len(), 2);
+    let mut private = session.clone();
+    private.private = true;
+    assert!(
+        Message::Inventory {
+            revision: Counter(1),
+            part: Counter(0),
+            last: true,
+            sessions: vec![private]
+        }
+        .encode()
+        .is_err()
+    );
+    let mut inventory = Inventory::default();
+    for part in 0..MAX_INVENTORY_ENTRIES {
+        let chunk = Message::Inventory {
+            revision: Counter(2),
+            part: Counter(part as u64),
+            last: false,
+            sessions: vec![session.clone()],
+        };
+        inventory.push(&chunk).unwrap();
+    }
+    let overflow = Message::Inventory {
+        revision: Counter(2),
+        part: Counter(MAX_INVENTORY_ENTRIES as u64),
+        last: true,
+        sessions: vec![session],
+    };
+    assert!(matches!(
+        inventory.push(&overflow),
+        Err(LinkError::Oversized)
+    ));
+}
+
+#[test_case("1", true; "decimal_string")]
+#[test_case("01", false; "leading_zero")]
+#[test_case("-1", false; "negative")]
+fn counters_have_canonical_wire_strings(text: &str, valid: bool) {
+    assert_eq!(
+        serde_json::from_value::<Counter>(text.into()).is_ok(),
+        valid
+    );
+    assert!(serde_json::from_value::<Counter>(1.into()).is_err());
+}
+
+fn hub_pin(id: &str) -> HubPin {
+    HubPin {
+        id: id.into(),
+        url: TEST_ADDRESS.into(),
+        label: String::new(),
+        identity: NodeIdentity::generate().unwrap().public().clone(),
+        state: TrustState::Active,
+        created_at: NOW_MS,
+        expires_at: None,
+        revoked_at: None,
+    }
+}
+
+/// Runs `write` until no other writer holds the hubs file's lock.
+fn when_unlocked<T>(write: impl Fn() -> Result<T>) -> T {
+    loop {
+        match write() {
+            Err(LinkError::Storage(PrivateFileError::Busy)) => thread::yield_now(),
+            written => return written.unwrap(),
+        }
+    }
+}
+
+#[test]
+fn removing_a_hub_never_pinned_keeps_the_others() {
+    let directory = private_tempdir().unwrap();
+    let trust = HubTrust::open(directory.path()).unwrap();
+    let kept = hub_pin(KEPT_HUB);
+    trust.save(&kept).unwrap();
+
+    assert!(!trust.remove(REMOVED_HUB).unwrap());
+    assert_eq!(trust.list().unwrap(), vec![kept]);
+}
+
+#[tokio::test]
+async fn a_node_pairs_again_with_a_hub_it_removed_after_revoking() {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, _hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+        let hub = node.peer_identity().clone();
+        fixture.trust.revoke(&hub.ed25519_public, NOW_MS).unwrap();
+        let again =
+            Invitation::generate(Url::parse(TEST_ADDRESS).unwrap(), hub.fingerprint()).unwrap();
+        fixture
+            .authority
+            .invitations
+            .lock()
+            .unwrap()
+            .insert(&again, Instant::now())
+            .unwrap();
+
+        assert!(
+            fixture
+                .trust
+                .remove(&hub.fingerprint().to_string())
+                .unwrap()
+        );
+        let frames = memory_pair();
+        futures::try_join!(
+            Session::pair(frames.0, &fixture.node, &again, &fixture.trust, NOW_MS),
+            fixture.acceptor.accept(frames.1)
+        )
+        .unwrap();
+
+        let pins = fixture.trust.list().unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].authorize(NOW_MS).unwrap(), &hub);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn removing_a_hub_while_another_writer_saves_keeps_every_other_pin() {
+    let directory = private_tempdir().unwrap();
+    let saver = HubTrust::open(directory.path()).unwrap();
+    let remover = HubTrust::open(directory.path()).unwrap();
+    let kept: Vec<HubPin> = (0..CONCURRENT_WRITES)
+        .map(|index| hub_pin(&format!("{KEPT_HUB}-{index}")))
+        .collect();
+    let removed = hub_pin(REMOVED_HUB);
+    let barrier = Barrier::new(2);
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for pin in &kept {
+                when_unlocked(|| saver.save(pin));
+            }
+        });
+        scope.spawn(|| {
+            barrier.wait();
+            for _ in 0..CONCURRENT_WRITES {
+                when_unlocked(|| remover.save(&removed));
+                assert!(when_unlocked(|| remover.remove(&removed.id)));
+            }
+        });
+    });
+
+    let stored: BTreeSet<String> = saver
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|pin| pin.id)
+        .collect();
+    assert_eq!(stored, kept.into_iter().map(|pin| pin.id).collect());
+}
+
+#[cfg(unix)]
+#[test]
+fn persisted_identity_and_hubs_are_private_and_versioned() {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, symlink},
+    };
+    let directory = private_tempdir().unwrap();
+    let identity = NodeIdentity::load_or_create(directory.path()).unwrap();
+    assert_eq!(
+        identity.public(),
+        NodeIdentity::load_or_create(directory.path())
+            .unwrap()
+            .public()
+    );
+    identity.public().verify().unwrap();
+    let key_path = directory.path().join("link/node-key.json");
+    assert_eq!(fs::metadata(&key_path).unwrap().mode() & 0o777, 0o600);
+    let trust = HubTrust::open(directory.path()).unwrap();
+    let pin = HubPin {
+        id: "hub".into(),
+        url: TEST_ADDRESS.into(),
+        label: "test hub".into(),
+        identity: identity.public().clone(),
+        state: TrustState::Pending,
+        created_at: NOW_MS,
+        expires_at: None,
+        revoked_at: None,
+    };
+    trust.save(&pin).unwrap();
+    assert_eq!(trust.list().unwrap(), vec![pin.clone()]);
+    assert_eq!(
+        fs::metadata(directory.path().join("link/hubs.json"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    trust.revoke(&pin.identity.ed25519_public, NOW_MS).unwrap();
+    assert!(trust.save(&pin).is_err());
+    assert!(trust.list().unwrap()[0].authorize(NOW_MS).is_err());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&key_path).unwrap()).unwrap();
+    json["version"] = 2.into();
+    fs::write(&key_path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(matches!(
+        NodeIdentity::load_or_create(directory.path()),
+        Err(LinkError::StoreVersion { .. })
+    ));
+    fs::write(&key_path, b"broken-json").unwrap();
+    assert!(matches!(
+        NodeIdentity::load_or_create(directory.path()),
+        Err(LinkError::CorruptStore(_))
+    ));
+    fs::remove_file(&key_path).unwrap();
+    symlink("other", &key_path).unwrap();
+    assert!(NodeIdentity::load_or_create(directory.path()).is_err());
+}
+
+#[test]
+fn invitation_round_trip_redacts_dial_and_rejects_duplicate_fields() {
+    let fixture = Fixture::new();
+    let url = fixture.invitation.pairing_url();
+    let parsed = Invitation::parse(&url).unwrap();
+    assert_eq!(parsed.psk().unwrap(), fixture.invitation.psk().unwrap());
+    assert_eq!(parsed.locator, fixture.invitation.locator);
+    assert!(parsed.dial_address().fragment().is_none());
+    assert!(Invitation::parse(&format!("{url}&v=1")).is_err());
+    let mut bad_binding = fixture.node.public().clone();
+    bad_binding.x25519_public = Encoded([0; 32]);
+    assert!(bad_binding.verify().is_err());
+}
+
+struct ManualClock {
+    now: Mutex<Instant>,
+    timers: Mutex<Vec<(Instant, Waker)>>,
+    registered: AtomicWaker,
+}
+
+impl ManualClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: Mutex::new(Instant::now()),
+            timers: Mutex::default(),
+            registered: AtomicWaker::new(),
+        })
+    }
+    fn advance(&self, duration: Duration) {
+        *self.now.lock().unwrap() += duration;
+        for (_, waker) in self.timers.lock().unwrap().drain(..) {
+            waker.wake();
+        }
+    }
+
+    async fn wait_for_timer(&self, duration: Duration) {
+        poll_fn(|cx| {
+            self.registered.register(cx.waker());
+            let expected = *self.now.lock().unwrap() + duration;
+            if self
+                .timers
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(deadline, _)| *deadline == expected)
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+impl Clock for Arc<ManualClock> {
+    fn now(&self) -> Instant {
+        *self.now.lock().unwrap()
+    }
+    fn until(&self, deadline: Instant) -> BoxFuture<'_, ()> {
+        Box::pin(poll_fn(move |cx| {
+            if self.now() >= deadline {
+                Poll::Ready(())
+            } else {
+                let mut timers = self.timers.lock().unwrap();
+                if !timers
+                    .iter()
+                    .any(|(time, waker)| *time == deadline && waker.will_wake(cx.waker()))
+                {
+                    timers.push((deadline, cx.waker().clone()));
+                }
+                drop(timers);
+                self.registered.wake();
+                Poll::Pending
+            }
+        }))
+    }
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, hub) = fixture.pair(&transport).await.unwrap();
+        let node_options = options(&node.local);
+        let hub_options = options(&hub.local);
+        let clock = ManualClock::new();
+        let (node, mut node_driver) =
+            Link::start_with_clock(node, node_options, Box::new(clock.clone())).unwrap();
+        let (hub, mut hub_driver) = Link::start(hub, hub_options).unwrap();
+        let ready = async { futures::try_join!(node.ready(), hub.ready()).unwrap() };
+        match select(
+            Box::pin(ready),
+            Box::pin(join(&mut node_driver, &mut hub_driver)),
+        )
+        .await
+        {
+            Either::Left(_) => {}
+            Either::Right(_) => panic!("drivers ended before hello"),
+        }
+        poll_fn(|cx| {
+            assert!(Pin::new(&mut node_driver).poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        clock.advance(LIVENESS_TIMEOUT);
+        assert!(matches!(
+            node_driver.await,
+            Err(LinkError::Closed(CloseCode::LinkLost))
+        ));
+        assert!(matches!(
+            node.control().recv().await,
+            Err(LinkError::Closed(CloseCode::LinkLost))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn mismatched_hello_never_admits_data(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        for missing_feature in [true, false] {
+            let fixture = Fixture::new();
+            let (node, hub) = fixture.pair(&transport).await.unwrap();
+            let node_options = options(&node.local);
+            let mut hub_options = options(&hub.local);
+            if missing_feature {
+                hub_options.hello.required_features.insert("missing".into());
+            } else {
+                hub_options.hello.native_version = Some(NATIVE_PROTOCOL + 1);
+            }
+            let (node, node_driver) = Link::start(node, node_options).unwrap();
+            let (hub, hub_driver) = Link::start(hub, hub_options).unwrap();
+            let running = Running {
+                node,
+                hub,
+                node_driver: tokio::spawn(node_driver),
+                hub_driver: tokio::spawn(hub_driver),
+            };
+            let (node, hub) = futures::join!(running.node.ready(), running.hub.ready());
+            assert!(node.is_err());
+            assert!(matches!(
+                hub,
+                Err(LinkError::Closed(CloseCode::VersionMismatch))
+            ));
+            assert!(
+                running
+                    .node
+                    .open(OpenHeader::new(
+                        ChannelKind::Acp,
+                        REQUEST.into(),
+                        CONTROLLER.into()
+                    ))
+                    .await
+                    .is_err()
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_enrollment_requires_same_identity_verified_uid_and_policy() {
+    use crate::transport::UnixTransport;
+    use tokio::net::UnixStream;
+    timeout(DEADLINE, async {
+        let directory = private_tempdir().unwrap();
+        let hub = NodeIdentity::load_or_create(directory.path()).unwrap();
+        let node = NodeIdentity::load_or_create(directory.path()).unwrap();
+        let acceptor = Acceptor::new(hub, Arc::new(Authority::default()));
+        let adapter = UnixTransport {
+            verify_uid: |_| Ok(()),
+        };
+        let (left, right) = UnixStream::pair().unwrap();
+        let (node, hub) = futures::try_join!(
+            Session::local(adapter.local(left).await.unwrap(), &node, true),
+            acceptor.accept_local(adapter.local(right).await.unwrap(), true)
+        )
+        .unwrap();
+        assert_eq!(node.peer, hub.peer);
+        let running = running(node, hub).await;
+        let _ = channel_pair(&running.node, &running.hub).await;
+        let (left, right) = UnixStream::pair().unwrap();
+        assert!(
+            acceptor
+                .accept_local(adapter.local(left).await.unwrap(), false)
+                .await
+                .is_err()
+        );
+        let denied = UnixTransport {
+            verify_uid: |_| Err(LinkError::Closed(CloseCode::PolicyDenied)),
+        };
+        assert!(denied.local(right).await.is_err());
+        let other = NodeIdentity::generate().unwrap();
+        let (left, right) = UnixStream::pair().unwrap();
+        let (node, hub) = futures::join!(
+            Session::local(adapter.local(left).await.unwrap(), &other, true),
+            acceptor.accept_local(adapter.local(right).await.unwrap(), true)
+        );
+        assert!(node.is_err());
+        assert!(hub.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn expired_invitations_and_failed_redemption_are_not_successful() {
+    let fixture = Fixture::new();
+    let now = Instant::now();
+    let mut invitations = Invitations::new();
+    invitations.insert(&fixture.invitation, now).unwrap();
+    let failed: Result<()> = invitations.redeem(&fixture.invitation.locator, now, || {
+        Err(LinkError::Authentication)
+    });
+    assert!(failed.is_err());
+    assert!(invitations.lookup(&fixture.invitation.locator, now).is_ok());
+    assert!(
+        invitations
+            .lookup(
+                &fixture.invitation.locator,
+                now + crate::invitation::INVITATION_TTL
+            )
+            .is_err()
+    );
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn fin_and_reset_without_advisory_are_failures(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        for send_fin in [false, true] {
+            let fixture = Fixture::new();
+            let (node, hub) = fixture.pair(&transport).await.unwrap();
+            let clock = ManualClock::new();
+            let running = running_with_clock(node, hub, Box::new(clock.clone())).await;
+            let (mut node, mut hub) = channel_pair(&running.node, &running.hub).await;
+            hub.close().await.unwrap();
+            assert_eq!(node.read(&mut [0; 1]).await.unwrap(), 0);
+            let (mut raw, mut node) = futures::try_join!(
+                async {
+                    let mut raw = running.hub.raw_stream().await?;
+                    write_json(
+                        &mut raw,
+                        &OpenHeader::new(ChannelKind::Acp, REQUEST.into(), CONTROLLER.into()),
+                        MAX_HANDSHAKE,
+                    )
+                    .await?;
+                    let response: serde_json::Value = read_json(&mut raw, MAX_HANDSHAKE).await?;
+                    assert_eq!(response["type"], "opened");
+                    Ok::<_, LinkError>(raw)
+                },
+                async {
+                    let (_, responder) = running.node.accept().await?;
+                    responder.accept().await
+                }
+            )
+            .unwrap();
+            if send_fin {
+                raw.close().await.unwrap();
+            }
+            drop(raw);
+            let mut buffer = [0; 1];
+            let mut read = Box::pin(node.read(&mut buffer));
+            match select(
+                Box::pin(clock.wait_for_timer(HANDSHAKE_DEADLINE)),
+                read.as_mut(),
+            )
+            .await
+            {
+                Either::Left(_) => {}
+                Either::Right(_) => {
+                    panic!("unadvised EOF must wait for the bounded close-advisory deadline")
+                }
+            }
+            clock.advance(HANDSHAKE_DEADLINE);
+            assert!(read.await.is_err());
+            assert!(node.read(&mut buffer).await.is_err());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn memory_link_runs_without_a_tokio_runtime() {
+    futures::executor::block_on(async {
+        let fixture = Fixture::new();
+        let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+        let node_options = options(&node.local);
+        let hub_options = options(&hub.local);
+        let (node, node_driver) = Link::start(node, node_options).unwrap();
+        let (hub, hub_driver) = Link::start(hub, hub_options).unwrap();
+        let exchange = async {
+            futures::try_join!(node.ready(), hub.ready()).unwrap();
+            let (mut writer, mut reader) = channel_pair(&node, &hub).await;
+            writer.write_all(PAYLOAD).await.unwrap();
+            writer.close().await.unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, PAYLOAD);
+        };
+        assert!(matches!(
+            select(Box::pin(exchange), Box::pin(join(node_driver, hub_driver))).await,
+            Either::Left(_)
+        ));
+    });
+}
+
+#[tokio::test]
+async fn stream_limit_keeps_control_available_and_revocation_wakes_readers() {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+        let mut running = running(node, hub).await;
+        let mut streams = Vec::new();
+        for _ in 0..crate::MAX_DATA_STREAMS {
+            streams.push(channel_pair(&running.node, &running.hub).await);
+        }
+        assert!(matches!(
+            running
+                .node
+                .open(OpenHeader::new(
+                    ChannelKind::Acp,
+                    REQUEST.into(),
+                    CONTROLLER.into()
+                ))
+                .await,
+            Err(LinkError::Closed(CloseCode::SlowConsumer))
+        ));
+        let message = Message::PolicyAck {
+            revision: Counter(3),
+        };
+        running.node.control().send(message.clone()).unwrap();
+        assert_eq!(running.hub.control().recv().await.unwrap(), message);
+        running.node.close(CloseCode::Revoked);
+        assert!(matches!(
+            (&mut running.node_driver).await.unwrap(),
+            Err(LinkError::Closed(CloseCode::Revoked))
+        ));
+        for (mut node, mut hub) in streams {
+            assert!(node.read(&mut [0; 1]).await.is_err());
+            assert!(hub.read(&mut [0; 1]).await.is_err());
+        }
+    })
+    .await
+    .unwrap();
+}

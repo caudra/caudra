@@ -1339,6 +1339,10 @@ impl Provider for Anthropic {
         })
     }
 
+    fn renew_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async { self.auth_for_request().await.map(drop) })
+    }
+
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async move {
             if !usage_eligible(&self.current_auth(), self.resolved_base_url.as_deref()) {

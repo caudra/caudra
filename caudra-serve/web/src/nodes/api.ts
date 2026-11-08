@@ -1,0 +1,107 @@
+import { z } from "zod"
+
+import { Refused, signedIn } from "@/lib/api"
+import { nodeIdSchema, type NodeId } from "@/lib/node"
+import type { Fetch, TokenStorage } from "@/store/shell"
+
+export const NODES_PATH = "/api/nodes"
+export const INVITATIONS_PATH = "/api/nodes/invitations"
+/** What the server answers while it links no process, with why in its body. */
+export const LINKING_UNAVAILABLE = 503
+
+const millis = z.number().int().nonnegative()
+
+const policySchema = z.object({
+  revision: z.number().int().nonnegative(),
+  paused: z.boolean(),
+  allow_new_sessions: z.boolean(),
+  max_permission_mode: z.string(),
+  services: z.array(z.string()),
+  /** The directories a hub may start sessions in, each resolved by the node. */
+  roots: z.array(z.string()),
+})
+
+export const instanceSchema = z.object({
+  instance: z.string(),
+  process_kind: z.enum(["tui", "headless", "server"]),
+  pid: z.number().int().positive(),
+  app_version: z.string(),
+  linked_at: millis,
+  policy: policySchema,
+})
+
+export const nodeSchema = z.object({
+  id: nodeIdSchema,
+  label: z.string(),
+  /** A paired machine, or a process of the server's own machine. */
+  kind: z.enum(["remote", "local"]),
+  online: z.boolean(),
+  instances: z.array(instanceSchema),
+  sessions: z.object({ total: z.number().int().nonnegative(), offline: z.number().int().nonnegative() }),
+  scopes: z.array(z.string()),
+  created_at: millis.nullable(),
+  last_seen: millis.nullable(),
+  revoked_at: millis.nullable(),
+})
+
+export const invitationSchema = z.object({
+  /** One URL for each address the node may dial, all for the same single use. */
+  urls: z.array(z.string()).min(1),
+  expires_at: millis,
+})
+
+export type LinkedNode = z.infer<typeof nodeSchema>
+export type NodeInstance = LinkedNode["instances"][number]
+export type NodePolicy = z.infer<typeof policySchema>
+export type Invitation = z.infer<typeof invitationSchema>
+
+/** The server cannot link processes now, and `message` says why and how to fix it. */
+export class LinkingUnavailable extends Error {}
+
+export interface NodesApi {
+  list: () => Promise<LinkedNode[]>
+  invite: () => Promise<Invitation>
+  rename: (id: NodeId, label: string) => Promise<LinkedNode>
+  revoke: (id: NodeId) => Promise<void>
+}
+
+export function nodePath(id: NodeId): string {
+  return `${NODES_PATH}/${encodeURIComponent(id)}`
+}
+
+/** The command a node runs to redeem one URL of an invitation. */
+export function linkCommand(url: string): string {
+  return `caudra link '${url}'`
+}
+
+/** The hub's node registry, as the signed-in browser. */
+export function nodesApi(fetch: Fetch, storage: TokenStorage): NodesApi {
+  const signed = signedIn(fetch, storage)
+  async function send(path: string, init?: RequestInit): Promise<Response> {
+    try {
+      return await signed(path, init)
+    } catch (error) {
+      if (error instanceof Refused && error.status === LINKING_UNAVAILABLE) {
+        throw new LinkingUnavailable(error.message)
+      }
+      throw error
+    }
+  }
+  return {
+    list: async () => z.array(nodeSchema).parse(await (await send(NODES_PATH)).json()),
+    invite: async () => invitationSchema.parse(await (await send(INVITATIONS_PATH, { method: "POST" })).json()),
+    rename: async (id, label) =>
+      nodeSchema.parse(
+        await (
+          await send(nodePath(id), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ label }),
+          })
+        ).json()
+      ),
+    revoke: async (id) => {
+      await send(nodePath(id), { method: "DELETE" })
+    },
+  }
+}

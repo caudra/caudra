@@ -1,0 +1,9 @@
+{
+  "source": "toolOutputs",
+  "path": "src/lib.rs",
+  "kind": "modified",
+  "patches": [
+    "--- src/lib.rs\n+++ src/lib.rs\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
+  ],
+  "truncated": false
+}

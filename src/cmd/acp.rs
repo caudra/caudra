@@ -3,29 +3,36 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_acp::{AcpAccounts, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver};
+use caudra_acp::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use caudra_agent::headless;
+use caudra_agent::peers::PeerHost;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::tools::ToolRegistry;
-use caudra_config::{ProviderConfig, load_permissions};
+use caudra_config::{
+    BrowserConfig, FeatureFlags, LinkConfig, ProviderConfig, ServeConfig, WorktreesConfig,
+    load_permissions,
+};
 use caudra_lua::PluginHost;
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_providers::provider::available_model_specs;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_storage::{StateDir, hold_instance};
+use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
+use caudra_workcell::automation_http_client;
 
 use super::workcell_runtime::WorkcellRuntime;
 use crate::cli::{Cli, WorkcellSelectorArgs};
-use crate::setup;
+use crate::setup::{self, LoggingGuard};
 use crate::startup::Startup;
 
 struct SessionResources {
     plugin_host: Option<PluginHost>,
-    _runtime: WorkcellRuntime,
+    _runtime: Arc<WorkcellRuntime>,
 }
 
 impl AcpRuntimeGuard for SessionResources {
@@ -51,6 +58,18 @@ struct CliAccounts {
     model_arg: Option<String>,
     provider: ProviderConfig,
     storage: StateDir,
+}
+
+pub(super) fn accounts(
+    model_arg: Option<&str>,
+    provider: &ProviderConfig,
+    storage: &StateDir,
+) -> Arc<dyn AcpAccounts> {
+    Arc::new(CliAccounts {
+        model_arg: model_arg.map(str::to_owned),
+        provider: provider.clone(),
+        storage: storage.clone(),
+    })
 }
 
 impl AcpAccounts for CliAccounts {
@@ -83,6 +102,20 @@ fn resolve_acp_model(
     })
 }
 
+/// The tools every session registers, by name and kind and with no host to
+/// run them, so a stored session read shows its calls as a running one does.
+fn stored_tools(features: FeatureFlags) -> Result<Arc<ToolRegistry>> {
+    let tools = Arc::new(ToolRegistry::default());
+    caudra_workcell::register_presentation(&tools)
+        .and_then(|()| caudra_agent::tools::native::register(&tools, features))
+        .context("register the tools a stored session shows")?;
+    Ok(tools)
+}
+
+#[allow(
+    clippy::needless_update,
+    reason = "with caudra-acp's test-support, AcpRuntime has a scripted-model field this leaves unset"
+)]
 fn runtime_resolver(
     storage: StateDir,
     selection: WorkcellSelectorArgs,
@@ -90,7 +123,9 @@ fn runtime_resolver(
     runs_lua: bool,
     no_jit: bool,
     no_snapshots: bool,
+    peer_host: Option<Arc<PeerHost>>,
 ) -> AcpRuntimeResolver {
+    let change_stores = ChangeStores::default();
     Arc::new(
         move |cwd: PathBuf, stored: Option<StoredWorkspaceBinding>| {
             let resolve = || -> Result<AcpRuntime> {
@@ -100,13 +135,13 @@ fn runtime_resolver(
                     super::sandbox::recover_binding_source(&mut selection, &storage, binding)?;
                 }
                 let registry = Arc::new(ToolRegistry::default());
-                let runtime = WorkcellRuntime::initialize_session(
+                let runtime = Arc::new(WorkcellRuntime::initialize_session(
                     &selection,
                     &cwd,
                     &storage,
                     &registry,
                     startup.features,
-                )?;
+                )?);
                 if !runtime.is_remote() {
                     super::adopt_checkout_state(&storage, &cwd);
                     super::reconcile_worktrees(&storage, &cwd);
@@ -117,7 +152,8 @@ fn runtime_resolver(
                         runtime.stored_binding(),
                     )?;
                 }
-                let plugin_host = super::plugin_host(runs_lua, no_jit, Arc::clone(&registry))?;
+                let plugin_host =
+                    super::plugin_host(runs_lua, no_jit, Arc::clone(&registry), Some(cwd.clone()))?;
                 let mut config =
                     super::load_settings(&plugin_host, &startup, &cwd, runtime.is_remote())?
                         .into_config(false)?;
@@ -151,12 +187,17 @@ fn runtime_resolver(
                     decisions_config: config.decisions,
                     seed_permission_mode,
                     snapshots: config.storage.snapshots,
+                    change_stores: runtime.change_stores(&storage, &change_stores),
                     plugin_rules: plugin_host.plugin_rules(),
                     registry,
                     workspace_binding: runtime.stored_binding().cloned(),
                     workspace_session: runtime.workspace_session().cloned(),
                     remote_project_context: runtime.remote_project_context().cloned(),
                     local_documents: runtime.local_documents().cloned(),
+                    automations: config.automations,
+                    autopilot: config.autopilot,
+                    automation_http: automation_http_client(),
+                    peer_host: peer_host.clone().filter(|_| !runtime.is_remote()),
                     remote_environment: runtime.is_remote().then(|| {
                         caudra_agent::headless::RemoteEnvironment {
                             cwd: runtime.display().cwd.clone(),
@@ -167,6 +208,7 @@ fn runtime_resolver(
                         plugin_host: Some(plugin_host),
                         _runtime: runtime,
                     })),
+                    ..AcpRuntime::default()
                 })
             };
             resolve().map_err(|error| {
@@ -177,17 +219,52 @@ fn runtime_resolver(
 }
 
 pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
+    let started = Instant::now();
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    let _instance = hold_instance(&storage).context("register this Caudra as running")?;
+    let served = prepare(model_arg, cli, storage, setup::MODE_ACP, started)?;
+    caudra_acp::run(served.params)
+}
+
+/// What serves ACP, `caudra acp` on stdio and `caudra serve` to its sockets,
+/// and what must live as long as it does.
+pub(super) struct Served {
+    pub params: AcpParams,
+    pub storage: StateDir,
+    pub worktrees: WorktreesConfig,
+    pub guards: ServedGuards,
+    /// Whom `caudra serve` answers besides its own addresses.
+    pub serve: ServeConfig,
+    pub browser: BrowserConfig,
+    /// What a hub may do here, for `caudra node`.
+    pub link: LinkConfig,
+}
+
+/// The ephemeral state root and the log sink, held for their `Drop`.
+pub(super) struct ServedGuards {
+    pub ephemeral_root: Option<EphemeralRoot>,
+    pub logging: LoggingGuard,
+}
+
+/// Loads config, plugins, the model, and logging, then builds the ACP params
+/// and their per-session runtime resolver: the one way every ACP server is
+/// set up. `started` is when the process began resolving `storage`.
+pub(super) fn prepare(
+    model_arg: Option<&str>,
+    cli: &Cli,
+    storage: StateDir,
+    mode: &'static str,
+    started: Instant,
+) -> Result<Served> {
+    caudra_providers::tokens::warm_up();
     // Every phase up to `init_logging` runs without a subscriber, so its cost is
     // invisible unless it is measured here and reported once the sink exists.
-    let started = Instant::now();
     let mut phase_start = started;
     let mut lap = || {
         let elapsed = phase_start.elapsed().as_millis() as u64;
         phase_start = Instant::now();
         elapsed
     };
-    let storage = StateDir::resolve().context("resolve data directory")?;
-    let _instance = hold_instance(&storage).context("register this Caudra as running")?;
     let state_dir_ms = lap();
     caudra_providers::model_registry::load_from_storage(&storage)
         .context("load model purpose bindings")?;
@@ -208,10 +285,11 @@ pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
         config.permissions.yolo = true;
     }
     config.validate()?;
-    let (storage, _ephemeral_root) =
+    let (storage, ephemeral_root) =
         super::run_storage(storage, cli.ephemeral || config.storage.ephemeral)?;
     super::configure_native_tools(&config);
     caudra_providers::model_data::start_refresh(&config.models);
+    caudra_providers::accounts::start_account_refresh();
     super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd);
 
     plugin_host.warm_jit();
@@ -224,7 +302,7 @@ pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
     let model = resolve_acp_model(model_arg, &config.provider, &storage)?;
     let build_stack_ms = lap();
 
-    let _logging = setup::init_logging(&config.storage);
+    let logging = setup::init_logging(&config.storage);
     let init_logging_ms = lap();
     cli.startup.upgrade.log();
     setup::apply_storage_limits(&config.storage);
@@ -232,7 +310,7 @@ pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
     setup::init_telemetry(&config.telemetry);
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
-    setup::report_startup(setup::MODE_ACP, &model, &cwd);
+    setup::report_startup(mode, Some(&model), &cwd);
     tracing::info!(
         state_dir_ms,
         model_registry_ms,
@@ -249,26 +327,56 @@ pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
         .unwrap_or_default();
 
     plugin_host.shutdown_checked()?;
-    let accounts = Arc::new(CliAccounts {
-        model_arg: model_arg.map(str::to_owned),
-        provider: config.provider.clone(),
-        storage: storage.clone(),
-    });
-    caudra_acp::run(caudra_acp::AcpParams {
-        model,
-        timeouts,
-        thinking,
-        system_prompt_profile_override: cli.system_prompt_profile.clone(),
-        permission_mode: cli.permission_mode_override(),
-        model_policy: Arc::new(config.provider.model_policy.clone()),
-        accounts,
-        runtime_resolver: runtime_resolver(
-            storage,
-            cli.workcell.clone(),
-            cli.startup.clone(),
-            cli.runs_lua(),
-            cli.no_jit,
-            cli.no_snapshots,
-        ),
+    let stored_tools = stored_tools(cli.startup.features)?;
+    let accounts = accounts(model_arg, &config.provider, &storage);
+    Ok(Served {
+        params: AcpParams {
+            model,
+            timeouts,
+            thinking,
+            system_prompt_profile_override: cli.system_prompt_profile.clone(),
+            permission_mode: cli.permission_mode_override(),
+            model_policy: Arc::new(config.provider.model_policy.clone()),
+            accounts,
+            stored_tools,
+            runtime_resolver: runtime_resolver(
+                storage.clone(),
+                cli.workcell.clone(),
+                cli.startup.clone(),
+                cli.runs_lua(),
+                cli.no_jit,
+                cli.no_snapshots,
+                headless::messaging_host(config.agent.features, &config.agent.messaging),
+            ),
+        },
+        storage,
+        worktrees: config.worktrees,
+        guards: ServedGuards {
+            ephemeral_root,
+            logging,
+        },
+        serve: config.serve,
+        browser: config.agent.browser.clone(),
+        link: config.link,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_agent::tools::VIEW_IMAGE_TOOL_NAME;
+    use test_case::test_case;
+
+    use super::*;
+
+    const READ_KIND: &str = "read";
+    const EDIT_KIND: &str = "edit";
+
+    #[test_case("file_read", READ_KIND ; "workcell_read")]
+    #[test_case("file_edit", EDIT_KIND ; "workcell_edit")]
+    #[test_case(VIEW_IMAGE_TOOL_NAME, READ_KIND ; "native")]
+    fn stored_tools_carry_the_kinds_a_session_registers(name: &str, kind: &str) {
+        let tools = stored_tools(FeatureFlags::all()).unwrap();
+        let entry = tools.get(name).expect("registered");
+        assert_eq!(entry.tool.tool_kind(), Some(kind));
+    }
 }

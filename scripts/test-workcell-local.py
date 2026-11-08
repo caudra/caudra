@@ -713,10 +713,6 @@ def main():
                 "HOME": str(temp / "home"),
                 "XDG_CONFIG_HOME": str(temp / "config"),
             }
-            if worker := os.environ.get("WORKCELL_MCP_CODE_WORKER"):
-                server_env["WORKCELL_MCP_CODE_WORKER"] = str(
-                    Path(worker).resolve(strict=True)
-                )
             with (
                 (temp / "server.log").open("w+") as log,
                 contextlib.ExitStack() as servers,

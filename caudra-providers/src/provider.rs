@@ -16,7 +16,9 @@ use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_storage::StateDir;
 use caudra_storage::thinking::{self, StoredThinking};
 
-use crate::accounts::{AccountCredential, Failover, RoutedAccount, RoutedProvider};
+use crate::accounts::{
+    AccountCredential, Failover, RoutedAccount, RoutedProvider, require_account,
+};
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelFamily, ModelInfo, ModelPurpose, TokenUsage};
 use crate::model_data::Current;
@@ -545,6 +547,12 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Renews an OAuth token that is near expiry, never forcing a refresh of
+    /// one that is still good.
+    fn renew_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async { Ok(()) })
     }
@@ -584,15 +592,18 @@ pub trait Provider: Send + Sync {
 }
 
 pub fn seed_setup_thinking(storage: &StateDir, model_spec: &str) {
-    if model_spec == SETUP_MODEL_SPEC && thinking::read(storage, model_spec).is_none() {
-        thinking::persist(
-            storage,
-            model_spec,
-            &StoredThinking::Effort {
-                level: SETUP_THINKING_EFFORT.into(),
-            },
-        );
+    if let Some(seed) = setup_thinking(model_spec)
+        && thinking::read(storage, model_spec).is_none()
+    {
+        thinking::persist(storage, model_spec, &seed);
     }
+}
+
+/// The level [`seed_setup_thinking`] gives `model_spec` when nothing was chosen for it yet.
+pub fn setup_thinking(model_spec: &str) -> Option<StoredThinking> {
+    (model_spec == SETUP_MODEL_SPEC).then(|| StoredThinking::Effort {
+        level: SETUP_THINKING_EFFORT.into(),
+    })
 }
 
 pub fn provider_for_slug(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
@@ -619,6 +630,20 @@ pub fn signed_in_defaults(
         .filter(|slug| provider_available(slug))
         .filter_map(move |slug| Model::curated_default(slug, purpose))
         .filter(|model| policy.allows(&model.spec()))
+}
+
+/// The model a run opens on when [`signed_in_defaults`] has none, taken from
+/// the `providers.toml` custom providers with an account in the order
+/// `custom::fallback_spec` gives. Models a server listed count only once this
+/// process ran discovery, since listings are not kept on disk.
+pub fn custom_default(policy: &ModelPolicy) -> Option<Model> {
+    let spec = custom::fallback_spec(
+        &ProvidersConfig::load(),
+        crate::model_registry::known_ids,
+        |slug| require_account(slug).is_ok(),
+        |spec| policy.allows(spec),
+    )?;
+    Model::from_spec(&spec).ok()
 }
 
 /// Non-blocking variant of [`provider_available`] for offline model discovery:

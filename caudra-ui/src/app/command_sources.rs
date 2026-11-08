@@ -32,11 +32,8 @@ impl App {
     /// The palette synced with `text`, its caret `caret` chars in.
     fn sync_command_palette_at(&mut self, text: &str, caret: usize) {
         let task_focused = !self.is_main_chat();
-        let local = match self.workspace_session {
-            Some(_) => None,
-            None => std::env::current_dir().ok(),
-        };
-        self.command_palette.set_working_directory(local.as_deref());
+        self.command_palette
+            .set_working_directory(self.local_directory().as_deref());
         let Some(source) = self.command_palette.sync(text, caret, task_focused) else {
             return;
         };

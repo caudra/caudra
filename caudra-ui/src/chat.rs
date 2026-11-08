@@ -91,7 +91,9 @@ pub enum ChatEventResult {
     PermissionRequestResolved {
         request_id: String,
     },
-    AuthRequired,
+    AuthRequired {
+        request_id: String,
+    },
     AuthRestored,
     Question(Box<QuestionEvent>),
 }
@@ -396,23 +398,32 @@ impl Chat {
                     COMPACTION_BORDER_TEXT.into(),
                 ));
             }
-            AgentEvent::CompactionDone => {
+            AgentEvent::CompactionDone { .. } => {
                 self.messages_panel.flush();
             }
-            AgentEvent::QueueItemConsumed { id, text, images } => {
+            AgentEvent::QueueItemConsumed {
+                id, text, images, ..
+            } => {
                 return ChatEventResult::QueueItemConsumed { id, text, images };
             }
             AgentEvent::QueueBatchConsumed { items } => {
                 return ChatEventResult::QueueBatchConsumed { items };
             }
             AgentEvent::QueueDrained
+            | AgentEvent::QueueItemRemoved { .. }
+            | AgentEvent::QueueCompactStarted { .. }
+            | AgentEvent::QueueCompactFinished { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
+            | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::MemoryChanged
-            | AgentEvent::QuestionClosed
+            | AgentEvent::QuestionResolved { .. }
+            | AgentEvent::QuestionClosed { .. }
             | AgentEvent::SubagentFinished { .. }
-            | AgentEvent::Autopilot(_) => {}
+            | AgentEvent::Autopilot(_)
+            | AgentEvent::SessionState(_)
+            | AgentEvent::Automation(_) => {}
             AgentEvent::Decision(note) => match self.show_decisions {
                 true => self.place_decision(*note),
                 false => self
@@ -455,8 +466,8 @@ impl Chat {
             AgentEvent::PermissionRequestResolved { request_id, .. } => {
                 return ChatEventResult::PermissionRequestResolved { request_id };
             }
-            AgentEvent::AuthRequired => {
-                return ChatEventResult::AuthRequired;
+            AgentEvent::AuthRequired { request_id } => {
+                return ChatEventResult::AuthRequired { request_id };
             }
             AgentEvent::AuthRestored => {
                 return ChatEventResult::AuthRestored;
@@ -552,7 +563,10 @@ impl Chat {
                 }
                 self.stall_pending = false;
             }
-            AgentEvent::SubagentHistory { .. } | AgentEvent::Workflow(_) => {}
+            AgentEvent::SubagentHistory { .. }
+            | AgentEvent::Workflow(_)
+            | AgentEvent::Aside(_)
+            | AgentEvent::AsideStep(_) => {}
             AgentEvent::LiveToolBuf { id, body } => {
                 self.messages_panel.register_live_buf(id, body);
             }
@@ -1058,8 +1072,8 @@ impl Chat {
         self.messages_panel.set_token_scale(scale);
     }
 
-    pub fn set_tool_model(&mut self, tool_id: &str, model: &str) {
-        self.messages_panel.set_tool_model(tool_id, model);
+    pub fn set_tool_model(&mut self, tool_id: &str, model: &str, thinking: Option<&str>) {
+        self.messages_panel.set_tool_model(tool_id, model, thinking);
     }
 
     #[cfg(test)]
@@ -1123,6 +1137,13 @@ impl Chat {
             return;
         }
         self.messages_panel.tool_output(tool_id, content);
+    }
+
+    /// Replaces the rows with `msgs`, dropping what was streaming into the ones before, which
+    /// `msgs` already holds or the stream will send again.
+    pub(crate) fn reload_messages(&mut self, msgs: Vec<DisplayMessage>) {
+        self.stream_reset();
+        self.load_messages(msgs);
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
@@ -1330,11 +1351,16 @@ fn is_stall_prompt(steering: &Option<SteeringOrigin>) -> bool {
     })
 }
 
+/// The directory a test session works in.
+#[cfg(test)]
+pub(crate) const TEST_ROOT: &str = "/project";
+
 pub fn history_to_display(
     items: &[HistoryItem],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
     show_reminders: bool,
+    root: &Path,
 ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
     interleaved_history_to_display(
         items,
@@ -1343,6 +1369,7 @@ pub fn history_to_display(
         show_reminders,
         Vec::new(),
         Vec::new(),
+        root,
     )
 }
 
@@ -1480,6 +1507,7 @@ pub fn interleaved_history_to_display(
     show_reminders: bool,
     mut inserts: Vec<(usize, DisplayMessage)>,
     mut decisions: Vec<(usize, CardDecision)>,
+    root: &Path,
 ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
     inserts.sort_by_key(|(position, _)| *position);
     let mut inserts = inserts.into_iter().peekable();
@@ -1632,7 +1660,7 @@ pub fn interleaved_history_to_display(
                         .as_deref()
                         .map_or(entry.effect, |call| entry.effect_for(call))
                 });
-                let summary = reg.resolve_header(name, input);
+                let summary = reg.resolve_header(name, input, root);
                 let result = results.get(call_id.as_str());
                 let (status, result_text) = result
                     .map(|result| {
@@ -1679,7 +1707,7 @@ pub fn interleaved_history_to_display(
                     .as_ref()
                     .and_then(|output| output.state().cloned());
                 let rust_rendered = reconstructed.as_ref().is_some_and(|output| {
-                    output.structured_display_text().is_some()
+                    output.structured_display_text(None).is_some()
                         || (static_name == BATCH_TOOL_NAME
                             && matches!(output.as_ref(), ToolOutput::Batch { .. }))
                 });
@@ -1877,7 +1905,7 @@ pub(crate) fn restore_item_for(
     };
     let input = msg.tool_raw_input.as_deref()?;
     let stored = msg.tool_output.as_deref()?;
-    if stored.structured_display_text().is_some() {
+    if stored.structured_display_text(None).is_some() {
         return None;
     }
     let output = stored.as_text();
@@ -2145,6 +2173,7 @@ mod tests {
             outputs,
             &ToolOutputLines::default(),
             true,
+            Path::new(TEST_ROOT),
         )
     }
 
@@ -2646,8 +2675,14 @@ mod tests {
         ];
         let items = crate::history_items(&messages);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         assert_eq!(display[0].source, Some(DisplaySource::User(items[0].id)));
         assert_eq!(
@@ -2856,7 +2891,7 @@ mod tests {
             .tool_output
             .as_deref()
             .unwrap()
-            .structured_display_text()
+            .structured_display_text(None)
             .unwrap();
         assert!(!copied.contains(PEER_MODEL_JSON));
         assert!(!copied.contains("session_id"));
@@ -3143,7 +3178,7 @@ mod tests {
         }
 
         impl ToolInvocation for Call {
-            fn start_header(&self) -> HeaderFuture {
+            fn start_header(&self, _root: &Path) -> HeaderFuture {
                 HeaderFuture::Ready(HeaderResult::plain(String::new()))
             }
             fn start_input(&self) -> Option<caudra_agent::ToolInput> {
@@ -3262,8 +3297,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         let rows: Vec<(&DisplayRole, &str)> = display
             .iter()
@@ -3334,8 +3375,14 @@ mod tests {
         items.insert(1, unrelated);
         items.insert(0, assistant);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
         let users: Vec<_> = display
             .iter()
             .filter(|message| message.role == DisplayRole::User)
@@ -3380,6 +3427,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         )
         .0;
         assert_eq!(display[0].source, source);
@@ -3410,6 +3458,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         )
         .0;
         assert!(
@@ -3456,6 +3505,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         );
         assert!(restore.is_empty());
         assert_eq!(display.len(), usize::from(show_reminders));
@@ -3492,6 +3542,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         )
         .0;
         let mut live = chat();
@@ -3556,6 +3607,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             show_reminders,
+            Path::new(TEST_ROOT),
         );
         assert!(restore.is_empty());
         assert_eq!(display.len(), 1);
@@ -3681,6 +3733,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Path::new(TEST_ROOT),
         );
         assert_eq!(display.len(), 1);
         assert_eq!(display[0].role, DisplayRole::TaskDelivery(Box::new(origin)));
@@ -3796,6 +3849,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Path::new(TEST_ROOT),
         );
         assert_eq!(display.len(), 1);
         assert_eq!(
@@ -3830,8 +3884,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[0].text, USER_TEXT);
@@ -3857,8 +3917,14 @@ mod tests {
             items[0].stands_for = Some(original);
         }
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         let expected = if copied {
             id_time(original)
@@ -3882,8 +3948,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         let rows: Vec<(&DisplayRole, &str)> = display
             .iter()
@@ -3916,8 +3988,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), true).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            true,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[1].role, DisplayRole::Injected);
@@ -3942,6 +4020,7 @@ mod tests {
             &empty_outputs(),
             &ToolOutputLines::default(),
             false,
+            Path::new(TEST_ROOT),
         )
         .0;
         assert_eq!(display.len(), 1);
@@ -3963,8 +4042,14 @@ mod tests {
         ];
         let items = crate::history_items(&msgs);
 
-        let display =
-            history_to_display(&items, &empty_outputs(), &ToolOutputLines::default(), false).0;
+        let display = history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+            Path::new(TEST_ROOT),
+        )
+        .0;
 
         assert_eq!(display.len(), 1);
         assert_eq!(display[0].role, DisplayRole::Assistant);
@@ -4186,7 +4271,12 @@ mod tests {
         assert!(!chat.streaming_text_is_empty());
         assert!(!chat.streaming_thinking_is_empty());
 
-        chat.handle_event(AgentEvent::CompactionDone, None);
+        chat.handle_event(
+            AgentEvent::CompactionDone {
+                rewrite_generation: 1,
+            },
+            None,
+        );
         assert!(chat.streaming_text_is_empty());
         assert!(chat.streaming_thinking_is_empty());
         assert_eq!(chat.message_count(), 3);
@@ -4231,7 +4321,12 @@ mod tests {
 
         let kept = format!("{STREAMED}{APPENDED}");
         chat.handle_event(turn_complete(&kept, LedgerPurpose::Compaction), None);
-        chat.handle_event(AgentEvent::CompactionDone, None);
+        chat.handle_event(
+            AgentEvent::CompactionDone {
+                rewrite_generation: 1,
+            },
+            None,
+        );
 
         assert_eq!(chat.last_message_text(), kept);
     }
@@ -4248,7 +4343,12 @@ mod tests {
         text_delta(&mut chat, "something else entirely");
 
         chat.handle_event(turn_complete(KEPT, LedgerPurpose::Compaction), None);
-        chat.handle_event(AgentEvent::CompactionDone, None);
+        chat.handle_event(
+            AgentEvent::CompactionDone {
+                rewrite_generation: 1,
+            },
+            None,
+        );
 
         assert_eq!(chat.last_message_text(), KEPT);
     }
@@ -4460,6 +4560,7 @@ mod tests {
             false,
             rows,
             Vec::new(),
+            Path::new(TEST_ROOT),
         );
 
         let shown: Vec<(&DisplayRole, &str)> = display
@@ -5283,6 +5384,7 @@ mod tests {
             false,
             restored.rows,
             restored.turns,
+            Path::new(TEST_ROOT),
         );
         attach_card_decisions(&mut display, restored.cards);
 
@@ -5357,6 +5459,7 @@ mod tests {
             false,
             restored.rows,
             restored.turns,
+            Path::new(TEST_ROOT),
         );
         display
             .iter()
@@ -5604,6 +5707,7 @@ mod tests {
             true,
             inserts,
             Vec::new(),
+            Path::new(TEST_ROOT),
         )
         .0;
 

@@ -8,6 +8,7 @@
 //! session reads as if it does not exist.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -159,7 +160,7 @@ struct ReadCall {
 }
 
 impl ToolInvocation for ReadCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(self.output_id.clone()))
     }
 
@@ -194,7 +195,7 @@ struct GrepCall {
 }
 
 impl ToolInvocation for GrepCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(format!(
             "{} in {}",
             self.pattern, self.output_id
@@ -397,6 +398,7 @@ fn format_grep(call: &GrepCall, result: &ToolOutputGrepResult) -> String {
 mod tests {
     use super::*;
     use crate::AgentMode;
+    use crate::tools::TEST_ROOT;
     use crate::tools::test_support::{save_output_owner, stub_ctx};
     use caudra_providers::TokenScale;
     use caudra_storage::StateDir;
@@ -451,7 +453,13 @@ mod tests {
             input["pattern"] = json!(pattern);
         }
         let invocation = ToolOutputTool.parse(&input).unwrap();
-        assert_eq!(invocation.start_header().into_ready().text(), expected);
+        assert_eq!(
+            invocation
+                .start_header(Path::new(TEST_ROOT))
+                .into_ready()
+                .text(),
+            expected
+        );
     }
 
     #[test_case(PAGE_TEXT.to_owned(), json!({ "limit": 1 }) ; "partial_read")]

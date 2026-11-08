@@ -1,93 +1,124 @@
 //! Code execution orchestration.
 //!
-//! One tool call is one checkout, one feed, and one finish. Nothing is retained between calls: a
-//! checkout that saw a terminal resource error is discarded rather than returned, because Monty
-//! makes no guarantee about heap state after one, and a reused session would leak the previous
-//! caller's definitions into the next.
+//! One tool call is one check and one run in a fresh guest restored from the group's image, so no
+//! state crosses calls. The guest imports nothing but the clock, a seeded random source and the
+//! `console` printer.
 
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use monty_pool::{Checkout, Pool, PoolError, ReplConfig, TurnEvent, on_print_sync};
-use monty_types::{
-    DateTimeSource, OsPolicy, PrintStream, ProcessTime, RandomStart, ResourceLimits,
-    SandboxTimeZone, SleepMode, TypeCheckingConfig, TypeCheckingFormat,
-};
 #[cfg(feature = "mcp")]
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 #[cfg(feature = "mcp")]
 use serde_json::Value;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-#[cfg(feature = "bundled-worker")]
-use workcell_monty_worker::WorkerLease;
-
-#[cfg(feature = "mcp")]
-use crate::catalog;
-use crate::{
-    diagnose::{
-        Surface, diagnose_for, diagnose_type_errors_for, hosted_timeout_guidance, timeout_guidance,
-    },
-    render::{Capture, render},
-    suspend::{Answer, answer},
-    types::{
-        CodeException, CodeExecution, CodeInput, CodeOutput, MAX_CODE_BYTES, MAX_MEMORY_BYTES,
-        MAX_SUSPENSIONS, MAX_TIMEOUT_MS, Outcome, PreparedCode, STREAM_CAPTURE_BYTES,
-    },
-    worker::{CodeBuildError, CodePools, WorkerSource, build_pool},
+use workcell_js_runtime::{
+    Category, Checker, Error as RuntimeError, Image, Limits, Phase, PhaseSink, RunOptions, Runtime,
+    SourceKind, State, Stop, SyncHost, Termination,
 };
 
 #[cfg(feature = "mcp")]
-const TOOL_NAME: &str = "code";
-const ISOLATED_UNAVAILABLE: &str = "isolated code execution is not enabled in this code tool group";
-/// Name shown in tracebacks the caller sees. It is not a real path and never touches a filesystem.
-pub(crate) const SCRIPT_NAME: &str = "snippet.py";
+use crate::catalog::{self, TOOL_NAME};
+use crate::types::{
+    CodeException, CodeExecution, CodeInput, CodeOutput, MAX_CODE_BYTES, MAX_TIMEOUT_SECS, Outcome,
+    PreparedCode,
+};
+
+const PRELUDE: &str = include_str!("prelude.js");
+/// What the checker knows the guest defines beyond the ES2022 lib.
+const DECLARATIONS: &str = "declare const console: {\n  log(...values: unknown[]): void;\n  info(...values: unknown[]): void;\n  debug(...values: unknown[]): void;\n  warn(...values: unknown[]): void;\n  error(...values: unknown[]): void;\n};\n";
+/// Checked once at startup so the declarations snapshot is ready for the first call.
+const WARM_SNIPPET: &str = "return 0;";
+const PRINT: &str = "print";
+const STDERR: &str = "stderr";
+/// Bytes retained per stream for the returned head. Capture is bounded independently of the value.
+const STREAM_CAPTURE_BYTES: usize = 256 * 1024;
+/// Runs at once; each holds a guest of up to the runtime's default memory limit.
+const MAX_CONCURRENT_RUNS: usize = 4;
+const ERROR_NAME: &str = "Error";
+const NEVER_SETTLES: &str =
+    "the snippet awaits a promise nothing will settle, so it can never finish";
+const RUN_FAILED: &str = "The interpreter failed and the run was discarded. Retry once; if it repeats, simplify the snippet.";
+const NO_OUTPUT: &str = "Code executed and produced no output.";
+#[cfg(feature = "mcp")]
+const CANCELLED: &str = "Code execution cancelled";
+const BYTES_PER_MIB: usize = 1024 * 1024;
+const MILLIS_PER_SECOND: u64 = 1_000;
 
 /// Startup configuration. Everything here is operator-chosen and unreachable from tool input.
 #[derive(Clone, Copy, Debug)]
-pub struct CodeConfiguration<'a> {
-    /// Worker resolution policy.
-    pub worker: WorkerSource<'a>,
-    /// Type check each snippet before running it.
+pub struct CodeConfiguration {
+    /// Type check each snippet as TypeScript before running it. Off, snippets are plain
+    /// JavaScript and TypeScript is never loaded.
     pub type_check: bool,
-    /// Which worker pools to build. The eager startup check runs on the first pool built.
-    pub pools: CodePools,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodeBuildError {
+    Runtime,
+    Checker,
+}
+
+impl fmt::Display for CodeBuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Runtime => "the JavaScript runtime of the code tool could not start",
+            Self::Checker => "the TypeScript checker of the code tool could not start",
+        })
+    }
+}
+
+impl std::error::Error for CodeBuildError {}
 
 pub struct CodeToolGroup {
-    pool: Option<Pool>,
-    pub(crate) hosted: Pool,
-    #[cfg(feature = "bundled-worker")]
-    _worker_lease: Option<WorkerLease>,
-    pub(crate) type_check: bool,
+    image: Image,
+    /// `None` when type checking is off.
+    checker: Option<&'static Checker>,
+    runs: Semaphore,
 }
 
-impl std::fmt::Debug for CodeToolGroup {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The worker path is operator configuration and is redacted like every other path.
+impl fmt::Debug for CodeToolGroup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CodeToolGroup")
-            .field("type_check", &self.type_check)
+            .field("type_check", &self.checker.is_some())
             .finish_non_exhaustive()
     }
 }
 
+/// Why a snippet never ran.
+struct Refusal {
+    outcome: Outcome,
+    diagnostic: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    Cancelled,
+    TimedOut,
+}
+
 impl CodeToolGroup {
-    /// Builds the group and eagerly starts a worker, so a broken deployment fails at startup.
-    pub async fn new(configuration: CodeConfiguration<'_>) -> Result<Self, CodeBuildError> {
-        let built = build_pool(
-            configuration.worker,
-            configuration.pools,
-            Duration::from_millis(MAX_TIMEOUT_MS),
-        )
-        .await?;
+    /// Compiles the runtime and, with type checking on, loads TypeScript, so a broken build fails
+    /// at startup rather than on the first call.
+    pub async fn new(configuration: CodeConfiguration) -> Result<Self, CodeBuildError> {
+        let runtime = Runtime::shared()
+            .await
+            .map_err(|_| CodeBuildError::Runtime)?;
+        let image = blocking(move || Image::prepare(&runtime, PRELUDE, Limits::default()))
+            .await
+            .ok_or(CodeBuildError::Runtime)?
+            .map_err(|_| CodeBuildError::Runtime)?;
+        let checker = match configuration.type_check {
+            true => Some(warmed_checker().await.ok_or(CodeBuildError::Checker)?),
+            false => None,
+        };
         Ok(Self {
-            pool: built.pool,
-            hosted: built.hosted,
-            #[cfg(feature = "bundled-worker")]
-            _worker_lease: built.worker_lease,
-            type_check: configuration.type_check,
+            image,
+            checker,
+            runs: Semaphore::new(MAX_CONCURRENT_RUNS),
         })
     }
 
@@ -95,15 +126,6 @@ impl CodeToolGroup {
     #[cfg(feature = "mcp")]
     pub fn catalog(&self) -> Vec<Tool> {
         catalog::catalog()
-    }
-
-    /// Asks idle workers to exit cleanly. Dropping the group kills them instead, which is equally
-    /// safe but leaves a SIGKILL in the operator's logs.
-    pub async fn shutdown(&self) {
-        if let Some(pool) = &self.pool {
-            pool.close().await;
-        }
-        self.hosted.close().await;
     }
 
     #[cfg(feature = "mcp")]
@@ -119,20 +141,20 @@ impl CodeToolGroup {
         }
         let input = match serde_json::from_value::<CodeInput>(arguments) {
             Ok(input) => input,
-            Err(e) => {
+            Err(error) => {
                 return Some(Ok(tool_error(format!(
-                    "Invalid arguments for tool {TOOL_NAME}: {e}"
+                    "Invalid arguments for tool {TOOL_NAME}: {error}"
                 ))));
             }
         };
         Some(Ok(match self.execute(input, cancellation).await {
             Ok(Some(execution)) => result_content(execution),
-            Ok(None) => tool_error("Code execution cancelled"),
-            Err(e) => tool_error(e),
+            Ok(None) => tool_error(CANCELLED),
+            Err(error) => tool_error(error),
         }))
     }
 
-    /// Validates and binds one snippet without checking out a worker or running user code.
+    /// Validates and binds one snippet without running it.
     pub fn prepare(&self, input: CodeInput) -> Result<PreparedCode, String> {
         if input.code.trim().is_empty() {
             return Err("Invalid arguments: code must not be empty".into());
@@ -146,91 +168,10 @@ impl CodeToolGroup {
         Ok(PreparedCode {
             code: input.code,
             timeout_ms,
-            type_check: self.type_check,
         })
     }
 
-    /// Executes a prepared snippet exactly once without revalidating its source or limits.
-    pub async fn execute_prepared(
-        &self,
-        prepared: PreparedCode,
-        cancellation: CancellationToken,
-    ) -> Result<Option<CodeExecution>, String> {
-        let PreparedCode {
-            code,
-            timeout_ms,
-            type_check,
-        } = prepared;
-        let Some(pool) = &self.pool else {
-            return Err(ISOLATED_UNAVAILABLE.into());
-        };
-
-        let started = Instant::now();
-        let repl = Self::repl_config(type_check, timeout_ms);
-        let session = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Ok(None),
-            session = pool.checkout(&repl) => session,
-        };
-        let mut session = match session {
-            Ok(session) => session,
-            Err(e) => {
-                return Ok(Some(execution(Self::failure(
-                    type_check,
-                    &e,
-                    timeout_ms,
-                    started.elapsed(),
-                    Surface::Isolated,
-                    captured_empty(),
-                ))));
-            }
-        };
-
-        let outcome = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => {
-                // Dropping the checkout kills the worker: mid-execution state cannot be trusted
-                // back into the pool, and the pool spawns a replacement on demand.
-                drop(session);
-                return Ok(None);
-            }
-            outcome = self.drive(&mut session, &code) => outcome,
-        };
-        let duration = started.elapsed();
-
-        match outcome {
-            Ok(completion) => {
-                // Only a clean completion returns the worker; anything else discards it.
-                let _ = session.finish().await;
-                Ok(Some(execution(Self::complete(
-                    type_check, completion, timeout_ms, duration,
-                ))))
-            }
-            Err(DriveError::Pool(e)) => {
-                drop(session);
-                Ok(Some(execution(Self::failure(
-                    type_check,
-                    &e,
-                    timeout_ms,
-                    duration,
-                    Surface::Isolated,
-                    captured_empty(),
-                ))))
-            }
-            Err(DriveError::SuspensionLimit(captured)) => {
-                drop(session);
-                let mut output =
-                    Self::envelope(type_check, Outcome::Limited, timeout_ms, duration, captured);
-                output.suspension_limit_exceeded = true;
-                output.diagnostic = Some(
-                    "The snippet made too many unresolved external lookups and was stopped. This usually means a typo or an undefined name inside a loop.".into(),
-                );
-                Ok(Some(execution(output)))
-            }
-        }
-    }
-
-    /// Execute one validated, isolated snippet without involving MCP.
+    /// Executes one validated snippet without involving MCP.
     pub async fn execute(
         &self,
         input: CodeInput,
@@ -240,260 +181,308 @@ impl CodeToolGroup {
             .await
     }
 
-    pub(crate) fn repl_config(type_check: bool, timeout_ms: u64) -> ReplConfig {
-        let limits = ResourceLimits::default()
-            .max_feed_duration(Duration::from_millis(timeout_ms))
-            .max_turn_duration(Duration::from_millis(timeout_ms))
-            .max_memory(MAX_MEMORY_BYTES);
-        ReplConfig {
-            script_name: SCRIPT_NAME.to_owned(),
-            limits: Some(limits),
-            type_check,
-            type_check_stubs: None,
-            os_policy: OsPolicy {
-                datetime: DateTimeSource::CallHost,
-                timezone: SandboxTimeZone::utc(),
-                sleep: SleepMode::CallHost,
-                process_time: ProcessTime::Zero,
-                random_start: RandomStart::CallHost,
-            },
-            // Concise diagnostics stay readable in a tool result; the full form renders a source
-            // snippet with carets for a terminal, and colour would be ANSI noise in JSON.
-            type_check_config: TypeCheckingConfig {
-                format: TypeCheckingFormat::Concise,
-                color: false,
-            },
-            ..ReplConfig::default()
-        }
-    }
-
-    /// Feeds the snippet and answers suspensions until it completes or the round-trip cap is hit.
-    async fn drive(&self, session: &mut Checkout, code: &str) -> Result<Completion, DriveError> {
-        let captured = Captured::new();
-        let mut event = {
-            let mut on_print = captured.sink();
-            session
-                .feed(code, Vec::new(), Vec::new(), false, &mut on_print)
-                .await
-                .map_err(DriveError::Pool)?
-        };
-
-        for _ in 0..MAX_SUSPENSIONS {
-            match event {
-                TurnEvent::Complete(value) => {
-                    return Ok(Completion {
-                        value,
-                        captured: captured.take(),
-                    });
-                }
-                ref suspension => {
-                    let decision = answer(suspension);
-                    let mut on_print = captured.sink();
-                    event = match decision {
-                        Answer::Resume(value) => session.resume(value, &mut on_print).await,
-                        Answer::NameError => session.resume_name_lookup(None, &mut on_print).await,
-                    }
-                    .map_err(DriveError::Pool)?;
-                }
-            }
-        }
-        Err(DriveError::SuspensionLimit(captured.take()))
-    }
-
-    pub(crate) fn complete(
-        type_check: bool,
-        completion: Completion,
-        timeout_ms: u64,
-        duration: Duration,
-    ) -> CodeOutput {
-        let mut output = Self::envelope(
-            type_check,
-            Outcome::Completed,
-            timeout_ms,
-            duration,
-            completion.captured,
-        );
-        let (json, repr) = render(&completion.value);
-        output.result = json;
-        output.result_repr = repr;
-        output
-    }
-
-    /// Converts a pool failure into the envelope, keeping worker internals out of the result.
-    pub(crate) fn failure(
-        type_check: bool,
-        error: &PoolError,
-        timeout_ms: u64,
-        duration: Duration,
-        surface: Surface,
-        captured: CapturedOutput,
-    ) -> CodeOutput {
-        let mut output = Self::envelope(
-            type_check,
-            Outcome::Unavailable,
-            timeout_ms,
-            duration,
-            captured,
-        );
-        match error {
-            PoolError::Runtime(exception) => {
-                let diagnosis = diagnose_for(exception, surface);
-                output.outcome = diagnosis.outcome;
-                output.diagnostic = diagnosis.diagnostic;
-                output.memory_exceeded =
-                    matches!(exception.exc_type(), monty_types::ExcType::MemoryError);
-                output.timed_out =
-                    matches!(exception.exc_type(), monty_types::ExcType::TimeoutError);
-                output.exception = Some(CodeException {
-                    r#type: exception.exc_type().to_string(),
-                    message: exception.message().unwrap_or_default().to_owned(),
-                });
-            }
-            // Type checking ran before execution, so nothing was executed and nothing printed.
-            PoolError::Typing(diagnostics) => {
-                output.outcome = Outcome::Rejected;
-                output.diagnostic = Some(diagnose_type_errors_for(diagnostics, surface));
-            }
-            PoolError::Timeout { .. } => {
-                output.outcome = Outcome::Limited;
-                output.timed_out = true;
-                output.diagnostic = Some(match surface {
-                    Surface::Isolated => timeout_guidance(""),
-                    Surface::Hosted => hosted_timeout_guidance(""),
-                });
-            }
-            PoolError::Exhausted => {
-                output.diagnostic = Some(
-                    "All code execution workers are busy. Retry shortly, or use a different tool."
-                        .into(),
-                );
-            }
-            // A crash is the isolation doing its job. Exit statuses and paths stay out of the result.
-            PoolError::Crashed { .. } => {
-                output.diagnostic = Some(
-                    "The code execution worker terminated unexpectedly and has been replaced. Retry once; if it repeats, simplify the snippet.".into(),
-                );
-            }
-            PoolError::Spawn(_)
-            | PoolError::Protocol(_)
-            | PoolError::Finished
-            | PoolError::Disconnected { .. }
-            | PoolError::Shutdown { .. } => {
-                output.diagnostic = Some(
-                    "The code execution worker is unavailable. Retry shortly, or use a different tool."
-                        .into(),
-                );
-            }
-        }
-        output
-    }
-
-    pub(crate) fn envelope(
-        type_check: bool,
-        outcome: Outcome,
-        timeout_ms: u64,
-        duration: Duration,
-        captured: CapturedOutput,
-    ) -> CodeOutput {
-        let mut output = CodeOutput::new(outcome, timeout_ms, duration_ms(duration), type_check);
-        let (stdout, stdout_truncated, stdout_bytes) = captured.stdout;
-        let (stderr, stderr_truncated, stderr_bytes) = captured.stderr;
-        output.stdout = stdout;
-        output.stderr = stderr;
-        output.stdout_truncated = stdout_truncated;
-        output.stderr_truncated = stderr_truncated;
-        output.stdout_utf8_bytes = stdout_bytes;
-        output.stderr_utf8_bytes = stderr_bytes;
-        output
-    }
-}
-
-pub(crate) struct Completion {
-    pub(crate) value: monty_types::MontyObject,
-    pub(crate) captured: CapturedOutput,
-}
-
-enum DriveError {
-    Pool(PoolError),
-    SuspensionLimit(CapturedOutput),
-}
-
-/// Shared print capture. The pool hands the sink a `&mut` closure per turn, so the buffers live
-/// outside the turn and are locked only for the duration of one chunk.
-pub(crate) struct Captured {
-    stdout: Arc<Mutex<Capture>>,
-    stderr: Arc<Mutex<Capture>>,
-}
-
-pub(crate) struct CapturedOutput {
-    stdout: (String, bool, u64),
-    stderr: (String, bool, u64),
-}
-
-pub(crate) fn captured_empty() -> CapturedOutput {
-    CapturedOutput {
-        stdout: (String::new(), false, 0),
-        stderr: (String::new(), false, 0),
-    }
-}
-
-impl Captured {
-    pub(crate) fn new() -> Self {
-        Self {
-            stdout: Arc::new(Mutex::new(Capture::new(STREAM_CAPTURE_BYTES))),
-            stderr: Arc::new(Mutex::new(Capture::new(STREAM_CAPTURE_BYTES))),
-        }
-    }
-
-    pub(crate) fn sink(
+    /// Executes a prepared snippet exactly once without revalidating its source or limits.
+    /// `None` when it was cancelled.
+    pub async fn execute_prepared(
         &self,
-    ) -> impl FnMut(PrintStream, &str) -> monty_pool::PrintFuture + Send + use<> {
-        let stdout = Arc::clone(&self.stdout);
-        let stderr = Arc::clone(&self.stderr);
-        on_print_sync(move |stream, text| {
-            let target = match stream {
-                PrintStream::Stdout => &stdout,
-                PrintStream::Stderr => &stderr,
-            };
-            if let Ok(mut capture) = target.lock() {
-                capture.push(text);
-            }
-        })
+        prepared: PreparedCode,
+        cancellation: CancellationToken,
+    ) -> Result<Option<CodeExecution>, String> {
+        let PreparedCode { code, timeout_ms } = prepared;
+        let started = Instant::now();
+        let _permit = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(None),
+            permit = self.runs.acquire() => permit.map_err(|_| RUN_FAILED.to_owned())?,
+        };
+        let javascript = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(None),
+            javascript = self.javascript(code) => javascript,
+        };
+        let mut output = match javascript {
+            Ok(javascript) => match self.run(javascript, timeout_ms, &cancellation).await {
+                Some(output) => output,
+                None => return Ok(None),
+            },
+            Err(refusal) => CodeOutput {
+                diagnostic: Some(refusal.diagnostic),
+                ..self.output(refusal.outcome, timeout_ms)
+            },
+        };
+        output.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(Some(execution(output)))
     }
 
-    pub(crate) fn take(self) -> CapturedOutput {
-        CapturedOutput {
-            stdout: into_parts(self.stdout),
-            stderr: into_parts(self.stderr),
+    fn output(&self, outcome: Outcome, timeout_ms: u64) -> CodeOutput {
+        CodeOutput::new(outcome, timeout_ms, 0, self.checker.is_some())
+    }
+
+    /// The snippet as JavaScript the guest compiles, or why it cannot run.
+    async fn javascript(&self, code: String) -> Result<String, Refusal> {
+        let Some(checker) = self.checker else {
+            let image = self.image.clone();
+            let checked =
+                blocking(move || image.check_syntax(&code, SourceKind::Body).map(|()| code))
+                    .await
+                    .ok_or_else(|| unavailable(RUN_FAILED.to_owned()))?;
+            return checked.map_err(|error| match error {
+                RuntimeError::Syntax(error) => rejected(error.to_string()),
+                error => unavailable(error.to_string()),
+            });
+        };
+        let checked = blocking(move || checker.check_and_strip(DECLARATIONS, &code, &quiet()))
+            .await
+            .ok_or_else(|| unavailable(RUN_FAILED.to_owned()))?
+            .map_err(|error| unavailable(error.to_string()))?;
+        let errors: Vec<String> = checked
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.category == Category::Error)
+            .map(ToString::to_string)
+            .collect();
+        match checked.javascript {
+            Some(javascript) if errors.is_empty() => Ok(javascript),
+            _ => Err(rejected(errors.join("\n"))),
+        }
+    }
+
+    /// Runs `javascript` in a fresh guest until it settles, its timeout passes, or `cancellation`
+    /// fires. `None` when it was cancelled.
+    async fn run(
+        &self,
+        javascript: String,
+        timeout_ms: u64,
+        cancellation: &CancellationToken,
+    ) -> Option<CodeOutput> {
+        let streams = Arc::new(Mutex::new(Streams::default()));
+        let start_unix_ms = now_unix_ms();
+        let options = RunOptions {
+            seed: start_unix_ms,
+            start_unix_ms,
+        };
+        let mut output = self.output(Outcome::Completed, timeout_ms);
+        let Ok(mut run) = self
+            .image
+            .instantiate(options, printer(Arc::clone(&streams)))
+        else {
+            output.outcome = Outcome::Unavailable;
+            output.diagnostic = Some(RUN_FAILED.to_owned());
+            return Some(output);
+        };
+        let stop = run.stop_handle();
+        // The closure owns the run, so its printer lets go of the streams once it returns.
+        let mut task = tokio::task::spawn_blocking(move || {
+            run.start(&javascript).map(|progress| progress.state)
+        });
+        let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+        tokio::pin!(deadline);
+        let mut interrupted = None;
+        let joined = loop {
+            tokio::select! {
+                biased;
+                joined = &mut task => break joined,
+                () = cancellation.cancelled(), if interrupted.is_none() => {
+                    stop.stop();
+                    interrupted = Some(Interrupt::Cancelled);
+                }
+                () = &mut deadline, if interrupted.is_none() => {
+                    stop.stop();
+                    interrupted = Some(Interrupt::TimedOut);
+                }
+            }
+        };
+        if interrupted == Some(Interrupt::Cancelled) {
+            return None;
+        }
+        match joined {
+            Ok(Ok(state)) => settle(&mut output, state),
+            Ok(Err(_)) | Err(_) => {
+                output.outcome = Outcome::Unavailable;
+                output.diagnostic = Some(RUN_FAILED.to_owned());
+            }
+        }
+        let streams = Arc::into_inner(streams)
+            .map(|streams| streams.into_inner().unwrap_or_else(PoisonError::into_inner))
+            .unwrap_or_default();
+        output.stdout = streams.stdout.text;
+        output.stdout_truncated = streams.stdout.truncated;
+        output.stdout_utf8_bytes = streams.stdout.bytes;
+        output.stderr = streams.stderr.text;
+        output.stderr_truncated = streams.stderr.truncated;
+        output.stderr_utf8_bytes = streams.stderr.bytes;
+        Some(output)
+    }
+}
+
+fn settle(output: &mut CodeOutput, state: State) {
+    match state {
+        State::Fulfilled(json) => {
+            output.result = json
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default();
+        }
+        State::Rejected(thrown) => {
+            output.outcome = Outcome::Exception;
+            output.exception = Some(exception(&thrown));
+        }
+        State::Pending => {
+            output.outcome = Outcome::Exception;
+            output.exception = Some(exception(NEVER_SETTLES));
+        }
+        State::Terminated(Termination::HostCallCap | Termination::Host(_)) => {
+            output.outcome = Outcome::Unavailable;
+            output.diagnostic = Some(RUN_FAILED.to_owned());
+        }
+        State::Terminated(termination) => {
+            output.outcome = Outcome::Limited;
+            output.timed_out =
+                matches!(termination, Termination::Cancelled | Termination::WallTime);
+            output.memory_exceeded = termination == Termination::MemoryCap;
+            output.diagnostic = Some(limit(&termination, output.timeout_ms));
         }
     }
 }
 
-fn into_parts(capture: Arc<Mutex<Capture>>) -> (String, bool, u64) {
-    Mutex::into_inner(Arc::into_inner(capture).expect("sole owner after the turn ends"))
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .into_parts()
+fn limit(termination: &Termination, timeout_ms: u64) -> String {
+    match termination {
+        Termination::PollBudget => {
+            "The snippet used up its compute budget and was stopped. Do less work in one call."
+                .to_owned()
+        }
+        Termination::MemoryCap => format!(
+            "The snippet needed more than the {} MiB of memory a run may use and was stopped.",
+            Limits::default().memory_bytes / BYTES_PER_MIB
+        ),
+        Termination::StackOverflow => "The snippet recursed too deeply and was stopped.".to_owned(),
+        _ => format!(
+            "The snippet ran past its {} second timeout and was stopped. Do less work, or raise timeoutSec up to {MAX_TIMEOUT_SECS}.",
+            timeout_ms / MILLIS_PER_SECOND
+        ),
+    }
 }
 
-pub(crate) fn duration_ms(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+/// `Name: message` as the guest describes what a snippet threw, its stack after it.
+fn exception(thrown: &str) -> CodeException {
+    let named = thrown.split_once(": ").filter(|(name, _)| {
+        !name.is_empty() && name.chars().all(|char| char.is_ascii_alphanumeric())
+    });
+    let (name, message) = named.unwrap_or((ERROR_NAME, thrown));
+    CodeException {
+        r#type: name.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn rejected(diagnostic: String) -> Refusal {
+    Refusal {
+        outcome: Outcome::Rejected,
+        diagnostic,
+    }
+}
+
+fn unavailable(diagnostic: String) -> Refusal {
+    Refusal {
+        outcome: Outcome::Unavailable,
+        diagnostic,
+    }
+}
+
+/// The process's checker with the declarations snapshot loaded.
+async fn warmed_checker() -> Option<&'static Checker> {
+    let checker = Checker::shared(&|_: Phase| {}).await.ok()?;
+    blocking(move || checker.check_and_strip(DECLARATIONS, WARM_SNIPPET, &quiet()))
+        .await?
+        .ok()?;
+    Some(checker)
+}
+
+fn quiet() -> Arc<dyn PhaseSink> {
+    Arc::new(|_: Phase| {})
+}
+
+/// Runs `work` on the blocking pool; `None` if it panicked.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+#[derive(Default)]
+struct Streams {
+    stdout: Capture,
+    stderr: Capture,
+}
+
+/// One console stream: its head up to [`STREAM_CAPTURE_BYTES`] and the bytes written in all.
+#[derive(Default)]
+struct Capture {
+    text: String,
+    truncated: bool,
+    bytes: u64,
+}
+
+impl Capture {
+    fn push_line(&mut self, line: &str) {
+        for chunk in [line, "\n"] {
+            self.bytes = self.bytes.saturating_add(chunk.len() as u64);
+            if self.truncated {
+                continue;
+            }
+            let room = STREAM_CAPTURE_BYTES.saturating_sub(self.text.len());
+            if chunk.len() <= room {
+                self.text.push_str(chunk);
+                continue;
+            }
+            self.truncated = true;
+            let mut end = room;
+            while !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.push_str(&chunk[..end]);
+        }
+    }
+}
+
+/// Answers the prelude's `console` calls. Any other name ends the run.
+fn printer(streams: Arc<Mutex<Streams>>) -> impl SyncHost {
+    move |name: &str, args: &str| {
+        let refused = || Stop {
+            reason: format!("{name} is not a host function"),
+        };
+        if name != PRINT {
+            return Err(refused());
+        }
+        let (stream, text): (String, String) = serde_json::from_str(args).map_err(|_| refused())?;
+        let mut streams = streams.lock().unwrap_or_else(PoisonError::into_inner);
+        match stream.as_str() {
+            STDERR => streams.stderr.push_line(&text),
+            _ => streams.stdout.push_line(&text),
+        }
+        Ok(String::new())
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 #[cfg(feature = "mcp")]
 fn result_content(execution: CodeExecution) -> CallToolResult {
     let structured = serde_json::to_value(&execution.output).expect("code output serializes");
-    let is_error = execution.output.outcome != Outcome::Completed;
-    let mut result = if is_error {
-        CallToolResult::error(vec![ContentBlock::text(execution.model_text)])
-    } else {
-        CallToolResult::success(vec![ContentBlock::text(execution.model_text)])
+    let content = vec![ContentBlock::text(execution.model_text)];
+    let mut result = match execution.output.outcome {
+        Outcome::Completed => CallToolResult::success(content),
+        _ => CallToolResult::error(content),
     };
     result.structured_content = Some(structured);
     result
 }
 
 /// The text block restates the machine-readable envelope for clients that only render text.
-pub(crate) fn summary(output: &CodeOutput) -> String {
+fn summary(output: &CodeOutput) -> String {
     let mut lines = Vec::new();
     if !output.stdout.is_empty() {
         lines.push(format!("stdout:\n{}", output.stdout));
@@ -502,21 +491,9 @@ pub(crate) fn summary(output: &CodeOutput) -> String {
         lines.push(format!("stderr:\n{}", output.stderr));
     }
     match &output.exception {
-        Some(exception) if exception.message.is_empty() => {
-            lines.push(format!("raised {}", exception.r#type));
-        }
-        Some(exception) => {
-            lines.push(format!(
-                "raised {}: {}",
-                exception.r#type, exception.message
-            ));
-        }
+        Some(exception) => lines.push(format!("threw {}: {}", exception.r#type, exception.message)),
         None if output.outcome == Outcome::Completed => {
-            let rendered = output
-                .result_repr
-                .clone()
-                .unwrap_or_else(|| output.result.to_string());
-            lines.push(format!("result: {rendered}"));
+            lines.push(format!("result: {}", output.result));
         }
         None => {}
     }
@@ -524,12 +501,12 @@ pub(crate) fn summary(output: &CodeOutput) -> String {
         lines.push(diagnostic.clone());
     }
     if lines.is_empty() {
-        return "Code executed and produced no output.".to_owned();
+        return NO_OUTPUT.to_owned();
     }
     lines.join("\n")
 }
 
-pub(crate) fn execution(output: CodeOutput) -> CodeExecution {
+fn execution(output: CodeOutput) -> CodeExecution {
     let model_text = summary(&output);
     CodeExecution { output, model_text }
 }
@@ -541,117 +518,30 @@ fn tool_error(error: impl Into<String>) -> CallToolResult {
 
 #[cfg(test)]
 mod tests {
-    use monty_pool::CrashCause;
+    use test_case::test_case;
 
     use super::*;
-    use crate::types::DEFAULT_TIMEOUT_MS;
+
+    const WIDE: &str = "é";
 
     #[test]
-    fn every_feed_and_turn_is_bounded_without_ambient_os_capabilities() {
-        let config = CodeToolGroup::repl_config(true, DEFAULT_TIMEOUT_MS);
-        let limits = config.limits.expect("resource limits");
+    fn a_stream_keeps_its_head_on_a_character_boundary_and_counts_every_byte() {
+        let mut capture = Capture::default();
+        capture.push_line(&"x".repeat(STREAM_CAPTURE_BYTES - 2));
+        capture.push_line(WIDE);
+        assert!(capture.truncated);
+        assert_eq!(capture.text.len(), STREAM_CAPTURE_BYTES - 1);
+        assert_eq!(capture.bytes, (STREAM_CAPTURE_BYTES + WIDE.len()) as u64);
+    }
+
+    #[test_case("TypeError: x is not a function", "TypeError", "x is not a function" ; "named")]
+    #[test_case("boom", ERROR_NAME, "boom" ; "unnamed")]
+    #[test_case("not a name: boom", ERROR_NAME, "not a name: boom" ; "prose_before_a_colon")]
+    fn a_thrown_value_reads_as_name_and_message(thrown: &str, name: &str, message: &str) {
+        let exception = exception(thrown);
         assert_eq!(
-            limits.max_feed_duration,
-            Some(Duration::from_millis(DEFAULT_TIMEOUT_MS))
+            (exception.r#type.as_str(), exception.message.as_str()),
+            (name, message)
         );
-        assert_eq!(limits.max_turn_duration, limits.max_feed_duration);
-        assert_eq!(limits.max_memory, Some(MAX_MEMORY_BYTES));
-        assert_eq!(limits.max_recursion_depth, 1000);
-        assert_eq!(
-            config.os_policy,
-            OsPolicy {
-                datetime: DateTimeSource::CallHost,
-                timezone: SandboxTimeZone::utc(),
-                sleep: SleepMode::CallHost,
-                process_time: ProcessTime::Zero,
-                random_start: RandomStart::CallHost,
-            }
-        );
-        assert!(config.type_check);
-        assert!(config.type_check_stubs.is_none());
-    }
-
-    /// A pool failure never becomes an MCP fault, and never leaks worker internals. The hard-kill
-    /// paths cannot be provoked from Python on purpose — Monty preflights the allocations that would
-    /// reach them — so the classification we own is asserted directly.
-    fn failure_envelope(error: &PoolError) -> CodeOutput {
-        CodeToolGroup::failure(
-            true,
-            error,
-            DEFAULT_TIMEOUT_MS,
-            Duration::from_millis(1),
-            Surface::Isolated,
-            captured_empty(),
-        )
-    }
-
-    fn vanished() -> PoolError {
-        PoolError::Crashed {
-            status: None,
-            cause: CrashCause::Vanished {
-                context: "reading turn events".into(),
-            },
-        }
-    }
-
-    #[test]
-    fn a_crashed_worker_is_a_bounded_result_rather_than_a_fault() {
-        let output = failure_envelope(&vanished());
-        assert_eq!(output.outcome, Outcome::Unavailable);
-        let diagnostic = output.diagnostic.as_deref().expect("guidance");
-        assert!(diagnostic.contains("replaced"));
-        assert!(diagnostic.contains("Retry"));
-        assert_eq!(output.result, serde_json::Value::Null);
-    }
-
-    #[test]
-    fn failure_diagnostics_never_disclose_worker_internals() {
-        // `Spawn` is the variant that carries a resolved path in its message; it must not survive
-        // into anything the caller sees, in line with the redaction rule for operator configuration.
-        let output = failure_envelope(&PoolError::Spawn("/opt/secret/path/monty: denied".into()));
-        assert_eq!(output.outcome, Outcome::Unavailable);
-        let diagnostic = output.diagnostic.as_deref().expect("guidance");
-        assert!(!diagnostic.contains("/opt/secret/path"));
-        assert!(!diagnostic.contains("denied"));
-    }
-
-    #[test]
-    fn exhaustion_is_retryable_and_distinct_from_a_crash() {
-        let exhausted = failure_envelope(&PoolError::Exhausted);
-        let crashed = failure_envelope(&vanished());
-        assert_eq!(exhausted.outcome, Outcome::Unavailable);
-        assert_ne!(exhausted.diagnostic, crashed.diagnostic);
-        assert!(
-            exhausted
-                .diagnostic
-                .as_deref()
-                .expect("guidance")
-                .contains("busy")
-        );
-    }
-
-    #[cfg(feature = "bundled-worker")]
-    #[tokio::test]
-    async fn bundled_group_retains_the_extracted_worker() {
-        if !crate::bundled_worker_available() {
-            return;
-        }
-        let cache = tempfile::tempdir().expect("tempdir");
-        let group = CodeToolGroup::new(CodeConfiguration {
-            worker: WorkerSource::Bundled {
-                cache_root: cache.path(),
-            },
-            type_check: false,
-            pools: CodePools::All,
-        })
-        .await
-        .expect("bundled worker pool");
-        assert!(
-            group
-                ._worker_lease
-                .as_ref()
-                .is_some_and(|lease| lease.path().is_file())
-        );
-        group.shutdown().await;
     }
 }

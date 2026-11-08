@@ -1,0 +1,406 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use caudra_acp::{AcpHost, AcpParams};
+use caudra_agent::tools::ToolRegistry;
+use caudra_agent::worktree::Backend;
+use caudra_config::{Config, Feature, FeatureDisabled};
+use caudra_providers::{Model, Timeouts};
+use caudra_serve::{
+    AcpConnector, HostSessions, LinkPhase, LinkStore, LinkedControl, LinkedProcess, LiveNodePolicy,
+    NodeError, NodeParts, NodePolicy, Projects, Roots, StatusFeed,
+};
+use caudra_storage::{StateDir, paths};
+use caudra_ui::{
+    HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub, LinkedTabs, ModelsListed,
+    TabHandoff,
+};
+use color_eyre::Result;
+
+use crate::cmd::acp;
+use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
+
+const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
+const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
+
+pub(super) struct LinkState {
+    enabled: bool,
+    paused: bool,
+}
+
+impl Default for LinkState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paused: false,
+        }
+    }
+}
+
+impl LinkState {
+    pub(super) fn of(process: &LinkedProcess) -> Self {
+        let policy = process.policy().snapshot();
+        Self {
+            enabled: policy.enabled,
+            paused: policy.paused,
+        }
+    }
+}
+
+/// The ACP host every TUI embeds, and the links that serve it to hubs while
+/// linking is on.
+pub(super) struct Embedded {
+    pub(super) host: Arc<SharedHost>,
+    pub(super) models_listed: ModelsListed,
+    pub(super) process: Option<LinkedProcess>,
+    pub(super) tabs: Option<LinkedTabs>,
+}
+
+/// Builds the host, then links it when `[experimental] serve` is on and the
+/// link storage opens. Linking that fails leaves the host running unlinked.
+pub(super) fn start(
+    config: &Config,
+    model: &Model,
+    storage: &StateDir,
+    hubs: &[String],
+    state: &LinkState,
+    warnings: &mut Vec<String>,
+) -> Embedded {
+    let handoff = TabHandoff::default();
+    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let host = AcpHost::adopting(
+        host_params(config, model, storage),
+        storage.clone(),
+        Some(told_to(&status)),
+        Some(handoff.new_session()),
+    );
+    let models_listed: ModelsListed = Arc::new(host.models_listed());
+    let unlinked = |host| Embedded {
+        host: Arc::new(SharedHost::new(host)),
+        models_listed: Arc::clone(&models_listed),
+        process: None,
+        tabs: None,
+    };
+    if !config.agent.features.enabled(Feature::Serve) {
+        if !hubs.is_empty() {
+            warnings.push(FeatureDisabled(Feature::Serve).to_string());
+        }
+        return unlinked(host);
+    }
+    let (store, policy) = match open(config, storage, state) {
+        Ok(opened) => opened,
+        Err(error) => {
+            warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
+            return unlinked(host);
+        }
+    };
+    let changed = handoff.link_updates();
+    let tabs = handoff.attach(host.adopter());
+    let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).open_only());
+    let process = match connect(config, storage, hubs, &host, store, policy, status) {
+        Ok(process) => process,
+        Err(error) => {
+            warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
+            return Embedded {
+                host,
+                models_listed,
+                process: None,
+                tabs: None,
+            };
+        }
+    };
+    let control = process.control();
+    let mut watch = control.watch();
+    let tabs = tabs.with_controls(Arc::new(Controls(control)), async move {
+        while watch.changed().await && changed() {}
+    });
+    Embedded {
+        host,
+        models_listed,
+        process: Some(process),
+        tabs: Some(tabs),
+    }
+}
+
+fn host_params(config: &Config, model: &Model, storage: &StateDir) -> AcpParams {
+    AcpParams {
+        model: model.clone(),
+        timeouts: Timeouts {
+            connect: config.provider.connect_timeout,
+            stream: config.provider.stream_timeout,
+        },
+        thinking: config
+            .always_thinking
+            .clone()
+            .map(Into::into)
+            .unwrap_or_default(),
+        system_prompt_profile_override: None,
+        permission_mode: None,
+        model_policy: Arc::new(config.provider.model_policy.clone()),
+        runtime_resolver: Arc::new(|_, _| Err(NATIVE_ONLY.to_owned())),
+        accounts: acp::accounts(Some(&model.spec()), &config.provider, storage),
+        stored_tools: Arc::clone(ToolRegistry::global_arc()),
+    }
+}
+
+fn open(
+    config: &Config,
+    storage: &StateDir,
+    state: &LinkState,
+) -> Result<(LinkStore, LiveNodePolicy)> {
+    let store = LinkStore::open(storage.persistent_path()).map_err(NodeError::from)?;
+    let policy = LiveNodePolicy::new(NodePolicy {
+        allow_new_sessions: config.link.allow_new_sessions.unwrap_or(false),
+        roots: Arc::new(Roots::new(&roots_or_launch_directory(
+            &config.link.roots,
+            &std::env::current_dir()?,
+        ))?),
+        max_permission_mode: config.link.max_permission_mode.clone(),
+        services: config.link.services.clone(),
+    });
+    policy.set_enabled(state.enabled)?;
+    policy.set_paused(state.paused)?;
+    Ok((store, policy))
+}
+
+fn connect(
+    config: &Config,
+    storage: &StateDir,
+    hubs: &[String],
+    host: &Arc<SharedHost>,
+    store: LinkStore,
+    policy: LiveNodePolicy,
+    status: StatusFeed,
+) -> Result<LinkedProcess> {
+    let projects = Projects::new(
+        storage.clone(),
+        Backend::select(&config.worktrees, None),
+        Arc::clone(host) as Arc<dyn HostSessions>,
+    )
+    .browsing(
+        config.agent.browser.executable.clone(),
+        paths::cache_dir()?,
+        config.agent.browser.allow_unsandboxed,
+    );
+    Ok(LinkedProcess::tui(
+        store,
+        NodeParts {
+            state_dir: storage.clone(),
+            acp: Arc::clone(host) as Arc<dyn AcpConnector>,
+            projects,
+            status,
+            policy,
+            hubs: if hubs.is_empty() {
+                config.link.hubs.clone()
+            } else {
+                hubs.to_vec()
+            },
+            auto_local: config.link.auto_local,
+            label: None,
+        },
+    )?)
+}
+
+struct Controls(LinkedControl);
+
+impl LinkControl for Controls {
+    fn status(&self) -> LinkStatus {
+        let status = self.0.status();
+        let snapshot = self.0.policy();
+        let policy = &snapshot.policy;
+        let condition = if !status.enabled {
+            LinkCondition::Off
+        } else if status.paused {
+            LinkCondition::Paused
+        } else if status
+            .hubs
+            .iter()
+            .any(|hub| hub.phase == LinkPhase::Connected)
+        {
+            LinkCondition::Connected
+        } else {
+            LinkCondition::Offline
+        };
+        let hubs = status
+            .hubs
+            .into_iter()
+            .map(|hub| LinkedHub {
+                label: hub.label,
+                phase: match hub.phase {
+                    LinkPhase::Connecting => HubPhase::Connecting,
+                    LinkPhase::Connected => HubPhase::Connected,
+                    LinkPhase::Disabled => HubPhase::Off,
+                    LinkPhase::Revoked => HubPhase::Revoked,
+                    LinkPhase::Removed => HubPhase::Removed,
+                    LinkPhase::Failed(error) => HubPhase::Failed(error),
+                },
+                clients: hub.clients,
+            })
+            .collect();
+        LinkStatus {
+            condition,
+            hubs,
+            roots: policy.roots.paths().into_owned(),
+            services: policy
+                .services
+                .iter()
+                .map(|service| service.name().to_owned())
+                .collect(),
+            permission_cap: serde_json::to_value(&policy.max_permission_mode)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            allow_new_sessions: policy.allow_new_sessions,
+            private: false,
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.0
+            .set_enabled(enabled)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.0.set_paused(paused).map_err(|error| error.to_string())
+    }
+
+    fn list(&self) -> Result<String, String> {
+        self.0.list().map_err(|error| error.to_string())
+    }
+
+    fn pair(&self, invitation: &str) -> Result<String, String> {
+        self.0
+            .pair(invitation)
+            .map(|label| {
+                format!("Paired with {label}. This TUI keeps its selected hubs and policy.")
+            })
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// A TUI's hubs start sessions in `[link] roots`, else in the directory it
+/// was launched in, whichever directory its tabs or `/cd` move to later.
+fn roots_or_launch_directory(configured: &[PathBuf], launch: &Path) -> Vec<PathBuf> {
+    if configured.is_empty() {
+        vec![launch.to_path_buf()]
+    } else {
+        configured.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use caudra_config::{Feature, FeatureDisabled, FeatureFlags, RawConfig};
+    use caudra_serve::HostSessions;
+    #[cfg(unix)]
+    use caudra_serve::{LinkStore, NodeError};
+    use caudra_storage::StateDir;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    #[cfg(unix)]
+    use super::{Embedded, LINKING_UNAVAILABLE};
+    use super::{LinkState, roots_or_launch_directory, start};
+    use crate::cmd::tui::login_placeholder_model;
+
+    const HUB: &str = "home";
+    const UNLINKED: &str = "serve is off, so the TUI links to no hub";
+    const HOST_ANSWERS: &str = "the embedded host runs, with nothing open";
+    const LAUNCH: &str = "/work/launch";
+    const FIRST: &str = "/work/first";
+    const SECOND: &str = "/work/second";
+    #[cfg(unix)]
+    const GROUP_WRITABLE_MODE: u32 = 0o770;
+    #[cfg(unix)]
+    const MODE_MASK: u32 = 0o777;
+
+    #[cfg(unix)]
+    #[test_case(true; "one_warning_when_enabled")]
+    #[test_case(false; "no_storage_access_when_disabled")]
+    fn a_storage_refusal_leaves_the_tui_running_without_linking(enabled: bool) {
+        let temp = TempDir::new().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(GROUP_WRITABLE_MODE)).unwrap();
+        let storage = StateDir::from_path(temp.path().to_owned());
+        let mut config = RawConfig::default().into_config(false).unwrap();
+        config.agent.features = if enabled {
+            FeatureFlags::NONE.with(Feature::Serve)
+        } else {
+            FeatureFlags::NONE
+        };
+        let refused = NodeError::from(LinkStore::open(storage.persistent_path()).err().unwrap());
+        assert!(matches!(refused, NodeError::Storage(_)));
+        let mut warnings = Vec::new();
+
+        let Embedded { process, tabs, .. } = start(
+            &config,
+            &login_placeholder_model().unwrap(),
+            &storage,
+            &[],
+            &super::LinkState::default(),
+            &mut warnings,
+        );
+
+        assert!(process.is_none());
+        assert!(tabs.is_none());
+        assert_eq!(
+            warnings,
+            if enabled {
+                vec![format!("{LINKING_UNAVAILABLE}: {refused}")]
+            } else {
+                Vec::new()
+            }
+        );
+        assert_eq!(
+            fs::metadata(temp.path()).unwrap().permissions().mode() & MODE_MASK,
+            GROUP_WRITABLE_MODE
+        );
+    }
+
+    #[test_case(&[], &[LAUNCH] ; "unset_roots_are_the_launch_directory")]
+    #[test_case(&[FIRST, SECOND], &[FIRST, SECOND] ; "configured_roots_stay_as_configured")]
+    fn a_tui_shares_its_configured_roots_or_its_launch_directory(
+        configured: &[&str],
+        shared: &[&str],
+    ) {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+
+        assert_eq!(
+            roots_or_launch_directory(&paths(configured), Path::new(LAUNCH)),
+            paths(shared)
+        );
+    }
+
+    #[test]
+    fn the_host_runs_unlinked_while_serve_is_off() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_owned());
+        let mut config = RawConfig::default().into_config(false).unwrap();
+        config.agent.features = FeatureFlags::NONE;
+        let mut warnings = Vec::new();
+
+        let embedded = start(
+            &config,
+            &login_placeholder_model().unwrap(),
+            &storage,
+            &[HUB.to_owned()],
+            &LinkState::default(),
+            &mut warnings,
+        );
+
+        assert!(embedded.process.is_none(), "{UNLINKED}");
+        assert!(embedded.tabs.is_none(), "{UNLINKED}");
+        assert_eq!(warnings, [FeatureDisabled(Feature::Serve).to_string()]);
+        assert_eq!(
+            embedded.host.open_sessions().map(|open| open.len()),
+            Some(0),
+            "{HOST_ANSWERS}"
+        );
+    }
+}

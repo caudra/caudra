@@ -1,0 +1,11 @@
+=== before
+def connect():
+    return Client(host=DEFAULT_HOST,[_ _]port=DEFAULT_PORT,[_ _]timeout=30,[_ _]verify=True)
+=== after
+def connect():
+    return Client(
+[_        _]host=DEFAULT_HOST,
+[_        _]port=DEFAULT_PORT,
+[_        _]timeout=30,
+[_        _]verify=True{+,+}
+[_    _])

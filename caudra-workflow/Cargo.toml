@@ -1,6 +1,6 @@
 [package]
 name = "caudra-workflow"
-description = "Durable, runtime-neutral workflow scripting engine that orchestrates agents through a small host ABI."
+description = "Durable TypeScript workflow engine that orchestrates agents through a small host API."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -8,16 +8,13 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[features]
-default = ["rhai"]
-rhai = ["dep:rhai", "caudra-script/rhai"]
-
 [dependencies]
-caudra-script = { workspace = true }
-rhai = { workspace = true, optional = true }
+async-lock = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+smol = { workspace = true }
 thiserror = { workspace = true }
+workcell-js-runtime = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]

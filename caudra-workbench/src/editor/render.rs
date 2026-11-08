@@ -21,6 +21,8 @@ const BLANK: char = ' ';
 /// Where a wrapped row is allowed to end. A non-breaking space is deliberately
 /// absent: it is written precisely to stop a break happening there.
 const BREAK_AFTER: [char; 2] = [' ', '\t'];
+/// The least room a note keeps between itself and the end of the text.
+const NOTE_GAP: usize = 2;
 
 /// One terminal column. `ch` is `None` for the trailing half of a wide glyph,
 /// which the glyph itself already covers and so prints nothing of its own.
@@ -44,12 +46,17 @@ pub struct Row<'a> {
     /// A range may reach one past the end of the line to show a cursor or a
     /// selection that swallowed the newline.
     pub overlays: &'a [(Range<usize>, Style)],
+    /// Text drawn against the window's right edge, past the end of the line,
+    /// such as where a moved line's other end sits. Left out of a window the
+    /// text leaves no room in.
+    pub note: Option<(&'a str, Style)>,
 }
 
 impl Row<'_> {
     pub fn paint(&self, h_scroll: usize, width: usize) -> Line<'static> {
         let end = h_scroll + width;
-        let columns = expand(&self.cells(end));
+        let mut columns = expand(&self.cells(end));
+        self.place_note(&mut columns, h_scroll, end);
 
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut text = String::new();
@@ -68,6 +75,30 @@ impl Row<'_> {
             spans.push(Span::styled(text, style));
         }
         Line::from(spans)
+    }
+
+    fn place_note(&self, columns: &mut Vec<Column>, h_scroll: usize, end: usize) {
+        let Some((note, style)) = self.note else {
+            return;
+        };
+        let text_end = display_column(self.text, self.text.chars().count());
+        let Some(start) = end
+            .checked_sub(note.chars().count())
+            .filter(|start| *start >= h_scroll && *start >= text_end + NOTE_GAP)
+        else {
+            return;
+        };
+        let blank = Column {
+            ch: Some(BLANK),
+            style: self.fill.unwrap_or(self.base),
+        };
+        columns.resize(end.max(columns.len()), blank);
+        for (column, ch) in columns[start..].iter_mut().zip(note.chars()) {
+            *column = Column {
+                ch: Some(ch),
+                style,
+            };
+        }
     }
 
     /// The line as one style per character, overlays applied, padded with
@@ -252,6 +283,7 @@ mod tests {
             base: Style::default(),
             fill: None,
             overlays: &[],
+            note: None,
         }
     }
 
@@ -289,6 +321,21 @@ mod tests {
             Some(Some(Color::Green)),
             "{FILL_STYLE}: {painted:?}"
         );
+    }
+
+    const NOTE_PLACED: &str = "a note sits at the window's edge only where the text leaves room";
+
+    #[test_case("ab", 8, "ab  note" ; "room for the note")]
+    #[test_case("abc", 8, "abc     " ; "too close to the text")]
+    #[test_case("ab", 3, "ab " ; "a window narrower than the note")]
+    fn a_note_sits_at_the_edge_when_it_fits(text: &str, width: usize, expected: &str) {
+        let row = Row {
+            fill: Some(Style::default()),
+            note: Some(("note", Style::default())),
+            ..plain(text)
+        };
+
+        assert_eq!(painted(&row, 0, width), expected, "{NOTE_PLACED}");
     }
 
     /// The diff paints emphasis first so a find match still shows through it.
@@ -391,6 +438,7 @@ mod tests {
             base: Style::default().fg(Color::White),
             fill: None,
             overlays: &[(1..2, selection)],
+            note: None,
         };
 
         let line = row.paint(0, 3);
@@ -419,6 +467,7 @@ mod tests {
             base: Style::default(),
             fill: None,
             overlays: &[(2..3, Style::default().bg(Color::Blue))],
+            note: None,
         };
 
         assert_eq!(painted(&row, 0, 8), "ab ", "{WRONG_TEXT}");
@@ -449,6 +498,7 @@ mod tests {
             base: Style::default(),
             fill: None,
             overlays: &[],
+            note: None,
         };
 
         let line = row.paint(0, 8);
@@ -483,6 +533,7 @@ mod tests {
             base: Style::default(),
             fill: None,
             overlays: &[],
+            note: None,
         };
 
         assert_eq!(painted(&row, 0, 8), "abc", "{WRONG_TEXT}");

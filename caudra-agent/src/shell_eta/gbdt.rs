@@ -8,9 +8,9 @@ use std::panic::resume_unwind;
 use std::thread::{self, ScopedJoinHandle};
 
 const MAX_BINS: usize = 255;
-const ROUNDS: usize = 150;
-const LEAVES: usize = 31;
-const LEARNING_RATE: f64 = 0.1;
+const ROUNDS: usize = 300;
+const LEAVES: usize = 63;
+const LEARNING_RATE: f64 = 0.05;
 const MIN_LEAF: usize = 20;
 /// Keeps a split from isolating rows the classifier is already sure of.
 const MIN_HESSIAN: f64 = 1e-3;

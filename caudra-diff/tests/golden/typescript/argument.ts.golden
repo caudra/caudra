@@ -1,0 +1,16 @@
+=== before
+import { count, sum } from "./math";
+
+export function describe(numbers: number[]): string {
+  const total = [-sum-](numbers);
+  const label = numbers.length === 1 ? "item" : "items";
+  return `${total} ${label}`;
+}
+=== after
+import { count, sum } from "./math";
+
+export function describe(numbers: number[]): string {
+  const total = {+count+}(numbers);
+  const label = numbers.length === 1 ? "item" : "items";
+  return `${total} ${label}`;
+}

@@ -1,0 +1,5 @@
+=== before
+export const first = () => 1;
+=== after
+export const first = () => 1;
+{+export const second = () => 2;+}

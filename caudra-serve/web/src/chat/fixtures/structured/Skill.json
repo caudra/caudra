@@ -1,0 +1,8 @@
+{
+  "output": {
+    "Skill": {
+      "location": "builtin:test",
+      "body": "Read the result."
+    }
+  }
+}

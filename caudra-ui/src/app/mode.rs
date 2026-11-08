@@ -6,6 +6,8 @@ use crate::components::Status;
 use crate::components::status_bar::ModeLabel;
 use crate::theme;
 use caudra_agent::mentions;
+pub(super) use caudra_agent::session_fork::PLAN_COPY_FAILED;
+use caudra_agent::session_fork::PLAN_STORE_UNAVAILABLE;
 use caudra_agent::tools::native::plan::{PlanTarget, PlanWriteResult};
 use caudra_agent::{AgentInput, AgentMode, CommitRef, Mention, commits};
 use caudra_providers::ModelPurpose;
@@ -31,8 +33,6 @@ const TO_BUILD_LABEL: &str = "[PLAN\u{2192}BUILD]";
 const TO_BUILD_SHORT_LABEL: &str = "[P\u{2192}B]";
 const PLAN_NOT_ACTIVE: &str = "The ready plan is not the executing plan";
 const PLAN_EMPTY: &str = "The plan has not been written yet";
-const PLAN_STORE_UNAVAILABLE: &str = "The plan document store is unavailable";
-pub(super) const PLAN_COPY_FAILED: &str = "Could not copy the plan to the new session";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -342,28 +342,49 @@ impl App {
     }
 
     pub(crate) fn enter_plan(&mut self) {
+        if let Err(error) = self.try_enter_plan() {
+            self.flash(error);
+        }
+    }
+
+    fn try_enter_plan(&mut self) -> Result<(), String> {
         if let (Some(store), Some(workspace)) = (&self.local_documents, &self.workspace_session) {
-            if let Err(error) = self.state.plan.allocate_remote(
+            self.state.plan.allocate_remote(
                 store,
                 workspace,
                 &self.state.session.id.to_string(),
-            ) {
-                self.flash(error);
-                return;
-            }
+            )?;
         } else {
             let cwd = PathBuf::from(&self.state.session.cwd);
             self.state.plan.allocate_path(&self.storage, &cwd);
         }
         self.state.mode = Mode::Plan;
+        Ok(())
     }
 
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
-        match self.state.mode {
-            Mode::Build => self.enter_plan(),
-            Mode::Plan => self.state.mode = Mode::Build,
+        let mode = match self.state.mode {
+            Mode::Build => Mode::Plan,
+            Mode::Plan => Mode::Build,
         };
-        self.remembered_model()
+        match self.select_mode(mode) {
+            Ok(model) => model.map(super::Action::ChangeModel).into_iter().collect(),
+            Err(error) => {
+                self.flash(error);
+                Vec::new()
+            }
+        }
+    }
+
+    pub(crate) fn select_mode(&mut self, mode: Mode) -> Result<Option<String>, String> {
+        if self.state.mode == mode {
+            return Ok(None);
+        }
+        match mode {
+            Mode::Build => self.state.mode = Mode::Build,
+            Mode::Plan => self.try_enter_plan()?,
+        }
+        Ok(self.remembered_model())
     }
 
     /// Asks for the model the new mode was last used with, so plan and build
@@ -373,18 +394,16 @@ impl App {
     /// what a plan run uses, whatever the selection says, so moving the
     /// selection here would only make the status bar name a model the run
     /// ignores.
-    fn remembered_model(&self) -> Vec<super::Action> {
+    fn remembered_model(&self) -> Option<String> {
         if model_registry::binding(ModelPurpose::Plan).is_some() {
-            return vec![];
+            return None;
         }
-        caudra_storage::model::read_model(&self.storage, self.state.mode.into())
+        self.prefs
+            .remembered_model(self.state.mode.into())
             .filter(|spec| *spec != self.state.model.spec() && self.model_policy.allows(spec))
-            .map(super::Action::ChangeModel)
-            .into_iter()
-            .collect()
     }
 
-    pub(super) fn agent_mode(&self) -> AgentMode {
+    pub(crate) fn agent_mode(&self) -> AgentMode {
         self.agent_mode_for(self.state.mode)
     }
 
@@ -454,6 +473,7 @@ impl App {
             mode: self.agent_mode(),
             plan: self.state.plan.target(),
             images: msg.images.clone(),
+            documents: Vec::new(),
             mentions: msg.mentions.clone(),
             commits: msg.commits.clone(),
             preamble: Vec::new(),
@@ -461,6 +481,7 @@ impl App {
             fast: self.state.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
@@ -470,6 +491,7 @@ impl App {
             mode: self.execution_agent_mode(),
             plan: self.state.plan.target(),
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),
@@ -477,6 +499,7 @@ impl App {
             fast: self.state.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
@@ -550,6 +573,8 @@ mod tests {
     use std::sync::Arc;
 
     use arc_swap::ArcSwap;
+    use caudra_agent::session::control::EMPTY_PROMPT_ERR;
+    use caudra_agent::session::goal as goal_admission;
     use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use caudra_agent::{AgentEvent, PromptAdmission, ToolDoneEvent};
     use caudra_automation::event::StartedBy;
@@ -571,7 +596,7 @@ mod tests {
     };
     use crate::agent::ModelSlot;
     use crate::agent::shared_queue::{self, QueueItem, QueuedMessage};
-    use crate::app::queue::{EMPTY_PROMPT_ERR, SubmitOutcome};
+    use crate::app::queue::SubmitOutcome;
     use crate::app::tests::{agent_msg, test_app};
     use crate::components::mode_submission::{ModeSubmissionAction, ModeSubmissionChoice};
     use crate::components::{Action, Status};
@@ -968,17 +993,9 @@ mod tests {
         assert_eq!(selection.is_some(), pending);
     }
 
-    #[test_case(Mode::Build, false, false; "mailbox_applied_build")]
-    #[test_case(Mode::Plan, false, false; "mailbox_applied_plan")]
-    #[test_case(Mode::Build, true, false; "mailbox_actual_build")]
-    #[test_case(Mode::Plan, true, false; "mailbox_actual_plan")]
-    #[test_case(Mode::Build, false, true; "goal_applied_build")]
-    #[test_case(Mode::Plan, false, true; "goal_applied_plan")]
-    #[test_case(Mode::Build, true, true; "goal_actual_build")]
-    #[test_case(Mode::Plan, true, true; "goal_actual_plan")]
-    fn automatic_continuations_keep_the_execution_mode(mode: Mode, shared: bool, goal: bool) {
+    /// A mode toggled but not yet in force.
+    fn toggled_in(mode: Mode, shared: bool) -> App {
         let mut app = app_in_mode(mode);
-        let expected = app.execution_agent_mode();
         app.toggle_mode();
         if shared {
             app.state.applied_mode = app.state.mode;
@@ -986,17 +1003,22 @@ mod tests {
             app.execution_mode = None;
         }
         app.status = Status::Idle;
+        app
+    }
+
+    #[test_case(Mode::Build, false; "applied_build")]
+    #[test_case(Mode::Plan, false; "applied_plan")]
+    #[test_case(Mode::Build, true; "actual_build")]
+    #[test_case(Mode::Plan, true; "actual_plan")]
+    fn automatic_continuations_keep_the_execution_mode(mode: Mode, shared: bool) {
+        let expected = app_in_mode(mode).execution_agent_mode();
+        let mut app = toggled_in(mode, shared);
         assert_eq!(app.continuation_input().mode, expected);
 
-        let actions = if goal {
-            app.state.goal.set(GOAL).unwrap();
-            app.start_goal_checkin()
-        } else {
-            app.start_mailbox_run(
-                vec![Message::synthetic(MAILBOX_RESULT.into())],
-                StartedBy::Mailbox,
-            )
-        };
+        let actions = app.start_mailbox_run(
+            vec![Message::synthetic(MAILBOX_RESULT.into())],
+            StartedBy::Mailbox,
+        );
 
         let [Action::SendMessage(input)] = actions.as_slice() else {
             panic!("{EXPECTED_SEND}");
@@ -1006,9 +1028,27 @@ mod tests {
         assert!(input.preamble.iter().any(|message| {
             message
                 .first_text_content()
-                .is_some_and(|text| text.contains(if goal { GOAL } else { MAILBOX_RESULT }))
+                .is_some_and(|text| text.contains(MAILBOX_RESULT))
         }));
         assert!(!app.mode_submission.is_open());
+    }
+
+    /// The session drafts a goal's runs in the mode the tab names for them: a check-in keeps the
+    /// mode in force, and a kickoff takes the one selected, as the prompt it stands for does.
+    #[test_case(Mode::Build, false, false; "checkin_applied_build")]
+    #[test_case(Mode::Plan, false, false; "checkin_applied_plan")]
+    #[test_case(Mode::Build, true, false; "checkin_actual_build")]
+    #[test_case(Mode::Plan, true, false; "checkin_actual_plan")]
+    #[test_case(Mode::Build, true, true; "kickoff_from_build")]
+    #[test_case(Mode::Plan, true, true; "kickoff_from_plan")]
+    fn a_goal_run_drafts_in_the_mode_it_stands_for(mode: Mode, shared: bool, kickoff: bool) {
+        let in_force = app_in_mode(mode).execution_agent_mode();
+        let app = toggled_in(mode, shared);
+        goal_admission::admit(&app.state.goal, None, GOAL, kickoff).unwrap();
+
+        let expected = if kickoff { app.agent_mode() } else { in_force };
+        assert_ne!(app.agent_mode(), app.execution_agent_mode());
+        assert_eq!(app.goal_run_mode(), expected);
     }
 
     /// Composed and automatic runs alike name the session's plan, so a Build
@@ -1078,10 +1118,10 @@ mod tests {
     #[test_case(Mode::Plan, false; "plan_results_still_processing")]
     fn processing_results_count_as_conflicting_build_work(execution: Mode, conflict: bool) {
         let mut app = app_in_mode(execution);
-        let (sender, receiver) = shared_queue::queue();
-        app.queue.set_shared(sender);
+        let (shared, receiver) = shared_queue::queue();
+        app.queue.set_shared(shared);
         assert!(app.queue_and_notify(queued_message(NEXT_PROMPT)));
-        assert_eq!(receiver.claim_idle(RUN_ID).len(), 1);
+        assert_eq!(receiver.claim_idle(app.queue.generation()).len(), 1);
         assert!(app.queue.is_processing());
         app.status = Status::Idle;
         app.state.mode = Mode::Plan;
@@ -1168,10 +1208,10 @@ mod tests {
     #[test_case(false; "startup_not_claimed")]
     fn stop_replaces_work_without_dropping_the_next_queue(active: bool) {
         let mut app = app_in_mode(Mode::Build);
-        let (sender, receiver) = shared_queue::queue();
-        app.queue.set_shared(sender);
+        let (shared, receiver) = shared_queue::queue();
+        app.queue.set_shared(shared);
         if active {
-            receiver.set_active_run(RUN_ID);
+            receiver.set_active_run(app.queue.generation());
         }
         assert!(app.queue_and_notify(queued_message(NEXT_PROMPT)));
         let next_id = app.queue.panel_entries()[0].id;
@@ -1309,10 +1349,10 @@ mod tests {
     #[test_case(false; "startup_not_claimed")]
     fn stopping_work_for_a_goal_cancels_the_run_and_queues_nothing(active: bool) {
         let mut app = app_in_mode(Mode::Build);
-        let (sender, receiver) = shared_queue::queue();
-        app.queue.set_shared(sender);
+        let (shared, receiver) = shared_queue::queue();
+        app.queue.set_shared(shared);
         if active {
-            receiver.set_active_run(RUN_ID);
+            receiver.set_active_run(app.queue.generation());
         }
         app.toggle_mode();
         app.submit_goal(PROPOSED_GOAL);

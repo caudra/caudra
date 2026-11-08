@@ -1,9 +1,9 @@
 ---
 title: "Automations"
-description: "Rhai scripts that react to session events and schedules (experimental)."
+description: "TypeScript scripts that react to session events and schedules (experimental)."
 ---
 
-An automation is a short Rhai script that reacts to events in one session. Its header names the triggers it waits for, such as the session going idle, a goal finishing, or a schedule coming due. When one fires, the body runs once with the event in scope, and that run is a firing. The body decides with plain `if` statements whether to act. It acts through a few host functions: it can queue a message for the model, set a goal, notify you, call an HTTP endpoint, message other sessions, or start a workflow.
+An automation is a short TypeScript script that reacts to events in one session. Its header names the triggers it waits for, such as the session going idle, a goal finishing, or a schedule coming due. When one fires, the body runs once with the event in scope, and that run is a firing. The body decides with plain `if` statements whether to act. It acts through a few host functions: it can queue a message for the model, set a goal, notify you, call an HTTP endpoint, message other sessions, or start a workflow.
 
 Use one when a session should keep working while nobody types, act on a schedule, guard its own spending, or answer other sessions. For a single objective, a [completion goal](/docs/commands/#completion-goals) is enough. For one multi-agent plan that runs to a result, write a [workflow](/docs/workflows/). An automation can also start a workflow and act on its result.
 
@@ -53,18 +53,18 @@ Args are saved with the session. Resuming it arms each automation again with its
 
 | Scope | Location | Trust |
 |-------|----------|-------|
-| Session | `<state>/sessions/<id>/automations/<name>.rhai` | trusted by location, visible only to this session |
-| Project | `<project root>/.caudra/automations/<name>.rhai` | per exact SHA-256 digest |
-| User | `~/.config/caudra/automations/<name>.rhai` | trusted as written |
+| Session | `<state>/sessions/<id>/automations/<name>.ts` | trusted by location, visible only to this session |
+| Project | `<project root>/.caudra/automations/<name>.ts` | per exact SHA-256 digest |
+| User | `~/.config/caudra/automations/<name>.ts` | trusted as written |
 | Bundled | shipped inside Caudra by a feature you turned on, such as [pstack](/docs/skills/#pstack) | trusted as shipped |
 
 Debug builds use `~/.config/caudra-debug/automations/` instead, following the platform directory rule in [Configuration](/docs/configuration/#directory-layout). A session on a remote workspace or a sandbox loads user and bundled scripts only, because its project lives on another machine.
 
 `automation.list()` reports the resolved `session_dir`, `project_dir`, and `user_dir`. Use these paths rather than guessing. A session script survives closing and reopening that session, and deleting the session removes it. When tools run remotely, `session_dir` is absent. The agent must report that session scripts are unavailable rather than write the script into another scope.
 
-The file name without `.rhai` must equal `meta.name`. A script is a regular UTF-8 file of at most 64 KiB, and a symlink is refused. A file that breaks a rule stays in the list as invalid, with the reason. Caudra reads the directories again whenever it lists the catalog, arms a script, or starts a session, so a fixed file shows up without a restart. When scopes hold the same name, session wins over project, then user, then bundled. The winner lists the scopes it hides, so a file of a bundled script's name replaces it.
+A script ends in `.ts` or `.js`, and its name without the extension must equal `meta.name`. It is a regular UTF-8 file of at most 64 KiB, and a symlink is refused. Caudra no longer runs `.rhai` files: the list shows one as invalid with a link to this page, so rewrite it as `<name>.ts`. A file that breaks a rule stays in the list as invalid, with the reason. Caudra reads the directories again whenever it lists the catalog, arms a script, or starts a session, so a fixed file shows up without a restart. When scopes hold the same name, session wins over project, then user, then bundled. The winner lists the scopes it hides, so a file of a bundled script's name replaces it.
 
-A bundled script has no file. Its path in the inspector reads `builtin:<provider>/<name>.rhai`, and `o` has nothing to open. It appears while its feature is on and goes when the feature is turned off. A bundled script that is armed when its feature goes off keeps running until the session restarts, and the resumed session disarms it and keeps its args, as it does for a deleted file. Bundled scripts cannot use `arm: "always"`.
+A bundled script has no file. Its path in the inspector reads `builtin:<provider>/<name>.ts`, and `o` has nothing to open. It appears while its feature is on and goes when the feature is turned off. A bundled script that is armed when its feature goes off keeps running until the session restarts, and the resumed session disarms it and keeps its args, as it does for a deleted file. Bundled scripts cannot use `arm: "always"`.
 
 A project script arms only after its digest is trusted. Select it in `/automations` and press `t`, which shows the digest you approve. Approving the agent's `automation.arm` request also trusts the exact digest shown in its permission prompt. The digest is SHA-256 over the exact bytes together with the automation language and host ABI versions, so changing one byte makes the script untrusted again. A script cannot grant trust or arm another script.
 
@@ -72,32 +72,34 @@ A project script arms only after its digest is trusted. Select it in `/automatio
 
 A script is a header and a body:
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "run-the-tests",
     description: "Ask for a test run when the final response does not mention the test command",
-    triggers: [#{ kind: "idle" }],
-    limits: #{ max_per_hour: 4 },
-    args: #{
-        command: #{ type: "string", default_value: "make test", description: "The test command" },
+    triggers: [{ kind: "idle" }],
+    limits: { max_per_hour: 4 },
+    args: {
+        command: { type: "string", default_value: "make test", description: "The test command" },
     },
 };
-if event.started_by.kind == "user" { state.asked = 0; }
-if event.outcome != "completed" { skip("the turn ended " + event.outcome); }
-if event.last_response.contains(args.command) { skip("the response mentions " + args.command); }
-let asked = state.asked ?? 0;
-if asked >= 2 { skip("asked twice since the last turn a person started"); }
+if (event.started_by.kind === "user") state.asked = 0;
+if (event.outcome !== "completed") skip(`the turn ended ${event.outcome}`);
+if (event.last_response.contains(args.command)) skip(`the response mentions ${args.command}`);
+const asked: number = state.asked ?? 0;
+if (asked >= 2) skip("asked twice since the last turn a person started");
 state.asked = asked + 1;
-message("Run " + args.command + " and fix any failures before you finish.");
+await message(`Run ${args.command} and fix any failures before you finish.`);
 ```
 
-The header is the first statement, `let meta = #{ … };`. Caudra reads it without running the script, so it holds only literals. It names and describes the script, lists one to eight triggers, and declares the limits, the args, and what the body may reach: `network` origins and `secrets` for `http()`, `messaging` targets, and `workflows`. A call outside those declarations stops the firing.
+The header is the first statement, `export const meta = { … };`. Caudra reads it without running the script, so it holds only literals. It names and describes the script, lists one to eight triggers, and declares the limits, the args, and what the body may reach: `network` origins and `secrets` for `http()`, `messaging` targets, and `workflows`. A call outside those declarations stops the firing.
 
-The body is ordinary Rhai that runs top to bottom once per firing, with `event`, `state`, `args`, and `meta` in scope. Conditions are plain `if` statements. `skip(reason)` ends a firing without acting and records why, and `return` ends it early. Actions are calls to host functions.
+The body runs top to bottom once per firing as the body of an async function, with `event`, `state`, `args`, and `meta` in scope. Conditions are plain `if` statements. `skip(reason)` ends a firing without acting and records why, and `return` ends it early. Actions are calls to host functions, and each returns a promise to `await`.
 
-The agent can write one for you. The builtin `caudra-automation-dev` [skill](/docs/skills/#the-builtins) holds the full reference, from every header key, event field, and host function to the parts of Rhai that trip people up. The agent writes the file, validates it with `automation.validate()` in a [`code`](/docs/code/#tools-reached-from-code) snippet, and arms it with `automation.arm(name, args)`.
+Caudra type-checks the script against its own declarations when it validates or arms it, and a type error refuses the script with its line and column. `args` is typed from the header's args, and `event` from its triggers, so checking `event.trigger` narrows the event to that trigger's fields. A `.js` file is checked the same way, with no annotations needed.
 
-For an ad-hoc reminder, a follow-up after a goal, or a check while waiting, the agent uses session scope. A todo fits work in the current turn, and a goal fits one objective to pursue until it is met. The agent checks the catalog for a free name, writes into `session_dir`, validates, then asks to arm. If you deny arming, it reports that the script remains disarmed without retrying or writing elsewhere. A one-shot calls `done(reason)` after acting, as the [follow-up pattern](#follow-up) shows.
+The agent can write one for you. The builtin `caudra-automation-dev` [skill](/docs/skills/#the-builtins) holds the full reference, from every header key, event field, and host function to the parts of TypeScript that trip people up. The agent writes the file, validates it with `automation.validate()` in a [`code`](/docs/code/#tools-reached-from-code) snippet, and arms it with `automation.arm(name, { args })`.
+
+For an ad-hoc reminder, a follow-up after a goal, or a check while waiting, the agent uses session scope. A todo fits work in the current turn, and a goal fits one objective to pursue until it is met. The agent checks the catalog for a free name, writes into `session_dir`, validates, then asks to arm. If you deny arming, it reports that the script remains disarmed without retrying or writing elsewhere. A one-shot calls `done(reason)` last, after acting, as the [follow-up pattern](#follow-up) shows.
 
 Arming through the agent asks for permission unless a rule, YOLO, or autopilot approves. Disarming and deleting ask too, except for session scripts, which need no prompt by default. Your deny or ask rules still take precedence. The prompt shows the action, name, scope, path, digest, triggers, args, and network, secrets, messaging and workflow capabilities. An untrusted project script also shows `trusts digest`, so approval grants trust to those exact bytes. A script changed during approval is refused. Plan mode refuses these changes. `automation.list`, `.validate` and `.history` never prompt.
 
@@ -130,17 +132,17 @@ Arming through the agent asks for permission unless a rule, YOLO, or autopilot a
 | `release(reason)` | Ends the firing and hands a consumed message back to the model |
 | `start_workflow(name, args)` | Starts a workflow run, as [Workflows](#workflows) describes |
 | `pause_automations(reason)` | Sets the session's pause latch, as Esc Esc does |
-| `done(reason)` | Disarms only the calling automation when the firing completes, without dropping its queued messages |
+| `done(reason)` | Ends the firing and disarms only the calling automation once the firing commits, without dropping its queued messages |
 | `skip(reason)` | Ends the firing without acting and records why |
-| `log(text)` | Adds a line to the firing's trace |
+| `log(...parts)` | Adds a line to the firing's trace |
 | `now()` | Returns the time in the script's time zone |
 | `git_compare(base)` | Compares HEAD with a local branch without an action or model turn |
 
 Messages wait in an outbox until the session can take them, and the model receives each one under a header that names the automation. `http()` sends each request once, without retries, and every status comes back as an answer. The script names environment variables for its secrets and never sees their values, and the history keeps only the names. Caudra reads those variables from its own environment and the global `.env` file. A project `.env` cannot set them. Loopback and private hosts stay out of reach unless the global config sets `allow_private_network = true`.
 
-A call the header does not allow, untrusted text in `message()` or `set_goal()`, or a per-firing limit stops the firing at once, and `try` cannot catch it. Other failures, such as an active goal or an unknown recipient, can be caught with `try` and `catch`. A firing that fails or stops keeps none of its state changes, and effects it already caused stay.
+A call the header does not allow, untrusted text in `message()` or `set_goal()`, or a per-firing limit stops the firing at once, and no `catch` or `finally` runs. Other failures, such as an active goal or an unknown recipient, reject the call with an `AutomationError` whose `kind` names the failure, which `try` and `catch` can handle. A firing that fails or stops keeps none of its state changes, and effects it already caused stay.
 
-`done(reason)` returns `()` without ending the firing. Its required reason may be untrusted text and appears in history. The first call counts toward the firing's action ceiling, but bypasses `cooldown` and `max_per_hour`. Repeated calls do nothing and keep the first reason. Re-arming enables the automation again with its state intact.
+`done(reason)` ends the firing at once, as `skip` does, so no code after it runs and its state changes commit. Its required reason may be untrusted text and appears in history. The call counts toward the firing's action ceiling, but bypasses `cooldown` and `max_per_hour`. Re-arming enables the automation again with its state intact.
 
 Messages wait until their firing finishes. When `done()` applies, the delivered message tells the model that the automation disarmed itself and quotes its reason as data. Failed or stopped firings deliver their queued messages without that notice.
 
@@ -148,34 +150,34 @@ Before the next model request, a bounded `# Automations` reminder lists armed sc
 
 ### Compare local Git branches
 
-`git_compare("main")` discovers the repository from the session's working directory and compares HEAD with `refs/heads/main`. It returns `()` outside a repository or when that branch is missing. The query never fetches or changes files.
+`git_compare("main")` discovers the repository from the session's working directory and compares HEAD with `refs/heads/main`. It resolves with `null` outside a repository or when that branch is missing. The query never fetches or changes files.
 
-The result is `#{ branch, head, base_head, ahead, behind, operation }`. `head` and `base_head` are full SHAs. `ahead` and `behind` count commits unique to each side, capped at 10000 each. `operation` is `"merge"`, `"rebase"`, `"cherry_pick"`, `"revert"`, `"bisect"`, or `()`.
+The result is `{ branch, head, base_head, ahead, behind, operation }`. `head` and `base_head` are full SHAs. `ahead` and `behind` count commits unique to each side, capped at 10000 each. `operation` is `"merge"`, `"rebase"`, `"cherry_pick"`, `"revert"`, `"bisect"`, or `null`.
 
-`branch` is untrusted text, or `()` on a detached HEAD. The other fields are trusted. Compare `branch` to a known name rather than joining it into a model instruction.
+`branch` is untrusted text, or `null` on a detached HEAD. The other fields are trusted. Compare `branch` to a known name with `equals()` rather than joining it into a model instruction.
 
 Each query has a five-second timeout and costs no action. A firing may call it four times. Failures with kind `timeout`, `unavailable`, or `invalid_argument` can be caught. `unavailable` includes remote tool execution, and `invalid_argument` means the base is not a valid local branch name.
 
-Caudra's contributor checkout includes `.caudra/automations/sync-main.rhai`, which uses this query to notice changes on local `main` without starting a model turn when nothing moved. It checks every 15 minutes, when armed, and when the session becomes idle. An idle session gets a sync request that waits for background work to settle. A working session gets one guidance message per base SHA asking it to add `Sync with main` after its current todo. The policy asks the agent to read incoming changes, preserve unfinished work, merge at a safe point, and run `make check`. It never asks for a rebase, a push, or a change in the main checkout. Trust the script in `/automations` and arm it in each worktree session with `/automations arm sync-main`.
+Caudra's contributor checkout includes `.caudra/automations/sync-main.ts`, which uses this query to notice changes on local `main` without starting a model turn when nothing moved. It checks every 15 minutes, when armed, and when the session becomes idle. An idle session gets a sync request that waits for background work to settle. A working session gets one guidance message per base SHA asking it to add `Sync with main` after its current todo. The policy asks the agent to read incoming changes, preserve unfinished work, merge at a safe point, and run `make check`. It never asks for a rebase, a push, or a change in the main checkout. Trust the script in `/automations` and arm it in each worktree session with `/automations arm sync-main`.
 
 ### Untrusted text
 
-Text from outside the script arrives marked untrusted: the session title, the model's last response, error messages, goal reasons, messages from other sessions, workflow reports and results, and HTTP responses. Joining it to other text keeps the mark.
+Text from outside the script arrives as an `Untrusted` value: the session title, the model's last response, error messages, goal reasons, messages from other sessions, workflow reports and results, and HTTP responses. As a string, it is an opaque token, so joining it to other text with `+`, a template literal, `join()`, or `JSON.stringify` keeps the mark.
 
 `message()` and `set_goal()` refuse untrusted text, because their text becomes this session's instructions. Without the mark, another session's message or a web page could steer your model through the script. Every other host function accepts untrusted text.
 
 A script can still act on what the text says:
 
-- Tests such as `==`, `contains`, `starts_with`, `matches`, and `len` return plain values, so `if event.last_response.contains("BLOCKED")` works.
-- `one_of(value, ["done", "blocked"])` returns the matching string from the script's own list.
-- `parse_int` and `parse_float` return plain numbers. `parse_json` returns an untrusted structure whose numbers and booleans are plain.
+- Methods such as `equals`, `contains`, `startsWith`, `matches`, and `length` return plain values, so `if (event.last_response.contains("BLOCKED"))` works. Comparing an untrusted value with `===` is a type error.
+- `value.oneOf(["done", "blocked"])` returns the matching string from the script's own list.
+- `parseInt`, `parseFloat`, `number`, and `bool` return plain numbers and booleans. `parseJson` returns an untrusted structure, and its fields stay untrusted until one of those methods reads them.
 - The `attach` option of `message()` shows an untrusted value to the model as a framed JSON block after the trusted text. It is the only way to show such text to the model.
 
-Interpolating an untrusted value with `${…}` gives a placeholder that every host function refuses. The args you give when arming are trusted. Args passed to `start_workflow()` lose the mark, because workflow args are data, so pass outside text only to a workflow that treats its args as material for its agents.
+Cutting text joined from an untrusted value with `slice()` or `substring()` breaks its token, and a host function stops the firing when it receives the broken text. The value's own `slice()` keeps the mark. The args you give when arming are trusted. Args passed to `start_workflow()` lose the mark, because workflow args are data, so pass outside text only to a workflow that treats its args as material for its agents.
 
 ### State and args
 
-`state` is a map the automation keeps in one session, empty until a firing commits something. A firing commits its changes when it completes: it runs to the end, returns, skips, or releases. A firing that fails, is stopped, or is cancelled commits nothing. One firing per automation runs at a time, so firings never race on `state`. It holds at most 64 KiB, keeps untrusted values marked, and survives disarming, new args, and script edits.
+`state` is a JSON object the automation keeps in one session, empty until a firing commits something. A firing commits its changes when it completes: it runs to the end, returns, skips, releases, or calls `done()`. A firing that fails, is stopped, or is cancelled commits nothing. One firing per automation runs at a time, so firings never race on `state`. It holds at most 64 KiB, keeps untrusted values marked, and survives disarming, new args, and script edits.
 
 A `done()` request applies in the same transaction as the completed firing's commit. A failed, stopped, or cancelled firing leaves the automation armed. A successful self-disarm keeps messages already queued by that firing for delivery.
 
@@ -187,16 +189,16 @@ Args are typed. A script declares each one as a `string`, `int`, `float`, `bool`
 
 Automations start turns while nobody watches, so limits apply to each firing, each automation, and each session.
 
-**Each firing** may use at most 1 million operations, 120 seconds of wall time including host calls, 32 actions, 64 log lines, 4 calls to `message` and `set_goal` together, and 4 `git_compare` queries. Reaching any of them stops it.
+**Each firing** may use a compute budget of 2,000 interrupt polls, about ten million simple loop iterations, 64 MiB of memory, 16 MiB of arguments for calls that have not returned, 120 seconds of wall time including host calls, 32 actions, 64 log lines, 4 calls to `message` and `set_goal` together, 4 `git_compare` queries, and 65,536 values or 16 MiB made by the methods of untrusted values. Reaching any of them stops it.
 
-**Each automation** takes `max_per_hour` and `cooldown` from the `limits` in its header. `max_per_hour` counts the firings that act per rolling hour, 12 by default and 600 at most. `cooldown` is the shortest gap between two of them, none by default and 24 hours at most. A firing counts against these rate limits when it calls a host function other than `now`, `git_compare`, `log`, `skip`, `release`, `done`, `pause_automations`, and the parsers. Its first rate-limited action checks the limits, so a firing that only reads, logs, or skips costs nothing. When a limit refuses, the firing stops before acting and keeps no state. What happens to its event depends on the trigger:
+**Each automation** takes `max_per_hour` and `cooldown` from the `limits` in its header. `max_per_hour` counts the firings that act per rolling hour, 12 by default and 600 at most. `cooldown` is the shortest gap between two of them, none by default and 24 hours at most. A firing counts against these rate limits when it calls a host function other than `now`, `git_compare`, `log`, `skip`, `release`, `done`, `pause_automations`, and the methods of untrusted values. Its first rate-limited action checks the limits, so a firing that only reads, logs, or skips costs nothing. When a limit refuses, the firing stops before acting and keeps no state. What happens to its event depends on the trigger:
 
 - `armed`, `goal_finished`, `message_received`, `work_finished`, and `workflow_finished` happen once. Their event is deferred and retried once the limit allows, and later events wait behind it.
 - `idle`, `needs_input`, and `schedule` recur. Their event is recorded as `rate_limited` and not retried.
 
 After a failed firing, the automation's next acting firing waits 1 minute, doubling up to 30 minutes. A firing that acts and completes resets this backoff, and so does arming again.
 
-An `idle` or `schedule` trigger that queues a message on every firing can keep starting turns. Set `max_per_hour` to bound recurring work and call `done()` when it is finished. For one-shot reminders, call `done()` after queuing the message.
+An `idle` or `schedule` trigger that queues a message on every firing can keep starting turns. Set `max_per_hour` to bound recurring work and call `done()` when it is finished. For one-shot reminders, call `done()` last, after queuing the message.
 
 Each automation queues at most 16 events and runs one firing at a time. A newer `armed`, `idle`, `needs_input`, or `schedule` event replaces a waiting one of its kind, and a full queue drops its oldest event. A session runs at most 4 firings at once.
 
@@ -223,25 +225,25 @@ The right pane shows the sections of the selection:
 | The session | Overview: the pause latch and who set it, the turns this hour and the next free slot, unattended turns, the delivery backoff, and what keeps the session from settling. Firings: those of every automation, merged. Outbox |
 | An automation | Overview: description, scope, path, digest, trust, how it was armed, triggers with their next due times, limits and their use, the failure backoff, and capabilities. Firings, State, and Args |
 
-**Firings** are grouped as Waiting, Running, and Finished. A row shows the time, the trigger, the status and duration, and a one-line summary: the first action, the skip or release reason, or the error. Quiet skips with the same trigger and reason merge into one row with a count. Enter opens a firing as a trace: the event as a JSON tree with untrusted text marked, each action in call order with its source line and status, the error with the line that raised it, and the state change. A queued message shows why it waits, such as a full `turns_per_hour` or an open modal, and later the outcome and cost of the turn it started. Enter on an action opens its request and result.
+**Firings** are grouped as Waiting, Running, and Finished. A row shows the time, the trigger, the status and duration, and a one-line summary: the first action, the skip or release reason, or the error. Quiet skips with the same trigger and reason merge into one row with a count. Enter opens a firing as a trace: the event as a JSON tree with untrusted text marked, each action in call order with its status, the error, and the state change. A queued message shows why it waits, such as a full `turns_per_hour` or an open modal, and later the outcome and cost of the turn it started. Enter on an action opens its request and result.
 
 **The outbox** lists the messages and goals that automations queued for the model, each with why it waits. `x` drops one.
 
 **State** shows the committed state as a JSON tree, with untrusted values wrapped as `{"$untrusted": …}`. **Args** lists each declared arg with its type, default, description, and current value. `e` edits either one as JSON. A save checks the shape and the size and applies with the revision check described in [State and args](#state-and-args). Saving args arms the automation again. Removing an `$untrusted` wrapper marks that value trusted, a choice only a person can make.
 
-The other keys arm and disarm, trust a project script at the digest shown, pause, clear state, drop a waiting firing, open the script at a failing line, and copy a firing as Markdown. See [Keybindings](/docs/keybindings/#context-specific).
+The other keys arm and disarm, trust a project script at the digest shown, pause, clear state, drop a waiting firing, open the script, and copy a firing as Markdown. See [Keybindings](/docs/keybindings/#context-specific).
 
-The status bar shows `[auto · N]` while N automations are armed. A failed firing turns it red with a failure count until you open the inspector, and flashes a notice such as `goal-chain failed at line 12 (/automations)`, at most once a minute per automation. A message an automation delivered has its own row in the transcript, and clicking it opens its firing.
+The status bar shows `[auto · N]` while N automations are armed. A failed firing turns it red with a failure count until you open the inspector, and flashes a notice such as `goal-chain failed (/automations)`, at most once a minute per automation. A message an automation delivered has its own row in the transcript, and clicking it opens its firing.
 
 ### Dry runs
 
 `r` on a finished firing of this session runs its event again against the script file as it is on disk now, so you can try an edit before you arm it again. The run uses the session's current args, or else the stored or default ones, and a copy of the current state. `now()` returns the time of the original firing.
 
-Deliveries, messages, releases, notifications, and pauses are recorded instead of performed. `start_workflow()` returns a placeholder run id. `http()` answers from the original firing's journal when the request matches, and otherwise gets the stub `#{ status: 0, body: "", json: () }`. Each action in the result is badged `recorded`, `journal`, or `stubbed` by how it was answered. A journaled result that was too large to store gets the stub too, badged `cut`.
+Deliveries, messages, releases, notifications, and pauses are recorded instead of performed. `start_workflow()` returns a placeholder run id. `http()` answers from the original firing's journal when the request matches, and otherwise gets the stub `{ status: 0, body: "", json: null }`. Each action in the result is badged `recorded`, `journal`, or `stubbed` by how it was answered. `Math.random()` and `Date` give the values the original firing saw.
 
 Capability checks and per-firing limits apply. A dry run reports what the automation limits would have done, runs on regardless, and spends none of their allowance. It needs no trust, because it performs nothing.
 
-`git_compare()` is not journaled. Inspector dry runs answer `()` without reading a repository. Validation instead supplies a canned comparison one commit behind, so it exercises code that reacts to new commits.
+`git_compare()` is not journaled. Inspector dry runs answer `null` without reading a repository. Validation instead supplies a canned comparison one commit behind, so it exercises code that reacts to new commits.
 
 The result appears at the top of Firings with a `dry run` badge until you select another row in the list or close the inspector. Dry runs are never stored. Enter opens the result like a firing, with the state change it would have committed and the state revision it ran against, and a note says when the script changed since the original firing. A firing whose event was cut for storage, or that matches no trigger of the current script, cannot be replayed, and the row says why. SDK clients send `automation_dry_run`, as [Headless Mode](/docs/headless/#automations) describes.
 
@@ -285,7 +287,7 @@ With workflows on, an automation can start runs and act on their results. `meta.
 Automations keep their data in `caudra.db` in the [state directory](/docs/configuration/#directory-layout), and each session holds its own:
 
 - the binding of each automation the session armed, with its scope, how it was armed, its args, its state, and the marks of its limits and schedules
-- the text of each script version a firing ran, so a trace shows the right lines after an edit
+- the text of each script version a firing ran
 - each firing, with its event, its actions, and the state change it committed
 
 Each automation keeps its newest 100 finished firings per session, and waiting ones are never trimmed. A firing stores at most 256 KiB, and its event at most 64 KiB. Past that, a body keeps a short preview and the trace says so.
@@ -298,17 +300,17 @@ A [fork](/docs/sessions/#fork-boundaries) starts with no automations, args, or s
 
 Scripts can see [autopilot](/docs/autopilot/), and they cannot engage it.
 
-- `event.session.autopilot` is `()` while autopilot is off or not engaged. While it is engaged, it is a map. `owns_goal` is true when the active goal is the one autopilot set, and `waiting` is true while an item autopilot left to you waits.
+- `event.session.autopilot` is `null` while autopilot is off or not engaged. While it is engaged, it is an object. `owns_goal` is true when the active goal is the one autopilot set, and `waiting` is true while an item autopilot left to you waits.
 - A `goal_finished` event carries `autopilot`, which is true when the goal that finished was autopilot's.
 - `needs_input` fires with the kind `autopilot` when autopilot leaves a permission prompt, a question, or a plan to you. The kind is in the default `inputs`, so [page-me](#page-me) pages you for it. While autopilot is still deciding, the session does not wait on you, and nothing fires.
-- `set_goal()` fails with `goal_owned_by_autopilot` while autopilot owns the goal, even with `replace: true`. `try` can catch it. While autopilot is engaged and owns no goal, it keeps a goal that an automation set moving.
+- `set_goal()` fails with `goal_owned_by_autopilot` while autopilot owns the goal, even with `replace: true`. `catch` can handle it. While autopilot is engaged and owns no goal, it keeps a goal that an automation set moving.
 - Autopilot's answers and the turns it starts are not your input. They do not clear the pause latch or reset the count for `max_unattended_turns`. Its turns do not pass through the outbox, so `turns_per_hour` does not limit them.
 
 ## Other frontends
 
-SDK sessions run automations too. The client arms and inspects them with controls, and firings arrive as `system` messages. An SDK session shows no prompt to wait on and takes no part in cross-session messaging, so a script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging`, is invalid there. See [Headless Mode](/docs/headless/#automations).
+SDK and ACP sessions run automations too. The client arms and inspects them with controls. Firings arrive as `system` messages in an SDK session and as [`_caudra/event` notifications](/docs/acp/#additional-events) in an ACP session. Neither shows a prompt to wait on or takes part in cross-session messaging, so a script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging`, is invalid there. See [Headless Mode](/docs/headless/#automations) and [ACP](/docs/acp/#native-session-controls-experimental).
 
-One-shot `--print` and ACP sessions run no automations, and both refuse `--automation`.
+One-shot `--print` sessions run no automations. `--print` and `caudra acp` both refuse `--automation`.
 
 ## Patterns
 
@@ -320,17 +322,17 @@ These scripts are the examples Caudra's test suite replays against scripted even
 
 Send one follow-up after twenty minutes, then disarm.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "follow-up",
     description: "Send one follow-up after twenty minutes, then disarm",
-    triggers: [#{ kind: "schedule", every: "20m" }],
-    limits: #{ max_per_hour: 1 },
-    args: #{
-        text: #{ type: "string", description: "The follow-up instruction", example: "Check whether the test run has finished." },
+    triggers: [{ kind: "schedule", every: "20m" }],
+    limits: { max_per_hour: 1 },
+    args: {
+        text: { type: "string", description: "The follow-up instruction", example: "Check whether the test run has finished." },
     },
 };
-message(args.text);
+await message(args.text);
 done("sent");
 ```
 
@@ -338,15 +340,15 @@ done("sent");
 
 Resume after rate-limit and overload errors.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "retry-overload",
     description: "Resume after rate-limit and overload errors",
-    triggers: [#{ kind: "idle", after: "1m" }],
-    limits: #{ max_per_hour: 4 },
+    triggers: [{ kind: "idle", after: "1m" }],
+    limits: { max_per_hour: 4 },
 };
-if event.outcome == "error" && (event.error_kind in ["rate_limit", "overloaded"]) {
-    message("The previous turn stopped on a provider error. Continue where you left off.");
+if (event.outcome === "error" && (event.error_kind === "rate_limit" || event.error_kind === "overloaded")) {
+    await message("The previous turn stopped on a provider error. Continue where you left off.");
 }
 ```
 
@@ -354,40 +356,40 @@ if event.outcome == "error" && (event.error_kind in ["rate_limit", "overloaded"]
 
 Work through a backlog file during work hours.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "keep-going",
     description: "Work through a backlog file during work hours",
-    triggers: [#{ kind: "idle", after: "2m" }],
-    limits: #{ max_per_hour: 6 },
-    args: #{
-        file: #{ type: "string", default_value: "TODO.md", description: "Backlog with checkboxes" },
-        from_hour: #{ type: "int", default_value: 9, min: 0, max: 23 },
-        until_hour: #{ type: "int", default_value: 18, min: 1, max: 24 },
+    triggers: [{ kind: "idle", after: "2m" }],
+    limits: { max_per_hour: 6 },
+    args: {
+        file: { type: "string", default_value: "TODO.md", description: "Backlog with checkboxes" },
+        from_hour: { type: "int", default_value: 9, min: 0, max: 23 },
+        until_hour: { type: "int", default_value: 18, min: 1, max: 24 },
     },
 };
-let t = now();
-if (t.weekday in ["sat", "sun"]) || t.hour < args.from_hour || t.hour >= args.until_hour { skip("outside work hours"); }
-if event.outcome != "completed" { skip("the last turn ended " + event.outcome); }
-if event.last_response.contains("BACKLOG EMPTY") { skip("the backlog is empty"); }
-message("Continue with the next unchecked item in " + args.file + ". When none remain, reply with BACKLOG EMPTY.");
+const t = now();
+if (t.weekday === "sat" || t.weekday === "sun" || t.hour < args.from_hour || t.hour >= args.until_hour) skip("outside work hours");
+if (event.outcome !== "completed") skip(`the last turn ended ${event.outcome}`);
+if (event.last_response.contains("BACKLOG EMPTY")) skip("the backlog is empty");
+await message(`Continue with the next unchecked item in ${args.file}. When none remain, reply with BACKLOG EMPTY.`);
 ```
 
 ### timebox
 
 Ask a turn that has worked for an hour to wrap up.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "timebox",
     description: "Ask a turn that has worked for an hour to wrap up",
-    triggers: [#{ kind: "schedule", every: "5m" }],
-    limits: #{ cooldown: "30m" },
+    triggers: [{ kind: "schedule", every: "5m" }],
+    limits: { cooldown: "30m" },
 };
-let minutes = (now().unix - event.session.status_since) / 60;
-if event.session.status == "working" && minutes >= 60 {
-    notify("Still working after " + minutes + " minutes");
-    message("You have worked on this for an hour. Finish the current step, then summarize progress and what remains.", #{ delivery: "guide", expires: "10m" });
+const minutes = Math.floor((now().unix - event.session.status_since) / 60);
+if (event.session.status === "working" && minutes >= 60) {
+    await notify(`Still working after ${minutes} minutes`);
+    await message("You have worked on this for an hour. Finish the current step, then summarize progress and what remains.", { delivery: "guide", expires: "10m" });
 }
 ```
 
@@ -395,56 +397,56 @@ if event.session.status == "working" && minutes >= 60 {
 
 Pursue a list of goals in order, starting with the first when armed.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "goal-chain",
     description: "Pursue a list of goals in order, starting with the first when armed",
-    triggers: [#{ kind: "armed" }, #{ kind: "goal_finished" }],
-    args: #{
-        goals: #{ type: "list", min: 1, description: "Goal conditions, in order" },
-        continuation_limit: #{ type: "int", default_value: 24, min: 1, max: 100 },
+    triggers: [{ kind: "armed" }, { kind: "goal_finished" }],
+    args: {
+        goals: { type: "list", min: 1, description: "Goal conditions, in order" },
+        continuation_limit: { type: "int", default_value: 24, min: 1, max: 100 },
     },
 };
-let done = state.done ?? [];
-if event.trigger == "goal_finished" && event.condition == state.current {
-    state.current = ();
-    if event.verdict != "met" {
-        notify("goal-chain stopped: verdict " + event.verdict);
+const finished: string[] = state.done ?? [];
+if (event.trigger === "goal_finished" && event.condition === state.current) {
+    state.current = null;
+    if (event.verdict !== "met") {
+        await notify(`goal-chain stopped: verdict ${event.verdict}`);
         return;
     }
-    done.push(event.condition);
-    state.done = done;
-} else if event.session.goal != () {
+    finished.push(event.condition);
+    state.done = finished;
+} else if (event.session.goal !== null) {
     skip("another goal is active");
 }
-let next = args.goals.find(|goal| !(goal in done));
-if next == () {
-    notify("goal-chain: all " + args.goals.len() + " goals are met");
+const next = args.goals.find((goal) => !finished.includes(goal));
+if (next === undefined) {
+    await notify(`goal-chain: all ${args.goals.length} goals are met`);
     return;
 }
-state.current = set_goal(next, #{ continuation_limit: args.continuation_limit }).condition;
+state.current = (await set_goal(next, { continuation_limit: args.continuation_limit })).condition;
 ```
 
 ### standup
 
 Write standup bullets at 09:00 on weekdays and post them to Slack.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "standup",
     description: "Write standup bullets at 09:00 on weekdays and post them to Slack",
     triggers: [
-        #{ kind: "schedule", at: "09:00", weekdays: ["mon", "tue", "wed", "thu", "fri"], catch_up: "skip" },
-        #{ kind: "idle" },
+        { kind: "schedule", at: "09:00", weekdays: ["mon", "tue", "wed", "thu", "fri"], catch_up: "skip" },
+        { kind: "idle" },
     ],
     network: ["https://hooks.slack.com"],
     secrets: ["SLACK_STANDUP_URL"],
     timezone: "Europe/Berlin",
 };
-if event.trigger == "schedule" {
-    message("Summarize yesterday's commits in this repository as three standup bullets. Reply with only the bullets.");
-} else if (meta.name in event.automations) && event.outcome == "completed" {
-    http(#{ method: "POST", url_env: "SLACK_STANDUP_URL", json: #{ text: event.last_response } });
+if (event.trigger === "schedule") {
+    await message("Summarize yesterday's commits in this repository as three standup bullets. Reply with only the bullets.");
+} else if (event.automations.includes(meta.name) && event.outcome === "completed") {
+    await http({ method: "POST", url_env: "SLACK_STANDUP_URL", json: { text: event.last_response } });
 }
 ```
 
@@ -452,16 +454,16 @@ if event.trigger == "schedule" {
 
 Pause automations once this session has spent $20.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "spend-guard",
     description: "Pause automations once this session has spent $20",
-    triggers: [#{ kind: "idle" }],
+    triggers: [{ kind: "idle" }],
     arm: "always",
 };
-if (event.session.cost ?? 0.0) > 20.0 {
-    pause_automations("spend-guard: this session passed $20");
-    notify("Automations paused: this session has spent over $20.");
+if ((event.session.cost ?? 0) > 20) {
+    await pause_automations("spend-guard: this session passed $20");
+    await notify("Automations paused: this session has spent over $20.");
 }
 ```
 
@@ -469,28 +471,27 @@ if (event.session.cost ?? 0.0) > 20.0 {
 
 Push a phone notification when the session has waited on me for 10 minutes.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "page-me",
     description: "Push a phone notification when the session has waited on me for 10 minutes",
-    triggers: [#{ kind: "needs_input", after: "10m" }],
+    triggers: [{ kind: "needs_input", after: "10m" }],
     network: ["https://ntfy.sh"],
     secrets: ["NTFY_URL", "NTFY_TOKEN"],
     arm: "always",
 };
-let ask = switch event.input {
-    "permission" => "approve " + event.tool,
-    "plan" => "review a plan",
-    "auth" => "sign in again",
-    "autopilot" => "take over from autopilot",
-    _ => "answer a " + event.input,
+const asks: Partial<Record<InputKind, string>> = {
+    permission: `approve ${event.tool}`,
+    plan: "review a plan",
+    auth: "sign in again",
+    autopilot: "take over from autopilot",
 };
-http(#{
+await http({
     method: "POST",
     url_env: "NTFY_URL",
     bearer_env: "NTFY_TOKEN",
-    headers: #{ Title: "Caudra is waiting" },
-    body: event.session.title + " needs you to " + ask,
+    headers: { Title: "Caudra is waiting" },
+    body: `${event.session.title} needs you to ${asks[event.input] ?? `answer a ${event.input}`}`,
 });
 ```
 
@@ -498,23 +499,23 @@ http(#{
 
 Post goal outcomes and record blockers when a goal is impossible.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "goal-webhook",
     description: "Post goal outcomes and record blockers when a goal is impossible",
-    triggers: [#{ kind: "goal_finished" }],
+    triggers: [{ kind: "goal_finished" }],
     network: ["https://hooks.example.com"],
     secrets: ["HOOK_TOKEN"],
     arm: "always",
 };
-let response = http(#{
+const response = await http({
     method: "POST",
     url: "https://hooks.example.com/caudra",
     bearer_env: "HOOK_TOKEN",
-    json: #{ session: event.session.title, verdict: event.verdict, reason: event.reason },
+    json: { session: event.session.title, verdict: event.verdict, reason: event.reason },
 });
-if event.verdict == "impossible" && response.status == 200 {
-    message("The goal was judged impossible. Record what blocked it in BLOCKERS.md.", #{ attach: event });
+if (event.verdict === "impossible" && response.status === 200) {
+    await message("The goal was judged impossible. Record what blocked it in BLOCKERS.md.", { attach: event });
 }
 ```
 
@@ -524,22 +525,22 @@ Review the day's commits at 02:00 and post the report to Slack.
 
 Needs `experimental.workflows`.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "nightly-review",
     description: "Review the day's commits at 02:00 and post the report to Slack",
     triggers: [
-        #{ kind: "schedule", at: "02:00", catch_up: "skip" },
-        #{ kind: "workflow_finished", workflows: ["review-changes"] },
+        { kind: "schedule", at: "02:00", catch_up: "skip" },
+        { kind: "workflow_finished", workflows: ["review-changes"] },
     ],
     workflows: ["review-changes"],
     network: ["https://hooks.slack.com"],
     secrets: ["SLACK_REVIEW_URL"],
 };
-if event.trigger == "schedule" {
-    state.run = start_workflow("review-changes", #{ scope: "commits from the last 24 hours on main" }).run_id;
-} else if event.run_id == state.run {
-    http(#{ method: "POST", url_env: "SLACK_REVIEW_URL", json: #{ text: "Nightly review " + event.status + "\n\n" + event.report } });
+if (event.trigger === "schedule") {
+    state.run = (await start_workflow("review-changes", { scope: "commits from the last 24 hours on main" })).run_id;
+} else if (event.run_id === state.run) {
+    await http({ method: "POST", url_env: "SLACK_REVIEW_URL", json: { text: `Nightly review ${event.status}\n\n${event.report}` } });
 }
 ```
 
@@ -549,28 +550,32 @@ Poll GitHub Actions on main and publish new failures to ci.failures.
 
 Needs `experimental.cross_session_messaging`.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "ci-watch",
     description: "Poll GitHub Actions on main and publish new failures to ci.failures",
-    triggers: [#{ kind: "schedule", every: "10m" }],
+    triggers: [{ kind: "schedule", every: "10m" }],
     network: ["https://api.github.com"],
     secrets: ["GITHUB_TOKEN"],
-    messaging: #{ publish: ["ci.failures"] },
+    messaging: { publish: ["ci.failures"] },
 };
-let response = http(#{
+const response = await http({
     method: "GET",
     url: "https://api.github.com/repos/acme/app/actions/runs",
-    query: #{ branch: "main", per_page: "1" },
+    query: { branch: "main", per_page: "1" },
     bearer_env: "GITHUB_TOKEN",
-    headers: #{ Accept: "application/vnd.github+json", "User-Agent": "caudra-ci-watch" },
+    headers: { Accept: "application/vnd.github+json", "User-Agent": "caudra-ci-watch" },
 });
-if response.status != 200 { log("GitHub returned " + response.status); return; }
-let run = response.json.workflow_runs[0];
-if run == () || run.id == state.last_run { return; }
-state.last_run = run.id;
-if run.conclusion == "failure" {
-    publish("ci.failures", "CI failed on main: " + run.display_title + " " + run.html_url);
+if (response.status !== 200) {
+    await log(`GitHub returned ${response.status}`);
+    return;
+}
+const run = response.json?.get("workflow_runs").at(0);
+const id = run?.get("id").number();
+if (run === undefined || id === null || id === undefined || id === state.last_run) return;
+state.last_run = id;
+if (run.get("conclusion").equals("failure")) {
+    await publish("ci.failures", `CI failed on main: ${run.get("display_title")} ${run.get("html_url")}`);
 }
 ```
 
@@ -580,15 +585,15 @@ Announce this worker on swarm.status when it starts or resumes.
 
 Needs `experimental.cross_session_messaging`.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "join-swarm",
     description: "Announce this worker on swarm.status when it starts or resumes",
-    triggers: [#{ kind: "armed" }],
-    messaging: #{ publish: ["swarm.status"] },
+    triggers: [{ kind: "armed" }],
+    messaging: { publish: ["swarm.status"] },
 };
-if !(event.reason in ["launch", "resume"]) { skip("armed by hand"); }
-publish("swarm.status", event.session.name + " is online");
+if (event.reason !== "launch" && event.reason !== "resume") skip("armed by hand");
+await publish("swarm.status", `${event.session.name} is online`);
 ```
 
 ### status-beacon
@@ -597,19 +602,19 @@ Publish this worker's status when it changes, checked every 5 minutes.
 
 Needs `experimental.cross_session_messaging`.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "status-beacon",
     description: "Publish this worker's status when it changes, checked every 5 minutes",
-    triggers: [#{ kind: "schedule", every: "5m" }],
-    messaging: #{ publish: ["swarm.status"] },
+    triggers: [{ kind: "schedule", every: "5m" }],
+    messaging: { publish: ["swarm.status"] },
 };
-let s = event.session;
-let held = s.work.held;
-let status = if held == () { s.status } else { s.status + " on " + held.group + "/" + held.work };
-if status == state.last { return; }
+const s = event.session;
+const held = s.work.held;
+const status = held === null ? s.status : `${s.status} on ${held.group}/${held.work}`;
+if (status === state.last) return;
 state.last = status;
-publish("swarm.status", s.name + " is " + status);
+await publish("swarm.status", `${s.name} is ${status}`);
 ```
 
 ### status-desk
@@ -618,42 +623,40 @@ Answer status questions from other sessions without a model turn, and pass every
 
 Needs `experimental.cross_session_messaging`.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "status-desk",
     description: "Answer status questions from other sessions without a model turn, and pass every other direct message to the model",
-    triggers: [#{ kind: "message_received", audiences: ["direct"], consume: true }],
-    limits: #{ max_per_hour: 30 },
-    messaging: #{ reply: true },
+    triggers: [{ kind: "message_received", audiences: ["direct"], consume: true }],
+    limits: { max_per_hour: 30 },
+    messaging: { reply: true },
 };
-if event.sender == () { release("a script cannot take a reply"); }
-let question = event.text.to_lower();
-question.trim();
-if !(question in ["status", "status?"]) { release("not a status question"); }
-let s = event.session;
-let goal = s.goal?.condition ?? "none";
-reply(s.name + " (" + s.title + ") is " + s.status + ". Goal: " + goal + ".");
+if (event.sender === null) release("a script cannot take a reply");
+if (event.text.trim().toLowerCase().oneOf(["status", "status?"]) === null) release("not a status question");
+const s = event.session;
+const goal = s.goal?.condition ?? "none";
+await reply(`${s.name} (${s.title}) is ${s.status}. Goal: ${goal}.`);
 ```
 
 ### work-nudge
 
 Ask the agent to report group work it paused without an outcome, once per item.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "work-nudge",
     description: "Ask the agent to report group work it paused without an outcome, once per item",
-    triggers: [#{ kind: "idle" }],
-    limits: #{ max_per_hour: 6 },
+    triggers: [{ kind: "idle" }],
+    limits: { max_per_hour: 6 },
 };
-let item = event.work.find(|w| w.pause_reason == "completion_required");
-if item == () { return; }
-if item.work == state.last {
-    notify("Work item " + item.work + " in " + item.group + " paused again and needs you");
+const item = event.work.find((w) => w.pause_reason === "completion_required");
+if (item === undefined) return;
+if (item.work === state.last) {
+    await notify(`Work item ${item.work} in ${item.group} paused again and needs you`);
     return;
 }
 state.last = item.work;
-message("Work item " + item.work + " in group " + item.group + " paused because your turn ended without an outcome. Finish it, then report with work_assignment.");
+await message(`Work item ${item.work} in group ${item.group} paused because your turn ended without an outcome. Finish it, then report with work_assignment.`);
 ```
 
 ### task-tracker
@@ -662,17 +665,17 @@ React to the outcomes of tasks this coordinator published.
 
 Needs `experimental.cross_session_messaging`.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "task-tracker",
     description: "React to the outcomes of tasks this coordinator published",
-    triggers: [#{ kind: "work_finished", groups: ["swarm-tasks"], states: ["completed", "failed", "paused"] }],
-    limits: #{ max_per_hour: 30 },
+    triggers: [{ kind: "work_finished", groups: ["swarm-tasks"], states: ["completed", "failed", "paused"] }],
+    limits: { max_per_hour: 30 },
 };
-if event.state == "completed" {
-    message("A swarm task finished. Check its result, then publish follow-up tasks to swarm.tasks if any remain.", #{ attach: event });
+if (event.state === "completed") {
+    await message("A swarm task finished. Check its result, then publish follow-up tasks to swarm.tasks if any remain.", { attach: event });
 } else {
-    notify("Swarm task " + event.work + " is " + event.state + " after " + event.attempts + " attempts");
+    await notify(`Swarm task ${event.work} is ${event.state} after ${event.attempts} attempts`);
 }
 ```
 
@@ -682,15 +685,15 @@ Start a root-cause run for each CI failure, instead of waking the model.
 
 Needs `experimental.cross_session_messaging` and `experimental.workflows`.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "ci-triage",
     description: "Start a root-cause run for each CI failure, instead of waking the model",
-    triggers: [#{ kind: "message_received", topics: ["ci.failures"], senders: ["@ci-watcher"], scripts: ["nightly-ci"], consume: true }],
+    triggers: [{ kind: "message_received", topics: ["ci.failures"], senders: ["@ci-watcher"], scripts: ["nightly-ci"], consume: true }],
     workflows: ["root-cause"],
-    limits: #{ max_per_hour: 2 },
+    limits: { max_per_hour: 2 },
 };
-start_workflow("root-cause", #{ failure: event.text }, #{ agent_budget: 24 });
+await start_workflow("root-cause", { failure: event.text }, { agent_budget: 24 });
 ```
 
 ### research-desk
@@ -699,30 +702,31 @@ Answer research requests from other sessions with deep-research.
 
 Needs `experimental.cross_session_messaging` and `experimental.workflows`.
 
-```rhai
-let meta = #{
+```ts
+export const meta = {
     name: "research-desk",
     description: "Answer research requests from other sessions with deep-research",
     triggers: [
-        #{ kind: "message_received", audiences: ["direct"], consume: true },
-        #{ kind: "workflow_finished", workflows: ["deep-research"] },
+        { kind: "message_received", audiences: ["direct"], consume: true },
+        { kind: "workflow_finished", workflows: ["deep-research"] },
     ],
     workflows: ["deep-research"],
-    messaging: #{ reply: true, send: ["*"] },
+    messaging: { reply: true, send: ["*"] },
 };
-let requests = state.requests ?? #{};
-if event.trigger == "message_received" {
-    if event.sender == () || !event.text.starts_with("research:") { release("not a research request"); }
-    let run = start_workflow("deep-research", #{ query: event.text.sub_string(9) });
-    requests[run.run_id] = #{ to: event.sender, message: event.message_id };
+const requests: Record<string, { to: string; message: string }> = state.requests ?? {};
+if (event.trigger === "message_received") {
+    if (event.sender === null || !event.text.startsWith("research:")) release("not a research request");
+    const run = await start_workflow("deep-research", { query: event.text.slice(9) });
+    requests[run.run_id] = { to: event.sender, message: event.message_id };
     try {
-        reply("Started " + run.name + ". The report follows when it finishes.");
-    } catch (err) {
-        log("Could not acknowledge the request: " + err.message);
+        await reply(`Started ${run.name}. The report follows when it finishes.`);
+    } catch (error) {
+        await log(`Could not acknowledge the request: ${(error as AutomationError).message}`);
     }
-} else if requests.contains(event.run_id) {
-    let request = requests.remove(event.run_id);
-    send(request.to, "Report from " + event.name + " (" + event.status + ")\n\n" + event.report, #{ reply_to: request.message });
+} else if (event.run_id in requests) {
+    const request = requests[event.run_id];
+    delete requests[event.run_id];
+    await send(request.to, `Report from ${event.name} (${event.status})\n\n${event.report}`, { reply_to: request.message });
 }
 state.requests = requests;
 ```

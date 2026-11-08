@@ -92,6 +92,7 @@ impl FilesystemCore {
             line_end: offset + selected.len() - 1,
             total_lines: lines.len(),
             truncated,
+            limit_clamped_to: None,
         })
     }
 

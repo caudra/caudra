@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, Once, OnceLock};
+use std::thread;
 
 use tiktoken_rs::{CoreBPE, Rank};
 
@@ -18,9 +19,79 @@ const TOKEN_SUFFIX_SINGULAR: &str = " token";
 const NO_RATE: &str = "—";
 const PERCENT: f64 = 100.0;
 
-static O200K: LazyLock<&'static CoreBPE> = LazyLock::new(tiktoken_rs::o200k_base_singleton);
+const LOADER_THREAD: &str = "tokenizer-load";
+
+static O200K: Preloaded<&'static CoreBPE> = Preloaded::new(tiktoken_rs::o200k_base_singleton);
 
 static CACHE: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(Mutex::default);
+
+/// A value that is slow to build, built at most once, ideally on a thread of
+/// its own before anything needs it.
+struct Preloaded<T: 'static> {
+    value: OnceLock<T>,
+    load: fn() -> T,
+    started: Once,
+}
+
+impl<T: Send + Sync + 'static> Preloaded<T> {
+    const fn new(load: fn() -> T) -> Self {
+        Self {
+            value: OnceLock::new(),
+            load,
+            started: Once::new(),
+        }
+    }
+
+    /// The value, building it on the calling thread, or waiting for the
+    /// thread that is, when nothing has yet.
+    fn get(&'static self) -> &'static T {
+        self.value.get_or_init(self.load)
+    }
+
+    fn warm_up(&'static self) {
+        self.started.call_once(|| {
+            if let Err(error) = thread::Builder::new()
+                .name(LOADER_THREAD.to_owned())
+                .spawn(|| {
+                    self.get();
+                })
+            {
+                tracing::warn!(%error, "could not start the tokenizer loader; the first count loads it");
+            }
+        });
+    }
+
+    /// Waits for the value on a blocking-pool thread, so the executor that
+    /// polls this keeps running its other tasks meanwhile.
+    async fn loaded(&'static self) {
+        if self.value.get().is_none() {
+            smol::unblock(|| {
+                self.get();
+            })
+            .await;
+        }
+    }
+}
+
+/// Starts loading the tokenizer on a thread of its own. A host calls this at
+/// startup, so the first count is not what pays for the load: cold, it takes
+/// a few hundred milliseconds.
+pub fn warm_up() {
+    O200K.warm_up();
+}
+
+/// Resolves once the tokenizer is loaded, without blocking the executor that
+/// polls it. Await it before the first count on an executor shared with work
+/// that must keep answering.
+pub async fn loaded() {
+    O200K.loaded().await;
+}
+
+/// Blocks until the tokenizer is loaded. Only for a thread that runs no
+/// executor, such as the TUI's main thread before it starts its tabs.
+pub fn load() {
+    O200K.get();
+}
 
 /// Offline token count for `text`, using OpenAI's o200k_base encoding.
 ///
@@ -29,7 +100,7 @@ static CACHE: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(Mutex::default)
 /// it as one; it still beats a bytes-per-token heuristic, which collapses on
 /// CJK, base64, and dense JSON.
 pub fn estimate_tokens(text: &str) -> u32 {
-    u32::try_from(O200K.count_ordinary(text)).unwrap_or(u32::MAX)
+    u32::try_from(O200K.get().count_ordinary(text)).unwrap_or(u32::MAX)
 }
 
 /// A text cut to its first `head` and last `tail` tokens, with the count that
@@ -48,13 +119,14 @@ pub struct MiddleCut {
 /// decoded lossily and the replacement glyph that marks the split is trimmed
 /// off rather than handed on.
 pub fn cut_middle(text: &str, head: u32, tail: u32) -> Option<MiddleCut> {
-    let tokens = O200K.encode_ordinary(text);
+    let tokens = O200K.get().encode_ordinary(text);
     let (head, tail) = (head as usize, tail as usize);
     if tokens.len() <= head + tail {
         return None;
     }
     let decode = |slice: &[Rank]| {
         O200K
+            .get()
             .decode_bytes(slice)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     };
@@ -172,16 +244,66 @@ pub fn format_hit_rate(rate: Option<f64>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Condvar, Mutex};
+
+    use smol::LocalExecutor;
     use test_case::test_case;
 
     use super::{
-        CACHE_CAPACITY, NO_RATE, TokenScale, cut_middle, estimate_tokens, estimate_tokens_cached,
-        format_hit_rate, format_tokens_u64, token_label,
+        CACHE_CAPACITY, NO_RATE, Preloaded, TokenScale, cut_middle, estimate_tokens,
+        estimate_tokens_cached, format_hit_rate, format_tokens_u64, token_label,
     };
 
     const HEAD: u32 = 8;
     const TAIL: u32 = 12;
     const PROSE: &str = "The quick brown fox jumps over the lazy dog.";
+    const GATED_VALUE: u32 = 7;
+    const HOST_REQUEST: u32 = 1;
+
+    static RELEASED: Mutex<bool> = Mutex::new(false);
+    static RELEASE: Condvar = Condvar::new();
+    static GATED: Preloaded<u32> = Preloaded::new(gated_load);
+
+    fn gated_load() -> u32 {
+        let mut released = RELEASED.lock().unwrap();
+        while !*released {
+            released = RELEASE.wait(released).unwrap();
+        }
+        GATED_VALUE
+    }
+
+    /// One executor thread runs both an agent that is waiting for the
+    /// tokenizer and a host serving requests. The load is held until the
+    /// host has answered, so a wait that blocked the thread would never let
+    /// the host answer and the test would never finish.
+    #[test]
+    fn a_host_answers_while_the_first_agent_waits_for_the_tokenizer() {
+        let executor = LocalExecutor::new();
+        let (started, agent_started) = flume::bounded(1);
+        let (requests, incoming) = flume::unbounded();
+        let (answers, answered) = flume::unbounded();
+        GATED.warm_up();
+        let first_agent = executor.spawn(async move {
+            started.send(()).unwrap();
+            GATED.loaded().await;
+            *GATED.get()
+        });
+        let _host = executor.spawn(async move {
+            while let Ok(request) = incoming.recv_async().await {
+                answers.send(request).unwrap();
+            }
+        });
+
+        smol::block_on(executor.run(async {
+            agent_started.recv_async().await.unwrap();
+            requests.send(HOST_REQUEST).unwrap();
+            assert_eq!(answered.recv_async().await, Ok(HOST_REQUEST));
+            assert!(!first_agent.is_finished());
+            *RELEASED.lock().unwrap() = true;
+            RELEASE.notify_all();
+            assert_eq!(first_agent.await, GATED_VALUE);
+        }));
+    }
 
     #[test_case(None, NO_RATE ; "nothing_to_score_is_not_a_zero_hit")]
     #[test_case(Some(0.0), "0%" ; "a_real_zero_is_a_number")]

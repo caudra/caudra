@@ -51,7 +51,7 @@ const INVALID_INPUT_CODES: &[&str] = &[
     "source_code_invalid",
     "shell_preparation_failed",
     "web_preparation_failed",
-    "python_preparation_failed",
+    "code_preparation_failed",
 ];
 const EXAMPLES_HEADER: &str = "Examples:";
 const EXAMPLE_CODE_KEY: &str = "code";
@@ -64,7 +64,6 @@ bitflags! {
         const MAIN         = 0b0000_0001;
         const RESEARCH_SUB = 0b0000_0010;
         const GENERAL_SUB  = 0b0000_0100;
-        const INTERPRETER  = 0b0000_1000;
     }
 }
 
@@ -78,7 +77,6 @@ pub const AUDIENCE_NAMES: &[(ToolAudience, &str)] = &[
     (ToolAudience::MAIN, "main"),
     (ToolAudience::RESEARCH_SUB, "research_sub"),
     (ToolAudience::GENERAL_SUB, "general_sub"),
-    (ToolAudience::INTERPRETER, "interpreter"),
 ];
 
 impl ToolAudience {
@@ -605,7 +603,7 @@ pub trait ToolInvocation: Send + Sync {
         None
     }
 
-    fn start_header(&self) -> HeaderFuture;
+    fn start_header(&self, root: &Path) -> HeaderFuture;
     fn shell_timeout(&self) -> Option<Duration> {
         None
     }
@@ -698,7 +696,12 @@ pub trait ToolInvocation: Send + Sync {
     ) -> BoxFuture<'a, Option<PermissionIntent>> {
         Box::pin(std::future::ready(None))
     }
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    /// Takes the session `ctx` runs in, because some scopes depend on it, as
+    /// a Lua callback's relative paths do on its directory.
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(std::future::ready(None))
     }
     fn permission_input(&self) -> Option<&Value> {
@@ -1126,11 +1129,12 @@ impl ToolRegistry {
     }
 
     /// Human-friendly summary of an invocation; the raw tool name when
-    /// there is nothing better.
-    pub fn resolve_header(&self, name: &str, input: &Value) -> String {
+    /// there is nothing better. `root` is the session's directory, which the
+    /// paths it names are relative to.
+    pub fn resolve_header(&self, name: &str, input: &Value, root: &Path) -> String {
         self.get(name)
             .and_then(|e| e.try_parse(input))
-            .map(|inv| inv.start_header().into_ready().text())
+            .map(|inv| inv.start_header(root).into_ready().text())
             .unwrap_or_else(|| name.to_owned())
     }
 
@@ -1380,7 +1384,7 @@ mod tests {
     struct MockInvocation;
 
     impl ToolInvocation for MockInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("mock".into()))
         }
         fn execute<'a>(self: Box<Self>, _ctx: &'a super::ToolContext) -> ExecFuture<'a> {

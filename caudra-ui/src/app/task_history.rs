@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use caudra_agent::{
     TaskCard, Tracked,
@@ -143,6 +143,7 @@ impl App {
         let outputs = self.state.session.tool_outputs().clone();
         let lines = self.ui_config.tool_output_lines;
         let reminders = self.ui_config.show_reminders;
+        let root = PathBuf::from(&self.state.session.cwd);
         let decisions = self
             .ui_config
             .show_decisions
@@ -172,6 +173,7 @@ impl App {
                         reminders,
                         restored.rows,
                         restored.turns,
+                        &root,
                     );
                     attach_card_decisions(&mut messages, restored.cards);
                     Ok(ArchivedChat {

@@ -1,0 +1,45 @@
+[package]
+name = "workcell-js-runtime"
+description = "Deterministic, bounded JavaScript runs on the QuickJS guest under wasmtime"
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+async-lock.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, default-features = true }
+smol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tree-sitter.workspace = true
+tree-sitter-typescript.workspace = true
+wasmtime.workspace = true
+workspace-hack.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, default-features = true }
+wasmtime.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+test-case.workspace = true
+
+# The workspace lints, except that `unsafe_code` is deny rather than forbid, so the one
+# `#[allow(unsafe_code)]` in src/engine.rs can load the guest precompiled at build time, and
+# that unsafe block must carry a SAFETY comment.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

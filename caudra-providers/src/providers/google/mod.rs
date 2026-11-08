@@ -1057,7 +1057,7 @@ mod tests {
         ];
         let tools = json!([{
             "name": CODE_MODE_TOOL,
-            "description": "Run Python that calls MCP servers.",
+            "description": "Run JavaScript that calls MCP servers.",
             "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}},
         }]);
 

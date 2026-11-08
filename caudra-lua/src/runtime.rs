@@ -203,6 +203,7 @@ pub enum Request {
         tool: Arc<str>,
         contract: Arc<str>,
         input: Value,
+        session_dir: PathBuf,
         reply: flume::Sender<Option<PermissionScopes>>,
     },
     ClearPlugin {
@@ -224,6 +225,8 @@ pub enum Request {
         /// How many `caudra.api.run_command` hops led here; seeds the handler's
         /// [`TaskCell::command_depth`] so an alias cycle terminates.
         depth: u8,
+        /// The directory of the session the command ran in.
+        session_dir: Option<PathBuf>,
     },
     /// Calls a command's `complete` function; an empty reply when it has
     /// none or it fails.
@@ -246,6 +249,8 @@ pub enum Request {
     FireAutocmd {
         event: String,
         data: Value,
+        /// The directory of the session the event is about; `None` for a global UI event.
+        session_dir: Option<PathBuf>,
     },
     ClickTool {
         tool_use_id: String,
@@ -259,6 +264,8 @@ pub enum Request {
     },
     RunKeybindCallback {
         id: u64,
+        /// The directory of the session the key was pressed in.
+        session_dir: Option<PathBuf>,
     },
     Describe {
         plugin: Arc<str>,
@@ -415,6 +422,10 @@ pub(crate) struct TaskCell {
     /// can refuse to extend a chain that never ends. Inherited by
     /// `caudra.async.run` tasks, or a cycle could hop through one and reset it.
     pub(crate) command_depth: u8,
+    /// Directory of the session whose tool call runs this task, so relative
+    /// paths land where its permission check judged them. `None` outside a
+    /// tool call, where [`working_dir`] falls back to the host's directory.
+    pub(crate) session_dir: Option<PathBuf>,
     read_only: bool,
 }
 
@@ -440,6 +451,7 @@ impl TaskCell {
             bufs_claim: Weak::new(),
             owns_jobs: true,
             command_depth: 0,
+            session_dir: None,
             read_only: false,
         }
     }
@@ -882,6 +894,14 @@ impl TaskScope {
         Self::new(lua, TaskCell::new(CancelToken::none(), None, None))
     }
 
+    /// [`Self::detached`] for code a session runs, such as its commands and keymaps, which
+    /// resolves paths in `session_dir` when it has one.
+    pub(crate) fn in_session(lua: &Lua, session_dir: Option<PathBuf>) -> Self {
+        let scope = Self::detached(lua);
+        lock_cell(&scope.handle).session_dir = session_dir;
+        scope
+    }
+
     /// [`Self::detached`] for event-delivery batches: the scope dies with the
     /// batch, so a job bound to it would be killed microseconds after its
     /// callback returns. `job_task_id` returns `None` under it, turning that
@@ -930,6 +950,7 @@ async fn complete_command(
         arglead,
         cmdline,
         cursorpos,
+        session_dir,
     } = request;
     let run = async {
         let thread = lua.create_thread(complete)?;
@@ -937,16 +958,22 @@ async fn complete_command(
             .into_async::<Vec<String>>((arglead, cmdline, cursorpos))?
             .await
     };
-    run_detached(lua, run).await.unwrap_or_else(|error| {
+    let scope = TaskScope::in_session(lua, session_dir);
+    run_scoped(lua, scope, run).await.unwrap_or_else(|error| {
         tracing::warn!(%plugin, %command, %error, "command completion failed");
         Vec::new()
     })
 }
 
-/// [`run_detached`] for a slash-command handler, seeding the hop count that
+/// [`run_detached`] for a slash-command handler in `session_dir`, seeding the hop count that
 /// `caudra.api.run_command` checks before extending the chain.
-pub(crate) async fn run_command_scoped<F: Future>(lua: &Lua, depth: u8, fut: F) -> F::Output {
-    let scope = TaskScope::detached(lua);
+pub(crate) async fn run_command_scoped<F: Future>(
+    lua: &Lua,
+    depth: u8,
+    session_dir: Option<PathBuf>,
+    fut: F,
+) -> F::Output {
+    let scope = TaskScope::in_session(lua, session_dir);
     lock_cell(scope.handle()).command_depth = depth;
     run_scoped(lua, scope, fut).await
 }
@@ -1082,6 +1109,42 @@ pub(crate) fn command_depth(lua: &Lua) -> u8 {
         .map_or(0, |handle| lock_cell(&handle).command_depth)
 }
 
+/// The directory of the one session a host serves, for plugin code that runs
+/// outside a tool call. Absent on a host that serves the whole process.
+struct HostSessionDir(PathBuf);
+
+/// Runs `f` with `session_dir`, when there is one, as the directory code without a task scope
+/// of its own resolves paths in, such as an autocmd callback.
+fn with_session_dir<R>(lua: &Lua, session_dir: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    let Some(dir) = session_dir else {
+        return f();
+    };
+    let host = lua.set_app_data(HostSessionDir(dir));
+    let out = f();
+    match host {
+        Some(host) => {
+            lua.set_app_data(host);
+        }
+        None => {
+            lua.remove_app_data::<HostSessionDir>();
+        }
+    }
+    out
+}
+
+/// Where a relative path resolves: the session directory of the tool call
+/// running now, else the host's session, else the process directory.
+pub(crate) fn working_dir(lua: &Lua) -> io::Result<PathBuf> {
+    let session_dir = lua
+        .app_data_ref::<TaskHandle>()
+        .and_then(|handle| lock_cell(&handle).session_dir.clone())
+        .or_else(|| {
+            lua.app_data_ref::<HostSessionDir>()
+                .map(|host| host.0.clone())
+        });
+    session_dir.map_or_else(std::env::current_dir, Ok)
+}
+
 /// Task id for job ownership; `None` under a delivery scope.
 pub(crate) fn job_task_id(lua: &Lua) -> Option<u64> {
     let handle = lua.app_data_ref::<TaskHandle>()?;
@@ -1116,12 +1179,17 @@ pub(crate) fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Opti
 
 pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), mlua::Error> {
     let handle = lua.app_data_ref::<TaskHandle>();
-    let (cancel, live_ctx, command_depth) = match &handle {
+    let (cancel, live_ctx, command_depth, session_dir) = match &handle {
         Some(h) => {
             let cell = lock_cell(h);
-            (cell.cancel.clone(), cell.live.clone(), cell.command_depth)
+            (
+                cell.cancel.clone(),
+                cell.live.clone(),
+                cell.command_depth,
+                cell.session_dir.clone(),
+            )
         }
-        None => (CancelToken::none(), None, 0),
+        None => (CancelToken::none(), None, 0, None),
     };
 
     let mut task = PendingAsyncTask {
@@ -1131,6 +1199,7 @@ pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), 
         live_ctx,
         owner: None,
         command_depth,
+        session_dir,
     };
 
     if let Some(h) = &handle {
@@ -1286,6 +1355,7 @@ pub(crate) struct PendingAsyncTask {
     pub live_ctx: Option<LiveCtx>,
     pub owner: Option<Arc<BufsClaim>>,
     pub command_depth: u8,
+    pub session_dir: Option<PathBuf>,
 }
 
 /// Shared ownership of a task's `bufs`: the scope holds one clone, each
@@ -1395,6 +1465,7 @@ fn spawn_async_task(
 
         let mut cell = TaskCell::new(task.cancel.clone(), task.deadline, task.live_ctx.clone());
         cell.command_depth = task.command_depth;
+        cell.session_dir = task.session_dir.clone();
         let scope = TaskScope::new(&lua, cell);
         let handle = Arc::clone(scope.handle());
         let result = scope
@@ -1494,6 +1565,7 @@ impl LuaRuntime {
         hint_writer: HintWriter,
         jit: bool,
         plugin_rules: Arc<PluginRuleStore>,
+        session_dir: Option<PathBuf>,
     ) -> Result<Self, PluginError> {
         let lua = Lua::new();
         let compiler = install_compiler(&lua, jit);
@@ -1534,6 +1606,9 @@ impl LuaRuntime {
         lua.set_app_data(HintStore::new());
         lua.set_app_data(hint_writer);
         lua.set_app_data(Arc::clone(&registry));
+        if let Some(dir) = session_dir {
+            lua.set_app_data(HostSessionDir(dir));
+        }
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
         {
@@ -2070,6 +2145,7 @@ impl LuaRuntime {
         tool: &str,
         contract: &str,
         input: Value,
+        session_dir: PathBuf,
     ) -> Option<PermissionScopes> {
         let (func, lua_input) = plugin_fn(
             &self.lua,
@@ -2080,7 +2156,10 @@ impl LuaRuntime {
             |tk| tk.permission_scopes.as_ref(),
             &input,
         )?;
-        let result: LuaValue = match run_detached(&self.lua, func.call_async(lua_input)).await {
+        let scope = TaskScope::detached(&self.lua);
+        lock_cell(scope.handle()).session_dir = Some(session_dir);
+        let result: LuaValue = match run_scoped(&self.lua, scope, func.call_async(lua_input)).await
+        {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(plugin, tool, error = %e, "permission_scopes callback failed");
@@ -2588,6 +2667,7 @@ async fn run_tool_start(
     let read_only = ctx.is_read_only();
     let mut cell = TaskCell::new(ctx.cancel.clone(), None, Some(live));
     cell.read_only = read_only;
+    cell.session_dir = ctx.session_dir.clone();
     let scope = TaskScope::new(lua, cell);
     let run = async {
         let input_lua = json_to_lua(lua, &input)?;
@@ -2650,6 +2730,7 @@ async fn run_tool_call(
     };
     let live_sink = ctx.agent().and_then(|a| a.live_sink.clone());
     let read_only = ctx.is_read_only();
+    let session_dir = ctx.session_dir.clone();
     let ctx_ud = match lua.create_userdata(*ctx) {
         Ok(u) => u,
         Err(e) => return ToolCallReply::err(strip_traceback(&e)),
@@ -2663,6 +2744,7 @@ async fn run_tool_call(
     let mut cell = TaskCell::new(cancel.clone(), deadline, live);
     cell.live_sink = live_sink;
     cell.read_only = read_only;
+    cell.session_dir = session_dir;
     let scope = TaskScope::new(&lua, cell);
     let handle = Arc::clone(scope.handle());
 
@@ -2780,6 +2862,7 @@ pub fn spawn(
     lib: &'static Dir<'static>,
     jit: bool,
     plugin_rules: Arc<PluginRuleStore>,
+    session_dir: Option<PathBuf>,
 ) -> Result<LuaThread, PluginError> {
     SPAWNED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = flume::unbounded::<Request>();
@@ -2807,6 +2890,7 @@ pub fn spawn(
                 hint_writer,
                 jit,
                 plugin_rules,
+                session_dir,
             ) {
                 Ok(r) => {
                     let _ = init_tx.send(Ok(()));
@@ -2960,6 +3044,7 @@ pub fn spawn(
                             command,
                             args,
                             depth,
+                            session_dir,
                         } => {
                             let handler_fn =
                                 rt.lua.app_data_ref::<CommandHandlerMap>().and_then(|m| {
@@ -2979,7 +3064,7 @@ pub fn spawn(
                                         let thread = lua.create_thread(func)?;
                                         thread.into_async::<()>(opts)?.await
                                     };
-                                    if let Err(e) = run_command_scoped(&lua, depth, run).await {
+                                    if let Err(e) = run_command_scoped(&lua, depth, session_dir, run).await {
                                         tracing::warn!(plugin = %plugin, command = %command, error = %e, "command handler failed");
                                     }
                                 })
@@ -3032,10 +3117,17 @@ pub fn spawn(
                             tool,
                             contract,
                             input,
+                            session_dir,
                             reply,
                         } => {
                             let res = rt
-                                .compute_permission_scopes(&plugin, &tool, &contract, input)
+                                .compute_permission_scopes(
+                                    &plugin,
+                                    &tool,
+                                    &contract,
+                                    input,
+                                    session_dir,
+                                )
                                 .await;
                             let _ = reply.send(res);
                         }
@@ -3114,9 +3206,15 @@ pub fn spawn(
                             })
                             .detach();
                         }
-                        Request::FireAutocmd { event, data } => {
+                        Request::FireAutocmd {
+                            event,
+                            data,
+                            session_dir,
+                        } => {
                             let data = json_to_lua(&rt.lua, &data).unwrap_or(LuaValue::Nil);
-                            crate::api::autocmd::dispatch(&rt.lua, &event, None, data);
+                            with_session_dir(&rt.lua, session_dir, || {
+                                crate::api::autocmd::dispatch(&rt.lua, &event, None, data);
+                            });
                             if event == TURN_END_EVENT {
                                 rt.lua.gc_collect().ok();
                             }
@@ -3161,7 +3259,7 @@ pub fn spawn(
                             })
                             .detach();
                         }
-                        Request::RunKeybindCallback { id } => {
+                        Request::RunKeybindCallback { id, session_dir } => {
                             let func = rt.lua.app_data_ref::<KeymapStore>().and_then(|store| {
                                 let key = store.callback_for_id(id)?;
                                 rt.lua.registry_value::<Function>(key).ok()
@@ -3169,7 +3267,8 @@ pub fn spawn(
                             if let Some(func) = func {
                                 let lua = rt.lua.clone();
                                 ex.spawn(async move {
-                                    if let Err(e) = run_detached(&lua, func.call_async::<()>(())).await {
+                                    let scope = TaskScope::in_session(&lua, session_dir);
+                                    if let Err(e) = run_scoped(&lua, scope, func.call_async::<()>(())).await {
                                         tracing::warn!(keybind_id = id, error = %e, "keybind callback failed");
                                     }
                                 }).detach();
@@ -3471,6 +3570,7 @@ mod tests {
     }
 
     const SPAWN_QUEUE_NOT_INIT: &str = "spawn queue not initialized";
+    const SESSION_DIR: &str = "/srv/session";
 
     fn enqueue_test_lua() -> Lua {
         let lua = Lua::new();
@@ -3567,6 +3667,21 @@ mod tests {
         assert_eq!(queue.rx.try_recv().unwrap().command_depth, 3);
     }
 
+    /// A `caudra.async.run` task started by a tool call keeps acting on the
+    /// session's files, not the process directory's.
+    #[test]
+    fn enqueue_async_task_inherits_session_dir() {
+        let lua = enqueue_test_lua();
+        let mut cell = TaskCell::new(CancelToken::none(), None, None);
+        cell.session_dir = Some(PathBuf::from(SESSION_DIR));
+        let _h = set_active(&lua, cell);
+        enqueue_async_task(&lua, enqueue_dummy(&lua)).unwrap();
+
+        let queue = lua.app_data_ref::<SpawnQueue>().unwrap();
+        let task = queue.rx.try_recv().unwrap();
+        assert_eq!(task.session_dir.as_deref(), Some(Path::new(SESSION_DIR)));
+    }
+
     #[test]
     fn enqueue_async_task_uses_fresh_deadline_regardless_of_parent() {
         let lua = enqueue_test_lua();
@@ -3635,6 +3750,7 @@ mod tests {
             live_ctx: None,
             owner: None,
             command_depth: 0,
+            session_dir: None,
         }
     }
 
@@ -4221,6 +4337,7 @@ mod tests {
             live_ctx: None,
             owner: None,
             command_depth: 0,
+            session_dir: None,
         };
 
         let ex = Rc::new(smol::LocalExecutor::new());

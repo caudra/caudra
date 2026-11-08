@@ -25,6 +25,7 @@ use url::Url;
 
 use crate::config_file::SOURCE_CODE_WHY;
 use crate::config_version::ConfigVersion;
+use crate::images::ImagesConfig;
 use crate::interpolation::Lookup;
 use crate::migration::{ConfigFormat, MigrationError, Step, Upgrade};
 use crate::shell_env::{ShellEnvConfig, ShellEnvError, ShellEnvFileConfig};
@@ -95,13 +96,11 @@ pub const READ_ENTRIES: &[(&str, &str)] = &[
     (WORKFLOW_READ_ENTRY, "workflow"),
     (TASK_CONTROL_READ_ENTRY, "task_control"),
 ];
-/// Set only by the process that starts Caudra, never by a `.env` file, like
-/// every terminal host's pane variables.
-const PROCESS_ONLY_ENV_VARS: &[&str] = &["WORKCELL_MCP_CODE_WORKER"];
 static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub mod atomic_file;
+pub mod browser;
 pub mod config_file;
 pub mod config_version;
 pub mod decision_features_file;
@@ -110,7 +109,9 @@ pub mod example;
 pub mod experimental;
 pub mod files;
 pub mod global_file;
+pub mod images;
 pub mod interpolation;
+pub mod link;
 pub mod mcp;
 pub mod migration;
 pub mod models;
@@ -119,6 +120,7 @@ pub mod own_writes;
 pub mod profile_tools;
 pub mod providers;
 pub mod sandbox;
+pub mod serve;
 pub mod settings_file;
 pub mod shell_env;
 pub mod steering;
@@ -127,13 +129,16 @@ pub mod web;
 pub mod websearch;
 pub mod workcell;
 
+pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute, user_agent};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
+pub use link::{LinkConfig, LinkFileConfig, LinkService};
 pub use profile_tools::{
     LAZY_REMOVED, ProfileToolDefault, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource,
     TOOL_POLICY_GROUPS, ToolPolicyGroup,
 };
+pub use serve::{ServeConfig, ServeFileConfig};
 pub use steering::SteeringConfig;
 pub use web::{WebConfig, WebFileConfig, WebHost, WebNetwork};
 
@@ -440,7 +445,9 @@ pub const NATIVE_PLUGIN_OPTIONS: &[(&str, &[ConfigField])] = &[
 pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "automation",
     "batch",
+    "browser",
     "code",
+    "html_render",
     "image_generate",
     "list_sessions",
     "memory",
@@ -488,6 +495,8 @@ pub const CODE_TOOL_NAME: &str = "code";
 /// own. They stay registered, so their permission keys, rules, ledger names and cards are the
 /// same as when the model called them.
 pub const CODE_HOSTED_TOOLS: &[&str] = &[
+    "browser",
+    "html_render",
     "image_generate",
     "execution_environment",
     "workflow",
@@ -699,6 +708,18 @@ pub enum ConfigError {
     ProjectAutopilot,
     #[error("invalid project config: [web] is global-only; move it to the global caudra.toml")]
     ProjectWeb,
+    #[error("invalid project config: [serve] is global-only; move it to the global caudra.toml")]
+    ProjectServe,
+    #[error("invalid project config: [link] is global-only; move it to the global caudra.toml")]
+    ProjectLink,
+    #[error(
+        "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
+    )]
+    ProjectImages,
+    #[error(
+        "invalid project config: [browser] is global-only because it names a program Caudra runs; move it to the global caudra.toml"
+    )]
+    ProjectBrowser,
     #[error(
         "invalid project config: [agent.shell_env] is global-only; move it to the global caudra.toml"
     )]
@@ -723,6 +744,10 @@ pub enum ConfigError {
     Decisions(#[from] decisions::DecisionsConfigError),
     #[error(transparent)]
     Web(#[from] web::WebConfigError),
+    #[error(transparent)]
+    Serve(#[from] serve::ServeConfigError),
+    #[error(transparent)]
+    Link(#[from] link::LinkConfigError),
     #[error("invalid config: agent.steering.{field}: {message}")]
     InvalidSteering { field: String, message: String },
     #[error("invalid config: {section}.{field} = {value} is below minimum ({min})")]
@@ -862,6 +887,18 @@ pub struct RawConfig {
     pub project_web_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_serve_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_link_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_images_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_browser_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_shell_env_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -878,6 +915,12 @@ pub struct RawConfig {
     pub storage: StorageFileConfig,
     pub telemetry: TelemetryConfig,
     pub worktrees: WorktreesConfig,
+    /// `Some` for any `[images]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub images: Option<ImagesConfig>,
+    /// `Some` for any `[browser]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub browser: Option<BrowserConfig>,
     /// `Some` for any `[automations]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub automations: Option<AutomationsFileConfig>,
@@ -887,6 +930,12 @@ pub struct RawConfig {
     /// `Some` for any `[web]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub web: Option<WebFileConfig>,
+    /// `Some` for any `[serve]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub serve: Option<ServeFileConfig>,
+    /// `Some` for any `[link]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub link: Option<LinkFileConfig>,
     /// `Some` for any `[websearch]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub websearch: Option<WebsearchConfig>,
@@ -907,6 +956,12 @@ impl RawConfig {
         self.project_autopilot_override |=
             overlay.project_autopilot_override || overlay.autopilot.is_some();
         self.project_web_override |= overlay.project_web_override || overlay.web.is_some();
+        self.project_serve_override |= overlay.project_serve_override || overlay.serve.is_some();
+        self.project_link_override |= overlay.project_link_override || overlay.link.is_some();
+        self.project_images_override |=
+            overlay.project_images_override || overlay.images.take().is_some();
+        self.project_browser_override |=
+            overlay.project_browser_override || overlay.browser.take().is_some();
         let holds_shell_env = overlay.agent.shell_env.take().is_some();
         self.project_shell_env_override |= overlay.project_shell_env_override || holds_shell_env;
         let holds_cache_warming = overlay.agent.cache_warming.take().is_some();
@@ -970,6 +1025,10 @@ impl RawConfig {
         self.project_automations_override |= overlay.project_automations_override;
         self.project_autopilot_override |= overlay.project_autopilot_override;
         self.project_web_override |= overlay.project_web_override;
+        self.project_serve_override |= overlay.project_serve_override;
+        self.project_link_override |= overlay.project_link_override;
+        self.project_images_override |= overlay.project_images_override;
+        self.project_browser_override |= overlay.project_browser_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
@@ -985,6 +1044,18 @@ impl RawConfig {
         }
         if let Some(web) = overlay.web.take() {
             self.web.get_or_insert_default().merge(web);
+        }
+        if let Some(serve) = overlay.serve.take() {
+            self.serve.get_or_insert_default().merge(serve);
+        }
+        if let Some(link) = overlay.link.take() {
+            self.link.get_or_insert_default().merge(link);
+        }
+        if let Some(images) = overlay.images.take() {
+            self.images.get_or_insert_default().merge(images);
+        }
+        if let Some(browser) = overlay.browser.take() {
+            self.browser.get_or_insert_default().merge(browser);
         }
         self.decisions.overlay(mem::take(&mut overlay.decisions));
         self.merge_shared(overlay);
@@ -1024,6 +1095,18 @@ impl RawConfig {
         if self.project_web_override {
             return Err(ConfigError::ProjectWeb);
         }
+        if self.project_serve_override {
+            return Err(ConfigError::ProjectServe);
+        }
+        if self.project_link_override {
+            return Err(ConfigError::ProjectLink);
+        }
+        if self.project_images_override {
+            return Err(ConfigError::ProjectImages);
+        }
+        if self.project_browser_override {
+            return Err(ConfigError::ProjectBrowser);
+        }
         if self.project_shell_env_override {
             return Err(ConfigError::ProjectShellEnv);
         }
@@ -1052,15 +1135,19 @@ impl RawConfig {
                 .map(AlwaysThinking::resolve)
                 .transpose()?,
             ui: UiConfig::from_file(self.ui),
-            agent: AgentConfig::from_file(
-                self.agent,
-                no_rtk,
-                disabled_tools,
-                index_max_file_size_mb,
-                task_max_concurrent,
-                builtin_skills,
-                shell_env,
-            ),
+            agent: AgentConfig {
+                images: self.images.take().unwrap_or_default(),
+                browser: self.browser.take().unwrap_or_default(),
+                ..AgentConfig::from_file(
+                    self.agent,
+                    no_rtk,
+                    disabled_tools,
+                    index_max_file_size_mb,
+                    task_max_concurrent,
+                    builtin_skills,
+                    shell_env,
+                )
+            },
             provider: ProviderConfig::from_file(self.provider)?,
             storage: StorageConfig::from_file(self.storage),
             telemetry: self.telemetry,
@@ -1068,6 +1155,8 @@ impl RawConfig {
             automations: AutomationsConfig::from_file(self.automations.unwrap_or_default()),
             autopilot: AutopilotConfig::from_file(self.autopilot.unwrap_or_default()),
             web: WebConfig::from_file(self.web.unwrap_or_default())?,
+            serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
+            link: LinkConfig::from_file(self.link.unwrap_or_default())?,
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::from_plugins(self.plugins),
             websearch,
@@ -1504,30 +1593,6 @@ fn resolve_background(
     }
 }
 
-/// Which GPT Image 2.5 model the hosted `image_generation` tool runs.
-///
-/// `Sunburst` is the more capable of the two and is built for editing
-/// precision, which is what `image_generate` does whenever it is handed
-/// reference images. `Flare` trades that for lower latency at the same price.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageModel {
-    #[default]
-    Sunburst,
-    Flare,
-}
-
-impl ImageModel {
-    /// Distinct from an `as_str` because the configured name and the wire id
-    /// differ: users write `sunburst`, the backend wants the full model id.
-    pub const fn model_id(self) -> &'static str {
-        match self {
-            Self::Sunburst => "gpt-image-2.5-sunburst",
-            Self::Flare => "gpt-image-2.5-flare",
-        }
-    }
-}
-
 #[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolOutputLinesFile {
@@ -1648,7 +1713,6 @@ pub struct AgentFileConfig {
     pub shell_output_filter: Option<bool>,
     pub shell_workdir_redirect: Option<bool>,
     pub shell_native_redirect: Option<ShellNativeRedirect>,
-    pub image_model: Option<ImageModel>,
     pub cache_warming: Option<CacheWarmingMode>,
     pub resume_interrupted: Option<ResumeInterrupted>,
     pub resume_max_age_hours: Option<u64>,
@@ -1697,7 +1761,6 @@ impl AgentFileConfig {
             shell_output_filter,
             shell_workdir_redirect,
             shell_native_redirect,
-            image_model,
             cache_warming,
             resume_interrupted,
             resume_max_age_hours
@@ -2392,6 +2455,8 @@ pub struct Config {
     pub automations: AutomationsConfig,
     pub autopilot: AutopilotConfig,
     pub web: WebConfig,
+    pub serve: ServeConfig,
+    pub link: LinkConfig,
     pub permissions: PermissionsConfig,
     pub plugins: PluginsConfig,
     pub websearch: WebsearchConfig,
@@ -2721,7 +2786,9 @@ impl ToolOutputLines {
             &[
                 "automation",
                 "batch",
+                "browser",
                 "execution_environment",
+                "html_render",
                 "list_sessions",
                 "publish_message",
                 "question",
@@ -3032,14 +3099,13 @@ pub struct AgentConfig {
     )]
     pub shell_native_redirect: ShellNativeRedirect,
 
-    #[config(
-        default = ImageModel::Sunburst,
-        ty = "string",
-        default_doc = "sunburst",
-        desc = "GPT Image 2.5 model behind `image_generate`: `sunburst` is the most capable and the better editor, `flare` is faster at the same price",
-        choices = ["sunburst", "flare"],
-    )]
-    pub image_model: ImageModel,
+    /// `[images]`, which tools read through the agent config they are handed.
+    #[config(skip, default = "ImagesConfig::default()")]
+    pub images: ImagesConfig,
+
+    /// `[browser]`, which the `browser` tool reads through the agent config it is handed.
+    #[config(skip, default = "BrowserConfig::default()")]
+    pub browser: BrowserConfig,
 
     #[config(
         default = CacheWarmingMode::Off,
@@ -3184,7 +3250,8 @@ impl AgentConfig {
             shell_output_filter: !no_rtk && file.shell_output_filter.unwrap_or(true),
             shell_workdir_redirect: file.shell_workdir_redirect.unwrap_or(true),
             shell_native_redirect: file.shell_native_redirect.unwrap_or_default(),
-            image_model: file.image_model.unwrap_or_default(),
+            images: ImagesConfig::default(),
+            browser: BrowserConfig::default(),
             cache_warming: file.cache_warming.unwrap_or_default(),
             resume_interrupted: file.resume_interrupted.unwrap_or_default(),
             resume_max_age_hours: file
@@ -4556,7 +4623,7 @@ fn global_dir() -> Option<PathBuf> {
 }
 
 fn env_file_var_is_allowed(key: &str) -> bool {
-    !PROCESS_ONLY_ENV_VARS.contains(&key) && !PANE_ENVIRONMENT.contains(&key)
+    !PANE_ENVIRONMENT.contains(&key)
 }
 
 fn load_env_files_with_global(cwd: &Path, global: Option<&Path>) {
@@ -4872,6 +4939,7 @@ mod tests {
     use super::*;
     use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersionError};
     use crate::decisions::{DecisionEndpoint, DecisionProtocol};
+    use caudra_storage::sessions::PermissionMode;
     use std::{env, fs};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -4912,10 +4980,19 @@ mod tests {
     const CUSTOM_UNATTENDED_TURNS: u32 = 50;
     const AUTOPILOT_TABLE: &str = "[autopilot]";
     const WEB_TABLE: &str = "[web]";
+    const IMAGES_TABLE: &str = "[images]";
+    const GLOBAL_IMAGE_MODEL: &str = "[images]\nmodel = \"chatgpt/gpt-image-2.5-sunburst\"\n";
+    const BROWSER_TABLE: &str = "[browser]";
+    const BROWSER_EXECUTABLE: &str = "[browser]\nexecutable = \"/opt/chrome/chrome\"\n";
+    const BROWSER_UNSANDBOXED: &str = "[browser]\nallow_unsandboxed = true\n";
     const PRIVATE_HOSTS_ENTRY: &str = "allow_private_hosts = ['localhost:3000']";
     const PRIVATE_NETWORKS_ENTRY: &str = "allow_private_networks = ['loopback']";
     const PROJECT_WEB_ERROR: &str =
         "invalid project config: [web] is global-only; move it to the global caudra.toml";
+    const SERVE_TABLE: &str = "[serve]";
+    const ALLOWED_HOSTS_ENTRY: &str = "allowed_hosts = ['box.tailnet.ts.net']";
+    const PROJECT_SERVE_ERROR: &str =
+        "invalid project config: [serve] is global-only; move it to the global caudra.toml";
     const CUSTOM_AUTOPILOT_CONTINUATIONS: u32 = 40;
     const CUSTOM_AUTOPILOT_COST: f64 = 2.5;
     const DECISION_ENDPOINT_NAME: &str = "typesafe";
@@ -5291,6 +5368,39 @@ mod tests {
         assert_eq!(error.to_string(), PROJECT_WEB_ERROR);
     }
 
+    #[test_case(""; "empty_table")]
+    #[test_case(ALLOWED_HOSTS_ENTRY; "hosts")]
+    fn project_layers_cannot_hold_serve(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("{SERVE_TABLE}\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [serve] refused");
+        assert_eq!(error.to_string(), PROJECT_SERVE_ERROR);
+    }
+
+    #[test_case(""; "empty_table")]
+    #[test_case("auto_local = false"; "auto_local")]
+    fn project_layers_cannot_hold_link(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[link]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [link] refused");
+        assert!(matches!(error, ConfigError::ProjectLink), "{error}");
+    }
+
+    #[test]
+    fn global_layers_merge_link_key_by_key() {
+        let mut raw: RawConfig = toml::from_str("[link]\nauto_local = false").unwrap();
+        raw.merge_global(toml::from_str("[link]\nmax_permission_mode = 'ask'").unwrap());
+        let link = raw.into_config(false).unwrap().link;
+        assert!(!link.auto_local);
+        assert_eq!(link.max_permission_mode, PermissionMode::Ask);
+    }
+
     #[test]
     fn global_layers_merge_web_key_by_key() {
         let mut raw = web_layer(PRIVATE_HOSTS_ENTRY);
@@ -5462,6 +5572,7 @@ mod tests {
     #[test_case("storage", StorageConfig::FIELDS; "storage")]
     #[test_case("storage.retention", RetentionConfig::FIELDS; "storage_retention")]
     #[test_case("worktrees", WorktreesConfig::FIELDS; "worktrees")]
+    #[test_case("link", LinkConfig::FIELDS; "link")]
     fn every_listed_choice_parses_and_nothing_else(table: &str, fields: &[ConfigField]) {
         assert!(fields.iter().any(|field| !field.choices.is_empty()));
         for field in fields.iter().filter(|field| !field.choices.is_empty()) {
@@ -5792,21 +5903,62 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test_case("sunburst", ImageModel::Sunburst ; "sunburst")]
-    #[test_case("flare", ImageModel::Flare ; "flare")]
-    fn image_model_deserialize(value: &str, expected: ImageModel) {
-        let raw: RawConfig =
-            toml::from_str(&format!("[agent]\nimage_model = \"{value}\"\n")).unwrap();
-        assert_eq!(raw.into_config(false).unwrap().agent.image_model, expected);
+    #[test_case(GLOBAL_IMAGE_MODEL ; "a_model")]
+    #[test_case(IMAGES_TABLE ; "an_empty_table")]
+    fn a_project_images_table_is_refused(project: &str) {
+        let mut global: RawConfig = toml::from_str(GLOBAL_IMAGE_MODEL).unwrap();
+        global.merge(toml::from_str(project).unwrap());
+        let error = global.into_config(false).err().unwrap();
+        assert!(matches!(error, ConfigError::ProjectImages), "{error}");
+    }
+
+    #[test_case(BROWSER_EXECUTABLE ; "an_executable")]
+    #[test_case(BROWSER_UNSANDBOXED ; "allow_unsandboxed")]
+    #[test_case(BROWSER_TABLE ; "an_empty_table")]
+    fn a_project_browser_table_is_refused(project: &str) {
+        let mut global: RawConfig = toml::from_str(BROWSER_EXECUTABLE).unwrap();
+        global.merge(toml::from_str(project).unwrap());
+        let error = global.into_config(false).err().unwrap();
+        assert!(matches!(error, ConfigError::ProjectBrowser), "{error}");
     }
 
     #[test]
-    fn image_model_defaults_to_sunburst() {
-        let raw: RawConfig = toml::from_str("").unwrap();
+    fn the_global_browser_executable_reaches_the_agent_config() {
+        let global: RawConfig = toml::from_str(BROWSER_EXECUTABLE).unwrap();
+        let config = global.into_config(false).unwrap();
         assert_eq!(
-            raw.into_config(false).unwrap().agent.image_model,
-            ImageModel::Sunburst
+            config.agent.browser.executable,
+            Some(PathBuf::from("/opt/chrome/chrome"))
         );
+    }
+
+    #[test_case(BROWSER_EXECUTABLE, false ; "off_by_default")]
+    #[test_case(BROWSER_UNSANDBOXED, true ; "set_globally")]
+    fn the_global_browser_may_allow_running_unsandboxed(global: &str, expected: bool) {
+        let global: RawConfig = toml::from_str(global).unwrap();
+        let config = global.into_config(false).unwrap();
+        assert_eq!(config.agent.browser.allow_unsandboxed, expected);
+    }
+
+    #[test]
+    fn a_global_layer_overrides_the_image_model() {
+        let mut global: RawConfig = toml::from_str(GLOBAL_IMAGE_MODEL).unwrap();
+        global.merge_global(toml::from_str("[images]\nmodel = \"bfl/flux-2-pro\"\n").unwrap());
+        assert_eq!(
+            global.into_config(false).unwrap().agent.images.model,
+            Some(images::ImageSpec::new("bfl", "flux-2-pro"))
+        );
+    }
+
+    #[test]
+    fn an_image_model_without_a_backend_is_refused() {
+        assert!(toml::from_str::<RawConfig>("[images]\nmodel = \"sunburst\"\n").is_err());
+    }
+
+    #[test]
+    fn the_image_model_is_unset_by_default() {
+        let raw: RawConfig = toml::from_str("").unwrap();
+        assert_eq!(raw.into_config(false).unwrap().agent.images.model, None);
     }
 
     #[test_case("trace", LogLevel::Trace ; "trace")]
@@ -6616,6 +6768,8 @@ mod tests {
             automations: AutomationsConfig::default(),
             autopilot: AutopilotConfig::default(),
             web: WebConfig::default(),
+            serve: ServeConfig::default(),
+            link: LinkConfig::default(),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),
             websearch: WebsearchConfig::default(),
@@ -7679,7 +7833,6 @@ allow = [\"list_issues\"]
     #[test_case("ORCA_PANE_KEY", false ; "orca_pane_key_is_process_only")]
     #[test_case("ORCA_WORKTREE_ID", false ; "orca_worktree_id_is_process_only")]
     #[test_case("ORCA_CLI_COMMAND", false ; "orca_cli_command_is_process_only")]
-    #[test_case("WORKCELL_MCP_CODE_WORKER", false ; "workcell_worker_is_process_only")]
     #[test_case("TEST_CAUDRA_ENV_FILE_VAR", true ; "ordinary_env_file_var_is_allowed")]
     fn env_file_var_loading_policy(key: &str, expected: bool) {
         assert_eq!(env_file_var_is_allowed(key), expected);

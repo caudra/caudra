@@ -1,0 +1,8 @@
+=== before
+add_library(tally STATIC src/tally.c)
+target_compile_options(tally PRIVATE [-Wall-])
+target_include_directories(tally PUBLIC include)
+=== after
+add_library(tally STATIC src/tally.c)
+target_compile_options(tally PRIVATE {+Wextra+})
+target_include_directories(tally PUBLIC include)

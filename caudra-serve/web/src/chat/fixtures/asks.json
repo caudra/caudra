@@ -1,0 +1,143 @@
+{
+  "edit": {
+    "jsonrpc": "2.0",
+    "id": 1000,
+    "method": "session/request_permission",
+    "params": {
+      "sessionId": "CgK3UB96KLdmcmCKmr9ee",
+      "toolCall": {
+        "toolCallId": "call_1792752777889",
+        "title": "Run native tool file_edit",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "Permission scopes:\n[\n  \"/home/outside-notes.txt\"\n]"
+            }
+          }
+        ],
+        "rawInput": {
+          "filePath": "../outside-notes.txt",
+          "oldString": "first line",
+          "newString": "edited line"
+        }
+      },
+      "options": [
+        {
+          "optionId": "allow_once",
+          "name": "Allow once",
+          "kind": "allow_once"
+        },
+        {
+          "optionId": "allow_always",
+          "name": "Allow exact call for conversation",
+          "kind": "allow_always"
+        },
+        {
+          "optionId": "reject_once",
+          "name": "Reject once",
+          "kind": "reject_once"
+        },
+        {
+          "optionId": "reject_always",
+          "name": "Reject exact call for project",
+          "kind": "reject_always"
+        }
+      ]
+    }
+  },
+  "write": {
+    "jsonrpc": "2.0",
+    "id": 1001,
+    "method": "session/request_permission",
+    "params": {
+      "sessionId": "CgK3UB96KLdmcmCKmr9ee",
+      "toolCall": {
+        "toolCallId": "call_1792752777957",
+        "title": "Run native tool file_write",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "Permission scopes:\n[\n  \"/home/outside-fresh.txt\"\n]"
+            }
+          }
+        ],
+        "rawInput": {
+          "filePath": "../outside-fresh.txt",
+          "content": "first line\nsecond line\n"
+        }
+      },
+      "options": [
+        {
+          "optionId": "allow_once",
+          "name": "Allow once",
+          "kind": "allow_once"
+        },
+        {
+          "optionId": "allow_always",
+          "name": "Allow exact call for conversation",
+          "kind": "allow_always"
+        },
+        {
+          "optionId": "reject_once",
+          "name": "Reject once",
+          "kind": "reject_once"
+        },
+        {
+          "optionId": "reject_always",
+          "name": "Reject exact call for project",
+          "kind": "reject_always"
+        }
+      ]
+    }
+  },
+  "shell": {
+    "jsonrpc": "2.0",
+    "id": 1002,
+    "method": "session/request_permission",
+    "params": {
+      "sessionId": "CgK3UB96KLdmcmCKmr9ee",
+      "toolCall": {
+        "toolCallId": "call_1792752778067",
+        "title": "Run native tool shell",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "Permission scopes:\n[\n  \"rm -f notes-old.txt # caudra-workdir[67]=/proj # caudra-frame[67]\"\n]"
+            }
+          }
+        ],
+        "rawInput": {
+          "command": "rm -f notes-old.txt"
+        }
+      },
+      "options": [
+        {
+          "optionId": "allow_once",
+          "name": "Allow once",
+          "kind": "allow_once"
+        },
+        {
+          "optionId": "allow_always",
+          "name": "Allow exact call for conversation",
+          "kind": "allow_always"
+        },
+        {
+          "optionId": "reject_once",
+          "name": "Reject once",
+          "kind": "reject_once"
+        },
+        {
+          "optionId": "reject_always",
+          "name": "Reject exact call for project",
+          "kind": "reject_always"
+        }
+      ]
+    }
+  }
+}

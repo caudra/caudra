@@ -1,0 +1,711 @@
+use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
+use caudra_agent::session::control::{
+    AutopilotRequest, ControlError, GoalAdmission, GoalRequest, LiveCommand, QueueRefusal,
+    RestoreMode, RestoreOutcome, RestoreRefusal, SessionCommand, SessionRequest,
+};
+use caudra_automation::request::AutomationRequest;
+use caudra_automation::snapshot::{ArmOrigin, PauseSource};
+use caudra_storage::id::CaudraId;
+use caudra_workflow::{LaunchRequest, WorkflowRequest};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::dispatch::ext_response;
+use crate::errors::{control_error, internal, invalid_params, parse_params};
+use crate::outbound::Caller;
+use crate::owner::{Owner, OwnerFuture};
+use crate::server::Server;
+
+pub(crate) const WORKFLOW_CONTROL: &str = "_caudra/workflow/control";
+pub(crate) const AUTOMATION_CONTROL: &str = "_caudra/automation/control";
+pub(crate) const GOAL_CONTROL: &str = "_caudra/goal/control";
+pub(crate) const AUTOPILOT_CONTROL: &str = "_caudra/autopilot/control";
+pub(crate) const SESSION_REVERT: &str = "_caudra/session/revert";
+pub(crate) const SESSION_UNREVERT: &str = "_caudra/session/unrevert";
+pub(crate) const LIVE_SWITCH: &str = "_caudra/session/liveSwitch";
+pub(crate) const RETRY_NOW: &str = "_caudra/session/retryNow";
+const EMPTY_SWITCH: &str = "liveSwitch requires a model or thinking setting";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Target {
+    session_id: SessionId,
+}
+
+#[derive(Deserialize)]
+struct Request<T> {
+    request: T,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum WorkflowAction {
+    List,
+    Start {
+        name: String,
+        #[serde(default)]
+        args: Value,
+        agent_budget: Option<u32>,
+    },
+    Status {
+        run_id: Option<String>,
+    },
+    Cancel {
+        run_id: String,
+    },
+    Resume {
+        run_id: String,
+        agent_budget: Option<u32>,
+    },
+    Ack {
+        run_id: String,
+        revision: u64,
+    },
+}
+
+impl From<WorkflowAction> for WorkflowRequest {
+    fn from(action: WorkflowAction) -> Self {
+        match action {
+            WorkflowAction::List => Self::List,
+            WorkflowAction::Start {
+                name,
+                args,
+                agent_budget,
+            } => Self::Start(LaunchRequest {
+                name,
+                args,
+                agent_budget,
+            }),
+            WorkflowAction::Status { run_id } => Self::Status { run_id },
+            WorkflowAction::Cancel { run_id } => Self::Stop { run_id },
+            WorkflowAction::Resume {
+                run_id,
+                agent_budget,
+            } => Self::Resume {
+                run_id,
+                agent_budget,
+            },
+            WorkflowAction::Ack { run_id, revision } => Self::AckCompletion { run_id, revision },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum AutomationAction {
+    List,
+    Validate {
+        name: String,
+    },
+    Arm {
+        name: String,
+        args: Option<Value>,
+    },
+    Disarm {
+        name: String,
+    },
+    Inspect {
+        name: String,
+    },
+    SetArgs {
+        name: String,
+        args: Value,
+    },
+    SetState {
+        name: String,
+        state: Value,
+        expected_revision: u64,
+    },
+    ClearState {
+        name: String,
+        expected_revision: u64,
+    },
+    History {
+        name: Option<String>,
+        limit: Option<usize>,
+    },
+    Pause,
+    Resume,
+}
+
+impl From<AutomationAction> for AutomationRequest {
+    fn from(action: AutomationAction) -> Self {
+        match action {
+            AutomationAction::List => Self::List,
+            AutomationAction::Validate { name } => Self::Validate { name },
+            AutomationAction::Arm { name, args } => Self::Arm {
+                name,
+                args,
+                origin: ArmOrigin::Manual,
+            },
+            AutomationAction::Disarm { name } => Self::Disarm { name },
+            AutomationAction::Inspect { name } => Self::Inspect {
+                name,
+                session_id: None,
+            },
+            AutomationAction::SetArgs { name, args } => Self::SetArgs { name, args },
+            AutomationAction::SetState {
+                name,
+                state,
+                expected_revision,
+            } => Self::SetState {
+                name,
+                state,
+                expected_revision,
+            },
+            AutomationAction::ClearState {
+                name,
+                expected_revision,
+            } => Self::ClearState {
+                name,
+                expected_revision,
+            },
+            AutomationAction::History { name, limit } => Self::History {
+                name,
+                fire_id: None,
+                limit,
+            },
+            AutomationAction::Pause => Self::Pause {
+                by: PauseSource::Sdk,
+            },
+            AutomationAction::Resume => Self::Resume,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum GoalAction {
+    Set { condition: String },
+    Clear,
+    SetContinuationLimit { limit: u32 },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum AutopilotAction {
+    Engage { goal: Option<String> },
+    Stop,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Revert {
+    item_id: CaudraId,
+    mode: Restore,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Restore {
+    Conversation,
+    Files,
+    Both,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Conversation {
+    task_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Switch {
+    task_id: Option<String>,
+    model: Option<String>,
+    thinking: Option<String>,
+}
+
+impl Server {
+    pub(crate) fn control_request(&self, method: &str, caller: Caller, raw: &Value) {
+        let prepared = (|| {
+            let target = parse_params::<Target>(raw)?;
+            let state = self.attached(&target.session_id, caller.connection)?;
+            if method == LIVE_SWITCH {
+                let switch = parse_params::<Switch>(raw)?;
+                if let Some(model) = switch.model
+                    && !self.params.model_policy.allows(&model)
+                {
+                    return Err(invalid_params(crate::dispatch::MODEL_NOT_ALLOWED));
+                }
+            }
+            Ok((state, operation(&state.owner, method, raw)?))
+        })();
+        let (state, operation) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let outbound = state.outbound.clone();
+        state.owner.dispatch(async move {
+            outbound.reply(
+                caller,
+                operation.await.and_then(|value| ext_response(&value)),
+            );
+        });
+    }
+}
+
+fn operation(owner: &Owner, method: &str, raw: &Value) -> Result<OwnerFuture<Value>, AcpError> {
+    Ok(match method {
+        WORKFLOW_CONTROL => {
+            let request = parse_params::<Request<WorkflowAction>>(raw)?.request.into();
+            project(
+                owner.request(|reply| SessionRequest::Workflow { request, reply }),
+                |response| json!(response),
+            )
+        }
+        AUTOMATION_CONTROL => {
+            let request = parse_params::<Request<AutomationAction>>(raw)?
+                .request
+                .into();
+            project(
+                owner.request(|reply| SessionRequest::Automation { request, reply }),
+                |response| json!(response),
+            )
+        }
+        GOAL_CONTROL => match parse_params::<Request<GoalAction>>(raw)?.request {
+            GoalAction::Set { condition } => project(
+                owner.command(|reply| SessionCommand::Goal(GoalRequest::Set { condition, reply })),
+                goal_admission,
+            ),
+            GoalAction::Clear => project(
+                owner.command(|reply| SessionCommand::Goal(GoalRequest::Clear { reply })),
+                |condition| json!({"cleared": condition}),
+            ),
+            GoalAction::SetContinuationLimit { limit } => project(
+                owner.command(move |reply| {
+                    SessionCommand::Goal(GoalRequest::SetContinuationLimit { limit, reply })
+                }),
+                |()| json!({}),
+            ),
+        },
+        AUTOPILOT_CONTROL => {
+            let request = match parse_params::<Request<AutopilotAction>>(raw)?.request {
+                AutopilotAction::Engage { goal } => AutopilotRequest::Engage { goal },
+                AutopilotAction::Stop => AutopilotRequest::Stop,
+            };
+            project(
+                owner.command(|reply| SessionCommand::Autopilot { request, reply }),
+                |receipt| json!({"engaged": receipt.engaged, "goal": receipt.goal.map(goal_admission)}),
+            )
+        }
+        SESSION_REVERT => {
+            let revert = parse_params::<Revert>(raw)?;
+            let mode = match revert.mode {
+                Restore::Conversation => RestoreMode::Conversation,
+                Restore::Files => RestoreMode::Files,
+                Restore::Both => RestoreMode::Both,
+            };
+            project(
+                owner.command(move |reply| SessionCommand::Revert {
+                    item_id: revert.item_id,
+                    mode,
+                    reply,
+                }),
+                restore_outcome,
+            )
+        }
+        SESSION_UNREVERT => project(
+            owner.command(|reply| SessionCommand::Unrevert { reply }),
+            restore_outcome,
+        ),
+        RETRY_NOW => {
+            let target = parse_params::<Conversation>(raw)?;
+            project(
+                owner.command(|reply| SessionCommand::Conversation {
+                    task_id: target.task_id,
+                    command: LiveCommand::RetryNow,
+                    reply,
+                }),
+                |()| json!({}),
+            )
+        }
+        LIVE_SWITCH => {
+            let switch = parse_params::<Switch>(raw)?;
+            if switch.model.is_none() && switch.thinking.is_none() {
+                return Err(invalid_params(EMPTY_SWITCH));
+            }
+            project(
+                owner.command(|reply| SessionCommand::SwitchConversation {
+                    task_id: switch.task_id,
+                    model: switch.model,
+                    thinking: switch.thinking,
+                    reply,
+                }),
+                |()| json!({}),
+            )
+        }
+        _ => return Err(AcpError::method_not_found()),
+    })
+}
+
+fn project<T: Send + 'static>(
+    operation: impl Future<Output = Result<T, ControlError>> + Send + 'static,
+    value: impl FnOnce(T) -> Value + Send + 'static,
+) -> OwnerFuture<Value> {
+    Box::pin(async move {
+        operation.await.map(value).map_err(|error| match error {
+            ControlError::Workflow(error) => internal(&error).data(json!({"error": error})),
+            ControlError::Automation(error) => internal(&error).data(json!({"error": error})),
+            error => control_error(error),
+        })
+    })
+}
+
+fn goal_admission(admission: GoalAdmission) -> Value {
+    match admission {
+        GoalAdmission::Started { run_id } => json!({"status": "started", "runId": run_id}),
+        GoalAdmission::Pending => json!({"status": "pending"}),
+        GoalAdmission::Refused(reason) => {
+            let (reason, detail) = match reason {
+                QueueRefusal::PlanChoice => ("planChoice", None),
+                QueueRefusal::Closed => ("closed", None),
+                QueueRefusal::Held => ("held", None),
+                QueueRefusal::Busy => ("busy", None),
+                QueueRefusal::AdmissionBlocked(detail) => ("admissionBlocked", Some(detail)),
+            };
+            json!({"status": "refused", "reason": reason, "detail": detail})
+        }
+    }
+}
+
+fn restore_outcome(outcome: RestoreOutcome) -> Value {
+    let status = match outcome {
+        RestoreOutcome::Applied => "applied",
+        RestoreOutcome::Rewound(_) => "rewound",
+        RestoreOutcome::Preview => "preview",
+        RestoreOutcome::Unchanged => "unchanged",
+        RestoreOutcome::Refused(refusal) => {
+            let reason = match refusal {
+                RestoreRefusal::Busy => "busy",
+                RestoreRefusal::Target(_) => "target",
+                RestoreRefusal::Files(_) => "files",
+                RestoreRefusal::Unsettled(_) => "unsettled",
+                RestoreRefusal::History(_) => "history",
+            };
+            return json!({"status": "refused", "reason": reason, "detail": refusal.detail()});
+        }
+    };
+    json!({"status": status})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use caudra_agent::session::control::AutopilotReceipt;
+    use caudra_automation::request::AutomationResponse;
+    use caudra_config::ModelPolicy;
+    use caudra_workflow::{WorkflowError, WorkflowResponse};
+    use test_case::test_case;
+
+    use super::{
+        AUTOMATION_CONTROL, AUTOPILOT_CONTROL, EMPTY_SWITCH, GOAL_CONTROL, LIVE_SWITCH, RETRY_NOW,
+        SESSION_REVERT, SESSION_UNREVERT, WORKFLOW_CONTROL,
+    };
+    use super::{
+        ArmOrigin, AutomationRequest, AutopilotRequest, ControlError, GoalAdmission, GoalRequest,
+        LaunchRequest, LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, RestoreRefusal,
+        SessionCommand, SessionRequest, Value, WorkflowRequest, json,
+    };
+    use crate::dispatch::MODEL_NOT_ALLOWED;
+    use crate::errors::INITIALIZE_FIRST;
+    use crate::outbound::ConnectionId;
+    use crate::test_support::{
+        FIXTURE_MESSAGE_ID, PROMPT_ID, SELECTED_SPEC, TestServer, control_request,
+    };
+
+    const NAME: &str = "review";
+    const RUN: &str = "workflow-run";
+    const TASK: &str = "selected-task";
+    const CONDITION: &str = "the checks pass";
+    const BLOCKED: &str = "finish choosing a plan first";
+    const EDITED: &str = "a reverted file changed since";
+    const BUDGET: u32 = 4;
+    const REVISION: u64 = 7;
+
+    fn send(test: &mut TestServer, method: &str, mut params: Value) {
+        params["sessionId"] = json!(test.sid);
+        test.server
+            .handle_message(json!({"id": PROMPT_ID, "method": method, "params": params}));
+    }
+
+    #[test_case(json!({"action": "list"}), WorkflowRequest::List; "list")]
+    #[test_case(json!({"action": "start", "name": NAME, "args": {"target": TASK}, "agentBudget": BUDGET}), WorkflowRequest::Start(LaunchRequest {name: NAME.into(), args: json!({"target": TASK}), agent_budget: Some(BUDGET)}); "start")]
+    #[test_case(json!({"action": "status", "runId": RUN}), WorkflowRequest::Status {run_id: Some(RUN.into())}; "status")]
+    #[test_case(json!({"action": "cancel", "runId": RUN}), WorkflowRequest::Stop {run_id: RUN.into()}; "cancel")]
+    #[test_case(json!({"action": "resume", "runId": RUN, "agentBudget": BUDGET}), WorkflowRequest::Resume {run_id: RUN.into(), agent_budget: Some(BUDGET)}; "resume")]
+    #[test_case(json!({"action": "ack", "runId": RUN, "revision": REVISION}), WorkflowRequest::AckCompletion {run_id: RUN.into(), revision: REVISION}; "ack")]
+    fn workflow_requests_reach_the_owner(action: Value, expected: WorkflowRequest) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(&mut test, WORKFLOW_CONTROL, json!({"request": action}));
+        let SessionRequest::Workflow { request, reply } = control_request(&requests) else {
+            panic!("expected workflow request")
+        };
+        assert_eq!(request, expected);
+        reply.send(Ok(WorkflowResponse::Ack));
+        assert_eq!(test.awaited_message()["result"], json!({"kind": "ack"}));
+    }
+
+    #[test_case(json!({"action": "arm", "name": NAME, "args": {"target": TASK}}), AutomationRequest::Arm {name: NAME.into(), args: Some(json!({"target": TASK})), origin: ArmOrigin::Manual}; "arm_as_manual")]
+    #[test_case(json!({"action": "setState", "name": NAME, "state": {}, "expectedRevision": REVISION}), AutomationRequest::SetState {name: NAME.into(), state: json!({}), expected_revision: REVISION}; "revision_fenced_state")]
+    #[test_case(json!({"action": "inspect", "name": NAME}), AutomationRequest::Inspect {name: NAME.into(), session_id: None}; "current_session_only")]
+    fn automation_requests_preserve_owner_authority(action: Value, expected: AutomationRequest) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(&mut test, AUTOMATION_CONTROL, json!({"request": action}));
+        let SessionRequest::Automation { request, reply } = control_request(&requests) else {
+            panic!("expected automation request")
+        };
+        assert_eq!(request, expected);
+        reply.send(Ok(AutomationResponse::Ack));
+        assert_eq!(test.awaited_message()["result"], json!({"kind": "ack"}));
+    }
+
+    #[test_case(WORKFLOW_CONTROL, json!({"action": "shutdown"}); "no_workflow_shutdown")]
+    #[test_case(WORKFLOW_CONTROL, json!({"action": "trust", "name": NAME, "digest": RUN}); "no_workflow_trust")]
+    #[test_case(AUTOMATION_CONTROL, json!({"action": "trust", "name": NAME, "digest": RUN}); "no_automation_trust")]
+    #[test_case(AUTOMATION_CONTROL, json!({"action": "arm", "name": NAME, "origin": "always"}); "no_spoofed_origin")]
+    #[test_case(AUTOMATION_CONTROL, json!({"action": "inspect", "name": NAME, "sessionId": RUN}); "no_cross_session_inspection")]
+    fn internal_controls_are_not_wire_requests(method: &str, action: Value) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(&mut test, method, json!({"request": action}));
+        assert!(test.next_message().get("error").is_some());
+        assert!(requests.is_empty());
+    }
+
+    #[test_case("conversation", RestoreMode::Conversation; "conversation")]
+    #[test_case("files", RestoreMode::Files; "files")]
+    #[test_case("both", RestoreMode::Both; "both")]
+    fn revert_preserves_the_requested_restore_mode(mode: &str, expected: RestoreMode) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(
+            &mut test,
+            SESSION_REVERT,
+            json!({"itemId": FIXTURE_MESSAGE_ID, "mode": mode}),
+        );
+        let SessionRequest::Command(SessionCommand::Revert {
+            item_id,
+            mode,
+            reply,
+        }) = control_request(&requests)
+        else {
+            panic!("expected revert request")
+        };
+        assert_eq!(item_id.to_string(), FIXTURE_MESSAGE_ID);
+        assert_eq!(mode, expected);
+        reply.send(Ok(RestoreOutcome::Preview));
+        assert_eq!(
+            test.awaited_message()["result"],
+            json!({"status": "preview"})
+        );
+    }
+
+    #[test_case(false; "live_switch")]
+    #[test_case(true; "retry_now")]
+    fn conversation_controls_keep_the_target_task(retry: bool) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(
+            &mut test,
+            if retry { RETRY_NOW } else { LIVE_SWITCH },
+            json!({"taskId": TASK, "thinking": "off"}),
+        );
+        let reply = match control_request(&requests) {
+            SessionRequest::Command(SessionCommand::Conversation {
+                task_id,
+                command: LiveCommand::RetryNow,
+                reply,
+            }) if retry => {
+                assert_eq!(task_id.as_deref(), Some(TASK));
+                reply
+            }
+            SessionRequest::Command(SessionCommand::SwitchConversation {
+                task_id,
+                model,
+                thinking,
+                reply,
+            }) if !retry => {
+                assert_eq!(task_id.as_deref(), Some(TASK));
+                assert!(model.is_none());
+                assert_eq!(thinking.as_deref(), Some("off"));
+                reply
+            }
+            _ => panic!("expected conversation control"),
+        };
+        reply.send(Ok(()));
+        assert_eq!(test.awaited_message()["result"], json!({}));
+    }
+
+    #[test]
+    fn goal_and_autopilot_return_the_owners_admission() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(
+            &mut test,
+            GOAL_CONTROL,
+            json!({"request": {"action": "set", "condition": CONDITION}}),
+        );
+        let SessionRequest::Command(SessionCommand::Goal(GoalRequest::Set { condition, reply })) =
+            control_request(&requests)
+        else {
+            panic!("expected goal admission")
+        };
+        assert_eq!(condition, CONDITION);
+        reply.send(Ok(GoalAdmission::Pending));
+        assert_eq!(
+            test.awaited_message()["result"],
+            json!({"status": "pending"})
+        );
+        send(
+            &mut test,
+            AUTOPILOT_CONTROL,
+            json!({"request": {"action": "engage", "goal": CONDITION}}),
+        );
+        let SessionRequest::Command(SessionCommand::Autopilot {
+            request: AutopilotRequest::Engage { goal },
+            reply,
+        }) = control_request(&requests)
+        else {
+            panic!("expected autopilot admission")
+        };
+        assert_eq!(goal.as_deref(), Some(CONDITION));
+        reply.send(Ok(AutopilotReceipt {
+            engaged: true,
+            goal: Some(GoalAdmission::Pending),
+        }));
+        assert_eq!(
+            test.awaited_message()["result"],
+            json!({"engaged": true, "goal": {"status": "pending"}})
+        );
+    }
+
+    #[test]
+    fn workflow_errors_keep_their_typed_detail() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(
+            &mut test,
+            WORKFLOW_CONTROL,
+            json!({"request": {"action": "cancel", "runId": RUN}}),
+        );
+        let SessionRequest::Workflow { reply, .. } = control_request(&requests) else {
+            panic!("expected workflow request")
+        };
+        let error = WorkflowError::UnknownRun { run_id: RUN.into() };
+        let expected = json!(error);
+        reply.send(Err(ControlError::Workflow(error)));
+        assert_eq!(test.awaited_message()["error"]["data"]["error"], expected);
+    }
+
+    #[test_case(QueueRefusal::Held, "held", None; "held")]
+    #[test_case(QueueRefusal::AdmissionBlocked(BLOCKED.into()), "admissionBlocked", Some(BLOCKED); "admission_detail")]
+    fn refused_goals_keep_the_owners_reason(
+        refusal: QueueRefusal,
+        reason: &str,
+        detail: Option<&str>,
+    ) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(
+            &mut test,
+            GOAL_CONTROL,
+            json!({"request": {"action": "set", "condition": CONDITION}}),
+        );
+        let SessionRequest::Command(SessionCommand::Goal(GoalRequest::Set { reply, .. })) =
+            control_request(&requests)
+        else {
+            panic!("expected goal admission")
+        };
+        reply.send(Ok(GoalAdmission::Refused(refusal)));
+        assert_eq!(
+            test.awaited_message()["result"],
+            json!({"status": "refused", "reason": reason, "detail": detail})
+        );
+    }
+
+    #[test_case(RestoreRefusal::Busy, "busy", None; "busy")]
+    #[test_case(RestoreRefusal::Files(EDITED.into()), "files", Some(EDITED); "files_detail")]
+    fn refused_reverts_keep_the_owners_reason(
+        refusal: RestoreRefusal,
+        reason: &str,
+        detail: Option<&str>,
+    ) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(&mut test, SESSION_UNREVERT, json!({}));
+        let SessionRequest::Command(SessionCommand::Unrevert { reply }) =
+            control_request(&requests)
+        else {
+            panic!("expected unrevert request")
+        };
+        reply.send(Ok(RestoreOutcome::Refused(refusal)));
+        assert_eq!(
+            test.awaited_message()["result"],
+            json!({"status": "refused", "reason": reason, "detail": detail})
+        );
+    }
+
+    #[test]
+    fn live_switch_cannot_bypass_the_hosts_model_policy() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        Arc::get_mut(&mut test.server.params).unwrap().model_policy =
+            Arc::new(ModelPolicy::new(&[], &[SELECTED_SPEC.into()]).unwrap());
+        send(
+            &mut test,
+            LIVE_SWITCH,
+            json!({"model": SELECTED_SPEC, "taskId": TASK}),
+        );
+        assert_eq!(test.next_message()["error"]["data"], MODEL_NOT_ALLOWED);
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn an_empty_live_switch_does_not_reach_the_owner() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        send(&mut test, LIVE_SWITCH, json!({}));
+        assert_eq!(test.next_message()["error"]["data"], EMPTY_SWITCH);
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn every_new_control_requires_initialization() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.server
+            .connections
+            .get_mut(&ConnectionId::TEST)
+            .unwrap()
+            .client = None;
+        for method in [
+            WORKFLOW_CONTROL,
+            AUTOMATION_CONTROL,
+            GOAL_CONTROL,
+            AUTOPILOT_CONTROL,
+            SESSION_REVERT,
+            SESSION_UNREVERT,
+            LIVE_SWITCH,
+            RETRY_NOW,
+        ] {
+            send(&mut test, method, json!({}));
+            assert_eq!(test.next_message()["error"]["message"], INITIALIZE_FIRST);
+        }
+        assert!(requests.is_empty());
+    }
+}

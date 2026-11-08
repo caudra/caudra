@@ -1,14 +1,14 @@
 //! The pinned servers under `tests/mcp-servers`, each reached the way a user's `mcp.toml` would
-//! reach it, and snippets run on them through the real `mcp` gateway and Monty worker.
+//! reach it, and snippets run on them through the real `mcp` gateway and JavaScript runtime.
 
 use std::collections::HashMap;
 use std::env;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use caudra_agent::code::gateway;
+use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::output::{CodeOutcome, CodeOutput};
 use caudra_agent::code::runner::install;
 use caudra_agent::mcp::McpSession;
@@ -24,7 +24,6 @@ use caudra_agent::tools::ToolContext;
 use caudra_agent::tools::test_support::stub_ctx_asking;
 use caudra_agent::{AgentEvent, AgentMode, Envelope, EventSender};
 use caudra_config::PermissionsConfig;
-use caudra_workcell::WorkcellScriptRunner;
 use isahc::{ReadResponseExt, Request, RequestExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -37,7 +36,6 @@ pub const HOME_ASSISTANT: &str = "home-assistant";
 pub const PLAN_FILE: &str = "/tmp/caudra-mcp-it-plan.md";
 pub const PLAN_REFUSAL: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only";
 
-const WORKER_ENV: &str = "WORKCELL_MCP_CODE_WORKER";
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const HOME_ASSISTANT_URL_ENV: &str = "CAUDRA_IT_HOME_ASSISTANT_URL";
 const HOME_ASSISTANT_TOKEN_ENV: &str = "CAUDRA_IT_HOME_ASSISTANT_TOKEN";
@@ -103,9 +101,7 @@ pub struct Servers {
 
 impl Servers {
     pub fn connect(servers: Vec<Server>, mode: AgentMode, permission_mode: PermissionMode) -> Self {
-        install(Arc::new(WorkcellScriptRunner::standalone(
-            env::var_os(WORKER_ENV).map(PathBuf::from),
-        )));
+        install(Arc::new(JsRunner::default()));
         let config = McpConfig {
             sources: servers
                 .iter()

@@ -1,0 +1,29 @@
+=== before
+<~static int is_blank(const char *line) {
+    return line[0] == '\0';
+}
+
+~>int count_lines(const char **lines, int n) {
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        if (!is_blank(lines[i])) {
+            count++;
+        }
+    }
+    return count;
+}
+=== after
+int count_lines(const char **lines, int n) {
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        if (!is_blank(lines[i])) {
+            count++;
+        }
+    }
+    return count;
+}
+<~
+static int is_blank(const char *line) {
+    return line[0] == '\0';
+}
+~>

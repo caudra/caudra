@@ -17,8 +17,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use super::code_view::{
-    BodySource, TreeFolds, body_window, highlighted_body, json_body, plain_body, tree_body,
-    truncation_line,
+    BodySource, TreeFolds, body_window, json_body, plain_body, tree_body, truncation_line,
 };
 use super::literal;
 use super::mcp_card::decisions;
@@ -31,10 +30,6 @@ const STOPPED: &str = "Stopped: ";
 const CANCELLED: &str = "Cancelled";
 const TIMED_OUT: &str = "Timed out after ";
 const KIND_SEPARATOR: &str = ": ";
-const REPAIRED: &str = "Repaired: ";
-const REPAIR_SEPARATOR: &str = ", ";
-const RAN_AS_LABEL: &str = "Ran as Python:";
-const PYTHON_LANGUAGE: &str = "python";
 const LINE_BREAK: char = '\n';
 
 /// A run of the card's lines, the text a selection over them copies (`None` is chrome), and for
@@ -224,7 +219,7 @@ impl<'a> Tail<'a> {
 /// What the snippet printed and ended on, the text of each held to `budget` lines, then how it
 /// failed. The flag says the budget left something out.
 ///
-/// A dict or a list printed on its own, or ended on, is a tree that rests as its root row, which
+/// An object or an array printed on its own, or ended on, is a tree that rests as its root row, which
 /// opens whole, and `folds` says which nodes a click moved, each tree numbered in the order it
 /// draws. A tree is never cut short: what it hides is the reader's to fold.
 pub(crate) fn tail(
@@ -285,24 +280,7 @@ pub(crate) fn tail(
     if let Some(note) = &output.state_note {
         blocks.push(Block::chrome(label_line(note, theme.tool_dim)));
     }
-    if !output.repairs.is_empty() {
-        let repairs = format!("{REPAIRED}{}", output.repairs.join(REPAIR_SEPARATOR));
-        blocks.push(Block::chrome(label_line(&repairs, theme.tool_dim)));
-    }
-    if let Some(python) = &output.ran_as {
-        blocks.push(Block::chrome(label_line(RAN_AS_LABEL, theme.accent)));
-        blocks.push(python_block(python, width));
-    }
     (blocks, truncated)
-}
-
-/// `python` coloured as Python, copied as its plain text in a Python fence.
-fn python_block(python: &str, width: u16) -> Block {
-    let (_, mut source) = plain_body(python, width);
-    for code in &mut source.code {
-        code.language = Some(PYTHON_LANGUAGE.to_owned());
-    }
-    Block::text((highlighted_body(python, PYTHON_LANGUAGE, width), source))
 }
 
 /// A part of what the snippet printed or ended on, as it draws.
@@ -554,8 +532,10 @@ pub(crate) mod tests {
             "hosted": {
                 "tool": HOSTED_TOOL,
                 "output": serde_json::to_value(ToolOutput::SavedImage {
+                    media: None,
                     path: SAVED_PATH.to_owned(),
                     text: String::new(),
+                    generated: None,
                 })
                 .unwrap(),
             },
@@ -593,7 +573,7 @@ pub(crate) mod tests {
         assert_eq!(texts.last().map(String::as_str), Some("RuntimeError: boom"));
     }
 
-    pub(crate) const DUMP: &str = "{'title': 't'}";
+    pub(crate) const DUMP: &str = r#"{"title": "t"}"#;
 
     /// A run that printed only what its history call answered.
     pub(crate) fn repeating_run() -> CodeOutput {
@@ -620,7 +600,7 @@ pub(crate) mod tests {
         }
     }
 
-    const NESTED: &str = "{'a': {'b': 1}}";
+    const NESTED: &str = r#"{"a": {"b": 1}}"#;
     const NESTED_OPEN: &str = "  \u{25be} \"a\": {";
     const NESTED_FOLDED: &str = "  \u{25b8} \"a\": {\u{2026}} 1 key";
     const NESTED_FIELD: &str = "      \"b\": 1";
@@ -658,7 +638,7 @@ pub(crate) mod tests {
         (text.to_owned(), node)
     }
 
-    /// A dict or a list rests as its root row, which a click opens whole and folds again; a line
+    /// An object or an array rests as its root row, which a click opens whole and folds again; a line
     /// of it among text is a tree of its own, and the value the snippet ended on is another.
     #[test_case(printing(DUMP, None), &[] => vec![row(PRINTED_LABEL, None), row(DUMP_ROOT, Some(ROOT))] ; "a_printed_value_rests_folded")]
     #[test_case(printing(DUMP, None), &[ROOT] => vec![row(PRINTED_LABEL, None), row(DUMP_OPEN, Some(ROOT)), row(DUMP_FIELD, None), row(DUMP_CLOSE, None)] ; "a_click_opens_it_whole")]
@@ -723,42 +703,5 @@ pub(crate) mod tests {
             &TreeFolds::default(),
         );
         assert!(blocks.is_empty() && !truncated);
-    }
-
-    #[test]
-    fn the_tail_ends_on_what_was_repaired_before_the_run() {
-        let output = CodeOutput {
-            repairs: vec![
-                "imported `asyncio`".to_owned(),
-                "imported `json`".to_owned(),
-            ],
-            ..CodeOutput::default()
-        };
-        let (blocks, _) = tail(Tail::new(&output), usize::MAX, WIDTH, &TreeFolds::default());
-        assert_eq!(
-            texts(&blocks),
-            [format!(
-                "{REPAIRED}imported `asyncio`{REPAIR_SEPARATOR}imported `json`"
-            )]
-        );
-    }
-
-    const TRANSLATED_REPAIR: &str = "ran the JavaScript as Python";
-    const RAN_AS: &str = "x = 1\nx";
-    const RAN_AS_LINES: [&str; 2] = ["x = 1", "x"];
-
-    #[test]
-    fn the_tail_shows_the_python_a_javascript_snippet_ran_as() {
-        let output = CodeOutput {
-            repairs: vec![TRANSLATED_REPAIR.to_owned()],
-            ran_as: Some(RAN_AS.to_owned()),
-            ..CodeOutput::default()
-        };
-        let (blocks, _) = tail(Tail::new(&output), usize::MAX, WIDTH, &TreeFolds::default());
-        let texts = texts(&blocks);
-        assert_eq!(texts[1], RAN_AS_LABEL, "{texts:?}");
-        assert_eq!(texts[2..], RAN_AS_LINES, "{texts:?}");
-        let copied = blocks.last().and_then(|block| block.source.as_ref());
-        assert_eq!(copied.map(|source| source.text.as_str()), Some(RAN_AS));
     }
 }

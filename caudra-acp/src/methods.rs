@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     AgentCapabilities, AuthMethod, Implementation, InitializeResponse, LoadSessionResponse,
@@ -9,7 +7,7 @@ use agent_client_protocol_schema::v1::{
     SessionForkCapabilities, SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
     SessionResumeCapabilities,
 };
-use caudra_agent::tools::native::plan::PlanTarget;
+use caudra_agent::session::control::UnsupportedControl;
 use caudra_providers::ThinkingConfig;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::model::Model;
@@ -17,6 +15,8 @@ use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 
 use crate::child_work::META_CHILD_WORK;
+use crate::owner::Owner;
+use crate::session::SessionState;
 use crate::translate::META_NAMESPACE;
 use crate::turn::META_STEERING;
 
@@ -43,6 +43,115 @@ const FAST_NAME: &str = "Fast mode";
 const FAST_DESCRIPTION: &str = "Faster output at premium rates";
 const PROVIDER_SEPARATOR: char = '/';
 const MODES: [(&str, &str); 2] = [(MODE_BUILD, "Build"), (MODE_PLAN, "Plan")];
+
+pub(crate) const META_FEATURES: &str = "features";
+/// A prompt may carry a PDF as an `application/pdf` blob resource.
+pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
+/// A side question may start a new thread. A session's owner that keeps its
+/// own threads never offers it.
+const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
+/// The `_caudra` extensions a structured client can build controls on; a
+/// server that sends no list predates every one of them.
+pub(crate) const FEATURES: [&str; 18] = [
+    "queue",
+    "queue/messageId",
+    "session/fork",
+    "session/rewind",
+    "session/retry",
+    "session/rename",
+    "session/list/arrangement",
+    "models/favorite",
+    "task/guide",
+    "task/list",
+    "task/transcript",
+    PROMPT_PDF_FEATURE,
+    "task/transcript/tail",
+    "btw",
+    "btw/shared",
+    "session/changes",
+    "mcp/resources",
+    "session/new/model",
+];
+
+const SESSION_CONTROLS: [&str; 12] = [
+    "workflow",
+    "automation",
+    "goal",
+    "autopilot",
+    "session/revert",
+    "session/unrevert",
+    "session/liveSwitch",
+    "session/retryNow",
+    "session/compact",
+    "session/cancel",
+    "queue/lanes",
+    "btw/tasks",
+];
+
+pub(crate) fn session_meta(state: &SessionState, meta: Option<Meta>) -> Meta {
+    let mut meta = meta.unwrap_or_default();
+    meta.entry(META_NAMESPACE.to_owned())
+        .or_insert_with(|| json!({}))[META_FEATURES] = json!(session_features(state));
+    meta
+}
+
+fn session_features(state: &SessionState) -> Vec<&'static str> {
+    let capabilities = state.owner.control().capabilities();
+    FEATURES
+        .into_iter()
+        .chain(SESSION_CONTROLS)
+        .chain([BTW_NEW_THREAD_FEATURE])
+        .filter(|feature| {
+            let requires: &[UnsupportedControl] = match *feature {
+                "queue" | "queue/messageId" | "queue/lanes" => &[UnsupportedControl::Queue],
+                "session/fork" if matches!(state.owner, Owner::Adopted { fork: None, .. }) => {
+                    return false;
+                }
+                "session/fork" => &[UnsupportedControl::Fork],
+                "session/rewind" => &[UnsupportedControl::Rewind],
+                "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
+                "session/rename" => &[UnsupportedControl::Title],
+                "task/guide" => &[UnsupportedControl::TaskGuidance],
+                "workflow" => &[UnsupportedControl::Workflow],
+                "automation" => &[UnsupportedControl::Automation],
+                "goal" => &[
+                    UnsupportedControl::GoalState,
+                    UnsupportedControl::GoalAdmission,
+                ],
+                "autopilot" if state.owner.spawned().is_some() => &[UnsupportedControl::Autopilot],
+                "autopilot" => &[
+                    UnsupportedControl::Autopilot,
+                    UnsupportedControl::GoalAdmission,
+                ],
+                "session/revert" => &[UnsupportedControl::Revert],
+                "session/unrevert" => &[UnsupportedControl::Unrevert],
+                "session/liveSwitch" => &[UnsupportedControl::LiveSwitch],
+                "session/retryNow" => &[UnsupportedControl::RetryNow],
+                "session/compact" if matches!(state.owner, Owner::Adopted { .. }) => {
+                    &[UnsupportedControl::Queue, UnsupportedControl::Compact]
+                }
+                "session/compact" => &[UnsupportedControl::Compact],
+                "session/cancel" if state.owner.spawned().is_some() => {
+                    &[UnsupportedControl::CancelAll]
+                }
+                "session/cancel" => &[UnsupportedControl::CancelRun],
+                BTW_NEW_THREAD_FEATURE if state.owner.spawned().is_none() => return false,
+                "btw" | "btw/shared" | "btw/tasks" | BTW_NEW_THREAD_FEATURE => {
+                    &[UnsupportedControl::AsideThreads]
+                }
+                "task/transcript" | "task/transcript/tail"
+                    if state.owner.background().is_none() =>
+                {
+                    return false;
+                }
+                _ => &[],
+            };
+            requires
+                .iter()
+                .all(|capability| capabilities.supports(capability))
+        })
+        .collect()
+}
 
 struct PermissionChoice {
     mode: PermissionMode,
@@ -74,8 +183,17 @@ const PERMISSION_MODES: [PermissionChoice; 3] = [
 ];
 
 /// `catalog` rides in `_meta.caudra`, so a client can offer models before it
-/// opens a session.
-pub fn initialize_response(auth_method: AuthMethod, catalog: Value) -> InitializeResponse {
+/// opens a session. Only a `structured` client is told [`FEATURES`], so the
+/// answer other clients read stays as it was.
+pub fn initialize_response(
+    auth_method: AuthMethod,
+    catalog: Value,
+    structured: bool,
+) -> InitializeResponse {
+    let mut extensions = json!({ META_STEERING: true, META_CHILD_WORK: true });
+    if structured {
+        extensions[META_FEATURES] = json!(FEATURES);
+    }
     InitializeResponse::new(ProtocolVersion::V1)
         .agent_capabilities(
             AgentCapabilities::new()
@@ -90,10 +208,7 @@ pub fn initialize_response(auth_method: AuthMethod, catalog: Value) -> Initializ
                         .delete(SessionDeleteCapabilities::new())
                         .fork(SessionForkCapabilities::new()),
                 )
-                .meta(Meta::from_iter([(
-                    META_NAMESPACE.to_owned(),
-                    json!({ META_STEERING: true, META_CHILD_WORK: true }),
-                )])),
+                .meta(Meta::from_iter([(META_NAMESPACE.to_owned(), extensions)])),
         )
         .auth_methods(vec![auth_method])
         .agent_info(Implementation::new(AGENT_NAME, VERSION).title(AGENT_TITLE.to_owned()))
@@ -237,12 +352,21 @@ pub fn permissions_config_option(current: &PermissionMode) -> SessionConfigOptio
             SessionConfigSelectOption::new(choice.id, choice.name).description(choice.description)
         })
         .collect();
-    let current = PERMISSION_MODES
+    SessionConfigOption::select(
+        PERMISSIONS_CONFIG_ID,
+        PERMISSIONS_NAME,
+        permission_mode_id(current),
+        options,
+    )
+    .description(PERMISSIONS_DESCRIPTION)
+}
+
+/// The value id the `permissions` option names `mode` by.
+pub fn permission_mode_id(mode: &PermissionMode) -> &'static str {
+    PERMISSION_MODES
         .iter()
-        .find(|choice| choice.mode == *current)
-        .map_or(PERMISSION_MODES[0].id, |choice| choice.id);
-    SessionConfigOption::select(PERMISSIONS_CONFIG_ID, PERMISSIONS_NAME, current, options)
-        .description(PERMISSIONS_DESCRIPTION)
+        .find(|choice| choice.mode == *mode)
+        .map_or(PERMISSION_MODES[0].id, |choice| choice.id)
 }
 
 pub fn permission_mode(value: &str) -> Option<PermissionMode> {
@@ -252,47 +376,65 @@ pub fn permission_mode(value: &str) -> Option<PermissionMode> {
         .map(|choice| choice.mode.clone())
 }
 
-pub fn mode_id_to_agent_mode(mode_id: &str, cwd: &Path) -> Option<caudra_agent::AgentMode> {
-    match mode_id {
-        MODE_BUILD => Some(caudra_agent::AgentMode::Build),
-        MODE_PLAN => {
-            let storage = caudra_storage::StateDir::resolve().ok()?;
-            let plan_path = caudra_storage::plans::new_plan_path(&storage, cwd).ok()?;
-            Some(caudra_agent::AgentMode::Plan(plan_path))
-        }
-        _ => None,
-    }
-}
-
-/// Plan reuses the session's plan and allocates one only when it has none.
-pub fn mode_id_to_agent_mode_for_session(
-    mode_id: &str,
-    cwd: &Path,
-    workspace: Option<&caudra_workspace::WorkspaceSession>,
-    documents: Option<&caudra_storage::local_documents::LocalDocumentStore>,
-    session_id: &str,
-    plan: Option<&PlanTarget>,
-) -> Option<caudra_agent::AgentMode> {
-    match (mode_id, plan, workspace, documents) {
-        (MODE_PLAN, Some(plan), _, _) => Some(caudra_agent::AgentMode::planning(plan.clone())),
-        (MODE_PLAN, None, Some(workspace), Some(documents)) => documents
-            .create_plan(workspace.binding().project().key(), session_id)
-            .ok()
-            .map(caudra_agent::AgentMode::RemotePlan),
-        _ => mode_id_to_agent_mode(mode_id, cwd),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::*;
-    use crate::test_support::{FAST_SPEC, LEVELS, OFFLINE_SPEC, SELECTED_SPEC, effort_model};
+    use crate::test_support::{
+        FAST_SPEC, LEVELS, OFFLINE_SPEC, SELECTED_SPEC, TestServer, effort_model,
+    };
 
     const OFF: &str = "off";
     const UNLISTED: &str = "openai/unlisted-model";
+
+    #[test]
+    fn headless_session_features_exclude_controls_its_gate_refuses() {
+        let test = TestServer::with_session();
+        let features = session_features(test.session());
+        assert!(features.contains(&"session/rename"));
+        assert!(features.contains(&"session/rewind"));
+        assert!(features.contains(&"session/compact"));
+        for feature in [
+            "queue",
+            "queue/messageId",
+            "queue/lanes",
+            "session/fork",
+            "session/retry",
+            "session/cancel",
+            "session/liveSwitch",
+            "session/retryNow",
+            "session/revert",
+            "session/unrevert",
+            "goal",
+        ] {
+            assert!(features.contains(&feature), "{feature}");
+        }
+        for feature in [
+            "autopilot",
+            "btw",
+            "btw/shared",
+            "btw/tasks",
+            BTW_NEW_THREAD_FEATURE,
+            "workflow",
+            "automation",
+        ] {
+            assert!(!features.contains(&feature), "{feature}");
+        }
+    }
+
+    #[test]
+    fn adoption_does_not_advertise_a_fork_without_owner_handoff() {
+        let mut test = TestServer::with_session();
+        let _requests = test.adopt_session_control();
+        let features = session_features(test.session());
+        assert!(!features.contains(&"session/fork"));
+        assert!(!features.contains(&BTW_NEW_THREAD_FEATURE));
+        for feature in SESSION_CONTROLS.into_iter().chain(["btw", "btw/shared"]) {
+            assert!(features.contains(&feature), "{feature}");
+        }
+    }
 
     fn settings<'a>(
         model: &'a Model,

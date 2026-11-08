@@ -6,17 +6,19 @@
 
 use std::sync::Arc;
 
-use async_lock::Mutex as AsyncMutex;
 use caudra_config::CODE_TOOL_NAME;
-use caudra_providers::Model;
+use caudra_providers::{ImageSource, Model};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use thiserror::Error;
 
 use super::budget::{Overrun, RunBudget, Spend};
 use super::{Agent, AgentParams, AgentRunParams, History};
+use crate::AnswerBroker;
 use crate::cancel::CancelTrigger;
+use crate::commits::CommitRef;
 use crate::context::RequestPrefix;
+use crate::mentions::Mention;
 use crate::tools::{
     AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME,
     FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME,
@@ -25,6 +27,22 @@ use crate::tools::{
 };
 use crate::types::{AgentEvent, Envelope};
 use crate::{AgentError, AgentInput, AgentMode, DoneReason};
+
+mod event;
+mod session;
+mod source;
+mod thread;
+
+pub use event::{
+    AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideStep, AsideStepKind,
+    AsideToolStatus,
+};
+pub use session::{
+    CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, SessionAsides, catch_up_question,
+    reads_a_prompt,
+};
+pub use source::{AsideReply, AsideSource, answer_aside};
+pub use thread::{AsideThread, ConversationMark, final_answer, message_text};
 
 /// What a side question may call. Each call is also held to read-only
 /// effects when it runs, so `shell` and `code` reach only their reads. The
@@ -66,6 +84,25 @@ things up, but you cannot change files or any other state.\n\
 const ASIDE_BUDGET: RunBudget =
     RunBudget::counting_host_calls(MAX_ASIDE_TOOL_CALLS, MAX_ASIDE_TOKENS);
 
+/// What a side question asks: its text, and what the composer attached to
+/// it, sent as the conversation's own prompts send them.
+#[derive(Clone, Debug, Default)]
+pub struct AsideQuestion {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+    pub mentions: Vec<Mention>,
+    pub commits: Vec<CommitRef>,
+}
+
+impl AsideQuestion {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AsideError {
     #[error(transparent)]
@@ -98,11 +135,12 @@ pub async fn run_aside(
     root: String,
     prefix: &RequestPrefix,
     history: &mut History,
-    question: String,
+    question: AsideQuestion,
 ) -> Result<DoneReason, AsideError> {
     let (agent_tx, agent_rx) = flume::unbounded();
     let (stop, cancel) = ctx.cancel.child();
-    let (_, unanswered) = flume::unbounded();
+    let answers = Arc::new(AnswerBroker::default());
+    answers.close();
     let params = AgentParams {
         cache_key: prefix.cache_key.clone(),
         tool_filter: aside_filter(ctx, &prefix.model),
@@ -132,14 +170,16 @@ pub async fn run_aside(
     .with_mcp(ctx.mcp.clone())
     .with_cancel(cancel)
     .with_auto_compact(false)
-    .with_user_response_rx(Arc::new(AsyncMutex::new(unanswered)));
+    .with_answers(answers);
     let input = AgentInput {
-        message: question,
+        message: question.text,
+        message_id: None,
         mode: AgentMode::ReadOnly,
         plan: None,
-        images: Vec::new(),
-        mentions: Vec::new(),
-        commits: Vec::new(),
+        images: question.images,
+        documents: Vec::new(),
+        mentions: question.mentions,
+        commits: question.commits,
         preamble: Vec::new(),
         thinking: prefix.opts.thinking.clone(),
         fast: prefix.opts.fast,
@@ -221,23 +261,28 @@ impl Watch {
 mod tests {
     use std::borrow::Cow;
     use std::collections::{HashSet, VecDeque};
-    use std::path::PathBuf;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::slice;
     use std::sync::Mutex;
 
     use caudra_config::decisions::DecisionsConfig;
     use caudra_config::{AgentConfig, DefaultEffect, FeatureFlags, PermissionsConfig};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        CacheKey, ContentBlock, Message, ModelInfo, ProviderEvent, RequestOptions, Role,
-        StopReason, StreamResponse, TokenUsage,
+        CacheKey, ContentBlock, DOCUMENT_OMITTED_PREFIX, DocumentSource, ImageMediaType, Message,
+        ModelInfo, ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
     };
     use caudra_storage::StateDir;
+    use caudra_storage::media::MediaStore;
     use serde_json::{Map, Value, json};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::task_runner::WorkflowHostContext;
     use crate::agent::tool_dispatch::{MCP_NAME_SEPARATOR, MCP_THROUGH_CODE, TOOL_DISABLED_SUFFIX};
-    use crate::cancel::CancelToken;
+    use crate::cancel::{CancelMap, CancelToken};
     use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
     use crate::code::runner::{
         RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptRun,
@@ -260,7 +305,7 @@ mod tests {
     use crate::tools::{
         DescriptionContext, EXECUTION_ENVIRONMENT_TOOL_NAME, FILE_EDIT_TOOL_NAME,
         FILE_WRITE_TOOL_NAME, FileReadTracker, READ_ONLY_TOOL_RESTRICTED, TASK_TOOL_NAME,
-        ToolEffect, interpreter_ctx,
+        ToolEffect, standalone_tool_ctx,
     };
     use crate::types::ToolOutput;
     use crate::{Envelope, EventSender};
@@ -300,6 +345,9 @@ mod tests {
     const DECISION_MODEL: &str = "decider-1";
     const DECISION_TOKENS: u32 = 12;
     const ONE_TURN: u32 = 1;
+    const IMAGE_DATA: &str = "aGVsbG8=";
+    const PDF_URL: &str = "https://example.com/paper.pdf";
+    const PDF_DATA: &str = "JVBERi0xLjc=";
     const MOCKS: &[(&str, ToolEffect, bool)] = &[
         (FILE_READ_TOOL_NAME, ToolEffect::ReadOnly, false),
         (EXECUTION_ENVIRONMENT_TOOL_NAME, ToolEffect::Mutating, false),
@@ -399,11 +447,14 @@ mod tests {
     }
 
     impl ToolInvocation for MockCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(RAN.into()))
         }
 
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Option<PermissionScopes>> {
             let scope = self
                 .command
                 .clone()
@@ -511,7 +562,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            let ctx = interpreter_ctx(
+            let ctx = standalone_tool_ctx(
                 &AgentMode::Build,
                 &EventSender::new(tx, 0),
                 CancelToken::none(),
@@ -534,13 +585,15 @@ mod tests {
         }
 
         fn ask(&self, history: &mut History, question: &str) -> Result<DoneReason, AsideError> {
-            let asked = run_aside(
-                &self.ctx,
-                ROOT.to_owned(),
-                &self.prefix,
-                history,
-                question.to_owned(),
-            );
+            self.ask_with(history, AsideQuestion::text(question))
+        }
+
+        fn ask_with(
+            &self,
+            history: &mut History,
+            question: AsideQuestion,
+        ) -> Result<DoneReason, AsideError> {
+            let asked = run_aside(&self.ctx, ROOT.to_owned(), &self.prefix, history, question);
             assert_send(&asked);
             smol::block_on(asked)
         }
@@ -713,6 +766,134 @@ mod tests {
             .count();
         assert_eq!(reminders, 1);
         assert_eq!(texts(history.as_slice()).last().unwrap(), ANSWER);
+    }
+
+    #[test]
+    fn what_the_composer_attached_goes_out_with_the_question() {
+        let fixture = Fixture::new(vec![answer()], PermissionMode::Ask);
+        let mut history = forked();
+        let question = AsideQuestion {
+            images: vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))],
+            mentions: vec![Mention::new(format!("{PROJECT}/{PROJECT_FILE}"), None)],
+            ..AsideQuestion::text(QUESTION)
+        };
+        fixture.ask_with(&mut history, question).unwrap();
+
+        let requests = fixture.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("one request");
+        };
+        let asked = request
+            .messages
+            .iter()
+            .find(|message| {
+                texts(slice::from_ref(message))
+                    .iter()
+                    .any(|text| text == QUESTION)
+            })
+            .expect("the question went out");
+        assert!(
+            asked
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. })),
+            "{asked:?}"
+        );
+        let sent = texts(&request.messages);
+        assert!(
+            sent.iter()
+                .any(|text| text.contains(PROJECT_FILE) && text.contains(RAN)),
+            "{sent:?}"
+        );
+    }
+
+    /// A resumed session holds only a reference to a PDF. The run loads it
+    /// before it sends, so the PDF goes out attached while its file exists,
+    /// and as a note to fetch it again only once the file is gone.
+    #[test_case(true ; "stored_file_attaches")]
+    #[test_case(false ; "missing_file_becomes_a_note")]
+    fn a_restored_pdf_is_loaded_before_the_side_question_sends(file_exists: bool) {
+        let temp = TempDir::new().unwrap();
+        let store = MediaStore::new(&StateDir::from_path(temp.path().to_path_buf()));
+        let mut document = DocumentSource {
+            url: PDF_URL.into(),
+            filename: None,
+            page_count: 1,
+            stored: None,
+            data: Some(Arc::from(PDF_DATA)),
+        };
+        document.store_in(&store).unwrap();
+        document.data = None;
+        if !file_exists {
+            fs::remove_file(store.path(&document.stored.as_ref().unwrap().sha256)).unwrap();
+        }
+        let mut result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL_ID.into(),
+                content: ANSWER.into(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Default::default()
+        };
+        result
+            .tool_result_documents
+            .insert(CALL_ID.into(), vec![document]);
+        let messages = vec![
+            Message::user(BASE.into()),
+            assistant(vec![ContentBlock::tool_use(
+                CALL_ID,
+                FILE_READ_TOOL_NAME,
+                json!({}),
+            )]),
+            result,
+        ];
+        let mut fixture = Fixture::new(vec![answer()], PermissionMode::Ask);
+        fixture.prefix.model.supports_pdf = true;
+        let provider = Arc::clone(&fixture.ctx.provider);
+        let model = Arc::clone(&fixture.ctx.model);
+        let host = WorkflowHostContext::from_tool_context(
+            &fixture.ctx,
+            Arc::new(move || (Arc::clone(&provider), Arc::clone(&model))),
+            Arc::new(|| AgentMode::Build),
+            Arc::new(CancelMap::new()),
+        );
+        let (events, _received) = flume::unbounded();
+
+        let (_, done) = smol::block_on(answer_aside(
+            &host,
+            &fixture.prefix,
+            messages,
+            &store,
+            EventSender::new(events, 0),
+            CancelToken::none(),
+            AsideQuestion::text(QUESTION),
+        ));
+
+        assert_eq!(done, Ok(DoneReason::EndTurn));
+        let requests = fixture.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("one request");
+        };
+        let attached: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(Message::result_documents)
+            .map(|document| document.data.as_deref())
+            .collect();
+        let noted = request.messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. }
+                    if content.contains(DOCUMENT_OMITTED_PREFIX))
+            })
+        });
+        if file_exists {
+            assert_eq!(attached, [Some(PDF_DATA)]);
+        } else {
+            assert!(attached.is_empty());
+        }
+        assert_eq!(noted, !file_exists);
     }
 
     #[test_case(FILE_READ_TOOL_NAME, json!({}), RAN ; "file_read")]
@@ -956,9 +1137,13 @@ mod tests {
             ]),
             PermissionMode::Ask,
         );
-        let (answers, main) = flume::unbounded();
-        answers.send(MAIN_ANSWER.to_owned()).unwrap();
-        fixture.ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(main.clone())));
+        let answers = Arc::new(crate::AnswerBroker::default());
+        let main = smol::block_on(answers.ask(
+            &fixture.ctx.event_tx,
+            crate::types::QuestionEvent::default(),
+        ));
+        assert!(answers.answer(main.request_id(), MAIN_ANSWER.to_owned()));
+        fixture.ctx.answers = Some(answers);
         let mut history = forked();
 
         let done = fixture.ask(&mut history, QUESTION);
@@ -967,7 +1152,10 @@ mod tests {
             !matches!(done, Ok(DoneReason::EndTurn)),
             "the run must end unanswered"
         );
-        assert_eq!(main.try_recv().as_deref(), Ok(MAIN_ANSWER));
+        assert_eq!(
+            smol::block_on(main.recv_async()).as_deref(),
+            Ok(MAIN_ANSWER)
+        );
         assert_eq!(fixture.requests.lock().unwrap().len(), 1);
     }
 
@@ -1024,9 +1212,12 @@ mod tests {
         })
     }
 
+    /// The relay stops the run, so the request after the call may already be
+    /// out when the cap lands, and may take an answer of its own.
     fn over_the_cap_calling() -> Fixture {
         let mut responses = calling(FILE_READ_TOOL_NAME, json!({}), 0);
         responses[0].usage.output = OVER_BUDGET;
+        responses.push(answer());
         Fixture::new(responses, PermissionMode::Ask)
     }
 

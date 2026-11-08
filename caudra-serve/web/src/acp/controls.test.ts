@@ -1,0 +1,244 @@
+import { expect, test } from "bun:test"
+
+import {
+  CANCEL_IDLE_TEXT,
+  CANCEL_NOT_ISSUED_TEXT,
+  CANCEL_STALE_TEXT,
+  NO_RUNTIME,
+  QUESTION_DECLINED_REPLY,
+  QUESTION_DISMISSED_REPLY,
+  QUEUE_EDITING_TEXT,
+  QUEUE_UNCHANGED_TEXT,
+  QUEUE_STALE_TEXT,
+  answeredText,
+  applyRuntimeEvent,
+  automationList,
+  awaitsAck,
+  cancelOutcome,
+  cancelText,
+  controllerLabel,
+  controllerOf,
+  forkOffer,
+  goalText,
+  nativeQuestionSchema,
+  ownerQueueChangedSchema,
+  queueMutationSchema,
+  queueOutcomeText,
+  questionReply,
+  restoreText,
+  runIdOf,
+  secretReply,
+  sessionFeatureList,
+  workflowCatalog,
+  workflowRuns,
+  type QueueOutcome,
+} from "@/acp/controls"
+
+const SESSION = "4Qm8Mfo2VLLqDxkCzGtGv3"
+const RUN = 7
+const NEXT_RUN = 8
+const REVISION = 3
+const WEB = { id: "web-1", label: "Web" }
+const TITLE = "Pick a deploy target"
+const SECRET_NAME = "DEPLOY_TOKEN"
+const MODEL = "anthropic/claude-sonnet"
+const WORKFLOW_RUN = "run-1"
+const GOAL = "ship the release"
+const PROMPT_QUEUE_ADOPTED_LISTING_CHANGED = {
+  sessionId: SESSION,
+  revision: REVISION,
+  delivery: "batch",
+  items: [
+    { id: 1, messageId: "m1", lane: "submitted", controller: null, summary: "fix the build", editing: false },
+    { id: 2, messageId: "m2", lane: "steer", controller: WEB, summary: "use the cache", editing: true },
+    { id: 3, messageId: null, lane: "compact", controller: null, summary: "/compact", editing: false },
+  ],
+}
+const SESSION_NATIVE_QUESTION = {
+  sessionId: SESSION,
+  question: {
+    request_id: "q-1",
+    questions: [
+      { question: TITLE, header: "", options: [], multiple: false, answer: { kind: "secret", name: SECRET_NAME } },
+      {
+        question: TITLE,
+        header: "",
+        options: [],
+        multiple: false,
+        answer: { kind: "boolean" },
+        optional: true,
+      },
+    ],
+    source: { source: "mcp", server: "shell", message: TITLE },
+    delivery: { kind: "deferrable" },
+  },
+  subagentId: null,
+}
+const STRUCTURED_RUNTIME_EVENTS = {
+  workflowLog: { type: "workflow", kind: "log", run_id: WORKFLOW_RUN, revision: 2, at: 1, message: "step" },
+  autopilotEngaged: { type: "autopilot", event: "engaged", engagement: 1, goal: GOAL },
+  goalEvaluating: { type: "goal_evaluating", evaluation: 2 },
+  goalWaiting: { type: "goal_waiting", evaluations: 2, attempt: 1, limit: 3, delay_ms: 1000 },
+  settingsChanged: { type: "settings_changed", model: MODEL },
+  memoryChanged: { type: "memory_changed" },
+}
+
+test("a session lists its own controls, and one that lists none reads as null", () => {
+  expect(sessionFeatureList({ caudra: { features: ["queue/lanes", "session/cancel"] } })).toEqual(["queue/lanes", "session/cancel"])
+  expect(sessionFeatureList({ caudra: {} })).toBeNull()
+  expect(sessionFeatureList({ caudra: { features: "queue" } })).toBeNull()
+  expect(sessionFeatureList(undefined)).toBeNull()
+})
+
+test("an update names its run and the controller that sent it", () => {
+  const meta = { caudra: { runId: RUN, controller: WEB } }
+
+  expect(runIdOf(meta)).toBe(RUN)
+  expect(controllerOf(meta)).toEqual(WEB)
+  expect(runIdOf({ caudra: { runId: -1 } })).toBeNull()
+  expect(controllerOf({ caudra: { controller: { id: WEB.id } } })).toBeNull()
+})
+
+test("an owner's queue change parses every lane and who queued each entry", () => {
+  const parsed = ownerQueueChangedSchema.parse(PROMPT_QUEUE_ADOPTED_LISTING_CHANGED)
+
+  expect(parsed).toEqual(PROMPT_QUEUE_ADOPTED_LISTING_CHANGED as typeof parsed)
+  expect(parsed.items.map((item) => controllerLabel(item.controller))).toEqual(["TUI", WEB.label, "TUI"])
+})
+
+test("a client queue change reads as no owner queue", () => {
+  expect(ownerQueueChangedSchema.safeParse({ sessionId: SESSION, items: [] }).success).toBe(false)
+})
+
+test.each<[QueueOutcome, string | null]>([
+  [{ status: "applied" }, null],
+  [{ status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 }, QUEUE_STALE_TEXT],
+  [{ status: "notApplied", reason: "beingEdited", id: 2 }, QUEUE_EDITING_TEXT],
+  [{ status: "notApplied" }, QUEUE_UNCHANGED_TEXT],
+])("a queue mutation answered %p shows %p", (outcome, text) => {
+  const parsed = queueMutationSchema.parse({ outcome, queue: { revision: REVISION, delivery: "separate", items: [] } })
+
+  expect(queueOutcomeText(parsed.outcome)).toBe(text)
+})
+
+test.each([
+  [{ status: "cancelled", runId: RUN }, null],
+  [{ status: "stale", currentRunId: NEXT_RUN }, CANCEL_STALE_TEXT],
+  [{ status: "stale", currentRunId: null }, CANCEL_STALE_TEXT],
+  [{ status: "notIssued" }, CANCEL_NOT_ISSUED_TEXT],
+  [{ status: "idle" }, CANCEL_IDLE_TEXT],
+])("a fenced cancel answered %p shows %p", (cancel, text) => {
+  const outcome = cancelOutcome({ _meta: { caudra: { cancel } } })
+
+  expect(outcome).toEqual(cancel as typeof outcome)
+  expect(cancelText(outcome!)).toBe(text)
+})
+
+test("a cancel answered without an outcome reads as none", () => {
+  expect(cancelOutcome({})).toBeNull()
+  expect(cancelOutcome(null)).toBeNull()
+})
+
+test("a fork hands its child the draft and the warning", () => {
+  const draft = [{ type: "text", text: "try again" }]
+
+  expect(forkOffer({ caudra: { fork: { draft, warning: "files differ", loadRequired: true } } })).toEqual({
+    draft: draft as never,
+    warning: "files differ",
+    loadRequired: true,
+  })
+  expect(forkOffer({ caudra: { features: [] } })).toBeNull()
+})
+
+test("a native question parses as the owner sends it", () => {
+  const parsed = nativeQuestionSchema.parse(SESSION_NATIVE_QUESTION)
+
+  expect(parsed.question.questions.map((question) => question.answer?.kind)).toEqual(["secret", "boolean"])
+  expect(parsed.question.questions[1].optional).toBe(true)
+  expect(parsed.question.source?.server).toBe("shell")
+})
+
+test.each([
+  [null, QUESTION_DISMISSED_REPLY],
+  [[["Yes"], []], '[["Yes"],[]]'],
+])("answers %p reply %p", (answers, reply) => {
+  expect(questionReply(answers)).toEqual({ reply })
+})
+
+test.each([
+  ["tok", false, { request_secret: "session", value: "tok" }],
+  ["tok", true, { request_secret: "all_sessions", value: "tok" }],
+])("a secret %p kept everywhere %p replies the vault's shape", (value, everywhere, expected) => {
+  expect(JSON.parse(secretReply(value, everywhere).reply)).toEqual(expected)
+})
+
+test("a declined secret replies the decline", () => {
+  expect(secretReply(null, true)).toEqual({ reply: QUESTION_DECLINED_REPLY })
+})
+
+test.each([
+  ["user" as const, "Question answered in the TUI."],
+  ["autopilot" as const, "Question answered by autopilot."],
+  [{ controller: { label: "Phone" } }, "Question answered from Phone."],
+  [null, "Question closed without an answer."],
+])("a question answered by %p says %p", (by, text) => {
+  expect(answeredText(by, "question")).toBe(text)
+})
+
+test.each([
+  [{ status: "started" as const, runId: RUN }, "Goal set. A run started on it."],
+  [{ status: "pending" as const }, "Goal set. It runs once the current turn ends."],
+  [{ status: "refused" as const, reason: "held", detail: null }, "Goal refused: prompts are held."],
+  [{ status: "refused" as const, reason: "busy", detail: "a plan is open" }, "Goal refused: a plan is open."],
+])("a goal admission %p says %p", (admission, text) => {
+  expect(goalText(admission)).toBe(text)
+})
+
+test("a revert the TUI previews says nothing changed yet", () => {
+  expect(restoreText("preview")).toContain("Nothing changed yet")
+})
+
+test.each([
+  [STRUCTURED_RUNTIME_EVENTS.settingsChanged, { settings: { model: MODEL, thinking: null } }],
+  [STRUCTURED_RUNTIME_EVENTS.autopilotEngaged, { autopilot: true }],
+  [{ type: "autopilot", event: "ended" }, { autopilot: false }],
+  [STRUCTURED_RUNTIME_EVENTS.goalEvaluating, { goal: "Checking the goal" }],
+  [STRUCTURED_RUNTIME_EVENTS.goalWaiting, { goal: "Waiting before checking the goal again" }],
+  [{ type: "retry", attempt: 2, message: "overloaded", delay_ms: 4000 }, { retry: { attempt: 2, delayMs: 4000, message: "overloaded" } }],
+])("the runtime event %p updates the controls", (event, change) => {
+  expect(applyRuntimeEvent(NO_RUNTIME, event)).toEqual({ ...NO_RUNTIME, ...change })
+})
+
+test.each([
+  [STRUCTURED_RUNTIME_EVENTS.workflowLog],
+  [STRUCTURED_RUNTIME_EVENTS.memoryChanged],
+  ["not an event"],
+])("the runtime event %p leaves the controls as they were", (event) => {
+  expect(applyRuntimeEvent(NO_RUNTIME, event)).toBe(NO_RUNTIME)
+})
+
+test("a workflow snapshot replaces its run, and a settled one with news awaits an ack", () => {
+  const snapshot = { type: "workflow", kind: "snapshot", run_id: WORKFLOW_RUN, display_name: "Check", status: "completed", revision: 4, outbox_pending: true }
+
+  const state = applyRuntimeEvent(NO_RUNTIME, snapshot)
+
+  expect(awaitsAck(state.workflows[WORKFLOW_RUN])).toBe(true)
+  expect(awaitsAck({ ...state.workflows[WORKFLOW_RUN], status: "running" })).toBe(false)
+})
+
+test("a workflow answer lists its runs and its catalog", () => {
+  const run = { run_id: WORKFLOW_RUN, display_name: "Check", status: "running", revision: 1 }
+
+  expect(workflowRuns({ kind: "runs", detail: [run] }).map((each) => each.run_id)).toEqual([WORKFLOW_RUN])
+  expect(workflowRuns({ kind: "started", detail: run })).toHaveLength(1)
+  expect(workflowRuns({ kind: "catalog", detail: {} })).toEqual([])
+  expect(workflowCatalog({ kind: "catalog", detail: { entries: [{ name: "check", description: "Checks", trusted: true }] } })).toHaveLength(1)
+})
+
+test("an automation answer lists one or many", () => {
+  const automation = { name: "nightly", description: "Runs at night", armed: null, status: "idle" }
+
+  expect(automationList({ kind: "automations", detail: [automation] })).toHaveLength(1)
+  expect(automationList({ kind: "automation", detail: automation })).toHaveLength(1)
+  expect(automationList({ kind: "history", detail: [] })).toEqual([])
+})

@@ -15,7 +15,7 @@ use crate::migration::{self, ArrayRename, ConfigFormat, MigrationError, ReadErro
 use crate::{CODE_TOOL_NAME, PROJECT_DIR, RawConfig};
 
 pub const CONFIG_FILE: &str = "caudra.toml";
-pub const CONFIG_VERSION: u32 = 5;
+pub const CONFIG_VERSION: u32 = 6;
 pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
     file: CONFIG_FILE,
     latest: CONFIG_VERSION,
@@ -40,6 +40,11 @@ pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
             why: None,
             apply: upgrade_from_4,
         },
+        Step {
+            from: 5,
+            why: Some(IMAGE_MODEL_WHY),
+            apply: upgrade_from_5,
+        },
     ],
     requires_version: false,
 };
@@ -61,6 +66,7 @@ const SHELL_ASYNC_THRESHOLD_WHY: &str = "timeoutSec is now only the deadline; a 
 const CONTINUATION_TURNS_WHY: &str =
     "truncation is now a steering rule, limited by `agent.steering.rules.truncation.max_attempts`";
 const SHELL_ETA_WHY: &str = "shell ETAs come from a local model now, switched by `agent.shell_eta`";
+const IMAGE_MODEL_WHY: &str = "the image model is now `images.model`, as `<backend>/<model>`";
 const CODE_REQUIRED_WHY: &str = "`code`, which replaced `python_execution` and `mcp`, cannot be disabled; turn off a module's tool group instead";
 /// `code` and the tools it replaced, which could be disabled while they were
 /// tools of their own.
@@ -277,6 +283,11 @@ fn upgrade_from_4(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     Ok(())
 }
 
+fn upgrade_from_5(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    upgrade.retire_key(&["agent"], "image_model");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -328,8 +339,8 @@ workflows = true
     const LEGACY_GLOBAL_UPGRADED: &str = "\
 # My Caudra config
 
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 5.
-version = 5
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 6.
+version = 6
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.
@@ -371,7 +382,7 @@ disabled_tools = [\"code_refs\", \"mcp\", \"code\"]
 ";
     const LEGACY_PROJECT_UPGRADED: &str = "\
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 5
+version = 6
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs` in `agent.disabled_tools`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -382,8 +393,8 @@ disabled_tools = [\"source_code_refs\"]
     const AUTOPILOT_V3: &str =
         "version = 3\n\n[experimental]\nautopilot = true\nworkflows = true\n";
     const AUTOPILOT_V3_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 5.
-version = 5
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 6.
+version = 6
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.autopilot`, because autopilot is no longer experimental.
@@ -392,8 +403,8 @@ workflows = true
 ";
     const EXECUTION_V4: &str = "version = 4\n\n[agent]\ntask_execution = \"sync\"\nshell_execution = \"async\"\nshell_async_threshold_secs = 300\ntodo_reminder = false\n";
     const EXECUTION_V4_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 5.
-version = 5
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 6.
+version = 6
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.task_execution`, because the model now chooses per task whether it runs in the background.
@@ -404,7 +415,7 @@ version = 5
 # shell_async_threshold_secs = 300
 todo_reminder = false
 ";
-    const EVERY_FLAG: &str = "[experimental]\nworkflows = true\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\ncross_session_messaging = true\nautomations = true\n";
+    const EVERY_FLAG: &str = "[experimental]\nworkflows = true\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\ncross_session_messaging = true\nautomations = true\nserve = true\n";
 
     fn write(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -429,7 +440,7 @@ todo_reminder = false
     }
 
     #[test_case("", FeatureFlags::NONE; "empty_file")]
-    #[test_case("version = 5\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
+    #[test_case("version = 6\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
     #[test_case("[experimental]\nworkflows = false\n", FeatureFlags::NONE; "explicit_false")]
     #[test_case("[experimental]\nlua_plugins = true\n", FeatureFlags::NONE.with(Feature::LuaPlugins); "one_flag")]
     #[test_case("[experimental]\ncross_session_messaging = false\n", FeatureFlags::NONE; "messaging_false")]
@@ -454,7 +465,7 @@ todo_reminder = false
     #[test]
     fn settings_share_the_file_with_flags() {
         let (_dir, path) = write(
-            "version = 5\nalways_fast = true\n[experimental]\nworkflows = true\n[ui]\nscrollbar = false\n",
+            "version = 6\nalways_fast = true\n[experimental]\nworkflows = true\n[ui]\nscrollbar = false\n",
         );
         let loaded = load_global_config(&path).unwrap();
         assert!(loaded.features.enabled(Feature::Workflows));
@@ -481,9 +492,9 @@ todo_reminder = false
     }
 
     #[test_case("[experimental]\nworkflow = true\n", "unknown field `workflow`"; "unknown_flag")]
-    #[test_case("version = 5\n[experimental]\nworkflows = 1\n", "line 3"; "non_bool_flag")]
-    #[test_case("version = 5\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
-    #[test_case("version = 5\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
+    #[test_case("version = 6\n[experimental]\nworkflows = 1\n", "line 3"; "non_bool_flag")]
+    #[test_case("version = 6\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
+    #[test_case("version = 6\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
     fn invalid_global_files_are_refused(contents: &str, expected: &str) {
         let (_dir, path) = write(contents);
         let error = load_global_config(&path).unwrap_err();
@@ -491,7 +502,7 @@ todo_reminder = false
         assert!(error.to_string().contains(expected), "{error}");
     }
 
-    #[test_case("version = 6\n", "newer"; "newer_version")]
+    #[test_case("version = 7\n", "newer"; "newer_version")]
     #[test_case("version = 0\n", "version"; "invalid_version")]
     #[test_case("[ui\n", "line 1"; "syntax_error")]
     fn unreadable_formats_are_refused_with_the_path(contents: &str, expected: &str) {
@@ -527,7 +538,7 @@ todo_reminder = false
         let dir = tempfile::tempdir().unwrap();
         let path = project_config_path(dir.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "version = 5\n[agent]\ntodo_reminder = false\n").unwrap();
+        fs::write(&path, "version = 6\n[agent]\ntodo_reminder = false\n").unwrap();
         assert_eq!(
             load_project_config(&path).unwrap().agent.todo_reminder,
             Some(false)
@@ -561,7 +572,7 @@ todo_reminder = false
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            format!("version = 5\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
+            format!("version = 6\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
         )
         .unwrap();
         let error = if scope == GLOBAL_SCOPE {
@@ -701,6 +712,19 @@ todo_reminder = false
                 .todo_reminder,
             Some(false)
         );
+    }
+
+    #[test]
+    fn the_retired_image_model_is_commented_out() {
+        let original = "version = 5\n\n[agent]\nimage_model = \"flare\"\n";
+        let (_dir, path) = write(original);
+
+        let migrated = migrate(original, &CONFIG_FORMAT, &test_stamp()).unwrap();
+        let text = migrated.text.unwrap();
+
+        assert!(text.contains("# image_model = \"flare\""), "{text}");
+        assert_eq!(validate_global(&path, &text), Ok(()));
+        assert_eq!(load_global_config(&path).unwrap().settings.images, None);
     }
 
     #[test]

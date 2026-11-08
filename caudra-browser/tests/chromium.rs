@@ -1,0 +1,1261 @@
+//! Drives a real headless Chromium: the one discovery finds, such as Playwright's under
+//! `~/.cache/ms-playwright`. Each test prints why it skipped when none is installed.
+
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::future::Future;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use caudra_browser::agent::{self, ActKind, AgentRequest, SCHEME_REFUSED, STALE_REF};
+use caudra_browser::discover::{Places, discover};
+use caudra_browser::dom::{self, ResourceError};
+use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
+use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
+use caudra_browser::viewer::{self, Outgoing};
+use caudra_browser::wire::{
+    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, FrameHeader, MouseButton,
+    MouseEvent, Owner, RegionHeader, ServerMessage, TabSummary, TouchEvent, ViewerKind,
+    decode_frame,
+};
+use caudra_browser::{Browser, BrowserError, CdpError, Launch, Sandbox, Supervisor};
+use image::{Rgba, RgbaImage};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use test_case::test_case;
+use tokio::sync::mpsc;
+use tokio::time;
+
+const DEADLINE: Duration = Duration::from_secs(30);
+/// Hosts such as containers or Ubuntu's AppArmor forbid the namespaces Chromium's sandbox needs.
+const ALLOW_UNSANDBOXED: bool = true;
+const POLL: Duration = Duration::from_millis(50);
+const LAB: &str = "/lab";
+const SECOND: &str = "/second";
+const LAB_TITLE: &str = "Lab";
+const CLICKED: &str = "clicked";
+const CONSOLE_LINE: &str = "lab ready";
+const TYPED: &str = "Ada";
+const DIALOG_TEXT: &str = "paused";
+const PNG_MAGIC: &[u8] = b"\x89PNG";
+const LAB_PAGE: &str = r#"<!doctype html><title>Lab</title>
+<style>@keyframes pulse { to { opacity: 0.5 } } button { animation: pulse 0.3s infinite alternate }</style>
+<button style="position:fixed;inset:0;width:100%;height:100%" onclick="document.title='clicked'">Go</button>
+<input aria-label="Name" style="position:fixed;bottom:0">
+<script>console.log('lab ready')</script>"#;
+const SECOND_PAGE: &str = "<!doctype html><title>Second</title><p>second page</p>";
+const SECOND_TEXT: &str = "second page";
+const HIDDEN: &str = "hidden";
+const VISIBLE: &str = "visible";
+const VISIBILITY: &str = "document.visibilityState";
+const CLIP_SIDE: u32 = 200;
+const PING: f64 = 7.0;
+const PONG: &str = r#"{"type":"pong","t":7.0}"#;
+const ANSWER_WITHIN: Duration = Duration::from_secs(1);
+const SLACK: Duration = Duration::from_secs(1);
+/// Holds the favicon fetch until the test calls `releaseIcon()`.
+const HELD_ICON_PAGE: &str = r#"<!doctype html><title>Before</title><link rel="icon" href="https://icon.invalid/icon">
+<script>window.fetch = () => new Promise(answer => { window.releaseIcon = () => answer(new Response(new Blob(['icon'], { type: 'image/png' }))); });</script>"#;
+const ICON_REQUESTED: &str = "typeof releaseIcon == 'function'";
+const RENAME: &str = "document.title = 'After'";
+const RENAMED: &str = "After";
+const RELEASE_ICON: &str = "releaseIcon()";
+const HTML: &str = "text/html";
+const CSS: &str = "text/css";
+const SVG: &str = "image/svg+xml";
+const DOM: &str = "/dom";
+const DOM_STYLES_PATH: &str = "/dom.css";
+const DOT: &str = "/dot.svg";
+/// A page with handlers and a script the copy must never carry, a stylesheet and an image the
+/// copy loads through the proxy, a canvas it paints from captures, and a touch target.
+const DOM_PAGE: &str = r#"<!doctype html><meta name="viewport" content="width=device-width"><title>Dom</title>
+<link rel="stylesheet" href="/dom.css">
+<button id="go" onclick="document.title = 'clicked'; this.insertAdjacentHTML('afterend', '<p id=done>done</p>')">Go</button>
+<input id="name" oninput="document.title = 'typed:' + this.value">
+<div id="pad"></div>
+<canvas id="paint" width="200" height="100"></canvas>
+<img id="dot" src="/dot.svg" width="20" height="20">
+<script>
+pad.addEventListener('touchend', () => { document.title = 'touched' });
+const paint = document.getElementById('paint').getContext('2d');
+paint.fillStyle = '#e33';
+paint.fillRect(0, 0, 200, 100);
+</script>"#;
+const DOM_STYLES: &str = "#go { width: 200px; height: 60px } #pad { width: 200px; height: 100px; background: url(dot.svg) } canvas { display: block }";
+const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8" fill="teal"/></svg>"#;
+const RESOURCES: &str = "/api/n/self/browser/p1/dom/res";
+const FULL_SNAPSHOT: u64 = 2;
+const PAGE_ONLY: [&str; 4] = ["onclick", "oninput", "addEventListener", "fillRect"];
+const DONE: &str = "done";
+const TOUCHED: &str = "touched";
+const UNKNOWN_DOC: &str = "not-a-document";
+const UNKNOWN_NODE: u32 = 999_999;
+const UNKNOWN_RESOURCE: u32 = 999_999;
+const REGION_SIDE: (u32, u32) = (200, 100);
+const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8];
+const ALERT: &str = "/alert";
+/// Opens an alert while it loads: the image is HTML, which fails to decode.
+const ALERT_PAGE: &str = r#"<!doctype html><title>Alert</title><img src="/not-an-image" onerror="alert('loading')"><input id="name">"#;
+const ALERT_TEXT: &str = "loading";
+/// How soon a viewer opening a page that alerts while loading shows the tab and its dialog: well
+/// before a call the dialog holds would time out.
+const DIALOG_WITHIN: Duration = Duration::from_secs(10);
+const VIEWER_ENDED: &str = "the DOM viewer ended";
+const NO_MESSAGE: &str = "the DOM viewer sent no such message in time";
+const DOM_VIEWER_STUCK: &str = "the DOM viewer stopped answering";
+const INPUT_QUEUE: usize = 16;
+const RENDER_SIDES: (u32, u32) = (300, 200);
+const TALL_PAGE: u32 = 1500;
+/// Red unless a request the page makes fails while it runs in an opaque origin, and red again
+/// should a fetch get through.
+const CONNECTING_PAGE: &str = r#"<!doctype html><style>body { margin: 0; background: #f00 }</style><body><script>
+let blocked = false;
+try { const request = new XMLHttpRequest(); request.open('GET', 'data:text/plain,x', false); request.send(); } catch { blocked = true; }
+if (blocked && origin === 'null') document.body.style.background = '#0f0';
+fetch('data:text/plain,x').then(() => { document.body.style.background = '#f00'; });
+</script>"#;
+const BLOCKED: &str = "blocked";
+const BLOCKED_COLOUR: [u8; 3] = [0, 255, 0];
+const LIGHT_COLOUR: [u8; 3] = [0, 0, 255];
+const DARK_COLOUR: [u8; 3] = [255, 255, 0];
+const RENDER_ESCAPED: &str = "the render reached the network or ran outside an opaque origin";
+
+struct Lab {
+    supervisor: Arc<Supervisor>,
+    profile: PathBuf,
+    site: String,
+    _state: TempDir,
+}
+
+/// A browser on a fresh profile and a loopback site, or `None` with the reason printed.
+fn lab() -> Option<Lab> {
+    let state = TempDir::new().unwrap();
+    let found = match discover(&Places::of_this_machine(None, state.path().join("cache"))) {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("skipped: {error}");
+            return None;
+        }
+    };
+    let profile = state.path().join("profile");
+    let supervisor = Supervisor::new(Launch {
+        executable: found,
+        profile: profile.clone(),
+        files: Files {
+            downloads: state.path().join("downloads"),
+            uploads: state.path().join("uploads"),
+        },
+        log: state.path().join("chromium.log"),
+        sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
+    });
+    Some(Lab {
+        supervisor,
+        profile,
+        site: serve_site(),
+        _state: state,
+    })
+}
+
+/// Answers each connection on a thread of its own: Chromium opens sockets it may never use, and
+/// one left waiting would hold up every request after it.
+fn serve_site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut request = String::new();
+                BufReader::new(&stream)
+                    .read_line(&mut request)
+                    .unwrap_or_default();
+                let (content_type, body) = page(&request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    site
+}
+
+/// The type and body the site answers a request line with.
+fn page(request: &str) -> (&'static str, &'static str) {
+    match request.split_whitespace().nth(1).unwrap_or_default() {
+        SECOND => (HTML, SECOND_PAGE),
+        DOM => (HTML, DOM_PAGE),
+        DOM_STYLES_PATH => (CSS, DOM_STYLES),
+        DOT => (SVG, DOT_SVG),
+        ALERT => (HTML, ALERT_PAGE),
+        _ => (HTML, LAB_PAGE),
+    }
+}
+
+async fn run(lab: &Lab, request: AgentRequest) -> Result<Value, BrowserError> {
+    agent::run(&lab.supervisor, request).await
+}
+
+/// Retries `check` until it yields a value or [`DEADLINE`] passes.
+async fn eventually<T, F: Future<Output = Option<T>>>(mut check: impl FnMut() -> F) -> T {
+    time::timeout(DEADLINE, async {
+        loop {
+            if let Some(value) = check().await {
+                return value;
+            }
+            time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("condition never held")
+}
+
+async fn evaluate(lab: &Lab, tab: &str, expression: &str) -> Value {
+    let reply = run(
+        lab,
+        AgentRequest::Evaluate {
+            tab: Some(tab.to_owned()),
+            expression: expression.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    reply["value"].clone()
+}
+
+async fn open(lab: &Lab, path: &str) -> String {
+    let opened = run(
+        lab,
+        AgentRequest::Open {
+            url: format!("{}{path}", lab.site),
+        },
+    )
+    .await
+    .unwrap();
+    opened["tab"].as_str().unwrap().to_owned()
+}
+
+fn ref_of(snapshot: &Value, name: &str) -> String {
+    let text = snapshot["snapshot"].as_str().unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.contains(&format!("\"{name}\"")))
+        .unwrap_or_else(|| panic!("no {name} in {text}"));
+    let start = line.find("@e").unwrap();
+    line[start..]
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_reads_and_drives_a_page() {
+    let Some(lab) = lab() else { return };
+    let opened = run(
+        &lab,
+        AgentRequest::Open {
+            url: format!("{}{LAB}", lab.site),
+        },
+    )
+    .await
+    .unwrap();
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    assert_eq!(
+        (opened["title"].as_str(), opened["loaded"].as_bool()),
+        (Some(LAB_TITLE), Some(true))
+    );
+    assert_eq!(
+        lab.supervisor.current().unwrap().owner(&tab),
+        Some(Owner::Agent)
+    );
+
+    let console = eventually(|| async {
+        let console = run(&lab, AgentRequest::Console { tab: None })
+            .await
+            .unwrap();
+        console["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["text"] == CONSOLE_LINE))
+            .then_some(console)
+    })
+    .await;
+    assert_eq!(console["untrusted"], true);
+    let network = run(&lab, AgentRequest::Network { tab: None })
+        .await
+        .unwrap();
+    let document = &network["requests"][0];
+    assert_eq!(
+        (document["url"].as_str(), document["status"].as_u64()),
+        (Some(format!("{}{LAB}", lab.site).as_str()), Some(200))
+    );
+
+    let snapshot = run(&lab, AgentRequest::Snapshot { tab: None })
+        .await
+        .unwrap();
+    assert_eq!(snapshot["untrusted"], true);
+    let button = ref_of(&snapshot, "Go");
+    let field = ref_of(&snapshot, "Name");
+    let again = run(&lab, AgentRequest::Snapshot { tab: None })
+        .await
+        .unwrap();
+    assert_eq!(ref_of(&again, "Go"), button);
+
+    let act = |reference: &str, kind, value: Option<&str>| AgentRequest::Act {
+        tab: None,
+        reference: reference.to_owned(),
+        kind,
+        value: value.map(str::to_owned),
+    };
+    run(&lab, act(&field, ActKind::Fill, Some(TYPED)))
+        .await
+        .unwrap();
+    assert_eq!(
+        evaluate(&lab, &tab, "document.querySelector('input').value").await,
+        TYPED
+    );
+    run(&lab, act(&button, ActKind::Click, None)).await.unwrap();
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, CLICKED);
+
+    let paused = run(
+        &lab,
+        AgentRequest::Evaluate {
+            tab: None,
+            expression: format!("alert('{DIALOG_TEXT}')"),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(paused["dialog"]["message"], DIALOG_TEXT);
+    let answer = AgentRequest::Dialog {
+        tab: None,
+        accept: true,
+        text: None,
+    };
+    run(&lab, answer).await.unwrap();
+    assert_eq!(evaluate(&lab, &tab, "1 + 1").await, 2);
+
+    let shot = run(&lab, AgentRequest::Screenshot { tab: None })
+        .await
+        .unwrap();
+    let png = STANDARD.decode(shot["png"].as_str().unwrap()).unwrap();
+    assert!(png.starts_with(PNG_MAGIC));
+
+    run(
+        &lab,
+        AgentRequest::Navigate {
+            tab: None,
+            url: format!("{}{SECOND}", lab.site),
+        },
+    )
+    .await
+    .unwrap();
+    let stale = run(&lab, act(&button, ActKind::Click, None))
+        .await
+        .unwrap_err();
+    assert!(stale.to_string().contains(STALE_REF), "{stale}");
+    let refused = run(
+        &lab,
+        AgentRequest::Open {
+            url: "file:///etc/passwd".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(
+        refused,
+        Err(BrowserError::Refused(SCHEME_REFUSED.to_owned()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    browser.release(&tab);
+    let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, mut outgoing) = mpsc::unbounded_channel();
+    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+    to_viewer
+        .send(ClientMessage::Attach {
+            id: Some(tab.clone()),
+        })
+        .await
+        .unwrap();
+
+    let mut hello = None;
+    let mut frames = 0;
+    time::timeout(DEADLINE, async {
+        while frames < 3 {
+            match outgoing.recv().await.unwrap() {
+                Outgoing::Text(text) => {
+                    if let ServerMessage::Hello { kind, .. } = serde_json::from_str(&text).unwrap()
+                    {
+                        hello = Some(kind);
+                    }
+                }
+                Outgoing::Frame(bytes) => {
+                    let (header, jpeg) = decode_frame::<FrameHeader>(&bytes).unwrap();
+                    assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+                    to_viewer
+                        .send(ClientMessage::Ack { seq: header.seq })
+                        .await
+                        .unwrap();
+                    frames += 1;
+                }
+            }
+        }
+    })
+    .await
+    .expect("fewer than 3 frames");
+    assert_eq!(hello, Some(ViewerKind::Screencast));
+
+    for event in [MouseEvent::Pressed, MouseEvent::Released] {
+        let click = ClientMessage::Mouse {
+            event,
+            x: 100.0,
+            y: 100.0,
+            button: MouseButton::Left,
+            buttons: 1,
+            click_count: 1,
+            modifiers: 0,
+        };
+        to_viewer.send(click).await.unwrap();
+    }
+    eventually(|| async { (browser.owner(&tab) == Some(Owner::User)).then_some(()) }).await;
+    let refused = run(
+        &lab,
+        AgentRequest::Evaluate {
+            tab: Some(tab.clone()),
+            expression: "1".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(refused, Err(BrowserError::UserControls));
+
+    eventually(|| async {
+        let summaries = browser.summaries();
+        let title = summaries
+            .iter()
+            .find(|summary| summary.id == tab)?
+            .title
+            .clone();
+        (title == CLICKED).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_watched_windows_render() {
+    let Some(lab) = lab() else { return };
+    let watched = open(&lab, LAB).await;
+    let other = open(&lab, SECOND).await;
+    let browser = lab.supervisor.current().unwrap();
+    let state = |tab: String| {
+        let lab = &lab;
+        async move { evaluate(lab, &tab, VISIBILITY).await }
+    };
+    eventually(|| async { (state(watched.clone()).await == HIDDEN).then_some(()) }).await;
+
+    let viewer = browser.attach(&watched).await.unwrap();
+    assert_eq!(state(watched.clone()).await, VISIBLE);
+    assert_eq!(state(other.clone()).await, HIDDEN);
+
+    drop(viewer);
+    eventually(|| async { (state(watched.clone()).await == HIDDEN).then_some(()) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_browser_starts_again_with_its_tabs() {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+    let url = format!("{}{SECOND}", lab.site);
+    open(&lab, SECOND).await;
+    let mut events = lab.supervisor.subscribe();
+    let crashed = lab.supervisor.current().unwrap();
+
+    kill_browser(&lab.profile);
+    time::timeout(DEADLINE, async {
+        while !matches!(
+            *events.recv().await.unwrap(),
+            ServerMessage::Restarted { .. }
+        ) {}
+    })
+    .await
+    .expect("the browser never restarted");
+
+    let restarted = lab.supervisor.current().unwrap();
+    assert!(crashed.is_closed());
+    eventually(|| async {
+        restarted
+            .summaries()
+            .iter()
+            .any(|tab| tab.url == url && tab.owner == Owner::Agent)
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_favicon_never_brings_back_an_old_title() {
+    let Some(lab) = lab() else { return };
+    let opened = run(
+        &lab,
+        AgentRequest::Open {
+            url: format!("data:text/html;base64,{}", STANDARD.encode(HELD_ICON_PAGE)),
+        },
+    )
+    .await
+    .unwrap();
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let browser = lab.supervisor.current().unwrap();
+    let summary = || {
+        browser
+            .summaries()
+            .into_iter()
+            .find(|summary| summary.id == tab)
+            .unwrap()
+    };
+    eventually(|| async { (evaluate(&lab, &tab, ICON_REQUESTED).await == true).then_some(()) })
+        .await;
+
+    evaluate(&lab, &tab, RENAME).await;
+    eventually(|| async { (summary().title == RENAMED).then_some(()) }).await;
+    evaluate(&lab, &tab, RELEASE_ICON).await;
+    eventually(|| async { summary().favicon.is_some().then_some(()) }).await;
+    assert_eq!(summary().title, RENAMED);
+}
+
+/// Chromium never answers a capture, clipped ones above all, that a navigation overtakes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, mut outgoing) = mpsc::unbounded_channel();
+    tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+    to_viewer
+        .send(ClientMessage::Attach {
+            id: Some(tab.clone()),
+        })
+        .await
+        .unwrap();
+    let watcher = browser.attach(&tab).await.unwrap();
+
+    let capture = tokio::spawn(watcher.capture(
+        json!({ "format": "png", "clip": { "x": 0, "y": 0, "width": CLIP_SIDE, "height": CLIP_SIDE, "scale": 1 } }),
+    ));
+    browser
+        .navigate(&tab, &format!("{}{SECOND}", lab.site))
+        .await
+        .unwrap();
+    to_viewer
+        .send(ClientMessage::Ping { t: PING })
+        .await
+        .unwrap();
+    time::timeout(ANSWER_WITHIN, async {
+        while outgoing.recv().await.unwrap() != Outgoing::Text(PONG.to_owned()) {}
+    })
+    .await
+    .expect("the viewer stopped answering");
+    let captured = time::timeout(CAPTURE_DEADLINE + SLACK, capture)
+        .await
+        .expect("the capture outlived its deadline")
+        .unwrap();
+    assert!(
+        matches!(
+            captured,
+            Ok(_) | Err(BrowserError::Navigated | BrowserError::Cdp(CdpError::Timeout(_)))
+        ),
+        "{captured:?}"
+    );
+
+    let (shot, navigated) = tokio::join!(
+        run(
+            &lab,
+            AgentRequest::Screenshot {
+                tab: Some(tab.clone())
+            }
+        ),
+        run(
+            &lab,
+            AgentRequest::Navigate {
+                tab: Some(tab.clone()),
+                url: format!("{}{LAB}", lab.site),
+            }
+        ),
+    );
+    navigated.unwrap();
+    let png = STANDARD
+        .decode(shot.unwrap()["png"].as_str().unwrap())
+        .unwrap();
+    assert!(png.starts_with(PNG_MAGIC));
+}
+
+/// Kills the browser process started on `profile`, the way a crash would.
+fn kill_browser(profile: &Path) {
+    let flag = format!("--user-data-dir={}", profile.display());
+    let ours = std::process::id().to_string();
+    let pid = fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|process| {
+            let stat = fs::read_to_string(process.join("stat")).unwrap_or_default();
+            let parent = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1));
+            let command = fs::read(process.join("cmdline")).unwrap_or_default();
+            parent == Some(ours.as_str())
+                && command
+                    .split(|byte| *byte == 0)
+                    .any(|argument| argument == flag.as_bytes())
+        })
+        .and_then(|process| process.file_name()?.to_str().map(str::to_owned))
+        .expect("no browser process on this profile");
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// A full snapshot one DOM viewer received.
+struct Snapshot {
+    doc: String,
+    generation: u32,
+    node: Value,
+}
+
+impl Snapshot {
+    /// The node of the element whose `id` attribute is `element`.
+    fn node_of(&self, element: &str) -> u32 {
+        find_node(&self.node, &|node: &Value| {
+            node["attributes"]["id"] == element
+        })
+        .unwrap_or_else(|| panic!("no #{element} in the copy"))
+    }
+
+    fn target(&self, element: &str) -> DomTarget {
+        DomTarget {
+            doc: self.doc.clone(),
+            generation: self.generation,
+            node: self.node_of(element),
+            fx: 0.5,
+            fy: 0.5,
+        }
+    }
+
+    /// The attribute `name` of element `element`.
+    fn attribute(&self, element: &str, name: &str) -> String {
+        let id = self.node_of(element);
+        let node = find(&self.node, &|node: &Value| node["id"] == id).unwrap();
+        node["attributes"][name]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+fn find<'a>(node: &'a Value, test: &impl Fn(&Value) -> bool) -> Option<&'a Value> {
+    if test(node) {
+        return Some(node);
+    }
+    node["childNodes"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find(child, test))
+}
+
+fn find_node(node: &Value, test: &impl Fn(&Value) -> bool) -> Option<u32> {
+    find(node, test)
+        .and_then(|found| found["id"].as_u64())
+        .and_then(|id| u32::try_from(id).ok())
+}
+
+/// One DOM viewer driven the way its socket would, with every message kept until a test asks.
+struct DomViewer {
+    input: mpsc::Sender<ClientMessage>,
+    output: mpsc::UnboundedReceiver<Outgoing>,
+    backlog: Vec<ServerMessage>,
+    seq: u64,
+}
+
+impl DomViewer {
+    fn start(lab: &Lab) -> Self {
+        let (input, incoming) = mpsc::channel(INPUT_QUEUE);
+        let (out, output) = mpsc::unbounded_channel();
+        tokio::spawn(dom::run(
+            Arc::clone(&lab.supervisor),
+            incoming,
+            out,
+            RESOURCES.to_owned(),
+        ));
+        Self {
+            input,
+            output,
+            backlog: Vec::new(),
+            seq: 0,
+        }
+    }
+
+    async fn open(lab: &Lab, tab: &str) -> Self {
+        let viewer = Self::start(lab);
+        viewer
+            .send(ClientMessage::Attach {
+                id: Some(tab.to_owned()),
+            })
+            .await;
+        viewer
+    }
+
+    async fn send(&self, message: ClientMessage) {
+        self.input.send(message).await.unwrap();
+    }
+
+    /// The first message, kept or new, that `pick` takes.
+    async fn until<T>(&mut self, pick: impl Fn(&ServerMessage) -> Option<T>) -> T {
+        if let Some(at) = self
+            .backlog
+            .iter()
+            .position(|message| pick(message).is_some())
+        {
+            return pick(&self.backlog.remove(at)).unwrap();
+        }
+        let found = time::timeout(DEADLINE, async {
+            loop {
+                let Outgoing::Text(text) = self.output.recv().await.expect(VIEWER_ENDED) else {
+                    continue;
+                };
+                let message: ServerMessage = serde_json::from_str(&text).unwrap();
+                match pick(&message) {
+                    Some(found) => return found,
+                    None => self.backlog.push(message),
+                }
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("{NO_MESSAGE}, only {:?}", self.backlog))
+    }
+
+    async fn capability(&mut self) -> String {
+        self.until(|message| match message {
+            ServerMessage::DomSession { capability } => Some(capability.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn snapshot(&mut self) -> Snapshot {
+        self.until(|message| match message {
+            ServerMessage::DomBatch {
+                doc,
+                generation,
+                events,
+            } => events
+                .iter()
+                .find(|event| event["type"] == FULL_SNAPSHOT)
+                .map(|event| Snapshot {
+                    doc: doc.clone(),
+                    generation: *generation,
+                    node: event["data"]["node"].clone(),
+                }),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for a batch whose events hold `text`.
+    async fn batch_with(&mut self, text: &str) {
+        self.until(|message| match message {
+            ServerMessage::DomBatch { events, .. } => serde_json::to_string(events)
+                .unwrap()
+                .contains(text)
+                .then_some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    async fn input(&mut self, input: DomInputKind) -> Option<DomInputError> {
+        self.seq += 1;
+        let seq = self.seq;
+        self.send(ClientMessage::DomInput { seq, input }).await;
+        self.until(|message| match message {
+            ServerMessage::DomInputResult {
+                seq: answered,
+                error,
+            } if *answered == seq => Some(*error),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The next region frame of document `doc`.
+    async fn region(&mut self, doc: &str) -> (RegionHeader, Vec<u8>) {
+        time::timeout(DEADLINE, async {
+            loop {
+                match self.output.recv().await.expect(VIEWER_ENDED) {
+                    Outgoing::Frame(bytes) => {
+                        let (header, jpeg) = decode_frame::<RegionHeader>(&bytes).unwrap();
+                        if header.doc == doc {
+                            return (header, jpeg.to_vec());
+                        }
+                    }
+                    Outgoing::Text(text) => self.backlog.push(serde_json::from_str(&text).unwrap()),
+                }
+            }
+        })
+        .await
+        .expect(NO_MESSAGE)
+    }
+
+    /// The docs of every batch received and not yet taken.
+    fn docs(&self) -> Vec<String> {
+        self.backlog
+            .iter()
+            .filter_map(|message| match message {
+                ServerMessage::DomBatch { doc, .. } => Some(doc.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+async fn title_is(browser: &Browser, tab: &str, title: &str) {
+    eventually(|| async {
+        browser
+            .summaries()
+            .iter()
+            .any(|summary| summary.id == tab && summary.title == title)
+            .then_some(())
+    })
+    .await;
+}
+
+fn mouse(target: &DomTarget, event: MouseEvent, buttons: u32) -> DomInputKind {
+    DomInputKind::Mouse {
+        target: target.clone(),
+        event,
+        button: MouseButton::Left,
+        buttons,
+        click_count: 1,
+        modifiers: 0,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dom_viewer_copies_a_page_without_its_scripts_and_aims_input_at_nodes() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, DOM).await;
+    let browser = lab.supervisor.current().unwrap();
+    browser.release(&tab);
+    let mut viewer = DomViewer::open(&lab, &tab).await;
+
+    let capability = viewer.capability().await;
+    let copy = viewer.snapshot().await;
+    let text = copy.node.to_string();
+    let served = format!("{RESOURCES}/{capability}/");
+    for page_only in PAGE_ONLY.into_iter().chain([lab.site.as_str()]) {
+        assert!(
+            !text.contains(page_only),
+            "{page_only} reached the copy: {text}"
+        );
+    }
+    assert!(text.contains(&served), "{text}");
+    let image = copy.attribute("dot", "src");
+    let number: u32 = image.strip_prefix(&served).unwrap().parse().unwrap();
+    let proxy = lab.supervisor.capabilities().get(&capability).unwrap();
+    let resource = proxy.fetch(number).await.unwrap();
+    assert_eq!(
+        (resource.content_type.as_str(), resource.body.as_slice()),
+        (SVG, DOT_SVG.as_bytes())
+    );
+    assert_eq!(
+        proxy.fetch(UNKNOWN_RESOURCE).await.err(),
+        Some(ResourceError::Unknown)
+    );
+
+    let go = copy.target("go");
+    assert_eq!(viewer.input(mouse(&go, MouseEvent::Pressed, 1)).await, None);
+    assert_eq!(
+        viewer.input(mouse(&go, MouseEvent::Released, 0)).await,
+        None
+    );
+    title_is(&browser, &tab, CLICKED).await;
+    viewer.batch_with(DONE).await;
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+
+    let typed = DomInputKind::Value {
+        target: copy.target("name"),
+        value: TYPED.to_owned(),
+    };
+    assert_eq!(viewer.input(typed).await, None);
+    title_is(&browser, &tab, &format!("typed:{TYPED}")).await;
+
+    viewer
+        .send(ClientMessage::Resize {
+            width: 800,
+            height: 600,
+            dpr: 1.0,
+            mobile: true,
+        })
+        .await;
+    let pad = copy.target("pad");
+    let touch = |event, points| DomInputKind::Touch { event, points };
+    let pressed = touch(
+        TouchEvent::TouchStart,
+        vec![DomTouchPoint { target: pad, id: 0 }],
+    );
+    assert_eq!(viewer.input(pressed).await, None);
+    assert_eq!(
+        viewer.input(touch(TouchEvent::TouchEnd, Vec::new())).await,
+        None
+    );
+    title_is(&browser, &tab, TOUCHED).await;
+
+    let focus = |target: DomTarget| DomInputKind::Focus { target };
+    let elsewhere = |change: fn(&mut DomTarget)| {
+        let mut target = copy.target("name");
+        change(&mut target);
+        focus(target)
+    };
+    for (input, error) in [
+        (
+            elsewhere(|target| target.doc = UNKNOWN_DOC.to_owned()),
+            DomInputError::Document,
+        ),
+        (
+            elsewhere(|target| target.generation += 1),
+            DomInputError::Generation,
+        ),
+        (
+            elsewhere(|target| target.node = UNKNOWN_NODE),
+            DomInputError::Stale,
+        ),
+    ] {
+        assert_eq!(viewer.input(input).await, Some(error));
+    }
+
+    viewer
+        .send(ClientMessage::Navigate {
+            url: format!("{}{SECOND}", lab.site),
+        })
+        .await;
+    let navigated = viewer.snapshot().await;
+    assert_ne!(navigated.doc, copy.doc);
+    assert!(navigated.node.to_string().contains(SECOND_TEXT));
+
+    drop(viewer);
+    eventually(|| async {
+        lab.supervisor
+            .capabilities()
+            .get(&capability)
+            .is_none()
+            .then_some(())
+    })
+    .await;
+}
+
+fn active_tab(message: &ServerMessage) -> Option<&TabSummary> {
+    let ServerMessage::Tabs { tabs, active } = message else {
+        return None;
+    };
+    tabs.iter().find(|tab| Some(&tab.id) == active.as_ref())
+}
+
+/// A page that alerts while it loads blocks its main thread until the dialog closes, and the
+/// viewer must neither wait for it nor hide the dialog from the user.
+#[test_case(ViewerKind::Screencast ; "screencast")]
+#[test_case(ViewerKind::Dom ; "dom")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
+    let Some(lab) = lab() else { return };
+    let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, mut outgoing) = mpsc::unbounded_channel();
+    let supervisor = Arc::clone(&lab.supervisor);
+    match kind {
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, incoming, out)),
+        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, incoming, out, RESOURCES.to_owned())),
+    };
+    let mut next = async || match outgoing.recv().await.expect(VIEWER_ENDED) {
+        Outgoing::Text(text) => Some(serde_json::from_str::<ServerMessage>(&text).unwrap()),
+        Outgoing::Frame(_) => None,
+    };
+    while !matches!(next().await, Some(ServerMessage::Hello { .. })) {}
+    to_viewer
+        .send(ClientMessage::NewTab {
+            url: Some(format!("{}{ALERT}", lab.site)),
+        })
+        .await
+        .unwrap();
+
+    let copy = |copied: &mut bool, message: &Option<ServerMessage>| {
+        if let Some(ServerMessage::DomBatch { events, .. }) = message {
+            *copied |= events.iter().any(|event| event["type"] == FULL_SNAPSHOT);
+        }
+    };
+    let (mut viewport, mut dialog, mut copied) = (false, None, kind == ViewerKind::Screencast);
+    let shown = time::timeout(DIALOG_WITHIN, async {
+        while !viewport || dialog.is_none() {
+            let message = next().await;
+            copy(&mut copied, &message);
+            match message {
+                Some(ServerMessage::Viewport { .. }) => viewport = true,
+                Some(message) => {
+                    dialog = dialog
+                        .take()
+                        .or_else(|| active_tab(&message).and_then(|tab| tab.dialog.clone()));
+                }
+                None => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        shown.is_ok(),
+        "viewport shown: {viewport}, dialog: {dialog:?}"
+    );
+    assert_eq!(dialog.unwrap().message, ALERT_TEXT);
+
+    to_viewer
+        .send(ClientMessage::Dialog {
+            accept: true,
+            text: String::new(),
+        })
+        .await
+        .unwrap();
+    let mut loaded = false;
+    let finished = time::timeout(DEADLINE, async {
+        while !loaded || !copied {
+            let message = next().await;
+            copy(&mut copied, &message);
+            loaded |= message.as_ref().and_then(active_tab).is_some_and(|tab| {
+                tab.url.ends_with(ALERT) && !tab.loading && tab.dialog.is_none()
+            });
+        }
+    })
+    .await;
+    assert!(finished.is_ok(), "loaded: {loaded}, copied: {copied}");
+}
+
+/// Tab lists published while the viewer opened its tab still lack it, and must not end the view.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dom_viewer_keeps_showing_the_tab_it_opened() {
+    let Some(lab) = lab() else { return };
+    let mut viewer = DomViewer::start(&lab);
+    viewer
+        .send(ClientMessage::NewTab {
+            url: Some(format!("{}{DOM}", lab.site)),
+        })
+        .await;
+
+    let copy = viewer.snapshot().await;
+    viewer.send(ClientMessage::Ping { t: PING }).await;
+    viewer
+        .until(|message| matches!(message, ServerMessage::Pong { .. }).then_some(()))
+        .await;
+
+    assert!(
+        !viewer
+            .backlog
+            .iter()
+            .any(|message| matches!(message, ServerMessage::NeedSwitch { .. })),
+        "{:?}",
+        viewer.backlog
+    );
+    let focus = DomInputKind::Focus {
+        target: copy.target("name"),
+    };
+    assert_eq!(viewer.input(focus).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_dom_viewers_of_one_tab_keep_their_own_recorders() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, DOM).await;
+    lab.supervisor.current().unwrap().release(&tab);
+    let mut first = DomViewer::open(&lab, &tab).await;
+    let mut second = DomViewer::open(&lab, &tab).await;
+    let (first_capability, second_capability) =
+        (first.capability().await, second.capability().await);
+    let (first_copy, second_copy) = (first.snapshot().await, second.snapshot().await);
+
+    for viewer in [&first, &second] {
+        viewer.send(ClientMessage::DomSnapshot).await;
+    }
+    let (first_again, second_again) = (first.snapshot().await, second.snapshot().await);
+
+    assert_ne!(first_capability, second_capability);
+    assert_ne!(first_copy.doc, second_copy.doc);
+    assert_eq!(
+        (first_again.doc.as_str(), first_again.generation),
+        (first_copy.doc.as_str(), first_copy.generation + 1)
+    );
+    assert_eq!(second_again.doc, second_copy.doc);
+    assert!(first.docs().iter().all(|doc| *doc == first_copy.doc));
+    assert!(second.docs().iter().all(|doc| *doc == second_copy.doc));
+    let foreign = DomInputKind::Focus {
+        target: second_again.target("name"),
+    };
+    assert_eq!(first.input(foreign).await, Some(DomInputError::Document));
+}
+
+/// Regions share the tab's capture queue, which a capture a navigation overtakes must not hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn dom_regions_outlast_a_capture_a_navigation_overtakes() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, DOM).await;
+    let browser = lab.supervisor.current().unwrap();
+    let mut viewer = DomViewer::open(&lab, &tab).await;
+    let copy = viewer.snapshot().await;
+    let canvas = copy.node_of("paint");
+
+    viewer
+        .send(ClientMessage::DomRegions {
+            nodes: vec![canvas],
+        })
+        .await;
+    let (header, jpeg) = viewer.region(&copy.doc).await;
+    assert_eq!(
+        (
+            header.node,
+            header.doc.as_str(),
+            (header.width, header.height)
+        ),
+        (canvas, copy.doc.as_str(), REGION_SIDE)
+    );
+    assert!(jpeg.starts_with(JPEG_MAGIC));
+
+    let watcher = browser.attach(&tab).await.unwrap();
+    let capture = tokio::spawn(watcher.capture(
+        json!({ "format": "png", "clip": { "x": 0, "y": 0, "width": CLIP_SIDE, "height": CLIP_SIDE, "scale": 1 } }),
+    ));
+    browser
+        .navigate(&tab, &format!("{}{DOM}", lab.site))
+        .await
+        .unwrap();
+    viewer.send(ClientMessage::Ping { t: PING }).await;
+    time::timeout(
+        ANSWER_WITHIN,
+        viewer.until(|message| matches!(message, ServerMessage::Pong { .. }).then_some(())),
+    )
+    .await
+    .expect(DOM_VIEWER_STUCK);
+    let reloaded = viewer.snapshot().await;
+    assert_ne!(reloaded.doc, copy.doc);
+    let canvas = reloaded.node_of("paint");
+    viewer
+        .send(ClientMessage::DomRegions {
+            nodes: vec![canvas],
+        })
+        .await;
+    let (header, _) = viewer.region(&reloaded.doc).await;
+    assert_eq!(header.node, canvas);
+    let _ = capture.await;
+}
+
+async fn render(lab: &Lab, page: &str, frame: Frame) -> RgbaImage {
+    let shot = run(
+        lab,
+        AgentRequest::Render {
+            page: page.to_owned(),
+            frame,
+        },
+    )
+    .await
+    .unwrap();
+    let png = STANDARD.decode(shot["png"].as_str().unwrap()).unwrap();
+    let image = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!(
+        (shot["width"].as_u64(), shot["height"].as_u64()),
+        (Some(image.width().into()), Some(image.height().into()))
+    );
+    image
+}
+
+fn centre(image: &RgbaImage) -> [u8; 3] {
+    let Rgba([red, green, blue, _]) = *image.get_pixel(image.width() / 2, image.height() / 2);
+    [red, green, blue]
+}
+
+/// The page carries no policy of its own, so only the frame's response policy can block it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, SECOND).await;
+    let browser = lab.supervisor.current().unwrap();
+    let tab_ids = || -> Vec<String> { browser.summaries().into_iter().map(|tab| tab.id).collect() };
+    let tabs = tab_ids();
+    let frame = Frame::new(
+        Some(RENDER_SIDES.0),
+        Some(RENDER_SIDES.1),
+        false,
+        Theme::Light,
+    )
+    .unwrap();
+
+    let image = render(&lab, CONNECTING_PAGE, frame).await;
+
+    assert_eq!(centre(&image), BLOCKED_COLOUR, "{RENDER_ESCAPED}");
+    assert_eq!((image.width(), image.height()), RENDER_SIDES);
+    assert_eq!(tab_ids(), tabs);
+    assert_eq!(browser.active(), Some(tab));
+
+    let unframed = run(
+        &lab,
+        AgentRequest::Open {
+            url: format!("data:text/html;base64,{}", STANDARD.encode(CONNECTING_PAGE)),
+        },
+    )
+    .await
+    .unwrap();
+    let unframed = unframed["tab"].as_str().unwrap();
+    assert_eq!(evaluate(&lab, unframed, BLOCKED).await, false);
+}
+
+fn themed_page(height: u32) -> String {
+    format!(
+        r#"<!doctype html><body style="margin:0"><div style="height:{height}px"></div><script>addEventListener('message', event => {{ if (event.source === parent && event.data.type === 'caudra:theme') document.body.style.background = event.data.theme === 'dark' ? '#ff0' : '#00f' }})</script>"#
+    )
+}
+
+#[test_case(Theme::Light, false, (RENDER_SIDES.0, RENDER_SIDES.1), LIGHT_COLOUR ; "light_viewport")]
+#[test_case(Theme::Dark, false, (RENDER_SIDES.0, RENDER_SIDES.1), DARK_COLOUR ; "dark_viewport")]
+#[test_case(Theme::Dark, true, (RENDER_SIDES.0, TALL_PAGE), DARK_COLOUR ; "dark_full_page")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_render_gets_the_theme_and_the_size_it_asked_for(
+    theme: Theme,
+    full_page: bool,
+    sides: (u32, u32),
+    colour: [u8; 3],
+) {
+    let Some(lab) = lab() else { return };
+    let frame = Frame::new(Some(RENDER_SIDES.0), Some(RENDER_SIDES.1), full_page, theme).unwrap();
+
+    let image = render(&lab, &themed_page(TALL_PAGE), frame).await;
+
+    assert_eq!((image.width(), image.height()), sides);
+    assert_eq!(centre(&image), colour);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_page_render_stops_at_its_height_limit() {
+    let Some(lab) = lab() else { return };
+    let frame = Frame::new(Some(MIN_SIDE), Some(MIN_SIDE), true, Theme::Light).unwrap();
+
+    let image = render(&lab, &themed_page(MAX_FULL_PAGE_HEIGHT + 1), frame).await;
+
+    assert_eq!(image.height(), MAX_FULL_PAGE_HEIGHT);
+}

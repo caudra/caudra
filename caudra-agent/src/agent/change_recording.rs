@@ -5,8 +5,9 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use arc_swap::ArcSwapOption;
 use caudra_config::SnapshotsConfig;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{RecordCoverage, UnrecordedCall};
@@ -22,6 +23,10 @@ use crate::{AgentEvent, EventSender, StoredSession};
 
 pub const RECORD_BLOCKED: &str = "could not record the workspace before changing it";
 pub const NO_CHANGE_RECORDS: &str = "the workspace keeps no change records";
+
+/// The recorder every agent of a session reads when its run starts, swapped
+/// whenever the session or its workspace changes.
+pub type RecorderSlot = Arc<ArcSwapOption<ChangeRecorder>>;
 
 /// Stored with each record and handed back as given, so a revert can tell
 /// which call made it and whether it came after a message.
@@ -56,6 +61,9 @@ struct RecorderInner {
     root: PathBuf,
     limits: RecordLimits,
     noticed: AtomicBool,
+    /// Runs the session has started, so a revert previewed before one can
+    /// tell it is stale.
+    runs: AtomicU64,
 }
 
 impl ChangeRecorder {
@@ -78,12 +86,23 @@ impl ChangeRecorder {
                     max_total_bytes: config.max_bytes,
                 },
                 noticed: AtomicBool::new(false),
+                runs: AtomicU64::new(0),
             }))
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.0.root
+    }
+
+    /// The session starts a run.
+    pub fn count_run(&self) {
+        self.0.runs.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// How many runs the session has started.
+    pub fn runs(&self) -> u64 {
+        self.0.runs.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

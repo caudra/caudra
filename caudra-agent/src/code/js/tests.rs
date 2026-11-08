@@ -1,0 +1,928 @@
+//! Runs snippets on the real guest and type checker, against a fake host or the real gateway.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use async_io::Timer;
+use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
+use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
+use caudra_storage::script_runs::ScriptRunStatus;
+use caudra_storage::sessions::SessionDatabase;
+use futures_lite::future;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use test_case::test_case;
+use workcell_js_runtime::{Checker, INTERRUPTED, MAX_SAFE_INTEGER, StartRecord};
+
+use super::capture::STREAM_CAPTURE_BYTES;
+use super::*;
+use crate::code::gateway;
+use crate::code::names::HELP;
+use crate::code::output::CodeOutcome;
+use crate::code::resume::{self, interrupted_runs, owed_reports, plan};
+use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
+use crate::mcp::stub_session_replying;
+use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode};
+use crate::restart::{DanglingCall, RestoredWork, RunDeadline};
+use crate::tools::native::code::CODE_FIELD;
+use crate::tools::test_support::{stub_ctx, stub_ctx_with_permissions};
+use crate::tools::{CODE_TOOL_NAME, ToolContext};
+use crate::{AgentMode, SessionMailbox, StoredSession};
+
+const NAMESPACE: &str = "stub";
+const ECHO: &str = "echo";
+const REFUSE: &str = "refuse";
+const BIG: &str = "big";
+const GATE: &str = "gate";
+const FIRST: &str = "first";
+const SECOND: &str = "second";
+const READ: &str = "read";
+const WRITE: &str = "write";
+const REFUSED: &str = "the user said no";
+const HELP_TEXT: &str = "stub: echo, refuse, big, gate, first, second, read, write";
+const BIG_INTEGER: u64 = 1 << 60;
+const GATED_CALLS: usize = 20;
+const MODEL: &str = "test/model";
+const CWD: &str = "/project";
+const LOADING_CHECKER: &str = "loading checker";
+const TYPE_CHECKING: &str = "type-checking";
+const STRIPPING_TYPES: &str = "stripping types";
+const INITIALIZING_RUNTIME: &str = "initializing runtime";
+const DEADLINE: Duration = Duration::from_secs(120);
+const CRASHED_CALL: &str = "crashed";
+const WRITE_IN_FLIGHT: &str = "const a = await stub.echo(1);\ntry { return [a, await stub.write()]; } catch (error) { return [a, (error as Error).message]; }";
+const OTHER_SNIPPET: &str = "return 2;";
+const SOURCE_CHANGED: &str = "the script changed since this run started";
+const UNAWAITED_CALL: &str = "unawaited";
+const BUSY_CALL: &str = "busy";
+const BUSY_LOOP: &str = "while (true) {}";
+const NOT_STOPPED: &str = "the cancelled run did not stop";
+const SPIN_AFTER_WRITE: &str = "try { await stub.write(); } catch {}\nwhile (true) {}";
+const RECORDED_TIMEOUT: Duration = Duration::from_secs(60);
+const DEADLINE_LEFT: Duration = Duration::from_secs(2);
+const DECLARATIONS: &str = r#"declare function help(topic?: string | null): Promise<string>;
+declare function store(key: string, value: unknown): void;
+declare function load<T = any>(key: string): T | undefined;
+declare const console: { log(...values: unknown[]): void; warn(...values: unknown[]): void };
+declare const stub: {
+  echo<T>(value: T): Promise<T>;
+  refuse(): Promise<void>;
+  big(): Promise<string>;
+  gate(): Promise<null>;
+  first(): Promise<string>;
+  second(): Promise<string>;
+  read(): Promise<string>;
+  write(): Promise<string>;
+};
+"#;
+
+/// Answers `stub` calls: `read` and `write` never settle when `hanging`, and only `read` is safe to
+/// make again.
+struct FakeHost {
+    hanging: bool,
+    dispatched: Mutex<Vec<String>>,
+    statuses: Mutex<Vec<String>>,
+    status: flume::Sender<String>,
+    started: flume::Sender<String>,
+    gate: flume::Receiver<()>,
+    handoff: (flume::Sender<()>, flume::Receiver<()>),
+    in_flight: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+
+/// What a test sees of a [`FakeHost`]: the run's status as it changes, which calls started, and
+/// the gate that holds `gate()`.
+struct Controls {
+    status: flume::Receiver<String>,
+    started: flume::Receiver<String>,
+    gate: flume::Sender<()>,
+}
+
+impl FakeHost {
+    fn new(hanging: bool) -> (Arc<Self>, Controls) {
+        let (status, status_rx) = flume::unbounded();
+        let (started, started_rx) = flume::unbounded();
+        let (gate_tx, gate) = flume::unbounded();
+        let host = Arc::new(Self {
+            hanging,
+            dispatched: Mutex::default(),
+            statuses: Mutex::default(),
+            status,
+            started,
+            gate,
+            handoff: flume::unbounded(),
+            in_flight: Arc::default(),
+            most: Arc::default(),
+        });
+        let controls = Controls {
+            status: status_rx,
+            started: started_rx,
+            gate: gate_tx,
+        };
+        (host, controls)
+    }
+
+    fn dispatched(&self) -> Vec<String> {
+        self.dispatched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn statuses(&self) -> Vec<String> {
+        std::mem::take(&mut *self.statuses.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl ScriptHost for FakeHost {
+    fn call(&self, call: ScriptCall) -> ScriptInvocation {
+        let qualified = match &call.namespace {
+            Some(namespace) => format!("{namespace}.{}", call.name),
+            None => call.name.clone(),
+        };
+        self.dispatched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(qualified);
+        if call.namespace.is_none() && call.name == HELP {
+            return ScriptInvocation::Ready(Ok(json!(HELP_TEXT)));
+        }
+        let name = call.name;
+        let argument = call.args.into_iter().next().unwrap_or(Value::Null);
+        let hanging = self.hanging;
+        let started = self.started.clone();
+        let gate = self.gate.clone();
+        let (handoff_tx, handoff_rx) = self.handoff.clone();
+        let in_flight = self.in_flight.clone();
+        let most = self.most.clone();
+        ScriptInvocation::Deferred(Box::pin(async move {
+            if name == GATE {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+            }
+            let _ = started.send(name.clone());
+            match name.as_str() {
+                ECHO => Ok(argument),
+                REFUSE => Err(ScriptError::new(ScriptErrorKind::Permission, REFUSED)),
+                BIG => Ok(json!(BIG_INTEGER)),
+                GATE => {
+                    let _ = gate.recv_async().await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(Value::Null)
+                }
+                FIRST => {
+                    let _ = handoff_rx.recv_async().await;
+                    Ok(json!(FIRST))
+                }
+                SECOND => {
+                    let _ = handoff_tx.send(());
+                    Ok(json!(SECOND))
+                }
+                READ | WRITE if hanging => future::pending().await,
+                READ | WRITE => Ok(json!(name)),
+                _ => Err(ScriptError::new(
+                    ScriptErrorKind::Attribute,
+                    format!("{NAMESPACE} has no member {name}"),
+                )),
+            }
+        }))
+    }
+
+    fn declarations(&self) -> String {
+        DECLARATIONS.to_owned()
+    }
+
+    fn namespaces(&self) -> Vec<String> {
+        vec![NAMESPACE.to_owned()]
+    }
+
+    fn replay_safe(&self, call: &ScriptCall) -> bool {
+        call.name == READ
+    }
+
+    fn status(&self, status: &str) {
+        let _ = self.status.send(status.to_owned());
+        self.statuses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(status.to_owned());
+    }
+}
+
+/// A saved session to keep runs in.
+struct Stored {
+    _temp: TempDir,
+    state_dir: StateDir,
+    session: CaudraId,
+}
+
+impl Stored {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let mut session = StoredSession::new(MODEL, CWD);
+        session.save(&state_dir).unwrap();
+        Self {
+            _temp: temp,
+            state_dir,
+            session: session.id,
+        }
+    }
+
+    /// The record of call `call` in a conversation of `conversation`, in order.
+    fn record(&self, call: &str, conversation: &[&str]) -> RunRecord {
+        RunRecord {
+            state_dir: self.state_dir.clone(),
+            session_id: self.session,
+            tool_use_id: call.to_owned(),
+            conversation: conversation.iter().map(|call| (*call).to_owned()).collect(),
+        }
+    }
+
+    fn running(&self) -> String {
+        let database = SessionDatabase::open(&self.state_dir).unwrap();
+        let [run] = database
+            .running_script_runs(self.session)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        run.run_id
+    }
+}
+
+struct Options {
+    record: Option<RunRecord>,
+    reset: bool,
+    timeout: Option<Duration>,
+    cancel: CancelToken,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            record: None,
+            reset: false,
+            timeout: None,
+            cancel: CancelToken::none(),
+        }
+    }
+}
+
+async fn start(
+    runner: &JsRunner,
+    code: &str,
+    host: &Arc<FakeHost>,
+    slot: &SharedRepl,
+    options: Options,
+) -> ScriptOutcome {
+    runner
+        .run(ScriptRun {
+            code: code.to_owned(),
+            host: host.clone(),
+            state: ReplLease::acquire(slot).await,
+            cancel: options.cancel,
+            reset: options.reset,
+            timeout: options.timeout,
+            record: options.record,
+        })
+        .await
+}
+
+fn run_with(code: &str, host: &Arc<FakeHost>, options: Options) -> Option<ScriptOutput> {
+    let slot = ReplSlot::shared(false);
+    smol::block_on(start(&JsRunner::default(), code, host, &slot, options)).output
+}
+
+fn run(code: &str) -> ScriptOutput {
+    let (host, _controls) = FakeHost::new(false);
+    run_with(code, &host, Options::default()).expect("the run was not cancelled")
+}
+
+fn completed(code: &str) -> Value {
+    let output = run(code);
+    assert_eq!(output.status, ScriptStatus::Completed, "{output:?}");
+    output.result
+}
+
+/// Runs `code` until the fake host starts `hang`, then drops the run as a crash would.
+fn crash(code: &str, stored: &Stored, hang: &str) -> String {
+    let options = Options {
+        record: Some(stored.record(CRASHED_CALL, &[CRASHED_CALL])),
+        ..Options::default()
+    };
+    crash_with(code, stored, hang, options)
+}
+
+fn crash_with(code: &str, stored: &Stored, hang: &str, options: Options) -> String {
+    let (host, controls) = FakeHost::new(true);
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let crashed = smol::block_on(future::or(
+        async { Some(start(&runner, code, &host, &slot, options).await) },
+        async {
+            while controls.started.recv_async().await.unwrap() != hang {}
+            None
+        },
+    ));
+    assert!(crashed.is_none(), "{crashed:?}");
+    stored.running()
+}
+
+fn resume(code: &str, stored: &Stored, run_id: String) -> (ScriptOutput, Vec<String>) {
+    let (host, _controls) = FakeHost::new(false);
+    let outcome = smol::block_on(JsRunner::default().resume(ScriptResume {
+        state_dir: stored.state_dir.clone(),
+        run_id,
+        code: code.to_owned(),
+        host: host.clone(),
+        cancel: CancelToken::none(),
+    }));
+    (outcome.output.expect("not cancelled"), host.dispatched())
+}
+
+#[test]
+fn calls_start_when_made_even_unawaited() {
+    let (host, _controls) = FakeHost::new(false);
+    let output = run_with(
+        "stub.echo(1); stub.echo(2); return 0;",
+        &host,
+        Options::default(),
+    )
+    .unwrap();
+    assert_eq!(output.result, json!(0));
+    assert_eq!(host.dispatched(), ["stub.echo", "stub.echo"]);
+}
+
+/// More unawaited calls than run at once, `gate()` first: the snippet returns before any of them
+/// settles, and its run stays open until every one has run and settled in the journal.
+#[test]
+fn unawaited_calls_all_run_and_settle_before_the_run_ends() {
+    let stored = Stored::new();
+    let (host, controls) = FakeHost::new(false);
+    let code =
+        format!("stub.gate();\nfor (let i = 0; i < {GATED_CALLS}; i++) stub.echo(i);\nreturn 0;");
+    let options = Options {
+        record: Some(stored.record(UNAWAITED_CALL, &[UNAWAITED_CALL])),
+        ..Options::default()
+    };
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let (outcome, run_id) = smol::block_on(future::zip(
+        start(&runner, &code, &host, &slot, options),
+        async {
+            while controls.started.recv_async().await.unwrap() != GATE {}
+            let run_id = stored.running();
+            controls.gate.send(()).unwrap();
+            run_id
+        },
+    ));
+    assert_eq!(outcome.output.unwrap().result, json!(0));
+    assert_eq!(host.dispatched().len(), GATED_CALLS + 1);
+    let database = SessionDatabase::open(&stored.state_dir).unwrap();
+    let calls = database.load_script_calls(&run_id).unwrap();
+    assert_eq!(calls.len(), GATED_CALLS + 1);
+    assert!(
+        calls.iter().all(|call| call.settlement.is_some()),
+        "{calls:?}"
+    );
+    assert_eq!(
+        database.load_script_run(&run_id).unwrap().unwrap().status,
+        ScriptRunStatus::Fulfilled
+    );
+}
+
+/// `second` settles before `first`, which waits for it.
+#[test]
+fn promise_all_keeps_the_order_the_calls_were_made_in() {
+    assert_eq!(
+        completed("return await Promise.all([stub.first(), stub.second()]);"),
+        json!([FIRST, SECOND])
+    );
+}
+
+#[test]
+fn a_refused_call_rejects_where_it_was_awaited_and_can_be_caught() {
+    assert_eq!(
+        completed(
+            "try { await stub.refuse(); return null; } catch (error) { return [(error as Error).name, (error as Error).message]; }"
+        ),
+        json!(["PermissionError", REFUSED])
+    );
+}
+
+#[test_case("return [(stub as any).nope === undefined, await (stub as any).nope().catch((error: Error) => error.message)];", json!([false, "stub has no member nope"]) ; "an_unknown_member_rejects_with_the_hosts_reason")]
+#[test_case("try { return (globalThis as any).nothere; } catch (error) { return [(error as Error).name, (error as Error).message]; }", json!(["ReferenceError", "nothere is not defined; the host namespaces are stub, beside help, store, load and console"]) ; "an_unknown_global_names_the_namespaces")]
+#[test_case("return await help();", json!(HELP_TEXT) ; "help_is_an_async_call")]
+fn names_resolve_to_what_the_host_offers(code: &str, expected: Value) {
+    assert_eq!(completed(code), expected);
+}
+
+#[test_case("return [NaN, Infinity, -Infinity, undefined, -0];", json!([null, null, null, null, 0]) ; "non_json_numbers_become_null")]
+#[test_case("return undefined;", Value::Null ; "undefined_is_no_result")]
+#[test_case("return await stub.big();", json!(BIG_INTEGER.to_string()) ; "an_unsafe_integer_arrives_as_a_string")]
+#[test_case("return await stub.echo(9007199254740991);", json!(MAX_SAFE_INTEGER) ; "a_safe_integer_stays_a_number")]
+#[test_case("return await stub.echo({ a: undefined, b: [undefined] });", json!({"b": [null]}) ; "undefined_members_drop_and_elements_become_null")]
+#[test_case("try { await stub.echo(1n); return null; } catch (error) { return (error as Error).name; }", json!("TypeError") ; "a_bigint_argument_is_a_type_error")]
+fn only_json_crosses(code: &str, expected: Value) {
+    assert_eq!(completed(code), expected);
+}
+
+#[test_case("return 1n;", "BigInt" ; "a_bigint_result")]
+#[test_case("const a: { self?: unknown } = {}; a.self = a; return a;", "circular" ; "a_cyclic_result")]
+fn a_result_that_is_not_json_is_a_clear_error(code: &str, expected: &str) {
+    let output = run(code);
+    let exception = output.exception.expect("the result was refused");
+    assert_eq!(output.status, ScriptStatus::Exception);
+    assert!(exception.message.contains(expected), "{exception:?}");
+}
+
+#[test]
+fn a_type_error_is_refused_with_its_code_and_position() {
+    let output = run("const count: number = \"three\";\nreturn count;");
+    assert_eq!(output.status, ScriptStatus::Rejected);
+    let exception = output.exception.unwrap();
+    assert_eq!(exception.kind, TYPE_ERROR);
+    assert!(
+        exception.message.starts_with("1:7: TS2322:"),
+        "{}",
+        exception.message
+    );
+}
+
+#[test]
+fn a_run_reports_what_it_is_doing_loading_the_checker_only_once() {
+    let checker: &'static Checker = Box::leak(Box::new(Checker::new().unwrap()));
+    let runner = JsRunner::with_checker(checker);
+    let (host, _controls) = FakeHost::new(false);
+    let slot = ReplSlot::shared(false);
+    let code = "return await stub.echo(1);";
+    smol::block_on(start(&runner, code, &host, &slot, Options::default()));
+    let cold = host.statuses();
+    smol::block_on(start(&runner, code, &host, &slot, Options::default()));
+    let warm = host.statuses();
+    let waiting = "waiting on 1 call";
+    assert_eq!(
+        cold,
+        [
+            INITIALIZING_RUNTIME,
+            LOADING_CHECKER,
+            TYPE_CHECKING,
+            STRIPPING_TYPES,
+            RUNNING,
+            waiting,
+            RUNNING,
+            ""
+        ]
+    );
+    assert_eq!(
+        warm,
+        [
+            TYPE_CHECKING,
+            STRIPPING_TYPES,
+            RUNNING,
+            waiting,
+            RUNNING,
+            ""
+        ]
+    );
+}
+
+#[test]
+fn no_more_calls_run_at_once_than_the_cap() {
+    let (host, controls) = FakeHost::new(false);
+    let code = format!(
+        "return (await Promise.all(Array.from({{ length: {GATED_CALLS} }}, () => stub.gate()))).length;"
+    );
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let (outcome, ()) = smol::block_on(future::zip(
+        start(&runner, &code, &host, &slot, Options::default()),
+        async {
+            for _ in 0..MAX_CONCURRENT_CALLS {
+                controls.started.recv_async().await.unwrap();
+            }
+            for _ in 0..GATED_CALLS {
+                controls.gate.send(()).unwrap();
+            }
+        },
+    ));
+    assert_eq!(outcome.output.unwrap().result, json!(GATED_CALLS));
+    assert_eq!(host.most.load(Ordering::SeqCst), MAX_CONCURRENT_CALLS);
+}
+
+#[test]
+fn a_call_past_the_cap_rejects_where_it_was_made() {
+    let code = format!(
+        "let made = 0;\nawait help();\nfor (let i = 0; i <= {MAX_HOST_CALLS}; i++) {{\n  try {{ await stub.echo(i); made++; }} catch (error) {{ return [made, (error as Error).message]; }}\n}}\nreturn made;"
+    );
+    assert_eq!(completed(&code), json!([MAX_HOST_CALLS, CALL_CAP_MESSAGE]));
+}
+
+#[test]
+fn printed_output_is_kept_up_to_its_cap() {
+    let output = run(&format!(
+        "console.log(\"x\".repeat({STREAM_CAPTURE_BYTES})); console.warn(\"careful\");"
+    ));
+    assert!(output.stdout_truncated);
+    assert_eq!(output.stdout.len(), STREAM_CAPTURE_BYTES);
+    assert_eq!(
+        (output.stderr.as_str(), output.stderr_truncated),
+        ("careful\n", false)
+    );
+}
+
+#[test]
+fn a_run_past_its_deadline_is_limited_as_timed_out() {
+    let (host, _controls) = FakeHost::new(false);
+    let options = Options {
+        timeout: Some(Duration::ZERO),
+        ..Options::default()
+    };
+    let output = run_with("return 1;", &host, options).unwrap();
+    assert_eq!(
+        (output.status, output.timed_out),
+        (ScriptStatus::Limited, true)
+    );
+}
+
+/// The guest is stopped mid-loop, past the snippet's own `catch`.
+#[test]
+fn a_cancelled_run_stops_uncatchably_and_records_its_end() {
+    let stored = Stored::new();
+    let (host, controls) = FakeHost::new(false);
+    let (trigger, cancel) = CancelToken::new();
+    let options = Options {
+        record: Some(stored.record("cancelled", &["cancelled"])),
+        cancel,
+        ..Options::default()
+    };
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let code = "await stub.echo(1);\ntry { while (true) {} } catch { return \"caught\"; }";
+    let (outcome, ()) = smol::block_on(future::zip(
+        start(&runner, code, &host, &slot, options),
+        async {
+            controls.started.recv_async().await.unwrap();
+            trigger.cancel();
+        },
+    ));
+    assert!(outcome.output.is_none(), "{:?}", outcome.output);
+    let database = SessionDatabase::open(&stored.state_dir).unwrap();
+    assert!(
+        database
+            .running_script_runs(stored.session)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A loop before the first call is stopped too, long before the run's compute budget would.
+#[test]
+fn a_run_cancelled_before_its_first_call_stops_at_once() {
+    let stored = Stored::new();
+    let (host, controls) = FakeHost::new(false);
+    let (trigger, cancel) = CancelToken::new();
+    let options = Options {
+        record: Some(stored.record(BUSY_CALL, &[BUSY_CALL])),
+        cancel,
+        ..Options::default()
+    };
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let run = future::zip(start(&runner, BUSY_LOOP, &host, &slot, options), async {
+        while controls.status.recv_async().await.unwrap() != RUNNING {}
+        trigger.cancel();
+    });
+    let (outcome, ()) = smol::block_on(future::or(run, async {
+        Timer::after(DEADLINE).await;
+        panic!("{NOT_STOPPED}")
+    }));
+    assert!(outcome.output.is_none(), "{:?}", outcome.output);
+    let database = SessionDatabase::open(&stored.state_dir).unwrap();
+    assert!(
+        database
+            .running_script_runs(stored.session)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn stores_reach_later_runs_of_the_conversation_only() {
+    let stored = Stored::new();
+    let (host, _controls) = FakeHost::new(false);
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let step = |call: &str, conversation: &[&str], reset: bool, code: &str| {
+        let options = Options {
+            record: Some(stored.record(call, conversation)),
+            reset,
+            ..Options::default()
+        };
+        let outcome = smol::block_on(start(&runner, code, &host, &slot, options));
+        outcome.output.unwrap().result
+    };
+    let read_then_store = |value: u32| {
+        format!(
+            "const before = load<number>(\"n\") ?? null; store(\"n\", {value}); return [before, load<number>(\"n\") ?? null];"
+        )
+    };
+    assert_eq!(
+        step("a", &["a"], false, &read_then_store(1)),
+        json!([null, 1])
+    );
+    assert_eq!(
+        step("b", &["a", "b"], false, &read_then_store(2)),
+        json!([1, 2])
+    );
+    assert_eq!(
+        step("c", &["a", "b", "c"], false, "return load(\"n\");"),
+        json!(2)
+    );
+    assert_eq!(
+        step("d", &["a", "d"], false, "return load(\"n\");"),
+        json!(1),
+        "a rewind to before b drops what b stored"
+    );
+    assert_eq!(
+        step("e", &["a", "d", "e"], true, "return load(\"n\") ?? null;"),
+        Value::Null
+    );
+    assert_eq!(
+        step(
+            "f",
+            &["a", "d", "e", "f"],
+            false,
+            "return load(\"n\") ?? null;"
+        ),
+        Value::Null,
+        "a reset run hands on an empty store"
+    );
+}
+
+/// Run `a` stores 1. Run `b`, a crash cut off and nothing resumed, hands on the store it started
+/// from to run `c`: `a`'s, or the empty store of a reset.
+#[test_case(false, json!(1) ; "the_store_before_it")]
+#[test_case(true, Value::Null ; "the_empty_store_of_a_reset")]
+fn an_abandoned_run_hands_on_the_store_it_started_from(reset: bool, expected: Value) {
+    let stored = Stored::new();
+    let (host, _controls) = FakeHost::new(false);
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let step = |call: &str, conversation: &[&str], code: &str| {
+        let options = Options {
+            record: Some(stored.record(call, conversation)),
+            ..Options::default()
+        };
+        smol::block_on(start(&runner, code, &host, &slot, options))
+            .output
+            .unwrap()
+            .result
+    };
+    step("a", &["a"], "store(\"n\", 1); return null;");
+    let options = Options {
+        record: Some(stored.record("b", &["a", "b"])),
+        reset,
+        ..Options::default()
+    };
+    let run_id = crash_with(
+        "store(\"n\", 2);\nawait stub.write();",
+        &stored,
+        WRITE,
+        options,
+    );
+    smol::block_on(resume::abandon(stored.state_dir.clone(), vec![run_id]));
+    assert_eq!(
+        step("c", &["a", "b", "c"], "return load(\"n\") ?? null;"),
+        expected
+    );
+}
+
+#[test]
+fn a_run_that_throws_keeps_none_of_its_stores() {
+    let (host, _controls) = FakeHost::new(false);
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let code = "const n = (load<number>(\"n\") ?? 0) + 1; store(\"n\", n); if (n > 1) throw new Error(\"no\"); return null;";
+    for _ in 0..2 {
+        smol::block_on(start(&runner, code, &host, &slot, Options::default()));
+    }
+    let outcome = smol::block_on(start(
+        &runner,
+        "return load(\"n\");",
+        &host,
+        &slot,
+        Options::default(),
+    ));
+    assert_eq!(outcome.output.unwrap().result, json!(1));
+}
+
+/// A safe call in flight at the crash is made once more; nothing settled is made again.
+#[test]
+fn a_resumed_run_returns_what_an_uninterrupted_one_does() {
+    let code = "const a = await stub.echo(1);\nconst b = await stub.read();\nreturn [a, b];";
+    let expected = completed(code);
+    let stored = Stored::new();
+    let run_id = crash(code, &stored, READ);
+    let (output, dispatched) = resume(code, &stored, run_id);
+    assert_eq!(output.result, expected);
+    assert_eq!(dispatched, [format!("{NAMESPACE}.{READ}")]);
+}
+
+#[test]
+fn an_unsafe_call_in_flight_at_the_crash_rejects_as_interrupted() {
+    let stored = Stored::new();
+    let run_id = crash(WRITE_IN_FLIGHT, &stored, WRITE);
+    let (output, dispatched) = resume(WRITE_IN_FLIGHT, &stored, run_id);
+    assert_eq!(output.result, json!([1, INTERRUPTED]));
+    assert!(dispatched.is_empty(), "{dispatched:?}");
+}
+
+/// A context whose gateway runs snippets on the installed runtime, with `stub` an MCP server.
+fn gateway_ctx() -> ToolContext {
+    install(Arc::new(JsRunner::default()));
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    let tools = [ECHO, WRITE].map(|tool| (format!("{NAMESPACE}.{tool}"), String::new()));
+    let tools: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|(name, description)| (name.as_str(), description.as_str()))
+        .collect();
+    ctx.mcp = Some(stub_session_replying(&tools, None));
+    ctx
+}
+
+/// A resumed run keeps the deadline its journal recorded: one that passed while Caudra was
+/// stopped ends the run before it starts, and one still ahead stops a snippet that never returns.
+#[test_case(Duration::ZERO ; "already_passed")]
+#[test_case(DEADLINE_LEFT ; "still_ahead")]
+fn a_resumed_run_stops_at_its_recorded_deadline(left: Duration) {
+    let stored = Stored::new();
+    let run_id = crash(SPIN_AFTER_WRITE, &stored, WRITE);
+    let ctx = gateway_ctx();
+    let deadline = RunDeadline {
+        timeout: RECORDED_TIMEOUT,
+        at: SystemTime::now() + left,
+    };
+    let output = smol::block_on(future::or(
+        gateway::resume(
+            &ctx,
+            stored.state_dir.clone(),
+            run_id,
+            SPIN_AFTER_WRITE.to_owned(),
+            Some(&deadline),
+        ),
+        async {
+            Timer::after(DEADLINE).await;
+            panic!("{NOT_STOPPED}")
+        },
+    ));
+    assert_eq!(
+        output.outcome,
+        CodeOutcome::TimedOut {
+            after_secs: RECORDED_TIMEOUT.as_secs()
+        }
+    );
+}
+
+/// Reopens the session of a run a crash cut off at `stub.write()`, whose open call says it was
+/// given `snippet`, as a load and its resume do, with `stub` an MCP server of the gateway: the
+/// reports the session received, and how many runs the next load still finds.
+fn reopen(snippet: &str) -> (Vec<String>, usize) {
+    let stored = Stored::new();
+    crash(WRITE_IN_FLIGHT, &stored, WRITE);
+    let database = SessionDatabase::open(&stored.state_dir).unwrap();
+    let load = || interrupted_runs(&database, stored.session, &HashSet::new()).unwrap();
+    let work = RestoredWork {
+        code_runs: load(),
+        ..RestoredWork::default()
+    };
+    let open = DanglingCall {
+        call_id: CRASHED_CALL.to_owned(),
+        tool: CODE_TOOL_NAME.to_owned(),
+        input: json!({ (CODE_FIELD): snippet }),
+    };
+    let (resumes, abandoned) = plan(&work, &[open]);
+    assert!(abandoned.is_empty(), "{abandoned:?}");
+    let mailbox = SessionMailbox::register(stored.session);
+    let ctx = gateway_ctx();
+    for code_resume in resumes {
+        smol::block_on(resume::resume(
+            &ctx,
+            stored.state_dir.clone(),
+            stored.session,
+            code_resume,
+        ));
+    }
+    let reports = mailbox
+        .drain()
+        .iter()
+        .filter_map(|report| report.first_text_content().map(str::to_owned))
+        .collect();
+    let owed = owed_reports(&database, stored.session).unwrap();
+    assert!(
+        owed.is_empty(),
+        "a delivered report is owed again: {owed:?}"
+    );
+    (reports, load().len())
+}
+
+/// A run a crash cut off resumes once its session loads, reports its result once, and leaves
+/// nothing for the next load.
+#[test]
+fn an_abandoned_run_resumes_on_load_and_reports_once() {
+    let (reports, left) = reopen(WRITE_IN_FLIGHT);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0].contains(INTERRUPTED), "{reports:?}");
+    assert_eq!(left, 0);
+}
+
+/// A resume the runtime refuses, here because the snippet is not the one the run started on,
+/// still reports once and says why, and finishes the run.
+#[test]
+fn a_refused_resume_reports_why_and_finishes_the_run() {
+    let (reports, left) = reopen(OTHER_SNIPPET);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0].contains(SOURCE_CHANGED), "{reports:?}");
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn the_clock_reads_the_same_across_a_resume() {
+    let code = "const before = Date.now();\nawait stub.echo(1);\nconst after = Date.now();\nawait stub.read();\nreturn [before, after];";
+    let stored = Stored::new();
+    let run_id = crash(code, &stored, READ);
+    let database = SessionDatabase::open(&stored.state_dir).unwrap();
+    let row = database.load_script_run(&run_id).unwrap().unwrap();
+    let start: StartRecord = serde_json::from_str(&row.start).unwrap();
+    let echoed = database.load_script_calls(&run_id).unwrap()[0]
+        .settlement
+        .clone()
+        .unwrap();
+    let (output, _) = resume(code, &stored, run_id);
+    assert_eq!(
+        output.result,
+        json!([
+            start.start_unix_ms,
+            echoed.at_unix_micros / MICROS_PER_MILLI
+        ])
+    );
+}
+
+/// Through the real gateway: `help()` answers, and a call the user's rules deny rejects with
+/// `PermissionError` where it was awaited.
+#[test]
+fn the_gateway_serves_help_and_refuses_what_permissions_deny() {
+    install(Arc::new(JsRunner::default()));
+    const TOOL: &str = "stub.lookup";
+    let dir = TempDir::new().unwrap();
+    let config = PermissionsConfig {
+        rules: vec![PermissionRule {
+            tool: ToolKey::parse(TOOL).unwrap(),
+            scope: None,
+            effect: Effect::Deny,
+        }],
+        ..Default::default()
+    };
+    let permissions = Arc::new(PermissionManager::new_nonpersistent(
+        config,
+        dir.path().to_path_buf(),
+        Arc::default(),
+    ));
+    permissions.set_session_mode(Some(PermissionMode::Yolo));
+    let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+    ctx.mcp = Some(stub_session_replying(&[(TOOL, "")], None));
+    let code = "const index = await help();\ntry { await (stub as any).lookup({}); return null; } catch (error) { return [index.length > 0, (error as Error).name, (error as Error).message]; }";
+    let output = smol::block_on(gateway::run(&ctx, code.to_owned(), false, DEADLINE));
+    let result: Value = serde_json::from_str(output.result.as_deref().unwrap()).unwrap();
+    assert_eq!(result[0], json!(true), "{result}");
+    assert_eq!(result[1], json!("PermissionError"));
+    assert!(
+        result[2]
+            .as_str()
+            .is_some_and(|message| message.starts_with(PERMISSION_DENIED_PREFIX)),
+        "{result}"
+    );
+}
+
+#[test]
+fn the_gateway_turns_options_into_keywords() {
+    let ctx = stub_ctx(&AgentMode::Build);
+    let modules: Vec<Arc<dyn crate::code::module::HostModule>> =
+        vec![Arc::new(crate::code::history::HistoryModule::new(None))];
+    let gateway = gateway::Gateway::new(ctx, modules);
+    let call = gateway.javascript_call(
+        Some("history"),
+        "search",
+        vec![json!("flaky"), json!({"limit": 5}), Value::Null],
+    );
+    assert_eq!(
+        (call.args, call.kwargs),
+        (
+            vec![json!("flaky")],
+            json!({"limit": 5}).as_object().unwrap().clone()
+        )
+    );
+}

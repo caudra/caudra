@@ -1,0 +1,37 @@
+=== before
+package text
+
+import "strings"
+
+<~func isBlank(line string) bool {
+	return strings.TrimSpace(line) == ""
+}
+
+~>func CountLines(text string) int {
+	count := 0
+	for _, line := range strings.Split(text, "\n") {
+		if !isBlank(line) {
+			count++
+		}
+	}
+	return count
+}
+=== after
+package text
+
+import "strings"
+
+func CountLines(text string) int {
+	count := 0
+	for _, line := range strings.Split(text, "\n") {
+		if !isBlank(line) {
+			count++
+		}
+	}
+	return count
+}
+<~
+func isBlank(line string) bool {
+	return strings.TrimSpace(line) == ""
+}
+~>

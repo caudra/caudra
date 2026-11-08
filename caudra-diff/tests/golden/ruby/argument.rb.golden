@@ -1,0 +1,10 @@
+=== before
+def describe(numbers)
+  total = numbers.[-sum-]
+  "#{total} items"
+end
+=== after
+def describe(numbers)
+  total = numbers.{+count+}
+  "#{total} items"
+end

@@ -1,0 +1,71 @@
+import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+import { TerminalGone } from "@/terminal/link"
+import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+
+const NOT_FOUND = 404
+
+/** A terminal the server runs, as it lists them. */
+export interface TerminalInfo {
+  id: number
+  cwd: string
+  command: string | null
+  exited: boolean
+  /** The node that runs it, the server's own when absent. */
+  node?: NodeId
+}
+
+export interface TerminalsApi {
+  list: () => Promise<TerminalInfo[]>
+  /** Starts a login shell in `cwd`, or the server's Caudra on session
+   * `resume`. */
+  open: (cwd: string, resume?: string) => Promise<TerminalInfo>
+  resize: (id: number, cols: number, rows: number) => Promise<void>
+  close: (id: number) => Promise<void>
+  /** Throws [`TerminalGone`] once the server no longer runs `id`. */
+  ticket: (id: number) => Promise<string>
+}
+
+export function terminalsPath(node?: NodeId): string {
+  return `${nodePrefix(node)}/terminals`
+}
+
+export function terminalPath(id: number, node?: NodeId): string {
+  return `${terminalsPath(node)}/${id}`
+}
+
+/** A node's terminal routes, as the signed-in browser. */
+export function terminalsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): TerminalsApi {
+  const terminals = terminalsPath(node)
+  async function call(path: string, method: string, body?: unknown): Promise<Response> {
+    const token = storage.getItem(DEVICE_TOKEN)
+    const response = await fetch(path, {
+      method,
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+    if (response.status === NOT_FOUND && path !== terminals) {
+      throw new TerminalGone((await response.text()) || `${response.status}`)
+    }
+    if (!response.ok) {
+      throw new Error((await response.text()) || `${response.status} ${response.statusText}`)
+    }
+    return response
+  }
+  /** What `node` runs, naming the node when it is not the server's own. */
+  const placed = (terminal: TerminalInfo): TerminalInfo => (node === SELF_NODE ? terminal : { ...terminal, node })
+  return {
+    list: async () => ((await (await call(terminals, "GET")).json()) as TerminalInfo[]).map(placed),
+    open: async (cwd, resume) => placed((await (await call(terminals, "POST", { cwd, resume })).json()) as TerminalInfo),
+    resize: async (id, cols, rows) => {
+      await call(terminalPath(id, node), "PUT", { cols, rows })
+    },
+    close: async (id) => {
+      await call(terminalPath(id, node), "DELETE")
+    },
+    ticket: async (id) =>
+      ((await (await call(`${terminalPath(id, node)}/ticket`, "POST")).json()) as { ticket: string }).ticket,
+  }
+}

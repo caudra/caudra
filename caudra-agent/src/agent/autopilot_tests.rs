@@ -9,6 +9,7 @@ mod autopilot_tests {
     use caudra_providers::tag_safe_literal;
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
     use caudra_storage::id::CaudraId;
+    use futures_lite::future::zip;
     use test_case::test_case;
 
     use super::*;
@@ -18,6 +19,8 @@ mod autopilot_tests {
     use crate::autopilot::{ActionName, DecisionKind, MAX_CONTEXT_BYTES, MAX_REVIEW_STREAK};
     #[cfg(unix)]
     use crate::peers::held_work;
+    use crate::permissions::PermissionAnswer;
+    use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock};
     #[cfg(unix)]
     use crate::tools::native::peers::WorkAssignment;
     use crate::tools::native::tests::tempdir;
@@ -42,6 +45,11 @@ mod autopilot_tests {
     const UNCHANGED_KEPT: &str = "an unchanged history must not be published again";
     const CHANGED_PUBLISHED: &str = "a changed history must be published again";
     const BEFORE_DISPATCH: &str = "a tool must run after the call that asked for it was published";
+    const DECIDED_MID_STREAM: &str =
+        "a prompt raised while the first request streams must reach the delegate";
+    const PERMISSION_ALLOW_VERDICT: &str = r#"{"action":"allow","reason":"the user asked for it"}"#;
+    const PERMISSION_ALLOW_REASON: &str = "the user asked for it";
+    const GUARDED_WORKDIR: &str = "/tmp";
     const NOT_PUBLISHED: &str = "only an engaged main session publishes the conversation";
     const ANNOUNCED_ONCE: &str = "an engagement must be announced once";
     const ENDED_ONCE: &str = "an ended engagement must be withdrawn once";
@@ -179,6 +187,54 @@ mod autopilot_tests {
             }
             self.inner
                 .stream_message(model, messages, system, tools, events, options, cache_key)
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            self.inner.list_models()
+        }
+    }
+
+    /// Answers as `inner` does, but streams the first response's calls as
+    /// ready, so they start eagerly, and ends that response only once
+    /// `released` fires.
+    struct EagerFirstCall {
+        inner: MockProvider,
+        released: flume::Receiver<()>,
+        calls: AtomicUsize,
+    }
+
+    impl Provider for EagerFirstCall {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            system: &'a str,
+            tools: &'a Value,
+            events: &'a flume::Sender<ProviderEvent>,
+            options: RequestOptions,
+            cache_key: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let response = self
+                .inner
+                .stream_message(model, messages, system, tools, events, options, cache_key);
+            Box::pin(async move {
+                let response = response.await?;
+                if first {
+                    for (id, name, input) in response.message.tool_uses() {
+                        events
+                            .send(ProviderEvent::ToolInputReady {
+                                id: id.into(),
+                                name: name.into(),
+                                input: input.clone(),
+                                invalid_input: None,
+                            })
+                            .unwrap();
+                    }
+                    self.released.recv_async().await.unwrap();
+                }
+                Ok(response)
+            })
         }
 
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
@@ -335,6 +391,77 @@ mod autopilot_tests {
             agent.run(default_input()).await.unwrap();
 
             assert_eq!(*seen.lock().unwrap(), [true], "{BEFORE_DISPATCH}");
+        });
+    }
+
+    /// Engaged before the first request, autopilot must decide a prompt an
+    /// eagerly started call raises while that request still streams.
+    #[test]
+    fn a_prompt_raised_while_the_first_request_streams_is_decided() {
+        smol::block_on(async {
+            let handle = engaged(false);
+            let mut history = History::new(Vec::new());
+            let (release, released) = flume::bounded(1);
+            let provider = EagerFirstCall {
+                inner: MockProvider::new(vec![
+                    tool_use_response(GUARDED_TOOL_NAME, json!({})),
+                    answer(PERMISSION_ALLOW_VERDICT),
+                    text_response(StopReason::EndTurn),
+                ]),
+                released,
+                calls: AtomicUsize::new(0),
+            };
+            let (mut agent, events) = make_agent(provider, &mut history);
+            agent.config.eager_tool_dispatch = true;
+            agent.tools = json!([{"name": GUARDED_TOOL_NAME, "input_schema": {"type": "object"}}]);
+            agent
+                .registry
+                .register(
+                    Arc::new(GuardedMock),
+                    ToolSource::Native {
+                        owner: crate::tools::native::OWNER.into(),
+                        contract: GUARDED_TOOL_NAME.into(),
+                        trusted: false,
+                    },
+                )
+                .unwrap();
+            agent.permissions = Arc::new(PermissionManager::new_nonpersistent(
+                PermissionsConfig::default(),
+                PathBuf::from(GUARDED_WORKDIR),
+                Arc::default(),
+            ));
+            agent.permissions.set_autopilot(Some(handle.clone()));
+            let permissions = Arc::clone(&agent.permissions);
+            agent.answers = Some(Arc::default());
+            let mut agent = agent.with_autopilot(handle);
+
+            let (result, decision) = zip(agent.run(default_input()), async {
+                let mut asked = None;
+                loop {
+                    match events.recv_async().await.unwrap().event {
+                        AgentEvent::PermissionRequest(request) => asked = Some(request.id),
+                        AgentEvent::Autopilot(AutopilotEvent::Decided(decision)) => {
+                            release.send(()).unwrap();
+                            if decision.action == ActionName::Escalate
+                                && let Some(id) = &asked
+                            {
+                                permissions.answer(id, PermissionAnswer::Deny);
+                            }
+                            break decision;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+
+            result.unwrap();
+            assert_eq!(decision.kind, DecisionKind::Permission);
+            assert_eq!(
+                (decision.action, decision.reason.as_str()),
+                (ActionName::Allow, PERMISSION_ALLOW_REASON),
+                "{DECIDED_MID_STREAM}"
+            );
         });
     }
 
@@ -1929,7 +2056,7 @@ mod autopilot_tests {
     /// Every request `attempts` runs make before the transport gives up.
     fn failed_attempts(attempts: u32) -> Vec<Result<StreamResponse, AgentError>> {
         (0..attempts as usize * ATTEMPT_REQUESTS)
-            .map(|_| Err(retry_error(Duration::ZERO)))
+            .map(|_| Err(budgeted_error()))
             .collect()
     }
 
@@ -2013,7 +2140,7 @@ mod autopilot_tests {
             drop(agent);
 
             assert_eq!(result.unwrap(), DoneReason::EndTurn);
-            let reason = retry_error(Duration::ZERO).user_message_without_wait();
+            let reason = budgeted_error().user_message_without_wait();
             assert_eq!(
                 retries(&seen),
                 (1..)
@@ -2158,7 +2285,7 @@ mod autopilot_tests {
             let (result, seen) = drive(&mut agent, &events, |delay| clock.advance(delay)).await;
             drop(agent);
 
-            assert!(failed_with(&result, RETRY_STATUS), "{RETRIES_END}");
+            assert!(failed_with(&result, BUDGETED_STATUS), "{RETRIES_END}");
             assert_eq!(
                 requests.lock().unwrap().len(),
                 (error_retries as usize + 1) * ATTEMPT_REQUESTS,
@@ -2172,7 +2299,7 @@ mod autopilot_tests {
             assert_eq!(
                 ends(&seen),
                 [AutopilotEnd::Error {
-                    message: retry_error(Duration::ZERO).to_string(),
+                    message: budgeted_error().to_string(),
                 }],
                 "{RETRIES_END}"
             );
@@ -2239,7 +2366,7 @@ mod autopilot_tests {
             let (result, seen) = drive(&mut agent, &events, |delay| clock.advance(delay)).await;
             drop(agent);
 
-            assert!(failed_with(&result, RETRY_STATUS), "{AS_TODAY}");
+            assert!(failed_with(&result, BUDGETED_STATUS), "{AS_TODAY}");
             assert!(retries(&seen).is_empty(), "{AS_TODAY}");
             assert_eq!(
                 requests.lock().unwrap().len(),
@@ -2275,7 +2402,7 @@ mod autopilot_tests {
             let (result, seen) = drive(&mut agent, &events, |delay| clock.advance(delay)).await;
             drop(agent);
 
-            assert!(failed_with(&result, RETRY_STATUS), "{BUDGET_ENDS}");
+            assert!(failed_with(&result, BUDGETED_STATUS), "{BUDGET_ENDS}");
             assert!(retries(&seen).is_empty(), "{BUDGET_ENDS}");
             assert_eq!(
                 ends(&seen),

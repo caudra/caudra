@@ -41,15 +41,16 @@ use smol::Timer;
 use tracing::{info, warn};
 
 use crate::{
-    AgentEvent, CancelToken, CancelTrigger, Envelope, EventSender, QueueItemId, Replacement,
-    SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentTaskSpec, TaskCard,
-    TaskProvenance, Tracked,
+    AgentEvent, AgentInput, CancelToken, CancelTrigger, CommitRef, Envelope, EventSender,
+    GuidanceOrigin, ImageSource, Mention, QueueItemId, Replacement, SharedHistory, SteeringQueue,
+    SubagentHistorySnapshot, SubagentTaskSpec, TaskCard, TaskProvenance, Tracked,
     agent::{
         steering::SharedSteering,
         subagent::{TaskIdentity, TurnSettings},
         task_runner::{PreparedTask, TaskOutcome, TaskRequest},
     },
     background_reminder::{RuntimeHealth, RuntimeSnapshot},
+    code,
     restart::{self, DanglingCall, InterruptedJob, RestoredWork, StopCause},
     tools::{
         Deadline, ToolContext,
@@ -59,7 +60,7 @@ use crate::{
 };
 
 const MAX_ACTIVE: usize = 32;
-pub(crate) const MAX_REQUEST_BYTES: usize = 128 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
 const MAX_ID_BYTES: usize = 256;
 const MAX_REPORT_BYTES: usize = 16 * 1024;
 const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
@@ -95,7 +96,10 @@ const RUNNING_STATE: &str = "running";
 const INTERRUPTED_STATE: &str = "interrupted";
 const INTERRUPTED_TASK_REQUIRED: &str =
     "only an interrupted managed agent task owned by this session can be resumed";
-const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+/// How often a running task's transcript is looked at, and the longest a
+/// changed one waits for its write: a change reaches disk within twice this,
+/// the window [`caudra_storage::deferred::PERSIST_WITHIN`] gives other rows.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
 const BUSY_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const BUSY_RETRY_MAX: Duration = Duration::from_secs(30);
 const OUTCOME_SAVE: &str = "background outcome save";
@@ -276,8 +280,6 @@ struct State {
     cancels: BTreeMap<String, CancelTrigger>,
     claims: HashMap<String, u64>,
     next_claim: u64,
-    /// Where the user's answer to each open deferred question goes, by task id.
-    answers: HashMap<String, flume::Sender<String>>,
     /// How each running agent invocation is steered.
     guidance: HashMap<String, Guidance>,
     generation: u64,
@@ -295,6 +297,10 @@ struct State {
     /// Settled tasks whose terminal save has yet to commit, by invocation.
     /// Their resident records stay active until it does.
     terminals: HashMap<String, Terminal>,
+    /// Transcripts of running tasks not yet written, by invocation.
+    checkpoints: HashMap<String, HeldCheckpoint>,
+    /// The latest transcript each resident or recent invocation committed.
+    transcript_saves: HashMap<String, TranscriptSave>,
     steering: Option<SharedSteering>,
     #[cfg(test)]
     permits: Option<Arc<Semaphore>>,
@@ -312,6 +318,30 @@ struct State {
     save_checked: Option<flume::Sender<()>>,
     #[cfg(test)]
     transcript_max_stored: Option<usize>,
+}
+
+struct HeldCheckpoint {
+    items: Arc<Vec<HistoryItem>>,
+    due: Instant,
+}
+
+impl HeldCheckpoint {
+    fn is_due(&self) -> bool {
+        self.due <= Instant::now()
+    }
+}
+
+/// An invocation's latest committed transcript, which a frontend compares
+/// with the one it last saw to know the saved transcript changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptSave {
+    pub task_id: String,
+    /// How many transcripts of the invocation committed, so two saves that
+    /// hold as many messages still differ.
+    pub saves: u64,
+    pub messages: usize,
+    /// The invocation ended, so this save is its last.
+    pub ended: bool,
 }
 
 #[derive(Clone)]
@@ -399,6 +429,8 @@ impl From<SaveError> for String {
 struct Terminal {
     record: TaskRecord,
     transcript: TranscriptWrite,
+    /// How many messages `transcript` saves, when it saves one.
+    messages: Option<usize>,
     /// The complete outcome, until a save stores it as task output.
     output: Option<TerminalOutput>,
     /// Saves that found the database busy.
@@ -409,6 +441,30 @@ struct Terminal {
 struct TerminalOutput {
     text: String,
     label: String,
+}
+
+/// What guidance a host sends a task carries beside its text.
+#[derive(Clone, Default)]
+pub struct GuidanceAttachments {
+    pub images: Vec<ImageSource>,
+    pub mentions: Vec<Mention>,
+    pub commits: Vec<CommitRef>,
+}
+
+impl GuidanceAttachments {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.mentions.is_empty() && self.commits.is_empty()
+    }
+}
+
+impl GuidanceOrigin {
+    /// What a task reads for `message` from this origin.
+    pub(crate) fn text(self, message: &str) -> String {
+        match self {
+            Self::Agent => guidance_text(message),
+            Self::User => message.to_owned(),
+        }
+    }
 }
 
 /// A running agent task's steering queue, and what this session's agent put
@@ -587,12 +643,16 @@ impl TaskReporter {
 }
 
 impl BackgroundTasks {
+    pub fn same_runtime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub async fn spawn(dir: StateDir, session: CaudraId) -> Result<Self, String> {
         let load_dir = dir.clone();
         let (records, shells, recent, generation, sequence, restored) =
             smol::unblock(move || -> Result<_, String> {
                 let retry = RuntimeRetry::new(None, &|| false);
-                let db = SessionDatabase::open_runtime(&load_dir, &retry)
+                let db = SessionDatabase::runtime(&load_dir, &retry)
                     .map_err(|error| error.to_string())?;
                 let (mut records, (generation, sequence)) = db
                     .background_restore_runtime(session, &retry)
@@ -614,6 +674,8 @@ impl BackgroundTasks {
                     transcripts: HashMap::new(),
                     dangling: HashMap::new(),
                     recovered: Vec::new(),
+                    code_runs: Vec::new(),
+                    code_reports: Vec::new(),
                 };
                 for record in &mut records {
                     let retry = RuntimeRetry::new(None, &|| false);
@@ -678,6 +740,23 @@ impl BackgroundTasks {
                     db.save_background_task_runtime(session, record, &transcript_write, &retry)
                         .map_err(|error| error.to_string())?;
                 }
+                let task_calls: HashSet<&str> = restored
+                    .dangling
+                    .values()
+                    .flatten()
+                    .map(|call| call.call_id.as_str())
+                    .collect();
+                let code_runs = code::resume::interrupted_runs(&db, session, &task_calls)
+                    .unwrap_or_else(|error| {
+                        warn!(%session, %error, "could not read the code runs the previous process left running");
+                        Vec::new()
+                    });
+                restored.code_runs = code_runs;
+                restored.code_reports = code::resume::owed_reports(&db, session)
+                    .unwrap_or_else(|error| {
+                        warn!(%session, %error, "could not read the code run reports still owed");
+                        Vec::new()
+                    });
                 let retry = RuntimeRetry::new(None, &|| false);
                 let mut resident = Vec::new();
                 for record in records {
@@ -734,7 +813,6 @@ impl BackgroundTasks {
                 cancels: BTreeMap::new(),
                 claims: HashMap::new(),
                 next_claim: 0,
-                answers: HashMap::new(),
                 guidance: HashMap::new(),
                 generation,
                 open: true,
@@ -745,6 +823,8 @@ impl BackgroundTasks {
                 interrupting: false,
                 failure: None,
                 terminals: HashMap::new(),
+                checkpoints: HashMap::new(),
+                transcript_saves: HashMap::new(),
                 steering: None,
                 #[cfg(test)]
                 permits: None,
@@ -787,7 +867,7 @@ impl BackgroundTasks {
     ) -> Result<Option<TaskRecord>, String> {
         let cancelled = || admission.is_some_and(Admission::is_cancelled);
         let retry = RuntimeRetry::new(admission.and_then(Admission::runtime_deadline), &cancelled);
-        let db = SessionDatabase::open_runtime(&self.0.dir, &retry)
+        let db = SessionDatabase::runtime(&self.0.dir, &retry)
             .map_err(|error| format!("background history connection setup: {error}"))?;
         db.background_lookup_runtime(self.0.session, lookup, &retry)
             .map_err(|error| format!("background history lookup: {error}"))
@@ -929,8 +1009,7 @@ impl BackgroundTasks {
                 admission.as_ref().and_then(Admission::runtime_deadline),
                 &cancelled,
             );
-            let db =
-                SessionDatabase::open_runtime(&dir, &retry).map_err(|error| error.to_string())?;
+            let db = SessionDatabase::runtime(&dir, &retry).map_err(|error| error.to_string())?;
             #[cfg(test)]
             saving.set(true);
             let mut archived = Vec::new();
@@ -986,6 +1065,18 @@ impl BackgroundTasks {
             index += 1;
             keep
         });
+        let State {
+            records,
+            recent,
+            transcript_saves,
+            ..
+        } = &mut *state;
+        transcript_saves.retain(|invocation, _| {
+            records.contains_key(invocation)
+                || recent
+                    .iter()
+                    .any(|record| &record.invocation_id == invocation)
+        });
         state.jobs.retain(|_, job| !job.is_finished());
         failure.map_or(Ok(()), Err)
     }
@@ -1009,8 +1100,7 @@ impl BackgroundTasks {
         let session = self.0.session;
         smol::unblock(move || {
             let retry = RuntimeRetry::new(None, &|| false);
-            let db =
-                SessionDatabase::open_runtime(&dir, &retry).map_err(|error| error.to_string())?;
+            let db = SessionDatabase::runtime(&dir, &retry).map_err(|error| error.to_string())?;
             let page = db
                 .background_history_runtime(
                     session,
@@ -1042,8 +1132,7 @@ impl BackgroundTasks {
         let invocation_id = invocation_id.to_owned();
         smol::unblock(move || {
             let retry = RuntimeRetry::new(None, &|| false);
-            let db =
-                SessionDatabase::open_runtime(&dir, &retry).map_err(|error| error.to_string())?;
+            let db = SessionDatabase::runtime(&dir, &retry).map_err(|error| error.to_string())?;
             load_transcript(&db, session, &invocation_id, &retry)
         })
         .await
@@ -1081,17 +1170,19 @@ impl BackgroundTasks {
 
     async fn persist(&self, record: TaskRecord) -> Result<(), String> {
         Ok(self
-            .persist_record(record, None, TranscriptWrite::Keep)
+            .persist_record(record, None, TranscriptWrite::Keep, None)
             .await?)
     }
 
-    /// Saves the running task's transcript into its record at most once per
-    /// [`CHECKPOINT_INTERVAL`], so a restart continues it from where it was
-    /// rather than from its admission. When `stop` closes, it saves once more
-    /// only if a shutdown cut the run off: a run that ended on its own keeps
-    /// its transcript elsewhere, and saving it would hold up its outcome.
+    /// Holds the running task's transcript whenever it changed, so a restart
+    /// continues it from where it was rather than from its admission. A held
+    /// transcript is written once due, in one transaction with every other
+    /// one the session holds, or sooner by the next save of its record. When
+    /// `stop` closes, it writes at once only if a shutdown cut the run off: a
+    /// run that ended on its own keeps its transcript elsewhere, and its
+    /// outcome save takes the held one along.
     async fn keep_checkpoint(&self, invocation: &str, mirror: SharedHistory, stop: Receiver<()>) {
-        let mut saved = Arc::clone(&mirror.load().messages);
+        let mut sampled = Arc::clone(&mirror.load().messages);
         loop {
             let running = async {
                 Timer::after(CHECKPOINT_INTERVAL).await;
@@ -1106,63 +1197,154 @@ impl BackgroundTasks {
                 return;
             }
             let items = Arc::clone(&mirror.load().messages);
-            if !Arc::ptr_eq(&saved, &items) {
-                self.checkpoint_transcript(invocation, &items).await;
-                saved = items;
+            if !Arc::ptr_eq(&sampled, &items) {
+                self.hold_checkpoint(invocation, Arc::clone(&items));
+                sampled = items;
             }
+            self.write_checkpoints(!running).await;
             if !running {
                 return;
             }
         }
     }
 
-    async fn checkpoint_transcript(&self, invocation: &str, items: &[HistoryItem]) {
-        let history = match project_messages(items)
-            .map_err(|error| error.to_string())
-            .and_then(|messages| {
-                serde_json::to_string(&messages).map_err(|error| error.to_string())
-            }) {
-            Ok(history) => history,
-            Err(error) => {
-                warn!(invocation, %error, "task checkpoint skipped: transcript unreadable");
+    /// A newer transcript replaces the held one but keeps its deadline, so a
+    /// transcript that never stops changing is still written on time.
+    fn hold_checkpoint(&self, invocation: &str, items: Arc<Vec<HistoryItem>>) {
+        let now = Instant::now();
+        self.lock()
+            .checkpoints
+            .entry(invocation.to_owned())
+            .and_modify(|held| held.items = Arc::clone(&items))
+            .or_insert(HeldCheckpoint {
+                items,
+                due: now + CHECKPOINT_INTERVAL,
+            });
+    }
+
+    /// Writes every held transcript of a running task in one transaction once
+    /// the oldest is due, or at once when `now` is set.
+    async fn write_checkpoints(&self, now: bool) {
+        if !now && !self.lock().checkpoints.values().any(HeldCheckpoint::is_due) {
+            return;
+        }
+        let _gate = self.0.gate.lock().await;
+        let held = {
+            let mut state = self.lock();
+            let state = &mut *state;
+            state
+                .checkpoints
+                .retain(|invocation, _| state.records.contains_key(invocation));
+            if !now && !state.checkpoints.values().any(HeldCheckpoint::is_due) {
                 return;
             }
+            state
+                .checkpoints
+                .iter()
+                .filter_map(|(invocation, held)| {
+                    let record = state
+                        .records
+                        .get(invocation)
+                        .filter(|record| record.active())?;
+                    Some((record.clone(), Arc::clone(&held.items)))
+                })
+                .collect::<Vec<_>>()
         };
-        let bytes = history.len();
-        if bytes > MAX_CHECKPOINT_BYTES {
-            warn!(
-                invocation,
-                bytes, "task checkpoint skipped: transcript too large"
-            );
+        if held.is_empty() {
             return;
         }
         let max_stored = self.max_stored_transcript();
-        let invocation_id = invocation.to_owned();
-        let fitted = smol::unblock(move || fit_transcript(&history, max_stored, &invocation_id));
-        let Some(stored) = fitted.await else {
-            return;
-        };
-        let _gate = self.0.gate.lock().await;
-        let record = {
-            let state = self.lock();
-            match state.records.get(invocation) {
-                Some(record) if record.active() => record.clone(),
-                _ => return,
+        let dir = self.0.dir.clone();
+        let session = self.0.session;
+        let (unwritable, saved) = smol::unblock(move || {
+            let mut unwritable = Vec::new();
+            let mut saves = Vec::new();
+            for (mut record, items) in held {
+                match checkpoint(&record.invocation_id, &items, max_stored) {
+                    Some((transcript, messages)) => {
+                        record.updated_at = now_epoch();
+                        saves.push((record, items, transcript, messages));
+                    }
+                    None => unwritable.push((record.invocation_id, items)),
+                }
             }
-        };
-        if let Err(error) = self
-            .persist_record(record, None, TranscriptWrite::Save(stored))
-            .await
+            let rows = saves
+                .iter()
+                .map(|(record, _, transcript, _)| (record, transcript))
+                .collect::<Vec<_>>();
+            let saved = save_records(&dir, session, &rows);
+            (unwritable, saved.map(|()| saves))
+        })
+        .await;
         {
-            warn!(invocation, %error, "task checkpoint save failed");
+            let mut state = self.lock();
+            for (invocation, items) in unwritable {
+                forget_checkpoint(&mut state, &invocation, &items);
+            }
+        }
+        match saved {
+            Ok(saves) => self.adopt_saved(
+                saves
+                    .into_iter()
+                    .map(|(record, items, _, messages)| (record, Some(items), Some(messages))),
+            ),
+            Err(error) => warn!(%session, %error, "task checkpoints kept for the next write"),
         }
     }
 
+    /// Takes in records whose save committed, and forgets each held
+    /// transcript it wrote unless a newer one replaced it meanwhile. A save
+    /// that wrote a transcript of `messages` messages is the invocation's
+    /// latest [`TranscriptSave`], ended once its record is.
+    fn adopt_saved(
+        &self,
+        saved: impl IntoIterator<Item = (TaskRecord, Option<Arc<Vec<HistoryItem>>>, Option<usize>)>,
+    ) {
+        {
+            let mut state = self.lock();
+            for (record, written, messages) in saved {
+                if let Some(written) = written {
+                    forget_checkpoint(&mut state, &record.invocation_id, &written);
+                }
+                if let Some(messages) = messages {
+                    let save = state
+                        .transcript_saves
+                        .entry(record.invocation_id.clone())
+                        .or_insert_with(|| TranscriptSave {
+                            task_id: record.task_id.clone(),
+                            saves: 0,
+                            messages,
+                            ended: false,
+                        });
+                    save.saves += 1;
+                    save.messages = messages;
+                }
+                if let Some(save) = state.transcript_saves.get_mut(&record.invocation_id) {
+                    save.ended = !record.active();
+                }
+                *state.revisions.entry(record.owner.clone()).or_default() += 1;
+                state.records.insert(record.invocation_id.clone(), record);
+            }
+        }
+        self.0.changed.notify(usize::MAX);
+    }
+
+    /// The latest transcript save of each resident or recent invocation, by
+    /// invocation.
+    pub fn transcript_saves(&self) -> HashMap<String, TranscriptSave> {
+        self.lock().transcript_saves.clone()
+    }
+
+    /// Saves `record`. A save that keeps its transcript writes the one held
+    /// for it in the same transaction, since the record is what a restart
+    /// continues the run from. `written` counts the messages a `transcript`
+    /// save holds.
     async fn persist_record(
         &self,
         mut record: TaskRecord,
         admission: Option<Admission>,
         transcript: TranscriptWrite,
+        written: Option<usize>,
     ) -> Result<(), SaveError> {
         record.updated_at = now_epoch();
         #[cfg(test)]
@@ -1174,11 +1356,26 @@ impl BackgroundTasks {
                 state.admission_committed.clone()
             }
         };
+        let held = self
+            .lock()
+            .checkpoints
+            .get(&record.invocation_id)
+            .map(|held| Arc::clone(&held.items));
+        let max_stored = self.max_stored_transcript();
         let dir = self.0.dir.clone();
         let session = self.0.session;
         #[cfg(test)]
         let save_checked = self.lock().save_checked.clone();
-        let saved = smol::unblock(move || {
+        let (saved, held, messages) = smol::unblock(move || {
+            let (transcript, messages) = match transcript {
+                TranscriptWrite::Keep => held
+                    .as_ref()
+                    .and_then(|items| checkpoint(&record.invocation_id, items, max_stored))
+                    .map_or((TranscriptWrite::Keep, None), |(write, messages)| {
+                        (write, Some(messages))
+                    }),
+                write => (write, written),
+            };
             let stage = if admission.is_some() {
                 "background admission save"
             } else if record.outcome.is_some() {
@@ -1199,7 +1396,7 @@ impl BackgroundTasks {
                 admission.as_ref().is_some_and(Admission::is_cancelled)
             };
             let retry = RuntimeRetry::new(deadline, &cancelled);
-            let db = SessionDatabase::open_runtime(&dir, &retry).map_err(|error| {
+            let db = SessionDatabase::runtime(&dir, &retry).map_err(|error| {
                 SaveError::session(&format!("{stage} connection setup"), &error)
             })?;
             #[cfg(test)]
@@ -1211,15 +1408,10 @@ impl BackgroundTasks {
                 let _ = committed.send(());
                 let _ = resume.recv();
             }
-            Ok::<_, SaveError>(record)
+            Ok::<_, SaveError>((record, held, messages))
         })
         .await?;
-        {
-            let mut state = self.lock();
-            *state.revisions.entry(saved.owner.clone()).or_default() += 1;
-            state.records.insert(saved.invocation_id.clone(), saved);
-        }
-        self.0.changed.notify(usize::MAX);
+        self.adopt_saved([(saved, held, messages)]);
         Ok(())
     }
 
@@ -1317,6 +1509,20 @@ impl BackgroundTasks {
         self.lock().open = false;
     }
 
+    /// Lists `record` as resident without saving it, as if this runtime had run it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_record_for_test(&self, record: TaskRecord) {
+        self.lock()
+            .records
+            .insert(record.invocation_id.clone(), record);
+    }
+
+    /// Stops this runtime for good with `error`, as a failed save does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_for_test(&self, error: &str) {
+        self.lock().failure = Some(error.into());
+    }
+
     pub async fn workflow_admission(&self) -> Result<MutexGuardArc<()>, String> {
         let generation = self.lock().generation;
         let guard = self.0.gate.lock_arc().await;
@@ -1407,7 +1613,7 @@ impl BackgroundTasks {
                     }
                     self.retry_busy(
                         &invocation,
-                        || self.persist_record(record.clone(), None, TranscriptWrite::Keep),
+                        || self.persist_record(record.clone(), None, TranscriptWrite::Keep, None),
                         |_| false,
                     )
                     .await
@@ -1592,8 +1798,13 @@ impl BackgroundTasks {
         if let Some(error) = self.lock().terminal_failures.pop_front() {
             return Err(SaveError::session(OUTCOME_SAVE, &error));
         }
-        self.persist_record(terminal.record.clone(), None, terminal.transcript.clone())
-            .await
+        self.persist_record(
+            terminal.record.clone(),
+            None,
+            terminal.transcript.clone(),
+            terminal.messages,
+        )
+        .await
     }
 
     async fn store_output(&self, output: TerminalOutput) -> Result<ToolOutputRef, SaveError> {
@@ -1642,7 +1853,7 @@ impl BackgroundTasks {
         let session = self.0.session;
         let candidates = smol::unblock(move || {
             let retry = RuntimeRetry::new(None, &|| false);
-            let db = SessionDatabase::open_runtime(&dir, &retry)?;
+            let db = SessionDatabase::runtime(&dir, &retry)?;
             db.interrupted_background_tasks_runtime(session, MAX_RECOVERY_SCAN, &retry)?
                 .into_iter()
                 .map(|record| {
@@ -1707,7 +1918,7 @@ impl BackgroundTasks {
         let unarchived = invocation.clone();
         smol::unblock(move || {
             let retry = RuntimeRetry::new(None, &|| false);
-            SessionDatabase::open_runtime(&dir, &retry)?.unarchive_background_task_runtime(
+            SessionDatabase::runtime(&dir, &retry)?.unarchive_background_task_runtime(
                 session,
                 &unarchived,
                 &retry,
@@ -1750,6 +1961,7 @@ impl BackgroundTasks {
             self.stage_terminal(Terminal {
                 record,
                 transcript: TranscriptWrite::Remove,
+                messages: None,
                 output: Some(TerminalOutput {
                     text: output,
                     label: TASK_OUTPUT_LABEL.into(),
@@ -1818,10 +2030,11 @@ impl BackgroundTasks {
             !matches!(
                 envelope.event,
                 AgentEvent::Question(_)
-                    | AgentEvent::QuestionClosed
+                    | AgentEvent::QuestionClosed { .. }
+                    | AgentEvent::QuestionResolved { .. }
                     | AgentEvent::PermissionRequest(_)
                     | AgentEvent::PermissionRequestUpdated(_)
-                    | AgentEvent::AuthRequired
+                    | AgentEvent::AuthRequired { .. }
             ) || current_event(&state, record)
         })
     }
@@ -1907,6 +2120,39 @@ impl BackgroundTasks {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()),
         )
+    }
+
+    /// [`Self::take_restored`], less the tasks whose lost result
+    /// [`Self::recover_lost_results`] recovered into `recovered` from the
+    /// session's `history` and subagent `histories`.
+    pub async fn take_restored_recovering(
+        &self,
+        history: &[HistoryItem],
+        histories: &SubagentHistorySnapshot,
+    ) -> RestoredWork {
+        let mut work = self.take_restored();
+        let parent = match project_messages(history) {
+            Ok(parent) => parent,
+            Err(error) => {
+                warn!(%error, session_id = %self.0.session, "could not read history to recover lost task results");
+                return work;
+            }
+        };
+        let interrupted = work
+            .jobs
+            .iter()
+            .map(|job| job.invocation_id.clone())
+            .collect();
+        work.recovered = self
+            .recover_lost_results(&parent, histories, &interrupted)
+            .await;
+        work.jobs
+            .retain(|job| !work.recovered.contains(&job.task_id));
+        work.transcripts
+            .retain(|task_id, _| !work.recovered.contains(task_id));
+        work.dangling
+            .retain(|task_id, _| !work.recovered.contains(task_id));
+        work
     }
 
     /// Stops every job as interrupted rather than cancelled. Running work is cut
@@ -2127,7 +2373,9 @@ impl BackgroundTasks {
         &self,
         task_id: &str,
         message: &str,
+        attachments: GuidanceAttachments,
         interrupt: bool,
+        origin: GuidanceOrigin,
     ) -> Result<(TaskStatus, Replacement), String> {
         let generation = self.generation();
         let status = self.status_async(task_id).await?;
@@ -2144,6 +2392,56 @@ impl BackgroundTasks {
         if !record.active() {
             return Err(GUIDANCE_SETTLED.into());
         }
+        let queued =
+            self.queue_guidance(&record, origin.text(message), attachments, interrupt, true)?;
+        Ok((TaskStatus::from(&record), queued))
+    }
+
+    /// Queues a user's `message` for the running agent task `task_id` as the
+    /// session holds it in memory, never reading storage: `None` when no such
+    /// task runs here. With `hand_back`, guidance it never reads goes back to
+    /// the agent with its outcome; otherwise whoever sent it keeps it.
+    pub(crate) fn steer(
+        &self,
+        task_id: &str,
+        message: &str,
+        attachments: GuidanceAttachments,
+        interrupt: bool,
+        hand_back: bool,
+    ) -> Option<Result<(TaskStatus, Replacement), String>> {
+        let record = {
+            let state = self.lock();
+            state
+                .records
+                .values()
+                .filter(|record| record.task_id == task_id && record.generation == state.generation)
+                .max_by_key(|record| record.sequence)
+                .filter(|record| record.active() && record.kind() == JobKind::Agent)
+                .cloned()?
+        };
+        if record.state == "cancelling" {
+            return Some(Err(GUIDANCE_CANCELLING.into()));
+        }
+        Some(
+            self.queue_guidance(
+                &record,
+                message.to_owned(),
+                attachments,
+                interrupt,
+                hand_back,
+            )
+            .map(|queued| (TaskStatus::from(&record), queued)),
+        )
+    }
+
+    fn queue_guidance(
+        &self,
+        record: &TaskRecord,
+        message: String,
+        attachments: GuidanceAttachments,
+        interrupt: bool,
+        hand_back: bool,
+    ) -> Result<Replacement, String> {
         let mut state = self.lock();
         if state.transition.is_some() {
             return Err(TRANSITION.into());
@@ -2155,7 +2453,12 @@ impl BackgroundTasks {
             .guidance
             .get_mut(&record.invocation_id)
             .ok_or(GUIDANCE_UNAVAILABLE)?;
-        let input = guidance.settings.input(guidance_text(message));
+        let input = AgentInput {
+            images: attachments.images,
+            mentions: attachments.mentions,
+            commits: attachments.commits,
+            ..guidance.settings.input(message)
+        };
         let queued = match interrupt {
             true => guidance.queue.replace(input),
             false => Replacement {
@@ -2164,9 +2467,30 @@ impl BackgroundTasks {
             },
         };
         guidance.sent.retain(|id| Some(*id) != queued.superseded);
-        guidance.sent.push(queued.id);
-        drop(state);
-        Ok((TaskStatus::from(&record), queued))
+        if hand_back {
+            guidance.sent.push(queued.id);
+        }
+        Ok(queued)
+    }
+
+    /// The failed agent task `task_id` the main chat started in the
+    /// background, as the session holds it in memory, which a user's next
+    /// message continues.
+    pub fn continuable(&self, task_id: &str) -> Option<TaskCard> {
+        let state = self.lock();
+        state
+            .records
+            .values()
+            .chain(&state.recent)
+            .filter(|record| record.task_id == task_id)
+            .max_by_key(|record| record.sequence)
+            .filter(|record| {
+                record.kind() == JobKind::Agent
+                    && record.owner == JobOwner::Main
+                    && record.background
+                    && record.state == "failed"
+            })
+            .map(TaskStatus::from)
     }
 
     pub fn claim_messages(&self) -> Result<Vec<Message>, String> {
@@ -2295,7 +2619,7 @@ impl BackgroundTasks {
         let session = self.0.session;
         let accepted = smol::unblock(move || {
             let retry = RuntimeRetry::new(None, &|| false);
-            let database = SessionDatabase::open_runtime(&dir, &retry)
+            let database = SessionDatabase::runtime(&dir, &retry)
                 .map_err(|error| format!("background receipt connection setup: {error}"))?;
             database
                 .background_accepted_events_runtime(session, &event_ids, &retry)
@@ -2715,7 +3039,7 @@ impl BackgroundTasks {
                 admission.check()?;
                 let cancelled = || admission.is_cancelled();
                 let retry = RuntimeRetry::new(admission.runtime_deadline(), &cancelled);
-                let database = SessionDatabase::open_runtime(&dir, &retry)
+                let database = SessionDatabase::runtime(&dir, &retry)
                     .map_err(|error| format!("task identity connection setup: {error}"))?;
                 let lease = history.reserve_generated(&label, |id| {
                     database
@@ -2939,7 +3263,7 @@ impl BackgroundTasks {
                 };
                 let card = TaskStatus::from(&record);
                 let admitted = tasks
-                    .persist_record(record, Some(admission.clone()), transcript)
+                    .persist_record(record, Some(admission.clone()), transcript, None)
                     .await
                     .map_err(String::from);
                 tasks.lock().admitting.remove(&driver_id);
@@ -3096,19 +3420,23 @@ impl BackgroundTasks {
         let terminal = outcome_text(&value);
         let max_stored = self.max_stored_transcript();
         let invocation_id = invocation.to_owned();
-        let (value, output, transcript) = smol::unblock(move || {
+        let (value, output, (transcript, saved)) = smol::unblock(move || {
             let output = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-            let transcript = match messages.map(|messages| serde_json::to_string(&*messages)) {
-                None => TranscriptWrite::Keep,
-                Some(Ok(text)) => fit_transcript(&text, max_stored, &invocation_id)
-                    .map_or(TranscriptWrite::Remove, TranscriptWrite::Save),
+            let transcript = match messages.map(|messages| {
+                serde_json::to_string(&*messages).map(|text| (text, messages.len()))
+            }) {
+                None => (TranscriptWrite::Keep, None),
+                Some(Ok((text, count))) => fit_transcript(&text, max_stored, &invocation_id)
+                    .map_or((TranscriptWrite::Remove, Some(0)), |stored| {
+                        (TranscriptWrite::Save(stored), Some(count))
+                    }),
                 Some(Err(error)) => {
                     warn!(
                         invocation = invocation_id,
                         %error,
                         "task settled without its transcript: unreadable"
                     );
-                    TranscriptWrite::Remove
+                    (TranscriptWrite::Remove, Some(0))
                 }
             };
             Ok::<_, String>((value, output, transcript))
@@ -3140,6 +3468,7 @@ impl BackgroundTasks {
         self.stage_terminal(Terminal {
             record,
             transcript,
+            messages: saved,
             output: Some(TerminalOutput {
                 text: output,
                 label: TASK_OUTPUT_LABEL.into(),
@@ -3257,6 +3586,25 @@ fn outcome_text(outcome: &Value) -> String {
 /// What a task reads for `message` its parent agent steered into it.
 pub(crate) fn guidance_text(message: &str) -> String {
     format!("{GUIDANCE_PREFIX}\n\n{message}")
+}
+
+/// What the session's observers hear once `origin` queued `message` for
+/// `task_id`, so its task chat shows it waiting as the task reads it.
+pub(crate) fn guidance_queued(
+    task_id: String,
+    queued: Replacement,
+    message: &str,
+    interrupt: bool,
+    origin: GuidanceOrigin,
+) -> AgentEvent {
+    AgentEvent::TaskGuidanceQueued {
+        task_id,
+        id: queued.id,
+        text: origin.text(message),
+        interrupt,
+        superseded: queued.superseded,
+        origin,
+    }
 }
 
 /// Guidance a task settled without reading, quoted so each message stays
@@ -3468,6 +3816,63 @@ fn close_checkpoint_calls(
     Ok((messages, dangling, write))
 }
 
+/// The transcript a checkpoint of `items` writes and how many messages it
+/// holds, or `None`, with a warning, when it cannot be written.
+fn checkpoint(
+    invocation: &str,
+    items: &[HistoryItem],
+    max_stored: usize,
+) -> Option<(TranscriptWrite, usize)> {
+    let (history, messages) = match project_messages(items)
+        .map_err(|error| error.to_string())
+        .and_then(|messages| {
+            serde_json::to_string(&messages)
+                .map(|history| (history, messages.len()))
+                .map_err(|error| error.to_string())
+        }) {
+        Ok(projected) => projected,
+        Err(error) => {
+            warn!(invocation, %error, "task checkpoint skipped: transcript unreadable");
+            return None;
+        }
+    };
+    let bytes = history.len();
+    if bytes > MAX_CHECKPOINT_BYTES {
+        warn!(
+            invocation,
+            bytes, "task checkpoint skipped: transcript too large"
+        );
+        return None;
+    }
+    fit_transcript(&history, max_stored, invocation)
+        .map(|stored| (TranscriptWrite::Save(stored), messages))
+}
+
+/// Forgets the held checkpoint of `invocation` if it is still `items`: a
+/// newer one held meanwhile has yet to be written.
+fn forget_checkpoint(state: &mut State, invocation: &str, items: &Arc<Vec<HistoryItem>>) {
+    if state
+        .checkpoints
+        .get(invocation)
+        .is_some_and(|held| Arc::ptr_eq(&held.items, items))
+    {
+        state.checkpoints.remove(invocation);
+    }
+}
+
+/// Writes `rows` in one transaction.
+fn save_records(
+    dir: &StateDir,
+    session: CaudraId,
+    rows: &[(&TaskRecord, &TranscriptWrite)],
+) -> Result<(), SessionError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let retry = RuntimeRetry::new(None, &|| false);
+    SessionDatabase::runtime(dir, &retry)?.save_background_tasks_runtime(session, rows, &retry)
+}
+
 /// The stored form of `text`, or `None` with a warning when its row could not
 /// hold it, so the task's transcript is dropped rather than its whole save.
 /// Continuing the task then reads the session's copy of its history.
@@ -3556,12 +3961,15 @@ mod tests {
     };
     use std::time::Duration;
 
+    use crate::session::control::{
+        ControlError, TaskControl as SessionTaskControl, TaskOperation, TaskTarget,
+    };
     use async_lock::Semaphore;
     use caudra_config::FeatureFlags;
     use caudra_providers::{
-        AgentError, CacheKey, ContentBlock, Message, ModelInfo, ProviderEvent, RequestOptions,
-        Role, StandingReminderKind, StopReason, StreamResponse, TaskEventOrigin, TokenUsage,
-        model::Model, provider::Provider,
+        AgentError, CacheKey, ContentBlock, HistoryItem, ImageMediaType, ImageSource, Message,
+        ModelInfo, ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason,
+        StreamResponse, TaskEventOrigin, TokenUsage, model::Model, provider::Provider,
     };
     use caudra_storage::{
         StateDir,
@@ -3584,17 +3992,17 @@ mod tests {
         MAX_INVOCATIONS, MAX_REPORT_BYTES, MAX_REPORTS, MAX_RESULT_BYTES, RESTART_PENDING_FIELD,
         RETRY_MISMATCH, RUNNING_STATE, SELECTED_HISTORY_MISSING, STALE_INVOCATION, StopCause,
         TASK_DURATION_FIELD, TASK_OUTPUT_LABEL, TASK_SETTLING, TRANSCRIPT_UNAVAILABLE, TRANSITION,
-        TaskDelivery, TaskReporter, TaskStatus, Terminal, close_checkpoint_calls, deliverable,
-        ran_on,
+        TaskDelivery, TaskReporter, TaskStatus, Terminal, TranscriptSave, close_checkpoint_calls,
+        deliverable, forget_checkpoint, ran_on,
     };
     use super::{
-        GUIDANCE_CANCELLING, GUIDANCE_SETTLED, GUIDANCE_UNAVAILABLE, RECOVERED_FIELD,
-        UNDELIVERED_GUIDANCE_FIELD, guidance_text, unread_guidance_text,
+        GUIDANCE_CANCELLING, GUIDANCE_SETTLED, GUIDANCE_UNAVAILABLE, GuidanceAttachments,
+        RECOVERED_FIELD, UNDELIVERED_GUIDANCE_FIELD, guidance_text, unread_guidance_text,
     };
     use crate::{
-        AgentEvent, AgentMode, BackgroundReminderContext, CancelToken, Envelope, EventSender,
-        History, StoredSession, SubagentHistoryError, SubagentHistoryStore, SubagentTaskMode,
-        SubagentTaskSpec, TaskProvenance, ToolOutput,
+        AgentEvent, AgentMode, BackgroundReminderContext, CancelToken, CommitRef, Envelope,
+        EventSender, GuidanceOrigin, History, StoredSession, SubagentHistoryError,
+        SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpec, TaskProvenance, ToolOutput,
         agent::{
             compact_with_session,
             subagent::{BUILD_FROM_READ_ONLY, TaskIdentity},
@@ -4108,6 +4516,7 @@ mod tests {
             fixture.tasks.stage_terminal(Terminal {
                 record: staged,
                 transcript: TranscriptWrite::Keep,
+                messages: None,
                 output: None,
                 busy: 0,
             });
@@ -5550,6 +5959,95 @@ mod tests {
         });
     }
 
+    #[test_case(false; "kill")]
+    #[test_case(true; "promote")]
+    fn typed_task_controls_target_the_existing_execution(promote: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let tasks = fixture.tasks.clone();
+            let ctx = fixture.ctx.clone();
+            let waiter =
+                smol::spawn(async move { tasks.execute(&ctx, request(TASK), false).await });
+            fixture.started.recv_async().await.unwrap();
+            let target = TaskTarget::from(&fixture.tasks.status(&fixture.task_id()).unwrap());
+            let operation = if promote {
+                TaskOperation::Promote
+            } else {
+                TaskOperation::Kill
+            };
+
+            let status = fixture
+                .tasks
+                .task_control(target.clone(), operation)
+                .await
+                .unwrap();
+
+            assert_eq!(status.invocation_id, target.invocation_id);
+            if promote {
+                assert!(status.background);
+                assert!(matches!(waiter.await.unwrap(), TaskDelivery::Background(_)));
+                fixture.responses.send(final_response()).unwrap();
+            } else {
+                let _ = waiter.await;
+            }
+            fixture.settled().await;
+            assert_eq!(
+                fixture.tasks.status(&target.task_id).unwrap().state,
+                if promote { SUCCEEDED } else { CANCELLED }
+            );
+            assert!(fixture.started.is_empty());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test_case(false, false; "kill_old_invocation")]
+    #[test_case(true, false; "promote_old_invocation")]
+    #[test_case(false, true; "kill_old_generation")]
+    #[test_case(true, true; "promote_old_generation")]
+    fn typed_task_controls_keep_the_invocation_fence(promote: bool, generation_changed: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let tasks = &fixture.tasks;
+            let generation = tasks.generation();
+            let mut record = projection_record();
+            record.generation = generation;
+            tasks
+                .lock()
+                .records
+                .insert(INVOCATION.into(), record.clone());
+            let gate = tasks.0.gate.lock().await;
+            let mut control = tasks.task_control(
+                TaskTarget {
+                    task_id: TASK.into(),
+                    invocation_id: INVOCATION.into(),
+                    generation,
+                },
+                if promote {
+                    TaskOperation::Promote
+                } else {
+                    TaskOperation::Kill
+                },
+            );
+            assert!(poll_once(&mut control).await.is_none());
+            if generation_changed {
+                tasks.lock().generation += 1;
+            } else {
+                record.invocation_id = NEXT_INVOCATION.into();
+                record.sequence += 1;
+                tasks.lock().records.insert(NEXT_INVOCATION.into(), record);
+            }
+            drop(gate);
+
+            assert!(matches!(
+                control.await,
+                Err(ControlError::Failed(reason)) if reason == STALE_INVOCATION
+            ));
+            let latest = tasks.status(TASK).unwrap();
+            assert_eq!(latest.state, QUEUED);
+            assert!(!latest.background);
+        });
+    }
+
     #[test]
     fn a_finished_parent_turn_does_not_cancel_the_session_owned_child() {
         smol::block_on(async {
@@ -6916,7 +7414,9 @@ mod tests {
             }));
             assert!(!fixture.tasks.owns_event(&envelope));
             envelope.task = Some(origin);
-            envelope.event = AgentEvent::AuthRequired;
+            envelope.event = AgentEvent::AuthRequired {
+                request_id: String::new(),
+            };
             assert!(fixture.tasks.owns_event(&envelope));
             fixture.tasks.stop().await.unwrap();
             assert!(!fixture.tasks.owns_event(&envelope));
@@ -7166,6 +7666,153 @@ mod tests {
         });
     }
 
+    fn running_record(fixture: &Fixture, task_id: &str, invocation_id: &str) -> TaskRecord {
+        let mut record = projection_record();
+        record.generation = fixture.tasks.generation();
+        record.state = RUNNING_STATE.into();
+        record.task_id = task_id.into();
+        record.invocation_id = invocation_id.into();
+        record
+    }
+
+    fn transcript_of(text: &str) -> (Vec<Message>, Arc<Vec<HistoryItem>>) {
+        let messages = vec![Message::user(text.into())];
+        let items = Arc::clone(&History::new(messages.clone()).snapshot().messages);
+        (messages, items)
+    }
+
+    #[test]
+    fn a_record_save_writes_the_checkpoint_it_holds() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let record = running_record(&fixture, TASK, INVOCATION);
+            fixture.tasks.persist(record.clone()).await.unwrap();
+            let (messages, items) = transcript_of(PROMPT);
+            fixture.tasks.hold_checkpoint(INVOCATION, items);
+            assert_eq!(saved_transcript(&fixture, INVOCATION), Value::Null);
+
+            fixture.tasks.persist(record).await.unwrap();
+
+            assert_eq!(saved_transcript(&fixture, INVOCATION), wire(&messages));
+            assert!(fixture.tasks.lock().checkpoints.is_empty());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn held_checkpoints_wait_for_their_deadline_and_are_written_together() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let tasks = [
+                (TASK, INVOCATION, PROMPT),
+                (SECOND_TASK, NEXT_INVOCATION, REPORT),
+            ];
+            for (task_id, invocation_id, text) in tasks {
+                let record = running_record(&fixture, task_id, invocation_id);
+                fixture.tasks.persist(record).await.unwrap();
+                fixture
+                    .tasks
+                    .hold_checkpoint(invocation_id, transcript_of(text).1);
+            }
+
+            fixture.tasks.write_checkpoints(false).await;
+            for (_, invocation_id, _) in tasks {
+                assert_eq!(saved_transcript(&fixture, invocation_id), Value::Null);
+            }
+
+            fixture.tasks.write_checkpoints(true).await;
+            for (_, invocation_id, text) in tasks {
+                assert_eq!(
+                    saved_transcript(&fixture, invocation_id),
+                    wire(&transcript_of(text).0)
+                );
+            }
+            assert!(fixture.tasks.lock().checkpoints.is_empty());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_write_forgets_only_the_checkpoint_it_wrote() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let record = running_record(&fixture, TASK, INVOCATION);
+            fixture.tasks.persist(record).await.unwrap();
+            let written = transcript_of(PROMPT).1;
+            fixture
+                .tasks
+                .hold_checkpoint(INVOCATION, Arc::clone(&written));
+            fixture
+                .tasks
+                .hold_checkpoint(INVOCATION, transcript_of(REPORT).1);
+
+            forget_checkpoint(&mut fixture.tasks.lock(), INVOCATION, &written);
+
+            assert!(fixture.tasks.lock().checkpoints.contains_key(INVOCATION));
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// Each checkpoint a running task commits, by either kind of write, is
+    /// its latest save, and a record save that wrote none leaves it alone.
+    /// The save a task ends with stays, marked ended, counting the transcript
+    /// it wrote if it wrote one.
+    #[test_case(false ; "an_end_that_writes_no_transcript")]
+    #[test_case(true ; "an_end_that_writes_its_transcript")]
+    fn each_committed_checkpoint_is_the_task_latest_save(writes_transcript: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let mut record = running_record(&fixture, TASK, INVOCATION);
+            fixture.tasks.persist(record.clone()).await.unwrap();
+            assert!(fixture.tasks.transcript_saves().is_empty());
+            let (messages, items) = transcript_of(PROMPT);
+            fixture.tasks.hold_checkpoint(INVOCATION, items);
+            fixture.tasks.write_checkpoints(true).await;
+            fixture.tasks.persist(record.clone()).await.unwrap();
+            let mut longer = messages.clone();
+            longer.push(Message::user(REPORT.into()));
+            let items = Arc::clone(&History::new(longer.clone()).snapshot().messages);
+            fixture.tasks.hold_checkpoint(INVOCATION, items);
+
+            fixture.tasks.persist(record.clone()).await.unwrap();
+
+            let mut saved = TranscriptSave {
+                task_id: TASK.into(),
+                saves: 2,
+                messages: longer.len(),
+                ended: false,
+            };
+            assert_eq!(
+                fixture.tasks.transcript_saves(),
+                HashMap::from([(INVOCATION.to_owned(), saved.clone())])
+            );
+            record.state = SUCCEEDED.into();
+            let (transcript, written) = match writes_transcript {
+                true => {
+                    let text = serde_json::to_string(&messages).unwrap();
+                    let stored = StoredTranscript::new(&text).unwrap();
+                    (TranscriptWrite::Save(stored), Some(messages.len()))
+                }
+                false => (TranscriptWrite::Keep, None),
+            };
+            fixture
+                .tasks
+                .persist_record(record, None, transcript, written)
+                .await
+                .unwrap();
+            if writes_transcript {
+                saved.saves += 1;
+                saved.messages = messages.len();
+            }
+            saved.ended = true;
+            assert_eq!(
+                fixture.tasks.transcript_saves(),
+                HashMap::from([(INVOCATION.to_owned(), saved)])
+            );
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
     #[test]
     fn a_restore_saves_the_transcript_with_its_open_calls_closed() {
         smol::block_on(async {
@@ -7196,6 +7843,7 @@ mod tests {
                         StoredTranscript::new(&serde_json::to_string(&transcript).unwrap())
                             .unwrap(),
                     ),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -7290,7 +7938,13 @@ mod tests {
             fixture.launch().await;
             let (_, queued) = fixture
                 .tasks
-                .guide(&fixture.task_id(), GUIDANCE, interrupt)
+                .guide(
+                    &fixture.task_id(),
+                    GUIDANCE,
+                    GuidanceAttachments::default(),
+                    interrupt,
+                    GuidanceOrigin::Agent,
+                )
                 .await
                 .unwrap();
             assert_eq!(queued.superseded, None);
@@ -7326,7 +7980,13 @@ mod tests {
             let task_id = fixture.task_id();
             fixture
                 .tasks
-                .guide(&task_id, GUIDANCE, false)
+                .guide(
+                    &task_id,
+                    GUIDANCE,
+                    GuidanceAttachments::default(),
+                    false,
+                    GuidanceOrigin::Agent,
+                )
                 .await
                 .unwrap();
             fixture.tasks.cancel(&task_id).await.unwrap();
@@ -7348,10 +8008,68 @@ mod tests {
                     .contains(&unread_guidance_text(&[GUIDANCE.into()]))
             );
             assert_eq!(
-                fixture.tasks.guide(&task_id, GUIDANCE, false).await,
+                fixture
+                    .tasks
+                    .guide(
+                        &task_id,
+                        GUIDANCE,
+                        GuidanceAttachments::default(),
+                        false,
+                        GuidanceOrigin::Agent
+                    )
+                    .await,
                 Err(GUIDANCE_SETTLED.into())
             );
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// What a host attaches to guidance waits on the task's queue beside its text.
+    #[test]
+    fn guidance_reaches_the_task_with_its_attachments() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            fixture.tasks.lock().permits = Some(Arc::new(Semaphore::new(0)));
+            fixture
+                .tasks
+                .execute(&fixture.ctx, request(TASK), true)
+                .await
+                .unwrap();
+            let task_id = fixture.task_id();
+            let image = ImageSource::new(ImageMediaType::Png, Arc::from(GUIDANCE));
+            let commit = CommitRef {
+                raw: GUIDANCE.into(),
+                id: GUIDANCE.into(),
+            };
+            let (_, queued) = fixture
+                .tasks
+                .guide(
+                    &task_id,
+                    GUIDANCE,
+                    GuidanceAttachments {
+                        images: vec![image.clone()],
+                        mentions: Vec::new(),
+                        commits: vec![commit.clone()],
+                    },
+                    false,
+                    GuidanceOrigin::Agent,
+                )
+                .await
+                .unwrap();
+            let input = fixture
+                .tasks
+                .lock()
+                .guidance
+                .values()
+                .find_map(|guidance| guidance.queue.remove(queued.id))
+                .unwrap();
+            fixture.tasks.cancel(&task_id).await.unwrap();
+            fixture.settled().await;
+            fixture.tasks.shutdown().await.unwrap();
+
+            assert_eq!(input.message, guidance_text(GUIDANCE));
+            assert_eq!(input.images, [image]);
+            assert_eq!(input.commits, [commit]);
         });
     }
 
@@ -7369,7 +8087,13 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .guide(TASK, GUIDANCE, false)
+                    .guide(
+                        TASK,
+                        GUIDANCE,
+                        GuidanceAttachments::default(),
+                        false,
+                        GuidanceOrigin::Agent
+                    )
                     .await
                     .unwrap_err(),
                 expected
@@ -7935,7 +8659,9 @@ mod tests {
             let fixture = Fixture::new().await;
             fixture.launch().await;
             let mut interaction = fixture.events.recv_async().await.unwrap();
-            interaction.event = AgentEvent::AuthRequired;
+            interaction.event = AgentEvent::AuthRequired {
+                request_id: String::new(),
+            };
             assert!(fixture.tasks.event_is_current(&interaction));
             fixture.tasks.shutdown().await.unwrap();
             assert!(!fixture.tasks.event_is_current(&interaction));

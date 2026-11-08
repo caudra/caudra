@@ -347,7 +347,7 @@ impl PlanCall {
 }
 
 impl ToolInvocation for PlanCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(format!(
             "{} active plan",
             self.operation()
@@ -743,8 +743,7 @@ mod tests {
             ));
             let (sender, events) = flume::unbounded();
             ctx.event_tx = EventSender::new(sender, 0);
-            let (_answers, responses) = flume::unbounded();
-            ctx.user_response_rx = answering.then(|| Arc::new(async_lock::Mutex::new(responses)));
+            ctx.answers = answering.then(Arc::default);
             let write = json!({"action": PlanAccess::Write.operation(), "content": UPDATED});
             let mut dispatch = Box::pin(tool_dispatch::run(
                 &ctx.registry,
@@ -850,7 +849,7 @@ mod tests {
     }
 
     impl ToolInvocation for PlanClaim {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(CLAIM_NAME.into()))
         }
 

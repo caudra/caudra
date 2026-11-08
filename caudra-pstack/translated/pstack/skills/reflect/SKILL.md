@@ -12,7 +12,7 @@ Invoke when the user says "reflect" or "/pstack:reflect". Skip when the conversa
 
 ## 1. Locate the active transcript
 
-Before fanning out, write a tight digest of this conversation: its opening user prompt, each correction the user gave, the decisions with their evidence, and the skills and tools it used. The transcript itself is this session's history, compacted parts and subagents included. In `code`, `history.search(query, scope="session")` finds a moment the digest names and `history.read` returns it in full. A task runs in this session, so its `scope="session"` reaches the same conversation. Do not search `scope="all"` or another project's path. That crosses workspace boundaries and reads private chats from unrelated projects.
+Before fanning out, write a tight digest of this conversation: its opening user prompt, each correction the user gave, the decisions with their evidence, and the skills and tools it used. The transcript itself is this session's history, compacted parts and subagents included. In `code`, `history.search(query, { scope: "session" })` finds a moment the digest names and `history.read` returns it in full. A task runs in this session, so its `scope: "session"` reaches the same conversation. Do not search `scope: "all"` or another project's path. That crosses workspace boundaries and reads private chats from unrelated projects.
 
 ## 2. Spawn three reviewers in parallel
 

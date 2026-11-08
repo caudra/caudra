@@ -1,0 +1,1670 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::extract::{MatchedPath, Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
+use http::{HeaderMap, Method, StatusCode};
+use if_addrs::Interface;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio_util::sync::CancellationToken;
+use url::Host;
+
+use crate::ServeError;
+use crate::acp_socket::single;
+use crate::devices::{DeviceId, Devices, UnsavedSignOut};
+use crate::instance::{HTTP_SCHEME, ServerUrl};
+use crate::node::Caller;
+use crate::routes::AppState;
+use crate::terminal::TerminalId;
+
+const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
+const LOGIN_REFUSED: &str = "This sign-in link was used already or has expired. Run `caudra serve`, or `caudra serve pair` for another device, for a fresh one.\n";
+const CLI_ONLY: &str = "Only the command line may do this, with the secret in serve.json\n";
+const UNKNOWN_HOST: &str = "This server answers only to localhost, to its own addresses, and to the names [serve] allowed_hosts lists\n";
+pub(crate) const FOREIGN_ORIGIN: &str =
+    "Only a page this server served, or one [serve] allowed_origins lists, may do this\n";
+const NO_RANDOM: &str = "No secure random source\n";
+pub(crate) const DEVICE_NOT_SAVED: &str = "This browser is not signed in: the server could not save its device list, so the sign-in would not survive a restart. See the server's log, then open a fresh link from `caudra serve pair`.\n";
+const NOT_A_LOGIN_CODE: &str = "not a login code this version of Caudra mints";
+const NOT_A_SECRET: &str = "not a server secret this version of Caudra writes";
+const TOKEN_BYTES: usize = 32;
+pub(crate) const SHA256_BYTES: usize = 32;
+const BEARER_SCHEME: &str = "Bearer";
+/// RFC 6750 allows more, but every client sends one space, and a request
+/// that sends another form gets the same 401 as a wrong token.
+const BEARER_SEPARATOR: char = ' ';
+/// The name of this machine's loopback address. The Host check admits it on
+/// any port and on the socket.
+pub const LOCALHOST: &str = "localhost";
+/// What precedes the login code in the URL a person opens.
+pub const LOGIN_FRAGMENT: &str = "/#code=";
+const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+/// A page asks for a ticket right before it opens its socket.
+pub(crate) const TICKET_LIFETIME: Duration = Duration::from_secs(30);
+/// A terminal's page asks for its ticket once the terminal started.
+pub(crate) const TERMINAL_TICKET_LIFETIME: Duration = Duration::from_secs(60);
+/// A media element sends its ticket again with every seek, so it lasts long
+/// enough to watch a recording through and short enough that a link that
+/// leaked soon stops working. A page asks for another when one runs out.
+pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
+pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
+pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
+pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
+/// How a node hears of the command line and of a device signed out since.
+const COMMAND_LINE: &str = "command line";
+const SIGNED_OUT_DEVICE: &str = "signed-out device";
+
+pub(crate) type Fingerprint = [u8; SHA256_BYTES];
+
+/// What the command line sends as a bearer token, fresh for each server
+/// start. It stays in `serve.json` and never reaches a browser.
+#[derive(Clone, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Secret(String);
+
+impl TryFrom<String> for Secret {
+    type Error = &'static str;
+
+    fn try_from(secret: String) -> Result<Self, Self::Error> {
+        is_token(&secret)
+            .then_some(Self(secret))
+            .ok_or(NOT_A_SECRET)
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl Secret {
+    pub(crate) fn generate() -> Result<Self, ServeError> {
+        random_token().map(Self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn bearer(&self) -> String {
+        format!("{BEARER_SCHEME}{BEARER_SEPARATOR}{}", self.0)
+    }
+
+    fn admits(&self, presented: &str) -> bool {
+        self.0.as_bytes().ct_eq(presented.as_bytes()).into()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secret(..)")
+    }
+}
+
+/// Signs one browser in, once, within five minutes of being minted. The
+/// command line prints the one a server sends it, so it reads only what a
+/// server mints: the encoding of a random token.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct LoginCode(String);
+
+impl TryFrom<String> for LoginCode {
+    type Error = &'static str;
+
+    fn try_from(code: String) -> Result<Self, Self::Error> {
+        is_token(&code)
+            .then_some(Self(code))
+            .ok_or(NOT_A_LOGIN_CODE)
+    }
+}
+
+impl Serialize for LoginCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl LoginCode {
+    /// The code rides in the fragment, which a browser never sends, so no
+    /// request line or log carries it.
+    pub(crate) fn login_url(&self, server: &ServerUrl) -> String {
+        format!("{server}{LOGIN_FRAGMENT}{}", self.0)
+    }
+
+    /// A link with this one code for each of `addresses`, so whichever one
+    /// device opens first spends them all.
+    pub(crate) fn pair_urls(&self, addresses: &[SocketAddr]) -> Vec<String> {
+        addresses
+            .iter()
+            .map(|addr| self.login_url(&ServerUrl::from(*addr)))
+            .collect()
+    }
+}
+
+impl fmt::Debug for LoginCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LoginCode(..)")
+    }
+}
+
+/// What a signed-in browser sends as its bearer token instead of the secret.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub(crate) struct DeviceToken(String);
+
+/// Authorizes scoped browser requests that cannot carry a bearer header.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub(crate) struct Ticket(String);
+
+impl Ticket {
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Ticket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Ticket(..)")
+    }
+}
+
+/// Random codes, each good for what it was minted for until it expires, kept
+/// only as fingerprints. Most work once, and a playback ticket works again.
+struct Codes<T = ()> {
+    lifetime: Duration,
+    expiries: HashMap<Fingerprint, (Instant, T)>,
+}
+
+impl<T> Codes<T> {
+    fn new(lifetime: Duration) -> Self {
+        Self {
+            lifetime,
+            expiries: HashMap::new(),
+        }
+    }
+
+    fn mint(&mut self, now: Instant, minted_for: T) -> Result<String, ServeError> {
+        self.expiries.retain(|_, (expiry, _)| now < *expiry);
+        let code = random_token()?;
+        self.expiries
+            .insert(fingerprint(&code), (now + self.lifetime, minted_for));
+        Ok(code)
+    }
+
+    /// Spends `code` whatever it was minted for, so a code offered for the
+    /// wrong purpose works nowhere after, and hands back what it was minted
+    /// for while it is fresh.
+    fn redeem(&mut self, code: &str, now: Instant) -> Option<T> {
+        self.expiries
+            .remove(&fingerprint(code))
+            .filter(|(expiry, _)| now < *expiry)
+            .map(|(_, minted_for)| minted_for)
+    }
+
+    /// What a fresh `code` was minted for, leaving it good for the next
+    /// request.
+    fn admit(&self, code: &str, now: Instant) -> Option<&T> {
+        self.expiries
+            .get(&fingerprint(code))
+            .filter(|(expiry, _)| now < *expiry)
+            .map(|(_, minted_for)| minted_for)
+    }
+
+    fn clear(&mut self) {
+        self.expiries.clear();
+    }
+}
+
+/// The codes in flight, each kept with whoever a ticket opens a socket for.
+struct SignIn {
+    login_codes: Codes,
+    tickets: Codes<Principal>,
+    terminal_tickets: Codes<(TerminalId, Principal)>,
+    workbench_tickets: Codes<(String, Principal)>,
+    playback_tickets: Codes<(String, Principal)>,
+    /// How often every device was signed out, so a sign-in that spent its
+    /// code before one finished signs nobody in.
+    signed_out_all: u64,
+}
+
+/// Who sent a request to `/api`. A browser may read, but only the command
+/// line may sign in another browser or stop the server.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum Principal {
+    Cli,
+    Device(DeviceId),
+    /// The process at the other end of an authenticated link, by its key's
+    /// fingerprint. No bearer token names one, so it reaches only what
+    /// comes over its link, never `/api`.
+    Node(String),
+}
+
+/// Who may call `/api`: the command line with the secret, or a browser with
+/// the device token it got for a login code. No cookie is ever set, because a
+/// browser sends the cookies of a host to every port on it.
+pub(crate) struct Auth {
+    secret: Secret,
+    sign_in: Mutex<SignIn>,
+    /// Held by a sign-in until its device is saved, and by signing every
+    /// device out, so neither holds the codes while it writes the devices.
+    signing: Mutex<()>,
+    devices: Arc<Devices>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoginRefusal {
+    Unknown,
+    NoRandom,
+    NotSaved,
+}
+
+impl IntoResponse for LoginRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unknown => (StatusCode::UNAUTHORIZED, LOGIN_REFUSED),
+            Self::NoRandom => (StatusCode::INTERNAL_SERVER_ERROR, NO_RANDOM),
+            Self::NotSaved => (StatusCode::INTERNAL_SERVER_ERROR, DEVICE_NOT_SAVED),
+        }
+        .into_response()
+    }
+}
+
+impl Auth {
+    pub(crate) fn new(secret: Secret, devices: Devices) -> Self {
+        Self {
+            secret,
+            sign_in: Mutex::new(SignIn {
+                login_codes: Codes::new(LOGIN_CODE_LIFETIME),
+                tickets: Codes::new(TICKET_LIFETIME),
+                terminal_tickets: Codes::new(TERMINAL_TICKET_LIFETIME),
+                workbench_tickets: Codes::new(TICKET_LIFETIME),
+                playback_tickets: Codes::new(PLAYBACK_TICKET_LIFETIME),
+                signed_out_all: 0,
+            }),
+            signing: Mutex::new(()),
+            devices: Arc::new(devices),
+        }
+    }
+
+    pub(crate) fn secret(&self) -> &Secret {
+        &self.secret
+    }
+
+    pub(crate) fn devices(&self) -> &Arc<Devices> {
+        &self.devices
+    }
+
+    pub(crate) fn mint_login_code(&self, now: Instant) -> Result<LoginCode, ServeError> {
+        self.sign_in().login_codes.mint(now, ()).map(LoginCode)
+    }
+
+    /// Signs in the browser `label` names, which keeps the token it gets
+    /// until it goes unused, grows too old, or is signed out. Signing out
+    /// every device cannot miss it: one that finishes after this spent its
+    /// code refuses it, and one that starts after waits for its save.
+    pub(crate) fn redeem(
+        &self,
+        code: &str,
+        label: String,
+        now: Instant,
+    ) -> Result<DeviceToken, LoginRefusal> {
+        let signed_out_all = {
+            let mut sign_in = self.sign_in();
+            if sign_in.login_codes.redeem(code, now).is_none() {
+                tracing::debug!("refused an unknown or expired login code");
+                return Err(LoginRefusal::Unknown);
+            }
+            sign_in.signed_out_all
+        };
+        let _signing = self.signing();
+        if self.sign_in().signed_out_all != signed_out_all {
+            tracing::debug!("refused a login code that signing out every device spent");
+            return Err(LoginRefusal::Unknown);
+        }
+        let refusal = |error: ServeError| {
+            tracing::error!(%error, "no device for a redeemed login code");
+            match error {
+                ServeError::Random(_) => LoginRefusal::NoRandom,
+                _ => LoginRefusal::NotSaved,
+            }
+        };
+        let token = random_token().map_err(refusal)?;
+        self.devices
+            .add(fingerprint(&token), label, Timestamp::now())
+            .map_err(refusal)?;
+        Ok(DeviceToken(token))
+    }
+
+    /// Signs out every device, and spends every login code and ticket not
+    /// yet used, so a link that leaked signs nobody in after.
+    pub(crate) fn sign_out_all(&self) -> Result<(), UnsavedSignOut> {
+        let _signing = self.signing();
+        {
+            let mut sign_in = self.sign_in();
+            sign_in.login_codes.clear();
+            sign_in.tickets.clear();
+            sign_in.terminal_tickets.clear();
+            sign_in.workbench_tickets.clear();
+            sign_in.playback_tickets.clear();
+            sign_in.signed_out_all += 1;
+        }
+        self.devices.sign_out_all()
+    }
+
+    pub(crate) fn mint_ticket(
+        &self,
+        holder: Principal,
+        now: Instant,
+    ) -> Result<Ticket, ServeError> {
+        self.sign_in().tickets.mint(now, holder).map(Ticket)
+    }
+
+    /// How the hub names `principal` to a node: a device by the label it
+    /// signed in under.
+    pub(crate) fn attribution(&self, principal: &Principal) -> String {
+        match principal {
+            Principal::Cli => COMMAND_LINE.to_owned(),
+            Principal::Device(id) => self
+                .devices()
+                .label(id)
+                .unwrap_or_else(|| SIGNED_OUT_DEVICE.to_owned()),
+            Principal::Node(id) => id.clone(),
+        }
+    }
+
+    /// Whom a fresh `ticket` was minted for, leaving it unspent.
+    pub(crate) fn ticket_holder(&self, ticket: &str, now: Instant) -> Option<Principal> {
+        self.sign_in().tickets.admit(ticket, now).cloned()
+    }
+
+    /// What closes the socket a fresh `ticket` opens, while its holder is
+    /// still signed in.
+    pub(crate) fn redeem_ticket(&self, ticket: &str, now: Instant) -> Option<CancellationToken> {
+        let holder = self.sign_in().tickets.redeem(ticket, now)?;
+        self.closer(&holder)
+    }
+
+    /// What ends a stream or socket `holder` opens, while it is still signed
+    /// in.
+    pub(crate) fn closer(&self, holder: &Principal) -> Option<CancellationToken> {
+        self.devices.closer(holder, Timestamp::now())
+    }
+
+    /// A ticket that opens a socket to terminal `id` alone.
+    pub(crate) fn mint_terminal_ticket(
+        &self,
+        id: TerminalId,
+        holder: Principal,
+        now: Instant,
+    ) -> Result<Ticket, ServeError> {
+        self.sign_in()
+            .terminal_tickets
+            .mint(now, (id, holder))
+            .map(Ticket)
+    }
+
+    pub(crate) fn mint_workbench_ticket(
+        &self,
+        scope: String,
+        holder: Principal,
+        now: Instant,
+    ) -> Result<Ticket, ServeError> {
+        self.sign_in()
+            .workbench_tickets
+            .mint(now, (scope, holder))
+            .map(Ticket)
+    }
+
+    pub(crate) fn redeem_workbench_ticket(
+        &self,
+        ticket: &str,
+        scope: &str,
+        now: Instant,
+    ) -> Option<CancellationToken> {
+        let (minted_for, holder) = self.sign_in().workbench_tickets.redeem(ticket, now)?;
+        (minted_for == scope)
+            .then(|| self.closer(&holder))
+            .flatten()
+    }
+
+    /// A ticket a media element sends with every request for the resource
+    /// at `scope`, until it expires or `holder` is signed out.
+    pub(crate) fn mint_playback_ticket(
+        &self,
+        scope: String,
+        holder: Principal,
+        now: Instant,
+    ) -> Result<Ticket, ServeError> {
+        self.sign_in()
+            .playback_tickets
+            .mint(now, (scope, holder))
+            .map(Ticket)
+    }
+
+    /// What ends a reply to a fresh playback `ticket` for `scope`, while its
+    /// holder is still signed in. The ticket stays good for the next request.
+    pub(crate) fn admit_playback_ticket(
+        &self,
+        ticket: &str,
+        scope: &str,
+        now: Instant,
+    ) -> Option<CancellationToken> {
+        let holder = {
+            let sign_in = self.sign_in();
+            let (minted_for, holder) = sign_in.playback_tickets.admit(ticket, now)?;
+            (minted_for == scope).then(|| holder.clone())?
+        };
+        self.closer(&holder)
+    }
+
+    pub(crate) fn redeem_terminal_ticket(
+        &self,
+        ticket: &str,
+        id: TerminalId,
+        now: Instant,
+    ) -> Option<CancellationToken> {
+        let (minted_for, holder) = self.sign_in().terminal_tickets.redeem(ticket, now)?;
+        if minted_for != id {
+            return None;
+        }
+        self.closer(&holder)
+    }
+
+    fn principal(&self, headers: &HeaderMap) -> Option<Principal> {
+        bearer_tokens(headers).find_map(|token| {
+            if self.secret.admits(token) {
+                Some(Principal::Cli)
+            } else {
+                self.devices
+                    .admit_saving_later(fingerprint(token), Timestamp::now())
+                    .map(Principal::Device)
+            }
+        })
+    }
+
+    fn holds_secret(&self, headers: &HeaderMap) -> bool {
+        bearer_tokens(headers).any(|token| self.secret.admits(token))
+    }
+
+    fn sign_in(&self) -> MutexGuard<'_, SignIn> {
+        self.sign_in.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn signing(&self) -> MutexGuard<'_, ()> {
+        self.signing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn random_token() -> Result<String, ServeError> {
+    let mut bytes = [0; TOKEN_BYTES];
+    getrandom::fill(&mut bytes).map_err(ServeError::Random)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Whether `text` is what [`random_token`] returns: the base64url encoding
+/// of exactly that many bytes.
+fn is_token(text: &str) -> bool {
+    URL_SAFE_NO_PAD
+        .decode(text)
+        .is_ok_and(|bytes| bytes.len() == TOKEN_BYTES)
+}
+
+pub(crate) fn fingerprint(token: &str) -> Fingerprint {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn bearer_token(authorization: &str) -> Option<&str> {
+    let (scheme, separated) = authorization.split_at_checked(BEARER_SCHEME.len())?;
+    scheme
+        .eq_ignore_ascii_case(BEARER_SCHEME)
+        .then_some(separated)?
+        .strip_prefix(BEARER_SEPARATOR)
+}
+
+fn bearer_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(AUTHORIZATION)
+        .iter()
+        .filter_map(|value| bearer_token(value.to_str().ok()?))
+}
+
+/// The addresses other devices reach a server bound to `bound` at: that
+/// address, or for one that is unspecified, each address this machine's
+/// interfaces had at start that [`reaches_wildcard`] admits.
+pub(crate) fn reachable_addresses(bound: IpAddr, dual_stack: bool) -> Vec<IpAddr> {
+    if bound.is_loopback() {
+        return Vec::new();
+    }
+    if !bound.is_unspecified() {
+        return vec![bound];
+    }
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_else(|error| {
+        tracing::warn!(%error, "no interface addresses; only loopback reaches the server");
+        Vec::new()
+    });
+    let mut addresses: Vec<IpAddr> = interfaces
+        .iter()
+        .map(Interface::ip)
+        .filter(|ip| reaches_wildcard(*ip, bound, dual_stack))
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    addresses
+}
+
+/// Whether another device reaches a listener on the wildcard `bound` at
+/// interface address `ip`: one of the family the listener takes, IPv4 for
+/// `0.0.0.0`, IPv6 for `::`, and both for a `dual_stack` `::`. Never at a
+/// loopback address, nor at an IPv6 link-local one, which a URL names only
+/// with a zone that browsers refuse. An IPv4 link-local one works.
+fn reaches_wildcard(ip: IpAddr, bound: IpAddr, dual_stack: bool) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !ip.is_loopback() && (bound.is_ipv4() || dual_stack),
+        IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unicast_link_local() && bound.is_ipv6(),
+    }
+}
+
+/// Whom the server answers: `localhost`, loopback, the addresses it listens
+/// on, and the names and addresses `[serve] allowed_hosts` lists. A page on
+/// another site that a DNS name resolves to this machine reaches the server
+/// under that name, so any other name gets no answer. Any port passes, for a
+/// tunnel such as `ssh -L` that forwards from another one.
+pub(crate) struct Hosts {
+    addresses: Vec<IpAddr>,
+    names: Vec<String>,
+}
+
+impl Hosts {
+    pub(crate) fn new(mut addresses: Vec<IpAddr>, allowed: &[Host<String>]) -> Self {
+        let mut names = Vec::new();
+        for host in allowed {
+            match host {
+                Host::Domain(name) => names.push(name.clone()),
+                Host::Ipv4(ip) => addresses.push((*ip).into()),
+                Host::Ipv6(ip) => addresses.push((*ip).into()),
+            }
+        }
+        Self { addresses, names }
+    }
+
+    fn admits(&self, host: &str) -> bool {
+        let (admitted, port) = match host.strip_prefix('[') {
+            Some(bracketed) => {
+                let Some((address, port)) = bracketed.split_once(']') else {
+                    return false;
+                };
+                let admitted = address
+                    .parse::<Ipv6Addr>()
+                    .is_ok_and(|ip| self.admits_address(ip.into()));
+                (admitted, port)
+            }
+            None => {
+                let (name, port) = host.split_at(host.find(':').unwrap_or(host.len()));
+                let admitted = match name.parse::<Ipv4Addr>() {
+                    Ok(ip) => self.admits_address(ip.into()),
+                    Err(_) => {
+                        name.eq_ignore_ascii_case(LOCALHOST)
+                            || self
+                                .names
+                                .iter()
+                                .any(|known| known.eq_ignore_ascii_case(name))
+                    }
+                };
+                (admitted, port)
+            }
+        };
+        admitted
+            && (port.is_empty()
+                || port.strip_prefix(':').is_some_and(|digits| {
+                    digits.bytes().all(|byte| byte.is_ascii_digit())
+                        && digits.parse::<u16>().is_ok()
+                }))
+    }
+
+    fn admits_address(&self, ip: IpAddr) -> bool {
+        ip.is_loopback() || self.addresses.contains(&ip)
+    }
+}
+
+/// A request with two Host fields could name a known host in the one this
+/// check reads and another host in the one a proxy or handler reads.
+pub(crate) async fn require_known_host(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut hosts = request.headers().get_all(HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_none()
+        && host
+            .and_then(|host| host.to_str().ok())
+            .is_some_and(|host| state.hosts.admits(host))
+    {
+        return next.run(request).await;
+    }
+    tracing::debug!(
+        ?host,
+        "refused a request for a host the server does not know"
+    );
+    (StatusCode::MISDIRECTED_REQUEST, UNKNOWN_HOST).into_response()
+}
+
+/// A browser names the page that sends a request in its one Origin field. A
+/// page this server served has the origin of the Host it asked for, which
+/// the Host check admitted, and a page on another origin may stand in only
+/// when `allowed` lists it.
+fn same_origin(headers: &HeaderMap, allowed: &[String]) -> bool {
+    let Some(origin) = single(headers, ORIGIN) else {
+        return false;
+    };
+    allowed.iter().any(|allowed| allowed == origin)
+        || single(headers, HOST).is_some_and(|host| {
+            origin
+                .strip_prefix(HTTP_SCHEME)
+                .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(host))
+        })
+}
+
+/// Every request that may change something, and every socket upgrade, comes
+/// from a page this server served. A browser always names the page in
+/// `Origin` for these, so a request without one is the command line's, and
+/// is let through only with the secret.
+pub(crate) async fn require_same_origin(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if admits_origin(&state, &request) {
+        return next.run(request).await;
+    }
+    foreign_origin(&request)
+}
+
+/// The node route's half of [`require_same_origin`]: the hub judged the
+/// origin, and the node refuses what it did not admit.
+pub(crate) async fn require_admitted_origin(request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<Caller>()
+        .is_some_and(|caller| caller.same_origin)
+    {
+        return next.run(request).await;
+    }
+    foreign_origin(&request)
+}
+
+fn admits_origin(state: &AppState, request: &Request) -> bool {
+    let headers = request.headers();
+    let reads =
+        matches!(*request.method(), Method::GET | Method::HEAD) && !headers.contains_key(UPGRADE);
+    reads
+        || same_origin(headers, &state.allowed_origins)
+        || (!headers.contains_key(ORIGIN) && state.auth.holds_secret(headers))
+}
+
+fn foreign_origin(request: &Request) -> Response {
+    tracing::debug!(
+        origin = ?request.headers().get(ORIGIN),
+        method = %request.method(),
+        route = route(request),
+        "{FOREIGN_ORIGIN_REFUSED}"
+    );
+    (StatusCode::FORBIDDEN, FOREIGN_ORIGIN).into_response()
+}
+
+/// What the hub tells a node of the caller of `request`.
+pub(crate) fn caller(state: &AppState, request: &Request) -> Caller {
+    Caller {
+        principal: state.auth.principal(request.headers()),
+        same_origin: admits_origin(state, request),
+    }
+}
+
+/// The template of the route a request matched, never its path, which may carry a ticket or a
+/// capability. A request no route matched has none.
+fn route(request: &Request) -> Option<&str> {
+    request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+}
+
+/// What a request without a credential that is still good gets.
+pub(crate) fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(WWW_AUTHENTICATE, BEARER_SCHEME)],
+        UNAUTHORIZED,
+    )
+        .into_response()
+}
+
+pub(crate) async fn require_credential(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(principal) = state.auth.principal(request.headers()) else {
+        tracing::debug!(route = route(&request), "{NO_CREDENTIAL_REFUSED}");
+        return unauthorized();
+    };
+    request.extensions_mut().insert(principal);
+    next.run(request).await
+}
+
+/// The node route's half of [`require_credential`]: the hub named the
+/// principal, if the request carried a credential that is still good.
+pub(crate) async fn require_principal(mut request: Request, next: Next) -> Response {
+    let principal = request
+        .extensions()
+        .get::<Caller>()
+        .and_then(|caller| caller.principal.clone());
+    let Some(principal) = principal else {
+        tracing::debug!(route = route(&request), "{NO_CREDENTIAL_REFUSED}");
+        return unauthorized();
+    };
+    request.extensions_mut().insert(principal);
+    next.run(request).await
+}
+
+pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
+    if request.extensions().get::<Principal>() == Some(&Principal::Cli) {
+        return next.run(request).await;
+    }
+    tracing::debug!(route = route(&request), "{CLI_ONLY_REFUSED}");
+    (StatusCode::FORBIDDEN, CLI_ONLY).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, SET_COOKIE};
+    use std::sync::atomic::Ordering;
+
+    use http::{HeaderName, Method, StatusCode};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::Access;
+    use crate::acp_socket::TICKET_PATH;
+    use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
+    use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+    use crate::instance::SERVE_DIRECTORY;
+    use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
+    use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
+    use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
+    use crate::status::STATUS_PATH;
+    use crate::take_over::TAKE_OVER_PATH;
+    use crate::terminal::{
+        TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
+    };
+    use crate::test_server::{PAGE_PATH, TestServer, own_acp_path, self_path};
+
+    const WRONG_TOKEN: &str = "not-a-credential";
+    const SEARCHED_WORD: &str = "deploy";
+    const ID_SEGMENT: &str = "{id}";
+    const ANY_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    const LOWERCASE_SCHEME: &str = "bearer";
+    const COOKIE_NAME: &str = "caudra_serve";
+    const LABEL: &str = "Firefox on Linux";
+    const ONE_SECOND: Duration = Duration::from_secs(1);
+    const WRONG_CODE_FLOOD: usize = 1000;
+    const TERMINAL: TerminalId = TerminalId::new(1);
+    const OTHER_TERMINAL: TerminalId = TerminalId::new(2);
+    const SCOPE: &str = "/api/n/self/media/one/play";
+    const OTHER_SCOPE: &str = "/api/n/self/media/other/play";
+    const PLAYBACK_REQUESTS: usize = 3;
+    const FOREIGN_PAGE: &str = "http://evil.example";
+    const FOREIGN_NAME: &str = "evil.example";
+    const ALLOWED_PAGE: &str = "https://caudra.tail0.ts.net";
+    const ALLOWED_NAME: &str = "caudra.tail0.ts.net";
+    const LAN_ADDRESS: &str = "10.0.58.22";
+    const OTHER_LAN_ADDRESS: &str = "10.0.58.23";
+    const IPV4_LINK_LOCAL: &str = "169.254.10.20";
+    const IPV6_LINK_LOCAL: &str = "fe80::1";
+    const GLOBAL_IPV6: &str = "2001:db8::22";
+    const SOCKETS_LEFT_OPEN: &str = "a signed-out device's sockets stayed open";
+    const WEBSOCKET: &str = "websocket";
+    const UPGRADE_TOKEN: &str = "Upgrade";
+    /// Every hub route under `/api` that a credential guards, each method it
+    /// takes. Kept by hand, as axum lists no router's routes: every `/api`
+    /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
+    /// or these tests never check it.
+    const HUB_ROUTES: [(Method, &str); 8] = [
+        (Method::GET, INFO_PATH),
+        (Method::POST, TICKET_PATH),
+        (Method::GET, STATUS_PATH),
+        (Method::GET, DEVICES_PATH),
+        (Method::DELETE, DEVICES_PATH),
+        (Method::DELETE, DEVICE_PATH),
+        (Method::POST, LOGIN_CODE_PATH),
+        (Method::POST, SHUTDOWN_PATH),
+    ];
+    /// Every node route that a credential guards, relative to its node.
+    const NODE_ROUTES: [(Method, &str); 18] = [
+        (Method::GET, SEARCH_PATH),
+        (Method::GET, HELD_PATH),
+        (Method::GET, PROJECTS_PATH),
+        (Method::GET, projects::PROJECTS_PATH),
+        (Method::POST, projects::PROJECTS_PATH),
+        (Method::GET, PROJECT_WORKTREES_PATH),
+        (Method::POST, PROJECT_WORKTREES_PATH),
+        (Method::DELETE, WORKTREE_PATH),
+        (Method::GET, PROJECT_SESSIONS_PATH),
+        (Method::GET, WORKTREE_SESSIONS_PATH),
+        (Method::GET, SESSION_PATH),
+        (Method::PATCH, SESSION_PATH),
+        (Method::POST, TAKE_OVER_PATH),
+        (Method::GET, TERMINALS_PATH),
+        (Method::POST, TERMINALS_PATH),
+        (Method::PUT, TERMINAL_PATH),
+        (Method::DELETE, TERMINAL_PATH),
+        (Method::POST, TERMINAL_TICKET_PATH),
+    ];
+
+    fn api_routes() -> impl Iterator<Item = (Method, String)> {
+        let hub = HUB_ROUTES.map(|(method, path)| (method, path.to_owned()));
+        let node = NODE_ROUTES.map(|(method, path)| (method, self_path(path)));
+        hub.into_iter().chain(node)
+    }
+
+    /// The two sockets, which take a ticket rather than `/api`'s credential.
+    fn socket_paths() -> [String; 2] {
+        [own_acp_path(), self_path(TERMINAL_CONNECT_PATH)]
+    }
+
+    /// The routes outside `/api`'s credential: the page, the login, and the
+    /// sockets.
+    fn open_routes() -> impl Iterator<Item = (Method, String)> {
+        [(Method::GET, PAGE_PATH), (Method::POST, LOGIN_PATH)]
+            .map(|(method, path)| (method, path.to_owned()))
+            .into_iter()
+            .chain(socket_paths().map(|path| (Method::GET, path)))
+    }
+
+    enum Credential {
+        Missing,
+        WrongBearer,
+        Secret,
+        LowercaseScheme,
+        TwoSpaces,
+        DeviceToken,
+        SecretInCookie,
+    }
+
+    enum Asker {
+        Nobody,
+        Browser,
+        CommandLine,
+    }
+
+    fn header(credential: &Credential, server: &TestServer) -> Option<(HeaderName, String)> {
+        let secret = server.server.secret().expose();
+        match credential {
+            Credential::Missing => None,
+            Credential::WrongBearer => {
+                Some((AUTHORIZATION, format!("{BEARER_SCHEME} {WRONG_TOKEN}")))
+            }
+            Credential::Secret => Some((AUTHORIZATION, format!("{BEARER_SCHEME} {secret}"))),
+            Credential::LowercaseScheme => {
+                Some((AUTHORIZATION, format!("{LOWERCASE_SCHEME} {secret}")))
+            }
+            Credential::TwoSpaces => Some((AUTHORIZATION, format!("{BEARER_SCHEME}  {secret}"))),
+            Credential::DeviceToken => Some((
+                AUTHORIZATION,
+                format!("{BEARER_SCHEME} {}", server.device_token()),
+            )),
+            Credential::SecretInCookie => Some((COOKIE, format!("{COOKIE_NAME}={secret}"))),
+        }
+    }
+
+    fn auth() -> (TempDir, Auth) {
+        let dir = TempDir::new().unwrap();
+        let devices = Devices::load(
+            &dir.path().join(SERVE_DIRECTORY),
+            CancellationToken::new(),
+            Timestamp::now(),
+        )
+        .unwrap();
+        (dir, Auth::new(Secret::generate().unwrap(), devices))
+    }
+
+    /// A browser signed in to `auth`, as the device it became.
+    fn signed_in(auth: &Auth, now: Instant) -> Principal {
+        let code = auth.mint_login_code(now).unwrap();
+        let token = auth.redeem(&code.0, LABEL.to_owned(), now).unwrap();
+        Principal::Device(
+            auth.devices()
+                .admit_saving_later(fingerprint(&token.0), Timestamp::now())
+                .unwrap(),
+        )
+    }
+
+    fn status_with(server: &TestServer, token: &str) -> StatusCode {
+        server
+            .send(Method::GET, INFO_PATH, |request| request.bearer_auth(token))
+            .status
+    }
+
+    #[test_case(Credential::Missing, Asker::Nobody ; "missing_token")]
+    #[test_case(Credential::WrongBearer, Asker::Nobody ; "wrong_token")]
+    #[test_case(Credential::Secret, Asker::CommandLine ; "server_secret")]
+    #[test_case(Credential::LowercaseScheme, Asker::CommandLine ; "lowercase_bearer_scheme")]
+    #[test_case(Credential::TwoSpaces, Asker::Nobody ; "more_than_one_space_after_the_scheme")]
+    #[test_case(Credential::DeviceToken, Asker::Browser ; "device_token")]
+    #[test_case(Credential::SecretInCookie, Asker::Nobody ; "cookie_is_never_a_credential")]
+    fn api_answers_by_who_asks(credential: Credential, asker: Asker) {
+        let server = TestServer::start();
+        let header = header(&credential, &server);
+        let search = self_path(&search_path(SEARCHED_WORD, None));
+        let held = self_path(HELD_PATH);
+        let projects = self_path(PROJECTS_PATH);
+
+        for (method, path, browsers_may) in [
+            (Method::GET, INFO_PATH, true),
+            (Method::GET, &search, true),
+            (Method::GET, &held, true),
+            (Method::GET, &projects, true),
+            (Method::GET, DEVICES_PATH, true),
+            (Method::POST, LOGIN_CODE_PATH, false),
+            (Method::POST, SHUTDOWN_PATH, false),
+        ] {
+            let reply = server.send(method, path, |request| match &header {
+                Some((name, value)) => request.header(name, value),
+                None => request,
+            });
+            match asker {
+                Asker::Nobody => {
+                    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{path}");
+                    assert_eq!(reply.body, UNAUTHORIZED);
+                }
+                Asker::Browser if !browsers_may => {
+                    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+                    assert_eq!(reply.body, CLI_ONLY);
+                }
+                Asker::Browser | Asker::CommandLine => {
+                    assert!(reply.status.is_success(), "{path}: {}", reply.status)
+                }
+            }
+        }
+    }
+
+    #[test_case(Credential::Missing ; "missing_token")]
+    #[test_case(Credential::WrongBearer ; "wrong_token")]
+    #[test_case(Credential::TwoSpaces ; "more_than_one_space_after_the_scheme")]
+    #[test_case(Credential::SecretInCookie ; "cookie_is_never_a_credential")]
+    fn every_api_route_refuses_whoever_cannot_prove_who_they_are(credential: Credential) {
+        let server = TestServer::start();
+        let header = header(&credential, &server);
+
+        for (method, path) in api_routes() {
+            let path = path.replace(ID_SEGMENT, ANY_ID);
+            let reply = server.send(method.clone(), &path, |request| match &header {
+                Some((name, value)) => request.header(name, value),
+                None => request,
+            });
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(reply.body, UNAUTHORIZED, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn login_code_signs_in_one_browser_once() {
+        let server = TestServer::start();
+        let code = server.login_code();
+
+        let first = server.redeem(&code);
+        let second = server.redeem(&code);
+
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        assert!(first.headers.get(SET_COOKIE).is_none());
+        assert_eq!(second.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(second.body, LOGIN_REFUSED);
+    }
+
+    #[test_case(Duration::ZERO, true ; "fresh")]
+    #[test_case(LOGIN_CODE_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
+    #[test_case(LOGIN_CODE_LIFETIME, false ; "expired")]
+    fn login_code_works_until_it_expires(age: Duration, admitted: bool) {
+        let minted = Instant::now();
+        let (_dir, auth) = auth();
+        let code = auth.mint_login_code(minted).unwrap();
+
+        assert_eq!(
+            auth.redeem(&code.0, LABEL.to_owned(), minted + age).is_ok(),
+            admitted
+        );
+    }
+
+    #[test_case(Duration::ZERO, true ; "fresh")]
+    #[test_case(TICKET_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
+    #[test_case(TICKET_LIFETIME, false ; "expired")]
+    fn ticket_works_until_it_expires(age: Duration, admitted: bool) {
+        let minted = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth.mint_ticket(Principal::Cli, minted).unwrap();
+
+        assert_eq!(
+            auth.redeem_ticket(&ticket.0, minted + age).is_some(),
+            admitted
+        );
+    }
+
+    #[test]
+    fn ticket_works_once() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth.mint_ticket(Principal::Cli, now).unwrap();
+
+        assert!(auth.redeem_ticket(&ticket.0, now).is_some());
+        assert!(auth.redeem_ticket(&ticket.0, now).is_none());
+    }
+
+    #[test_case(Duration::ZERO, true ; "fresh")]
+    #[test_case(TERMINAL_TICKET_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
+    #[test_case(TERMINAL_TICKET_LIFETIME, false ; "expired")]
+    fn terminal_ticket_works_until_it_expires(age: Duration, admitted: bool) {
+        let minted = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth
+            .mint_terminal_ticket(TERMINAL, Principal::Cli, minted)
+            .unwrap();
+
+        assert_eq!(
+            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, minted + age)
+                .is_some(),
+            admitted
+        );
+    }
+
+    #[test]
+    fn terminal_ticket_opens_its_own_terminal_once() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth
+            .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
+            .unwrap();
+
+        assert!(
+            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now)
+                .is_some()
+        );
+        assert!(
+            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn terminal_ticket_offered_for_another_terminal_is_spent() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth
+            .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
+            .unwrap();
+
+        assert!(
+            auth.redeem_terminal_ticket(&ticket.0, OTHER_TERMINAL, now)
+                .is_none()
+        );
+        assert!(
+            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn chat_and_terminal_tickets_never_stand_in_for_each_other() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let chat = auth.mint_ticket(Principal::Cli, now).unwrap();
+        let terminal = auth
+            .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
+            .unwrap();
+
+        assert!(
+            auth.redeem_terminal_ticket(&chat.0, TERMINAL, now)
+                .is_none()
+        );
+        assert!(auth.redeem_ticket(&terminal.0, now).is_none());
+    }
+
+    #[test]
+    fn login_code_is_never_a_ticket() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let code = auth.mint_login_code(now).unwrap();
+
+        assert!(auth.redeem_ticket(&code.0, now).is_none());
+    }
+
+    #[test]
+    fn wrong_codes_never_hold_up_a_real_one() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let code = auth.mint_login_code(now).unwrap();
+
+        for _ in 0..WRONG_CODE_FLOOD {
+            assert_eq!(
+                auth.redeem(WRONG_TOKEN, LABEL.to_owned(), now).err(),
+                Some(LoginRefusal::Unknown)
+            );
+        }
+
+        assert!(auth.redeem(&code.0, LABEL.to_owned(), now).is_ok());
+    }
+
+    #[test]
+    fn signed_out_device_closes_its_sockets_and_opens_no_more() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let device = signed_in(&auth, now);
+        let Principal::Device(id) = &device else {
+            unreachable!()
+        };
+        let chat = auth.mint_ticket(device.clone(), now).unwrap();
+        let terminal = auth
+            .mint_terminal_ticket(TERMINAL, device.clone(), now)
+            .unwrap();
+        let open = auth.redeem_ticket(&chat.0, now).unwrap();
+
+        auth.devices().sign_out(id).unwrap();
+
+        assert!(open.is_cancelled(), "{SOCKETS_LEFT_OPEN}");
+        assert!(
+            auth.redeem_terminal_ticket(&terminal.0, TERMINAL, now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn command_line_sockets_close_only_with_the_server() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth.mint_ticket(Principal::Cli, now).unwrap();
+        let open = auth.redeem_ticket(&ticket.0, now).unwrap();
+
+        auth.sign_out_all().unwrap();
+
+        assert!(!open.is_cancelled());
+    }
+
+    #[test]
+    fn signed_out_device_gets_401_at_once() {
+        let server = TestServer::start();
+        let leaving = server.device_token();
+        let staying = server.device_token();
+        let id = server.device_id(&leaving);
+
+        let reply = server.send(Method::DELETE, &format!("{DEVICES_PATH}/{id}"), |request| {
+            request.bearer_auth(&staying)
+        });
+
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert_eq!(status_with(&server, &leaving), StatusCode::UNAUTHORIZED);
+        assert_eq!(status_with(&server, &staying), StatusCode::OK);
+    }
+
+    #[test]
+    fn sign_out_all_signs_out_every_browser_but_not_the_command_line() {
+        let server = TestServer::start();
+        let tokens = [server.device_token(), server.device_token()];
+        let secret = server.server.secret().expose().to_owned();
+
+        let reply = server.send(Method::DELETE, DEVICES_PATH, |request| {
+            request.bearer_auth(&tokens[0])
+        });
+
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        for token in &tokens {
+            assert_eq!(status_with(&server, token), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(status_with(&server, &secret), StatusCode::OK);
+    }
+
+    #[test]
+    fn sign_out_all_spends_every_code_and_ticket() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let code = auth.mint_login_code(now).unwrap();
+        let chat = auth.mint_ticket(Principal::Cli, now).unwrap();
+        let terminal = auth
+            .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
+            .unwrap();
+        let playback = auth
+            .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, now)
+            .unwrap();
+
+        auth.sign_out_all().unwrap();
+
+        assert_eq!(
+            auth.redeem(&code.0, LABEL.to_owned(), now).err(),
+            Some(LoginRefusal::Unknown)
+        );
+        assert!(auth.redeem_ticket(&chat.0, now).is_none());
+        assert!(
+            auth.redeem_terminal_ticket(&terminal.0, TERMINAL, now)
+                .is_none()
+        );
+        assert!(
+            auth.admit_playback_ticket(&playback.0, SCOPE, now)
+                .is_none()
+        );
+    }
+
+    #[test_case(Duration::ZERO, true ; "fresh")]
+    #[test_case(PLAYBACK_TICKET_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
+    #[test_case(PLAYBACK_TICKET_LIFETIME, false ; "expired")]
+    fn playback_ticket_works_again_until_it_expires(age: Duration, admitted: bool) {
+        let minted = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth
+            .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, minted)
+            .unwrap();
+
+        for _ in 0..PLAYBACK_REQUESTS {
+            assert_eq!(
+                auth.admit_playback_ticket(&ticket.0, SCOPE, minted + age)
+                    .is_some(),
+                admitted
+            );
+        }
+    }
+
+    #[test_case(OTHER_SCOPE, false ; "another_resource")]
+    #[test_case(SCOPE, true ; "its_own_resource")]
+    fn playback_ticket_opens_only_its_own_resource(scope: &str, admitted: bool) {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth
+            .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, now)
+            .unwrap();
+
+        assert_eq!(
+            auth.admit_playback_ticket(&ticket.0, scope, now).is_some(),
+            admitted
+        );
+    }
+
+    #[test_case(true ; "its_device_signed_out")]
+    #[test_case(false ; "another_device_signed_out")]
+    fn playback_ticket_ends_with_its_device(own: bool) {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let holder = signed_in(&auth, now);
+        let other = signed_in(&auth, now);
+        let ticket = auth
+            .mint_playback_ticket(SCOPE.to_owned(), holder.clone(), now)
+            .unwrap();
+        let open = auth.admit_playback_ticket(&ticket.0, SCOPE, now).unwrap();
+        let leaving = if own { &holder } else { &other };
+        let Principal::Device(leaving) = leaving else {
+            unreachable!()
+        };
+
+        auth.devices().sign_out(leaving).unwrap();
+
+        assert_eq!(open.is_cancelled(), own);
+        assert_eq!(
+            auth.admit_playback_ticket(&ticket.0, SCOPE, now).is_none(),
+            own
+        );
+    }
+
+    #[test]
+    fn playback_and_frame_tickets_never_stand_in_for_each_other() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let playback = auth
+            .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, now)
+            .unwrap();
+        let frame = auth
+            .mint_workbench_ticket(SCOPE.to_owned(), Principal::Cli, now)
+            .unwrap();
+
+        assert!(
+            auth.redeem_workbench_ticket(&playback.0, SCOPE, now)
+                .is_none()
+        );
+        assert!(auth.admit_playback_ticket(&frame.0, SCOPE, now).is_none());
+    }
+
+    #[test]
+    fn link_minted_before_sign_out_all_signs_nobody_in() {
+        let server = TestServer::start();
+        let code = server.login_code();
+        let token = server.device_token();
+
+        let reply = server.send(Method::DELETE, DEVICES_PATH, |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        let login = server.redeem(&code);
+        assert_eq!(login.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(login.body, LOGIN_REFUSED);
+    }
+
+    #[test]
+    fn sign_in_not_saved_is_refused_with_why() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let code = auth.mint_login_code(now).unwrap();
+        auth.devices().probe.failing.store(true, Ordering::Relaxed);
+
+        assert_eq!(
+            auth.redeem(&code.0, LABEL.to_owned(), now).err(),
+            Some(LoginRefusal::NotSaved)
+        );
+    }
+
+    /// A sign-out the file holds neither way lasts only until a restart,
+    /// which the answer says, unlike one whose file the server removed.
+    #[test_case(false, false, SIGN_OUT_NOT_SAVED ; "one_with_the_list_removed")]
+    #[test_case(false, true, SIGN_OUT_UNTIL_RESTART ; "one_with_the_list_kept")]
+    #[test_case(true, true, SIGN_OUT_UNTIL_RESTART ; "every_with_the_list_kept")]
+    fn sign_out_not_saved_says_how_long_it_holds(every: bool, removal_fails: bool, said: &str) {
+        let server = TestServer::start();
+        let token = server.device_token();
+        let path = if every {
+            DEVICES_PATH.to_owned()
+        } else {
+            format!("{DEVICES_PATH}/{}", server.device_id(&token))
+        };
+        let probe = &server.server.auth.devices().probe;
+        probe.failing.store(true, Ordering::Relaxed);
+        probe
+            .removal_failing
+            .store(removal_fails, Ordering::Relaxed);
+
+        let reply = server.send(Method::DELETE, &path, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        let status = if removal_fails {
+            StatusCode::INSUFFICIENT_STORAGE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        assert_eq!((reply.status, reply.body.as_str()), (status, said));
+        assert_eq!(status_with(&server, &token), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn restart_keeps_the_browser_signed_in() {
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        let restarted = server.restart();
+
+        assert_eq!(status_with(&restarted, &token), StatusCode::OK);
+    }
+
+    #[test]
+    fn every_change_and_socket_from_another_origin_is_refused() {
+        let server = TestServer::start();
+        let token = server.device_token();
+        let changes = api_routes()
+            .chain(open_routes())
+            .filter(|(method, _)| *method != Method::GET)
+            .map(|(method, path)| (method, path, false));
+        let sockets = socket_paths().map(|path| (Method::GET, path, true));
+
+        for (method, path, upgrades) in changes.chain(sockets) {
+            let path = path.replace(ID_SEGMENT, ANY_ID);
+            let reply = server.send(method.clone(), &path, |request| {
+                let request = request.bearer_auth(&token).header(ORIGIN, FOREIGN_PAGE);
+                if upgrades {
+                    request
+                        .header(CONNECTION, UPGRADE_TOKEN)
+                        .header(UPGRADE, WEBSOCKET)
+                } else {
+                    request
+                }
+            });
+
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {path}");
+            assert_eq!(reply.body, FOREIGN_ORIGIN, "{method} {path}");
+        }
+        assert_eq!(status_with(&server, &token), StatusCode::OK);
+    }
+
+    #[test]
+    fn every_route_refuses_a_host_it_does_not_know() {
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        for (method, path) in api_routes().chain(open_routes()) {
+            let path = path.replace(ID_SEGMENT, ANY_ID);
+            let reply = server.send(method.clone(), &path, |request| {
+                request.bearer_auth(&token).header(HOST, FOREIGN_NAME)
+            });
+
+            assert_eq!(
+                reply.status,
+                StatusCode::MISDIRECTED_REQUEST,
+                "{method} {path}"
+            );
+            assert_eq!(reply.body, UNKNOWN_HOST, "{method} {path}");
+        }
+        assert_eq!(status_with(&server, &token), StatusCode::OK);
+    }
+
+    #[test]
+    fn login_from_another_origin_is_refused() {
+        let server = TestServer::start();
+        let code = server.login_code();
+
+        let refused = server.send(Method::POST, LOGIN_PATH, |request| {
+            request
+                .header(ORIGIN, FOREIGN_PAGE)
+                .json(&serde_json::json!({ LOGIN_CODE_FIELD: code }))
+        });
+
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(server.redeem(&code).status, StatusCode::OK);
+    }
+
+    #[test]
+    fn listed_origin_may_change_things() {
+        let server = TestServer::start_with_access(Access {
+            allowed_origins: vec![ALLOWED_PAGE.to_owned()],
+            ..Access::default()
+        });
+        let token = server.device_token();
+
+        let reply = server.send(Method::DELETE, DEVICES_PATH, |request| {
+            request.bearer_auth(&token).header(ORIGIN, ALLOWED_PAGE)
+        });
+
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    }
+
+    #[test]
+    fn read_from_another_origin_is_answered() {
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        let reply = server.send(Method::GET, INFO_PATH, |request| {
+            request.bearer_auth(&token).header(ORIGIN, FOREIGN_PAGE)
+        });
+
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+
+    #[test_case(Credential::Secret, true ; "command_line_with_the_secret")]
+    #[test_case(Credential::DeviceToken, false ; "browser_token")]
+    #[test_case(Credential::Missing, false ; "nothing")]
+    fn change_without_an_origin_needs_the_secret(credential: Credential, answered: bool) {
+        let server = TestServer::start();
+        let header = header(&credential, &server);
+
+        let reply =
+            server.send_without_origin(Method::POST, LOGIN_CODE_PATH, |request| match &header {
+                Some((name, value)) => request.header(name, value),
+                None => request,
+            });
+
+        if answered {
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        } else {
+            assert_eq!(reply.status, StatusCode::FORBIDDEN);
+            assert_eq!(reply.body, FOREIGN_ORIGIN);
+        }
+    }
+
+    #[test_case("127.0.0.1:22837", true ; "ipv4_loopback")]
+    #[test_case("127.9.9.9", true ; "loopback_range_without_port")]
+    #[test_case("[::1]:8080", true ; "ipv6_loopback_on_a_forwarded_port")]
+    #[test_case("LocalHost:22837", true ; "localhost_in_any_case")]
+    #[test_case("evil.example", false ; "other_name")]
+    #[test_case("127.0.0.1.evil.example", false ; "name_that_starts_like_loopback")]
+    #[test_case("localhost.evil.example:22837", false ; "name_that_starts_like_localhost")]
+    #[test_case("localhost.:22837", false ; "fully_qualified_localhost")]
+    #[test_case("10.0.0.1:22837", false ; "other_address")]
+    #[test_case("[::ffff:127.0.0.1]:22837", false ; "ipv4_mapped_loopback")]
+    #[test_case("user@localhost:22837", false ; "user_info")]
+    #[test_case("localhost:http", false ; "port_that_is_not_a_number")]
+    #[test_case("localhost:+80", false ; "port_with_a_sign")]
+    #[test_case("localhost:", false ; "empty_port")]
+    #[test_case("localhost:65536", false ; "port_out_of_range")]
+    #[test_case("[::1].evil.example", false ; "name_after_a_bracketed_address")]
+    #[test_case("[::1", false ; "unclosed_bracket")]
+    #[test_case("[127.0.0.1]:22837", false ; "bracketed_ipv4_address")]
+    fn loopback_server_answers_only_loopback_hosts(host: &str, answered: bool) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, PAGE_PATH, |request| request.header(HOST, host));
+
+        if answered {
+            assert_eq!(reply.status, StatusCode::OK);
+        } else {
+            assert_eq!(reply.status, StatusCode::MISDIRECTED_REQUEST);
+            assert_eq!(reply.body, UNKNOWN_HOST);
+        }
+    }
+
+    #[test_case("10.0.58.22:22837", true ; "bound_address")]
+    #[test_case("10.0.58.22", true ; "bound_address_without_port")]
+    #[test_case("caudra.tail0.ts.net", true ; "listed_name")]
+    #[test_case("CAUDRA.tail0.ts.net:443", true ; "listed_name_in_any_case")]
+    #[test_case("127.0.0.1:22837", true ; "loopback_still")]
+    #[test_case("10.0.58.23:22837", false ; "another_address_on_the_network")]
+    #[test_case("caudra.tail0.ts.net.evil.example", false ; "name_that_starts_like_a_listed_one")]
+    #[test_case("evil.example", false ; "other_name")]
+    fn server_on_the_network_answers_its_address_and_listed_names(host: &str, answered: bool) {
+        let hosts = Hosts::new(
+            vec![LAN_ADDRESS.parse().unwrap()],
+            &[Host::parse(ALLOWED_NAME).unwrap()],
+        );
+
+        assert_eq!(hosts.admits(host), answered);
+    }
+
+    #[test]
+    fn listed_address_is_answered() {
+        let hosts = Hosts::new(Vec::new(), &[Host::parse(OTHER_LAN_ADDRESS).unwrap()]);
+
+        assert!(hosts.admits(&format!("{OTHER_LAN_ADDRESS}:22837")));
+    }
+
+    #[test]
+    fn every_address_bind_answers_each_interface_address_of_its_family() {
+        let interfaces = if_addrs::get_if_addrs().unwrap();
+        let hosts = Hosts::new(
+            reachable_addresses(Ipv4Addr::UNSPECIFIED.into(), false),
+            &[],
+        );
+
+        for interface in &interfaces {
+            let host = match interface.ip() {
+                IpAddr::V4(ip) => format!("{ip}:22837"),
+                IpAddr::V6(ip) => format!("[{ip}]:22837"),
+            };
+            let answered = interface.is_loopback() || interface.ip().is_ipv4();
+            assert_eq!(hosts.admits(&host), answered, "{host}");
+        }
+    }
+
+    #[test_case(LAN_ADDRESS, "0.0.0.0", false, true ; "ipv4_for_the_ipv4_wildcard")]
+    #[test_case(IPV4_LINK_LOCAL, "0.0.0.0", false, true ; "ipv4_link_local")]
+    #[test_case("127.0.0.1", "0.0.0.0", false, false ; "ipv4_loopback")]
+    #[test_case(GLOBAL_IPV6, "0.0.0.0", false, false ; "ipv6_for_the_ipv4_wildcard")]
+    #[test_case(GLOBAL_IPV6, "::", false, true ; "ipv6_for_the_ipv6_wildcard")]
+    #[test_case(IPV6_LINK_LOCAL, "::", true, false ; "ipv6_link_local")]
+    #[test_case("::1", "::", true, false ; "ipv6_loopback")]
+    #[test_case(LAN_ADDRESS, "::", true, true ; "ipv4_for_a_dual_stack_ipv6_wildcard")]
+    #[test_case(LAN_ADDRESS, "::", false, false ; "ipv4_for_an_ipv6_only_wildcard")]
+    fn wildcard_bind_is_reached_at_addresses_of_the_families_it_takes(
+        ip: &str,
+        bound: &str,
+        dual_stack: bool,
+        reached: bool,
+    ) {
+        assert_eq!(
+            reaches_wildcard(ip.parse().unwrap(), bound.parse().unwrap(), dual_stack),
+            reached
+        );
+    }
+
+    #[test_case(Ipv4Addr::LOCALHOST.into(), &[] ; "loopback")]
+    #[test_case(Ipv6Addr::LOCALHOST.into(), &[] ; "ipv6_loopback")]
+    #[test_case(LAN_ADDRESS.parse().unwrap(), &[LAN_ADDRESS] ; "one_address")]
+    fn other_devices_reach_a_specific_bind_at_its_address(bound: IpAddr, reached: &[&str]) {
+        let reached: Vec<IpAddr> = reached.iter().map(|ip| ip.parse().unwrap()).collect();
+
+        assert_eq!(reachable_addresses(bound, false), reached);
+    }
+
+    #[test_case(Ipv4Addr::UNSPECIFIED.into() ; "ipv4")]
+    #[test_case(Ipv6Addr::UNSPECIFIED.into() ; "ipv6")]
+    fn every_address_bind_is_never_reached_at_loopback(bound: IpAddr) {
+        let reached = reachable_addresses(bound, false);
+
+        assert!(
+            reached
+                .iter()
+                .all(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        );
+        if bound.is_ipv4() {
+            assert!(reached.iter().all(IpAddr::is_ipv4));
+        }
+    }
+
+    #[test_case(&["localhost", "localhost"] ; "loopback_twice")]
+    #[test_case(&["127.0.0.1", "evil.example"] ; "loopback_then_another_host")]
+    fn request_with_more_than_one_host_is_misdirected(hosts: &[&str]) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, PAGE_PATH, |request| {
+            hosts
+                .iter()
+                .fold(request, |request, host| request.header(HOST, *host))
+        });
+
+        assert_eq!(reply.status, StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(reply.body, UNKNOWN_HOST);
+    }
+
+    #[test_case("" ; "empty")]
+    #[test_case("AAAA" ; "too_short")]
+    #[test_case("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ; "too_long")]
+    #[test_case("+/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ; "other_alphabet")]
+    #[test_case("\u{1b}[2JAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ; "escape_sequence")]
+    fn secret_is_only_what_a_server_writes(text: &str) {
+        assert_eq!(Secret::try_from(text.to_owned()).err(), Some(NOT_A_SECRET));
+    }
+}

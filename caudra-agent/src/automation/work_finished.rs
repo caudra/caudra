@@ -383,15 +383,15 @@ mod tests {
     const PEER_HISTORY: &str = "history";
     const DIRECTORY_MODE: u32 = 0o700;
     const EVERY_STATE: &str =
-        r#"#{ kind: "work_finished", states: ["completed", "failed", "cancelled", "paused"] }"#;
-    const DEFAULT_STATES: &str = r#"#{ kind: "work_finished" }"#;
-    const COOLDOWN: &str = r#"limits: #{ cooldown: "10m" }"#;
+        r#"{ kind: "work_finished", states: ["completed", "failed", "cancelled", "paused"] }"#;
+    const DEFAULT_STATES: &str = r#"{ kind: "work_finished" }"#;
+    const COOLDOWN: &str = r#"limits: { cooldown: "10m" }"#;
     const COOLDOWN_DELAY: Duration = Duration::from_secs(10 * 60);
     /// Journals an action, so storage never folds a firing into the next as a quiet repeat and
     /// each one the runtime queued shows.
-    const LOG_BODY: &str = r#"log("work finished");"#;
+    const LOG_BODY: &str = r#"await log("work finished");"#;
     /// Acts under the automation's limits.
-    const NOTIFY_BODY: &str = r#"notify("work finished");"#;
+    const NOTIFY_BODY: &str = r#"await notify("work finished");"#;
     const EARLY: Duration = Duration::from_secs(1);
     /// Publications past the room of [`WATCHER`]'s queue.
     const OVERFLOW: usize = 2;
@@ -689,7 +689,7 @@ mod tests {
     /// [`WATCHER`] armed on every state, watched without a runtime.
     fn watching(group: &Group) -> (Queue, Arc<dyn Messaging>, flume::Receiver<MessagingCall>) {
         let source = format!(
-            "let meta = #{{ name: \"{WATCHER}\", description: \"{DESCRIPTION}\", triggers: [{EVERY_STATE}] }};"
+            "export const meta = {{ name: \"{WATCHER}\", description: \"{DESCRIPTION}\", triggers: [{EVERY_STATE}] }};"
         );
         let entry = Arc::new(CatalogEntry {
             meta: parse_meta(&source).unwrap(),

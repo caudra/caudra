@@ -1,0 +1,754 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use agent_client_protocol_schema::v1::{InitializeRequest, SessionId};
+use caudra_agent::card::{CardPolicy, Tense};
+use caudra_agent::code::output::CodeProgressEvent;
+use caudra_agent::decisions::{
+    DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision,
+};
+use caudra_agent::tools::{ToolEffect, ToolRegistry};
+use caudra_agent::types::AutopilotEvent;
+use caudra_agent::{
+    AgentEvent, AgentInput, AgentMode, BatchProgressEvent, GuidanceOrigin, History, ImageMediaType,
+    ImageSource, QueueItemId, StoredSession, ToolOutput,
+};
+use caudra_config::UiConfig;
+use caudra_config::decisions::FeatureMode;
+use caudra_providers::{Billing, ContentBlock, Message, Role, TokenUsage};
+use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
+use caudra_storage::media::{MediaHash, MediaStore};
+use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
+use caudra_storage::usage_ledger::LedgerPurpose;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use test_case::test_case;
+
+use super::{
+    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, bounded, handle, page, preview,
+    stored_output,
+};
+use crate::asks::ClientProfile;
+use crate::outbound::{ConnectionId, Frame, Outbound};
+use crate::test_support::{Wire, transports};
+use crate::{restore, translate};
+
+const CALL: &str = "structured-call";
+const MODEL: &str = "openai/gpt-5";
+const CWD: &str = "/project";
+const BODY: &str = "hello\n";
+const UNICODE: &str = "λ";
+const BLESS: &str = "CAUDRA_ACP_BLESS";
+const WORKFLOW_RUN: &str = "workflow-run";
+const WORKFLOW_MESSAGE: &str = "review finished";
+const GOAL: &str = "finish the review";
+const EVENT_RUN: u64 = 7;
+
+pub(crate) fn outputs() -> Vec<ToolOutput> {
+    let samples = vec![
+        json!({"Plain": {"text": BODY}}),
+        json!({"Markdown": {"text": "# Result\nDone"}}),
+        json!({"ReadCode": {"path": "src/main.rs", "start_line": 1, "lines": ["fn main() {}"], "total_lines": 1}}),
+        json!({"ReadDir": {"text": "src/"}}),
+        json!({"Diff": {"path": "src/main.rs", "before": "old\n", "after": "new\n", "summary": "1 replacement"}}),
+        json!({"TodoList": [{"content": "Verify the output", "status": "in_progress", "priority": "high"}]}),
+        json!({"Answers": [{"header": "Branch", "labels": ["main"]}]}),
+        json!({"WriteCode": {"path": "new.rs", "byte_count": 13, "lines": ["fn main() {}"]}}),
+        json!({"Patch": {"files": [{"path": "src/main.rs", "patch": "@@ -1 +1 @@\n-old\n+new\n", "additions": 1, "deletions": 1, "truncated": false}]}}),
+        json!({"GrepResult": {"entries": [], "capped": {"files_scanned": 10, "files_listed": 3}}}),
+        json!({"Index": {"kind": "directory", "path": CWD, "relative_path": ".", "entries": [], "total_count": 0, "truncated": false, "listing": "empty"}}),
+        json!({"Memory": {"kind": "lines", "heading": "Project memory", "lines": [{"id": 1, "count": 1, "text": "Use the shared policy", "pending": false}]}}),
+        json!({"Skill": {"location": "builtin:test", "body": "Read the result."}}),
+        json!({"SourceCodeGraph": {"headline": "Callers", "rows": [], "footer": "No callers"}}),
+        json!({"Shell": {
+            "model_text": BODY, "relative_workdir": ".", "timeout_ms": 1000, "duration_ms": 12,
+            "exit_code": 0, "signal": null, "timed_out": false, "output_limit_exceeded": false,
+            "final_sequence": 1, "stdout_utf8_bytes": 6, "stderr_utf8_bytes": 0,
+            "stdout": BODY, "stderr": "", "stdout_capture_truncated": false, "stderr_capture_truncated": false,
+            "stdout_preview_truncated": false, "stderr_preview_truncated": false,
+            "stdout_redraws_collapsed": 0, "stderr_redraws_collapsed": 0, "filter": null
+        }}),
+        json!({"Environment": {"headline": "Local host", "summary": "Linux", "facts": [{"label": "OS", "value": "Linux"}], "commands": [{"id": "git", "available": true, "version": "2"}]}}),
+        json!({"Batch": {"entries": [{"tool": "file_read", "summary": "src/main.rs", "status": "Success", "effect": "read_only", "output": {"Plain": {"text": BODY}}}], "text": BODY}}),
+        json!({"Instructions": {"blocks": [{"path": "AGENTS.md", "content": "Run tests."}]}}),
+        json!({"SavedImage": {"path": "/project/image.png", "text": "Generated image"}}),
+        json!({"HtmlRender": {"media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5}, "title": "Preview", "bytes": 5}}),
+        json!({"WorkflowRun": {"run_id": "run-1", "display_name": "Check", "workflow_name": "check", "status": "completed", "agent_budget": 2, "created_at": 1, "updated_at": 2}}),
+        json!({"Tasks": []}),
+        json!({"Peers": {"kind": "sessions", "sessions": []}}),
+        json!({"Mcp": {"blocks": [{"kind": "text", "text": BODY}, {"kind": "structured", "value": {"answer": 42}}]}}),
+        json!({"Code": {"code": "6 * 7", "result": "42", "outcome": {"status": "completed"}}}),
+    ];
+    let mut outputs: Vec<ToolOutput> = samples
+        .into_iter()
+        .map(|sample| {
+            serde_json::from_value(sample.clone())
+                .unwrap_or_else(|error| panic!("{sample}: {error}"))
+        })
+        .collect();
+    outputs.push(ToolOutput::Image {
+        source: ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")),
+        text: "Image".into(),
+    });
+    outputs
+}
+
+pub(crate) fn variant(output: &ToolOutput) -> &'static str {
+    match output {
+        ToolOutput::Plain(_) => "Plain",
+        ToolOutput::Markdown(_) => "Markdown",
+        ToolOutput::ReadCode { .. } => "ReadCode",
+        ToolOutput::ReadDir(_) => "ReadDir",
+        ToolOutput::Diff { .. } => "Diff",
+        ToolOutput::TodoList(_) => "TodoList",
+        ToolOutput::Answers(_) => "Answers",
+        ToolOutput::WriteCode { .. } => "WriteCode",
+        ToolOutput::Patch { .. } => "Patch",
+        ToolOutput::GrepResult { .. } => "GrepResult",
+        ToolOutput::Index(_) => "Index",
+        ToolOutput::Memory(_) => "Memory",
+        ToolOutput::Skill(_) => "Skill",
+        ToolOutput::SourceCodeGraph { .. } => "SourceCodeGraph",
+        ToolOutput::Shell(_) => "Shell",
+        ToolOutput::Environment { .. } => "Environment",
+        ToolOutput::Batch { .. } => "Batch",
+        ToolOutput::Instructions { .. } => "Instructions",
+        ToolOutput::Image { .. } => "Image",
+        ToolOutput::SavedImage { .. } => "SavedImage",
+        ToolOutput::HtmlRender { .. } => "HtmlRender",
+        ToolOutput::WorkflowRun(_) => "WorkflowRun",
+        ToolOutput::Tasks(_) => "Tasks",
+        ToolOutput::Peers(_) => "Peers",
+        ToolOutput::Mcp(_) => "Mcp",
+        ToolOutput::Code(_) => "Code",
+    }
+}
+
+fn golden(wire: Wire, name: &str, value: Value) {
+    let value = wire.value(value);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../caudra-serve/web/src/chat/fixtures/structured")
+        .join(format!("{name}.json"));
+    let expected = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+    if std::env::var(BLESS).as_deref() == Ok("1") {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &expected).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        expected,
+        "{}",
+        path.display()
+    );
+}
+
+#[test_case((); "all_output_variants")]
+fn structured_output_contract(_: ()) {
+    transports(|wire| {
+        let mut variants = HashSet::new();
+        for output in outputs() {
+            let name = variant(&output);
+            assert!(variants.insert(name));
+            golden(wire, name, json!({"output": output}));
+        }
+    });
+}
+
+#[test_case((); "every_preview_field")]
+fn structured_preview_contract(_: ()) {
+    transports(|wire| {
+        for field in [
+            "preview",
+            "size",
+            "body",
+            "roster",
+            "todos",
+            "patch",
+            "delegations",
+            "complete",
+        ] {
+            let event = AgentEvent::ToolInputDelta {
+                id: CALL.into(),
+                name: "file_write".into(),
+                delta: "never exposed".into(),
+                preview: (field == "preview").then(|| "new.rs".into()),
+                size: (field == "size").then(|| "1 line".into()),
+                body: (field == "body").then(|| BODY.into()),
+                roster: (field == "roster").then(|| {
+                    outputs()
+                        .into_iter()
+                        .find_map(|output| match output {
+                            ToolOutput::Batch { entries, .. } => Some(entries),
+                            _ => None,
+                        })
+                        .unwrap()
+                }),
+                todos: (field == "todos").then(|| {
+                    outputs()
+                        .into_iter()
+                        .find_map(|output| match output {
+                            ToolOutput::TodoList(items) => Some(items),
+                            _ => None,
+                        })
+                        .unwrap()
+                }),
+                patch: (field == "patch").then(|| {
+                    outputs()
+                        .into_iter()
+                        .find_map(|output| match output {
+                            ToolOutput::Patch { files } => Some(files),
+                            _ => None,
+                        })
+                        .unwrap()
+                }),
+                delegations: if field == "delegations" {
+                    vec![caudra_agent::Delegation {
+                        parent_tool_use_id: CALL.into(),
+                        name: Some("Review".into()),
+                        prompt: Some("Read the diff.".into()),
+                        task_id: None,
+                    }]
+                } else {
+                    vec![]
+                },
+                complete: field == "complete",
+            };
+            golden(
+                wire,
+                &format!("preview-{field}"),
+                json!({"preview": preview(&event).unwrap()}),
+            );
+        }
+    });
+}
+
+#[test_case((); "event_contract_and_connection_gate")]
+fn structured_events_contract(_: ()) {
+    transports(|wire| {
+        let pending = PendingDecision {
+            feature: DecisionFeature::ShellEffect,
+            anchor: NoteAnchor::Tool(CALL.into()),
+            cause: None,
+            details: Vec::new(),
+            phase: None,
+        };
+        let events = vec![
+        AgentEvent::ToolOutput { id: CALL.into(), content: BODY.into() },
+        AgentEvent::ToolAnnotation { id: CALL.into(), annotation: "about 2s".into() },
+        AgentEvent::Decision(Box::new(DecisionNote::new(DecisionFeature::ShellEffect, FeatureMode::Enforce, NoteOutcome::Acted, "Read-only command", Vec::new(), NoteAnchor::Tool(CALL.into())))),
+        AgentEvent::DecisionPending(Box::new(pending.clone())),
+        AgentEvent::DecisionSettled(Box::new(pending)),
+        AgentEvent::ModelUsage { usage: TokenUsage::default(), cost: Some(0.01), billing: Billing::Api, provider: "openai".into(), model: MODEL.into(), purpose: LedgerPurpose::Title, account: None },
+        AgentEvent::Compacting,
+        AgentEvent::CompactionDone { rewrite_generation: 1 },
+        AgentEvent::QueueBatchConsumed { items: Vec::new() },
+        AgentEvent::QueueDrained,
+        AgentEvent::BatchProgress(Box::new(BatchProgressEvent { id: CALL.into(), index: 0, entry: serde_json::from_value(json!({"tool": "file_read", "summary": "main.rs", "effect": "read_only", "status": "Running"})).unwrap() })),
+        AgentEvent::CodeProgress(Box::new(CodeProgressEvent { id: CALL.into(), index: 0, call: serde_json::from_value(json!({"server": "files", "tool": "read", "input": {}, "status": "running"})).unwrap() })),
+    ];
+        let (plain, plain_frames) = Outbound::channel();
+        let (rich, rich_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, INLINE_BYTES * 4);
+        rich.structured(true);
+        let audience = plain.session();
+        audience.join(&rich);
+        let mut stream = super::Stream::new(Path::new(CWD));
+        let session = SessionId::new("session-1");
+        let registry = ToolRegistry::new();
+        for event in &events {
+            stream.observe(event, &registry, &audience, &session, Some(1));
+        }
+        assert!(plain_frames.try_iter().next().is_none());
+        let fixtures: Vec<_> = rich_frames
+            .queue
+            .try_iter()
+            .map(|frame| {
+                let mut params = frame.message()["params"].clone();
+                params["eventId"] = json!(CALL);
+                params
+            })
+            .collect();
+        assert_eq!(fixtures.len(), events.len());
+        golden(wire, "events", json!(fixtures));
+    });
+}
+
+pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
+    let workflow = json!({
+        "kind": "log", "run_id": WORKFLOW_RUN, "revision": 2,
+        "at": 1, "message": WORKFLOW_MESSAGE,
+    });
+    vec![
+        (
+            AgentEvent::ToolPending {
+                id: CALL.into(),
+                name: "file_read".into(),
+            },
+            json!({"type": "tool_pending", "id": CALL, "name": "file_read"}),
+        ),
+        (
+            AgentEvent::Workflow(Box::new(serde_json::from_value(workflow).unwrap())),
+            json!({"type": "workflow", "kind": "log", "run_id": WORKFLOW_RUN,
+                "revision": 2, "at": 1, "message": WORKFLOW_MESSAGE}),
+        ),
+        (
+            AgentEvent::Autopilot(AutopilotEvent::Engaged {
+                engagement: 1,
+                goal: Some(GOAL.into()),
+            }),
+            json!({"type": "autopilot", "event": "engaged", "engagement": 1, "goal": GOAL}),
+        ),
+        (
+            AgentEvent::GoalEvaluating { evaluation: 2 },
+            json!({"type": "goal_evaluating", "evaluation": 2}),
+        ),
+        (
+            AgentEvent::GoalDeferred {
+                active_background_tasks: 1,
+            },
+            json!({"type": "goal_deferred", "active_background_tasks": 1}),
+        ),
+        (
+            AgentEvent::GoalWaiting {
+                evaluations: 2,
+                attempt: 1,
+                limit: 3,
+                delay_ms: 1000,
+            },
+            json!({"type": "goal_waiting", "evaluations": 2, "attempt": 1,
+                "limit": 3, "delay_ms": 1000}),
+        ),
+        (
+            AgentEvent::SettingsChanged {
+                model: MODEL.into(),
+                thinking: None,
+            },
+            json!({"type": "settings_changed", "model": MODEL}),
+        ),
+        (AgentEvent::MemoryChanged, json!({"type": "memory_changed"})),
+        (
+            AgentEvent::Injected {
+                text: BODY.into(),
+                task_event: None,
+                peer_event: None,
+                automation_event: None,
+                autopilot_event: None,
+            },
+            json!({"type": "injected", "text": BODY}),
+        ),
+        (
+            AgentEvent::PromptProgress {
+                processed: 1,
+                total: 2,
+                cache: 0,
+            },
+            json!({"type": "prompt_progress", "processed": 1, "total": 2, "cache": 0}),
+        ),
+        (AgentEvent::AuthRestored, json!({"type": "auth_restored"})),
+    ]
+}
+
+#[test_case((); "runtime_events_reach_each_opted_in_connection")]
+fn runtime_events_contract(_: ()) {
+    transports(|wire| {
+        let (plain, plain_frames) = Outbound::channel();
+        let (first, first_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        let (second, second_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        first.structured(true);
+        second.structured(true);
+        let audience = plain.session();
+        audience.join(&first);
+        audience.join(&second);
+        let session = SessionId::new(WORKFLOW_RUN);
+        let mut stream = super::Stream::new(Path::new(CWD));
+        let registry = ToolRegistry::new();
+        for (event, expected) in runtime_events() {
+            stream.observe(&event, &registry, &audience, &session, Some(EVENT_RUN));
+            let first = wire.value(first_frames.queue.try_recv().unwrap().message());
+            let second = wire.value(second_frames.queue.try_recv().unwrap().message());
+            assert_eq!(first, second);
+            assert_eq!(first["method"], super::EVENT_METHOD);
+            assert_eq!(first["params"]["sessionId"], session.0.as_ref());
+            assert_eq!(first["params"]["runId"], EVENT_RUN);
+            assert_eq!(first["params"]["event"], expected);
+        }
+        assert!(plain_frames.is_empty());
+        assert!(first_frames.queue.is_empty());
+        assert!(second_frames.queue.is_empty());
+    });
+}
+
+#[test_case((); "workflow_log_uses_bounded_output_pages")]
+fn oversized_runtime_event_is_readable(_: ()) {
+    transports(|wire| {
+        let message = UNICODE.repeat(INLINE_BYTES);
+        let event = AgentEvent::Workflow(Box::new(
+            serde_json::from_value(json!({
+                "kind": "log", "run_id": WORKFLOW_RUN, "revision": 2, "at": 1, "message": message,
+            }))
+            .unwrap(),
+        ));
+        let (outbound, frames) = Outbound::channel();
+        outbound.structured(true);
+        let session = SessionId::new(WORKFLOW_RUN);
+        let mut stream = super::Stream::new(Path::new(CWD));
+        stream.observe(&event, &ToolRegistry::new(), &outbound, &session, None);
+        let frame = wire.value(frames.try_recv().unwrap().message());
+        let params = &frame["params"];
+        assert_eq!(params["event"]["deferred"], true);
+        let request = OutputRequest {
+            session_id: session,
+            tool_call_id: params["eventId"].as_str().unwrap().into(),
+            handle: params["event"]["handle"].as_str().unwrap().into(),
+            offset: 0,
+            limit: PAGE_BYTES,
+        };
+        let stored = outbound.output(&request).unwrap();
+        let value: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(value["type"], "workflow");
+        assert_eq!(value["message"], message);
+        assert!(page(&stored, &request).unwrap().next_offset.is_some());
+    });
+}
+
+#[test_case("file_read", ToolEffect::ReadOnly, false; "read")]
+#[test_case("file_write", ToolEffect::Mutating, false; "write")]
+#[test_case("shell", ToolEffect::Mutating, true; "shell")]
+#[test_case("code", ToolEffect::Isolated, true; "code")]
+#[test_case("task", ToolEffect::Mutating, true; "task")]
+#[test_case("memory", ToolEffect::ReadOnly, false; "memory_read")]
+#[test_case("view_image", ToolEffect::ReadOnly, false; "image")]
+fn structured_card_contract(tool: &str, effect: ToolEffect, drafting: bool) {
+    transports(|wire| {
+        let policy = CardPolicy::from(&UiConfig::default());
+        golden(
+            wire,
+            &format!("card-{tool}"),
+            json!({"card": policy.hints(tool, effect, "README.md", Tense::Present, drafting)}),
+        );
+    });
+}
+
+#[test_case(json!(1), true; "opts_in")]
+#[test_case(json!(true), false; "bool_is_not_version")]
+#[test_case(json!(2), false; "unknown_version")]
+#[test_case(Value::Null, false; "default_is_plain")]
+fn capability_is_versioned(value: Value, enabled: bool) {
+    transports(|wire| {
+        let request: InitializeRequest = serde_json::from_value(wire.value(
+            json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {CAPABILITY: value}}}),
+        ))
+        .unwrap();
+        assert_eq!(ClientProfile::from_initialize(&request).structured, enabled);
+    });
+}
+
+#[test_case((); "deferred_utf8_pages")]
+fn oversized_output_is_reassembled_without_loss(_: ()) {
+    transports(|wire| {
+        let output = ToolOutput::Plain(UNICODE.repeat(INLINE_BYTES).into());
+        let (stub, text) = bounded(&output).unwrap();
+        let text = text.unwrap();
+        golden(wire, "deferred", json!({"output": stub}));
+        let mut request = OutputRequest {
+            session_id: SessionId::new("s"),
+            tool_call_id: CALL.into(),
+            handle: handle(&text),
+            offset: 0,
+            limit: PAGE_BYTES - 1,
+        };
+        let mut restored = String::new();
+        loop {
+            let part = wire.value(serde_json::to_value(page(&text, &request).unwrap()).unwrap());
+            let text = part["text"].as_str().unwrap();
+            assert!(text.len() <= request.limit);
+            restored.push_str(text);
+            match part["nextOffset"].as_u64().map(|offset| offset as usize) {
+                Some(next) => request.offset = next,
+                None => break,
+            }
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored).unwrap(),
+            serde_json::to_value(output).unwrap()
+        );
+    });
+}
+
+#[test_case(0, 0; "zero_limit")]
+#[test_case(0, PAGE_BYTES + 1; "large_limit")]
+#[test_case(1, 4; "mid_character")]
+#[test_case(100, 4; "past_end")]
+fn invalid_pages_are_refused(offset: usize, limit: usize) {
+    transports(|wire| {
+        let request = serde_json::from_value(wire.value(json!({
+        "sessionId": "s", "toolCallId": CALL, "handle": handle(UNICODE), "offset": offset, "limit": limit,
+    }))).unwrap();
+        assert!(page(UNICODE, &request).is_err());
+    });
+}
+
+#[test_case(false; "live")]
+#[test_case(true; "replay")]
+fn shared_sessions_project_for_each_connection(replay: bool) {
+    transports(|wire| {
+        let (plain, plain_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, INLINE_BYTES * 4);
+        let (rich, rich_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, INLINE_BYTES * 4);
+        rich.structured(true);
+        let sid = SessionId::new("shared-session");
+        let registry = ToolRegistry::new();
+        let original = translate::tool_preview(&registry, CALL, "shell", BODY.into(), true);
+        let mut update = original.clone();
+        let output = ToolOutput::Plain("x".repeat(INLINE_BYTES / 2).into());
+        super::extend(&mut update, json!({"output": output}));
+        let session = plain.session();
+        if replay {
+            session
+                .attach_snapshot(&plain, &sid, vec![update.clone()], None)
+                .unwrap();
+            session
+                .attach_snapshot(&rich, &sid, vec![update], None)
+                .unwrap();
+        } else {
+            session.join(&rich);
+            session.session_update(&sid, update);
+        }
+        let plain = plain_frames
+            .queue
+            .try_iter()
+            .map(|frame| wire.value(frame.message()))
+            .find_map(|frame| frame["params"].get("update").cloned())
+            .unwrap();
+        let rich = rich_frames
+            .queue
+            .try_iter()
+            .map(|frame| wire.value(frame.message()))
+            .find_map(|frame| frame["params"].get("update").cloned())
+            .unwrap();
+        assert_eq!(plain, serde_json::to_value(original).unwrap());
+        assert_eq!(
+            rich["_meta"]["caudra"]["output"],
+            serde_json::to_value(output).unwrap()
+        );
+    });
+}
+
+#[test_case("Patch"; "patch")]
+#[test_case("Shell"; "shell")]
+#[test_case("ReadCode"; "read_code")]
+#[test_case("TodoList"; "todos")]
+#[test_case("Diff"; "diff")]
+#[test_case("HtmlRender"; "html_render")]
+fn saved_output_replays_with_the_same_structured_body(kind: &str) {
+    transports(|wire| {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let output = outputs()
+            .into_iter()
+            .find(|output| variant(output) == kind)
+            .unwrap();
+        let expected = serde_json::to_value(&output).unwrap();
+        let mut session = StoredSession::new(MODEL, CWD);
+        session.insert_tool_output(CALL.into(), output);
+        session.save(&storage).unwrap();
+        let request = OutputRequest {
+            session_id: SessionId::new(session.id.to_string()),
+            tool_call_id: CALL.into(),
+            handle: String::new(),
+            offset: 0,
+            limit: PAGE_BYTES,
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_output(&storage, &request).unwrap()).unwrap(),
+            expected
+        );
+        let history = History::new(vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: CALL.into(),
+                    name: "file_read".into(),
+                    input: json!({"path": "src/main.rs"}),
+                    thought_signature: None,
+                }],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: CALL.into(),
+                    content: BODY.into(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            },
+        ]);
+        let registry = ToolRegistry::new();
+        let updates = restore::replay(
+            &registry,
+            &history,
+            Path::new(CWD),
+            &storage,
+            session.tool_outputs(),
+        );
+        let (outbound, frames) = Outbound::channel();
+        outbound.structured(true);
+        for update in updates {
+            outbound.session_update(&request.session_id, update);
+        }
+        let frames: Vec<_> = frames
+            .try_iter()
+            .map(|frame| wire.value(frame.message()))
+            .collect();
+        assert!(
+        frames
+            .iter()
+            .any(|frame| frame.pointer("/params/update/_meta/caudra/output") == Some(&expected))
+    );
+        let plain = translate::replay_history(&registry, &history, Path::new(CWD), None, None);
+        assert!(plain.iter().all(|update| {
+            serde_json::to_value(update)
+                .unwrap()
+                .pointer("/_meta/caudra/output")
+                .is_none()
+        }));
+    });
+}
+
+/// A page of a stored output reads that output's row alone, so a session
+/// whose history no longer loads still pages it.
+#[test]
+fn a_stored_output_pages_without_loading_its_session() {
+    transports(|wire| {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let output: ToolOutput =
+            serde_json::from_value(json!({"Plain": {"text": BODY.repeat(INLINE_BYTES)}})).unwrap();
+        let (deferred, Some(text)) = bounded(&output).unwrap() else {
+            panic!("the output is inline");
+        };
+        let mut session = StoredSession::new(MODEL, CWD);
+        session.replace_messages(History::new(vec![Message::user(BODY.into())]).into_items());
+        session.insert_tool_output(CALL.into(), output);
+        session.save(&storage).unwrap();
+        Connection::open(temp.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute("UPDATE main_history_items SET payload = X'00'", [])
+            .unwrap();
+        let request = OutputRequest {
+            session_id: SessionId::new(session.id.to_string()),
+            tool_call_id: CALL.into(),
+            handle: deferred["handle"].as_str().unwrap().to_owned(),
+            offset: 0,
+            limit: PAGE_BYTES,
+        };
+
+        let stored = stored_output(&storage, &request).unwrap();
+
+        let loaded: Result<StoredSession, _> =
+            SessionDatabase::open_read_only(&storage).and_then(|db| db.load(session.id));
+        assert!(loaded.is_err(), "the damaged history still loads");
+        assert_eq!(
+            wire.value(serde_json::to_value(page(&stored, &request).unwrap()).unwrap())["text"],
+            text[..PAGE_BYTES]
+        );
+    });
+}
+
+#[test_case(false; "live")]
+#[test_case(true; "replay")]
+fn prompt_media_stays_inline_only_for_plain_clients(replay: bool) {
+    transports(|wire| {
+        let temp = TempDir::new().unwrap();
+        let store = MediaStore::new(&StateDir::from_path(temp.path().into()));
+        let input = AgentInput {
+            message: String::new(),
+            message_id: None,
+            mode: AgentMode::Build,
+            plan: None,
+            images: vec![ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8="))],
+            documents: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking: Default::default(),
+            fast: false,
+            prompt: None,
+            resume: false,
+        };
+        let updates =
+            translate::prompt_echo(CaudraId::generate(), &input.message, &input.images, &store);
+        let (plain, plain_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, INLINE_BYTES);
+        let (rich, rich_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, INLINE_BYTES);
+        rich.structured(true);
+        let sid = SessionId::new("media-session");
+        let session = plain.session();
+        if replay {
+            session
+                .attach_snapshot(&plain, &sid, updates.clone(), None)
+                .unwrap();
+            session.attach_snapshot(&rich, &sid, updates, None).unwrap();
+        } else {
+            session.join(&rich);
+            for update in updates {
+                session.session_update(&sid, update);
+            }
+        }
+        let image = |frame: Frame| {
+            wire.value(frame.message())
+                .pointer("/params/update/content")
+                .cloned()
+        };
+        let plain = plain_frames.queue.try_iter().find_map(image).unwrap();
+        let rich = rich_frames.queue.try_iter().find_map(image).unwrap();
+        assert_eq!(plain["data"], "aGVsbG8=");
+        assert_eq!(rich["data"], "");
+        assert_eq!(
+            rich["_meta"]["caudra"]["media"]["sha256"],
+            MediaHash::of(b"hello").as_str()
+        );
+    });
+}
+
+const GUIDED_TASK: &str = "guided-task";
+const GUIDANCE_TEXT: &str = "use the staging database";
+
+/// The strict web parser takes the guidance frame's keys as they are, so
+/// whoever sent the guidance stays in process.
+#[test_case(GuidanceOrigin::User; "user")]
+#[test_case(GuidanceOrigin::Agent; "agent")]
+fn a_guidance_frame_carries_no_origin(origin: GuidanceOrigin) {
+    let id = QueueItemId::new();
+    let frame = super::event(&AgentEvent::TaskGuidanceQueued {
+        task_id: GUIDED_TASK.into(),
+        id,
+        text: GUIDANCE_TEXT.into(),
+        interrupt: false,
+        superseded: None,
+        origin,
+    })
+    .unwrap();
+
+    assert_eq!(
+        frame,
+        json!({
+            "type": "task_guidance_queued",
+            "task_id": GUIDED_TASK,
+            "id": id,
+            "text": GUIDANCE_TEXT,
+            "interrupt": false,
+            "superseded": null,
+        })
+    );
+}

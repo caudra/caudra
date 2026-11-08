@@ -18,7 +18,10 @@ use caudra_agent::mcp::call::{ElicitMode, ElicitRequest, ElicitResponse};
 use caudra_agent::mcp::elicitation::ElicitForm;
 use caudra_agent::secrets::{SecretScope, SecretValue};
 use caudra_agent::tools::native::secret::{SecretReply, SecretRequest, kept_note, replaces_note};
-use caudra_agent::types::Answerer;
+use caudra_agent::types::{
+    Answerer, QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY, QUESTION_DISMISSED_REPLY,
+    QuestionReply,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -44,6 +47,124 @@ const KEEP_SESSION_TITLE: &str = "This session";
 const KEEP_ALL_SESSIONS: &str = "all_sessions";
 const KEEP_ALL_SESSIONS_TITLE: &str = "Remember for all sessions";
 const PARAGRAPH: &str = "\n\n";
+
+pub(crate) enum ReplyFormat {
+    Native,
+    Question { input: Value, via_permission: bool },
+    Secret,
+    Mcp,
+}
+
+impl ReplyFormat {
+    pub(crate) fn decode(&self, result: &Value) -> String {
+        match self {
+            Self::Native => match result.get("reply") {
+                Some(Value::String(reply)) => reply.clone(),
+                Some(reply) => reply.to_string(),
+                None => QUESTION_DISMISSED_REPLY.to_owned(),
+            },
+            Self::Secret => secret_reply(&result.to_string()).encode(),
+            Self::Question {
+                input,
+                via_permission,
+            } => {
+                let questions = parse_questions(input).unwrap_or_default();
+                let answers = if *via_permission {
+                    serde_json::from_value::<RequestPermissionResponse>(result.clone())
+                        .ok()
+                        .and_then(|response| {
+                            let RequestPermissionOutcome::Selected(selected) = response.outcome
+                            else {
+                                return None;
+                            };
+                            let index = selected
+                                .option_id
+                                .0
+                                .strip_prefix(ANSWER_OPTION_PREFIX)?
+                                .parse::<usize>()
+                                .ok()?;
+                            Some(vec![vec![
+                                questions.first()?.options.get(index)?.label.clone(),
+                            ]])
+                        })
+                } else {
+                    (result["action"] == ACCEPT_ACTION).then(|| {
+                        questions
+                            .iter()
+                            .enumerate()
+                            .map(|(index, _)| match &result["content"][key(index)] {
+                                Value::Array(values) => values
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect(),
+                                Value::String(text) => vec![text.clone()],
+                                Value::Bool(value) => vec![value.to_string()],
+                                Value::Number(value) => vec![value.to_string()],
+                                _ => Vec::new(),
+                            })
+                            .collect()
+                    })
+                };
+                QuestionReply {
+                    answers,
+                    note: String::new(),
+                }
+                .encode()
+            }
+            Self::Mcp => match result["action"].as_str() {
+                Some(ACCEPT_ACTION) => result.to_string(),
+                Some("decline") => QUESTION_DECLINED_REPLY.to_owned(),
+                _ => QUESTION_DISMISSED_REPLY.to_owned(),
+            },
+        }
+    }
+}
+
+pub(crate) fn format_native_answer(input: &Value, raw: &str) -> String {
+    let reply = QuestionReply::decode(raw);
+    let Some(answers) = reply.answers else {
+        return DISMISSED.to_owned();
+    };
+    let content: BTreeMap<_, _> = answers
+        .into_iter()
+        .enumerate()
+        .map(|(index, labels)| (key(index), labels))
+        .collect();
+    let mut text = format_response(
+        input,
+        &serde_json::json!({"action": ACCEPT_ACTION, "content": content}).to_string(),
+    );
+    if !reply.note.is_empty() {
+        text.push_str(PARAGRAPH);
+        text.push_str(&reply.note);
+    }
+    text
+}
+
+pub(crate) fn mcp_answer(raw: &str, form: Option<&ElicitForm>) -> ElicitResponse {
+    match raw {
+        QUESTION_DECLINED_REPLY => ElicitResponse::unanswered(ElicitAction::Decline),
+        QUESTION_ACCEPTED_REPLY if form.is_none() => {
+            ElicitResponse::unanswered(ElicitAction::Accept)
+        }
+        _ => {
+            let Some(picks) = QuestionReply::decode(raw).answers else {
+                return mcp_response(serde_json::from_str(raw).unwrap_or_default(), form);
+            };
+            let content = form.and_then(|form| form.content(&picks).ok());
+            match content {
+                Some(content) => ElicitResponse {
+                    action: ElicitAction::Accept,
+                    answers: form.map(|form| form.summary(&content)).unwrap_or_default(),
+                    content: Some(content),
+                    by: Answerer::User,
+                },
+                None => ElicitResponse::unanswered(ElicitAction::Cancel),
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Question {
@@ -411,6 +532,17 @@ mod tests {
     const PASSWORD: &str = "password";
     const SECRET: &str = "hunter2";
 
+    #[test_case(Value::String(QUESTION_DISMISSED_REPLY.into()), QUESTION_DISMISSED_REPLY.into(); "dismissal")]
+    #[test_case(Value::String(SECRET.into()), SECRET.into(); "encoded_reply")]
+    #[test_case(serde_json::json!([[MAIN]]), serde_json::json!([[MAIN]]).to_string(); "answer_sheet")]
+    #[test_case(serde_json::json!({"value": SECRET}), serde_json::json!({"value": SECRET}).to_string(); "secret_reply")]
+    fn native_replies_preserve_the_brokers_payload(reply: Value, expected: String) {
+        assert_eq!(
+            ReplyFormat::Native.decode(&serde_json::json!({"reply": reply})),
+            expected
+        );
+    }
+
     fn questions_input() -> Value {
         serde_json::json!({
             "questions": [
@@ -674,6 +806,41 @@ mod tests {
         assert!(!response.answers.iter().any(|(_, shown)| shown == SECRET));
     }
 
+    #[test_case(true, serde_json::json!({BRANCH: MAIN, PASSWORD: ""}); "optional_empty_string")]
+    #[test_case(false, serde_json::json!({BRANCH: MAIN}); "schema_without_native_form")]
+    fn an_acp_mcp_answer_preserves_the_clients_content(native_form: bool, content: Value) {
+        let form = native_form.then(|| ElicitForm::parse(&mcp_schema()).unwrap());
+        let result = serde_json::json!({"action": "accept", "content": content});
+        let reply = ReplyFormat::Mcp.decode(&result);
+
+        let response = mcp_answer(&reply, form.as_ref());
+
+        assert_eq!(response.action, ElicitAction::Accept);
+        assert_eq!(response.content.map(Value::Object), Some(content));
+    }
+
+    #[test]
+    fn a_native_controller_can_answer_an_acp_mcp_form() {
+        let form = ElicitForm::parse(&serde_json::json!({
+            "type": "object",
+            "properties": {BRANCH: {"type": "string"}},
+            "required": [BRANCH],
+        }))
+        .unwrap();
+        let reply = QuestionReply {
+            answers: Some(vec![vec![MAIN.into()]]),
+            note: String::new(),
+        };
+
+        let response = mcp_answer(&reply.encode(), Some(&form));
+
+        assert_eq!(response.action, ElicitAction::Accept);
+        assert_eq!(
+            response.content.map(Value::Object),
+            Some(serde_json::json!({BRANCH: MAIN}))
+        );
+    }
+
     #[test_case(serde_json::json!({"action": "accept"}), ElicitAction::Accept ; "accepted_url")]
     #[test_case(serde_json::json!({"action": "decline"}), ElicitAction::Decline ; "declined")]
     #[test_case(serde_json::json!({"action": "cancel"}), ElicitAction::Cancel ; "cancelled")]
@@ -681,7 +848,7 @@ mod tests {
     #[test_case(Value::Null, ElicitAction::Cancel ; "an_error_response")]
     fn an_mcp_result_without_content_maps_to_its_action(result: Value, action: ElicitAction) {
         assert_eq!(
-            mcp_response(result, None),
+            mcp_answer(&ReplyFormat::Mcp.decode(&result), None),
             ElicitResponse::unanswered(action)
         );
     }

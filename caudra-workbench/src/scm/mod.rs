@@ -10,11 +10,12 @@
 //! sessions are populated by the asynchronous structured backend and never
 //! inspect the client host repository.
 
-pub mod backend;
+pub use caudra_files::scm::{backend, repo};
 pub mod commit;
+pub mod conflict;
 pub mod diff;
 pub mod graph;
-pub mod repo;
+pub(crate) mod syntax_diffs;
 pub mod tree;
 
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,7 @@ use caudra_workspace::{
 };
 
 use crate::fs::tree::GitMark;
+use diff::DiffSides;
 use graph::Rail;
 use repo::{Change, Commit, CommitFiles, CommitPath, Repo, ScmError};
 use tree::{Dir, Layout, Node, SEPARATOR};
@@ -835,16 +837,24 @@ impl Scm {
         self.armed = None;
     }
 
-    /// The rendered diff for the selected change, and the path it belongs to.
-    pub fn selected_diff(&self) -> Result<Option<(Change, diff::Diff)>, ScmError> {
+    /// The selected change, and what its diff compares: its two sides, or the
+    /// stages of a conflict.
+    pub fn selected_sides(&self) -> Result<Option<(Change, DiffSides)>, ScmError> {
         let Some((repo, change)) = self.repo.as_ref().zip(self.selected_change()) else {
             return Ok(None);
         };
-        let (old, new) = repo.sides(&change.relative, change.staged)?;
-        Ok(Some((
-            change.clone(),
-            diff::unified(&change.relative, &old, &new),
-        )))
+        let conflict = match change.mark {
+            GitMark::Conflicted => repo.conflict_sides(&change.relative)?,
+            _ => None,
+        };
+        let sides = match conflict {
+            Some(conflict) => DiffSides::Conflict(conflict),
+            None => {
+                let (old, new) = repo.sides(&change.relative, change.staged)?;
+                DiffSides::Change { old, new }
+            }
+        };
+        Ok(Some((change.clone(), sides)))
     }
 
     /// The path under a commit the cursor is on, and the commit listing it.
@@ -857,21 +867,17 @@ impl Scm {
         self.log.get(commit).zip(self.commit_file(commit, index))
     }
 
-    /// The rendered diff for that one path, read against the commit's first
-    /// parent. Only this path's blobs are fetched.
-    pub fn selected_commit_file_diff(
+    /// The two sides of that one path, read against the commit's first parent.
+    /// Only this path's blobs are fetched.
+    pub fn selected_commit_file_sides(
         &self,
-    ) -> Result<Option<(Commit, CommitPath, diff::Diff)>, ScmError> {
+    ) -> Result<Option<(Commit, CommitPath, String, String)>, ScmError> {
         let Some((repo, (commit, file))) = self.repo.as_ref().zip(self.selected_commit_file())
         else {
             return Ok(None);
         };
         let (old, new) = repo.commit_sides(&commit.id, &file.relative)?;
-        Ok(Some((
-            commit.clone(),
-            file.clone(),
-            diff::unified(&file.relative, &old, &new),
-        )))
+        Ok(Some((commit.clone(), file.clone(), old, new)))
     }
 
     /// The marks the explorer paints at the end of its rows. A path changed in

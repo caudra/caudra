@@ -10,10 +10,9 @@ mod notes;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use caudra_providers::estimate_tokens;
 use caudra_storage::StateDir;
@@ -88,7 +87,6 @@ pub fn permission_rules(cwd: &Path) -> Vec<caudra_config::PermissionRule> {
 }
 
 const COMMANDS: &[&str] = &["view", "zoom", "search", "read", "write", "delete"];
-const CWD_UNRESOLVED: &str = "cannot resolve the working directory";
 const PATH_REQUIRED_FOR: &str = "'path' is required for";
 const ZOOM_NEEDS_LINE: &str = "'id' and 'n' are required for zoom";
 const SEARCH_NEEDS_QUERY: &str = "'query' is required for search";
@@ -233,7 +231,7 @@ impl Tool for MemoryTool {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        Ok(Box::new(MemoryCall::parse(input, env::current_dir().ok())?))
+        Ok(Box::new(MemoryCall::parse(input)?))
     }
 }
 
@@ -283,10 +281,10 @@ fn inventory_dir(dir: &Path, cache: &Mutex<notes::TokenCache>) -> MemoryInventor
 
 struct MemoryCall {
     command: Command,
-    /// Resolved once: permission scoping, mutation targets, and the run itself
-    /// must agree on whose notes these are, and separate `current_dir` calls
-    /// need not.
-    cwd: Option<PathBuf>,
+    /// The session's directory, taken once a context names it: permission
+    /// scoping, mutation targets, and the run itself must agree on whose notes
+    /// these are.
+    cwd: OnceLock<PathBuf>,
     path: Option<String>,
     content: Option<String>,
     query: Option<String>,
@@ -317,7 +315,7 @@ enum Answer {
 }
 
 impl MemoryCall {
-    fn parse(input: &Value, cwd: Option<PathBuf>) -> Result<Self, ParseError> {
+    fn parse(input: &Value) -> Result<Self, ParseError> {
         let input = validate(&SCHEMA, input.clone())?;
         let raw = input
             .get("command")
@@ -331,7 +329,7 @@ impl MemoryCall {
         })?;
         Ok(Self {
             command,
-            cwd,
+            cwd: OnceLock::new(),
             path: string_field(&input, "path"),
             content: string_field(&input, "content"),
             query: string_field(&input, "query"),
@@ -377,8 +375,12 @@ impl MemoryCall {
         })
     }
 
+    fn cwd(&self, ctx: &ToolContext) -> &Path {
+        self.cwd.get_or_init(|| ctx.permissions.project_cwd())
+    }
+
     fn store(&self, ctx: &ToolContext) -> Result<Arc<MemoryStore>, ToolError> {
-        open_store(ctx, self.cwd.as_deref())
+        open_store(ctx, self.cwd(ctx))
     }
 
     /// Reconciles first, so the call sees notes edited outside the tool. A
@@ -451,10 +453,6 @@ impl MemoryCall {
         }
     }
 
-    fn notes_dir(&self) -> Option<PathBuf> {
-        local_dir(self.cwd.as_deref()?).ok()
-    }
-
     /// The file of the note the call names, for the commands that name one.
     fn note_file(&self, dir: &Path) -> Option<PathBuf> {
         let path = self.path.as_deref().filter(|_| self.command.names_note())?;
@@ -485,16 +483,19 @@ impl MemoryCall {
 }
 
 impl ToolInvocation for MemoryCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(match self.subject() {
             Some(subject) => format!("{} {subject}", self.command.as_str()),
             None => self.command.as_str().to_owned(),
         }))
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async move {
-            let dir = self.notes_dir()?;
+            let dir = local_dir(self.cwd.get()?).ok()?;
             // A call naming a note approves that file; the rest read the whole
             // directory.
             let scope = self.note_file(&dir).unwrap_or_else(|| dir.join("**"));
@@ -512,6 +513,7 @@ impl ToolInvocation for MemoryCall {
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
             if ctx.workspace_session.is_none() {
+                self.cwd(ctx);
                 return Ok(None);
             }
             scoped_store(ctx)?;
@@ -534,7 +536,8 @@ impl ToolInvocation for MemoryCall {
         {
             return Vec::new();
         }
-        self.notes_dir()
+        local_dir(self.cwd(ctx))
+            .ok()
             .and_then(|dir| self.note_file(&dir))
             .into_iter()
             .collect()
@@ -583,16 +586,10 @@ fn judge(ctx: &ToolContext) -> Option<Judge> {
 
 /// The notes the memory tool reads under `ctx`: the local project's at `cwd`,
 /// or a remote session's, which the document store keeps on this machine.
-pub(crate) fn open_store(
-    ctx: &ToolContext,
-    cwd: Option<&Path>,
-) -> Result<Arc<MemoryStore>, ToolError> {
+pub(crate) fn open_store(ctx: &ToolContext, cwd: &Path) -> Result<Arc<MemoryStore>, ToolError> {
     Ok(match ctx.workspace_session {
         Some(_) => MemoryStore::for_documents(scoped_store(ctx)?)?,
-        None => {
-            let cwd = cwd.ok_or(CWD_UNRESOLVED)?;
-            MemoryStore::for_cwd(&StateDir::resolve().map_err(MemoryError::from)?, cwd)?
-        }
+        None => MemoryStore::for_cwd(&StateDir::resolve().map_err(MemoryError::from)?, cwd)?,
     })
 }
 
@@ -1039,6 +1036,7 @@ mod tests {
     use crate::permissions::{
         PERMISSION_DENIED_PREFIX, PermissionExecutorKind, PermissionManager, PermissionSubject,
     };
+    use crate::tools::TEST_ROOT;
     use crate::tools::native::OWNER;
     use crate::tools::native::tests::{tempdir, workspace_for_principal};
     use crate::tools::test_support::stub_ctx;
@@ -1174,11 +1172,13 @@ mod tests {
     }
 
     fn call(input: Value) -> MemoryCall {
-        MemoryCall::parse(&input, None).expect("valid input")
+        MemoryCall::parse(&input).expect("valid input")
     }
 
     fn call_at(input: Value, cwd: &Path) -> MemoryCall {
-        MemoryCall::parse(&input, Some(cwd.to_path_buf())).expect("valid input")
+        let call = call(input);
+        call.cwd.set(cwd.to_path_buf()).unwrap();
+        call
     }
 
     fn write_input(path: &str, content: &str) -> Value {
@@ -1335,7 +1335,9 @@ mod tests {
     #[test_case(json!({ "command": "search", "query": "flaky tests" }), "search flaky tests" ; "search")]
     #[test_case(json!({ "command": "read", "path": NOTE }), "read a.md" ; "read")]
     fn the_header_describes_the_call(input: Value, expected: &str) {
-        let HeaderResult::Plain(header) = smol::block_on(call(input).start_header()) else {
+        let HeaderResult::Plain(header) =
+            smol::block_on(call(input).start_header(Path::new(TEST_ROOT)))
+        else {
             panic!("memory headers are plain");
         };
         assert_eq!(header, expected);
@@ -1919,7 +1921,10 @@ mod tests {
         let cwd = tempdir();
         let dir = local_dir(cwd.path()).unwrap();
 
-        let scopes = smol::block_on(call_at(input, cwd.path()).permission_scopes()).unwrap();
+        let scopes = smol::block_on(
+            call_at(input, cwd.path()).permission_scopes(&stub_ctx(&AgentMode::Build)),
+        )
+        .unwrap();
 
         assert_eq!(
             scopes.scopes,
@@ -1933,7 +1938,7 @@ mod tests {
         let dir = local_dir(cwd.path()).unwrap();
         let read = call_at(json!({ "command": "read", "path": NOTE }), cwd.path());
 
-        let scopes = smol::block_on(read.permission_scopes()).unwrap();
+        let scopes = smol::block_on(read.permission_scopes(&stub_ctx(&AgentMode::Build))).unwrap();
 
         assert_eq!(
             scopes.scopes,

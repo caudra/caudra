@@ -16,7 +16,7 @@ Choose the narrowest durable home before writing:
 - **Shared `AGENTS.md` / `CLAUDE.md`**: small, stable rules and navigation pointers useful to everyone on the project. Keep personal preferences and machine-specific facts in their appropriate user/local scope, not shared instructions.
 - **Skills**: reusable procedures the agent should discover by a clear trigger. **Docs**: maintained reference material, reached through a pointer when needed. Prefer existing homes over new files; keep repository documentation in its established structure.
 
-Use visible context first. When the reason for a rule is missing, recover only relevant history in `code`: read `help("history")`, search with `await history.search(query, scope="session")` or `scope="project"`, then read returned item references with `await history.read(hit["ref"], around=2)`. Verify present-day claims against current files, not old tool output. Redact secrets and unnecessary personal information before persisting anything. A recommend-only request authorizes proposals, not writes to these destinations.
+Use visible context first. When the reason for a rule is missing, recover only relevant history in `code`: read `help("history")`, search with `await history.search(query, { scope: "session" })` or `scope: "project"`, then read returned item references with `await history.read(hit.ref, { around: 2 })`. Verify present-day claims against current files, not old tool output. Redact secrets and unnecessary personal information before persisting anything. A recommend-only request authorizes proposals, not writes to these destinations.
 
 ## Context pointers
 

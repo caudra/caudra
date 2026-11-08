@@ -2,7 +2,7 @@
 
 pstack (cursor/plugins) is written for Cursor. The crate is `caudra-pstack`, synced with `make sync-pstack ARGS='--source <cursor/plugins checkout>'`. Its overlay keeps upstream's roots: `pstack/...` and `cursor-team-kit/...`, so a path to `--mark` reads `pstack/skills/how/SKILL.md`. The term list is `CURSOR_TERMS` in `caudra-pstack/src/library.rs`.
 
-`caudra-pstack/automations/*.rhai` are Caudra's own ports of pstack's automations, served as `pstack/caudra/automations/<file>` and bundled as `/automations` entries while pstack is on, so users arm them without writing a file.
+`caudra-pstack/automations/*.ts` are Caudra's own ports of pstack's automations, served as `pstack/caudra/automations/<file>` and bundled as `/automations` entries while pstack is on, so users arm them without writing a file.
 
 ## Tools
 
@@ -59,7 +59,7 @@ Never name a model on a page. Caudra appends a **Model roles** table to every pa
 
 ## Scripts
 
-pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Each takes the upstream command line's arguments as strings and returns `{"code", "stdout", "stderr"}`; a nonzero `code` is the script's verdict, not an exception. `log`, the `orch` commands that change the store, and `statechart`'s `from-spec` and `from-chart` write files, so plan mode refuses them; `orch`'s help and read-only commands, and `statechart`'s `compare` and help, run there. Commands a script runs get the shell tool's environment, so `gh` needs its token or keyring variables forwarded with `/env` or `[agent.shell_env] pass`. In a remote session the calls raise, and the step runs with `shell` instead.
+pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Each takes the upstream command line's arguments as strings and returns `{ code, stdout, stderr }`; a nonzero `code` is the script's verdict, not an exception. `log`, the `orch` commands that change the store, and `statechart`'s `from-spec` and `from-chart` write files, so plan mode refuses them; `orch`'s help and read-only commands, and `statechart`'s `compare` and help, run there. Commands a script runs get the shell tool's environment, so `gh` needs its token or keyring variables forwarded with `/env` or `[agent.shell_env] pass`. In a remote session the calls raise, and the step runs with `shell` instead.
 
 | Upstream | Caudra |
 | --- | --- |
@@ -68,7 +68,7 @@ pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Eac
 | `scripts/worktree-audit.sh [-b <ref>] [repo]` | `await pstack.worktree_audit("-b", "origin/main")`. `LAST_CHAT` is the last Caudra session that worked in the worktree. |
 | `scripts/watch-pr/watch-pr <args>` | `await pstack.watch_pr("--pr", "123", "--status-only")`, same flags. A polling run streams its lines to the call's row and ends at the run's `timeoutSec`, at most 3600: raise `timeoutSec` for drive mode, or arm the `pstack-watch-pr` automation for a long wait. |
 | `orch <command> <args>` | `await pstack.orch("--store", store, "unit", "add", ...)`. Every call passes `--store`, `init` included. |
-| `node .../statechart.mjs <command> <args>` | `await pstack.statechart("from-spec", "Pay.tla", ...)`, same commands and flags, plus `compare` for `compare-charts.mjs`. It checks with tla-checker, so TLC, Java, and `TLA2TOOLS` go. A mapping is Rhai, `SPEC.map.rhai`, with snake_case names (`reader_actions`); `--png` is gone, and a chart is shown in a ```` ```mermaid ```` block. `from-spec` and `from-chart` write, so plan mode refuses them. |
+| `node .../statechart.mjs <command> <args>` | `await pstack.statechart("from-spec", "Pay.tla", ...)`, same commands and flags, plus `compare` for `compare-charts.mjs`. It checks with tla-checker, so TLC, Java, and `TLA2TOOLS` go. The mapping stays upstream's `SPEC.map.mjs`, run in a sandbox that refuses `import`; `--png` is gone, and a chart is shown in a ```` ```mermaid ```` block. `from-spec` and `from-chart` write, so plan mode refuses them. |
 | installing bun, node, Java, TLC, or a script's dependencies | drop the step |
 
 ## Paths and state
@@ -78,7 +78,7 @@ pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Eac
 | `.cursor/skills/`, `~/.cursor/skills/` | `.caudra/skills/`, `~/.config/caudra/skills/` |
 | `~/.cursor/plugins/`, `.cursor-plugin/plugin.json`, "where pstack is installed" | pstack is built in; its files are pages of the `pstack` skill |
 | `.cursor/rules/*.mdc`, an always-applied rule | `AGENTS.md` |
-| transcripts in `~/.cursor/projects/<slug>/agent-transcripts/` | `history.search` and `history.read` in `code`: `scope="session"` for this chat, `scope="project"` for this project's chats |
+| transcripts in `~/.cursor/projects/<slug>/agent-transcripts/` | `history.search` and `history.read` in `code`: `scope: "session"` for this chat, `scope: "project"` for this project's chats |
 | "the current agent's store" (orchestrate) | `.caudra/pstack/orchestrate/<project-slug>/` in the main checkout, with that folder in `.git/info/exclude` |
 | `.cursor/automations/benny/...` paths | the pages `pstack/automations/benny/...` for the pack's skills and prompts; `.caudra/benny/` for the user's configuration, routing map, and feature map |
 | links to `cursor.com/docs/...` | the matching `https://caudra.ai/docs/...` page, or drop the link |
@@ -110,4 +110,4 @@ Caudra opens sessions in Plan mode, where only the session plan changes. A step 
 
 ## Benny
 
-benny's pack is not copied into the project. Its skills stay pages, such as `pstack/automations/benny/skills/triage-issue-reports/SKILL.md`. Its Slack trigger is the `benny-triage` and `benny-reproduce` automations (`pstack/caudra/automations/benny-triage.rhai`, `pstack/caudra/automations/benny-reproduce.rhai`), bundled with pstack and already listed in `/automations` with pstack and `experimental.automations` on, so setup writes, validates, and trusts nothing (a project or user script of the same name overrides one), polling Slack with `BENNY_SLACK_BOT_TOKEN` and armed with `/automations arm benny-triage {"channel_id": "C…", "triage_user_id": "U…"}` and `/automations arm benny-reproduce {"channel_id": "C…", "triage_user_id": "U…"}`. Slack actions (`read_action`, `thread_post_action`, reactions, file downloads) use a Slack MCP server's tools when one is enabled, else the Slack Web API with `curl` and the same token. Every rule about posting only in the report's thread stands.
+benny's pack is not copied into the project. Its skills stay pages, such as `pstack/automations/benny/skills/triage-issue-reports/SKILL.md`. Its Slack trigger is the `benny-triage` and `benny-reproduce` automations (`pstack/caudra/automations/benny-triage.ts`, `pstack/caudra/automations/benny-reproduce.ts`), bundled with pstack and already listed in `/automations` with pstack and `experimental.automations` on, so setup writes, validates, and trusts nothing (a project or user script of the same name overrides one), polling Slack with `BENNY_SLACK_BOT_TOKEN` and armed with `/automations arm benny-triage {"channel_id": "C…", "triage_user_id": "U…"}` and `/automations arm benny-reproduce {"channel_id": "C…", "triage_user_id": "U…"}`. Slack actions (`read_action`, `thread_post_action`, reactions, file downloads) use a Slack MCP server's tools when one is enabled, else the Slack Web API with `curl` and the same token. Every rule about posting only in the report's thread stands.

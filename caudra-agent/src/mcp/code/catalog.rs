@@ -314,7 +314,7 @@ mod tests {
              ## broken (failed: connection refused)\n\
              ## github: GitHub (connected, 1 tool, resources)\n\
              {INSTRUCTIONS}\n\
-             - list_issues(*, owner: str | None = None, repo: str | None = None) -> Any: {LONG_DESCRIPTION}\n\
+             - list_issues(input?: {{ owner?: string; repo?: string }}): Promise<any>: {LONG_DESCRIPTION}\n\
              ## linear (needs login)"
         );
         assert_eq!(catalog(&[linear, github, broken]), expected);

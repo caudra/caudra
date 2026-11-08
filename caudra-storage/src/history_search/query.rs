@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -17,8 +18,8 @@ use super::extract::{classify, full_text, index_body, item_id};
 use super::snippet::{Highlighter, window};
 use super::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryPage, HistoryQuery, HistoryRef, HistoryScope,
-    HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, project_label,
-    source,
+    HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, local_source,
+    project_label, source,
 };
 use crate::id::CaudraId;
 use crate::sessions::{
@@ -49,6 +50,8 @@ const SESSION_COLUMNS: &str = "s.id, s.title, s.cwd, s.workspace_source, s.works
      s.updated_at, s.history_item_count, s.subagent_item_count";
 const RELEVANCE_ORDER: &str = "score DESC, s.updated_at DESC, s.id DESC, d.doc";
 const NEWEST_ORDER: &str = "d.at_ms DESC, s.updated_at DESC, s.id DESC, d.doc";
+const ARCHIVED: &str = "s.archived_at IS NOT NULL";
+const UNARCHIVED: &str = "s.archived_at IS NULL";
 const PAYLOAD_FIELD: &str = "history payload";
 const KIND_FIELD: &str = "history_search_docs.kind";
 const AT_FIELD: &str = "history_search_docs.at_ms";
@@ -56,6 +59,8 @@ const ORDINAL_FIELD: &str = "history_search_docs.ordinal";
 const UPDATED_FIELD: &str = "sessions.updated_at";
 const COUNT_FIELD: &str = "sessions item count";
 const PAGE_FIELD: &str = "history page";
+/// Where `s.cwd` falls in [`HIT_COLUMNS`].
+const CWD_COLUMN: usize = 8;
 
 /// A match before its snippet is built.
 struct Candidate {
@@ -70,9 +75,10 @@ struct Candidate {
 }
 
 /// Takes matches in order, keeping each item once and each session under its
-/// cap, until the page and the match count are both full.
+/// cap, until the page is full, and the match count too when it is counted.
 struct Collector {
     wanted: usize,
+    count_matches: bool,
     per_session_cap: Option<usize>,
     seen: HashSet<CaudraId>,
     per_session: HashMap<CaudraId, usize>,
@@ -83,6 +89,7 @@ impl Collector {
     fn new(query: &HistoryQuery) -> Self {
         Self {
             wanted: query.offset.saturating_add(query.limit).saturating_add(1),
+            count_matches: query.count_matches,
             per_session_cap: query
                 .per_session_cap
                 .filter(|_| query.scope.spans_sessions()),
@@ -97,7 +104,7 @@ impl Collector {
     }
 
     fn satisfied(&self) -> bool {
-        self.full() && self.seen.len() >= MATCH_COUNT_CAP
+        self.full() && (!self.count_matches || self.seen.len() >= MATCH_COUNT_CAP)
     }
 
     fn offer(&mut self, candidate: Candidate) {
@@ -118,6 +125,15 @@ impl Collector {
 
 impl SessionDatabase {
     pub fn search_history(&self, query: &HistoryQuery) -> Result<HistoryPage, SessionError> {
+        self.search_history_where(query, |_| true)
+    }
+
+    /// Filters sessions before counting matches, filling the page, or reading snippets.
+    pub fn search_history_where(
+        &self,
+        query: &HistoryQuery,
+        visible: impl Fn(CaudraId) -> bool,
+    ) -> Result<HistoryPage, SessionError> {
         let connection = self.connection();
         let terms = terms(&query.text);
         if terms.is_empty() && !query.text.trim().is_empty() {
@@ -125,13 +141,14 @@ impl SessionDatabase {
         }
         let mut collector = Collector::new(query);
         if terms.is_empty() {
-            scan(connection, query, None, &mut collector)?;
+            scan(connection, query, None, &mut collector, &visible)?;
         } else {
             scan(
                 connection,
                 query,
                 Some(&terms.join(ALL_TERMS)),
                 &mut collector,
+                &visible,
             )?;
             if terms.len() > 1 && !collector.full() {
                 scan(
@@ -139,6 +156,7 @@ impl SessionDatabase {
                     query,
                     Some(&terms.join(ANY_TERM)),
                     &mut collector,
+                    &visible,
                 )?;
             }
         }
@@ -329,6 +347,14 @@ fn terms(text: &str) -> Vec<String> {
 fn filters(query: &HistoryQuery) -> Result<(String, Vec<SqlValue>), SessionError> {
     let (scope, mut values) = query.scope.filter();
     let mut clauses = vec![scope];
+    if query.listed_only {
+        let (local, anchor) = local_source();
+        clauses.push(local.to_owned());
+        values.push(anchor);
+    }
+    if let Some(archived) = query.archived {
+        clauses.push(if archived { ARCHIVED } else { UNARCHIVED }.to_owned());
+    }
     if let Some(kinds) = &query.kinds {
         clauses.push(in_list("d.kind", kinds.len()));
         values.extend(kinds.iter().map(|kind| SqlValue::Integer(kind.code())));
@@ -373,6 +399,7 @@ fn scan(
     query: &HistoryQuery,
     expression: Option<&str>,
     collector: &mut Collector,
+    visible: &impl Fn(CaudraId) -> bool,
 ) -> Result<(), SessionError> {
     let (filter, mut values) = filters(query)?;
     let order = match query.sort {
@@ -399,7 +426,13 @@ fn scan(
     let mut rows = statement.query(params_from_iter(values))?;
     while !collector.satisfied() {
         let Some(row) = rows.next()? else { break };
-        collector.offer(candidate(row)?);
+        if query.listed_only && !Path::new(&row.get::<_, String>(CWD_COLUMN)?).is_absolute() {
+            continue;
+        }
+        let candidate = candidate(row)?;
+        if visible(candidate.reference.session) {
+            collector.offer(candidate);
+        }
     }
     Ok(())
 }
@@ -416,7 +449,11 @@ fn candidate(row: &Row<'_>) -> Result<Candidate, SessionError> {
         tool: row.get(5)?,
         at_ms: from_i64(row.get(6)?, AT_FIELD)?,
         session_title: row.get(7)?,
-        project: project_label(&row.get::<_, String>(9)?, row.get(8)?, row.get(10)?),
+        project: project_label(
+            &row.get::<_, String>(9)?,
+            row.get(CWD_COLUMN)?,
+            row.get(10)?,
+        ),
         score: row.get(11)?,
     })
 }
@@ -579,6 +616,8 @@ mod tests {
     const TITLE: &str = "Fix the Flaky Test";
     const HOUR_MS: u64 = 3_600_000;
     const PAGE_BYTES: usize = 10;
+    const RELATIVE_DIR: &str = "work/relative";
+    const REMOTE_SOURCE: &str = "https://sandbox.test";
 
     fn texts(page: &HistoryPage) -> Vec<String> {
         page.hits
@@ -630,6 +669,83 @@ mod tests {
         );
         assert_eq!(found[2..], [ONLY_RETRY]);
         assert_eq!(page.matched, 3);
+    }
+
+    /// Better matches in a remote session, or a local one saved in a
+    /// relative directory, never take the place of a listed session.
+    #[test]
+    fn listed_only_fills_its_page_with_listed_sessions() {
+        let (_temp, mut database) = database();
+        let remote = session_with(OTHER_PROJECT, TITLE, vec![user(RETRY_LOOP)]);
+        let relative = session_with(RELATIVE_DIR, TITLE, vec![user(LOOP_RETRY)]);
+        let listed = session_with(PROJECT, TITLE, vec![user(ONLY_RETRY)]);
+        for session in [&remote, &relative, &listed] {
+            database.save(session, None).unwrap();
+        }
+        database
+            .connection()
+            .execute(
+                "UPDATE sessions SET workspace_source = ?1 WHERE id = ?2",
+                params![REMOTE_SOURCE, remote.id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        catch_up(&database, &HistoryScope::All);
+
+        let page = database
+            .search_history(&HistoryQuery {
+                limit: 1,
+                listed_only: true,
+                ..query("retry loop")
+            })
+            .unwrap();
+
+        let sessions: Vec<CaudraId> = page.hits.iter().map(|hit| hit.reference.session).collect();
+        assert_eq!(sessions, [listed.id]);
+    }
+
+    #[test_case(Some(true), &[true] ; "only_archived")]
+    #[test_case(Some(false), &[false] ; "only_unarchived")]
+    #[test_case(None, &[false, true] ; "either")]
+    fn archived_picks_sessions_by_their_archive(archived: Option<bool>, expected: &[bool]) {
+        let (_temp, mut database) = database();
+        let kept = session_with(PROJECT, TITLE, vec![user(RETRY_LOOP)]);
+        let archive = session_with(PROJECT, TITLE, vec![user(LOOP_RETRY)]);
+        for session in [&kept, &archive] {
+            database.save(session, None).unwrap();
+        }
+        database.set_archived(archive.id, true).unwrap();
+        catch_up(&database, &HistoryScope::All);
+
+        let page = database
+            .search_history(&HistoryQuery {
+                archived,
+                ..query("retry loop")
+            })
+            .unwrap();
+
+        let mut found: Vec<bool> = page
+            .hits
+            .iter()
+            .map(|hit| hit.reference.session == archive.id)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, expected);
+    }
+
+    #[test_case(true, 3; "counted")]
+    #[test_case(false, 2; "stops_after_the_page")]
+    fn uncounted_scan_reads_no_further_than_the_page(count_matches: bool, matched: usize) {
+        let (_temp, database) = retry_corpus();
+        let page = database
+            .search_history(&HistoryQuery {
+                limit: 1,
+                count_matches,
+                ..query("retry")
+            })
+            .unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert!(page.more);
+        assert_eq!(page.matched, matched);
     }
 
     #[test_case("\"retry loop\"", &[RETRY_LOOP]; "phrase")]
@@ -825,6 +941,36 @@ mod tests {
         assert_eq!(page.hits.len(), 1);
         assert_eq!(page.matched, 1);
         assert_eq!(page.hits[0].reference.session, fork.id);
+    }
+
+    #[test_case("retry"; "matching_terms")]
+    #[test_case(""; "blank_query")]
+    fn session_visibility_precedes_deduplication_paging_and_counts(text: &str) {
+        let (_temp, mut database) = database();
+        let shared = user(RETRY_LOOP);
+        let original = session_with(PROJECT, TITLE, vec![shared.clone()]);
+        let mut fork = session_with(OTHER_PROJECT, TITLE, vec![shared, user(ONLY_RETRY)]);
+        fork.updated_at = original.updated_at + 1;
+        database.save(&original, None).unwrap();
+        database.save(&fork, None).unwrap();
+        catch_up(&database, &HistoryScope::All);
+        let query = HistoryQuery {
+            limit: 1,
+            ..query(text)
+        };
+
+        let page = database
+            .search_history_where(&query, |id| id == original.id)
+            .unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].reference.session, original.id);
+        assert_eq!(page.hits[0].project, PROJECT);
+        assert_eq!(page.matched, 1);
+        assert!(!page.more);
+        assert_eq!(
+            database.search_history_where(&query, |_| false).unwrap(),
+            HistoryPage::default()
+        );
     }
 
     #[test]

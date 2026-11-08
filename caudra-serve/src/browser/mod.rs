@@ -1,0 +1,369 @@
+//! The built-in browser's routes: each project's Chromium, its viewer and DevTools sockets, the
+//! download the user consents to, the ports this user listens on, and the agent calls a terminal
+//! sends over the control socket.
+
+mod dom;
+mod reach;
+mod service;
+mod sockets;
+pub(crate) use sockets::relay_config;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use caudra_agent::tools::native::browser;
+use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
+use caudra_browser::agent::{AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply};
+use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
+use caudra_browser::ports::{self, ListeningPort};
+use caudra_browser::wire::{
+    BrowserStatus, DevtoolsTicketReply, DevtoolsTicketRequest, InstallProgress, InstallRequest,
+    TicketRequest, ViewerKind,
+};
+use http::header::{
+    ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, HOST,
+};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use serde::Serialize;
+use tokio::runtime::Handle;
+use tokio::task;
+
+use crate::acp_socket::TicketReply;
+use crate::auth::Principal;
+use crate::link::spawn_blocking;
+use crate::node::NodeState;
+use crate::projects::project_id;
+
+pub use reach::over_socket_reach;
+pub(crate) use service::Browsers;
+
+use reach::InProcess;
+
+const INSTALL_PATH: &str = "/browser/install";
+const PORTS_PATH: &str = "/browser/ports";
+const STATUS_PATH: &str = "/browser/{project}/status";
+const TICKET_PATH: &str = "/browser/{project}/ticket";
+const VIEWER_PATH: &str = "/browser/{project}/viewer/{kind}";
+const DEVTOOLS_TICKET_PATH: &str = "/browser/{project}/devtools-ticket";
+const DEVTOOLS_PATH: &str = "/browser/{project}/devtools/{tab}/{ticket}";
+const DEVTOOLS_UI_PATH: &str = "/browser/{project}/devtools-ui/{*path}";
+const DOWNLOAD_PATH: &str = "/browser/{project}/downloads/{guid}";
+/// DevTools runs with an opaque origin wherever it is framed, so it never reaches the device
+/// token or `/api`: its own socket's ticket is all it holds.
+pub(crate) const DEVTOOLS_CSP: &str =
+    "sandbox allow-scripts allow-popups allow-modals allow-downloads; frame-ancestors 'self'";
+const ASSET_CACHE: &str = "private, max-age=3600";
+/// The sandboxed frame's opaque origin loads DevTools' module scripts in CORS mode. The files are
+/// Chrome's own and hold no data, so any origin may read them.
+pub(crate) const ANY_ORIGIN: &str = "*";
+const OCTET_STREAM: &str = "application/octet-stream";
+const FALLBACK_NAME: &str = "download";
+const CONSENT_REQUIRED: &str = "Downloading a browser needs the user's consent";
+const ALREADY_INSTALLING: &str = "A browser download is already under way";
+const DEVICE_ONLY: &str =
+    "Only a signed-in browser may download a browser, with the user's consent";
+const NOT_RUNNING: &str = "This project's browser is not running";
+const NO_SUCH_TAB: &str = "No such tab in this project's browser";
+pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to [link] roots";
+const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
+const NOT_A_PROJECT: &str = "the session's directory is in no project";
+/// The largest agent call is `render.screenshot` of a page at the `render.html` limit. JSON
+/// escapes a control character to six bytes; the rest of the call fits in the headroom.
+const AGENT_BODY_LIMIT: usize = 6 * MAX_HTML_BYTES + AGENT_CALL_HEADROOM;
+const AGENT_CALL_HEADROOM: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct ErrorReply<'a> {
+    error: &'a str,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl ToString) -> Self {
+        Self {
+            status,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ErrorReply {
+                error: &self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+/// The routes a device token or the secret opens.
+pub(crate) fn routes() -> Router<Arc<NodeState>> {
+    Router::new()
+        .route(INSTALL_PATH, post(install))
+        .route(PORTS_PATH, get(listening))
+        .route(STATUS_PATH, get(status))
+        .route(TICKET_PATH, post(ticket))
+        .route(DEVTOOLS_TICKET_PATH, post(devtools_ticket))
+        .route(dom::FRAME_TICKET_PATH, post(dom::frame_ticket))
+        .route(DOWNLOAD_PATH, get(download))
+}
+
+/// The routes only the command line's secret opens.
+pub(crate) fn command_line_routes() -> Router<Arc<NodeState>> {
+    Router::new().route(
+        AGENT_PATH,
+        post(agent).layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT)),
+    )
+}
+
+/// The viewer socket: a page this server served offers a ticket for it.
+pub(crate) fn socket_routes() -> Router<Arc<NodeState>> {
+    Router::new().route(VIEWER_PATH, get(sockets::viewer))
+}
+
+/// What sandboxed frames reach from an origin no Origin check admits: DevTools' files and its
+/// socket, whose single-use ticket is the credential, and the DOM view's frame, through its
+/// single-use ticket, and resources, through the capability in their path.
+pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
+    Router::new()
+        .route(DEVTOOLS_PATH, get(sockets::devtools))
+        .route(DEVTOOLS_UI_PATH, get(devtools_asset))
+        .route(dom::FRAME_PATH, get(dom::frame))
+        .route(dom::RESOURCE_PATH, get(dom::resource))
+}
+
+fn viewer_scope(project: &str, kind: ViewerKind) -> String {
+    format!("browser/{project}/viewer/{kind:?}")
+}
+
+fn devtools_scope(project: &str, tab: &str) -> String {
+    format!("browser/{project}/devtools/{tab}")
+}
+
+/// Refuses an id no listed project has, so a profile is made only for a project.
+async fn known(state: &Arc<NodeState>, project: &str) -> Result<(), ApiError> {
+    let listing = Arc::clone(state);
+    let id = project.to_owned();
+    spawn_blocking(move || listing.projects.project(&id))
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map(drop)
+        .map_err(|error| ApiError::new(error.status(), error.message()))
+}
+
+async fn status(
+    State(state): State<Arc<NodeState>>,
+    Path(project): Path<String>,
+) -> Result<Json<BrowserStatus>, ApiError> {
+    known(&state, &project).await?;
+    Ok(Json(state.projects.browsers().status(&project)))
+}
+
+/// Starts the download the user agreed to in the web UI. The secret is refused: the agent holds
+/// it whenever it runs in a terminal, and it never downloads a browser.
+async fn install(
+    State(state): State<Arc<NodeState>>,
+    Extension(holder): Extension<Principal>,
+    Json(request): Json<InstallRequest>,
+) -> Result<(StatusCode, Json<InstallProgress>), ApiError> {
+    if holder == Principal::Cli {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, DEVICE_ONLY));
+    }
+    if !request.consent {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, CONSENT_REQUIRED));
+    }
+    let browsers = state.projects.browsers();
+    match browsers.install(request.flavor) {
+        true => Ok((StatusCode::ACCEPTED, Json(InstallProgress::Resolving))),
+        false => Err(ApiError::new(StatusCode::CONFLICT, ALREADY_INSTALLING)),
+    }
+}
+
+/// Mints the ticket one viewer socket of `kind` offers.
+async fn ticket(
+    State(state): State<Arc<NodeState>>,
+    Path(project): Path<String>,
+    Extension(holder): Extension<Principal>,
+    Json(request): Json<TicketRequest>,
+) -> Result<Json<TicketReply>, ApiError> {
+    known(&state, &project).await?;
+    state
+        .projects
+        .browsers()
+        .supervisor(&project)
+        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
+    let ticket = state
+        .auth
+        .mint_workbench_ticket(viewer_scope(&project, request.kind), holder, Instant::now())
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    Ok(Json(TicketReply { ticket }))
+}
+
+async fn devtools_ticket(
+    State(state): State<Arc<NodeState>>,
+    Path(project): Path<String>,
+    Extension(holder): Extension<Principal>,
+    Json(request): Json<DevtoolsTicketRequest>,
+) -> Result<Json<DevtoolsTicketReply>, ApiError> {
+    if state.projects.roots().is_some() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, DEVTOOLS_OUTSIDE_ROOTS));
+    }
+    known(&state, &project).await?;
+    let browser = state
+        .projects
+        .browsers()
+        .running(&project)
+        .and_then(|supervisor| supervisor.current())
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, NOT_RUNNING))?;
+    if !browser.devtools() {
+        return Err(ApiError::new(StatusCode::CONFLICT, NO_FRONTEND));
+    }
+    if browser.owner(&request.tab).is_none() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_TAB));
+    }
+    let ticket = state
+        .auth
+        .mint_workbench_ticket(
+            devtools_scope(&project, &request.tab),
+            holder,
+            Instant::now(),
+        )
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    Ok(Json(DevtoolsTicketReply {
+        frontend: format!(
+            "{}/browser/{project}/devtools-ui/{FRONTEND_PAGE}",
+            state.prefix
+        ),
+        socket: format!(
+            "{}/browser/{project}/devtools/{}/{}",
+            state.prefix,
+            request.tab,
+            ticket.expose()
+        ),
+    }))
+}
+
+/// Chrome's own DevTools files, from the project's running browser.
+async fn devtools_asset(
+    State(state): State<Arc<NodeState>>,
+    Path((project, path)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let browsers = state.projects.browsers();
+    let browser = browsers
+        .running(&project)
+        .and_then(|supervisor| supervisor.current())
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_RUNNING))?;
+    let asset = browsers
+        .assets()
+        .get(&browser, &path)
+        .await
+        .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, error))?;
+    let content_type = HeaderValue::from_str(&asset.content_type)
+        .unwrap_or(HeaderValue::from_static(OCTET_STREAM));
+    Ok((
+        [
+            (CONTENT_TYPE, content_type),
+            (
+                CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(DEVTOOLS_CSP),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static(ASSET_CACHE)),
+            (
+                ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static(ANY_ORIGIN),
+            ),
+        ],
+        asset.body.clone(),
+    )
+        .into_response())
+}
+
+async fn download(
+    State(state): State<Arc<NodeState>>,
+    Path((project, guid)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (download, path) = state
+        .projects
+        .browsers()
+        .running(&project)
+        .and_then(|supervisor| supervisor.current())
+        .and_then(|browser| browser.download(&guid))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_DOWNLOAD))?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, error))?;
+    let name: String = download
+        .name
+        .chars()
+        .filter(|character| character.is_ascii_graphic() && !matches!(character, '"' | '\\'))
+        .collect();
+    let name = if name.is_empty() {
+        FALLBACK_NAME
+    } else {
+        &name
+    };
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    Ok((
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(OCTET_STREAM)),
+            (CONTENT_DISPOSITION, disposition),
+        ],
+        Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+    )
+        .into_response())
+}
+
+/// The ports this user listens on, but the one the page reached this server at.
+async fn listening(headers: HeaderMap) -> Json<Vec<ListeningPort>> {
+    let own = headers
+        .get(HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse().ok());
+    Json(ports::scan(&own.into_iter().collect::<Vec<u16>>()).await)
+}
+
+/// One agent call from a terminal's session.
+async fn agent(
+    State(state): State<Arc<NodeState>>,
+    Json(call): Json<AgentCall>,
+) -> Json<AgentReply> {
+    Json(answer(state.projects.browsers(), call).await)
+}
+
+async fn answer(browsers: Arc<Browsers>, call: AgentCall) -> AgentReply {
+    if call.version != AGENT_PROTOCOL_VERSION {
+        return AgentReply::Error(format!(
+            "this server speaks browser protocol {AGENT_PROTOCOL_VERSION}, the caller {}; run the same Caudra version in both",
+            call.version
+        ));
+    }
+    let directory: PathBuf = call.directory;
+    let Ok(Some(project)) = task::spawn_blocking(move || project_id(&directory)).await else {
+        return AgentReply::Error(NOT_A_PROJECT.to_owned());
+    };
+    browsers.agent(&project, call.request).await.into()
+}
+
+/// Makes this server's browsers the ones the sessions this process hosts reach.
+pub(crate) fn serve_sessions(browsers: Arc<Browsers>, runtime: Handle) {
+    browser::install(Arc::new(InProcess { browsers, runtime }));
+}

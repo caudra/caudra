@@ -61,7 +61,7 @@ What every pack's reference maps onto:
 | a todo list | `todo_write` |
 | run another skill of the pack | load `<pack>/<name>` with the `skill` tool and follow it. When the text tells the user to type it, write `/<pack>:<name>`. |
 | write a skill | load `caudra-docs/skills` with the `skill` tool |
-| past sessions | `history.search` and `history.read` in `code`: `scope="session"` for this chat, `scope="project"` for this project's chats |
+| past sessions | `history.search` and `history.read` in `code`: `scope: "session"` for this chat, `scope: "project"` for this project's chats |
 | project instructions | `AGENTS.md` (Caudra also reads `CLAUDE.md`, so keep naming both where upstream does) |
 | project skills | `.caudra/skills/`, `~/.config/caudra/skills/` |
 | a temporary file | the scratch directory, which Caudra gives each project and writes to without asking: `$TMPDIR/...` in shell commands and env assignments, and in prose "the scratch directory (the `Scratch directory` path in the Environment block, `$TMPDIR` in shell commands)" on first mention. A config value nothing expands takes the placeholder `<scratch directory>/...`. Never a hard-coded `/tmp`. |

@@ -1,0 +1,2 @@
+# Goldens hold exact bytes, CRLF fixtures included, so Git must never convert them.
+*.golden -text

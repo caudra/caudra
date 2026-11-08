@@ -10,10 +10,12 @@ use std::mem;
 
 use caudra_agent::autopilot::DecisionKind;
 use caudra_agent::permissions::AutopilotNote;
+use caudra_agent::session::PendingAsk;
 use caudra_agent::types::{QUESTION_DEFERRED_REPLY, QuestionDelivery, QuestionEvent};
+use caudra_agent::{AgentEvent, Envelope};
 use caudra_storage::autopilot::AutopilotStopper;
 
-use super::{App, Status};
+use super::{App, Msg, Status};
 use crate::components::Action;
 use crate::components::document_view::COPIED_SELECTION;
 use crate::components::question_form::{QuestionForm, QuestionFormAction};
@@ -21,7 +23,6 @@ use crate::components::question_form::{QuestionForm, QuestionFormAction};
 pub(crate) const QUESTION_CLOSED_MSG: &str = "That question is no longer open";
 pub(crate) const NO_WAITING_QUESTION_MSG: &str = "No unanswered questions";
 pub(crate) const ANSWER_OPEN_QUESTION_MSG: &str = "Answer or dismiss the open question first";
-const NO_BACKGROUND_RUNTIME: &str = "this session runs no background jobs";
 pub(crate) const NOTE_DRAFT_SEPARATOR: &str = "\n\n";
 
 #[derive(Default)]
@@ -127,7 +128,7 @@ impl App {
             .deferring
             .take_if(|form| call_id.is_some() && form.call_id() == call_id)
         {
-            form.redeliver(event.delivery);
+            form.redeliver(event.request_id, event.delivery);
             return form;
         }
         let mut form = QuestionForm::new();
@@ -278,15 +279,15 @@ impl App {
         let Some(task_id) = self.question_form.deferred_task().map(str::to_owned) else {
             return;
         };
+        let request_id = self.question_form.request_id().to_owned();
         self.discard_question_btw();
         self.question_form.close();
         let answered = self
-            .background
+            .answers
             .as_ref()
-            .ok_or_else(|| NO_BACKGROUND_RUNTIME.to_owned())
-            .and_then(|tasks| tasks.answer_question(&task_id, reply));
-        if let Err(error) = answered {
-            tracing::debug!(%task_id, %error, "a deferred answer found no open question");
+            .is_some_and(|answers| answers.answer(&request_id, reply));
+        if !answered {
+            tracing::debug!(%task_id, "a deferred answer found no open question");
             self.flash(QUESTION_CLOSED_MSG.into());
         }
         self.dock_next_question();
@@ -321,9 +322,10 @@ impl App {
     pub(super) fn defer_question(&mut self) {
         self.discard_question_btw();
         self.task_interactions.question = None;
-        let subagent = self.question_subagent.take();
+        self.question_subagent = None;
+        let request_id = self.question_form.request_id().to_owned();
         self.questions.deferring = Some(mem::replace(&mut self.question_form, QuestionForm::new()));
-        self.send_to_agent(subagent.as_deref(), QUESTION_DEFERRED_REPLY.to_owned());
+        self.send_answer(&request_id, QUESTION_DEFERRED_REPLY.to_owned());
         self.dock_next_question();
     }
 
@@ -344,6 +346,32 @@ impl App {
         true
     }
 
+    pub(super) fn resolve_question(&mut self, request_id: &str) {
+        self.questions
+            .waiting
+            .retain(|waiting| waiting.form.request_id() != request_id);
+        if self
+            .questions
+            .blocking
+            .as_ref()
+            .is_some_and(|form| form.request_id() == request_id)
+        {
+            self.questions.blocking = None;
+            self.question_subagent = None;
+            self.task_interactions.question = None;
+        }
+        if self.question_form.is_open() && self.question_form.request_id() == request_id {
+            if self.question_form.deferred_task().is_some() {
+                self.discard_question_btw();
+                self.question_form.close();
+                self.dock_next_question();
+            } else {
+                self.close_blocking_question();
+            }
+        }
+        self.place_questions();
+    }
+
     /// The ask an agent waits on is over, docked or held.
     pub(super) fn close_blocking_question(&mut self) {
         self.question_subagent = None;
@@ -355,6 +383,91 @@ impl App {
         self.discard_question_btw();
         self.question_form.close();
         self.dock_next_question();
+    }
+
+    /// Keeps what answers each question and permission prompt the session raises, until the
+    /// session answers it.
+    pub(super) fn note_session_ask(&mut self, envelope: &Envelope) {
+        let (request_id, answer) = match &envelope.event {
+            AgentEvent::Question(question) => (
+                question.request_id.clone(),
+                AgentEvent::QuestionClosed {
+                    request_id: question.request_id.clone(),
+                },
+            ),
+            AgentEvent::PermissionRequest(request) => (
+                request.id.clone(),
+                AgentEvent::PermissionRequestResolved {
+                    request_id: request.id.clone(),
+                    source_request_id: request.id.clone(),
+                    by: None,
+                },
+            ),
+            AgentEvent::QuestionClosed { request_id }
+            | AgentEvent::QuestionResolved { request_id, .. }
+            | AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                self.session_asks.remove(request_id);
+                return;
+            }
+            _ => return,
+        };
+        let answer = Envelope {
+            event: answer,
+            subagent: envelope.subagent.clone(),
+            run_id: envelope.run_id,
+            workflow: envelope.workflow.clone(),
+            task: envelope.task.clone(),
+        };
+        self.session_asks.insert(request_id, answer);
+    }
+
+    /// Brings the tab's questions and permission prompts in line with `pending`, the ones its
+    /// session still waits on. It closes each the session no longer asks, raises each the tab
+    /// lacks, and updates each it holds to the session's last change.
+    pub(super) fn reconcile_asks(&mut self, pending: &[PendingAsk]) -> Vec<Action> {
+        let answered: Vec<Envelope> = self
+            .session_asks
+            .iter()
+            .filter(|(request_id, _)| !pending.iter().any(|ask| ask.request_id == **request_id))
+            .map(|(_, answer)| answer.clone())
+            .collect();
+        let asked: Vec<Envelope> = pending
+            .iter()
+            .filter_map(|ask| self.unseen_ask(ask))
+            .collect();
+        answered
+            .into_iter()
+            .chain(asked)
+            .flat_map(|envelope| self.update(Msg::Agent(Box::new(envelope))))
+            .collect()
+    }
+
+    /// The event that raises `ask` when the tab lacks it, or that updates the tab's copy to the
+    /// session's last change.
+    fn unseen_ask(&self, ask: &PendingAsk) -> Option<Envelope> {
+        let mut envelope = Envelope::clone(&ask.envelope);
+        let updated = matches!(envelope.event, AgentEvent::PermissionRequestUpdated(_));
+        if self.holds_ask(&ask.request_id) {
+            return updated.then_some(envelope);
+        }
+        if let AgentEvent::PermissionRequestUpdated(request) = envelope.event {
+            envelope.event = AgentEvent::PermissionRequest(request);
+        }
+        Some(envelope)
+    }
+
+    /// Whether the tab shows the question or permission prompt `request_id` names.
+    pub(crate) fn holds_ask(&self, request_id: &str) -> bool {
+        let names = |form: &QuestionForm| form.request_id() == request_id;
+        self.permission_prompt.holds(request_id)
+            || (self.question_form.is_open() && names(&self.question_form))
+            || self.questions.blocking.as_ref().is_some_and(names)
+            || self.questions.deferring.as_ref().is_some_and(names)
+            || self
+                .questions
+                .waiting
+                .iter()
+                .any(|waiting| names(&waiting.form))
     }
 
     /// A stop, or a session change, ends every deferred question.
@@ -380,10 +493,6 @@ impl App {
                 (self.question_form.is_open() && self.question_form.deferred_task().is_none())
                     .then_some(&self.question_form),
             )
-    }
-
-    pub(super) fn has_blocking_question(&self) -> bool {
-        self.blocking_form().is_some()
     }
 
     /// Whether an agent is parked on a question form the user must answer,

@@ -1,0 +1,885 @@
+//! Other Caudra processes linked to this server. A node dials in, over the
+//! server's socket on this machine or a WebSocket on its port from another,
+//! proves the keys it paired with, and from then on serves its sessions,
+//! files and terminals to the hub through the same [`Node`] trait as the
+//! server's own node. `channels::serve_link` is the node's side of a link.
+
+mod api;
+mod channels;
+mod command;
+mod controls;
+mod dial;
+mod headless;
+mod linked;
+mod policy;
+mod registry;
+mod routing;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::mem;
+use std::path::Path;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use caudra_link::control::{
+    Counter, Hello, Holder, Inventory, InventorySession, Message, Policy, ProcessKind,
+};
+use caudra_link::identity::{Locator, random_id};
+use caudra_link::invitation::{INVITATION_TTL, Invitations};
+use caudra_link::transport::{Frames, VerifiedLocalFrames};
+use caudra_link::{
+    Acceptor, CloseCode, HubAuthenticator, Invitation, Link, LinkError, LinkOptions, NodeIdentity,
+    PublicIdentity, Session, WIRE_VERSION,
+};
+use caudra_storage::id::CaudraId;
+use caudra_terminal_host::status::{BlockKind, PaneState};
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::VERSION;
+use crate::auth::Auth;
+use crate::instance::SERVE_DIRECTORY;
+use crate::node::{Node, NodeLookup};
+use crate::status::{HeldBy, NodePresence, SessionStatus};
+pub(crate) use api::InstanceView;
+pub(crate) use api::{
+    INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeInvitation, NodeView, node_path, routes, upgrade,
+};
+use api::{PolicyView, SessionCounts};
+pub use caudra_link::control::NodeLabel;
+pub use command::{
+    NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
+    revoke_node,
+};
+pub use controls::{LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, ProcessLinkStatus};
+pub use dial::LinkStore;
+pub use headless::{
+    HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
+    NodePolicy, hub_lines, hub_status, pair_hub, remove_hub,
+};
+pub(crate) use linked::HUB_HEADER_PREFIX;
+use linked::{HubLink, LinkedNode};
+pub(crate) use policy::PAUSED;
+#[cfg(test)]
+pub(crate) use policy::POLICY_CHANGED;
+pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn_blocking};
+pub use policy::{LiveNodePolicy, PolicySnapshot};
+use registry::{DEFAULT_SCOPES, NodeRecord, NodeRegistry, node_id};
+pub(crate) use routing::{RoutingRefusal, Selection};
+
+const IDLE: &str = "idle";
+const WORKING: &str = "working";
+const BLOCKED: &str = "blocked";
+const BLOCKED_ON_PERMISSION: &str = "blocked_on_permission";
+const BLOCKED_ON_QUESTION: &str = "blocked_on_question";
+const BLOCKED_ON_AUTH: &str = "blocked_on_auth";
+const DONE: &str = "done";
+const ERROR: &str = "error";
+const FRAGMENT: char = '#';
+/// How the nodes list names a process of this machine.
+const LOCAL_LABEL: &str = "This machine";
+/// What a server that cannot link says, before the error and the remedy.
+const LINKING_OFF: &str = "Caudra processes cannot link to this server. It could not open its link key or its list of paired nodes:";
+const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra serve --replace.";
+
+/// How the hub reaches a node: one that paired from another machine, or a
+/// process of this machine that shares the server's state, and so its key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NodeKind {
+    Remote,
+    Local,
+}
+
+/// The invitations not yet redeemed and the nodes paired, which the
+/// handshake asks before it confirms a node.
+struct Pairing {
+    registry: NodeRegistry,
+    /// Held by each redemption, on a blocking thread, while it saves the
+    /// node it trusts, so a worker that wants it awaits it instead.
+    invitations: AsyncMutex<Invitations>,
+}
+
+impl Pairing {
+    /// Whether node `id` may link, saving the name `label` gives it when it
+    /// has none yet.
+    fn admit(&self, id: &str, label: Option<&NodeLabel>) -> bool {
+        if self.registry.revoked(id) {
+            return false;
+        }
+        if let Some(label) = label
+            && let Err(error) = self.registry.name(id, label.as_str())
+        {
+            tracing::warn!(node = %id, %error, "could not save the name a node gave itself");
+        }
+        true
+    }
+}
+
+struct Trust(Arc<Pairing>);
+
+impl HubAuthenticator for Trust {
+    fn invitation<'a>(
+        &'a self,
+        locator: &'a Locator,
+    ) -> BoxFuture<'a, caudra_link::Result<[u8; 32]>> {
+        async move {
+            self.0
+                .invitations
+                .lock()
+                .await
+                .lookup(locator, Instant::now())
+        }
+        .boxed()
+    }
+
+    /// Trusts the node before it spends the invitation, under the lock
+    /// every redemption takes, so of two proofs one wins and a node whose
+    /// trust was not saved can redeem the invitation again. A redemption
+    /// its handshake dropped still runs to its end.
+    fn commit_pair<'a>(
+        &'a self,
+        locator: &'a Locator,
+        peer: &'a PublicIdentity,
+    ) -> BoxFuture<'a, caudra_link::Result<()>> {
+        let (pairing, locator, peer) = (Arc::clone(&self.0), locator.clone(), peer.clone());
+        let now = Instant::now();
+        async move {
+            let record = blocking(move || {
+                pairing
+                    .invitations
+                    .blocking_lock()
+                    .redeem(&locator, now, || pairing.registry.trust(&peer, now_ms()))
+            })
+            .await??;
+            tracing::info!(node = %record.id, "paired a node");
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn authorize<'a>(&'a self, peer: &'a PublicIdentity) -> BoxFuture<'a, caudra_link::Result<()>> {
+        let (pairing, peer) = (Arc::clone(&self.0), peer.clone());
+        async move { blocking(move || pairing.registry.authorize(&peer, now_ms()).map(drop)).await? }
+            .boxed()
+    }
+}
+
+/// Runs `work`, which reads or writes a link file, on a blocking thread, to
+/// its end even when its caller is dropped: a slow disk holds a write for
+/// as long as its fsync takes.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, LinkError> {
+    task::spawn_blocking(work)
+        .await
+        .map_err(|error| LinkError::Io(io::Error::other(error)))
+}
+
+/// One process of a node with a link open.
+struct Attached {
+    instance: Locator,
+    process_kind: ProcessKind,
+    pid: u32,
+    app_version: String,
+    linked_at: u64,
+    epoch: u64,
+    link: HubLink,
+    policy: PolicyView,
+}
+
+/// A session a node announced, as it last told it.
+struct Announced {
+    holder: Holder,
+    pid: u32,
+    state: Option<PaneState>,
+    offline: bool,
+}
+
+/// A node with the processes it has linked, newest last, and the sessions
+/// they announced, which stay, offline, once the process that holds them
+/// goes.
+struct Linked {
+    kind: NodeKind,
+    instances: Vec<Attached>,
+    sessions: BTreeMap<CaudraId, Announced>,
+}
+
+/// Why a server links no process. It opens its key and its paired nodes
+/// once, as it starts, so this lasts until it restarts.
+#[derive(Debug, thiserror::Error)]
+#[error("{} {}. {}", LINKING_OFF, .0, RESTART_TO_LINK)]
+pub(crate) struct LinkingUnavailable(#[from] LinkError);
+
+/// The server's side of every link: the handshake with its key, the nodes
+/// it trusts, and the links open now.
+pub(crate) struct LinkHub {
+    acceptor: Acceptor<Trust>,
+    pairing: Arc<Pairing>,
+    hello: Hello,
+    epoch: AtomicU64,
+    linked: Mutex<HashMap<String, Linked>>,
+    /// Each node that linked, unlinked, or was revoked since the server
+    /// started, as it last did.
+    presences: Mutex<BTreeMap<String, NodePresence>>,
+    changed: Notify,
+    auth: Arc<Auth>,
+    stop: CancellationToken,
+    /// The remote nodes whose links the stop ended, with when, saved by
+    /// [`Self::note_seen_at_stop`] once the server's runtime stopped.
+    seen_at_stop: Mutex<Vec<(String, u64)>>,
+}
+
+impl LinkHub {
+    /// The hub of the state whose persistent root is `persistent`, keyed
+    /// by that state's own key, so a process sharing the state links as
+    /// itself. The root is resolved first: the key and the registry refuse
+    /// a path through a link, and a home reached through one is common.
+    pub(crate) fn open(
+        persistent: &Path,
+        auth: Arc<Auth>,
+        stop: CancellationToken,
+    ) -> Result<Self, LinkingUnavailable> {
+        let root = persistent.canonicalize().map_err(LinkError::Io)?;
+        let identity = NodeIdentity::load_or_create(&root)?;
+        let public = identity.public().clone();
+        let pairing = Arc::new(Pairing {
+            registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
+            invitations: AsyncMutex::default(),
+        });
+        Ok(Self {
+            acceptor: Acceptor::new(identity, Trust(Arc::clone(&pairing))),
+            pairing,
+            hello: hello(&public, random_id()?, ProcessKind::Server),
+            epoch: AtomicU64::default(),
+            linked: Mutex::default(),
+            presences: Mutex::default(),
+            changed: Notify::new(),
+            auth,
+            stop,
+            seen_at_stop: Mutex::default(),
+        })
+    }
+
+    /// Mints an invitation that pairs one node, once, within five minutes,
+    /// with a URL for each of `addresses` the node may dial.
+    pub(crate) async fn invite(&self, addresses: &[Url]) -> Result<NodeInvitation, LinkError> {
+        let first = addresses.first().ok_or(LinkError::Invitation)?;
+        let invitation =
+            Invitation::generate(first.clone(), self.acceptor.identity().fingerprint())?;
+        self.pairing
+            .invitations
+            .lock()
+            .await
+            .insert(&invitation, Instant::now())?;
+        let pairing_url = invitation.pairing_url();
+        let (_, fragment) = pairing_url
+            .split_once(FRAGMENT)
+            .ok_or(LinkError::Invitation)?;
+        let urls = addresses
+            .iter()
+            .map(|address| {
+                Invitation::parse(&format!("{address}{FRAGMENT}{fragment}"))
+                    .map(|invitation| invitation.pairing_url())
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(NodeInvitation {
+            urls,
+            expires_at: now_ms() + duration_ms(INVITATION_TTL),
+        })
+    }
+
+    pub(crate) async fn accept(&self, frames: Frames) -> Result<Session, LinkError> {
+        self.acceptor.accept(frames).await
+    }
+
+    pub(crate) async fn accept_local(
+        &self,
+        frames: VerifiedLocalFrames,
+    ) -> Result<Session, LinkError> {
+        self.acceptor.accept_local(frames, true).await
+    }
+
+    /// Serves the link `session` opened until it ends or the server stops.
+    /// The sessions it announced stay, offline, once it goes.
+    pub(crate) async fn serve(self: Arc<Self>, session: Session) {
+        let peer = session.peer_identity().clone();
+        let id = node_id(&peer);
+        let kind = if peer == *self.acceptor.identity() {
+            NodeKind::Local
+        } else {
+            NodeKind::Remote
+        };
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let options = LinkOptions {
+            hello: self.hello.clone(),
+            link_epoch: Counter(epoch),
+            authorize: Arc::new(|_| Err(LinkError::Closed(CloseCode::PolicyDenied))),
+        };
+        let (link, driver) = match Link::start(session, options) {
+            Ok(started) => started,
+            Err(error) => {
+                tracing::warn!(node = %id, %error, "a link did not start");
+                return;
+            }
+        };
+        let driven = tokio::spawn(driver);
+        let link = HubLink::new(link);
+        let instance = match link.link.ready().await {
+            Ok(negotiated) => {
+                let instance = negotiated.peer.instance.clone();
+                if self.attach(&id, kind, epoch, &negotiated.peer, &link).await {
+                    self.listen(&id, &instance, &link).await;
+                }
+                Some(instance)
+            }
+            Err(error) => {
+                tracing::debug!(node = %id, %error, "a link ended before its hello");
+                None
+            }
+        };
+        let code = match driven.await {
+            Ok(Ok(())) => CloseCode::Normal,
+            Ok(Err(error)) => error.close_code(),
+            Err(_) => CloseCode::LinkLost,
+        };
+        link.close(code.clone());
+        if let Some(instance) = instance {
+            self.detach(&id, &instance, epoch);
+        }
+        if kind == NodeKind::Remote {
+            self.note_link_ended(&id).await;
+        }
+        tracing::info!(node = %id, ?code, "a node's link ended");
+    }
+
+    /// [`Self::note_seen`] for a link that ended now, off the runtime's
+    /// workers.
+    async fn note_link_ended(self: &Arc<Self>, id: &str) {
+        let (hub, id, at) = (Arc::clone(self), id.to_owned(), now_ms());
+        let _ = blocking(move || hub.note_seen(&id, at)).await;
+    }
+
+    /// Saves that node `id` was linked until `at`. A link the stop ended is
+    /// saved after the runtime stopped, so a slow disk never holds the stop.
+    fn note_seen(&self, id: &str, at: u64) {
+        if self.stop.is_cancelled() {
+            self.seen_at_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((id.to_owned(), at));
+        } else {
+            self.save_seen(id, at);
+        }
+    }
+
+    /// Saves when each link the stop ended was last linked.
+    pub(crate) fn note_seen_at_stop(&self) {
+        let seen = mem::take(
+            &mut *self
+                .seen_at_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (id, at) in seen {
+            self.save_seen(&id, at);
+        }
+    }
+
+    fn save_seen(&self, id: &str, at: u64) {
+        if let Err(error) = self.pairing.registry.seen(id, at) {
+            tracing::warn!(node = %id, %error, "could not note when a node was last seen");
+        }
+    }
+
+    /// The node by `id`, while one of its processes has a link open.
+    pub(crate) async fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
+        if let Some(node) = self
+            .linked()
+            .get(id)
+            .filter(|node| !node.instances.is_empty())
+        {
+            let attached = match node.select(selection) {
+                Ok(attached) => attached,
+                Err(refusal) => return NodeLookup::Refused(refusal),
+            };
+            let node: Arc<dyn Node> = Arc::new(LinkedNode::new(
+                attached.link.clone(),
+                Arc::clone(&self.auth),
+            ));
+            return NodeLookup::Found(node);
+        }
+        let pairing = Arc::clone(&self.pairing);
+        match blocking(move || pairing.registry.list()).await {
+            Ok(Ok(nodes))
+                if nodes
+                    .iter()
+                    .any(|node| node.id == id && node.revoked_at.is_none()) =>
+            {
+                NodeLookup::Offline
+            }
+            _ => NodeLookup::Unknown,
+        }
+    }
+
+    /// Revokes node `id`: once that is saved, or denied in memory when it
+    /// cannot be, every link of the node closes, and none opens again.
+    /// False when no node has that id. It runs to its end even when its
+    /// caller is dropped.
+    pub(crate) async fn revoke(self: &Arc<Self>, id: &str) -> Result<bool, LinkError> {
+        let (hub, id) = (Arc::clone(self), id.to_owned());
+        blocking(move || hub.revoke_now(&id)).await?
+    }
+
+    fn revoke_now(&self, id: &str) -> Result<bool, LinkError> {
+        let revoked = self.pairing.registry.revoke(id, now_ms());
+        if !matches!(revoked, Ok(false)) {
+            let mut linked = self.linked();
+            if let Some(node) = linked.remove(id) {
+                for attached in node.instances {
+                    attached.link.close(CloseCode::Revoked);
+                }
+            }
+            self.note_presence(id, None, true);
+            drop(linked);
+            self.changed.notify_one();
+        }
+        revoked
+    }
+
+    /// Names node `id` `label`, and answers it as listed, or `None` when no
+    /// node has that id.
+    pub(crate) async fn relabel(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> Result<Option<NodeView>, LinkError> {
+        let (pairing, node, label) = (Arc::clone(&self.pairing), id.to_owned(), label.to_owned());
+        let Some(record) = blocking(move || pairing.registry.relabel(&node, &label)).await?? else {
+            return Ok(None);
+        };
+        Ok(Some(paired_view(record, self.linked().get(id))))
+    }
+
+    /// Every node this hub paired, and each process of this machine linked
+    /// now.
+    pub(crate) async fn views(&self) -> Result<Vec<NodeView>, LinkError> {
+        let pairing = Arc::clone(&self.pairing);
+        let records = blocking(move || pairing.registry.list()).await??;
+        let linked = self.linked();
+        let mut views: Vec<NodeView> = linked
+            .iter()
+            .filter(|(_, node)| node.kind == NodeKind::Local)
+            .map(|(id, node)| local_view(id.clone(), node))
+            .collect();
+        views.extend(records.into_iter().map(|record| {
+            let node = linked.get(&record.id);
+            paired_view(record, node)
+        }));
+        Ok(views)
+    }
+
+    /// What each session a node announced does, offline once the process
+    /// that holds it went.
+    pub(crate) fn statuses(&self) -> Vec<SessionStatus> {
+        self.linked()
+            .iter()
+            .flat_map(|(id, node)| {
+                node.sessions.iter().map(|(&session, announced)| {
+                    SessionStatus::held(
+                        session,
+                        HeldBy {
+                            node: id.clone(),
+                            instance: announced.holder.instance.to_string(),
+                            kind: announced.holder.kind.clone(),
+                            pid: announced.pid,
+                        },
+                        announced.state,
+                        announced.offline,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// The sessions announced by processes that share the server's state,
+    /// so that they save them in the server's own store.
+    pub(crate) fn sharing_state(&self) -> Vec<CaudraId> {
+        self.linked()
+            .values()
+            .filter(|node| node.kind == NodeKind::Local)
+            .flat_map(|node| node.sessions.keys().copied())
+            .collect()
+    }
+
+    pub(crate) fn presences(&self) -> BTreeMap<String, NodePresence> {
+        self.noted_presences().clone()
+    }
+
+    /// Wakes as a node's sessions or links change.
+    pub(crate) async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    /// Adds the process `hello` names to node `id`, in place of a link it
+    /// had open before, and names a paired node as its hello does when it
+    /// has no name yet. Its initial policy is registered with the process.
+    /// False when the node was revoked meanwhile: a revoke that lands after
+    /// [`Self::admit`] is seen under `linked`, the lock it closes links in.
+    async fn attach(
+        &self,
+        id: &str,
+        kind: NodeKind,
+        epoch: u64,
+        hello: &Hello,
+        link: &HubLink,
+    ) -> bool {
+        let admitted = kind == NodeKind::Local || self.admit(id, hello.label.clone()).await;
+        let mut linked = self.linked();
+        if !admitted || self.noted_revoked(id) {
+            link.close(CloseCode::Revoked);
+            return false;
+        }
+        let node = linked.entry(id.to_owned()).or_insert_with(|| Linked {
+            kind,
+            instances: Vec::new(),
+            sessions: BTreeMap::new(),
+        });
+        if let Some(index) = node
+            .instances
+            .iter()
+            .position(|attached| attached.instance == hello.instance)
+        {
+            node.instances
+                .remove(index)
+                .link
+                .close(CloseCode::Superseded);
+        }
+        node.instances.push(Attached {
+            instance: hello.instance.clone(),
+            process_kind: hello.process_kind.clone(),
+            pid: hello.pid,
+            app_version: hello.app_version.clone(),
+            linked_at: now_ms(),
+            epoch,
+            link: link.clone(),
+            policy: hello.policy.clone().into(),
+        });
+        self.note_presence(id, Some(node), false);
+        drop(linked);
+        tracing::info!(node = %id, ?kind, process = ?hello.process_kind, "a node linked");
+        self.changed.notify_one();
+        true
+    }
+
+    /// [`Pairing::admit`], off the runtime's workers.
+    async fn admit(&self, id: &str, label: Option<NodeLabel>) -> bool {
+        let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
+        blocking(move || pairing.admit(&id, label.as_ref()))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Takes the link of `epoch` off node `id`, and marks the sessions its
+    /// process held offline.
+    fn detach(&self, id: &str, instance: &Locator, epoch: u64) {
+        let mut linked = self.linked();
+        let Some(node) = linked.get_mut(id) else {
+            return;
+        };
+        node.instances.retain(|attached| attached.epoch != epoch);
+        let online = !node.instances.is_empty();
+        if !node
+            .instances
+            .iter()
+            .any(|attached| attached.instance == *instance)
+        {
+            for announced in node.sessions.values_mut() {
+                announced.offline |= announced.holder.instance == *instance;
+            }
+        }
+        if node.kind == NodeKind::Local && !online {
+            linked.remove(id);
+        }
+        self.note_presence(id, linked.get(id), false);
+        drop(linked);
+        self.changed.notify_one();
+    }
+
+    /// Hears what node `id`'s process `instance` announces until its link
+    /// ends or the server stops.
+    async fn listen(&self, id: &str, instance: &Locator, link: &HubLink) {
+        let mut control = link.link.control();
+        let mut inventory = Inventory::default();
+        loop {
+            let message = tokio::select! {
+                message = control.recv() => message,
+                () = self.stop.cancelled() => {
+                    link.close(CloseCode::Normal);
+                    return;
+                }
+            };
+            let heard = match message {
+                Ok(message @ Message::Inventory { .. }) => {
+                    inventory.push(&message).map(|complete| {
+                        if let Some((_, sessions)) = complete {
+                            self.announce(id, instance, sessions);
+                        }
+                    })
+                }
+                Ok(Message::Status { session, state, .. }) => {
+                    self.tell(id, instance, &session, &state);
+                    Ok(())
+                }
+                Ok(Message::Policy(policy)) => {
+                    let revision = policy.revision;
+                    self.note_policy(id, instance, policy.into());
+                    control.send(Message::PolicyAck { revision })
+                }
+                Ok(Message::Unlink { .. }) => {
+                    link.close(CloseCode::LinkDisabled);
+                    return;
+                }
+                Ok(message) => {
+                    tracing::debug!(node = %id, ?message, "ignored a control message");
+                    Ok(())
+                }
+                Err(error) => {
+                    tracing::debug!(node = %id, %error, "a node's control channel ended");
+                    return;
+                }
+            };
+            if let Err(error) = heard {
+                tracing::warn!(node = %id, %error, "closed a link that broke its protocol");
+                link.close(error.close_code());
+                return;
+            }
+        }
+    }
+
+    /// Replaces what `instance` of node `id` announced with `sessions`, and
+    /// forgets what processes of the node that are gone announced.
+    fn announce(&self, id: &str, instance: &Locator, sessions: Vec<InventorySession>) {
+        let mut linked = self.linked();
+        let Some(node) = linked.get_mut(id) else {
+            return;
+        };
+        let Some(attached) = node
+            .instances
+            .iter()
+            .find(|attached| attached.instance == *instance)
+        else {
+            return;
+        };
+        let pid = attached.pid;
+        let mut kept: BTreeMap<CaudraId, Option<PaneState>> = BTreeMap::new();
+        let instances = &node.instances;
+        node.sessions.retain(|session, announced| {
+            let theirs = announced.holder.instance == *instance;
+            if theirs {
+                kept.insert(*session, announced.state);
+            }
+            let gone = !instances
+                .iter()
+                .any(|attached| attached.instance == announced.holder.instance);
+            !theirs && !gone
+        });
+        for announced in sessions {
+            if announced.holder.instance != *instance {
+                continue;
+            }
+            let Ok(session) = announced.session.parse::<CaudraId>() else {
+                continue;
+            };
+            node.sessions.insert(
+                session,
+                Announced {
+                    holder: announced.holder,
+                    pid,
+                    state: kept.get(&session).copied().flatten(),
+                    offline: false,
+                },
+            );
+        }
+        drop(linked);
+        self.changed.notify_one();
+    }
+
+    fn tell(&self, id: &str, instance: &Locator, session: &str, state: &str) {
+        let Ok(session) = session.parse::<CaudraId>() else {
+            return;
+        };
+        if let Some(announced) = self
+            .linked()
+            .get_mut(id)
+            .and_then(|node| node.sessions.get_mut(&session))
+            .filter(|session| session.holder.instance == *instance)
+        {
+            announced.state = parse_state(state);
+        }
+        self.changed.notify_one();
+    }
+
+    /// Notes how node `id` stands, as `node` holds it while the hub keeps
+    /// one, for the streams to tell. Called with `linked` held, so a newer
+    /// presence never lands before an older one.
+    fn note_presence(&self, id: &str, node: Option<&Linked>, revoked: bool) {
+        let presence = NodePresence {
+            node: id.to_owned(),
+            online: node.is_some_and(|node| !node.instances.is_empty()),
+            revoked,
+            instances: instance_views(node),
+        };
+        self.noted_presences()
+            .insert(presence.node.clone(), presence);
+    }
+
+    /// Whether this hub revoked node `id` since it started. Revoking notes
+    /// it with `linked` held, and nothing notes the node again after.
+    fn noted_revoked(&self, id: &str) -> bool {
+        self.noted_presences()
+            .get(id)
+            .is_some_and(|presence| presence.revoked)
+    }
+
+    fn note_policy(&self, id: &str, instance: &Locator, policy: PolicyView) {
+        let mut linked = self.linked();
+        let Some(node) = linked.get_mut(id) else {
+            return;
+        };
+        let Some(attached) = node
+            .instances
+            .iter_mut()
+            .find(|attached| attached.instance == *instance)
+        else {
+            return;
+        };
+        if policy.revision <= attached.policy.revision {
+            return;
+        }
+        attached.policy = policy;
+        self.note_presence(id, Some(node), false);
+        drop(linked);
+        self.changed.notify_one();
+    }
+
+    fn linked(&self) -> MutexGuard<'_, HashMap<String, Linked>> {
+        self.linked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn noted_presences(&self) -> MutexGuard<'_, BTreeMap<String, NodePresence>> {
+        self.presences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A paired node as listed, and as it is linked now if it is.
+fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
+    let label = record.label().to_owned();
+    NodeView {
+        created_at: Some(record.created_at),
+        last_seen: Some(record.last_seen),
+        revoked_at: record.revoked_at,
+        scopes: record.scopes,
+        ..linked_view(record.id, label, NodeKind::Remote, linked)
+    }
+}
+
+/// A process of this machine linked now, which pairs with nothing.
+fn local_view(id: String, linked: &Linked) -> NodeView {
+    NodeView {
+        scopes: DEFAULT_SCOPES.map(str::to_owned).into(),
+        ..linked_view(id, LOCAL_LABEL.to_owned(), NodeKind::Local, Some(linked))
+    }
+}
+
+fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked>) -> NodeView {
+    let instances = instance_views(linked);
+    let sessions = linked.map_or_else(SessionCounts::default, |node| SessionCounts {
+        total: node.sessions.len(),
+        offline: node
+            .sessions
+            .values()
+            .filter(|session| session.offline)
+            .count(),
+    });
+    NodeView {
+        id,
+        label,
+        kind,
+        online: !instances.is_empty(),
+        instances,
+        sessions,
+        scopes: BTreeSet::new(),
+        created_at: None,
+        last_seen: None,
+        revoked_at: None,
+    }
+}
+
+fn instance_views(linked: Option<&Linked>) -> Vec<InstanceView> {
+    linked.map_or_else(Vec::new, |node| {
+        node.instances
+            .iter()
+            .map(|attached| InstanceView {
+                instance: attached.instance.to_string(),
+                process_kind: attached.process_kind.clone(),
+                pid: attached.pid,
+                app_version: attached.app_version.clone(),
+                linked_at: attached.linked_at,
+                policy: attached.policy.clone(),
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessKind) -> Hello {
+    Hello {
+        node_key: identity.ed25519_public.clone(),
+        noise_key: identity.x25519_public.clone(),
+        instance,
+        process_kind: kind,
+        pid: process::id(),
+        app_version: VERSION.to_owned(),
+        link_versions: BTreeSet::from([WIRE_VERSION]),
+        native_version: None,
+        features: BTreeSet::new(),
+        required_features: BTreeSet::new(),
+        policy: Policy::default(),
+        label: None,
+    }
+}
+
+fn parse_state(name: &str) -> Option<PaneState> {
+    Some(match name {
+        IDLE => PaneState::Idle,
+        WORKING => PaneState::Working,
+        BLOCKED => PaneState::Blocked(None),
+        BLOCKED_ON_PERMISSION => PaneState::Blocked(Some(BlockKind::Permission)),
+        BLOCKED_ON_QUESTION => PaneState::Blocked(Some(BlockKind::Question)),
+        BLOCKED_ON_AUTH => PaneState::Blocked(Some(BlockKind::Auth)),
+        DONE => PaneState::Done,
+        ERROR => PaneState::Error,
+        _ => return None,
+    })
+}
+
+pub(crate) fn now_ms() -> u64 {
+    u64::try_from(Timestamp::now().as_millisecond()).unwrap_or_default()
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}

@@ -16,14 +16,14 @@ use super::model::{Model, explore};
 use super::second::{Role, SecondModel};
 use super::text::rule_sentences;
 
-const MAPPING_NAME: &str = "Test.map.rhai";
+const MAPPING_NAME: &str = "Test.map.mjs";
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/statechart");
 
 pub(super) const PAY_MAP: &str = r#"
-    fn reader_actions() { ["Pay"] }
-    fn state(v) { v.screen + ["", ", charged", ", charged twice"][v.charges] }
-    fn step(a) { #{ Pay: "you pay", Charge: "the bank charges you", Refund: "the bank refunds you" }[a] ?? "" }
-    fn cause() { "each charge request charges again" }
+    export const readerActions = ["Pay"];
+    export const state = (v) => v.screen + ["", ", charged", ", charged twice"][v.charges];
+    export const step = (a) => ({ Pay: "you pay", Charge: "the bank charges you", Refund: "the bank refunds you" })[a] ?? "";
+    export const cause = () => "each charge request charges again";
 "#;
 pub(super) const PAY_CFG: &str =
     "SPECIFICATION Spec\n\\* The reader's rule.\nINVARIANTS\n  NoDoubleCharge\n";
@@ -37,7 +37,7 @@ pub(super) struct Spec {
 }
 
 impl Spec {
-    /// Explores module `name` from `tla` under `cfg`, labelled by the Rhai `mapping`.
+    /// Explores module `name` from `tla` under `cfg`, labelled by the JavaScript `mapping`.
     pub(super) fn new(name: &str, tla: &str, cfg: &str, mapping: &str) -> Self {
         Self {
             model: explore_text(name, tla, cfg),

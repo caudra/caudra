@@ -1,0 +1,261 @@
+export interface ScriptedTurn {
+  hold?: boolean
+  text?: string
+  thinking?: string
+  tool?: { name: string; arguments: Record<string, unknown> }
+}
+
+export interface Scenario {
+  prompt: string
+  turns: ScriptedTurn[]
+}
+
+export const SMOKE_PROMPT = "Read the local fixture for the web smoke test."
+export const SMOKE_REPLY = "The local fixture says hello. The scripted reply is complete."
+export const IMAGE_PROMPT = "Inspect the pasted composer image."
+export const IMAGE_REPLY = "The pasted image reached the scripted model."
+export const HOLD_PROMPT = "Hold this composer turn until released."
+export const HOLD_STATUS = "The composer test turn is waiting for release."
+export const STEER_PROMPT = "Use this steering instruction in the active turn."
+export const STEER_REPLY = "The steering instruction reached the active turn."
+export const QUEUE_PROMPT = "Run the edited composer follow-up."
+export const QUEUE_REPLY = "The edited queue item ran in its own turn."
+export const QUEUE_SECOND_PROMPT = "Run the second server-queued prompt."
+export const QUEUE_SECOND_REPLY = "The second server-queued prompt reached the model."
+export const MENTION_PROMPT = "Read the selected composer file context."
+export const MENTION_REPLY = "The selected file context reached the model."
+export const RETRY_PROMPT = "Replace this reply when the turn is retried."
+export const RETRY_FIRST_REPLY = "This is the original reply before retry."
+export const RETRY_NEXT_REPLY = "This is the replacement reply after retry."
+export const TIMELINE_PROMPT = "Exercise the structured timeline cards."
+export const CHILD_PROMPT = "Reply with the timeline child result."
+export const ORCHESTRATION_PROMPT = "Start a child for the browser orchestration check."
+export const ORCHESTRATION_CHILD = "Keep working until the browser guides this child."
+export const ORCHESTRATION_LABEL = "Check browser orchestration"
+export const ORCHESTRATION_GUIDE = "Read the fixture again using browser guidance."
+export const ORCHESTRATION_GUIDED = "The child followed the browser guidance."
+export const ORCHESTRATION_GUIDE_WAIT = "The guided child is still working."
+export const ORCHESTRATION_REPLACE = "Replace this child turn from the browser."
+export const ORCHESTRATION_REPLACED = "The child started the replacement turn."
+export const ORCHESTRATION_REPLACE_WAIT = "The replacement child is still working."
+export const ORCHESTRATION_FIRST = "The child saved its first checkpoint."
+export const ORCHESTRATION_LATEST = "The child saved its latest checkpoint."
+export const ORCHESTRATION_WAIT = "The child is waiting for browser guidance."
+export const ORCHESTRATION_PAGE_MESSAGES = 50
+const ORCHESTRATION_CHECKPOINTS = 28
+export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n```"
+export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
+export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
+export const MOBILE_WIDE_LINE = `export const wideLine = "${"phone-layout-".repeat(24)}end"`
+const MOBILE_REPLY = `${MOBILE_REPLY_START}\n\n\`\`\`typescript\n${MOBILE_WIDE_LINE}\n\`\`\`\n\n| Viewport | Width | Height | Touch | Keyboard | Bottom bar | Composer | Diff style | Terminal keys |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| Small phone | 375 | 812 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Phone | 390 | 844 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Tablet | 768 | 1024 | yes | soft | shown | sticky | split or unified | Esc Ctrl Tab arrows |\n\nA long unbroken token: ${"x".repeat(160)}`
+export const LONG_PROMPT = "Replay the long timeline fixture."
+export const LONG_REPLY = "Long timeline stream finished."
+export const CITE_PROMPT = "Write a reply for the composer citation check."
+export const CITE_QUOTE = "Cite this sentence from the scripted reply."
+export const CITE_REPLY = `${CITE_QUOTE} The rest stays out of the quote.`
+export const CITE_FOLLOWUP = "Answer using the quoted context."
+export const CITE_FOLLOWUP_REPLY = "The quoted context reached the model."
+export const MEDIA_PROMPT = "Exercise the browser media viewers."
+export const MEDIA_REPLY = "The media preview is ready."
+export const PREVIEWS_PROMPT = "Write the shared preview fixtures."
+export const PREVIEWS_REPLY = "The shared preview files are ready."
+export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
+export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+<style>.exported-bar{fill:#a5bcdf}</style>
+<rect width="640" height="360" rx="24" fill="#183f39"/>
+<text x="40" y="65" fill="#e8f5ef" font-size="30" font-family="sans-serif">Local build results</text>
+<rect id="styled-bar" x="40" y="150" width="120" height="150" fill="#ff0000" style="fill:#8ed2b5"/>
+<rect id="classed-bar" class="exported-bar" x="200" y="110" width="120" height="190" fill="#ff0000"/>
+<rect x="360" y="90" width="120" height="210" fill="#f1cb7a"/>
+</svg>`
+export const PREVIEW_MARKDOWN = "# Preview notes\n\nCode, math and diagrams use the chat renderer.\n\n```typescript\nconst result = 42\n```\n\n$6 \\times 7 = 42$\n\n```mermaid\nflowchart LR\n  Read --> Preview --> Verify\n```\n\n![Blocked remote image](https://external.invalid/markdown.png)\n"
+export function previewWav() {
+  const samples = 65_536
+  const bytes = Buffer.alloc(44 + samples, 64)
+  bytes.write("RIFF", 0)
+  bytes.writeUInt32LE(bytes.length - 8, 4)
+  bytes.write("WAVEfmt ", 8)
+  bytes.writeUInt32LE(16, 16)
+  bytes.writeUInt16LE(1, 20)
+  bytes.writeUInt16LE(1, 22)
+  bytes.writeUInt32LE(8000, 24)
+  bytes.writeUInt32LE(8000, 28)
+  bytes.writeUInt16LE(1, 32)
+  bytes.writeUInt16LE(8, 34)
+  bytes.write("data", 36)
+  bytes.writeUInt32LE(samples, 40)
+  return bytes
+}
+export const PREVIEW_HTML = `<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>body{margin:0;padding:24px;box-sizing:border-box;font:16px system-ui;background:var(--background,#fff);color:var(--foreground,#111)}h1{font-size:24px}button{padding:12px 18px;background:var(--primary,#333);color:var(--primary-foreground,#fff);border:0;border-radius:8px}.bar{height:48px;margin-top:16px;background:var(--accent,#eee);border:1px solid var(--border,#999)}#details{display:none;height:160px}#details.open{display:block}</style></head><body><main><h1>Themed build report</h1><p id="theme">Waiting for theme</p><button id="grow">Show details</button><div class="bar"></div><div id="details">More build details</div></main><script>const report=()=>parent.postMessage({type:'caudra:height',version:1,height:document.body.getBoundingClientRect().height},'*');addEventListener('message',event=>{const m=event.data;if(event.source!==parent||m?.type!=='caudra:theme'||m.version!==1)return;document.body.dataset.theme=m.theme;document.querySelector('#theme').textContent=m.theme+' theme';for(const [key,value] of Object.entries(m.colors))document.documentElement.style.setProperty('--'+key,value);report()});document.querySelector('#grow').onclick=()=>{document.querySelector('#details').classList.toggle('open');report()};new ResizeObserver(report).observe(document.body);</script></body></html>`
+export const MEDIA_HTML = `<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>body{margin:0;padding:24px;font:16px system-ui;background:#f1f5f9;color:#172c3c}h1{font-size:24px}.bars{display:flex;align-items:end;gap:12px;height:120px;margin:24px 0}.bars div{flex:1;background:#277568;border-radius:8px 8px 0 0}button{padding:12px 18px;border:0;border-radius:8px;background:#173f39;color:white}body[data-theme=dark]{background:#152c28;color:#e6f3ed}</style></head><body><h1>Build activity</h1><p id="status">Loading</p><div class="bars"><div style="height:45%"></div><div style="height:80%"></div><div style="height:60%"></div><div style="height:100%"></div></div><button id="increment">Add build</button><span id="count">4 builds</span><script>document.getElementById('status').textContent='Script ran';try{parent.localStorage.getItem('caudra-device-token');document.body.dataset.storage='exposed'}catch{document.body.dataset.storage='blocked'}let count=4;document.getElementById('increment').onclick=()=>document.getElementById('count').textContent=(++count)+' builds';addEventListener('message',event=>{if(event.data.type==='caudra:theme')document.body.dataset.theme=event.data.theme})</script></body></html>`
+export const W8B_PROMPT = "Show the chart images and the fullscreen report."
+export const W8B_REPLY = "The chart images and the report are ready."
+export const W8B_HTML = `<!doctype html><html><body style="margin:0;font:16px system-ui"><h1 id="report">Fullscreen report</h1></body></html>`
+const W8B_MARKDOWN = `${W8B_REPLY}\n\nHere is ![Session chart](assets/session%20chart.png) from this directory, ![Parent chart](../parent.png) from the repository root, and ![Remote chart](https://external.invalid/chart.png) from the web.`
+export const W8D_PROMPT = "Write the two files for the changed files check."
+export const W8D_REPLY = "Both changed files are written."
+export const W8D_FILES = { "w8d/notes/first.md": "# First\n\nWritten by the scripted turn.\n", "w8d/second.ts": "export const second = 2\n" }
+export const W8D_SHELL_PROMPT = "Run the shell command for the may-miss check."
+export const W8D_SHELL_REPLY = "The shell command ran."
+export const BTW_QUESTION = "Which files did the scripted turn write?"
+export const BTW_THINKING = "The conversation names the two files."
+export const BTW_ANSWER = "It wrote the notes file and the second module."
+export const BTW_FOLLOWUP = "And which one is TypeScript?"
+export const BTW_FOLLOWUP_ANSWER = "The second module is the TypeScript one."
+export const BTW_HOLD = "Hold this side answer until it is stopped."
+export const BTW_HOLD_TEXT = "The side answer is waiting."
+export const NODE_PROMPT = "Write the note on the linked node."
+export const NODE_NOTE = "node-note.md"
+export const NODE_NOTE_TEXT = "# Written on the linked node\n"
+export const NODE_REPLY = "The note is written on the linked node."
+export const CANCEL_PROMPT = "Read the fixture, then wait for the fenced stop."
+export const CANCEL_STATUS = "The fenced turn is waiting for Stop."
+export const AFTER_COMPACT_PROMPT = "Answer once the context is compacted."
+export const AFTER_COMPACT_REPLY = "The compacted session still answers."
+export const UNSCRIPTED_REPLY = "Web smoke session"
+export const SCENARIOS: Scenario[] = [{
+  prompt: SMOKE_PROMPT,
+  turns: [
+    { thinking: "I will read the local fixture.", text: "Reading the fixture now.", tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: SMOKE_REPLY },
+  ],
+},
+  { prompt: ORCHESTRATION_PROMPT, turns: [
+    { tool: { name: "task", arguments: { description: ORCHESTRATION_LABEL, prompt: ORCHESTRATION_CHILD, background: true, model: "scripted/scripted" } } },
+    { text: "The orchestration child is running." },
+  ] },
+  { prompt: ORCHESTRATION_CHILD, turns: [
+    { text: ORCHESTRATION_FIRST, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    ...Array.from({ length: ORCHESTRATION_CHECKPOINTS }, (_, index) => ({ text: `Checkpoint ${index + 1} is saved.`, tool: { name: "file_grep", arguments: { pattern: `checkpoint-${index + 1}`, include: "fixture.txt" } } })),
+    { text: ORCHESTRATION_LATEST, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: ORCHESTRATION_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+  ] },
+  { prompt: ORCHESTRATION_GUIDE, turns: [
+    { text: ORCHESTRATION_GUIDED, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: ORCHESTRATION_GUIDE_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+  ] },
+  { prompt: ORCHESTRATION_REPLACE, turns: [
+    { text: ORCHESTRATION_REPLACED, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: ORCHESTRATION_REPLACE_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+  ] },
+  { prompt: IMAGE_PROMPT, turns: [{ text: IMAGE_REPLY }] },
+  { prompt: PREVIEWS_PROMPT, turns: [
+    ...Object.entries({ "preview.csv": PREVIEW_CSV, "preview.svg": PREVIEW_SVG, "preview.md": PREVIEW_MARKDOWN, "preview.wav": previewWav().toString("latin1") })
+      .map(([filePath, content]) => ({ tool: { name: "file_write", arguments: { filePath, content } } })),
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(PREVIEW_HTML)}, { title: "Themed build report" })` } } },
+    { text: PREVIEWS_REPLY },
+  ] },
+  { prompt: MEDIA_PROMPT, turns: [
+    { tool: { name: "view_image", arguments: { path: "media-fixture.png" } } },
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(MEDIA_HTML)}, { title: "Build activity" })` } } },
+    { text: MEDIA_REPLY },
+  ] },
+  { prompt: W8B_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(W8B_HTML)}, { title: "Fullscreen report" })` } } },
+    { text: W8B_MARKDOWN },
+  ] },
+  { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: "The held turn has finished." }] },
+  { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
+  { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
+  { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },
+  { prompt: MENTION_PROMPT, turns: [{ text: MENTION_REPLY }] },
+  { prompt: RETRY_PROMPT, turns: [{ text: RETRY_FIRST_REPLY }] },
+  { prompt: CITE_PROMPT, turns: [{ text: CITE_REPLY }] },
+  { prompt: CITE_FOLLOWUP, turns: [{ text: CITE_FOLLOWUP_REPLY }] },
+  { prompt: TIMELINE_PROMPT, turns: [
+    { thinking: "I will write a fixture, patch it, read it, search it, and check the result.", tool: { name: "file_write", arguments: { filePath: "timeline.ts", content: "export const answer = 41\n" } } },
+    { tool: { name: "file_edit", arguments: { filePath: "timeline.ts", oldString: "answer = 41", newString: "answer = 42" } } },
+    { tool: { name: "file_read", arguments: { filePath: "timeline.ts" } } },
+    { tool: { name: "file_grep", arguments: { pattern: "answer", include: "timeline.ts" } } },
+    { tool: { name: "shell", arguments: { command: "printf 'timeline shell output\\n'; printf 'timeline diagnostic\\n' >&2" } } },
+    { tool: { name: "todo_write", arguments: { todos: [{ content: "Verify the structured timeline", status: "completed", priority: "high" }] } } },
+    { tool: { name: "task", arguments: { description: "Check timeline child", prompt: CHILD_PROMPT, background: false, model: "scripted/scripted" } } },
+    { text: TIMELINE_REPLY },
+  ] },
+  { prompt: W8D_PROMPT, turns: [
+    ...Object.entries(W8D_FILES).map(([filePath, content]) => ({ tool: { name: "file_write", arguments: { filePath, content } } })),
+    { text: W8D_REPLY },
+  ] },
+  { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
+  { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
+  { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
+  { prompt: BTW_HOLD, turns: [{ text: BTW_HOLD_TEXT, hold: true }] },
+  { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
+  { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
+  { prompt: AFTER_COMPACT_PROMPT, turns: [{ text: AFTER_COMPACT_REPLY }] },
+  { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
+  { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
+  { prompt: MOBILE_PROMPT, turns: [
+    { tool: { name: "file_read", arguments: { filePath: "wide.ts" } } },
+    { tool: { name: "file_edit", arguments: { filePath: "wide.ts", oldString: "end\"", newString: "edited\"" } } },
+    { tool: { name: "view_image", arguments: { path: "mobile-fixture.png" } } },
+    { tool: { name: "shell", arguments: { command: `printf '%s\\n' '${"wide-shell-output-".repeat(20)}'` } } },
+    { text: MOBILE_REPLY },
+  ] },
+]
+
+interface Message { role: string; content?: string | { text?: string; type?: string; image_url?: { url: string } }[]; tool_calls?: unknown[] }
+interface CompletionRequest { stream?: boolean; messages: Message[]; tools?: unknown[] }
+
+function text(message: Message) {
+  return typeof message.content === "string" ? message.content : message.content?.map((part) => part.text ?? "").join("") ?? ""
+}
+
+export function scriptedModel(record: (entry: unknown) => void) {
+  const held = new Set<() => void>()
+  const retried = new Set<string>()
+  return Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    async fetch(request) {
+      const url = new URL(request.url)
+      if (url.pathname === "/release" && request.method === "POST") {
+        for (const release of held) release()
+        held.clear()
+        return Response.json({ released: true })
+      }
+      if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "scripted", object: "model" }] })
+      if (!url.pathname.endsWith("/chat/completions") || request.method !== "POST") return new Response("Not found", { status: 404 })
+      const body = await request.json() as CompletionRequest
+      const promptIndex = body.messages.findLastIndex((message) => message.role === "user" && SCENARIOS.some((scenario) => text(message).includes(scenario.prompt)))
+      const scenario = SCENARIOS.find((scenario) => promptIndex >= 0 && text(body.messages[promptIndex]).includes(scenario.prompt))
+      const completedTools = body.messages.slice(promptIndex + 1).filter((message) => message.role === "tool").length
+      let turn = body.tools?.length && scenario ? scenario.turns[Math.min(completedTools, scenario.turns.length - 1)] : { text: UNSCRIPTED_REPLY }
+      if (body.stream && body.tools?.length && scenario?.prompt === RETRY_PROMPT) {
+        const prompt = text(body.messages[promptIndex])
+        turn = { text: retried.has(prompt) ? RETRY_NEXT_REPLY : RETRY_FIRST_REPLY }
+        retried.add(prompt)
+      }
+      record({ path: url.pathname, promptIndex, completedTools, turn, streamed: body.stream, userMessages: body.messages.filter((message) => message.role === "user") })
+      if (!body.stream) return Response.json({ id: "scripted", object: "chat.completion", model: "scripted", choices: [{ index: 0, message: { role: "assistant", content: turn.text ?? "" }, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const send = (delta: unknown, finish_reason: string | null = null) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ id: "scripted", object: "chat.completion.chunk", model: "scripted", choices: [{ index: 0, delta, finish_reason }] })}\n\n`))
+          send({ role: "assistant" })
+          if (turn.thinking) send({ reasoning_content: turn.thinking })
+          for (const word of turn.text?.match(/\S+\s*/g) ?? []) send({ content: word })
+          if (turn.hold) await new Promise<void>((resolve) => {
+            const release = () => { held.delete(release); request.signal.removeEventListener("abort", release); resolve() }
+            held.add(release)
+            request.signal.addEventListener("abort", release, { once: true })
+          })
+          if (turn.tool) {
+            send({ tool_calls: [{ index: 0, id: `fixture-${promptIndex}-${completedTools}`, type: "function", function: { name: turn.tool.name, arguments: "" } }] })
+            const args = JSON.stringify(turn.tool.arguments)
+            const middle = Math.floor(args.length / 2)
+            for (const part of [args.slice(0, middle), args.slice(middle)]) send({ tool_calls: [{ index: 0, function: { arguments: part } }] })
+          }
+          send({}, turn.tool ? "tool_calls" : "stop")
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+          controller.close()
+        },
+      })
+      return new Response(stream, { headers: { "Content-Type": "text/event-stream" } })
+    },
+  })
+}

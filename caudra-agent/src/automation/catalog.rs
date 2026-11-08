@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_automation::catalog::{
     AUTOMATION_ABI_VERSION, AUTOMATION_LANGUAGE_VERSION, AutomationCatalog, CatalogEntry,
-    InvalidEntry, Scope, Trust, check_entry,
+    InvalidEntry, RHAI_EXTENSION, RHAI_REFUSED, SCRIPT_EXTENSIONS, Scope, Trust, check_entry,
 };
 use caudra_automation::meta::{
     AutomationMeta, BROADCAST, MAX_SOURCE_BYTES, META_VARIABLE, MessagingCaps, Trigger,
@@ -32,7 +32,8 @@ use super::bundled::{BundledAutomation, bundled_automations};
 
 const PROJECT_DIR: &str = ".caudra";
 pub(crate) const AUTOMATIONS_SUBDIR: &str = "automations";
-pub(crate) const SCRIPT_EXTENSION: &str = "rhai";
+/// The extension bundled scripts are listed under, and a new script is written with.
+pub(crate) const SCRIPT_EXTENSION: &str = "ts";
 const TRUST_DOMAIN: TrustDomain = TrustDomain::Automation;
 const NOT_UTF8: &str = "source is not valid UTF-8";
 const NOT_A_DIRECTORY: &str = "is not a real directory";
@@ -46,7 +47,7 @@ const NEEDS_FEATURE: &str = "needs";
 pub const UNAVAILABLE_IN_SDK: &str = "is unavailable in SDK sessions";
 const MESSAGING_FIELD: &str = "messaging";
 /// The triggers an SDK session cannot serve: it shows no prompt for `needs_input` to wait on,
-/// and opens no peer session for messages or group work.
+/// and its automations take no peer messages or group work.
 const SDK_REFUSED_TRIGGERS: [(TriggerKind, &str); 3] = [
     (TriggerKind::NeedsInput, "needs_input"),
     (TriggerKind::MessageReceived, "message_received"),
@@ -387,7 +388,10 @@ impl Catalog {
             }
         };
         for path in paths {
-            let loaded = load_script(&path, scope, features, &approved);
+            let loaded = match has_extension(&path, RHAI_EXTENSION) {
+                true => Err(RHAI_REFUSED.to_owned()),
+                false => load_script(&path, scope, features, &approved),
+            };
             self.place(loaded, &path, scope, frontend);
         }
     }
@@ -469,8 +473,9 @@ fn project_dir(root: &Path) -> PathBuf {
     root.join(PROJECT_DIR).join(AUTOMATIONS_SUBDIR)
 }
 
-/// The `.rhai` files directly inside `dir`, sorted by name. A missing directory is an empty
-/// scope; anything else that is not a real directory is an error.
+/// The `.ts`, `.js` and `.rhai` files directly inside `dir`, sorted by name; discovery refuses
+/// the `.rhai` ones. A missing directory is an empty scope; anything else that is not a real
+/// directory is an error.
 fn script_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let metadata = match fs::symlink_metadata(dir) {
         Ok(metadata) => metadata,
@@ -489,12 +494,19 @@ fn script_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .map_err(|error| error.to_string())?
         .into_iter()
         .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == SCRIPT_EXTENSION)
+            has_extension(path, RHAI_EXTENSION)
+                || SCRIPT_EXTENSIONS
+                    .iter()
+                    .any(|extension| has_extension(path, extension))
         })
         .collect();
     paths.sort();
     Ok(paths)
+}
+
+fn has_extension(path: &Path, wanted: &str) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == wanted)
 }
 
 /// Reads the file once; the same buffer is hashed, parsed, and kept as the source that arms.
@@ -674,19 +686,20 @@ mod tests {
     /// Installed in the process-wide registry, so no other test lists it.
     const REGISTRY_PROVIDER: &str = "catalog-registry-test";
     const BUNDLED_NAME: &str = "shipped";
-    const BUNDLED_SOURCE: &str = "let meta = #{ name: \"shipped\", description: \"Poll CI\", triggers: [#{ kind: \"armed\" }] };\n";
+    const BUNDLED_SOURCE: &str = "export const meta = { name: \"shipped\", description: \"Poll CI\", triggers: [{ kind: \"armed\" }] };\n";
     const BUNDLED_HAS_NO_FILE: &str = "a bundled script's path names its provider, not a file";
     const BUNDLED_IS_TRUSTED: &str = "a bundled script is trusted as shipped";
     const NAME: &str = "ci-watch";
     const OTHER_NAME: &str = "standup";
     const MISMATCHED_STEM: &str = "other";
     const DESCRIPTION: &str = "Poll CI";
-    const ARMED: &str = r#"triggers: [#{ kind: "armed" }]"#;
+    const ARMED: &str = r#"triggers: [{ kind: "armed" }]"#;
     const ALWAYS_ON_SCHEDULE: &str =
-        r#"triggers: [#{ kind: "schedule", every: "10m" }], arm: "always""#;
-    const BAD_TOPIC_PATTERN: &str = r#"triggers: [#{ kind: "armed" }, #{ kind: "message_received", topics: ["ci.*", "CI.*"] }]"#;
+        r#"triggers: [{ kind: "schedule", every: "10m" }], arm: "always""#;
+    const BAD_TOPIC_PATTERN: &str =
+        r#"triggers: [{ kind: "armed" }, { kind: "message_received", topics: ["ci.*", "CI.*"] }]"#;
     const BAD_PUBLISH_TOPIC: &str =
-        r#"triggers: [#{ kind: "armed" }], messaging: #{ publish: ["broadcast", "CI"] }"#;
+        r#"triggers: [{ kind: "armed" }], messaging: { publish: ["broadcast", "CI"] }"#;
     const NOT_FIRST: &[u8] = b"let x = 1;";
     const SPACE: u8 = b' ';
     const USER_IS_TRUSTED: &str = "a user script needs no approval";
@@ -793,7 +806,9 @@ mod tests {
     }
 
     fn script(name: &str, fields: &str) -> String {
-        format!("let meta = #{{ name: \"{name}\", description: \"{DESCRIPTION}\", {fields} }};\n")
+        format!(
+            "export const meta = {{ name: \"{name}\", description: \"{DESCRIPTION}\", {fields} }};\n"
+        )
     }
 
     fn file_name(name: &str) -> String {
@@ -1074,13 +1089,13 @@ mod tests {
         );
     }
 
-    #[test_case(r#"triggers: [#{ kind: "message_received" }]"#, Feature::CrossSessionMessaging; "message_received")]
-    #[test_case(r#"triggers: [#{ kind: "work_finished" }]"#, Feature::CrossSessionMessaging; "work_finished")]
-    #[test_case(r#"triggers: [#{ kind: "armed" }], messaging: #{ reply: true }"#, Feature::CrossSessionMessaging; "reply")]
-    #[test_case(r#"triggers: [#{ kind: "armed" }], messaging: #{ send: ["*"] }"#, Feature::CrossSessionMessaging; "send")]
-    #[test_case(r#"triggers: [#{ kind: "armed" }], messaging: #{ publish: ["broadcast"] }"#, Feature::CrossSessionMessaging; "publish")]
-    #[test_case(r#"triggers: [#{ kind: "workflow_finished" }]"#, Feature::Workflows; "workflow_finished")]
-    #[test_case(r#"triggers: [#{ kind: "armed" }], workflows: ["review-changes"]"#, Feature::Workflows; "start_workflow")]
+    #[test_case(r#"triggers: [{ kind: "message_received" }]"#, Feature::CrossSessionMessaging; "message_received")]
+    #[test_case(r#"triggers: [{ kind: "work_finished" }]"#, Feature::CrossSessionMessaging; "work_finished")]
+    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { reply: true }"#, Feature::CrossSessionMessaging; "reply")]
+    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { send: ["*"] }"#, Feature::CrossSessionMessaging; "send")]
+    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { publish: ["broadcast"] }"#, Feature::CrossSessionMessaging; "publish")]
+    #[test_case(r#"triggers: [{ kind: "workflow_finished" }]"#, Feature::Workflows; "workflow_finished")]
+    #[test_case(r#"triggers: [{ kind: "armed" }], workflows: ["review-changes"]"#, Feature::Workflows; "start_workflow")]
     fn a_script_needs_each_feature_it_uses(fields: &str, feature: Feature) {
         let fixture = Fixture::new();
         let path = fixture.write(
@@ -1108,18 +1123,18 @@ mod tests {
         assert!(on.invalid.is_empty());
     }
 
-    #[test_case(r#"triggers: [#{ kind: "idle" }, #{ kind: "schedule", every: "5m" }]"#, &[]; "session_triggers")]
-    #[test_case(r#"triggers: [#{ kind: "message_received" }, #{ kind: "workflow_finished" }]"#, &[Feature::CrossSessionMessaging, Feature::Workflows]; "both")]
+    #[test_case(r#"triggers: [{ kind: "idle" }, { kind: "schedule", every: "5m" }]"#, &[]; "session_triggers")]
+    #[test_case(r#"triggers: [{ kind: "message_received" }, { kind: "workflow_finished" }]"#, &[Feature::CrossSessionMessaging, Feature::Workflows]; "both")]
     fn a_header_needs_only_the_switches_it_uses(fields: &str, expected: &[Feature]) {
         let meta = parse_meta(&script(NAME, fields)).unwrap();
 
         assert_eq!(needed_features(&meta), expected);
     }
 
-    #[test_case(r#"triggers: [#{ kind: "armed" }, #{ kind: "needs_input" }]"#, "triggers[1]: needs_input"; "needs_input")]
-    #[test_case(r#"triggers: [#{ kind: "message_received" }]"#, "triggers[0]: message_received"; "message_received")]
-    #[test_case(r#"triggers: [#{ kind: "work_finished" }]"#, "triggers[0]: work_finished"; "work_finished")]
-    #[test_case(r#"triggers: [#{ kind: "armed" }], messaging: #{ reply: true }"#, MESSAGING_FIELD; "messaging")]
+    #[test_case(r#"triggers: [{ kind: "armed" }, { kind: "needs_input" }]"#, "triggers[1]: needs_input"; "needs_input")]
+    #[test_case(r#"triggers: [{ kind: "message_received" }]"#, "triggers[0]: message_received"; "message_received")]
+    #[test_case(r#"triggers: [{ kind: "work_finished" }]"#, "triggers[0]: work_finished"; "work_finished")]
+    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { reply: true }"#, MESSAGING_FIELD; "messaging")]
     fn an_sdk_session_refuses_what_only_the_tui_serves(fields: &str, unavailable: &str) {
         let fixture = Fixture::new();
         let path = fixture.write(

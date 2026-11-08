@@ -11,6 +11,7 @@ use caudra_config::config_file::{CONFIG_FORMAT, CONFIG_VERSION};
 use caudra_config::decisions::{DecisionFeatures, DecisionThresholds, FeatureMode};
 use caudra_config::example::Entry;
 use caudra_config::files::{self, CONFIG_FILES, Scope};
+use caudra_config::images::ImagesConfig;
 use caudra_config::mcp::MCP_FORMAT;
 use caudra_config::migration::{ConfigFormat, Stamp, migrate};
 use caudra_config::models::ModelsConfig;
@@ -23,10 +24,10 @@ use caudra_config::workcell::WORKCELL_FORMAT;
 use caudra_config::{
     AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, ConfigValue,
     DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES, DecisionsConfig,
-    Feature, FeatureFlags, MIN_TOOL_OUTPUT_LINES, MessagingConfig, NATIVE_PLUGIN_OPTIONS,
-    PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, SnapshotsConfig, SteeringConfig,
-    StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig, WebConfig,
-    WorktreesConfig,
+    Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MessagingConfig,
+    NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, ServeConfig,
+    SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
+    ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
 use jiff::civil::{Date, date};
@@ -195,6 +196,11 @@ fn experiment_scope(feature: Feature) -> &'static str {
              conditions hold, within the limits in [`[automations]`](#automations), and the \
              `caudra-automation-dev` skill. Messaging triggers and actions also need \
              `cross_session_messaging`, and workflow triggers and actions also need `workflows`."
+        }
+        Feature::Serve => {
+            "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
+             A TUI shares live controls and session status with linked hubs, and hands sessions over \
+             only while this is on."
         }
     }
 }
@@ -539,6 +545,20 @@ fn write_worktrees_section(out: &mut String) {
     .unwrap();
 }
 
+fn write_images_section(out: &mut String) {
+    write_section(out, "[images]", ImagesConfig::FIELDS);
+    writeln!(
+        out,
+        "`image_generate` runs on the model picked on the Images page of `/model`, else on `model`, \
+         else on the default model of the first backend you are signed in to. See \
+         [Image endpoints](/docs/providers/#image-endpoints) for the backends, their prices, and \
+         endpoints of your own.\n\n\
+         Global-only: a project `caudra.toml` that sets `[images]`, even an empty table, fails to \
+         load, because the model decides what image calls cost and whose key pays.\n"
+    )
+    .unwrap();
+}
+
 fn write_websearch_section(out: &mut String) {
     write_section(out, "[websearch]", WebsearchConfig::FIELDS);
     writeln!(
@@ -570,6 +590,46 @@ fn write_automations_section(out: &mut String) {
          network.\n"
     )
     .unwrap();
+}
+
+fn write_serve_section(out: &mut String) {
+    write_section(out, "[serve]", ServeConfig::FIELDS);
+    out.push_str(
+        "The [web server](/docs/serve/) is experimental and needs `serve = true` under \
+         [`[experimental]`](#experimental-features). `caudra serve` answers to `localhost`, to \
+         loopback addresses, and to the addresses it listens on. A browser that reaches it \
+         under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` \
+         lists that name, so a page on another site cannot point a DNS name at your machine and \
+         read the server. A request \
+         that changes something, and every socket, must come from a page the server served, or \
+         from an origin `allowed_origins` lists, such as a TLS proxy in front of the server. \
+         Only the global `caudra.toml` may hold this table. Caudra rejects a project \
+         `.caudra/caudra.toml` that contains it, even an empty one. The server reads it when it \
+         starts.\n\n\
+         ```toml\n\
+         [serve]\n\
+         allowed_hosts = [\"box.tailnet.ts.net\"]\n\
+         allowed_origins = [\"https://box.tailnet.ts.net\"]\n\
+         ```\n\n",
+    );
+}
+
+fn write_link_section(out: &mut String) {
+    write_section(out, "[link]", LinkConfig::FIELDS);
+    out.push_str(
+        "This table sets what a hub may do on this machine once it is \
+         [linked](/docs/serve/#linked-processes-experimental). Linking is experimental and needs \
+         `serve = true` under [`[experimental]`](#experimental-features). Only the global \
+         `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that \
+         contains it, even an empty one, so a repository cannot widen what a hub reaches. \
+         `caudra node` reads it when it starts.\n\n\
+         ```toml\n\
+         [link]\n\
+         roots = [\"/home/me/projects\"]\n\
+         max_permission_mode = \"ask\"\n\
+         services = [\"workbench\", \"terminal\"]\n\
+         ```\n\n",
+    );
 }
 
 fn write_web_section(out: &mut String) {
@@ -1002,9 +1062,11 @@ const HOT_RELOAD_SECTION: &str = r#"## Hot reload
 
 While the terminal UI runs, Caudra watches its config files, skill and command directories, and [system prompt profiles](/docs/system-prompts/). It applies an edit shortly after you save it. One line in the footer then says what reloaded, what still needs `/reload` or a restart, and which file failed to load. For `caudra.toml` it names the tables whose values changed. It names files and keys and never shows a value from them. A save that changed nothing says nothing, and so do Caudra's own writes, such as turning a server off in `/mcp`. Headless runs and ACP read configuration once, at startup.
 
+A tab that works in another directory, such as one a linked hub opened, has its own project files watched too. An edit to that directory's `permissions.toml`, `mcp.toml`, or command directories applies to the tabs there and leaves the others alone. Its `caudra.toml` does not apply to those tabs: settings come from the global file and the project the TUI runs in.
+
 | What changed | When it applies |
 |--------------|-----------------|
-| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
+| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` and [`[images]`](#images) settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
 | `permissions.toml` | Before the next tool call. |
 | `mcp.toml` | At once. New servers start, even when Caudra started with none. Removed and disabled servers stop, and changed servers restart. The other servers keep running. |
 | `providers.toml` | The next time Caudra reads it, such as when a model list opens. An edit to the active [decision endpoint](/docs/providers/#decision-endpoints) applies at once, and removing its table turns decisions off. |
@@ -1197,6 +1259,7 @@ fn example_server(name: &str, tool: &str, description: &str, input_schema: Value
             description: description.to_owned(),
             input_schema,
             output_schema: None,
+            read_only: false,
         }],
         resources: false,
     }
@@ -1392,11 +1455,14 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_snapshots_section(&mut out);
     write_telemetry_section(&mut out);
     write_worktrees_section(&mut out);
+    write_images_section(&mut out);
     write_websearch_section(&mut out);
     write_decisions_section(&mut out);
     write_automations_section(&mut out);
     write_autopilot_section(&mut out);
     write_web_section(&mut out);
+    write_serve_section(&mut out);
+    write_link_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(

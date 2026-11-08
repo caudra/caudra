@@ -1291,6 +1291,7 @@ impl PermissionManager {
                     &analysis.tool,
                     &request.resources,
                     analysis.plan_path.as_deref(),
+                    &self.project_cwd(),
                 )
                 .then_some(PlanAccess::Write)
             });

@@ -10,7 +10,7 @@ use grep_searcher::{Sink, SinkContext, SinkFinish, SinkMatch};
 use ignore::WalkState;
 use tracing::debug;
 
-use super::{mtime, resolve_search_path, truncate_bytes, walk_builder};
+use super::{mtime, truncate_bytes, walk_builder};
 
 pub(super) const INVALID_REGEX: &str = "invalid regex pattern";
 const MULTILINE_HEAP_LIMIT: usize = 64 * 1024 * 1024;
@@ -22,7 +22,9 @@ fn needs_multiline(pattern: &str) -> bool {
 
 pub struct GrepParams {
     pub pattern: String,
-    pub path: Option<String>,
+    /// The absolute file or directory searched: the caller resolves it, since
+    /// only it knows the directory a relative one is read from.
+    pub path: String,
     pub include: Option<String>,
     pub context_before: usize,
     pub context_after: usize,
@@ -31,10 +33,10 @@ pub struct GrepParams {
 }
 
 impl GrepParams {
-    pub fn new(pattern: String) -> Self {
+    pub fn new(pattern: String, path: String) -> Self {
         Self {
             pattern,
-            path: None,
+            path,
             include: None,
             context_before: 0,
             context_after: 0,
@@ -47,7 +49,7 @@ impl GrepParams {
 /// Core grep logic. Blocking — caller must run on a thread pool.
 /// Returns `(base_path, entries)` where entries have paths relative to base.
 pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), String> {
-    let search_path = resolve_search_path(params.path.as_deref())?;
+    let search_path = &params.path;
     let is_multiline = needs_multiline(&params.pattern);
     debug!(
         pattern = %params.pattern,
@@ -68,7 +70,7 @@ pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), 
     };
 
     let patterns: Vec<&str> = params.include.as_deref().into_iter().collect();
-    let walker = walk_builder(&search_path, &patterns)?;
+    let walker = walk_builder(search_path, &patterns)?;
 
     let mut builder = SearcherBuilder::new();
     builder
@@ -82,7 +84,7 @@ pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), 
         builder.heap_limit(Some(MULTILINE_HEAP_LIMIT));
     }
 
-    let search = Path::new(&search_path);
+    let search = Path::new(search_path);
     let base = if search.is_file() {
         search.parent().unwrap_or(search)
     } else {

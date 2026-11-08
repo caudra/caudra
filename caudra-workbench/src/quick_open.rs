@@ -9,15 +9,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ignore::WalkBuilder;
-use nucleo::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo::{Config, Matcher, Utf32Str};
+#[cfg(test)]
+use caudra_files::quick_open::MAX_MATCHES;
+use caudra_files::quick_open::{PathMatcher, walk};
 
 use crate::editor::text_field::{FieldKind, TextField};
 use crate::fs::backend::{ResourceEntry, WorkbenchPath};
-
-const MAX_FILES: usize = 20_000;
-const MAX_MATCHES: usize = 200;
 
 pub struct QuickOpen {
     open: bool,
@@ -30,8 +27,7 @@ pub struct QuickOpen {
     matches: Vec<usize>,
     selected: usize,
     scroll: usize,
-    matcher: Matcher,
-    scratch: Vec<char>,
+    matcher: PathMatcher,
     remote: HashMap<String, ResourceEntry>,
 }
 
@@ -45,8 +41,7 @@ impl Default for QuickOpen {
             matches: Vec::new(),
             selected: 0,
             scroll: 0,
-            matcher: Matcher::new(Config::DEFAULT.match_paths()),
-            scratch: Vec::new(),
+            matcher: PathMatcher::default(),
             remote: HashMap::new(),
         }
     }
@@ -213,55 +208,10 @@ impl QuickOpen {
     pub fn rescan(&mut self) {
         self.selected = 0;
         self.scroll = 0;
-        self.matches.clear();
-        if self.query.is_empty() {
-            let promoted: Vec<usize> = self
-                .priority
-                .iter()
-                .filter_map(|wanted| self.files.iter().position(|file| file == wanted))
-                .collect();
-            self.matches.extend(promoted.iter().copied());
-            self.matches
-                .extend((0..self.files.len()).filter(|index| !promoted.contains(index)));
-            self.matches.truncate(MAX_MATCHES);
-            return;
-        }
-
-        let pattern = Pattern::parse(
-            &self.query.text(),
-            CaseMatching::Smart,
-            Normalization::Smart,
-        );
-        let mut scored: Vec<(u32, usize)> = Vec::new();
-        for (index, path) in self.files.iter().enumerate() {
-            let haystack = Utf32Str::new(path, &mut self.scratch);
-            if let Some(score) = pattern.score(haystack, &mut self.matcher) {
-                scored.push((score, index));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        self.matches
-            .extend(scored.iter().take(MAX_MATCHES).map(|(_, index)| *index));
+        self.matches = self
+            .matcher
+            .rank(&self.files, &self.priority, &self.query.text());
     }
-}
-
-fn walk(root: &Path, show_hidden: bool) -> Vec<String> {
-    WalkBuilder::new(root)
-        .hidden(!show_hidden)
-        .git_ignore(!show_hidden)
-        .git_global(!show_hidden)
-        .git_exclude(!show_hidden)
-        .parents(!show_hidden)
-        .filter_entry(|entry| entry.file_name() != crate::fs::tree::GIT_DIR)
-        .build()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .filter_map(|entry| {
-            let path = entry.path().strip_prefix(root).ok()?;
-            Some(path.to_string_lossy().into_owned())
-        })
-        .take(MAX_FILES)
-        .collect()
 }
 
 #[cfg(test)]

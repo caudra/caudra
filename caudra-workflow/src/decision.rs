@@ -1,4 +1,4 @@
-//! What scripts write and read for decisions, in Rhai and in MCP code mode alike.
+//! What scripts write and read for decisions, in workflows and in code mode alike.
 //!
 //! The questions and answers follow OpenAI Decisions: a list of named `predicate`, `choice`, and
 //! `score` questions, answered by a list in the same order. They are translated to the internal

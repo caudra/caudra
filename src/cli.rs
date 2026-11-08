@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
@@ -22,6 +23,7 @@ use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
 use caudra_config::{Feature, FeatureDisabled, FeatureFlags, is_disableable_tool};
 use caudra_providers::accounts::parse_account_override;
+use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
 use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkState};
@@ -46,6 +48,8 @@ const AUTOMATION_REPEATED: &str = "is given more than once";
 const AUTOMATION_NAME: &str = "automation name";
 const AUTOMATION_ARGS_UNREADABLE: &str = "cannot read the args file";
 const AUTOMATION_ARGS_INVALID: &str = "args are not valid JSON";
+const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
+const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -190,6 +194,10 @@ pub struct Cli {
     /// Exit after the agent completes (for automation workflows)
     #[arg(long)]
     pub exit_on_done: bool,
+
+    /// Link this TUI only to the named paired hub; repeat for more hubs. Keeps the local auto-link setting
+    #[arg(long, value_name = "HUB", conflicts_with = "print")]
+    pub link: Vec<String>,
 
     /// Give the initial session this cross-session messaging name instead of a generated one; a new session also takes it as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]
@@ -345,6 +353,7 @@ impl Cli {
                 arg.hide(off(Feature::CrossSessionMessaging))
             })
             .mut_arg("automations", |arg| arg.hide(off(Feature::Automations)))
+            .mut_arg("link", |arg| arg.hide(off(Feature::Serve)))
             .mut_arg("no_jit", |arg| arg.hide(off(Feature::LuaPlugins)))
             .mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
             .mut_subcommand("remote", |command| {
@@ -353,6 +362,9 @@ impl Cli {
             .mut_subcommand("message", |command| {
                 command.hide(off(Feature::CrossSessionMessaging))
             })
+            .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
+            .mut_subcommand("node", |command| command.hide(off(Feature::Serve)))
+            .mut_subcommand("link", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("auth", |auth| {
                 auth.mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
                     .mut_subcommand("workcell", |command| command.hide(direct_off))
@@ -463,6 +475,21 @@ fn parse_automation(value: &str) -> Result<ProfileArming, String> {
         name: name.to_owned(),
         args: args.map(automation_args).transpose()?,
     })
+}
+
+fn parse_bind(value: &str) -> Result<IpAddr, String> {
+    if value.eq_ignore_ascii_case(LOCALHOST) {
+        return Err(NAME_NOT_ADDRESS.to_owned());
+    }
+    let ip = value
+        .parse::<IpAddr>()
+        .map_err(|_| NAME_NOT_ADDRESS.to_owned())?;
+    match ip {
+        IpAddr::V6(mapped) if let Some(ipv4) = mapped.to_ipv4_mapped() => {
+            Err(format!("{ip} {IPV4_MAPPED} {ipv4}"))
+        }
+        ip => Ok(ip),
+    }
 }
 
 fn automation_args(given: &str) -> Result<Value, String> {
@@ -622,6 +649,54 @@ pub enum Command {
         #[arg(long)]
         login: bool,
     },
+    /// Start this user's Caudra web server, or show the one already running
+    #[command(args_conflicts_with_subcommands = true)]
+    Serve {
+        #[command(subcommand)]
+        action: Option<ServeAction>,
+        /// Port to listen on; 0 picks a free one
+        #[arg(long, default_value_t = BUILD_PORT)]
+        port: u16,
+        /// Address to listen on: loopback, one of this machine's addresses,
+        /// or 0.0.0.0 or :: for every one. Other devices sign in with
+        /// `caudra serve pair`
+        #[arg(long, value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST), value_parser = parse_bind)]
+        bind: IpAddr,
+        /// Stop the running server and start this one in its place
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Serve this machine's sessions, files, and terminals to the hubs it
+    /// paired with, until stopped
+    Node {
+        /// A directory hubs may start sessions in and reach files,
+        /// terminals, and browser file URLs under. Repeat for more.
+        /// Replaces [link] roots. Without either, the current directory
+        #[arg(long = "root", value_name = "DIR")]
+        roots: Vec<PathBuf>,
+        /// A paired hub to link to, by the id or label caudra link list
+        /// prints. Repeat for more. Replaces [link] hubs. Without either, it
+        /// links to every paired hub
+        #[arg(long = "hub", value_name = "HUB")]
+        hubs: Vec<String>,
+        /// What a hub lists this machine as when it links for the first
+        /// time, the host name by default. A rename on the hub wins
+        #[arg(long, value_name = "NAME")]
+        name: Option<NodeLabel>,
+    },
+    /// Pair this machine with a hub, or list, check, and forget the hubs it
+    /// paired with
+    #[command(args_conflicts_with_subcommands = true)]
+    Link {
+        #[command(subcommand)]
+        action: Option<LinkAction>,
+        /// The pairing URL that caudra serve pair --node printed on the hub
+        #[arg(value_name = "URL")]
+        url: Option<String>,
+        /// What caudra link list calls the hub, its address by default
+        #[arg(long, requires = "url")]
+        label: Option<String>,
+    },
     /// Show the rendered system prompt or tool definitions
     Prompt {
         /// Prompt variant: system (default), research, general
@@ -750,6 +825,7 @@ impl Command {
             Self::Index { .. }
                 | Self::Models { .. }
                 | Self::Acp { .. }
+                | Self::Serve { .. }
                 | Self::Prompt { .. }
                 | Self::Tools { .. }
                 | Self::Skills { .. }
@@ -977,6 +1053,50 @@ pub struct MessageArgs {
     /// The message text; read from stdin when omitted
     #[arg(value_name = "TEXT")]
     pub text: Option<String>,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ServeAction {
+    /// Print a one-time link that signs another device in to the running server
+    Pair {
+        /// Print a one-time `caudra link` command that pairs another Caudra
+        /// process with the running server instead
+        #[arg(long)]
+        node: bool,
+    },
+    /// List or revoke the Caudra processes paired with the running server
+    Nodes {
+        #[command(subcommand)]
+        action: NodesAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum LinkAction {
+    /// List the id, label, and address of each hub this machine paired with
+    List,
+    /// Show whether this machine still links to a hub, or to each one
+    Status {
+        /// The hub's id or label, as caudra link list prints it
+        hub: Option<String>,
+    },
+    /// Forget a hub: caudra node closes its link and never dials it again,
+    /// and a new invitation pairs it again
+    Remove {
+        /// The hub's id or label, as caudra link list prints it
+        hub: String,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum NodesAction {
+    /// List every paired node and each process of this machine linked now
+    List,
+    /// Close every link of a node and refuse it from then on
+    Revoke {
+        /// The node's id, as caudra serve nodes list prints it
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1395,6 +1515,7 @@ pub enum AuthAction {
     Login {
         /// Provider slug (e.g. zai, openai, xai). Omit for interactive selection. With
         /// --decision: a preset (typesafe, openai), custom, or a configured endpoint name.
+        /// With --image: an image backend (e.g. bfl, fal, openai) or an [images.<name>] endpoint.
         provider: Option<String>,
         /// Authentication method: oauth or api-key for Anthropic, OpenAI, and xAI, oauth or import
         /// for copilot and copilot-enterprise
@@ -1403,27 +1524,35 @@ pub enum AuthAction {
         /// GitHub Enterprise hostname for copilot-enterprise (e.g. company or company.ghe.com)
         #[arg(long, requires = "provider")]
         hostname: Option<String>,
-        /// Account to sign in as. A new login is named after who it signs in as, and a
+        /// Account to sign in as. Without it, a terminal asks whether to add an account or
+        /// sign in again to one. A new login is named after who it signs in as, and a
         /// login as an account already stored refreshes it.
         #[arg(long, requires = "provider")]
         name: Option<AccountName>,
         /// Set up a decision model endpoint instead of a chat provider
         #[arg(long, conflicts_with_all = ["method", "hostname", "name"])]
         decision: bool,
+        /// Save the API key of an image generation backend instead
+        #[arg(long, conflicts_with_all = ["method", "hostname", "name", "decision"])]
+        image: bool,
     },
-    /// Sign out of a provider account, or remove a decision endpoint
+    /// Sign out of a provider account, or remove a decision endpoint or image key
     Logout {
-        /// Provider slug (e.g. openai, xai), or with --decision a decision endpoint name
+        /// Provider slug (e.g. openai, xai), with --decision a decision endpoint name, or with
+        /// --image an image backend
         provider: String,
         /// Account to sign out of. May be left out when the provider has one.
-        #[arg(conflicts_with = "decision")]
+        #[arg(conflicts_with_all = ["decision", "image"])]
         name: Option<AccountName>,
         /// Sign out of every account of the provider
-        #[arg(long, conflicts_with_all = ["name", "decision"])]
+        #[arg(long, conflicts_with_all = ["name", "decision", "image"])]
         all: bool,
         /// Remove a decision endpoint: its stored key and its providers.toml table
         #[arg(long)]
         decision: bool,
+        /// Remove the saved key of an image backend
+        #[arg(long, conflicts_with = "decision")]
+        image: bool,
     },
     /// Show every provider's accounts, the one in use, and their quota
     Status {
@@ -1659,6 +1788,8 @@ pub fn normalize_tool_name(name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
     use caudra_agent::peers::script::INVALID_LABEL;
     use caudra_agent::peers::topics::INVALID_PATTERN;
@@ -1676,6 +1807,7 @@ mod tests {
     const TRIM_NOT_PARSED: &str = "expected the storage trim subcommand";
     const SNAPSHOTS_NOT_PARSED: &str = "expected the storage snapshots subcommand";
     const MODEL_SPEC: &str = "openai/gpt-5";
+    const NODE_ID: &str = "2jmj7l5rSw0yVb_vlWAYkK_YBwk";
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
     const MESSAGE_NOT_PARSED: &str = "expected a message subcommand";
@@ -1693,6 +1825,25 @@ mod tests {
     const OTHER_AUTOMATION: &str = "keep-going";
     const AUTOMATION_ARGS: &str = r#"{"goals":["The login tests pass"]}"#;
     const AUTOMATION_ARGS_FILE_NAME: &str = "goals.json";
+    const FIRST_HUB: &str = "work";
+    const SECOND_HUB: &str = "home";
+
+    #[test]
+    fn tui_hub_selection_is_repeatable_and_keeps_the_link_subcommand() {
+        let cli =
+            Cli::try_parse_from(["caudra", "--link", FIRST_HUB, "--link", SECOND_HUB]).unwrap();
+        assert_eq!(cli.link, [FIRST_HUB, SECOND_HUB]);
+        assert!(cli.command.is_none());
+        assert!(Cli::try_parse_from(["caudra", "--print", "--link", FIRST_HUB]).is_err());
+        let cli = Cli::try_parse_from(["caudra", "link", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Link {
+                action: Some(LinkAction::List),
+                ..
+            })
+        ));
+    }
 
     fn arming(name: &str, args: Option<&str>) -> ProfileArming {
         ProfileArming {
@@ -1724,6 +1875,56 @@ mod tests {
                 .map(|error| error.kind()),
             Some(ErrorKind::ArgumentConflict)
         );
+    }
+
+    #[test_case(&["caudra", "serve"], IpAddr::V4(Ipv4Addr::LOCALHOST), BUILD_PORT ; "defaults")]
+    #[test_case(&["caudra", "serve", "--bind", "::1", "--port", "0"], IpAddr::V6(Ipv6Addr::LOCALHOST), 0 ; "ipv6_loopback_any_port")]
+    #[test_case(&["caudra", "serve", "--bind", "0.0.0.0"], IpAddr::V4(Ipv4Addr::UNSPECIFIED), BUILD_PORT ; "every_ipv4_address")]
+    #[test_case(&["caudra", "serve", "--bind", "::"], IpAddr::V6(Ipv6Addr::UNSPECIFIED), BUILD_PORT ; "every_address")]
+    #[test_case(&["caudra", "serve", "--bind", "100.64.0.2"], IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)), BUILD_PORT ; "tailnet_address")]
+    fn serve_listens_on_the_address_given(args: &[&str], ip: IpAddr, expected_port: u16) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve { action: None, bind, port, replace: false }) if bind == ip && port == expected_port
+        ));
+    }
+
+    #[test_case(&["caudra", "serve", "pair"], ServeAction::Pair { node: false } ; "pair_device")]
+    #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true } ; "pair_node")]
+    #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]
+    #[test_case(
+        &["caudra", "serve", "nodes", "revoke", NODE_ID],
+        ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;
+        "revoke_node"
+    )]
+    fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve {
+                action: Some(action),
+                ..
+            }) if action == expected
+        ));
+    }
+
+    #[test]
+    fn serve_pair_takes_no_server_options() {
+        let error = Cli::try_parse_from(["caudra", "serve", "--port", "0", "pair"])
+            .err()
+            .expect("server options before pair are refused");
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test_case("localhost", NAME_NOT_ADDRESS ; "name_for_loopback")]
+    #[test_case("box.tailnet.ts.net", NAME_NOT_ADDRESS ; "other_name")]
+    #[test_case("::ffff:127.0.0.1", IPV4_MAPPED ; "ipv4_mapped_loopback")]
+    fn serve_points_other_spellings_at_an_address(bind: &str, message: &str) {
+        let error = Cli::try_parse_from(["caudra", "serve", "--bind", bind])
+            .err()
+            .expect("the spelling is refused");
+        assert!(error.to_string().contains(message), "{error}");
     }
 
     #[test_case("stats"; "stats")]
@@ -2187,6 +2388,18 @@ mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, true; "experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), false; "experiment_on")]
+    fn serve_command_is_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
+        let command = Cli::command_for(features);
+        assert_eq!(
+            command
+                .find_subcommand("serve")
+                .map(ClapCommand::is_hide_set),
+            Some(hidden)
+        );
+    }
+
+    #[test_case(FeatureFlags::NONE, true; "experiment_off")]
     #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), false; "experiment_on")]
     fn messaging_launch_flags_are_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
         let command = Cli::command_for(features);
@@ -2621,6 +2834,7 @@ mod tests {
                     hostname: None,
                     name: None,
                     decision: false,
+                    image: false,
                 }
             }) if provider == "openai"
         ));
@@ -2655,8 +2869,31 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Auth {
-                action: AuthAction::Logout { provider, name: None, all: false, decision: true }
+                action: AuthAction::Logout { provider, name: None, all: false, decision: true, image: false }
             }) if provider == "tunnel"
+        ));
+    }
+
+    #[test_case(&["caudra", "auth", "login", "--image"], None; "menu")]
+    #[test_case(&["caudra", "auth", "login", "--image", "bfl"], Some("bfl"); "named")]
+    fn image_login_parses(args: &[&str], expected: Option<&str>) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Auth {
+                action: AuthAction::Login { provider, image: true, decision: false, .. }
+            }) if provider.as_deref() == expected
+        ));
+    }
+
+    #[test]
+    fn image_logout_parses() {
+        let cli = Cli::try_parse_from(["caudra", "auth", "logout", "--image", "fal"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Auth {
+                action: AuthAction::Logout { provider, name: None, all: false, decision: false, image: true }
+            }) if provider == "fal"
         ));
     }
 
@@ -2672,6 +2909,7 @@ mod tests {
                     name: parsed,
                     all,
                     decision: false,
+                    image: false,
                 },
         }) = cli.command
         else {
@@ -2685,6 +2923,9 @@ mod tests {
     #[test_case(&["caudra", "auth", "logout", "anthropic", "work", "--all"]; "name_and_all")]
     #[test_case(&["caudra", "auth", "logout", "tunnel", "work", "--decision"]; "name_and_decision")]
     #[test_case(&["caudra", "auth", "login", "--decision", "openai", "--name", "work"]; "login_name_and_decision")]
+    #[test_case(&["caudra", "auth", "login", "--image", "--decision"]; "login_image_and_decision")]
+    #[test_case(&["caudra", "auth", "login", "--image", "openai", "--method", "api-key"]; "login_image_and_method")]
+    #[test_case(&["caudra", "auth", "logout", "fal", "work", "--image"]; "logout_name_and_image")]
     fn account_flags_conflict(args: &[&str]) {
         assert_eq!(
             Cli::try_parse_from(args).err().map(|error| error.kind()),

@@ -510,7 +510,9 @@ mod tests {
         command_fact, delivery, fact, literal_body, literal_code, markdown_body, render,
         shell_delivery_body, shell_delivery_command,
     };
-    use crate::chat::history_to_display;
+    use std::path::Path;
+
+    use crate::chat::{TEST_ROOT, history_to_display};
     use crate::components::command_text::deferring;
     use crate::components::command_text::tests::{
         NOT_TOLD_APART, colour_of, coloured, syntax_colour,
@@ -691,8 +693,13 @@ mod tests {
         } else {
             items
         };
-        let (messages, pending) =
-            history_to_display(&items, &Default::default(), &Default::default(), false);
+        let (messages, pending) = history_to_display(
+            &items,
+            &Default::default(),
+            &Default::default(),
+            false,
+            Path::new(TEST_ROOT),
+        );
         assert!(pending.is_empty());
         assert_eq!(messages.len(), 1);
         let message = &messages[0];

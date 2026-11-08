@@ -36,11 +36,17 @@ Cheapest first, and scope to the crate you touched while iterating:
 
 - `make check` (or `cargo check -p <crate> --tests`)
 - `make lint` - `cargo clippy --all --tests -- -D warnings`
-- `make test` - `cargo nextest run --workspace`
+- `cargo nextest run -p <crate> -E 'test(/<pattern>/)'` while iterating
+- `make test` before handoff. It builds every test binary, then runs the tests of the crates you changed and of every crate that depends on them
+- `make test-all` - `cargo nextest run --workspace`, for CI and integration gates
+
+`make test` diffs against the merge base with `TEST_BASE`. When `TEST_BASE` is unset, it uses the branch's upstream, else `main`. It also counts uncommitted and untracked files. It runs every test when the change touches `Cargo.lock`, a `Cargo.toml`, a `build.rs`, `.config/`, `scripts/`, or `workcell/crates/js-guest/`. Its `rdeps` filter follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that spawn the binary and tests that read `docs/content`. `make test-all` still runs them.
 
 Read `Makefile` for more. It requires GNU Make, Bash, and Python 3. On Windows, use Git Bash and install GNU Make separately. Python defaults to `python3`, overridable with `make PYTHON=python <target>`. Pass Cargo flags through `ARGS='...'`, such as `make build ARGS='--release'`. `run` passes arguments to Cargo, so use `make run ARGS='-- auth login'` for Caudra arguments.
 
-Cargo-compiling targets depend on `code-worker` automatically. `make code-worker` is an optional warmup, not a required bootstrap. Keep build logic in Cargo and Python.
+Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJS guest wasm and fetches the pinned `typescript.js`, both cached by fingerprint under `target/js-guest/`, and Make exports `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name them. Before plain Cargo, run `make js-guest` once and export both as `$PWD/target/js-guest/js-guest.wasm` and `$PWD/target/js-guest/typescript.js.gz`. Keep build logic in Cargo and Python.
+
+Make targets build with `--features caudra-serve/web-ui`, so they need bun on `PATH` or a stamped `CAUDRA_WEB_UI_DIST`. `WEB_UI=0` builds without the web UI.
 
 Dev and test builds share one profile, so never add settings under `[profile.test]`: any difference compiles every crate twice. Workspace crates build incrementally with line tables in split debuginfo; dependencies are optimized and cached by `sccache`. Compiling Make targets trim incremental caches to `INCREMENTAL_CACHE_SIZE` (default 10G per target dir; `make incremental-sweep`). For a debugger, set `CARGO_PROFILE_DEV_DEBUG=2`; to debug into a dep, set `[profile.dev.package.<name>] debug = true`.
 
@@ -62,30 +68,28 @@ Rust workspace, key crates in root dir:
 - caudra-workbench: Full-screen explorer/editor/source-control/search overlay, owns its own ratatui rendering
 - caudra-providers: Integration with LLM providers via APIs (e.g. Anthropic, Z.AI, xAI)
 - caudra-agent: An async agent loop that runs on smol
-- caudra-interpreter: legacy Lua interpreter API using pydantic/monty
 - caudra-storage: Persistent state across runs (e.g. sessions, auth)
 - caudra-config: User config
 - caudra-proxy: Explicit outbound proxy selection (`ProxyEnv`, `ProxyRoute`) and the `user_agent()` string for Caudra's own HTTP clients
 - caudra-lua: Lua plugin system (API mirrored from neovim for plugin compatibility). `lua/caudra/` holds the embedded `require("caudra.*")` modules, `example/view_image.lua` is the example the plugin docs show, and `tests/lua/` holds the Lua specs
 - caudra-acp: ACP ndjson stdio server
+- caudra-serve: The per-user web server behind `caudra serve`: axum on a tokio runtime thread of its own beside the smol agent side, the serve lock and `serve.json` record that keep one server per state directory, the secret, one-time login codes, and device tokens that authenticate `/api` (never a cookie), and the client a second `caudra serve` uses to reach the running one (over the state directory's Unix socket, checked by peer uid; TCP on Windows). Its React frontend lives in `caudra-serve/web` (Vite, Tailwind, shadcn/ui components added with the shadcn CLI into `web/src/components/ui/`, state in the one zustand store `web/src/store.ts`); the `web-ui` feature embeds it, and a build without the feature serves a placeholder page. `caudra serve` and the TUI's serve socket need `[experimental] serve`
 - caudra-workcell: Native Workcell adapter, Caudra authorization integration, and tool-result presentation
 - caudra-docs: The user docs as data: pages, section addresses, the model index, the TUI display text, and full-text search. It embeds nothing. The binary embeds `docs/content` and `docs/navigation.json` (`src/docs.rs`, root `build.rs`), installs the `caudra-docs` builtin skill, and hands the same `Library` to caudra-ui for the `/docs` modal
-- caudra-workflow: Durable workflow scripting engine (Rhai behind a `WorkflowEngine` trait), replay journal, and the neutral catalog/run/request types; the session manager, catalog discovery, storage actor, and native `workflow` tool live in `caudra-agent/src/workflow`
-- caudra-automation: Runtime-neutral automation language (static `meta` header, args, events, untrusted values, host ABI, engine, validation, dry-run replay, schedules, limits), the `snapshot` read model, and the `request` types. `skill/SKILL.md` is the `caudra-automation-dev` skill, and `tests/examples/` holds the scripts its tests replay, which the skill and the docs page embed. Discovery, trust, the session runtime, and its storage glue live in `caudra-agent/src/automation`
+- caudra-workflow: Durable TypeScript workflow engine on `workcell-js-runtime` (`Program` in `src/engine.rs`, host declarations in `src/workflow.d.ts`), the builtins, and the neutral catalog/run/request types. Runs journal to the shared `script_runs` tables through `caudra-agent/src/script_journal.rs`; the session manager, catalog discovery, storage actor, and native `workflow` tool live in `caudra-agent/src/workflow`
+- caudra-automation: TypeScript automation language on `workcell-js-runtime` (`Program` in `src/engine.rs`, host declarations in `src/automation.d.ts`; static `meta` header, args, events, untrusted values, host ABI, engine, validation, dry-run replay, schedules, limits), the `snapshot` read model, and the `request` types. `skill/SKILL.md` is the `caudra-automation-dev` skill, and `tests/examples/` holds the scripts its tests replay, which the skill and the docs page embed. Discovery, trust, the session runtime, and its storage glue live in `caudra-agent/src/automation`
 - caudra-terminal-host: Everything Caudra tells the surrounding terminal: host detection (Herdr, then Orca, then the OSC 7501 probe), the pane status lane, OSC 9/BEL alerts, multiplexer wrapping, the routing table, and host worktrees and panes. A new host is one adapter module (`TerminalHost`, optionally `Workspaces`) plus one entry in `detect_from`. caudra-ui derives the `PaneStatus` and owns the stdout writer
-- caudra-script: The Rhai sandbox workflows and automations share: a restricted engine, a header read without running the script, a bridge that serves host calls while the interpreter runs on its own thread, and canonical JSON and SHA-256 request digests
 
 First-party Workcell tools are native Rust: file_read, file_glob, file_grep, file_write, file_edit, file_apply_patch, file_index, websearch, webfetch, shell, execution_environment, and the source-code pair source_code_context and source_code_refs.
 Workcell's own isolated `code` tool stays in its standalone server and remote catalog, which Caudra checks
-but never registers in place of its own `code`. Python runs in Caudra's native `code` tool (`caudra-agent/src/tools/native/code.rs`,
-its description the source of truth) on Workcell's hosted pool only, always locally. Its gateway and
+but never registers in place of its own `code`. JavaScript runs in Caudra's native `code` tool (`caudra-agent/src/tools/native/code.rs`,
+its description the source of truth) on Workcell's `js-runtime` (`caudra-agent/src/code/js/`), always locally. Its gateway and
 `HostModule` framework live in `caudra-agent/src/code/`: a module turns a call into a plan, and only the
 gateway authorizes and runs it. MCP (`caudra-agent/src/mcp/code/`) and `history` are the modules. The
 `history` module searches the FTS5 index in `caudra-storage/src/history_search/` through the rerank
 funnel in `caudra-agent/src/history/`, which a UI history search can reuse.
 Caudra owns authorization, registration, and presentation. Workcell owns protocol-neutral contracts,
-validation, bounds, atomicity, network policy, subprocess cleanup, and the bundled Monty worker
-lifecycle. Its crates live under `workcell/` in this workspace. Keep Workcell logic there rather than
+validation, bounds, atomicity, network policy, subprocess cleanup, and the JavaScript runtime. Its crates live under `workcell/` in this workspace. Keep Workcell logic there rather than
 duplicating it in `caudra-workcell`.
 
 The source-code group is read-only and constructed separately from the writable file group, so its
@@ -110,18 +114,33 @@ rather than a `WorkcellHost`, so every session kind sends from this machine. It 
 call from `[automations] allow_private_network`. Policy checks, secrets, and redaction stay in
 `caudra-agent/src/automation/http.rs`; the client only sends.
 
-`caudra-workcell` supplies Caudra's cache root and uses Workcell's bundled-only worker source for normal
-production startup. `WORKCELL_BUNDLED_MONTY_WORKER` is a build input populated by Make targets using `code-worker`,
-Nix, and release jobs. `WORKCELL_MCP_CODE_WORKER` is an authoritative process-only runtime override;
-never persist it or silently fall back when it is invalid. Workcell's `CodeToolGroup` retains the
-extracted worker lease for the complete pool lifetime.
+`workcell/crates/js-guest` is QuickJS-NG on rquickjs, built for `wasm32-unknown-unknown` by
+`scripts/build-js-guest.py` from its own `Cargo.lock`, outside the workspace. Building it needs that
+rustup target and a clang with the WebAssembly backend. Caudra's unsafe code lives in two places:
+the guest's `src/abi.rs`, guarded by its own `[lints]` and the wasm32 Clippy run in `make lint`, and
+one `#[allow(unsafe_code)]` function in `workcell-js-runtime`'s `src/engine.rs` that calls
+`Module::deserialize`. That crate's `[lints]` lower `unsafe_code` from forbid to deny for it.
+`workcell-js-runtime` embeds the guest and the gzipped `typescript.js`. Its `build.rs` compiles the
+guest with wasmtime for the build's `TARGET` into `OUT_DIR`, and the crate embeds that too. Each
+process loads the precompiled guest once and keeps it in memory, never on disk. If the engine refuses
+the artifact (another wasmtime version, engine configuration, or missing CPU feature), the process
+compiles the embedded wasm instead. Engine settings that change the compiled code belong in
+`src/compilation.rs`, which `build.rs` shares. `build.rs` also runs the TypeScript prelude in the
+guest on the build machine and embeds the guest memory, zstd-compressed, as the checker's TypeScript
+snapshot. The checker restores it at first use, and prepares it from `typescript.js` instead when
+its key does not match the embedded guest and TypeScript. What goes into the snapshot belongs in
+`src/typescript.rs` and `src/splitmix.rs`, which `build.rs` shares, and a test checks that the
+embedded snapshot is byte for byte the one the checker would prepare. Declaration snapshots live
+only in memory. Never commit any of these artifacts: Nix builds the guest and TypeScript as
+`packages.js-guest` and `packages.typescript-js`, and CI through `.github/actions/js-guest`.
 
 Development and release builds use the same local Workcell workspace members and root `Cargo.lock`.
 Edit `workcell/` directly. There are no sibling checkout overrides or separate Workcell revision bumps.
 
-For worker or release changes, run the production bundled-worker execution test with a real pinned
-worker, not only a catalog check. Release smoke tests must fail when `code` is reserved but
-unavailable. Keep Monty's worker and `monty-pool` versions in lockstep.
+For runtime or release changes, run the production execution test (`caudra-workcell/tests/js_runtime.rs`)
+with the built guest, not only a catalog check. Release smoke tests must fail when `code` is reserved
+but unavailable: release jobs run `js-runtime-smoke`, which exits non-zero unless a snippet runs
+through the `code` tool.
 
 Caudra's own tools are native Rust in `caudra-agent/src/tools/native`, registered from
 `CAUDRA_NATIVE_TOOL_NAMES`: session work, orchestration, and interactive surfaces such as task,
@@ -146,7 +165,7 @@ User-authored TOML configs upgrade themselves like `caudra.db` does (`caudra-con
 
 ## Docs
 
-The website is maintained separately and consumes the canonical docs from this repository. Application development, docs generation, and native builds require no JavaScript tooling or website build.
+The website is maintained separately and consumes the canonical docs from this repository. Docs generation and a raw `cargo build` require no JavaScript tooling or website build. Only the `web-ui` cargo feature needs bun, and Make targets turn it on (`WEB_UI=0` opts out): `caudra-serve/build.rs` runs `bun install --frozen-lockfile` and `bun run build` in `caudra-serve/web`, unless `CAUDRA_WEB_UI_DIST` names a dist that `scripts/web-ui-stamp.py` stamped from the same sources (`caudra-serve/src/stamp.rs`). CI runs bun only in the `web-assets` job and hands the dist to every other job as an artifact. Nix builds it from a fixed-output derivation (`webUiDepsHash` in `flake.nix`). Never commit `web/dist`. `make web` builds and tests the frontend, and `make web-dev` serves it with hot reload against a running debug `caudra serve` (`CAUDRA_SERVE_URL` picks another).
 
 Canonical user docs live in `docs/content/*.md`, with YAML titles/descriptions and shared ordering in `docs/navigation.json`. Native builds and offline docs read these checked-in sources directly and must never depend on network access.
 
@@ -156,9 +175,9 @@ Generated by `caudra-docgen` (`make gen-docs` / `make gen-docs-check`): tools, p
 
 The release-notes page is never checked in. `ReleaseNotes::page` in caudra-docs builds it from `release-notes/*.md` when `src/docs.rs` and the caudra-docs tests load the library, and the website builds its own from the same files, which `scripts/update-website-docs.py` treats as publishing inputs.
 
-Hand-written: quick-start, accounts, web-search, permissions, secrets, skills, mcp, cli, headless, acp, token-economy, context, memory, learning, sessions, review, workbench, worktrees, system-prompts, queue, notifications, telemetry, markdown, automations, and the docs index.
+Hand-written: quick-start, accounts, web-search, permissions, secrets, skills, mcp, cli, headless, acp, serve, token-economy, context, memory, learning, sessions, review, workbench, worktrees, system-prompts, queue, notifications, telemetry, markdown, automations, and the docs index.
 
-Style, tone, structure, and canonical format rules: `docs/AGENTS.md`. Read it before writing any docs. Website design and publishing rules belong to the separate website repository. Preserve public `/docs/` URLs and section anchors when moving sources.
+Style, tone, structure, and canonical format rules: `docs/AGENTS.md`. Read it before writing any docs. Preserve public `/docs/` URLs and section anchors when moving sources.
 
 ## Release notes
 

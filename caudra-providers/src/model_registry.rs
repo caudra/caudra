@@ -187,6 +187,16 @@ pub fn known_specs() -> Vec<String> {
         .collect()
 }
 
+/// The ids `provider`'s listing registered, in the order it kept them (by id,
+/// for an OpenAI-compatible server).
+pub fn known_ids(provider: &str) -> Vec<String> {
+    read()
+        .known_models
+        .get(provider)
+        .map(|models| models.iter().map(|model| model.id.clone()).collect())
+        .unwrap_or_default()
+}
+
 pub fn set_known_models(provider: &str, models: Vec<ModelInfo>) {
     write().set_known_models(provider, models);
 }
@@ -207,6 +217,12 @@ pub fn toggle_favorite_and_persist(
     dir: &StateDir,
 ) -> Result<Vec<String>, StorageError> {
     write().toggle_favorite_and_persist(spec, dir)
+}
+
+/// Takes `favorites` as this process's list without storing it, for a caller
+/// that stores the change itself, off the thread that made it.
+pub fn adopt_favorites(favorites: Vec<String>) {
+    write().favorites = favorites;
 }
 
 pub fn set_binding_and_persist(

@@ -1,0 +1,85 @@
+import { describe, expect, test } from "bun:test"
+import { readdirSync, readFileSync } from "node:fs"
+import type { ZodType } from "zod"
+
+import { structuredEventNotificationSchema } from "../acp/structured"
+import {
+  FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptEchoSchema,
+  promptMetaSchema, queueAdmissionSchema, queueChangedSchema, queueDeliverySchema, queueEditSchema, queueListSchema,
+  queueMoveSchema, queueMutationSchema, queueRemoveSchema, queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
+  sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionPageSchema, sessionSearchSchema,
+  sessionPlacementSchema, taskGuideResultSchema, taskGuideSchema, taskListResultSchema, taskListSchema,
+  taskTranscriptResultSchema, taskTranscriptSavedSchema, taskTranscriptSchema,
+} from "./meta"
+
+const fixtures = new URL("./fixtures/", import.meta.url)
+const SCHEMAS: Record<string, ZodType> = {
+  "acp/initialize-extensions.json": agentExtensionsSchema,
+  "acp/models-favorite.json": favoriteParamsSchema,
+  "acp/models-list.json": favoriteCatalogSchema,
+  "acp/prompt-echo.json": promptEchoSchema,
+  "acp/prompt-queued.json": queuedPromptSchema,
+  "acp/queue-admission.json": queueAdmissionSchema,
+  "acp/queue-changed.json": queueChangedSchema,
+  "acp/queue-delivery.json": queueDeliverySchema,
+  "acp/queue-edit.json": queueEditSchema,
+  "acp/queue-list.json": queueListSchema,
+  "acp/queue-move.json": queueMoveSchema,
+  "acp/queue-mutation.json": queueMutationSchema,
+  "acp/queue-remove.json": queueRemoveSchema,
+  "acp/session-fork.json": forkBeforeSchema,
+  "acp/session-list-request.json": sessionListRequestSchema,
+  "acp/session-list.json": sessionListSchema,
+  "acp/session-rewind-result.json": rewindResultSchema,
+  "acp/session-rewind.json": rewindSchema,
+  "acp/session-rename-result.json": renameResultSchema,
+  "acp/session-rename.json": renameSchema,
+  "acp/session-retry.json": retrySchema,
+  "acp/task-guide-result.json": taskGuideResultSchema,
+  "acp/task-guide.json": taskGuideSchema,
+  "acp/task-list-result.json": taskListResultSchema,
+  "acp/task-list.json": taskListSchema,
+  "acp/task-transcript-end.json": taskTranscriptSchema,
+  "acp/task-transcript-result.json": taskTranscriptResultSchema,
+  "acp/task-transcript-saved.json": taskTranscriptSavedSchema,
+  "acp/task-transcript.json": taskTranscriptSchema,
+  "serve/session-change.json": sessionChangeSchema,
+  "serve/session-page.json": sessionPageSchema,
+  "serve/session-placement.json": sessionPlacementSchema,
+  "serve/session-search.json": sessionSearchSchema,
+}
+
+describe("Rust session payload contract", () => {
+  test("every fixture has a schema", () => {
+    const files = ["acp", "serve"].flatMap((dir) =>
+      readdirSync(new URL(`${dir}/`, fixtures)).map((file) => `${dir}/${file}`))
+    expect(files.sort()).toEqual(Object.keys(SCHEMAS).sort())
+  })
+  for (const [file, schema] of Object.entries(SCHEMAS)) {
+    test(file, () => {
+      const value: unknown = JSON.parse(readFileSync(new URL(file, fixtures), "utf8"))
+      expect(schema.parse(value)).toEqual(value)
+    })
+  }
+  test("rejects what the server never sends or takes", () => {
+    const model = { id: "a/b", name: "b", provider: "a", contextWindow: 1, efforts: [], fast: false }
+    expect(favoriteCatalogSchema.safeParse({ defaultModel: "a/b", models: [{ ...model, favorite: false }] }).success).toBe(false)
+    expect(promptMetaSchema.safeParse({ caudra: { delivery: "later" } }).success).toBe(false)
+    expect(queueMoveSchema.safeParse({ sessionId: "s", expectedRevision: 1, id: -1, up: true }).success).toBe(false)
+    expect(queueRemoveSchema.safeParse({ sessionId: "s", promptId: "p" }).success).toBe(false)
+    expect(sessionChangeSchema.safeParse({ colour: "red" }).success).toBe(false)
+    expect(sessionListRequestSchema.safeParse({ _meta: { caudra: { archived: "yes" } } }).success).toBe(false)
+    expect(taskGuideResultSchema.safeParse({ taskId: "t", state: "running", guidance: "later" }).success).toBe(false)
+    expect(taskTranscriptSchema.safeParse({ sessionId: "s", taskId: "t", cursor: 0, from: "end" }).success).toBe(false)
+    expect(taskTranscriptSchema.safeParse({ sessionId: "s", taskId: "t", from: "start" }).success).toBe(false)
+  })
+  test("a transcript save reaches the structured event handler", () => {
+    const value = JSON.parse(readFileSync(new URL("acp/task-transcript-saved.json", fixtures), "utf8"))
+    expect(structuredEventNotificationSchema.parse(value)).toEqual(value)
+  })
+  test("names the features the server advertises", () => {
+    const extensions = agentExtensionsSchema.parse(
+      JSON.parse(readFileSync(new URL("acp/initialize-extensions.json", fixtures), "utf8")))
+    expect(extensions.features).toEqual([...FEATURES])
+  })
+})

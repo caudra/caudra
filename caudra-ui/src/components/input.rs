@@ -9,7 +9,7 @@ use crate::highlight;
 use crate::input_document::{
     InputDocument, InputDraft, PasteId, char_to_byte, should_summarize_paste,
 };
-use crate::theme;
+use crate::{LinkCommand, theme};
 
 use caudra_agent::commits::{self, CommitRef};
 use caudra_agent::mentions::{self, Mention};
@@ -155,13 +155,15 @@ pub(crate) struct ChordHintHit {
 }
 
 #[derive(Clone, Copy)]
-pub enum Placeholder {
+pub enum Placeholder<'a> {
     Suggestion,
     Blank,
     Queue,
     QueueEdit,
     Steer,
     ResumeTask,
+    /// What the caller says the empty composer is for.
+    Hint(&'a str),
 }
 
 /// What a click or the pointer landed on in the composer, when it landed on
@@ -189,6 +191,7 @@ pub enum InputAction {
     None,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Submission {
     pub text: String,
     pub images: Vec<ImageSource>,
@@ -403,6 +406,18 @@ impl InputBox {
         }
     }
 
+    /// An empty composer that resolves mentions and commits as this one does,
+    /// with a history of its own that is never saved.
+    pub(crate) fn aside(&self) -> Self {
+        Self {
+            cwd: self.cwd.clone(),
+            remote_workspace: self.remote_workspace,
+            commit_index: self.commit_index.clone(),
+            mcp: self.mcp.clone(),
+            ..Self::new(InputHistory::default(), u32::from(self.max_input_lines))
+        }
+    }
+
     pub(crate) fn set_mcp_reader(&mut self, reader: McpSnapshotReader) {
         self.mcp = reader;
     }
@@ -455,6 +470,11 @@ impl InputBox {
 
     pub fn selected_text(&self) -> Option<String> {
         self.buffer.selected_text()
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        let caret = Cursor::new(self.buffer.y(), self.buffer.x());
+        self.buffer.set_caret(caret, false);
     }
 
     pub fn height(&self, width: u16) -> u16 {
@@ -511,7 +531,7 @@ impl InputBox {
         mentions.dedup_by(|left, right| left.target == right.target && left.lines == right.lines);
         let mut commits: Vec<CommitRef> = self.commits().into_iter().map(|(_, c)| c).collect();
         commits.dedup_by(|left, right| left.id == right.id);
-        if record_history {
+        if record_history && !LinkCommand::sensitive_input(&text) {
             self.history.push(text.clone());
         }
         self.discard();
@@ -673,7 +693,7 @@ impl InputBox {
         &mut self,
         frame: &mut Frame,
         area: Rect,
-        placeholder: Placeholder,
+        placeholder: Placeholder<'_>,
         border_style: Style,
         focused: bool,
         top_right_hint: Option<Line<'_>>,
@@ -730,6 +750,7 @@ impl InputBox {
                 Placeholder::Steer => (STEER_PLACEHOLDER, Vec::new()),
                 Placeholder::ResumeTask => (RESUME_TASK_PLACEHOLDER, Vec::new()),
                 Placeholder::Blank => (BLANK_PLACEHOLDER, Vec::new()),
+                Placeholder::Hint(hint) => (hint, Vec::new()),
             };
             let mut spans = vec![super::chevron_span()];
             spans.extend(cursor_on_first_char(head, base, focused));
@@ -1543,6 +1564,26 @@ mod tests {
     const CARET_UNPAINTED: &str = "the caret was not drawn in the theme's cursor colours";
     const SELECTION_UNMARKED: &str = "the selected text was drawn unmarked";
     const EDIT_NOT_UNDONE: &str = "Ctrl+Z left the last edit in the draft";
+    const PAIR_COMMAND: &str = "/link https://example.invalid/#code=private-invitation";
+    const SAFE_LINK_COMMAND: &str = "/link off";
+    const MAX_INPUT_LINES: u32 = 20;
+
+    #[test_case(false; "typed")]
+    #[test_case(true; "pasted")]
+    fn pairing_invitations_do_not_enter_input_history(pasted: bool) {
+        let mut input = InputBox::new(InputHistory::default(), MAX_INPUT_LINES);
+        submit_text(&mut input, SAFE_LINK_COMMAND);
+        if pasted {
+            input.handle_paste(PAIR_COMMAND);
+        } else {
+            input.set_input(PAIR_COMMAND.into());
+        }
+        let submitted = input.submit().unwrap();
+        assert_eq!(submitted.text, PAIR_COMMAND);
+        assert_eq!(input.history.len(), 1);
+        input.history_up();
+        assert_eq!(input.buffer.value(), SAFE_LINK_COMMAND);
+    }
 
     fn type_text(input: &mut InputBox, text: &str) {
         for c in text.chars() {

@@ -3,12 +3,13 @@
 //! The one exception is `archive/<id>/<seq>.jsonl`: a shrinking save exports
 //! the turns it is about to drop so compaction and rewind stay recoverable.
 
-use std::cmp::Reverse;
+use std::cmp::{self, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -50,20 +51,23 @@ mod types;
 pub use crate::media::StoredImage;
 pub(crate) use database::{
     AFTER_SEPARATOR, MAX_SQLITE_VALUE_BYTES, WriteTiming, compress_payload, decompress_payload,
-    deserialize_json, from_i64, from_i64_usize, id_from_row, to_i64,
+    deserialize_json, from_i64, from_i64_usize, id_from_row, merge_tool_bucket, to_i64,
 };
 pub use database::{
     CheckpointResult, HistoryReadLimits, HistoryReadReport, HistoryRecord,
-    HistorySessionReadReport, LedgerEntry, RuntimeRetry, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE,
-    SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES, SessionCursor, SessionDatabase,
-    SessionOpenEvent, SessionOpenRetry, SessionRecreation, SessionStorageStats, ToolBucket,
-    ToolLedgerEntry, TrimReport, UsageBucket, WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR,
-    WalFrames, describe_open_sessions, eager_load_limit, persistent_session_titles,
-    set_eager_load_limit,
+    HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,
+    SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES,
+    SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation,
+    SessionStorageStats, StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
+    WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
+    eager_load_limit, persistent_session_titles, set_eager_load_limit,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use lease::hold_lease_catalog;
 pub use lease::{
-    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, SessionLease, hold_instance, open_instances,
-    try_instance_lock,
+    HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, OpenSession, ServeLock,
+    SessionLease, hold_instance, open_instances, own_sessions, private_sessions,
+    private_sessions_within, session_holder, session_holders, try_instance_lock, try_serve_lock,
 };
 pub use prompts::SessionPreview;
 pub use types::PermissionMode;
@@ -85,6 +89,8 @@ const ARCHIVE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Unrecorded calls a session remembers. Past it the oldest are forgotten, so
 /// a file revert can only say how many at least ran unrecorded since then.
 pub const MAX_UNRECORDED_CALLS: usize = 512;
+const LISTING_CURSOR_SEPARATOR: char = '.';
+const LISTING_CURSOR_PARTS: usize = 3;
 
 /// Hands out the token that tags one append-only run of a message list.
 /// Process wide, so two runs never pick the same number.
@@ -160,6 +166,10 @@ pub enum SessionError {
     AlreadyExists { id: CaudraId },
     #[error("session {id} is already open in another Caudra instance")]
     SessionInUse { id: CaudraId },
+    /// A process that stopped responding may keep the lock every session
+    /// lease takes for as long as it lives.
+    #[error("another process kept the session lease lock for {within:?}; try again shortly")]
+    LeaseLockBusy { within: Duration },
     #[error("session {id} has active or undelivered background tasks")]
     BackgroundTasksPending { id: CaudraId },
     #[error(
@@ -225,8 +235,6 @@ pub enum SessionError {
     InvalidRelocationSource,
     #[error("including project usage requires a full source-directory relocation")]
     ProjectUsageRequiresSource,
-    #[error("session relocation requires persistent storage")]
-    RelocationUnavailable,
 }
 
 impl SessionError {
@@ -568,6 +576,13 @@ pub struct SessionMeta {
     pub history_head: Option<CaudraId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_revert: Option<PendingConversationRevert>,
+    /// How many times the conversation was rewritten: each compaction,
+    /// revert and unrevert counts one, saved with the history it left, so
+    /// whatever was said of it before is known to be older than what it
+    /// holds since. A count rather than a clock, so no two processes can
+    /// disagree on which came first.
+    #[serde(default)]
+    pub rewrite_generation: u64,
     /// `None` until the session picks a mode, which is what lets a fresh
     /// session take the front end's default instead of a stored choice.
     #[serde(default)]
@@ -745,6 +760,8 @@ pub struct PendingConversationRevert {
 pub struct HistorySnapshot<M> {
     pub epoch: u64,
     pub messages: Arc<Vec<M>>,
+    /// The session's [`SessionMeta::rewrite_generation`] as of these messages.
+    pub rewrite_generation: u64,
 }
 
 impl<M> HistorySnapshot<M> {
@@ -752,6 +769,7 @@ impl<M> HistorySnapshot<M> {
         Self {
             epoch: next_epoch(),
             messages: Arc::new(messages),
+            rewrite_generation: 0,
         }
     }
 }
@@ -913,6 +931,28 @@ pub struct SessionSummary {
     pub updated_at: u64,
 }
 
+/// How the user arranged a session among the others, which no save of the
+/// session itself writes: pinned at a place among the pinned sessions,
+/// archived out of the listings, both, or neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionArrangement {
+    /// Its place among the pinned sessions, lowest first. `Some` exactly
+    /// while the session is pinned, which also keeps it from retention.
+    pub pin_order: Option<i64>,
+    /// Unix seconds, as `updated_at` counts them.
+    pub archived_at: Option<u64>,
+}
+
+/// What pinning asks of a session's place among the pinned ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    Unpinned,
+    /// Pinned where it already is, or after every other pinned session.
+    Pinned,
+    /// Pinned at this place, which other pinned sessions may share.
+    At(i64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLocation {
     pub id: CaudraId,
@@ -922,7 +962,8 @@ pub struct SessionLocation {
     pub write_version: i64,
 }
 
-/// One row of a paged listing of local sessions, newest first.
+/// One row of a paged listing of local sessions: the pinned ones first in
+/// their order, then the rest newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionListing {
     pub id: CaudraId,
@@ -930,6 +971,96 @@ pub struct SessionListing {
     pub cwd: String,
     pub model: String,
     pub updated_at: u64,
+    pub arrangement: SessionArrangement,
+}
+
+impl SessionListing {
+    /// Where the page after this row starts.
+    pub fn key(&self) -> ListingKey {
+        ListingKey {
+            pin_order: self.arrangement.pin_order,
+            updated_at: self.updated_at,
+            id: self.id,
+        }
+    }
+}
+
+/// A row's place in the listing order, which a page goes on after: the
+/// pinned rows first by their place, then the rest, newest first among
+/// rows that tie. Spelt `<pin order>.<updated_at>.<id>` as a cursor, the
+/// pin order empty for an unpinned row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingKey {
+    pub pin_order: Option<i64>,
+    pub updated_at: u64,
+    pub id: CaudraId,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0} is no listing cursor")]
+pub struct InvalidListingCursor(String);
+
+impl ListingKey {
+    fn order(&self) -> (bool, i64, Reverse<u64>, Reverse<CaudraId>) {
+        (
+            self.pin_order.is_none(),
+            self.pin_order.unwrap_or_default(),
+            Reverse(self.updated_at),
+            Reverse(self.id),
+        )
+    }
+}
+
+impl Ord for ListingKey {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        self.order().cmp(&other.order())
+    }
+}
+
+impl PartialOrd for ListingKey {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for ListingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(order) = self.pin_order {
+            write!(f, "{order}")?;
+        }
+        write!(
+            f,
+            "{LISTING_CURSOR_SEPARATOR}{}{LISTING_CURSOR_SEPARATOR}{}",
+            self.updated_at, self.id
+        )
+    }
+}
+
+impl FromStr for ListingKey {
+    type Err = InvalidListingCursor;
+
+    /// Refuses an `updated_at` past what storage keeps, so a cursor never
+    /// names a time no row has.
+    fn from_str(cursor: &str) -> Result<Self, Self::Err> {
+        let parse = || {
+            let parts: Vec<&str> = cursor
+                .splitn(LISTING_CURSOR_PARTS, LISTING_CURSOR_SEPARATOR)
+                .collect();
+            let [pin_order, updated_at, id] = parts[..] else {
+                return None;
+            };
+            let pin_order = match pin_order {
+                "" => None,
+                order => Some(order.parse().ok()?),
+            };
+            Some(Self {
+                pin_order,
+                updated_at: u64::try_from(updated_at.parse::<i64>().ok()?).ok()?,
+                id: id.parse().ok()?,
+            })
+        };
+        parse().ok_or_else(|| InvalidListingCursor(cursor.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1497,6 +1628,7 @@ where
         let append_only = messages.starts_with(self.messages.as_slice());
         self.messages = Arc::new(messages);
         self.epoch = snapshot.epoch;
+        self.adopt_generation(snapshot);
         self.messages_revision += 1;
         if append_only {
             self.touch();
@@ -1519,6 +1651,7 @@ where
         };
         Arc::make_mut(&mut self.messages).extend_from_slice(added);
         self.epoch = snapshot.epoch;
+        self.adopt_generation(snapshot);
         self.messages_revision += 1;
         self.touch();
     }
@@ -1536,8 +1669,19 @@ where
     fn set_history(&mut self, snapshot: &HistorySnapshot<M>) {
         self.messages = Arc::clone(&snapshot.messages);
         self.epoch = snapshot.epoch;
+        self.adopt_generation(snapshot);
         self.messages_revision += 1;
         self.touch();
+    }
+
+    /// A producer that compacted saves its history a generation on, which
+    /// joins the session with it. Never lower: a producer started before a
+    /// revert holds the generation it started in.
+    fn adopt_generation(&mut self, snapshot: &HistorySnapshot<M>) {
+        self.meta.rewrite_generation = self
+            .meta
+            .rewrite_generation
+            .max(snapshot.rewrite_generation);
     }
 
     /// Applies everything the owner mirrors from live state. It takes an `Arc`
@@ -1547,7 +1691,7 @@ where
     pub fn checkpoint(
         this: &mut Arc<Self>,
         history: Option<&HistorySnapshot<M>>,
-        meta: SessionMeta,
+        mut meta: SessionMeta,
         token_usage: U,
     ) where
         M: Clone,
@@ -1555,6 +1699,12 @@ where
         T: Clone,
     {
         let history = history.filter(|h| !Arc::ptr_eq(&this.messages, &h.messages));
+        // The owner builds `meta` from what it held before this merge, which
+        // may be the one that carried a compaction's generation in.
+        meta.rewrite_generation = meta
+            .rewrite_generation
+            .max(this.meta.rewrite_generation)
+            .max(history.map_or(0, |h| h.rewrite_generation));
         if history.is_none() && this.meta == meta && this.token_usage == token_usage {
             return;
         }
@@ -1656,6 +1806,16 @@ where
         self.touch_soft();
     }
 
+    /// Not a soft change: a crash that loses it makes a finished run, or a
+    /// clean shutdown, restore as a crash.
+    pub fn set_open_run(&mut self, open_run: Option<StoredOpenRun>) {
+        if self.meta.open_run == open_run {
+            return;
+        }
+        self.meta.open_run = open_run;
+        self.touch();
+    }
+
     pub fn set_workspace_binding(
         &mut self,
         binding: StoredWorkspaceBinding,
@@ -1707,6 +1867,14 @@ where
     ) {
         if self.meta.history_head == history_head && self.meta.pending_revert == pending_revert {
             return;
+        }
+        let unreverted = self
+            .meta
+            .pending_revert
+            .as_ref()
+            .is_some_and(|pending| pending.original_head == history_head);
+        if self.meta.history_head != history_head && (pending_revert.is_some() || unreverted) {
+            self.meta.rewrite_generation += 1;
         }
         self.meta.history_head = history_head;
         self.meta.pending_revert = pending_revert;
@@ -1772,7 +1940,7 @@ where
         purpose: LedgerPurpose,
         mut usage: StoredTokenUsage,
     ) {
-        usage.no_cost_estimate |= purpose == LedgerPurpose::Decision;
+        usage.no_cost_estimate |= purpose.never_estimated();
         *self.usage_by_model.entry(model.to_owned()).or_default() += usage;
         *self
             .usage_by_purpose
@@ -2470,6 +2638,85 @@ mod tests {
         assert_eq!(restored, meta);
     }
 
+    /// R7-W3: a revert and an unrevert each count one rewrite; an append
+    /// and a change to the file half alone count none.
+    #[test]
+    fn only_a_revert_or_an_unrevert_counts_as_a_rewrite() {
+        let (original, target, next) = (
+            CaudraId::generate(),
+            CaudraId::generate(),
+            CaudraId::generate(),
+        );
+        let pending = PendingConversationRevert {
+            original_head: Some(original),
+            target_head: Some(target),
+            file_status: None,
+        };
+        let mut session = TestSession::new("model", "/project");
+
+        session.set_conversation_state(Some(original), None);
+        let appended = session.meta.rewrite_generation;
+        session.set_conversation_state(Some(target), Some(pending.clone()));
+        let reverted = session.meta.rewrite_generation;
+        session.set_conversation_state(
+            Some(target),
+            Some(PendingConversationRevert {
+                file_status: Some(serde_json::json!({"pending": []})),
+                ..pending
+            }),
+        );
+        let refiled = session.meta.rewrite_generation;
+        session.set_conversation_state(Some(original), None);
+        let unreverted = session.meta.rewrite_generation;
+        session.set_conversation_state(Some(next), None);
+
+        assert_eq!(
+            [
+                appended,
+                reverted,
+                refiled,
+                unreverted,
+                session.meta.rewrite_generation
+            ],
+            [0, 1, 1, 2, 2]
+        );
+    }
+
+    /// R7-W3: a producer that compacted saves its history a generation on,
+    /// which joins the session however it lands, and a meta the owner built
+    /// before that landing does not take it back.
+    #[test_case(|session, produced| session.merge_history(produced, produced.messages.to_vec()) ; "merged")]
+    #[test_case(|session, produced| session.append_history(produced, 0) ; "appended")]
+    #[test_case(checkpointed ; "checkpointed")]
+    fn a_compacted_history_carries_its_generation_into_the_session(
+        save: fn(&mut TestSession, &HistorySnapshot<Value>),
+    ) {
+        let mut session = TestSession::new("model", "/project");
+        session.set_conversation_state(Some(CaudraId::generate()), None);
+        let stale = session.meta.clone();
+        let produced = HistorySnapshot {
+            rewrite_generation: 3,
+            ..HistorySnapshot::new(vec![user_message("summary")])
+        };
+
+        save(&mut session, &produced);
+        let mut shared = Arc::new(session);
+        Session::checkpoint(&mut shared, None, stale, Value::Null);
+
+        assert_eq!(shared.meta.rewrite_generation, 3);
+    }
+
+    fn checkpointed(session: &mut TestSession, produced: &HistorySnapshot<Value>) {
+        let mut shared = Arc::new(session.clone());
+        Session::checkpoint(
+            &mut shared,
+            Some(produced),
+            session.meta.clone(),
+            Value::Null,
+        );
+        *session = Arc::unwrap_or_clone(shared);
+    }
+
     #[test_case(false ; "in_order")]
     #[test_case(true ; "out_of_order")]
     fn unrecorded_calls_keep_the_newest_by_when_they_happened(reversed: bool) {
@@ -2781,6 +3028,7 @@ mod tests {
     #[test_case(LedgerPurpose::Chat, true, true; "chat_preserves_explicit_protection")]
     #[test_case(LedgerPurpose::Decision, false, true; "decisions_disable_estimates")]
     #[test_case(LedgerPurpose::Decision, true, true; "decisions_keep_protection")]
+    #[test_case(LedgerPurpose::Image, false, true; "images_disable_estimates")]
     fn unpriced_usage_protection_survives_session_reload(
         purpose: LedgerPurpose,
         incoming: bool,
@@ -3000,6 +3248,7 @@ mod tests {
         let run = HistorySnapshot {
             epoch: next_epoch(),
             messages: Arc::new(vec![user_message("hi")]),
+            rewrite_generation: 0,
         };
         let meta = session.meta.clone();
         Session::checkpoint(&mut session, Some(&run), meta.clone(), Value::Null);
@@ -3013,6 +3262,7 @@ mod tests {
         let advanced = HistorySnapshot {
             epoch: run.epoch,
             messages: Arc::new(vec![user_message("hi"), assistant_message("reply")]),
+            rewrite_generation: 0,
         };
         Session::checkpoint(&mut session, Some(&advanced), meta, Value::Null);
         write_through(&mut database, &mut cursor, &session);
@@ -3635,6 +3885,7 @@ mod tests {
                 let produced = HistorySnapshot {
                     epoch: session.epoch,
                     messages: Arc::new(items),
+                    rewrite_generation: 0,
                 };
                 session.append_history(&produced, known);
             }
@@ -3722,6 +3973,32 @@ mod tests {
         assert!(session.content_revision() > content);
     }
 
+    #[test_case(None, false; "an_equal_record")]
+    #[test_case(Some(RUN_STARTED_AT), true; "a_changed_record")]
+    fn an_open_run_change_is_written_at_once(started_at: Option<i64>, changed: bool) {
+        let mut session: TestSession = Session::new("m", "/project");
+        let (revision, content) = (session.revision(), session.content_revision());
+
+        session.set_open_run(started_at.map(|started_at| StoredOpenRun {
+            started_at,
+            resume_attempts: 0,
+            shut_down_at: None,
+        }));
+
+        assert_eq!(
+            session.revision() > revision,
+            changed,
+            "{OPEN_RUN_UNWRITTEN}"
+        );
+        assert_eq!(
+            session.content_revision() > content,
+            changed,
+            "{OPEN_RUN_UNWRITTEN}"
+        );
+    }
+
+    const OPEN_RUN_UNWRITTEN: &str = "an open-run change must reach the next save";
+
     const MESSAGES_REVISION_MSG: &str =
         "messages_revision moves with the conversation and with nothing else";
 
@@ -3777,6 +4054,7 @@ mod tests {
         let unchanged = HistorySnapshot {
             epoch: next_epoch(),
             messages: Arc::new(session.messages().to_vec()),
+            rewrite_generation: 0,
         };
         session.append_history(&unchanged, session.messages().len());
 

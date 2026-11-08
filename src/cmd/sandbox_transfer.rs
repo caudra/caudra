@@ -261,7 +261,9 @@ mod tests {
     use crate::cli::{Cli, Command, SandboxAction, SandboxTransferMode};
     use caudra_agent::permissions::PermissionAnswer;
     #[cfg(unix)]
-    use caudra_agent::{AgentEvent, CancelToken, EventSender, tools::PermissionScopes};
+    use caudra_agent::{
+        AgentEvent, AnswerBroker, CancelToken, EventSender, tools::PermissionScopes,
+    };
     #[cfg(unix)]
     use caudra_config::ToolKey;
     #[cfg(unix)]
@@ -270,8 +272,6 @@ mod tests {
     #[cfg(unix)]
     use futures_lite::future;
     use serde_json::{Value, json};
-    #[cfg(unix)]
-    use smol::lock::Mutex as AsyncMutex;
     #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
@@ -305,8 +305,7 @@ mod tests {
         );
         let (sender, events) = flume::unbounded();
         let sender = EventSender::new(sender, 0);
-        let (_legacy_sender, legacy_receiver) = flume::bounded(1);
-        let legacy_receiver = AsyncMutex::new(legacy_receiver);
+        let answers = AnswerBroker::default();
         let denied_without_prompt = smol::block_on(future::race(
             async {
                 permissions
@@ -315,7 +314,7 @@ mod tests {
                         &PermissionScopes::single(REQUEST.into()),
                         &Value::Null,
                         &sender,
-                        Some(&legacy_receiver),
+                        Some(&answers),
                         REQUEST,
                         &CancelToken::none(),
                         None,

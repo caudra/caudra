@@ -1,23 +1,39 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::time::Instant;
+use std::mem;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::peers::{
     AssignedWork, ChannelPage, ChannelSummary, HistoryVersion, MAX_HISTORY_PAGE, ManagedWork,
-    PeerDecision, PeerDecisionResult, PeerDescriptor, PeerReviewToken, PeerSession, PeerSummary,
-    PolicyHold, SkippedWork, WorkAction, WorkGroup, handle_address, literal,
+    PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerReviewToken, PeerSession,
+    PeerStatus, PeerSummary, PolicyHold, RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, ReleaseRequest,
+    ReleaseStep, ReleaseWhen, SkippedWork, UNKNOWN_SESSION, WorkAction, WorkGroup, handle_address,
+    literal,
 };
-use caudra_automation::event::StartedBy;
+use caudra_agent::session::control::{
+    ControlError, ControlReply, Departed, Leave, Verdict, WorkspaceRebindTarget,
+};
+use caudra_agent::session::peer_steward::PeerNotice;
+use caudra_agent::session::persist::SessionWriter;
+use caudra_agent::session::scheduler::AutomaticInput;
+use caudra_agent::worktree::counterpart;
 use caudra_config::{Feature, InboundPolicy};
+use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{SessionDatabase, SessionError, SessionLease};
 use flume::{Receiver, TryRecvError};
 use smol::Task;
 use tracing::{debug, warn};
 
-use super::{EventLoop, SessionRuntime, SessionStatus, SpawnCtx};
+use super::{
+    EventLoop, SessionRuntime, SessionStatus, SpawnCtx, cwd_change_blocker, let_go_off_loop,
+    remove_tab,
+};
 use crate::AppSession;
-use crate::app::App;
-use crate::app::background_delivery::DeliveryFailure;
+use crate::app::{App, ResetReservation};
 use crate::components::automation_inspector::REREAD_EVERY;
 use crate::components::command::SourceValue;
 use crate::components::command::grammar::Source;
@@ -29,7 +45,7 @@ use crate::components::command::words::{
 use crate::components::peer_manager::{
     HISTORY_POLL, PageRequest, PeerManager, PeerView, SubscriptionChange,
 };
-use crate::components::{DisplayMessage, DisplayRole, ExitRequest, Status};
+use crate::components::{Action, DisplayMessage, DisplayRole, ExitRequest, Status};
 use crate::repaint::Dirty;
 
 const UNAVAILABLE: &str = "Cross-session messaging is unavailable for this runtime";
@@ -66,6 +82,28 @@ const SKIPPED_SCRIPTS: &str = "from scripts";
 const SKIPPED_COHORT: &str = "from sessions in another workspace or mode";
 const AUTO_SKIPS_WORK: &str = "Inbound auto takes consumer-group work only from sessions in this workspace with the same Plan or Build mode and Ask permissions, so work from scripts and other sessions waits for a member under accept. Run /messages inbound accept to take it here";
 const HELD_SKIPS_WORK: &str = "Inbound hold and refuse take no consumer-group work, so it waits for other members. Run /messages inbound accept or auto to take it here";
+const RELEASE_WAITS: &str =
+    "Another Caudra asked to take over this session. It closes here when the current turn ends.";
+const RELEASE_NOW: &str =
+    "Another Caudra is taking over this session. It closes here once the current turn stops.";
+const RELEASE_ABANDONED: &str = "The take-over gave up, so this session stays open here.";
+const TAKEN_OVER: &str = "Another Caudra took over the session";
+const RELEASE_KEPT: &str = "This session stays open here, as the take-over was refused:";
+pub(super) const RELEASE_TRANSITION: &str =
+    "A sandbox transfer or workspace change is under way in this terminal";
+const RELEASE_WRITER_GONE: &str = "The session store stopped before the session was saved";
+const RELEASE_RESET_TIMED_OUT: &str =
+    "A new session to take this tab's place could not be reserved in time";
+const RELEASE_RESET_GONE: &str = "Reserving a new session to take this tab's place stopped";
+const RELEASE_UNREPLACED: &str = "No new session was reserved to take this tab's place";
+const VACATED: &str = "Closed so its worktree could be removed:";
+const MOVED_OUT: &str = "Its worktree is being removed, so this session moved to";
+const VACATE_SAVE_TIMED_OUT: &str =
+    "The session did not save in time, so its worktree is not removed";
+const VACATE_ONLY_TAB: &str = "The worktree is not removed, because closing this tab would leave the terminal with no open tab";
+/// The longest a session letting go of its only tab waits for the fresh
+/// session that takes its place.
+const RELEASE_RESET_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct PeerRegistration {
     session: PeerSession,
@@ -77,6 +115,8 @@ pub(super) struct PeerRegistration {
     online: OnlineSessions,
     catch_up: Option<Task<()>>,
     group_command: Option<Load<(), String>>,
+    /// The descriptor as the tab last saw it, so a change of its controls voids the reviews.
+    seen: PeerDescriptor,
 }
 
 /// One answer a worker owes the open manager, keyed by the opening and the
@@ -142,6 +182,7 @@ struct OnlineSessions {
 impl PeerRegistration {
     fn new(session: PeerSession) -> Self {
         let mut registration = Self {
+            seen: session.descriptor(),
             session,
             reviewed: HashMap::new(),
             held_count: 0,
@@ -351,12 +392,6 @@ fn poll_due(polled: Option<(u64, Instant)>, generation: u64, now: Instant) -> bo
     })
 }
 
-impl Drop for PeerRegistration {
-    fn drop(&mut self) {
-        self.session.close();
-    }
-}
-
 fn same_controls(left: &PeerDescriptor, right: &PeerDescriptor) -> bool {
     left.session_id == right.session_id
         && left.cwd == right.cwd
@@ -366,15 +401,21 @@ fn same_controls(left: &PeerDescriptor, right: &PeerDescriptor) -> bool {
         && left.blocked == right.blocked
 }
 
-fn peer_eligible(app: &App) -> bool {
-    app.features.enabled(Feature::CrossSessionMessaging)
-        && app.workspace_session.is_none()
-        && app
-            .state
-            .session
-            .workspace_binding()
-            .is_none_or(|binding| binding.is_local())
-        && app.sandbox_live.name.is_none()
+/// Whether the session lists what it does, by its own workspace binding. One
+/// on a remote workspace lists nothing, but one bound to a sandbox does: its
+/// TUI runs here, and only this user's own processes read the list. A
+/// session with no remote binding lists unless its TUI works on a remote
+/// workspace.
+fn lists_status(app: &App) -> bool {
+    match app
+        .state
+        .session
+        .workspace_binding()
+        .filter(|binding| !binding.is_local())
+    {
+        Some(binding) => binding.sandbox_record().is_some(),
+        None => app.workspace_session.is_none(),
+    }
 }
 
 fn peer_blocked(app: &App) -> bool {
@@ -479,60 +520,30 @@ impl SessionRuntime {
         peer_blocked(&self.app) || !self.restore_transitions.is_empty()
     }
 
-    fn peer_descriptor(&self, inbound: InboundPolicy) -> PeerDescriptor {
-        PeerDescriptor {
-            session_id: self.id(),
-            name: self.app.state.session.title.clone(),
-            cwd: self.app.state.session.cwd.clone().into(),
-            mode: self.app.execution_agent_mode(),
-            permission_mode: self.app.permissions.mode(),
-            inbound,
-            blocked: self.peer_blocked(),
-            busy: self.app.status == Status::Streaming || self.handles.queue.is_processing(),
-        }
+    /// Tells the session's runtime what only the tab knows of whether its peer may take
+    /// messages and work: blocked while the app or a `transition` holds it, `paused` by the
+    /// loop, a dialog, or the tab's own scheduler.
+    fn publish_peer_hold(&self, transition: bool, paused: bool) {
+        self.app.peer_hold.set(
+            self.peer_blocked() || transition,
+            paused || self.app.has_modal_overlay() || !self.admits(AutomaticInput::Peer),
+        );
     }
 
-    pub(super) fn install_peer(&mut self, ctx: &SpawnCtx) {
-        if self.peer.is_some()
-            || !ctx.config.features.enabled(Feature::CrossSessionMessaging)
-            || !peer_eligible(&self.app)
-        {
-            return;
-        }
-        let Some(host) = &ctx.peer_host else {
-            return;
-        };
-        match host.register_with_controls(
-            self.peer_descriptor(ctx.config.messaging.inbound.clone()),
-            &ctx.config.messaging,
-            self.app.state.session.meta.peer_controls.clone(),
-        ) {
-            Ok(session) => {
-                if let Err(error) = session.claim_handle() {
-                    self.peer_notice(error);
-                }
-                if let Some(automations) = AutomationHandle::lookup(self.id()) {
-                    automations.attach_messaging(Some(session.clone()));
-                    session.set_observer(Some(automations.message_observer()));
-                }
-                self.peer = Some(PeerRegistration::new(session));
-            }
-            Err(error) => self.app.flash(format!("{UNAVAILABLE}: {error}")),
-        }
+    /// Registers the session's peer again where its runtime closed it, and follows it.
+    pub(super) fn install_peer(&mut self) {
+        self.handles.peer().open();
+        self.follow_peer();
     }
 
+    /// Closes the session's peer, keeping its controls in the session's record.
     pub(super) fn close_peer(&mut self) {
-        if let Some(peer) = &self.peer
-            && peer.session.session_id() == self.id()
+        if let Some(peer) = self.handles.peer().close()
+            && peer.session_id() == self.id()
         {
-            self.app.automatic_wakes_suppressed |= peer.session.wakes_suppressed();
-            let mut descriptor = peer.session.descriptor();
-            descriptor.blocked = true;
-            if let Err(error) = peer.session.update(descriptor) {
-                self.app.flash(format!("{UNAVAILABLE}: {error}"));
-            }
+            self.app.automatic_wakes_suppressed |= peer.wakes_suppressed();
             let mut meta = self.app.state.session.meta.clone();
-            meta.peer_controls = Some(peer.session.controls());
+            meta.peer_controls = Some(peer.controls());
             AppSession::checkpoint(
                 &mut self.app.state.session,
                 None,
@@ -541,41 +552,46 @@ impl SessionRuntime {
             );
             self.app.checkpoint_now();
         }
-        if let Some(peer) = self.peer.take() {
-            peer.session.set_observer(None);
-            if let Some(automations) = AutomationHandle::lookup(peer.session.session_id()) {
-                automations.attach_messaging(None);
-            }
-        }
+        self.peer = None;
         self.app.peer_manager.close();
     }
 
-    fn sync_peer(&mut self, transition: bool) -> Dirty {
-        let Some(peer) = &self.peer else {
-            return Dirty::NO;
+    /// Follows the registration the session's runtime keeps: a new one starts the tab's view
+    /// of it afresh, and what went wrong registering it shows.
+    fn follow_peer(&mut self) {
+        let current = self.handles.peer().current();
+        let followed = match (&self.peer, &current) {
+            (Some(peer), Some(current)) => peer.session.is(current),
+            (None, None) => true,
+            _ => false,
         };
-        let previous = peer.session.descriptor();
-        let mut descriptor = self.peer_descriptor(previous.inbound.clone());
-        descriptor.blocked |= transition;
-        if previous.session_id != descriptor.session_id || previous.cwd != descriptor.cwd {
-            self.close_peer();
-            return Dirty::NO;
+        if !followed {
+            if self.peer.is_some() {
+                self.app.peer_manager.close();
+            }
+            self.peer = current.map(PeerRegistration::new);
         }
-        let controls_changed = !same_controls(&previous, &descriptor);
-        let changed = controls_changed
-            || previous.name != descriptor.name
-            || previous.busy != descriptor.busy;
+        for notice in self.handles.peer().take_notices() {
+            match notice {
+                PeerNotice::Unregistered(error) => {
+                    self.app.flash(format!("{UNAVAILABLE}: {error}"))
+                }
+                PeerNotice::Unnamed(error) => self.peer_notice(error),
+            }
+        }
+    }
+
+    fn sync_peer(&mut self, transition: bool, paused: bool) -> Dirty {
+        self.publish_peer_hold(transition, paused);
+        self.follow_peer();
         let Some(peer) = &mut self.peer else {
             return Dirty::NO;
         };
-        if controls_changed {
+        let descriptor = peer.session.descriptor();
+        if !same_controls(&peer.seen, &descriptor) {
             peer.reviewed.clear();
         }
-        if changed && let Err(error) = peer.session.update(descriptor) {
-            self.close_peer();
-            self.app.flash(format!("{UNAVAILABLE}: {error}"));
-            return Dirty::YES;
-        }
+        peer.seen = descriptor;
         let dirty = peer.sync_manager(&mut self.app);
         let held_count = peer.session.held_count();
         if held_count == peer.held_count {
@@ -592,26 +608,6 @@ impl SessionRuntime {
             ));
         }
         Dirty::YES
-    }
-
-    fn peer_wake_ready(&self) -> bool {
-        self.peer_idle() && self.peer_work_pending()
-    }
-
-    /// Whether a peer message or consumer-group work may start a turn here.
-    fn peer_idle(&self) -> bool {
-        !self.peer_blocked() && !self.app.has_modal_overlay() && self.quiescent()
-    }
-
-    /// Records that the item a cancelled turn worked on pauses, before the
-    /// cancellation reaches that turn, so no other member takes it over.
-    pub(super) fn pause_peer_work(&mut self) {
-        let Some(peer) = &self.peer else {
-            return;
-        };
-        if let Err(error) = smol::block_on(peer.session.request_pause()) {
-            self.peer_notice(error);
-        }
     }
 
     /// Offers the slash palette what this session's registration holds for
@@ -641,6 +637,36 @@ impl SessionRuntime {
             .push(DisplayMessage::new(DisplayRole::Notice, text));
     }
 
+    /// Tells the other processes of this user what the session does, under
+    /// its current id: a new id lists anew, so a session left behind is no
+    /// longer listed.
+    fn report_presence(&mut self, host: &PeerHost) {
+        if self.lease.is_private() || !lists_status(&self.app) {
+            self.presence = None;
+            return;
+        }
+        let id = self.id();
+        if self
+            .presence
+            .as_ref()
+            .is_none_or(|presence| presence.session_id() != id)
+        {
+            self.presence = None;
+            self.presence = host
+                .show(id)
+                .inspect_err(|error| warn!(%error, session = %id, "session not listed"))
+                .ok();
+        }
+        if self.presence.is_none() {
+            return;
+        }
+        let status = PeerStatus::new(self.pane_status().state, self.app.running_subagents());
+        if let Some(presence) = &mut self.presence {
+            let session = &self.app.state.session;
+            presence.report(&session.title, Path::new(&session.cwd), status);
+        }
+    }
+
     /// Warns, once registered, when this session's inbound policy keeps it
     /// from some work of the consumer groups its launch joined.
     pub(super) fn warn_joined_groups(&mut self) {
@@ -655,6 +681,15 @@ impl SessionRuntime {
 }
 
 impl EventLoop<'_> {
+    pub(super) fn report_presences(&mut self) {
+        let Some(host) = self.ctx.status_host.clone() else {
+            return;
+        };
+        for runtime in &mut self.sessions {
+            runtime.report_presence(&host);
+        }
+    }
+
     pub(super) fn sync_peers(&mut self) -> Dirty {
         if self.ctx.peer_host.is_none() {
             return Dirty::NO;
@@ -667,9 +702,10 @@ impl EventLoop<'_> {
                 .sessions
                 .iter()
                 .any(|runtime| !runtime.restore_transitions.is_empty());
+        let paused = self.peer_runs_paused();
         let mut dirty = Dirty::NO;
         for runtime in &mut self.sessions {
-            dirty |= runtime.sync_peer(transition) | runtime.offer_peer_completions();
+            dirty |= runtime.sync_peer(transition, paused) | runtime.offer_peer_completions();
         }
         dirty
     }
@@ -688,52 +724,15 @@ impl EventLoop<'_> {
             || crate::sandbox::transfer::active()
     }
 
-    pub(super) fn start_peer_runs(&mut self) -> Dirty {
-        if self.ctx.peer_host.is_none() || self.peer_runs_paused() {
-            return Dirty::NO;
-        }
-        let mut dirty = Dirty::NO;
-        for index in 0..self.sessions.len() {
-            if !self.sessions[index].peer_wake_ready() {
-                continue;
-            }
-            // Admission owns the claim; a failed start must leave the inbox untouched.
-            let actions = self.sessions[index]
-                .app
-                .start_mailbox_run(Vec::new(), StartedBy::Mailbox);
-            if actions.is_empty() {
-                self.sessions[index].app.delivery_failed(
-                    super::DELIVERY_SITE_PEER_RUN,
-                    DeliveryFailure::Save(super::WAKE_RUN_NOT_STARTED.into()),
-                    Instant::now(),
-                );
-            }
-            self.dispatch(index, actions);
-            dirty = Dirty::YES;
-        }
-        dirty
-    }
-
-    /// Shows what became of each session's consumer-group work and its
-    /// `/groups` commands, stops a turn whose item another member may now
-    /// take, and lets an idle session look for more work. A session that
-    /// cannot start a turn returns the item it was offered to the queue.
-    /// The outcomes reach its automations before the tick's settle, so a
-    /// run's outcomes land in the `idle` of its own busy period.
+    /// Shows what became of each session's consumer-group work and its `/groups` commands.
+    /// The outcomes reach its automations before the tick's settle, so a run's outcomes land
+    /// in the `idle` of its own busy period.
     pub(super) fn sync_peer_work(&mut self) -> Dirty {
-        let paused = self.peer_runs_paused();
         let mut dirty = Dirty::NO;
-        for index in 0..self.sessions.len() {
-            let runtime = &mut self.sessions[index];
-            let idle = !paused && runtime.peer_idle();
+        for runtime in &mut self.sessions {
             let Some(peer) = &mut runtime.peer else {
                 continue;
             };
-            if !idle {
-                peer.session.release_offered_work();
-            } else if !peer.session.has_pending() {
-                peer.session.poll_work();
-            }
             let answer = poll_load(&mut peer.group_command, Some(&()));
             let notices = peer.session.take_work_notices();
             let reports = peer.session.take_work_reports();
@@ -748,20 +747,9 @@ impl EventLoop<'_> {
                 }
                 dirty = Dirty::YES;
             }
-            if notices.is_empty() {
-                continue;
-            }
-            dirty = Dirty::YES;
-            let stop = notices.iter().any(|notice| notice.stop);
+            dirty |= Dirty::from(!notices.is_empty());
             for notice in notices {
                 runtime.peer_notice(notice.text);
-            }
-            if stop
-                && (runtime.app.status == Status::Streaming
-                    || runtime.handles.queue.is_processing())
-            {
-                let actions = runtime.app.handle_cancel();
-                self.dispatch(index, actions);
             }
         }
         dirty
@@ -1223,12 +1211,880 @@ fn subscriptions_summary(topics: &[String], broadcasts: bool) -> String {
     format!("{topics}{SUMMARY_SEPARATOR}{broadcasts}")
 }
 
+/// Where the tab of a session another process takes over goes.
+#[derive(Debug, PartialEq)]
+enum Departure {
+    /// The last tab gives way to a fresh session.
+    OnlyTab,
+    Background,
+    /// Focus moves to the tab at `next` first.
+    Focused {
+        next: usize,
+    },
+}
+
+fn departure(index: usize, focused: usize, tabs: usize) -> Departure {
+    if tabs == 1 {
+        Departure::OnlyTab
+    } else if index != focused {
+        Departure::Background
+    } else {
+        Departure::Focused {
+            next: index.checked_sub(1).unwrap_or(1),
+        }
+    }
+}
+
+/// The write version of `id`'s last save, none while it was never saved.
+fn stored_write_version(storage: &StateDir, id: CaudraId) -> Result<Option<i64>, String> {
+    SessionDatabase::open_state(storage)
+        .and_then(|database| database.write_version(id))
+        .map_err(|error| error.to_string())
+}
+
+/// A take-over the loop works through, and what it waits on once the
+/// session may go.
+pub(super) struct Release {
+    request: ReleaseRequest,
+    stage: Stage,
+}
+
+enum Stage {
+    /// Waiting for the session to settle.
+    Asked,
+    Saving(ReleaseSave),
+    /// Saved, waiting for the fresh session that takes the only tab's place.
+    Replacing(Replacing),
+}
+
+/// The last save of a session letting go: what it saved, so a change made
+/// meanwhile is saved too, and its result.
+struct ReleaseSave {
+    saved: Arc<AppSession>,
+    done: Receiver<Result<(), SessionError>>,
+}
+
+/// The fresh session reserved for the only tab of a session letting go,
+/// what that session saved, and how long the reservation is waited for.
+struct Replacing {
+    saved: Arc<AppSession>,
+    reservation: ResetReservation,
+    until: Instant,
+}
+
+/// A fresh session, its lease taken, that takes the place of the only tab.
+pub(super) struct Replacement {
+    session: Box<AppSession>,
+    lease: SessionLease,
+}
+
+/// The last save of a session leaving for a removal, and until when it is
+/// waited for: the deadline of the removal's request.
+struct VacateSave {
+    save: ReleaseSave,
+    until: Instant,
+}
+
+/// A session leaving `root` for its removal, for its counterpart under
+/// `destination` when there is one, with the save it last started.
+pub(super) struct Vacating {
+    root: PathBuf,
+    destination: Option<PathBuf>,
+    saving: VacateSave,
+    stage: VacateStage,
+}
+
+/// How far a session leaving for a removal has got.
+enum VacateStage {
+    /// Saving, to answer `reply` once stored, then wait on `leave`.
+    Agreeing {
+        reply: ControlReply<()>,
+        leave: Leave,
+    },
+    /// Agreed with its save stored, waiting on the removal's word.
+    Agreed(Leave),
+    /// Told to go: once anything changed since is stored, its tab moves,
+    /// answering `gone` once the move is stored, or closes, answering once
+    /// its lease is free.
+    Going(ControlReply<Departed>),
+}
+
+/// A session whose tab may leave `root` now for its removal, to move to
+/// `destination`, else to close.
+struct Departing {
+    root: PathBuf,
+    destination: Option<PathBuf>,
+    gone: ControlReply<Departed>,
+}
+
+/// Where a take-over stands after one more step.
+pub(super) enum ReleaseProgress {
+    /// It waits on, once the actions a cancelled turn leaves are dispatched.
+    Pending(Release, Vec<Action>),
+    /// The session is saved and settled: close it now, the only tab giving
+    /// way to the replacement, then answer.
+    Close(ReleaseRequest, Option<Replacement>),
+    /// It ended with the session open here: refused, or given up on.
+    Ended,
+}
+
+impl Release {
+    pub(super) fn new(request: ReleaseRequest) -> Self {
+        Self {
+            request,
+            stage: Stage::Asked,
+        }
+    }
+
+    pub(super) fn session(&self) -> CaudraId {
+        self.request.session()
+    }
+
+    pub(super) fn refuse(self, reason: String) {
+        self.request.refuse(reason);
+    }
+}
+
+impl SessionRuntime {
+    /// Moves the session one step toward letting go of it for `release`.
+    /// What holds it here, `transition` naming the change under way in this
+    /// terminal, makes a take-over once the turn ends wait and refuses one
+    /// now. Once the session may go it is saved without blocking, and closes
+    /// only if, the save stored, the asker still waits. The `only_tab`
+    /// waits for a fresh session to take its place, reserved without
+    /// blocking too. All of it waits at most until the deadline the asker
+    /// set.
+    pub(super) fn advance_release(
+        &mut self,
+        release: Release,
+        transition: Option<&'static str>,
+        only_tab: bool,
+        ctx: &SpawnCtx,
+    ) -> ReleaseProgress {
+        self.advance_release_at(release, transition, only_tab, ctx, SystemTime::now())
+    }
+
+    /// [`Self::advance_release`] with the clock reading `now`.
+    fn advance_release_at(
+        &mut self,
+        mut release: Release,
+        transition: Option<&'static str>,
+        only_tab: bool,
+        ctx: &SpawnCtx,
+        now: SystemTime,
+    ) -> ReleaseProgress {
+        if self.lease.is_private() {
+            release.refuse(UNKNOWN_SESSION.into());
+            return ReleaseProgress::Ended;
+        }
+        match mem::replace(&mut release.stage, Stage::Asked) {
+            Stage::Saving(saving) => {
+                return self.finish_release_save(
+                    release.request,
+                    saving,
+                    transition,
+                    only_tab,
+                    now,
+                );
+            }
+            Stage::Replacing(replacing) => {
+                return self.finish_replacement(release.request, replacing, transition, now);
+            }
+            Stage::Asked => {}
+        }
+        if release.request.abandoned_at(now) {
+            return self.given_up(release.request);
+        }
+        if let Some(blocker) = self.release_blocker(transition) {
+            return self.held_back(release, blocker);
+        }
+        match release.request.step(self.quiescent()) {
+            ReleaseStep::Close => match self.app.lifecycle_blocker() {
+                Some(blocker) => self.held_back(release, blocker),
+                None => {
+                    release.stage = Stage::Saving(self.save_for_release(&ctx.storage_writer));
+                    ReleaseProgress::Pending(release, Vec::new())
+                }
+            },
+            ReleaseStep::Cancel => ReleaseProgress::Pending(release, self.app.handle_cancel()),
+            ReleaseStep::Wait => ReleaseProgress::Pending(release, Vec::new()),
+        }
+    }
+
+    /// What keeps the session here whatever its turn does: unsaved
+    /// workbench edits, a change under way in this terminal, or work of its
+    /// own it must finish.
+    fn release_blocker(&self, transition: Option<&'static str>) -> Option<Cow<'static, str>> {
+        if self.app.workbench_blocks_workspace_change() {
+            return Some(Cow::Borrowed(RELEASE_UNSAVED_EDITS));
+        }
+        transition
+            .map(Cow::Borrowed)
+            .or_else(|| self.app.standing_blocker())
+    }
+
+    /// A take-over once the turn ends waits while `blocker` holds; one now
+    /// is refused with it.
+    fn held_back(&mut self, release: Release, blocker: Cow<'static, str>) -> ReleaseProgress {
+        if release.request.when() == ReleaseWhen::Idle {
+            return ReleaseProgress::Pending(release, Vec::new());
+        }
+        self.peer_notice(format!("{RELEASE_KEPT} {blocker}"));
+        release.refuse(blocker.into_owned());
+        ReleaseProgress::Ended
+    }
+
+    /// Starts saving what the session holds now, for the process taking it
+    /// over. Peer messages stop reaching it meanwhile.
+    fn save_for_release(&mut self, writer: &SessionWriter) -> ReleaseSave {
+        self.close_peer();
+        self.app.checkpoint_now();
+        let saved = Arc::clone(&self.app.state.session);
+        ReleaseSave {
+            done: writer.save_answered(Arc::clone(&saved)),
+            saved,
+        }
+    }
+
+    /// The asker of `request` stopped waiting, so the session stays here.
+    /// It is answered that the terminal did not let go in time, as its own
+    /// wait ending would say, should it still be listening.
+    fn given_up(&mut self, request: ReleaseRequest) -> ReleaseProgress {
+        self.peer_notice(RELEASE_ABANDONED.into());
+        request.refuse(RELEASE_TIMED_OUT.into());
+        ReleaseProgress::Ended
+    }
+
+    /// Closes the session once its save is stored, as [`Self::may_close`]
+    /// says, waiting for the save as long as the asker waits.
+    fn finish_release_save(
+        &mut self,
+        request: ReleaseRequest,
+        saving: ReleaseSave,
+        transition: Option<&'static str>,
+        only_tab: bool,
+        now: SystemTime,
+    ) -> ReleaseProgress {
+        let stored = match saving.done.try_recv() {
+            Err(TryRecvError::Empty) if !request.abandoned_at(now) => {
+                return ReleaseProgress::Pending(
+                    Release {
+                        request,
+                        stage: Stage::Saving(saving),
+                    },
+                    Vec::new(),
+                );
+            }
+            Err(TryRecvError::Empty) => {
+                self.install_peer();
+                return self.given_up(request);
+            }
+            Err(TryRecvError::Disconnected) => Err(RELEASE_WRITER_GONE.to_owned()),
+            Ok(stored) => stored.map_err(|error| error.to_string()),
+        };
+        let request = match self.may_close(request, &saving.saved, stored, transition, now) {
+            ReleaseProgress::Close(request, _) => request,
+            stays => return stays,
+        };
+        if !only_tab {
+            return ReleaseProgress::Close(request, None);
+        }
+        match self.app.reserve_reset(RELEASE_RESET_LIMIT) {
+            Ok(reservation) => ReleaseProgress::Pending(
+                Release {
+                    request,
+                    stage: Stage::Replacing(Replacing {
+                        saved: saving.saved,
+                        reservation,
+                        until: Instant::now() + RELEASE_RESET_LIMIT,
+                    }),
+                },
+                Vec::new(),
+            ),
+            Err(error) => {
+                self.install_peer();
+                self.app.flash(error.clone());
+                request.refuse(error);
+                ReleaseProgress::Ended
+            }
+        }
+    }
+
+    /// Closes the session once the fresh session for its only tab is
+    /// reserved, as [`Self::may_close`] says. Whenever the tab stays, the
+    /// reservation is let go of off the loop.
+    fn finish_replacement(
+        &mut self,
+        request: ReleaseRequest,
+        replacing: Replacing,
+        transition: Option<&'static str>,
+        now: SystemTime,
+    ) -> ReleaseProgress {
+        let reserved = match replacing.reservation.lease.try_take() {
+            Err(TryRecvError::Empty)
+                if Instant::now() < replacing.until && !request.abandoned_at(now) =>
+            {
+                return ReleaseProgress::Pending(
+                    Release {
+                        request,
+                        stage: Stage::Replacing(replacing),
+                    },
+                    Vec::new(),
+                );
+            }
+            Err(TryRecvError::Empty) => Err(RELEASE_RESET_TIMED_OUT.to_owned()),
+            Err(TryRecvError::Disconnected) => Err(RELEASE_RESET_GONE.to_owned()),
+            Ok(reserved) => reserved,
+        };
+        let waited = reserved.as_ref().map(|_| ()).map_err(String::clone);
+        match self.may_close(request, &replacing.saved, waited, transition, now) {
+            ReleaseProgress::Close(request, _) => ReleaseProgress::Close(
+                request,
+                reserved.ok().map(|lease| Replacement {
+                    session: replacing.reservation.session,
+                    lease,
+                }),
+            ),
+            stays => {
+                if let Ok(lease) = reserved {
+                    let_go_off_loop(lease);
+                }
+                stays
+            }
+        }
+    }
+
+    /// Whether the session, saved as `saved`, may close now that what it
+    /// waited on came as `waited`: [`ReleaseProgress::Close`] with no
+    /// replacement if so, else where the take-over goes, the session
+    /// staying here. It stays when the asker
+    /// gave up, the wait failed, something came to keep it here, as
+    /// before the save, or it changed, the draft included, which saves it
+    /// again.
+    fn may_close(
+        &mut self,
+        request: ReleaseRequest,
+        saved: &Arc<AppSession>,
+        waited: Result<(), String>,
+        transition: Option<&'static str>,
+        now: SystemTime,
+    ) -> ReleaseProgress {
+        let stays = if request.abandoned_at(now) {
+            self.given_up(request)
+        } else if let Err(error) = waited {
+            self.app.flash(error.clone());
+            request.refuse(error);
+            ReleaseProgress::Ended
+        } else if let Some(blocker) = self
+            .release_blocker(transition)
+            .or_else(|| self.app.lifecycle_blocker())
+        {
+            self.held_back(Release::new(request), blocker)
+        } else {
+            self.app.checkpoint_now();
+            if Arc::ptr_eq(saved, &self.app.state.session) && self.quiescent() {
+                return ReleaseProgress::Close(request, None);
+            }
+            ReleaseProgress::Pending(Release::new(request), Vec::new())
+        };
+        self.install_peer();
+        stays
+    }
+
+    pub(super) fn release_label(&self) -> String {
+        let session = &self.app.state.session;
+        if session.title.is_empty() {
+            session.id.to_string()
+        } else {
+            session.title.clone()
+        }
+    }
+
+    /// Puts the fresh session reserved for the only tab in place of the one
+    /// taken over, as an idle `/new` does.
+    fn give_way(
+        &mut self,
+        Replacement { session, lease }: Replacement,
+        ctx: &SpawnCtx,
+    ) -> Result<Vec<Action>, String> {
+        self.replace_session(
+            ctx,
+            |app| Ok(app.prepare_reserved_reset(*session, lease)),
+            App::commit_session_reset,
+        )
+    }
+
+    /// Stops the agent of a tab closing for the process taking its session
+    /// over, letting go of the session's lease off the loop, since the agent
+    /// may have ended and let go of its share already.
+    fn retire(self) {
+        let SessionRuntime { handles, lease, .. } = self;
+        handles.cancel();
+        let_go_off_loop(lease);
+    }
+
+    /// Agrees to leave `root` for its removal: refused while the session is
+    /// busy by the rules a directory change follows, or leaves already.
+    /// Otherwise no run starts here from now on, and what the session holds
+    /// is saved, the removal hearing once [`Self::settled_vacate`] finds it
+    /// stored, then told by `leave` whether the tab leaves for its
+    /// counterpart under `destination`. A save not stored by `deadline`
+    /// refuses.
+    pub(super) fn vacate(
+        &mut self,
+        root: PathBuf,
+        destination: Option<PathBuf>,
+        deadline: Instant,
+        leave: Leave,
+        reply: ControlReply<()>,
+        ctx: &SpawnCtx,
+    ) {
+        if self.vacating.is_some() {
+            return reply.send(Err(ControlError::BeingRemoved));
+        }
+        let pending_revert = self.app.state.session.meta.pending_revert.is_some();
+        if cwd_change_blocker([(self.quiescent(), pending_revert)]).is_some() {
+            return reply.send(Err(ControlError::Busy {
+                session_id: self.id(),
+            }));
+        }
+        self.hold_for_vacate(root, destination, deadline, leave, reply, ctx);
+    }
+
+    /// Holds the runs the session starts on its own account and saves it for [`Self::vacate`],
+    /// once the tab found it idle. A run the session picked since still runs, so the removal
+    /// is refused as busy.
+    fn hold_for_vacate(
+        &mut self,
+        root: PathBuf,
+        destination: Option<PathBuf>,
+        deadline: Instant,
+        leave: Leave,
+        reply: ControlReply<()>,
+        ctx: &SpawnCtx,
+    ) {
+        if self.handles.begin_vacate() {
+            self.handles.end_vacate();
+            return reply.send(Err(ControlError::Busy {
+                session_id: self.id(),
+            }));
+        }
+        self.app.being_removed = true;
+        let saving = self.save_for_vacate(&ctx.storage_writer, deadline);
+        self.vacating = Some(Vacating {
+            root,
+            destination,
+            saving,
+            stage: VacateStage::Agreeing { reply, leave },
+        });
+    }
+
+    /// Moves the leaving of this session one step: its save stored, it
+    /// agrees, then heeds the removal's word, and once told to go, departs.
+    /// Whenever its save is stored but the session changed since, it saves
+    /// again first. It stays when a save failed or, being `alone` with
+    /// nowhere to move, no other tab would stay open, answering why.
+    fn settled_vacate(&mut self, alone: bool, ctx: &SpawnCtx, now: Instant) -> Option<Departing> {
+        let Vacating {
+            root,
+            destination,
+            saving,
+            stage,
+        } = self.vacating.take()?;
+        let stage = match stage {
+            VacateStage::Agreed(leave) => match leave.verdict() {
+                Verdict::Undecided => {
+                    self.vacating = Some(Vacating {
+                        root,
+                        destination,
+                        saving,
+                        stage: VacateStage::Agreed(leave),
+                    });
+                    return None;
+                }
+                Verdict::Stay => {
+                    self.stay();
+                    return None;
+                }
+                Verdict::Go(gone) => {
+                    let vacating = Vacating {
+                        root,
+                        destination,
+                        saving,
+                        stage: VacateStage::Going(gone),
+                    };
+                    return self.depart_once_saved(vacating, alone, ctx);
+                }
+            },
+            stage => stage,
+        };
+        let stored = match saving.save.done.try_recv() {
+            Err(TryRecvError::Empty) if now < saving.until => {
+                self.vacating = Some(Vacating {
+                    root,
+                    destination,
+                    saving,
+                    stage,
+                });
+                return None;
+            }
+            Err(TryRecvError::Empty) => Err(VACATE_SAVE_TIMED_OUT.to_owned()),
+            Err(TryRecvError::Disconnected) => Err(RELEASE_WRITER_GONE.to_owned()),
+            Ok(stored) => stored.map_err(|error| error.to_string()),
+        };
+        let vacating = Vacating {
+            root,
+            destination,
+            saving,
+            stage,
+        };
+        match stored {
+            Ok(()) => self.depart_once_saved(vacating, alone, ctx),
+            Err(error) => {
+                self.refuse_vacate(vacating.stage, error);
+                None
+            }
+        }
+    }
+
+    /// With the save of `vacating` stored: saves again should the session
+    /// have changed since, else agrees, or departs once told to go.
+    fn depart_once_saved(
+        &mut self,
+        Vacating {
+            root,
+            destination,
+            saving,
+            stage,
+        }: Vacating,
+        alone: bool,
+        ctx: &SpawnCtx,
+    ) -> Option<Departing> {
+        if alone && self.moving_to(&root, destination.as_deref()).is_none() {
+            self.refuse_vacate(stage, VACATE_ONLY_TAB.to_owned());
+            return None;
+        }
+        self.app.checkpoint_now();
+        let (saving, stage) = if Arc::ptr_eq(&saving.save.saved, &self.app.state.session) {
+            match stage {
+                VacateStage::Going(gone) => {
+                    return Some(Departing {
+                        root,
+                        destination,
+                        gone,
+                    });
+                }
+                VacateStage::Agreeing { reply, leave } => {
+                    reply.send(Ok(()));
+                    (saving, VacateStage::Agreed(leave))
+                }
+                agreed @ VacateStage::Agreed(_) => (saving, agreed),
+            }
+        } else {
+            (
+                self.save_for_vacate(&ctx.storage_writer, saving.until),
+                stage,
+            )
+        };
+        self.vacating = Some(Vacating {
+            root,
+            destination,
+            saving,
+            stage,
+        });
+        None
+    }
+
+    /// Stays after all, `refusal` saying why to the removal and here.
+    fn refuse_vacate(&mut self, stage: VacateStage, refusal: String) {
+        self.stay();
+        self.app.flash(refusal.clone());
+        let refused = ControlError::Failed(refusal);
+        match stage {
+            VacateStage::Agreeing { reply, .. } => reply.send(Err(refused)),
+            VacateStage::Going(gone) => gone.send(Err(refused)),
+            VacateStage::Agreed(_) => {}
+        }
+    }
+
+    /// Where this tab moves when it leaves `root`: its counterpart under
+    /// `destination`, the main checkout, while that is a directory and the
+    /// tab works locally.
+    fn moving_to(&self, root: &Path, destination: Option<&Path>) -> Option<PathBuf> {
+        let destination = destination.filter(|destination| destination.is_dir())?;
+        self.app
+            .workspace_session
+            .is_none()
+            .then(|| counterpart(Path::new(&self.app.state.session.cwd), root, destination))
+    }
+
+    /// Moves this tab in place to `cwd`, its process and other tabs staying
+    /// where they are, takes prompts again, and saves where it moved to.
+    fn move_out(
+        &mut self,
+        cwd: PathBuf,
+        ctx: &SpawnCtx,
+    ) -> Result<Receiver<Result<(), SessionError>>, ControlError> {
+        let permissions = ctx.permissions_in(&cwd);
+        let reserved = self.reserve_own_rebind()?;
+        self.apply_prepared_workspace_rebind(
+            WorkspaceRebindTarget::Local {
+                cwd: cwd.clone(),
+                permissions,
+            },
+            &reserved,
+            ctx,
+        )?;
+        self.stay();
+        self.app.main_chat().push(DisplayMessage::new(
+            DisplayRole::Notice,
+            format!("{MOVED_OUT} {}", cwd.display()),
+        ));
+        Ok(ctx
+            .storage_writer
+            .save_answered(Arc::clone(&self.app.state.session)))
+    }
+
+    /// Starts saving what the session holds now, for the removal it
+    /// leaves for, which waits for it until `until`.
+    fn save_for_vacate(&mut self, writer: &SessionWriter, until: Instant) -> VacateSave {
+        VacateSave {
+            save: self.save_for_release(writer),
+            until,
+        }
+    }
+
+    /// Takes prompts again, the removal it agreed to leave for not going
+    /// ahead.
+    fn stay(&mut self) {
+        self.app.being_removed = false;
+        self.handles.end_vacate();
+        self.install_peer();
+    }
+}
+
+impl EventLoop<'_> {
+    /// Takes in a take-over another process of this user asks for. The
+    /// session hears of it at once, and lets go once [`Self::advance_releases`]
+    /// finds it may.
+    pub(super) fn hear_release(&mut self, request: ReleaseRequest) {
+        let Some(index) = self.position(request.session()) else {
+            request.refuse(UNKNOWN_SESSION.into());
+            return;
+        };
+        let notice = match request.when() {
+            ReleaseWhen::Idle => RELEASE_WAITS,
+            ReleaseWhen::Now => RELEASE_NOW,
+        };
+        self.sessions[index].peer_notice(notice.into());
+        self.releases.push(Release::new(request));
+    }
+
+    /// Moves every take-over one step, as [`SessionRuntime::advance_release`]
+    /// says, and closes the sessions that may go now.
+    pub(super) fn advance_releases(&mut self) -> Dirty {
+        let mut dirty = Dirty::NO;
+        let transition = self.peer_runs_paused().then_some(RELEASE_TRANSITION);
+        for release in mem::take(&mut self.releases) {
+            let Some(index) = self.position(release.session()) else {
+                release.refuse(UNKNOWN_SESSION.into());
+                continue;
+            };
+            if self.sessions[index].stepping() {
+                self.releases.push(release);
+                continue;
+            }
+            let only_tab = self.sessions.len() == 1;
+            match self.sessions[index].advance_release(release, transition, only_tab, &self.ctx) {
+                ReleaseProgress::Pending(release, actions) => {
+                    dirty |= Dirty::from(!actions.is_empty());
+                    self.dispatch(index, actions);
+                    self.releases.push(release);
+                }
+                ReleaseProgress::Close(request, replacement) => {
+                    dirty = Dirty::YES;
+                    match self.let_go(index, replacement) {
+                        Ok(()) => answer_once_stored(request, &self.ctx),
+                        Err(error) => {
+                            self.sessions[index].install_peer();
+                            self.sessions[index].app.flash(error.clone());
+                            request.refuse(error);
+                        }
+                    }
+                }
+                ReleaseProgress::Ended => dirty = Dirty::YES,
+            }
+        }
+        dirty
+    }
+
+    /// Closes the tab at `index`, whose session is saved, for the process
+    /// taking it over, the only tab giving way to `replacement`, and says
+    /// so in the tab left in front. An error leaves the tab open.
+    fn let_go(&mut self, index: usize, replacement: Option<Replacement>) -> Result<(), String> {
+        let label = self.sessions[index].release_label();
+        match (
+            departure(index, self.focused, self.sessions.len()),
+            replacement,
+        ) {
+            (Departure::OnlyTab, Some(replacement)) => {
+                let actions = self.sessions[index].give_way(replacement, &self.ctx)?;
+                self.dispatch(index, actions);
+            }
+            (Departure::OnlyTab, None) => return Err(RELEASE_UNREPLACED.into()),
+            (departure, replacement) => {
+                if let Some(Replacement { lease, .. }) = replacement {
+                    let_go_off_loop(lease);
+                }
+                if let Departure::Focused { next } = departure {
+                    self.focused = next;
+                }
+                self.remove_runtime(index).retire();
+            }
+        }
+        self.focused_app().main_chat().push(DisplayMessage::new(
+            DisplayRole::Notice,
+            format!("{TAKEN_OVER} “{label}”"),
+        ));
+        Ok(())
+    }
+
+    /// Moves each session leaving a worktree being removed one step, as
+    /// [`vacate_tabs`] says.
+    pub(super) fn advance_vacates(&mut self) -> Dirty {
+        vacate_tabs(&mut self.sessions, &mut self.focused, &self.ctx)
+    }
+}
+
+/// Moves each of `sessions` leaving a worktree being removed one step, as
+/// [`SessionRuntime::settled_vacate`] says, judging a tab `alone` when no
+/// other tab stays. A tab told to go moves in place to its counterpart in
+/// the main checkout, answering the removal once the move is stored, and
+/// closes when it cannot, answering once its lease is free. The only tab
+/// stays instead of closing, refusing the removal.
+pub(super) fn vacate_tabs(
+    sessions: &mut Vec<SessionRuntime>,
+    focused: &mut usize,
+    ctx: &SpawnCtx,
+) -> Dirty {
+    let mut dirty = Dirty::NO;
+    for index in (0..sessions.len()).rev() {
+        if sessions[index].vacating.is_none() || sessions[index].stepping() {
+            continue;
+        }
+        let alone = !sessions
+            .iter()
+            .enumerate()
+            .any(|(other, runtime)| other != index && runtime.vacating.is_none());
+        let departing = sessions[index].settled_vacate(alone, ctx, Instant::now());
+        dirty |= Dirty::from(sessions[index].vacating.is_none());
+        let Some(Departing {
+            root,
+            destination,
+            gone,
+        }) = departing
+        else {
+            continue;
+        };
+        if let Some(cwd) = sessions[index].moving_to(&root, destination.as_deref()) {
+            match sessions[index].move_out(cwd.clone(), ctx) {
+                Ok(saved) => {
+                    answer_moved_once_stored(sessions[index].id(), cwd, saved, gone);
+                    continue;
+                }
+                Err(error) if sessions.len() == 1 => {
+                    let stage = VacateStage::Going(gone);
+                    sessions[index].refuse_vacate(stage, error.to_string());
+                    continue;
+                }
+                Err(error) => warn!(
+                    %error,
+                    session = %sessions[index].id(),
+                    worktree = %root.display(),
+                    destination = %cwd.display(),
+                    "a tab leaving a worktree being removed could not move, so it closes"
+                ),
+            }
+        }
+        let label = sessions[index].release_label();
+        if let Departure::Focused { next } = departure(index, *focused, sessions.len()) {
+            *focused = next;
+        }
+        sessions[index].vacate_link(&root);
+        let runtime = remove_tab(sessions, focused, index);
+        let released = runtime.lease.released();
+        runtime.retire();
+        sessions[*focused].app.main_chat().push(DisplayMessage::new(
+            DisplayRole::Notice,
+            format!("{VACATED} “{label}”"),
+        ));
+        smol::spawn(async move {
+            let _ = released.recv_async().await;
+            gone.send(Ok(Departed::Closed));
+        })
+        .detach();
+    }
+    dirty
+}
+
+/// Tells the removal the tab of `session` moved to `cwd` once `saved`
+/// says the move is stored, or why it is not. The wait runs off the loop.
+fn answer_moved_once_stored(
+    session: CaudraId,
+    cwd: PathBuf,
+    saved: Receiver<Result<(), SessionError>>,
+    gone: ControlReply<Departed>,
+) {
+    smol::spawn(async move {
+        let stored = saved
+            .recv_async()
+            .await
+            .map_err(|_| RELEASE_WRITER_GONE.to_owned())
+            .and_then(|stored| stored.map_err(|error| error.to_string()));
+        match stored {
+            Ok(()) => gone.send(Ok(Departed::Moved(cwd))),
+            Err(error) => {
+                warn!(%error, %session, "the move of a tab out of a worktree being removed was not stored");
+                gone.send(Err(ControlError::Failed(error)));
+            }
+        }
+    })
+    .detach();
+}
+
+/// Tells the process taking a session over that it may, with the write
+/// version of its last save, once the writer stored everything queued
+/// before now, the save the session gave way with included. The wait runs
+/// off the loop.
+fn answer_once_stored(request: ReleaseRequest, ctx: &SpawnCtx) {
+    let flushed = ctx.storage_writer.flushed();
+    let storage = ctx.storage.clone();
+    smol::unblock(move || {
+        let id = request.session();
+        let stored = flushed
+            .recv()
+            .map_err(|_| RELEASE_WRITER_GONE.to_owned())
+            .and_then(|stored| stored.map_err(|error| error.to_string()));
+        if let Err(error) = stored {
+            warn!(%error, session = %id, "last save of a session let go not stored");
+            request.refuse(error);
+            return;
+        }
+        request.released(stored_write_version(&storage, id).unwrap_or_else(|error| {
+            warn!(%error, session = %id, "write version of a session let go unread");
+            None
+        }));
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::pending;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use caudra_config::{Feature, FeatureFlags, InboundPolicy, sandbox::SandboxName};
+    use caudra_config::{InboundPolicy, sandbox::SandboxName};
     use flume::Sender;
     use test_case::test_case;
 
@@ -1236,18 +2092,23 @@ mod tests {
     use caudra_storage::messages::{GroupPolicy, WorkCounts};
 
     use super::{
-        AUTO_SKIPS_WORK, BROADCASTS_OFF, BROADCASTS_ON, GROUP_PAUSED, HELD_SKIPS_WORK, JOINED,
-        LOAD_STOPPED, Load, MEMBER_MARK, MEMBERS_LEGEND, MISSING_GROUPS, NO_GROUPS, NO_OWNED_WORK,
-        NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_COHORT, SKIPPED_SCRIPTS,
-        SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, ensure_load, groups_overview,
-        joined_notice, managed_line, peer_blocked, peer_eligible, poll_due, poll_load,
-        subscription_request, subscriptions_summary,
+        AUTO_SKIPS_WORK, BROADCASTS_OFF, BROADCASTS_ON, Departure, GROUP_PAUSED, HELD_SKIPS_WORK,
+        JOINED, LOAD_STOPPED, Load, MEMBER_MARK, MEMBERS_LEGEND, MISSING_GROUPS, NO_GROUPS,
+        NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_COHORT,
+        SKIPPED_SCRIPTS, SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, departure,
+        ensure_load, groups_overview, joined_notice, lists_status, managed_line, peer_blocked,
+        poll_due, poll_load, subscription_request, subscriptions_summary,
     };
-    use crate::app::{App, tests::test_app};
+    use crate::AppSession;
+    use crate::app::App;
+    use crate::app::tests::{remote_binding, test_app};
     use crate::components::peer_manager::{HISTORY_POLL, SubscriptionChange};
     use crate::components::{ExitRequest, Status};
 
     const ERROR: &str = "The model request failed";
+    const MODEL: &str = "test";
+    const CWD: &str = ".";
+    const SANDBOX: &str = "test";
     const GENERATION: u64 = 7;
     const SUBSCRIBED: &str = "ci.*";
     const ADDED: &str = "deploy.**";
@@ -1400,23 +2261,26 @@ mod tests {
         )
     }
 
-    #[test_case(false, false, false; "disabled_local")]
-    #[test_case(false, true, false; "disabled_sandbox")]
-    #[test_case(true, false, true; "enabled_local")]
-    #[test_case(true, true, false; "enabled_sandbox")]
-    fn registration_requires_an_enabled_local_runtime(
-        enabled: bool,
-        sandbox: bool,
+    #[test_case(None, false, true; "local")]
+    #[test_case(Some(false), false, false; "remote_workspace")]
+    #[test_case(Some(true), true, true; "sandboxed")]
+    #[test_case(Some(false), true, false; "remote_workspace_in_a_sandboxed_tui")]
+    #[test_case(Some(true), false, true; "bound_to_a_sandbox_the_tui_left")]
+    fn only_sessions_on_a_remote_workspace_list_nothing(
+        binding: Option<bool>,
+        sandboxed: bool,
         expected: bool,
     ) {
         let mut app = test_app();
-        app.features = if enabled {
-            FeatureFlags::NONE.with(Feature::CrossSessionMessaging)
-        } else {
-            FeatureFlags::NONE
-        };
-        app.sandbox_live.name = sandbox.then(|| SandboxName::parse("test").unwrap());
-        assert_eq!(peer_eligible(&app), expected);
+        if let Some(sandbox) = binding {
+            app.state.session = Arc::new(AppSession::new_with_workspace(
+                MODEL,
+                CWD,
+                remote_binding(sandbox),
+            ));
+        }
+        app.sandbox_live.name = sandboxed.then(|| SandboxName::parse(SANDBOX).unwrap());
+        assert_eq!(lists_status(&app), expected);
     }
 
     #[test_case(|app| app.automatic_wakes_suppressed = true; "cancelled")]
@@ -1489,5 +2353,1272 @@ mod tests {
         let polled_at = Instant::now();
         let polled = opening.map(|opening| (opening, polled_at));
         assert_eq!(poll_due(polled, GENERATION, polled_at + elapsed), due);
+    }
+
+    #[test_case(0, 0, 1, Departure::OnlyTab; "the_only_tab")]
+    #[test_case(1, 0, 3, Departure::Background; "a_background_tab")]
+    #[test_case(2, 2, 3, Departure::Focused { next: 1 }; "the_focused_last_tab")]
+    #[test_case(0, 0, 3, Departure::Focused { next: 1 }; "the_focused_first_tab")]
+    fn a_taken_over_tab_leaves_the_other_tabs_open(
+        index: usize,
+        focused: usize,
+        tabs: usize,
+        expected: Departure,
+    ) {
+        assert_eq!(departure(index, focused, tabs), expected);
+    }
+
+    #[cfg(unix)]
+    mod release {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::process;
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant, SystemTime};
+
+        use caudra_agent::peers::{
+            PeerHost, PeerPresence, PeerStatus, RELEASE_LIMIT, RELEASE_TIMED_OUT,
+            RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseRequest, ReleaseStep, ReleaseWhen,
+            UNKNOWN_SESSION, release_session_in,
+        };
+        use caudra_providers::Message;
+        use caudra_storage::StateDir;
+        use caudra_storage::id::CaudraId;
+        use caudra_storage::sessions::{SessionLease, hold_lease_catalog};
+        use caudra_terminal_host::status::PaneState;
+        use caudra_workbench::{Workbench, WorkbenchStyles};
+        use flume::{Receiver, Sender};
+        use smol::Task;
+        use tempfile::{Builder, TempDir};
+        use test_case::test_case;
+
+        use super::super::super::tests::{
+            idle_runtime, idle_runtime_with_context, open_a_permission_prompt, start_a_run,
+        };
+        use super::super::super::{SessionRuntime, SpawnCtx};
+        use super::super::{
+            RELEASE_RESET_LIMIT, RELEASE_TRANSITION, Release, ReleaseProgress, Stage,
+            answer_once_stored, stored_write_version,
+        };
+        use crate::app::Msg;
+        use crate::components::Action;
+        use crate::load_app_session;
+        use crate::sandbox::transfer;
+        use caudra_agent::session::persist::SessionWriter;
+
+        const SAID: &str = "Fix the flaky build";
+        const UNSAVED: &str = "an edit not yet saved";
+        const SAVED_BYTES: &str = "saved on disk";
+        const WAIT: Duration = Duration::from_secs(5);
+        /// About as long as a commit took under disk load when a browser
+        /// take-over failed, past the two seconds terminals once allowed.
+        const SLOW_SAVE: Duration = Duration::from_secs(4);
+        const PRIVATE: u32 = 0o700;
+        const NOT_HEARD: &str = "the terminal never heard the take-over";
+        const NOT_SAVED: &str = "the session's save never landed";
+        const NOT_PAUSED: &str = "the storage writer never paused";
+        const STILL_SAVING: &str = "the take-over did not wait on the save it started";
+        const BLOCKED_ON_SAVE: &str = "the take-over held up the loop until its save ended";
+        const NOT_REPLACING: &str = "the only tab did not wait for a fresh session";
+        const NOT_RESERVED: &str = "the fresh session for the only tab was never reserved";
+        const BLOCKED_ON_RESERVE: &str =
+            "the take-over held up the loop until the fresh session was reserved";
+        const CATALOG_NOT_HELD: &str = "the lease catalog was never held";
+        const LEASE_KEPT: &str = "the fresh session's lease was never let go of";
+        const LEASE_POLL: Duration = Duration::from_millis(10);
+        const LET_GO_PROMPTLY: Duration = Duration::from_secs(1);
+        const BLOCKED_ON_LET_GO: &str =
+            "ending the take-over held up the loop until the fresh session's lease was let go of";
+        const NOT_RESET: &str = "resetting the session started no fresh session";
+        const BLOCKED_ON_DEPARTING: &str =
+            "starting a fresh session held up the loop until the departing lease was let go of";
+        const DEPARTING_KEPT: &str = "the departing session's lease was never let go of";
+        const REOPEN_RACED_RELEASE: &str =
+            "reopening a replaced session found its lease not yet let go of";
+        const BLOCKED_ON_RETIRING: &str =
+            "closing a tab taken over held up the loop until its lease was let go of";
+        const RETIRING_KEPT: &str = "the lease of a tab taken over was never let go of";
+        const RESERVE_UNBOUNDED: &str =
+            "reserving the fresh session waited on the lease lock past the take-over's wait";
+        const NOT_CLOSED: &str = "the take-over never closed the only tab";
+        const ANSWERED_BEFORE_STORED: &str =
+            "the taker heard the write version before the last save was stored";
+        const NOT_ANSWERED: &str = "the taker never heard the take-over's answer";
+
+        type Answer = Receiver<Result<Option<i64>, String>>;
+
+        /// A take-over another process asks of a session this terminal lists,
+        /// as the terminal hears it.
+        struct TakeOver {
+            request: ReleaseRequest,
+            _asker: Task<Result<Option<i64>, ReleaseFailure>>,
+            _presence: PeerPresence,
+            _host: PeerHost,
+            _directory: TempDir,
+        }
+
+        fn take_over(runtime: &SessionRuntime, when: ReleaseWhen) -> TakeOver {
+            let directory = Builder::new()
+                .prefix("cr-")
+                .permissions(Permissions::from_mode(PRIVATE))
+                .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+                .unwrap();
+            let host = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let mut presence = host.show(runtime.id()).unwrap();
+            presence.report(
+                SAID,
+                directory.path(),
+                PeerStatus::new(PaneState::Idle, Vec::new()),
+            );
+            let releases = host.take_releases();
+            let asker = smol::spawn(release_session_in(
+                directory.path().to_owned(),
+                runtime.id(),
+                process::id(),
+                when,
+                WAIT,
+            ));
+            let request = releases.recv_timeout(WAIT).expect(NOT_HEARD);
+            TakeOver {
+                request,
+                _asker: asker,
+                _presence: presence,
+                _host: host,
+                _directory: directory,
+            }
+        }
+
+        /// A take-over of `runtime`'s session as `when` says, which its asker
+        /// waits on while the answer is held.
+        fn asked(runtime: &SessionRuntime, when: ReleaseWhen) -> (Release, Answer) {
+            let (request, answer) =
+                ReleaseRequest::asked(runtime.id(), when, SystemTime::now() + WAIT);
+            (Release::new(request), answer)
+        }
+
+        #[test_case(ReleaseWhen::Idle; "idle")]
+        #[test_case(ReleaseWhen::Now; "now")]
+        fn private_tabs_refuse_peer_release_without_naming_privacy(when: ReleaseWhen) {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (release, answer) = asked(&runtime, when);
+            runtime.lease.set_private(true).unwrap();
+            assert!(matches!(
+                runtime.advance_release(release, None, false, &ctx),
+                ReleaseProgress::Ended
+            ));
+            assert_eq!(answer.try_recv(), Ok(Err(UNKNOWN_SESSION.into())));
+            assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
+            runtime.handles.cancel();
+        }
+
+        /// Holds the writer on a job of its own until the sender sends.
+        pub(super) fn pause(writer: &SessionWriter) -> Sender<()> {
+            let (entered, on_entered) = flume::bounded(1);
+            let (resume, resumed) = flume::bounded(1);
+            writer.delete(CaudraId::generate(), move |_| {
+                entered.send(()).unwrap();
+                let _ = resumed.recv_timeout(WAIT);
+            });
+            on_entered.recv_timeout(WAIT).expect(NOT_PAUSED);
+            resume
+        }
+
+        /// Waits until the save `release` started is stored, keeping its
+        /// result for the release to read.
+        fn landed(release: &mut Release) {
+            let Stage::Saving(saving) = &mut release.stage else {
+                panic!("{STILL_SAVING}");
+            };
+            let stored = saving.done.recv_timeout(WAIT).expect(NOT_SAVED);
+            let (done, result) = flume::bounded(1);
+            done.send(stored).unwrap();
+            saving.done = result;
+        }
+
+        /// Waits until the fresh session `release` reserves for the only tab
+        /// has its lease, left for the release to read.
+        fn reserved(release: &Release) {
+            let Stage::Replacing(replacing) = &release.stage else {
+                panic!("{NOT_REPLACING}");
+            };
+            let until = Instant::now() + WAIT;
+            while !replacing.reservation.lease.landed() {
+                assert!(Instant::now() < until, "{NOT_RESERVED}");
+                thread::sleep(LEASE_POLL);
+            }
+        }
+
+        /// The fresh session `release` reserves for the only tab.
+        fn replacement(release: &Release) -> CaudraId {
+            let Stage::Replacing(replacing) = &release.stage else {
+                panic!("{NOT_REPLACING}");
+            };
+            replacing.reservation.session.id
+        }
+
+        /// Holds the lock every lease takes, as a stalled process would,
+        /// until the sender sends, or for [`WAIT`] at most, so a loop that
+        /// waits on it still ends.
+        fn hold_catalog(storage: &StateDir) -> Sender<()> {
+            let (held, on_held) = flume::bounded(1);
+            let (release, released) = flume::bounded::<()>(1);
+            let storage = storage.clone();
+            thread::spawn(move || {
+                let _catalog = hold_lease_catalog(&storage).unwrap();
+                held.send(()).unwrap();
+                let _ = released.recv_timeout(WAIT);
+            });
+            on_held.recv_timeout(WAIT).expect(CATALOG_NOT_HELD);
+            release
+        }
+
+        /// Whether `id`'s lease comes free within [`WAIT`].
+        fn freed(storage: &StateDir, id: CaudraId) -> bool {
+            let until = Instant::now() + WAIT;
+            while Instant::now() < until {
+                if SessionLease::acquire(storage, id).is_ok() {
+                    return true;
+                }
+                thread::sleep(LEASE_POLL);
+            }
+            false
+        }
+
+        fn pending(progress: ReleaseProgress) -> (Release, Vec<Action>) {
+            match progress {
+                ReleaseProgress::Pending(release, actions) => (release, actions),
+                ReleaseProgress::Close(..) => panic!("the take-over closed the session"),
+                ReleaseProgress::Ended => panic!("the take-over ended"),
+            }
+        }
+
+        fn unsaved_edit(runtime: &mut SessionRuntime, directory: &TempDir) {
+            let path = directory.path().join("local.txt");
+            fs::write(&path, SAVED_BYTES).unwrap();
+            runtime.app.workbench = Workbench::open_local_source(
+                WorkbenchStyles::default(),
+                &path,
+                None,
+                &(),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+            assert!(runtime.app.workbench.paste(UNSAVED));
+        }
+
+        #[test_case(ReleaseWhen::Idle, |_| {}, ReleaseStep::Close; "idle_saves_a_settled_session")]
+        #[test_case(ReleaseWhen::Idle, start_a_run, ReleaseStep::Wait; "idle_waits_for_the_turn")]
+        #[test_case(ReleaseWhen::Idle, open_a_permission_prompt, ReleaseStep::Wait; "idle_waits_on_an_approval")]
+        #[test_case(ReleaseWhen::Now, start_a_run, ReleaseStep::Cancel; "now_cancels_the_turn")]
+        #[test_case(ReleaseWhen::Now, open_a_permission_prompt, ReleaseStep::Cancel; "now_cancels_an_approval")]
+        #[test_case(ReleaseWhen::Now, |_| {}, ReleaseStep::Close; "now_saves_a_settled_session")]
+        fn a_take_over_waits_cancels_or_saves_as_the_session_allows(
+            when: ReleaseWhen,
+            change: fn(&mut SessionRuntime),
+            expected: ReleaseStep,
+        ) {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            change(&mut runtime);
+            let take_over = take_over(&runtime, when);
+
+            let (release, actions) = pending(runtime.advance_release(
+                Release::new(take_over.request),
+                None,
+                false,
+                &ctx,
+            ));
+
+            assert_eq!(
+                matches!(release.stage, Stage::Saving(_)),
+                expected == ReleaseStep::Close
+            );
+            assert_eq!(
+                matches!(actions.as_slice(), [Action::CancelAgent { .. }]),
+                expected == ReleaseStep::Cancel
+            );
+            runtime.handles.cancel();
+        }
+
+        #[test]
+        fn a_session_let_go_is_stored_with_its_last_change() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let storage = runtime.app.storage.clone();
+            runtime
+                .app
+                .state
+                .session_mut()
+                .replace_messages(crate::history_items(&[Message::user(SAID.into())]));
+            let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
+
+            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            landed(&mut release);
+            let progress = runtime.advance_release(release, None, false, &ctx);
+
+            assert!(matches!(progress, ReleaseProgress::Close(..)));
+            let stored = load_app_session(runtime.id(), &storage).unwrap();
+            assert_eq!(stored.messages().len(), 1);
+            assert!(
+                stored_write_version(&storage, runtime.id())
+                    .unwrap()
+                    .is_some()
+            );
+            runtime.handles.cancel();
+        }
+
+        /// The save runs while the loop goes on, so other tabs keep taking
+        /// events; a take-over given up before it is stored leaves the
+        /// session here, its id and lease as they were.
+        #[test]
+        fn a_take_over_given_up_during_the_save_leaves_the_session_here() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut other = idle_runtime();
+            let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
+            let (release, answer) = asked(&runtime, ReleaseWhen::Now);
+            let resume = pause(&ctx.storage_writer);
+
+            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            let Stage::Saving(saving) = &release.stage else {
+                panic!("{STILL_SAVING}");
+            };
+            assert!(saving.done.is_empty(), "{BLOCKED_ON_SAVE}");
+            other.app.update(Msg::Paste(SAID.into()));
+            assert_eq!(other.app.active_input_text(), SAID);
+            drop(answer);
+            resume.send(()).unwrap();
+            landed(&mut release);
+            let progress = runtime.advance_release(release, None, false, &ctx);
+
+            assert!(matches!(progress, ReleaseProgress::Ended));
+            assert_eq!(runtime.id(), id);
+            assert!(Arc::ptr_eq(&runtime.lease, &lease));
+            runtime.handles.cancel();
+            other.handles.cancel();
+        }
+
+        /// A take-over asked at `asked_at` with the longest deadline a
+        /// terminal accepts, its last save held until the sender sends.
+        fn held_save(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            asked_at: SystemTime,
+        ) -> (Release, Answer, Sender<()>) {
+            let (request, answer) =
+                ReleaseRequest::asked(runtime.id(), ReleaseWhen::Now, asked_at + RELEASE_LIMIT);
+            let resume = pause(&ctx.storage_writer);
+            let (release, _) = pending(runtime.advance_release_at(
+                Release::new(request),
+                None,
+                false,
+                ctx,
+                asked_at,
+            ));
+            (release, answer, resume)
+        }
+
+        /// The last save is waited for as long as the asker waits, so one
+        /// the disk holds up for seconds still lets the session go.
+        #[test]
+        fn a_save_held_up_for_seconds_lets_go_within_the_deadline() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let asked_at = SystemTime::now();
+            let (release, answer, resume) = held_save(&mut runtime, &ctx, asked_at);
+
+            let (mut release, _) = pending(runtime.advance_release_at(
+                release,
+                None,
+                false,
+                &ctx,
+                asked_at + SLOW_SAVE,
+            ));
+            assert!(matches!(release.stage, Stage::Saving(_)), "{STILL_SAVING}");
+            resume.send(()).unwrap();
+            landed(&mut release);
+            let progress =
+                runtime.advance_release_at(release, None, false, &ctx, asked_at + SLOW_SAVE);
+
+            let ReleaseProgress::Close(request, None) = progress else {
+                panic!("{NOT_CLOSED}");
+            };
+            answer_once_stored(request, &ctx);
+            let answered = answer.recv_timeout(WAIT).expect(NOT_ANSWERED);
+            assert!(matches!(answered, Ok(Some(_))));
+            runtime.handles.cancel();
+        }
+
+        /// A save still under way at the deadline keeps the session here,
+        /// answering as a terminal that did not let go in time.
+        #[test]
+        fn a_save_outlasting_the_deadline_keeps_the_session_here() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
+            let asked_at = SystemTime::now();
+            let (release, answer, resume) = held_save(&mut runtime, &ctx, asked_at);
+
+            let progress =
+                runtime.advance_release_at(release, None, false, &ctx, asked_at + RELEASE_LIMIT);
+
+            assert!(matches!(progress, ReleaseProgress::Ended));
+            assert_eq!(answer.try_recv(), Ok(Err(RELEASE_TIMED_OUT.into())));
+            assert_eq!(runtime.id(), id);
+            assert!(Arc::ptr_eq(&runtime.lease, &lease));
+            resume.send(()).unwrap();
+            runtime.handles.cancel();
+        }
+
+        /// What landed before the deadline but is looked at only after it
+        /// closes nothing: the tab, the only one included, stays, answering
+        /// as a terminal that did not let go in time.
+        #[test_case(false ; "a_tab_among_others")]
+        #[test_case(true ; "the_only_tab")]
+        fn what_lands_before_the_deadline_closes_nothing_after_it(only_tab: bool) {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
+            let asked_at = SystemTime::now();
+            let past_deadline = asked_at + RELEASE_LIMIT;
+            let (mut release, answer, resume) = held_save(&mut runtime, &ctx, asked_at);
+            resume.send(()).unwrap();
+            landed(&mut release);
+            if only_tab {
+                let before_deadline = past_deadline - SLOW_SAVE;
+                (release, _) =
+                    pending(runtime.advance_release_at(release, None, true, &ctx, before_deadline));
+                reserved(&release);
+            }
+
+            let progress = runtime.advance_release_at(release, None, only_tab, &ctx, past_deadline);
+
+            assert!(matches!(progress, ReleaseProgress::Ended));
+            assert_eq!(answer.try_recv(), Ok(Err(RELEASE_TIMED_OUT.into())));
+            assert_eq!(runtime.id(), id);
+            assert!(Arc::ptr_eq(&runtime.lease, &lease));
+            runtime.handles.cancel();
+        }
+
+        /// Unsaved workbench edits keep the session here: a take-over once
+        /// the turn ends waits until its asker gives up, one now is refused
+        /// with why, and the edit stays.
+        #[test_case(ReleaseWhen::Idle ; "idle_waits")]
+        #[test_case(ReleaseWhen::Now ; "now_is_refused")]
+        fn unsaved_workbench_edits_keep_the_session_here(when: ReleaseWhen) {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            unsaved_edit(&mut runtime, &directory);
+            let id = runtime.id();
+            let (release, answer) = asked(&runtime, when);
+
+            let progress = runtime.advance_release(release, None, false, &ctx);
+
+            match when {
+                ReleaseWhen::Idle => {
+                    let (release, _) = pending(progress);
+                    assert!(matches!(release.stage, Stage::Asked));
+                    drop(answer);
+                    let progress = runtime.advance_release(release, None, false, &ctx);
+                    assert!(matches!(progress, ReleaseProgress::Ended));
+                }
+                ReleaseWhen::Now => {
+                    assert!(matches!(progress, ReleaseProgress::Ended));
+                    assert_eq!(answer.try_recv(), Ok(Err(RELEASE_UNSAVED_EDITS.into())));
+                }
+            }
+            assert_eq!(runtime.id(), id);
+            assert!(runtime.app.workbench_blocks_workspace_change());
+            runtime.handles.cancel();
+        }
+
+        /// A transfer or workspace change under way keeps the session here,
+        /// its turn running: a take-over once the turn ends waits, one now
+        /// is refused with why.
+        #[test_case(ReleaseWhen::Idle, true ; "idle_waits_on_a_transfer")]
+        #[test_case(ReleaseWhen::Now, true ; "now_is_refused_during_a_transfer")]
+        #[test_case(ReleaseWhen::Idle, false ; "idle_waits_on_a_workspace_change")]
+        #[test_case(ReleaseWhen::Now, false ; "now_is_refused_during_a_workspace_change")]
+        fn a_change_under_way_keeps_the_session_here(when: ReleaseWhen, transferring: bool) {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            start_a_run(&mut runtime);
+            let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
+            let _transfer = transferring.then(transfer::hold_active);
+            let transition = (!transferring).then_some(RELEASE_TRANSITION);
+            let (release, answer) = asked(&runtime, when);
+
+            let progress = runtime.advance_release(release, transition, false, &ctx);
+
+            match when {
+                ReleaseWhen::Idle => {
+                    let (release, actions) = pending(progress);
+                    assert!(matches!(release.stage, Stage::Asked) && actions.is_empty());
+                    assert!(answer.is_empty());
+                }
+                ReleaseWhen::Now => {
+                    assert!(matches!(progress, ReleaseProgress::Ended));
+                    assert!(answer.try_recv().unwrap().is_err());
+                }
+            }
+            assert_eq!(runtime.id(), id);
+            assert!(Arc::ptr_eq(&runtime.lease, &lease));
+            assert!(!runtime.handles.is_finished());
+            runtime.handles.cancel();
+        }
+
+        /// What comes to keep the session here while its last save is
+        /// stored keeps it as it would have before: a take-over once the
+        /// turn ends waits, one now is refused with why, and the tab, its
+        /// draft, id, lease and agent stay as they were.
+        #[test_case(ReleaseWhen::Idle, true ; "idle_waits_on_an_edit_made_during_the_save")]
+        #[test_case(ReleaseWhen::Now, true ; "now_is_refused_for_an_edit_made_during_the_save")]
+        #[test_case(ReleaseWhen::Idle, false ; "idle_waits_on_a_transfer_started_during_the_save")]
+        #[test_case(ReleaseWhen::Now, false ; "now_is_refused_for_a_transfer_started_during_the_save")]
+        fn what_comes_to_keep_the_session_during_its_save_keeps_it_here(
+            when: ReleaseWhen,
+            editing: bool,
+        ) {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            runtime.app.update(Msg::Paste(SAID.into()));
+            let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
+            let (release, answer) = asked(&runtime, when);
+
+            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            let _transfer = (!editing).then(transfer::hold_active);
+            if editing {
+                unsaved_edit(&mut runtime, &directory);
+            }
+            landed(&mut release);
+            let progress = runtime.advance_release(release, None, false, &ctx);
+
+            match when {
+                ReleaseWhen::Idle => {
+                    let (release, _) = pending(progress);
+                    assert!(matches!(release.stage, Stage::Asked));
+                    assert!(answer.is_empty());
+                }
+                ReleaseWhen::Now => {
+                    assert!(matches!(progress, ReleaseProgress::Ended));
+                    let refused = answer.try_recv().unwrap().unwrap_err();
+                    if editing {
+                        assert_eq!(refused, RELEASE_UNSAVED_EDITS);
+                    }
+                }
+            }
+            assert_eq!(runtime.id(), id);
+            assert!(Arc::ptr_eq(&runtime.lease, &lease));
+            assert_eq!(runtime.app.active_input_text(), SAID);
+            assert_eq!(runtime.app.workbench_blocks_workspace_change(), editing);
+            assert!(!runtime.handles.is_finished());
+            runtime.handles.cancel();
+        }
+
+        /// A draft typed into the tab once its last save is stored, before
+        /// the take-over hears so, is saved too before the session goes.
+        #[test]
+        fn a_draft_typed_after_the_save_landed_is_saved_before_the_session_goes() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let storage = runtime.app.storage.clone();
+            runtime
+                .app
+                .state
+                .session_mut()
+                .replace_messages(crate::history_items(&[Message::user(SAID.into())]));
+            let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
+
+            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            landed(&mut release);
+            runtime.app.update(Msg::Paste(UNSAVED.into()));
+            let (release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            let (mut release, _) = pending(runtime.advance_release(release, None, false, &ctx));
+            landed(&mut release);
+            let progress = runtime.advance_release(release, None, false, &ctx);
+
+            assert!(matches!(progress, ReleaseProgress::Close(..)));
+            let stored = load_app_session(runtime.id(), &storage).unwrap();
+            assert_eq!(stored.meta.input_draft.as_deref(), Some(UNSAVED));
+            runtime.handles.cancel();
+        }
+
+        /// The only tab gives way to a fresh session reserved off the loop.
+        #[test]
+        fn the_only_tab_gives_way_to_a_session_reserved_for_it() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
+
+            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            landed(&mut release);
+            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            reserved(&release);
+            let progress = runtime.advance_release(release, None, true, &ctx);
+
+            assert!(matches!(progress, ReleaseProgress::Close(_, Some(_))));
+            runtime.handles.cancel();
+        }
+
+        /// The taker hears the write version only once the save the only tab
+        /// gives way with is stored, so reading the session at that version
+        /// finds it. The draft typed once the take-over closed stands for
+        /// what the session changed since its release save.
+        #[test]
+        fn a_taker_reading_at_the_reported_version_sees_the_last_save() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (storage, id) = (runtime.app.storage.clone(), runtime.id());
+            runtime
+                .app
+                .state
+                .session_mut()
+                .replace_messages(crate::history_items(&[Message::user(SAID.into())]));
+            let (release, answer) = asked(&runtime, ReleaseWhen::Idle);
+            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            landed(&mut release);
+            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            reserved(&release);
+            let ReleaseProgress::Close(request, Some(replacement)) =
+                runtime.advance_release(release, None, true, &ctx)
+            else {
+                panic!("{NOT_CLOSED}");
+            };
+            runtime.app.update(Msg::Paste(UNSAVED.into()));
+            let resume = pause(&ctx.storage_writer);
+
+            let Some(Action::NewSession(fresh)) =
+                runtime.give_way(replacement, &ctx).unwrap().pop()
+            else {
+                panic!("{NOT_RESET}");
+            };
+            runtime.start_new_session(fresh, &ctx);
+            answer_once_stored(request, &ctx);
+            assert!(answer.is_empty(), "{ANSWERED_BEFORE_STORED}");
+            resume.send(()).unwrap();
+            let reported = answer.recv_timeout(WAIT).expect(NOT_ANSWERED).unwrap();
+
+            let stored = load_app_session(id, &storage).unwrap();
+            assert_eq!(stored.meta.input_draft.as_deref(), Some(UNSAVED));
+            assert_eq!(reported, stored.persisted_write_version());
+            runtime.handles.cancel();
+        }
+
+        /// The only tab waits for its fresh session without holding up the
+        /// loop, so other tabs keep taking events while another process
+        /// holds the lock every lease takes. A take-over given up meanwhile,
+        /// before the fresh session is reserved or once it is, leaves the
+        /// tab, its id and lease as they were, and lets the fresh session's
+        /// lease go.
+        #[test_case(false ; "given_up_while_reserving")]
+        #[test_case(true ; "given_up_once_reserved")]
+        fn the_only_tab_waits_for_its_replacement_off_the_loop(landed_first: bool) {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let mut other = idle_runtime();
+            let storage = runtime.app.storage.clone();
+            let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
+            let (release, answer) = asked(&runtime, ReleaseWhen::Now);
+
+            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            landed(&mut release);
+            let catalog = hold_catalog(&storage);
+            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let replacement = replacement(&release);
+            let Stage::Replacing(replacing) = &release.stage else {
+                panic!("{NOT_REPLACING}");
+            };
+            assert!(
+                !replacing.reservation.lease.landed(),
+                "{BLOCKED_ON_RESERVE}"
+            );
+            other.app.update(Msg::Paste(SAID.into()));
+            assert_eq!(other.app.active_input_text(), SAID);
+            drop(answer);
+            if landed_first {
+                catalog.send(()).unwrap();
+                reserved(&release);
+            }
+            let progress = runtime.advance_release(release, None, true, &ctx);
+            let _ = catalog.send(());
+
+            assert!(matches!(progress, ReleaseProgress::Ended));
+            assert_eq!(runtime.id(), id);
+            assert!(Arc::ptr_eq(&runtime.lease, &lease));
+            assert!(freed(&storage, replacement), "{LEASE_KEPT}");
+            runtime.handles.cancel();
+            other.handles.cancel();
+        }
+
+        /// The fresh session's lease is waited for no longer than the
+        /// take-over waits for it, so a lock another process keeps leaves
+        /// no thread behind waiting on it.
+        #[test]
+        fn reserving_the_fresh_session_gives_up_in_time() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let storage = runtime.app.storage.clone();
+            let (release, _answer) = asked(&runtime, ReleaseWhen::Now);
+            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            landed(&mut release);
+            let catalog = hold_catalog(&storage);
+
+            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let Stage::Replacing(replacing) = &release.stage else {
+                panic!("{NOT_REPLACING}");
+            };
+            let until = Instant::now() + RELEASE_RESET_LIMIT + LET_GO_PROMPTLY;
+            while !replacing.reservation.lease.landed() && Instant::now() < until {
+                thread::sleep(LEASE_POLL);
+            }
+            let gave_up = matches!(replacing.reservation.lease.try_take(), Ok(Err(_)));
+            let _ = catalog.send(());
+
+            assert!(gave_up, "{RESERVE_UNBOUNDED}");
+            runtime.handles.cancel();
+        }
+
+        /// A tab that starts a fresh session, as `/new` and the only tab of a
+        /// session taken over do, lets go of the departing session's lease
+        /// off the loop, even once the retiring agent let go of its share,
+        /// so starting it never waits on the lock every lease takes, which
+        /// another process holds meanwhile, and the lease frees once that
+        /// lock does.
+        #[test]
+        fn a_fresh_session_lets_go_of_the_departing_lease_off_the_loop() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let storage = runtime.app.storage.clone();
+            let Some(Action::NewSession(fresh)) = runtime.app.reset_session().pop() else {
+                panic!("{NOT_RESET}");
+            };
+            let departing = CaudraId::generate();
+            runtime.lease = Arc::new(SessionLease::acquire(&storage, departing).unwrap());
+            let catalog = hold_catalog(&storage);
+
+            let started = Instant::now();
+            runtime.start_new_session(fresh, &ctx);
+            let started_within = started.elapsed();
+            let _ = catalog.send(());
+
+            assert!(started_within < LET_GO_PROMPTLY, "{BLOCKED_ON_DEPARTING}");
+            assert!(freed(&storage, departing), "{DEPARTING_KEPT}");
+            runtime.handles.cancel();
+        }
+
+        /// Reopening a session a fresh one replaced waits until the tab and the
+        /// runtime it ran on have let go of its lease off the loop, rather than
+        /// finding it still open in this process.
+        #[test]
+        fn reopening_a_replaced_session_waits_for_its_release() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let storage = runtime.app.storage.clone();
+            let replaced = runtime.id();
+            let Some(Action::NewSession(fresh)) = runtime.app.reset_session().pop() else {
+                panic!("{NOT_RESET}");
+            };
+            let catalog = hold_catalog(&storage);
+            runtime.start_new_session(fresh, &ctx);
+            let _ = catalog.send(());
+
+            ctx.releases.settle(replaced);
+
+            assert!(
+                SessionLease::acquire(&storage, replaced).is_ok(),
+                "{REOPEN_RACED_RELEASE}"
+            );
+            runtime.handles.cancel();
+        }
+
+        /// A tab of several closing for the process taking its session over
+        /// lets go of the session's lease off the loop, even once its agent
+        /// ended and let go of its share, so closing it never waits on the
+        /// lock every lease takes, which another process holds meanwhile,
+        /// and the lease frees once that lock does.
+        #[test]
+        fn a_tab_taken_over_lets_go_of_its_lease_off_the_loop() {
+            let (mut runtime, _ctx) = idle_runtime_with_context();
+            let storage = runtime.app.storage.clone();
+            let retiring = CaudraId::generate();
+            runtime.lease = Arc::new(SessionLease::acquire(&storage, retiring).unwrap());
+            let catalog = hold_catalog(&storage);
+
+            let started = Instant::now();
+            runtime.retire();
+            let retired_within = started.elapsed();
+            let _ = catalog.send(());
+
+            assert!(retired_within < LET_GO_PROMPTLY, "{BLOCKED_ON_RETIRING}");
+            assert!(freed(&storage, retiring), "{RETIRING_KEPT}");
+        }
+
+        /// How a take-over ends whose fresh session's lease came but was
+        /// never read.
+        enum Unread {
+            /// Dropped once the loop last looked for the lease.
+            Dropped,
+            /// Refused, as the loop does once its session moved.
+            Discarded,
+            /// Left pending as the loop exits.
+            LoopExited,
+        }
+
+        /// A fresh session's lease that came but was never read is let go
+        /// of off the loop however its take-over ends, so ending it never
+        /// waits on the lock every lease takes, which another process holds
+        /// meanwhile, and the lease frees once that lock does.
+        #[test_case(Unread::Dropped ; "dropped_after_the_loop_last_looked")]
+        #[test_case(Unread::Discarded ; "discarded_for_a_session_that_moved")]
+        #[test_case(Unread::LoopExited ; "left_as_the_loop_exits")]
+        fn an_unread_fresh_lease_is_let_go_of_off_the_loop(unread: Unread) {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let storage = runtime.app.storage.clone();
+            let (release, _answer) = asked(&runtime, ReleaseWhen::Now);
+            let (mut release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            landed(&mut release);
+            let catalog = hold_catalog(&storage);
+            let (release, _) = pending(runtime.advance_release(release, None, true, &ctx));
+            let replacement = replacement(&release);
+            catalog.send(()).unwrap();
+            reserved(&release);
+            let catalog = hold_catalog(&storage);
+
+            let started = Instant::now();
+            match unread {
+                Unread::Dropped => drop(release),
+                Unread::Discarded => release.refuse(UNKNOWN_SESSION.into()),
+                Unread::LoopExited => drop(vec![release]),
+            }
+            let ended_within = started.elapsed();
+            let _ = catalog.send(());
+
+            assert!(ended_within < LET_GO_PROMPTLY, "{BLOCKED_ON_LET_GO}");
+            assert!(freed(&storage, replacement), "{LEASE_KEPT}");
+            runtime.handles.cancel();
+        }
+    }
+
+    mod vacate {
+        use std::iter;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use caudra_agent::PromptAdmission;
+        use caudra_agent::session::SessionEvent;
+        use caudra_agent::session::control::{
+            ControlError, ControlReply, Departed, Leave, LeaveOrder, QueueItem, QueuedMessage,
+        };
+        use caudra_agent::worktree::CLOSING_WITHIN;
+        use caudra_storage::sessions::{SessionDatabase, SessionLease};
+        use flume::{Receiver, Sender};
+        use futures_lite::future;
+        use smol::Timer;
+        use test_case::test_case;
+
+        use super::super::super::tests::{
+            NO_BACKGROUND, TRANSITION_NOT_HELD, idle_runtime_with_background,
+            idle_runtime_with_context,
+        };
+        use super::super::super::{SessionRuntime, SpawnCtx};
+        use super::super::{
+            MOVED_OUT, VACATE_ONLY_TAB, VACATE_SAVE_TIMED_OUT, VACATED, vacate_tabs,
+        };
+        use super::release::pause;
+        use crate::agent::ModelSlot;
+        use crate::app::mode::Mode;
+        use crate::app::tests::{btw_reply, gated_provider};
+
+        const ROOT: &str = "/projects/removed";
+        const WAIT: Duration = Duration::from_secs(5);
+        const NOT_STORED: &str = "the save of a session leaving its worktree never landed";
+        const NOT_AGREED: &str = "a stored session leaving its worktree must agree";
+        const NOT_CLOSED: &str = "a tab told to go must close";
+        const NOT_FREED: &str = "a closed tab's lease must be free once the removal hears it left";
+        const NOT_KEPT: &str = "a tab that moved keeps its session's lease";
+        const NO_BOUNDARY: &str = "a tab that moved never opened its boundary";
+        const AGREED_EARLY: &str = "a tab leaving its worktree agreed before its save landed";
+        const RUNTIME_STARTS_NOT_HELD: &str = "a tab's runtime must hold the runs it starts on its own while the tab may leave, and let them go once it stays";
+        const RESERVATION_KEPT: &str = "a tab that moved out still holds its background tasks";
+        const PICKED: &str = "picked before the hold";
+        const NOT_PICKED: &str = "the session never started the run it picked";
+        const PICKED_RUN_NOT_REFUSED: &str = "a tab whose session picked a run it has not heard of yet must refuse the removal as busy and keep taking runs";
+        const PICKED_RUN_NOT_FINISHED: &str =
+            "a run picked before the hold must finish in the session that refused the removal";
+        /// About as long as a commit took under disk load, past the two
+        /// seconds tabs leaving a worktree once allowed.
+        const SLOW_SAVE: Duration = Duration::from_secs(4);
+
+        type Agreed = Receiver<Result<(), ControlError>>;
+
+        /// Where the session's run stands as the tab holds its runs.
+        enum Pick {
+            Picked,
+            /// The runtime holds the dispatch lock to pick it.
+            UnderWay,
+        }
+
+        /// The tabs `ctx` runs, the first asked to leave `ROOT` for a removal
+        /// with the second focused, once the first's save has landed.
+        fn leaving(tabs: usize) -> (Vec<SessionRuntime>, SpawnCtx, LeaveOrder, Agreed) {
+            leaving_for(tabs, None)
+        }
+
+        /// [`leaving`], the first moving to its counterpart under
+        /// `destination` once told to go.
+        fn leaving_for(
+            tabs: usize,
+            destination: Option<PathBuf>,
+        ) -> (Vec<SessionRuntime>, SpawnCtx, LeaveOrder, Agreed) {
+            let (first, ctx) = idle_runtime_with_context();
+            let mut sessions = vec![first];
+            while sessions.len() < tabs {
+                let session = &sessions[0].app.state.session;
+                sessions.push(ctx.spawn_fresh_runtime(session, None).unwrap());
+            }
+            let (order, leave) = Leave::pair();
+            let (reply, agreed) = ControlReply::channel();
+            let deadline = Instant::now() + CLOSING_WITHIN;
+            sessions[0].vacate(
+                PathBuf::from(ROOT),
+                destination,
+                deadline,
+                leave,
+                reply,
+                &ctx,
+            );
+            let stored = ctx.storage_writer.flushed().recv_timeout(WAIT);
+            assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
+            (sessions, ctx, order, agreed)
+        }
+
+        fn stop(sessions: Vec<SessionRuntime>) {
+            for runtime in sessions {
+                runtime.handles.cancel();
+            }
+        }
+
+        /// A tab asked at `asked_at` to leave `ROOT` by the deadline a
+        /// removal gives, its save held until the sender sends.
+        fn held_vacate(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            asked_at: Instant,
+        ) -> (LeaveOrder, Agreed, Sender<()>) {
+            let resume = pause(&ctx.storage_writer);
+            let (order, leave) = Leave::pair();
+            let (reply, agreed) = ControlReply::channel();
+            let deadline = asked_at + CLOSING_WITHIN;
+            runtime.vacate(PathBuf::from(ROOT), None, deadline, leave, reply, ctx);
+            (order, agreed, resume)
+        }
+
+        /// The save of a tab leaving for a removal is waited for as long as
+        /// the removal waits, so one the disk holds up for seconds agrees.
+        #[test]
+        fn a_save_held_up_for_seconds_agrees_within_the_deadline() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let asked_at = Instant::now();
+            let (_order, agreed, resume) = held_vacate(&mut runtime, &ctx, asked_at);
+
+            assert!(
+                runtime
+                    .settled_vacate(false, &ctx, asked_at + SLOW_SAVE)
+                    .is_none()
+            );
+            assert!(agreed.is_empty(), "{AGREED_EARLY}");
+            resume.send(()).unwrap();
+            let stored = ctx.storage_writer.flushed().recv_timeout(WAIT);
+            assert!(matches!(stored, Ok(Ok(()))), "{NOT_STORED}");
+            assert!(
+                runtime
+                    .settled_vacate(false, &ctx, asked_at + SLOW_SAVE)
+                    .is_none()
+            );
+
+            assert!(matches!(agreed.try_recv(), Ok(Ok(()))), "{NOT_AGREED}");
+            assert!(runtime.app.being_removed);
+            assert!(runtime.handles.vacating(), "{RUNTIME_STARTS_NOT_HELD}");
+            runtime.handles.cancel();
+        }
+
+        /// A save still under way at the removal's deadline refuses, so the
+        /// tab stays and takes prompts again.
+        #[test]
+        fn a_save_outlasting_the_deadline_refuses_the_removal() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let asked_at = Instant::now();
+            let (_order, agreed, resume) = held_vacate(&mut runtime, &ctx, asked_at);
+
+            let departing = runtime.settled_vacate(false, &ctx, asked_at + CLOSING_WITHIN);
+
+            assert!(departing.is_none());
+            assert!(matches!(
+                agreed.try_recv(),
+                Ok(Err(ControlError::Failed(reason))) if reason == VACATE_SAVE_TIMED_OUT
+            ));
+            assert!(runtime.vacating.is_none());
+            assert!(!runtime.app.being_removed);
+            assert!(!runtime.handles.vacating(), "{RUNTIME_STARTS_NOT_HELD}");
+            resume.send(()).unwrap();
+            runtime.handles.cancel();
+        }
+
+        /// A run the session picks after the tab found it idle and before the hold, or is picking
+        /// as the tab holds its runs, refuses the removal as busy without holding them, and the
+        /// session goes on to finish it.
+        #[test_case(Pick::Picked; "a_run_picked_before_the_hold")]
+        #[test_case(Pick::UnderWay; "a_pick_under_way_as_the_tab_holds")]
+        fn a_run_picked_since_the_tab_found_its_session_idle_refuses_the_removal(pick: Pick) {
+            let (mut runtime, mut ctx) = idle_runtime_with_context();
+            let (provider, script) = gated_provider();
+            runtime.handles.model_slot.store(Arc::new(ModelSlot {
+                model: runtime.app.state.model.clone(),
+                provider,
+                home: None,
+            }));
+            runtime.app.state.mode = Mode::Build;
+            runtime.app.state.applied_mode = Mode::Build;
+            ctx.config.generate_titles = false;
+            runtime.open_session(&ctx).unwrap();
+            let input = runtime.app.build_agent_input(&QueuedMessage {
+                text: PICKED.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            });
+            let (queue, run_id) = (runtime.handles.queue.clone(), runtime.app.run_id);
+            let start = || {
+                queue
+                    .push(QueueItem::prepared(
+                        input.clone(),
+                        run_id,
+                        PromptAdmission::Queue,
+                        None,
+                    ))
+                    .unwrap();
+                script.requests.recv_timeout(WAIT).expect(NOT_PICKED);
+            };
+            let under_way = match pick {
+                Pick::Picked => {
+                    start();
+                    None
+                }
+                Pick::UnderWay => Some(queue.sender().lock_dispatch()),
+            };
+            let (_order, leave) = Leave::pair();
+            let (reply, answered) = ControlReply::channel();
+
+            runtime.hold_for_vacate(
+                PathBuf::from(ROOT),
+                None,
+                Instant::now() + CLOSING_WITHIN,
+                leave,
+                reply,
+                &ctx,
+            );
+            let refused = answered.try_recv();
+            let held = runtime.handles.vacating();
+            if let Some(dispatch) = under_way {
+                drop(dispatch);
+                start();
+            }
+            script.responses.send(btw_reply(PICKED)).unwrap();
+
+            assert!(
+                matches!(refused, Ok(Err(ControlError::Busy { .. }))),
+                "{PICKED_RUN_NOT_REFUSED}: {refused:?}"
+            );
+            assert!(runtime.vacating.is_none(), "{PICKED_RUN_NOT_REFUSED}");
+            assert!(!held, "{RUNTIME_STARTS_NOT_HELD}");
+            assert!(
+                queue.sender().run_finished().recv_timeout(WAIT).is_ok(),
+                "{PICKED_RUN_NOT_FINISHED}"
+            );
+            runtime.handles.cancel();
+        }
+
+        /// A tab that agreed to leave closes once told to go, the tab in
+        /// front saying so, and the removal hears it left once its lease is
+        /// free.
+        #[test]
+        fn a_tab_told_to_go_closes_and_frees_its_lease() {
+            let (mut sessions, ctx, order, agreed) = leaving(2);
+            let id = sessions[0].id();
+            let mut focused = 1;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let agreed = agreed.try_recv();
+            let gone = order.go();
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let gone = smol::block_on(gone);
+
+            assert!(matches!(agreed, Ok(Ok(()))), "{NOT_AGREED}");
+            assert!(gone.is_ok(), "{gone:?}");
+            assert_eq!(sessions.len(), 1, "{NOT_CLOSED}");
+            assert_eq!(focused, 0);
+            assert_ne!(sessions[0].id(), id);
+            let notice = sessions[0].app.main_chat().last_message_text().to_owned();
+            assert!(notice.starts_with(VACATED), "{notice}");
+            assert!(
+                SessionLease::acquire(&ctx.storage, id).is_ok(),
+                "{NOT_FREED}"
+            );
+            stop(sessions);
+        }
+
+        /// A tab that agreed to leave stays, taking prompts again, once the
+        /// removal drops its order untold.
+        #[test]
+        fn a_tab_whose_removal_went_no_further_stays_and_takes_prompts() {
+            let (mut sessions, ctx, order, agreed) = leaving(2);
+            let mut focused = 1;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            drop(order);
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+
+            assert!(matches!(agreed.try_recv(), Ok(Ok(()))), "{NOT_AGREED}");
+            assert_eq!(sessions.len(), 2);
+            assert!(sessions[0].vacating.is_none());
+            assert_eq!(sessions[0].app.check_run_admission(), Ok(()));
+            stop(sessions);
+        }
+
+        /// The only tab, with no main checkout to move to, refuses to leave,
+        /// since the terminal would be left in a directory about to be
+        /// deleted, and takes prompts again.
+        #[test]
+        fn the_only_tab_refuses_to_leave() {
+            let (mut sessions, ctx, _order, agreed) = leaving(1);
+            let mut focused = 0;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+
+            assert!(
+                matches!(agreed.try_recv(), Ok(Err(ControlError::Failed(refusal))) if refusal == VACATE_ONLY_TAB)
+            );
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions[0].vacating.is_none());
+            assert_eq!(sessions[0].app.check_run_admission(), Ok(()));
+            stop(sessions);
+        }
+
+        /// A tab moving out alone holds its own background tasks still for the move, and
+        /// lets them go once it moved.
+        #[test]
+        fn a_tab_running_background_tasks_moves_out_alone() {
+            let (mut runtime, ctx) = idle_runtime_with_background();
+            let destination = tempfile::tempdir().unwrap();
+            let cwd = destination.path().to_path_buf();
+
+            let saved = runtime.move_out(cwd.clone(), &ctx).unwrap();
+
+            assert!(
+                matches!(saved.recv_timeout(WAIT), Ok(Ok(()))),
+                "{NOT_STORED}"
+            );
+            assert_eq!(runtime.app.state.session.cwd, cwd.to_string_lossy());
+            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            assert!(background.suspend().is_ok(), "{RESERVATION_KEPT}");
+            runtime.handles.cancel();
+        }
+
+        /// A tab moving out refuses, staying where it was, while another workspace
+        /// transition holds its background tasks.
+        #[test]
+        fn a_tab_moving_out_refuses_while_a_workspace_transition_holds_it() {
+            let (mut runtime, ctx) = idle_runtime_with_background();
+            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let held = background.suspend().unwrap();
+            let refusal = background.suspend().err().expect(TRANSITION_NOT_HELD);
+            let tab = runtime.app.state.session.cwd.clone();
+            let destination = tempfile::tempdir().unwrap();
+
+            let moved = runtime.move_out(destination.path().to_path_buf(), &ctx);
+
+            assert!(
+                matches!(&moved, Err(ControlError::Failed(reason)) if *reason == refusal),
+                "{moved:?}"
+            );
+            assert_eq!(runtime.app.state.session.cwd, tab);
+            drop(held);
+            runtime.handles.cancel();
+        }
+
+        /// The only tab told to go moves in place to the main checkout and
+        /// keeps its session and lease, the removal hearing where once the
+        /// move is stored. A prompt then runs there.
+        #[test]
+        fn the_only_tab_told_to_go_moves_to_the_main_checkout() {
+            let main = tempfile::tempdir().unwrap();
+            let destination = main.path().to_path_buf();
+            let (mut sessions, ctx, order, agreed) = leaving_for(1, Some(destination.clone()));
+            let id = sessions[0].id();
+            let mut focused = 0;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let agreed = agreed.try_recv();
+            let gone = order.go();
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let gone = smol::block_on(gone);
+
+            assert!(matches!(agreed, Ok(Ok(()))), "{NOT_AGREED}");
+            assert!(
+                matches!(&gone, Ok(Departed::Moved(cwd)) if *cwd == destination),
+                "{gone:?}"
+            );
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id(), id);
+            assert!(sessions[0].vacating.is_none());
+            assert_eq!(
+                sessions[0].app.state.session.cwd,
+                destination.to_string_lossy()
+            );
+            assert_eq!(
+                SessionDatabase::open_state(&ctx.storage)
+                    .unwrap()
+                    .local_session_cwd(id)
+                    .unwrap(),
+                Some(destination.to_string_lossy().into_owned())
+            );
+            assert_eq!(sessions[0].app.check_run_admission(), Ok(()));
+            let notice = sessions[0].app.main_chat().last_message_text().to_owned();
+            assert!(notice.starts_with(MOVED_OUT), "{notice}");
+            assert!(
+                SessionLease::acquire(&ctx.storage, id).is_err(),
+                "{NOT_KEPT}"
+            );
+            stop(sessions);
+        }
+
+        /// A tab's move opens one boundary, which names where it moved, so
+        /// a host showing the tab tells its clients once.
+        #[test]
+        fn a_tab_told_to_go_names_where_it_moved_at_one_boundary() {
+            let main = tempfile::tempdir().unwrap();
+            let destination = main.path().to_path_buf();
+            let (mut sessions, ctx, order, _agreed) = leaving_for(1, Some(destination.clone()));
+            let watcher = sessions[0].handles.events.subscribe();
+            let mut focused = 0;
+
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let gone = order.go();
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let gone = smol::block_on(gone);
+            let boundary = smol::block_on(future::or(
+                async {
+                    loop {
+                        if let SessionEvent::Boundary(snapshot) =
+                            watcher.recv_event_async().await.expect(NO_BOUNDARY)
+                        {
+                            return snapshot;
+                        }
+                    }
+                },
+                async {
+                    Timer::after(WAIT).await;
+                    panic!("{NO_BOUNDARY}");
+                },
+            ));
+
+            assert!(matches!(gone, Ok(Departed::Moved(_))), "{gone:?}");
+            assert_eq!(boundary.cwd, Some(destination));
+            assert!(
+                iter::from_fn(|| watcher.try_recv_event().ok())
+                    .all(|event| !matches!(event, SessionEvent::Boundary(_)))
+            );
+            stop(sessions);
+        }
     }
 }

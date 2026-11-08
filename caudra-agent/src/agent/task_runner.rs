@@ -9,6 +9,7 @@
 //! inline tool error the subagent can fix within the same run instead of a
 //! failure the caller has to retry.
 
+use crate::AnswerBroker;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -17,7 +18,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use async_lock::{Mutex as AsyncMutex, Semaphore};
+use async_lock::Semaphore;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::Provider;
@@ -657,7 +658,7 @@ pub struct WorkflowHostContext {
     pub subagent_cancels: Arc<CancelMap<String>>,
     pub context_publisher: Option<ContextPublisher>,
     /// Shared with the UI so a workflow agent's permission prompts resolve.
-    pub user_response_rx: Option<Arc<AsyncMutex<flume::Receiver<String>>>>,
+    pub answers: Option<Arc<AnswerBroker>>,
     pub audience: ToolAudience,
     pub tool_filter: ToolFilter,
     pub tool_ceiling: ToolFilter,
@@ -670,7 +671,7 @@ pub struct WorkflowHostContext {
 pub struct HostExtras {
     pub mcp: Option<McpSession>,
     pub loaded_instructions: LoadedInstructions,
-    pub user_response_rx: Option<Arc<AsyncMutex<flume::Receiver<String>>>>,
+    pub answers: Option<Arc<AnswerBroker>>,
 }
 
 impl WorkflowHostContext {
@@ -713,7 +714,7 @@ impl WorkflowHostContext {
             plan: None,
             subagent_cancels,
             context_publisher: params.context_publisher.clone(),
-            user_response_rx: extras.user_response_rx,
+            answers: extras.answers,
             audience: params.audience,
             tool_filter: params.tool_filter.clone(),
             tool_ceiling: params.tool_ceiling.clone(),
@@ -757,7 +758,7 @@ impl WorkflowHostContext {
             plan: ctx.session_plan(),
             subagent_cancels,
             context_publisher: ctx.context_publisher.clone(),
-            user_response_rx: ctx.user_response_rx.clone(),
+            answers: ctx.answers.clone(),
             audience: ctx.audience,
             tool_filter: ctx.tool_filter.clone(),
             tool_ceiling: ctx.tool_ceiling.clone(),
@@ -828,7 +829,7 @@ impl WorkflowHostContext {
             tool_use_id: Some(call_id.to_owned()),
             root_tool_use_id: Some(call_id.to_owned()),
             local_root_tool_use_id: None,
-            user_response_rx: self.user_response_rx.clone(),
+            answers: self.answers.clone(),
             loaded_instructions: self.loaded_instructions.clone(),
             cancel,
             mcp: self.mcp.clone(),
@@ -976,6 +977,7 @@ impl TaskRunner for SubagentTaskRunner {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::path::Path;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -985,6 +987,7 @@ mod tests {
         AgentError, CacheKey, ContentBlock, Message, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
     };
+    use futures_lite::future;
     use serde_json::json;
     use test_case::test_case;
 
@@ -1029,7 +1032,8 @@ mod tests {
     const ORDINARY_TOOL_ROUNDS: u32 = 4;
     const SCRIPT_EXHAUSTED: &str = "script exhausted";
     const EAGER_PROBE: &str = "eager_probe";
-    const TRANSIENT_STATUS: u16 = 503;
+    /// Retryable but no outage, so the transport gives up once its attempts are spent.
+    const BUDGETED_STATUS: u16 = 500;
     const PROVIDER_RETRIES: usize = 8;
     const COMPACTED_SUMMARY: &str = "Earlier investigation was compacted.";
     const COMPACTION_HISTORY_MESSAGES: usize = 32;
@@ -1042,7 +1046,7 @@ mod tests {
     const PLAN_PATH: &str = ".caudra/plans/current.md";
     const BOUND_PLAN: &str = ".caudra/plans/bound.md";
     const CURSOR_PROBE: &str = "resume_cursor_probe";
-    const CURSOR_WORKFLOW: &str = r#"let meta = #{ name: "echo", description: "cursor test" }; let result = agent("probe the cursor"); complete(result.output);"#;
+    const CURSOR_WORKFLOW: &str = r#"export const meta = { name: "echo", description: "cursor test" }; const result = await agent("probe the cursor"); return result.output;"#;
     const FIRST_TURN: TokenUsage = TokenUsage {
         input: 100,
         output: 20,
@@ -1136,7 +1140,7 @@ mod tests {
     }
 
     impl ToolInvocation for CursorProbe {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(CURSOR_PROBE.into()))
         }
         fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -1228,7 +1232,7 @@ mod tests {
                     user_config_dir: Some(temp.path().join("config")),
                     remote_project_context: Some(context),
                     runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
-                    events,
+                    events: events.into(),
                     mode,
                     subagent_cancels: cancels,
                     features: FeatureFlags::NONE.with(Feature::Workflows),
@@ -1869,7 +1873,7 @@ mod tests {
     }
 
     impl ToolInvocation for EagerProbe {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(EAGER_PROBE.into()))
         }
 
@@ -1927,7 +1931,7 @@ mod tests {
                     .unwrap();
                 self.started.recv_async().await.unwrap();
                 Err(AgentError::Api {
-                    status: TRANSIENT_STATUS,
+                    status: BUDGETED_STATUS,
                     message: BOOM.into(),
                     retry_after: Some(Duration::ZERO),
                 })
@@ -1986,7 +1990,7 @@ mod tests {
                     outcome.error,
                     Some(format!(
                         "{ERROR_PREFIX}{}",
-                        AgentError::api(TRANSIENT_STATUS, BOOM)
+                        AgentError::api(BUDGETED_STATUS, BOOM)
                     ))
                 );
             }
@@ -2786,6 +2790,7 @@ mod tests {
             mode: AgentMode::Build,
             plan: None,
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),
@@ -2793,6 +2798,7 @@ mod tests {
             fast: false,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
@@ -3441,6 +3447,40 @@ mod tests {
             );
             assert_eq!(outcome.output, Value::Null);
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
+        });
+    }
+
+    /// A run dropped while the subagent works, as an early call of an
+    /// attempt thrown away is, still tells the parent the subagent ended.
+    #[test]
+    fn a_run_dropped_midway_tells_the_parent_its_subagent_ended() {
+        smol::block_on(async {
+            let (stalls, _unheeded) = CancelToken::new();
+            let mut ctx = ctx_with(AgentMode::Build, ScriptedProvider::cancelling(stalls));
+            let (events_tx, events) = flume::unbounded();
+            ctx.event_tx = EventSender::new(events_tx, 0);
+            let run = run_task(&ctx, request(TaskIdentity::Derive, None));
+            let working = async { while events.recv_async().await.unwrap().subagent.is_none() {} };
+
+            let finished = future::or(async { Some(run.await) }, async {
+                working.await;
+                None
+            })
+            .await;
+            drop(ctx);
+
+            assert!(finished.is_none(), "the subagent never finishes on its own");
+            let ends: Vec<AgentEvent> = events
+                .into_iter()
+                .map(|envelope| envelope.event)
+                .filter(|event| matches!(event, AgentEvent::SubagentFinished { .. }))
+                .collect();
+            assert!(matches!(
+                ends.as_slice(),
+                [AgentEvent::SubagentFinished {
+                    end: SubagentEnd::Cancelled { partial: None }
+                }]
+            ));
         });
     }
 

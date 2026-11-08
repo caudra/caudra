@@ -330,19 +330,44 @@ pub fn persist(dir: &StateDir, model_spec: &str, thinking: &StoredThinking) {
 /// setting. `None` when neither was stored or the row no longer deserializes,
 /// which leaves the caller's own default standing.
 pub fn read(dir: &StateDir, model_spec: &str) -> Option<StoredThinking> {
-    let by_model: Option<HashMap<String, StoredThinking>> =
-        state::get(dir, SCOPE_GLOBAL, SELECTED_BY_MODEL).unwrap_or_else(|error| {
-            warn!(%error, "failed to read thinking levels");
-            None
-        });
-    by_model
-        .and_then(|mut by_model| by_model.remove(model_spec))
-        .or_else(|| {
-            state::get(dir, SCOPE_GLOBAL, SELECTED).unwrap_or_else(|error| {
+    RememberedLevels::load(dir).get(model_spec)
+}
+
+/// Every stored level, read at once so a caller can answer [`read`] from
+/// memory for any model and keep it current as the user chooses.
+#[derive(Debug, Default)]
+pub struct RememberedLevels {
+    by_model: HashMap<String, StoredThinking>,
+    legacy: Option<StoredThinking>,
+}
+
+impl RememberedLevels {
+    pub fn load(dir: &StateDir) -> Self {
+        Self {
+            by_model: state::get(dir, SCOPE_GLOBAL, SELECTED_BY_MODEL)
+                .unwrap_or_else(|error| {
+                    warn!(%error, "failed to read thinking levels");
+                    None
+                })
+                .unwrap_or_default(),
+            legacy: state::get(dir, SCOPE_GLOBAL, SELECTED).unwrap_or_else(|error| {
                 warn!(%error, "failed to read thinking level");
                 None
-            })
-        })
+            }),
+        }
+    }
+
+    pub fn get(&self, model_spec: &str) -> Option<StoredThinking> {
+        self.by_model
+            .get(model_spec)
+            .or(self.legacy.as_ref())
+            .cloned()
+    }
+
+    /// What [`persist`] stores.
+    pub fn insert(&mut self, model_spec: &str, thinking: StoredThinking) {
+        self.by_model.insert(model_spec.to_owned(), thinking);
+    }
 }
 
 #[cfg(test)]

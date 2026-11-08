@@ -44,6 +44,7 @@ pub(crate) fn styles() -> WorkbenchStyles {
         diff_new: t.diff_new,
         diff_old_emphasis: t.diff_old_emphasis,
         diff_new_emphasis: t.diff_new_emphasis,
+        diff_moved: t.diff_moved,
         diff_line_nr: t.diff_line_nr,
         match_highlight: t.item_match,
         match_highlight_selected: t.item_match_selected,
@@ -94,7 +95,7 @@ impl Overlay for Workbench {
 
     fn cadence(&self) -> Cadence {
         Cadence::when(
-            self.is_busy() || inline_image::is_pending(),
+            self.is_busy() || self.is_diffing() || inline_image::is_pending(),
             Cadence::PENDING,
         )
     }

@@ -1,0 +1,25 @@
+=== before
+fn parse_width(input: &str) -> Option<u32> {
+    let value = input.trim().parse().ok()?;
+    if value == 0 {
+        return None;
+    }
+    Some(value)
+}
+=== after
+fn parse_width(input: &str) -> Option<u32> {
+    let value = input.trim().parse().ok()?;
+    if value == 0 {
+        return None;
+    }
+    Some(value)
+}
+{+
+fn parse_height(input: &str) -> Option<u32> {
+    let value = input.trim().parse().ok()?;
+    if value == 0 {
+        return None;
+    }
+    Some(value)
+}
++}

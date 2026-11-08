@@ -1,0 +1,442 @@
+//! The hub's side of a node across a link: each ACP client and each HTTP
+//! request on a channel of its own, preserving link close reasons across
+//! WebSocket upgrades.
+
+use std::io;
+use std::sync::{Arc, OnceLock};
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::response::{IntoResponse, Response};
+use caudra_link::identity::random_id;
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader};
+use futures_lite::future;
+use futures_lite::io::{AsyncWriteExt, copy, split};
+use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use http::header::UPGRADE;
+use http::{HeaderValue, StatusCode};
+use hyper::body::Incoming;
+use hyper::client::conn::http1;
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::sync::oneshot;
+use tokio::time;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Error as SocketError;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+use url::form_urlencoded;
+
+use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
+use crate::auth::Auth;
+use crate::lifetime::Lifetime;
+use crate::node::{AcpClient, Caller, Node};
+
+/// What starts every header only the hub sets on a request for a node, and
+/// so strips from what a browser sent.
+pub(crate) const HUB_HEADER_PREFIX: &str = "caudra-";
+/// Who the hub admitted a request from, form-urlencoded, present only when
+/// the request carried a credential.
+pub(crate) const CONTROLLER_HEADER: &str = "caudra-controller";
+/// Present when the request came from a page the hub served.
+pub(crate) const SAME_ORIGIN_HEADER: &str = "caudra-same-origin";
+pub(crate) const SAME_ORIGIN: &str = "true";
+/// Who an open channel names when the request came without a credential.
+pub(crate) const ANONYMOUS: &str = "anonymous";
+const LINK_LOST: &str = "The link to this node was lost; try again once it is back\n";
+const NODE_REFUSED: &str = "The node refused this request\n";
+const NODE_FAILED: &str = "The node did not answer this request\n";
+const WEBSOCKET: &str = "websocket";
+
+/// A link as the hub holds it, with the code the hub closed it with. The
+/// node's end of a closed link just drops, so a channel that was opening as
+/// it closed fails as lost; this answers why the hub closed it instead.
+#[derive(Clone)]
+pub(crate) struct HubLink {
+    pub(crate) link: Link,
+    closed_with: Arc<OnceLock<CloseCode>>,
+}
+
+impl HubLink {
+    pub(crate) fn new(link: Link) -> Self {
+        Self {
+            link,
+            closed_with: Arc::default(),
+        }
+    }
+
+    pub(crate) fn close(&self, code: CloseCode) {
+        let _ = self.closed_with.set(code.clone());
+        self.link.close(code);
+    }
+
+    /// Why a channel that failed with `seen` ended: the code the hub closed
+    /// the link with, once it did.
+    fn ended(&self, seen: CloseCode) -> CloseCode {
+        self.closed_with.get().cloned().unwrap_or(seen)
+    }
+}
+
+/// A node that serves the hub over `link`, naming each caller by what
+/// `auth` knows of them.
+pub(crate) struct LinkedNode {
+    link: HubLink,
+    auth: Arc<Auth>,
+}
+
+impl LinkedNode {
+    pub(crate) fn new(link: HubLink, auth: Arc<Auth>) -> Self {
+        Self { link, auth }
+    }
+}
+
+impl Node for LinkedNode {
+    fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+        let (ended, end) = oneshot::channel();
+        let link = self.link.clone();
+        tokio::spawn(async move {
+            let AcpClient {
+                input,
+                mut output,
+                controller,
+                ..
+            } = client;
+            let code = match relay_acp(&link.link, controller, input, &mut output).await {
+                CloseCode::Normal => CloseCode::Normal,
+                seen => link.ended(seen),
+            };
+            let _ = ended.send(code);
+            drop(output);
+        });
+        Some(end)
+    }
+
+    fn http(&self, mut request: Request) -> BoxFuture<'static, Response> {
+        let caller = request.extensions_mut().remove::<Caller>();
+        let controller = caller
+            .as_ref()
+            .and_then(|caller| caller.principal.as_ref())
+            .map(|principal| self.auth.attribution(principal));
+        attribute(&mut request, controller.as_deref(), caller.as_ref());
+        let lifetime = request.extensions_mut().remove::<Lifetime>();
+        let link = self.link.clone();
+        async move {
+            let _held = lifetime.as_ref().map(Lifetime::hold_open);
+            let controller = controller.unwrap_or_else(|| ANONYMOUS.to_owned());
+            match open(&link.link, ChannelKind::Http, controller).await {
+                Ok(channel) => exchange(channel, request, link).await,
+                Err(error) => refused(&link.ended(error.close_code())),
+            }
+        }
+        .boxed()
+    }
+}
+
+/// Tells the node who sent `request` and from where, in the headers only the
+/// hub sets.
+fn attribute(request: &mut Request, controller: Option<&str>, caller: Option<&Caller>) {
+    let headers = request.headers_mut();
+    if let Some(controller) = controller
+        && let Ok(value) = HeaderValue::from_str(
+            &form_urlencoded::byte_serialize(controller.as_bytes()).collect::<String>(),
+        )
+    {
+        headers.insert(CONTROLLER_HEADER, value);
+    }
+    if caller.is_some_and(|caller| caller.same_origin) {
+        headers.insert(SAME_ORIGIN_HEADER, HeaderValue::from_static(SAME_ORIGIN));
+    }
+}
+
+async fn open(link: &Link, kind: ChannelKind, controller: String) -> Result<Channel, LinkError> {
+    let request_id = random_id()?.to_string();
+    link.open(OpenHeader::new(kind, request_id, controller))
+        .await
+}
+
+/// Sends `request` over `channel` as the one request of its HTTP connection,
+/// and relays the upgraded socket once the node switched protocols.
+async fn exchange(channel: Channel, mut request: Request, link: HubLink) -> Response {
+    let websocket = request
+        .headers()
+        .get(UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(WEBSOCKET.as_bytes()));
+    let browser = request.extensions_mut().remove::<OnUpgrade>();
+    let response = match send(channel, request).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::debug!(%error, "a node did not answer a request");
+            return (StatusCode::BAD_GATEWAY, NODE_FAILED).into_response();
+        }
+    };
+    let mut response = response.map(Body::new);
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS
+        && let Some(browser) = browser
+    {
+        let node = hyper::upgrade::on(&mut response);
+        tokio::spawn(relay_upgraded(browser, node, websocket, link));
+    }
+    response
+}
+
+async fn send(channel: Channel, request: Request) -> hyper::Result<http::Response<Incoming>> {
+    let (mut sender, connection) = http1::handshake(TokioIo::new(channel.compat())).await?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.with_upgrades().await {
+            tracing::debug!(%error, "a request's connection to a node ended with an error");
+        }
+    });
+    sender.ready().await?;
+    sender.send_request(request).await
+}
+
+async fn relay_upgraded(browser: OnUpgrade, node: OnUpgrade, websocket: bool, link: HubLink) {
+    let (browser, node) = match tokio::try_join!(browser, node) {
+        Ok(upgraded) => upgraded,
+        Err(error) => {
+            tracing::debug!(%error, "a socket to a node did not finish upgrading");
+            return;
+        }
+    };
+    if websocket {
+        relay_websocket(TokioIo::new(browser), TokioIo::new(node), move |code| {
+            link.ended(code)
+        })
+        .await;
+        return;
+    }
+    if let Err(error) =
+        copy_bidirectional(&mut TokioIo::new(browser), &mut TokioIo::new(node)).await
+    {
+        tracing::debug!(%error, "a socket to a node ended with an error");
+    }
+}
+
+async fn relay_websocket<B, N>(browser: B, node: N, ended: impl Fn(CloseCode) -> CloseCode)
+where
+    B: AsyncRead + AsyncWrite + Unpin,
+    N: AsyncRead + AsyncWrite + Unpin,
+{
+    let config = crate::browser::relay_config();
+    let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, Some(config)).await;
+    let mut node = WebSocketStream::from_raw_socket(node, Role::Client, Some(config)).await;
+    let code = loop {
+        tokio::select! {
+            message = browser.next() => {
+                let Some(Ok(message)) = message else { return };
+                let closed = message.is_close();
+                if !matches!(time::timeout(SOCKET_LIMITS.send_timeout, node.send(message)).await, Ok(Ok(()))) || closed {
+                    return;
+                }
+            }
+            message = node.next() => {
+                match message {
+                    Some(Ok(message)) => {
+                        let closed = message.is_close();
+                        if !matches!(time::timeout(SOCKET_LIMITS.send_timeout, browser.send(message)).await, Ok(Ok(()))) || closed {
+                            return;
+                        }
+                    }
+                    Some(Err(SocketError::Io(error))) => break ended(close_code(&error)),
+                    _ => break ended(CloseCode::LinkLost),
+                }
+            }
+        }
+    };
+    let _ = time::timeout(
+        SOCKET_LIMITS.close_timeout,
+        close_with_reason(
+            &mut browser,
+            code.websocket_code().into(),
+            code.websocket_reason(),
+        ),
+    )
+    .await;
+}
+
+/// Relays one ACP client over a channel of its own until the node's side
+/// ends, and answers why: [`CloseCode::Normal`] when the node ended it.
+async fn relay_acp(
+    link: &Link,
+    controller: String,
+    input: impl futures_lite::AsyncRead + Unpin,
+    output: &mut (impl futures_lite::AsyncWrite + Unpin),
+) -> CloseCode {
+    let channel = match open(link, ChannelKind::Acp, controller).await {
+        Ok(channel) => channel,
+        Err(error) => return error.close_code(),
+    };
+    let (from_node, mut to_node) = split(channel);
+    let upstream = async {
+        if copy(input, &mut to_node).await.is_ok() {
+            let _ = to_node.close().await;
+        }
+        future::pending().await
+    };
+    match future::or(copy(from_node, output), upstream).await {
+        Ok(_) => CloseCode::Normal,
+        Err(error) => close_code(&error),
+    }
+}
+
+/// Why a channel's read or write failed: the link's own code when the link
+/// ended, and a lost link for any other failure of the transport.
+pub(crate) fn close_code(error: &io::Error) -> CloseCode {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<LinkError>())
+        .map_or(CloseCode::LinkLost, LinkError::close_code)
+}
+
+/// What a request hears when no channel to its node opened, for `code`.
+fn refused(code: &CloseCode) -> Response {
+    match code {
+        CloseCode::PolicyDenied | CloseCode::Revoked | CloseCode::LinkDisabled => {
+            (StatusCode::FORBIDDEN, NODE_REFUSED).into_response()
+        }
+        _ => (StatusCode::SERVICE_UNAVAILABLE, LINK_LOST).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use caudra_link::{CloseCode, LinkError};
+    use futures_util::{SinkExt, StreamExt};
+    use test_case::test_case;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, duplex};
+    use tokio::runtime::Builder;
+    use tokio::time::timeout;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+
+    use super::{SOCKET_LIMITS, relay_websocket};
+
+    const PIPE_BYTES: usize = 4096;
+    const LARGE_FRAME_BYTES: usize = SOCKET_LIMITS.max_frame_bytes + 1;
+    const FRAME_BYTE: u8 = b'x';
+    const POLICY_CODE: u16 = 1008;
+    const OFF_REASON: &str = "linking turned off in the TUI";
+
+    #[test_case(true; "to_browser")]
+    #[test_case(false; "to_node")]
+    fn websocket_relay_preserves_browser_frames_larger_than_acp_and_close_reasons(
+        to_browser: bool,
+    ) {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (browser, browser_peer) = duplex(PIPE_BYTES);
+                let (node, node_peer) = duplex(PIPE_BYTES);
+                let mut browser =
+                    WebSocketStream::from_raw_socket(browser, Role::Client, None).await;
+                let mut node = WebSocketStream::from_raw_socket(node, Role::Server, None).await;
+                let relay = tokio::spawn(relay_websocket(browser_peer, node_peer, |code| code));
+                let payload = Message::Binary(vec![FRAME_BYTE; LARGE_FRAME_BYTES].into());
+                let (sending, receiving) = if to_browser {
+                    (&mut node, &mut browser)
+                } else {
+                    (&mut browser, &mut node)
+                };
+                let (sent, received) = timeout(SOCKET_LIMITS.send_timeout, async {
+                    tokio::join!(sending.send(payload.clone()), receiving.next())
+                })
+                .await
+                .unwrap();
+                sent.unwrap();
+                assert_eq!(received.unwrap().unwrap(), payload);
+                let close = Message::Close(Some(CloseFrame {
+                    code: POLICY_CODE.into(),
+                    reason: OFF_REASON.into(),
+                }));
+                sending.send(close.clone()).await.unwrap();
+                assert_eq!(
+                    timeout(SOCKET_LIMITS.close_timeout, receiving.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap(),
+                    close
+                );
+                timeout(SOCKET_LIMITS.close_timeout, relay)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
+    }
+
+    struct ClosedChannel(CloseCode);
+
+    impl AsyncRead for ClosedChannel {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                LinkError::Closed(self.0.clone()),
+            )))
+        }
+    }
+
+    impl AsyncWrite for ClosedChannel {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test_case(CloseCode::LinkDisabled; "off")]
+    #[test_case(CloseCode::Revoked; "revoked")]
+    #[test_case(CloseCode::PolicyDenied; "policy")]
+    fn websocket_relay_keeps_the_typed_channel_close(code: CloseCode) {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (browser, peer) = duplex(PIPE_BYTES);
+                let mut browser =
+                    WebSocketStream::from_raw_socket(browser, Role::Client, None).await;
+                let relay =
+                    tokio::spawn(relay_websocket(peer, ClosedChannel(code.clone()), |code| {
+                        code
+                    }));
+                let closed = timeout(SOCKET_LIMITS.close_timeout, browser.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    closed,
+                    Message::Close(Some(CloseFrame {
+                        code: code.websocket_code().into(),
+                        reason: code.websocket_reason().into()
+                    }))
+                );
+                browser.flush().await.unwrap();
+                timeout(SOCKET_LIMITS.close_timeout, relay)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
+    }
+}

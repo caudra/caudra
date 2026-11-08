@@ -1,0 +1,852 @@
+//! What a client reads of a session's tasks and how it guides one, beside
+//! `_caudra/task/kill`.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
+use caudra_agent::background::TranscriptSave;
+use caudra_agent::headless::GuideError;
+use caudra_agent::session::control::TaskGuideState;
+use caudra_agent::tools::ToolRegistry;
+use caudra_agent::types::WorkflowRunCard;
+use caudra_agent::{History, TaskCard};
+use caudra_providers::Message;
+use caudra_storage::media::MediaStore;
+use caudra_storage::{StateDir, paths};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::child_work::unknown_task;
+use crate::dispatch::ext_response;
+use crate::errors::{internal, invalid_params, invalid_target, parse_params};
+use crate::outbound::Caller;
+use crate::server::Server;
+use crate::translate;
+
+/// Sends a running agent task a message, or with `interrupt` replaces its
+/// current turn with one, as the `task_control` tool's guide does.
+pub(crate) const TASK_GUIDE: &str = "_caudra/task/guide";
+pub(crate) const TASK_LIST: &str = "_caudra/task/list";
+pub(crate) const TASK_TRANSCRIPT: &str = "_caudra/task/transcript";
+/// How many messages of a task's transcript one page shows.
+const TRANSCRIPT_PAGE_MESSAGES: usize = 50;
+pub(crate) const CURSOR_PAST_END: &str = "cursor is past the end of the task's transcript";
+pub(crate) const CURSOR_AND_END: &str = "name a cursor or read from the end, not both";
+/// A running task's transcript saves reach a structured client at most this
+/// often per invocation. A save inside the wait is told when it ends, or at
+/// once when the invocation does.
+pub(crate) const TRANSCRIPT_SAVED_INTERVAL: Duration = Duration::from_secs(1);
+const LIVE_SUBAGENT_STATE: &str = "running";
+/// A stopped task the guidance continues waits to run again on it.
+const CONTINUING_STATE: &str = "queued";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Guide {
+    session_id: SessionId,
+    task_id: String,
+    message: String,
+    #[serde(default)]
+    interrupt: bool,
+}
+
+/// What a guide answers: the task as it stood, and whether the guidance
+/// waits for its next step or replaces its current turn.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Guided {
+    task_id: String,
+    state: String,
+    guidance: Guidance,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Guidance {
+    Queued,
+    Replacing,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionTasks {
+    session_id: SessionId,
+}
+
+/// A session's tasks, running and recently settled, each naming the task
+/// that started it in `owner`, and its workflow runs with their phases and
+/// budgets.
+#[derive(Serialize)]
+struct TaskList {
+    tasks: Vec<TaskCard>,
+    workflows: Vec<WorkflowRunCard>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscriptRequest {
+    session_id: SessionId,
+    task_id: String,
+    /// The first message the page shows; the start when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<ReadFrom>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReadFrom {
+    /// The last page, the one holding the transcript's newest message.
+    End,
+}
+
+/// Which messages of a transcript of `total` a request shows.
+#[derive(Debug, PartialEq, Eq)]
+struct PageSpan {
+    start: usize,
+    end: usize,
+    total: usize,
+}
+
+impl PageSpan {
+    /// A page read from the end starts at a multiple of the page size, so it
+    /// holds from one message to a full page, and the pages read back from
+    /// it stay the same as the transcript grows.
+    fn of(request: &TranscriptRequest, total: usize) -> Result<Self, AcpError> {
+        let start = match (request.cursor, request.from) {
+            (Some(_), Some(_)) => return Err(invalid_params(CURSOR_AND_END)),
+            (Some(cursor), None) if cursor > total => {
+                return Err(invalid_params(CURSOR_PAST_END));
+            }
+            (Some(cursor), None) => cursor,
+            (None, None) => 0,
+            (None, Some(ReadFrom::End)) => {
+                total.saturating_sub(1) / TRANSCRIPT_PAGE_MESSAGES * TRANSCRIPT_PAGE_MESSAGES
+            }
+        };
+        Ok(Self {
+            start,
+            end: start.saturating_add(TRANSCRIPT_PAGE_MESSAGES).min(total),
+            total,
+        })
+    }
+
+    fn next_cursor(&self) -> Option<usize> {
+        (self.end < self.total).then_some(self.end)
+    }
+
+    fn prev_cursor(&self) -> Option<usize> {
+        (self.start > 0).then(|| self.start.saturating_sub(TRANSCRIPT_PAGE_MESSAGES))
+    }
+}
+
+/// A page of the transcript the task's latest invocation last saved, as
+/// `session/load` shows a conversation, of the `total` messages it saved.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscriptPage {
+    task_id: String,
+    invocation_id: String,
+    updates: Vec<SessionUpdate>,
+    next_cursor: Option<usize>,
+    prev_cursor: Option<usize>,
+    total: usize,
+}
+
+/// What a structured client hears when a running task's transcript saved.
+#[derive(Serialize)]
+#[serde(
+    tag = "type",
+    rename = "task_transcript_saved",
+    rename_all = "camelCase"
+)]
+struct TranscriptSaved<'a> {
+    task_id: &'a str,
+    invocation_id: &'a str,
+    messages: usize,
+}
+
+/// When each invocation's save was last told, and which save that was, so
+/// no running invocation is told more often than [`TRANSCRIPT_SAVED_INTERVAL`].
+pub(crate) struct TranscriptSaves {
+    parent: SessionId,
+    told: HashMap<String, (Instant, u64)>,
+}
+
+impl TranscriptSaves {
+    pub(crate) fn new(parent: SessionId) -> Self {
+        Self {
+            parent,
+            told: HashMap::new(),
+        }
+    }
+
+    /// The `_caudra/event` params `saves` call for at `now`, and when the
+    /// first save held back for the interval is due.
+    pub(crate) fn observe(
+        &mut self,
+        saves: &HashMap<String, TranscriptSave>,
+        now: Instant,
+    ) -> (Vec<Value>, Option<Instant>) {
+        self.told
+            .retain(|invocation, _| saves.contains_key(invocation));
+        let mut notices = Vec::new();
+        let mut due: Option<Instant> = None;
+        for (invocation, save) in saves {
+            if let Some(&(at, told)) = self.told.get(invocation) {
+                if told == save.saves {
+                    continue;
+                }
+                let next = at + TRANSCRIPT_SAVED_INTERVAL;
+                if !save.ended && now < next {
+                    due = Some(due.map_or(next, |due| due.min(next)));
+                    continue;
+                }
+            }
+            let event = TranscriptSaved {
+                task_id: &save.task_id,
+                invocation_id: invocation,
+                messages: save.messages,
+            };
+            notices.push(json!({ "sessionId": self.parent, "runId": null, "event": event }));
+            self.told.insert(invocation.clone(), (now, save.saves));
+        }
+        (notices, due)
+    }
+}
+
+impl Server {
+    /// Answered once the task's queue holds the guidance. Every structured
+    /// connection attached to the session hears it as `task_guidance_queued`,
+    /// as it hears the model's.
+    pub(crate) fn guide_task(&self, caller: Caller, raw: &Value) {
+        let guide = match parse_params::<Guide>(raw) {
+            Ok(guide) => guide,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let state = match self.attached(&guide.session_id, caller.connection) {
+            Ok(state) => state,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let guiding = state
+            .owner
+            .guide_task(guide.task_id, guide.message, guide.interrupt);
+        let outbound = state.outbound.clone();
+        state.owner.dispatch(async move {
+            let result = match guiding.await {
+                Ok(receipt) => ext_response(&Guided {
+                    task_id: receipt.task_id,
+                    state: match receipt.state {
+                        TaskGuideState::Managed(state) => state,
+                        TaskGuideState::LiveSubagent => LIVE_SUBAGENT_STATE.into(),
+                        TaskGuideState::Continuing { .. } => CONTINUING_STATE.into(),
+                    },
+                    guidance: match guide.interrupt {
+                        true => Guidance::Replacing,
+                        false => Guidance::Queued,
+                    },
+                }),
+                Err(error) => Err(error),
+            };
+            outbound.reply(caller, result);
+        });
+    }
+
+    pub(crate) fn list_tasks(&self, caller: Caller, raw: &Value) {
+        let result = parse_params::<SessionTasks>(raw).and_then(|target| {
+            let owner = &self.attached(&target.session_id, caller.connection)?.owner;
+            let tasks = owner
+                .background()
+                .map(|background| background.list())
+                .unwrap_or_default();
+            let workflows = owner.workflow().map_or_else(Vec::new, |workflow| {
+                workflow
+                    .state()
+                    .runs
+                    .iter()
+                    .map(WorkflowRunCard::from)
+                    .collect()
+            });
+            ext_response(&TaskList { tasks, workflows })
+        });
+        self.respond(caller, result);
+    }
+
+    pub(crate) fn task_transcript(&self, caller: Caller, raw: &Value) {
+        let request = match parse_params::<TranscriptRequest>(raw) {
+            Ok(request) => request,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let state = match self.attached(&request.session_id, caller.connection) {
+            Ok(state) => state,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let Some(background) = state.owner.background() else {
+            return self.respond(caller, Err(unknown_task(&request.task_id)));
+        };
+        let registry = Arc::clone(&state.runtime.registry);
+        let cwd = state.cwd.clone();
+        let storage = state.owner.storage().clone();
+        let outbound = state.outbound.clone();
+        smol::spawn(async move {
+            let result = async {
+                let card = background
+                    .status_async(&request.task_id)
+                    .await
+                    .map_err(|_| unknown_task(&request.task_id))?;
+                let messages = background
+                    .transcript(&card.invocation_id)
+                    .await
+                    .map_err(|error| internal(&error))?
+                    .unwrap_or_default();
+                let (updates, span) = smol::unblock(move || {
+                    transcript_page(&registry, messages, &request, &cwd, &storage)
+                })
+                .await?;
+                ext_response(&TranscriptPage {
+                    task_id: card.task_id,
+                    invocation_id: card.invocation_id,
+                    updates,
+                    next_cursor: span.next_cursor(),
+                    prev_cursor: span.prev_cursor(),
+                    total: span.total,
+                })
+            }
+            .await;
+            outbound.reply(caller, result);
+        })
+        .detach();
+    }
+}
+
+pub(crate) fn refusal(error: GuideError) -> AcpError {
+    match error {
+        GuideError::Empty | GuideError::TooLarge => invalid_params(&error),
+        GuideError::UnknownTask(task_id) => unknown_task(&task_id),
+        GuideError::Refused(reason) => invalid_target(&reason),
+    }
+}
+
+/// The updates showing the page of `messages` that `request` asks for, and
+/// which messages those are. The messages before the page are replayed but
+/// not shown, so a result names the call it answers.
+fn transcript_page(
+    registry: &ToolRegistry,
+    mut messages: Vec<Message>,
+    request: &TranscriptRequest,
+    cwd: &Path,
+    storage: &StateDir,
+) -> Result<(Vec<SessionUpdate>, PageSpan), AcpError> {
+    let span = PageSpan::of(request, messages.len())?;
+    messages.truncate(span.end);
+    let updates = translate::replay_history_from(
+        registry,
+        &History::new(messages),
+        cwd,
+        paths::home().as_deref(),
+        Some(&MediaStore::new(storage)),
+        span.start,
+    );
+    Ok((updates, span))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use agent_client_protocol_schema::v1::ErrorCode;
+    use caudra_agent::session::control::{
+        ContinuationOutcome, ControlError, SessionCommand, SessionRequest, TaskGuideReceipt,
+    };
+    use caudra_providers::{ContentBlock, Role};
+    use caudra_storage::background::{JobKind, JobOwner};
+    use serde_json::json;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::child_work::UNKNOWN_TASK;
+    use crate::test_support::{
+        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, TestServer, control_request, web_fixture,
+    };
+
+    const TASK: &str = "task-7";
+    const INVOCATION: &str = "invocation-7";
+    const PARENT_INVOCATION: &str = "invocation-3";
+    const GUIDANCE: &str = "Also cover the error path.";
+    const REPORT: &str = "Found the flaky test.";
+    const LABEL: &str = "Fix the flaky test";
+    const CALL: &str = "call-7";
+    const REPLY: &str = "Done.";
+    const RUN_ID: &str = "run-1";
+    const PHASE: &str = "Review";
+    const RUNNING: &str = "running";
+    const QUEUED: &str = "queued";
+    const CONTINUED_CALL: &str = "continued-call";
+    const MODE: &str = "build";
+    const MAX_GUIDANCE_BYTES: usize = 128 * 1024;
+    const EXPECTED_GUIDANCE: &str = "expected task guidance";
+
+    fn request(method: &str, params: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": method, "params": params})
+    }
+
+    #[test]
+    fn guide_refusal_is_identical_for_spawned_and_adopted_owners() {
+        let mut spawned = TestServer::with_session();
+        let mut adopted = TestServer::with_session();
+        let requests = adopted.adopt_session_control();
+        for test in [&mut spawned, &mut adopted] {
+            test.server.handle_message(request(
+                TASK_GUIDE,
+                json!({"sessionId": test.sid, "taskId": TASK, "message": ""}),
+            ));
+        }
+        let request = control_request(&requests);
+        assert!(
+            matches!(&request, SessionRequest::Command(SessionCommand::GuideTask { task_id, message, .. }) if task_id == TASK && message.text.is_empty())
+        );
+        request.reject(ControlError::Guide(GuideError::Empty));
+
+        let expected = spawned.awaited_message();
+        let actual = adopted.awaited_message();
+        assert_eq!(actual["error"], expected["error"]);
+        assert_eq!(actual["error"]["code"], i32::from(ErrorCode::InvalidParams));
+        assert_eq!(actual["error"]["data"], GuideError::Empty.to_string());
+    }
+
+    #[test_case(false; "managed_task")]
+    #[test_case(true; "live_subagent")]
+    fn adopted_guidance_keeps_the_owner_receipt_and_wire_shape(live_subagent: bool) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.server.handle_message(request(
+            TASK_GUIDE,
+            json!({"sessionId": test.sid, "taskId": TASK, "message": GUIDANCE}),
+        ));
+        let SessionRequest::Command(SessionCommand::GuideTask { reply, .. }) =
+            control_request(&requests)
+        else {
+            panic!("{EXPECTED_GUIDANCE}");
+        };
+        reply.send(Ok(TaskGuideReceipt {
+            task_id: TASK.into(),
+            state: if live_subagent {
+                TaskGuideState::LiveSubagent
+            } else {
+                TaskGuideState::Managed(QUEUED.into())
+            },
+        }));
+
+        let response = test.awaited_message();
+        assert_eq!(
+            response["result"],
+            json!({
+                "taskId": TASK,
+                "state": if live_subagent { RUNNING } else { QUEUED },
+                "guidance": QUEUED,
+            })
+        );
+    }
+
+    /// Guidance that continues a stopped task answers as guidance queued on
+    /// a managed task does, whatever the owner hands back beside it.
+    #[test]
+    fn adopted_continuation_answers_as_queued_guidance() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.server.handle_message(request(
+            TASK_GUIDE,
+            json!({"sessionId": test.sid, "taskId": TASK, "message": GUIDANCE}),
+        ));
+        let SessionRequest::Command(SessionCommand::GuideTask { reply, .. }) =
+            control_request(&requests)
+        else {
+            panic!("{EXPECTED_GUIDANCE}");
+        };
+        let (_admission, outcome) = ContinuationOutcome::channel();
+        reply.send(Ok(TaskGuideReceipt {
+            task_id: TASK.into(),
+            state: TaskGuideState::Continuing {
+                call_id: CONTINUED_CALL.into(),
+                outcome,
+            },
+        }));
+
+        let response = test.awaited_message();
+        assert_eq!(
+            response["result"],
+            json!({"taskId": TASK, "state": QUEUED, "guidance": QUEUED})
+        );
+    }
+
+    #[test_case(" \n ", GuideError::Empty.to_string() ; "an_empty_message")]
+    #[test_case(&"x".repeat(MAX_GUIDANCE_BYTES + 1), GuideError::TooLarge.to_string() ; "an_oversized_message")]
+    fn guidance_without_a_fitting_message_is_refused(message: &str, expected: String) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+
+        test.server.handle_message(request(
+            TASK_GUIDE,
+            json!({"sessionId": sid, "taskId": TASK, "message": message}),
+        ));
+
+        let refused = test.awaited_message();
+        assert_eq!(
+            refused["error"]["code"],
+            json!(i32::from(ErrorCode::InvalidParams))
+        );
+        assert_eq!(refused["error"]["data"], expected);
+    }
+
+    /// A session that runs no tasks knows none of them by id.
+    #[test_case(TASK_GUIDE, json!({"taskId": TASK, "message": GUIDANCE}) ; "guide")]
+    #[test_case(TASK_TRANSCRIPT, json!({"taskId": TASK}) ; "transcript")]
+    fn a_task_the_session_never_ran_is_unknown(method: &str, mut params: Value) {
+        let mut test = TestServer::with_session();
+        params["sessionId"] = json!(test.sid);
+
+        test.server.handle_message(request(method, params));
+
+        let refused = test.awaited_message();
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(UNKNOWN_TASK), "{refused}");
+    }
+
+    #[test]
+    fn a_session_without_tasks_lists_none() {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+
+        test.server
+            .handle_message(request(TASK_LIST, json!({"sessionId": sid})));
+
+        let listed = test.next_message();
+        assert_eq!(listed["result"], json!({"tasks": [], "workflows": []}));
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            ..Default::default()
+        }
+    }
+
+    fn said(update: &SessionUpdate) -> Option<String> {
+        let value = serde_json::to_value(update).unwrap();
+        value["content"]["text"].as_str().map(str::to_owned)
+    }
+
+    fn read(cursor: Option<usize>, from: Option<ReadFrom>) -> TranscriptRequest {
+        TranscriptRequest {
+            session_id: SessionId::from(FIXTURE_SESSION_ID),
+            task_id: TASK.into(),
+            cursor,
+            from,
+        }
+    }
+
+    /// What each page shows, from `first` on, every next one at the cursor
+    /// `turn` names, until it names none.
+    fn read_through(
+        messages: &[Message],
+        first: TranscriptRequest,
+        turn: impl Fn(&PageSpan) -> Option<usize>,
+    ) -> Vec<Vec<String>> {
+        let registry = ToolRegistry::new();
+        let storage = TempDir::new().unwrap();
+        let storage = StateDir::from_path(storage.path().to_path_buf());
+        let mut request = Some(first);
+        let mut pages = Vec::new();
+        while let Some(next) = request {
+            let (updates, span) = transcript_page(
+                &registry,
+                messages.to_vec(),
+                &next,
+                Path::new("/"),
+                &storage,
+            )
+            .unwrap();
+            pages.push(updates.iter().filter_map(said).collect());
+            request = turn(&span).map(|cursor| read(Some(cursor), None));
+        }
+        pages
+    }
+
+    fn numbered(count: usize) -> Vec<Message> {
+        (0..count)
+            .map(|index| assistant(&index.to_string()))
+            .collect()
+    }
+
+    fn numbers(range: Range<usize>) -> Vec<String> {
+        range.map(|index| index.to_string()).collect()
+    }
+
+    /// A long transcript reads in pages that each start where the last
+    /// ended, together showing every message once.
+    #[test]
+    fn a_long_transcript_reads_in_pages() {
+        let total = TRANSCRIPT_PAGE_MESSAGES + 3;
+
+        let pages = read_through(&numbered(total), read(None, None), PageSpan::next_cursor);
+
+        assert_eq!(
+            pages,
+            [
+                numbers(0..TRANSCRIPT_PAGE_MESSAGES),
+                numbers(TRANSCRIPT_PAGE_MESSAGES..total)
+            ]
+        );
+    }
+
+    /// Read back from its end, a transcript shows its newest page first,
+    /// then each page before it, and every message once.
+    #[test]
+    fn a_long_transcript_reads_back_from_its_end() {
+        let page = TRANSCRIPT_PAGE_MESSAGES;
+        let total = 2 * page + 1;
+
+        let pages = read_through(
+            &numbered(total),
+            read(None, Some(ReadFrom::End)),
+            PageSpan::prev_cursor,
+        );
+
+        assert_eq!(
+            pages,
+            [
+                numbers(2 * page..total),
+                numbers(page..2 * page),
+                numbers(0..page)
+            ]
+        );
+    }
+
+    #[test_case(0, None, None, (0, 0), None, None ; "an_empty_transcript_from_its_start")]
+    #[test_case(0, None, Some(ReadFrom::End), (0, 0), None, None ; "an_empty_transcript_from_its_end")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES, None, Some(ReadFrom::End), (0, TRANSCRIPT_PAGE_MESSAGES), None, None ; "one_full_page_from_its_end")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES + 3, None, Some(ReadFrom::End), (TRANSCRIPT_PAGE_MESSAGES, TRANSCRIPT_PAGE_MESSAGES + 3), None, Some(0) ; "a_partial_last_page_from_its_end")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES + 3, Some(3), None, (3, TRANSCRIPT_PAGE_MESSAGES + 3), None, Some(0) ; "a_cursor_inside_the_first_page")]
+    #[test_case(3 * TRANSCRIPT_PAGE_MESSAGES, Some(TRANSCRIPT_PAGE_MESSAGES), None, (TRANSCRIPT_PAGE_MESSAGES, 2 * TRANSCRIPT_PAGE_MESSAGES), Some(2 * TRANSCRIPT_PAGE_MESSAGES), Some(0) ; "a_middle_page")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES, Some(TRANSCRIPT_PAGE_MESSAGES), None, (TRANSCRIPT_PAGE_MESSAGES, TRANSCRIPT_PAGE_MESSAGES), None, Some(0) ; "a_cursor_at_the_end")]
+    fn a_page_spans_its_messages_and_names_its_neighbours(
+        total: usize,
+        cursor: Option<usize>,
+        from: Option<ReadFrom>,
+        (start, end): (usize, usize),
+        next: Option<usize>,
+        prev: Option<usize>,
+    ) {
+        let span = PageSpan::of(&read(cursor, from), total).unwrap();
+
+        assert_eq!(span, PageSpan { start, end, total });
+        assert_eq!(span.next_cursor(), next);
+        assert_eq!(span.prev_cursor(), prev);
+    }
+
+    #[test_case(Some(4), None, CURSOR_PAST_END ; "a_cursor_past_the_end")]
+    #[test_case(Some(0), Some(ReadFrom::End), CURSOR_AND_END ; "a_cursor_and_the_end")]
+    fn a_page_the_transcript_cannot_show_is_refused(
+        cursor: Option<usize>,
+        from: Option<ReadFrom>,
+        refusal: &str,
+    ) {
+        let refused = PageSpan::of(&read(cursor, from), 3).unwrap_err();
+
+        assert_eq!(refused.data, Some(json!(refusal)));
+    }
+
+    fn save(saves: u64, messages: usize) -> HashMap<String, TranscriptSave> {
+        saved(saves, messages, false)
+    }
+
+    fn saved(saves: u64, messages: usize, ended: bool) -> HashMap<String, TranscriptSave> {
+        HashMap::from([(
+            INVOCATION.to_owned(),
+            TranscriptSave {
+                task_id: TASK.into(),
+                saves,
+                messages,
+                ended,
+            },
+        )])
+    }
+
+    fn told_messages(notices: &[Value]) -> Vec<&Value> {
+        notices
+            .iter()
+            .map(|notice| &notice["event"]["messages"])
+            .collect()
+    }
+
+    /// A running task's first save is told at once, and a save already told
+    /// never again. A newer one inside the interval waits for it to end,
+    /// then is told as the latest save stands.
+    #[test]
+    fn transcript_saves_are_told_at_most_once_an_interval() {
+        let mut saves = TranscriptSaves::new(SessionId::from(FIXTURE_SESSION_ID));
+        let start = Instant::now();
+        let due = start + TRANSCRIPT_SAVED_INTERVAL;
+
+        let first = saves.observe(&save(1, 3), start);
+        let again = saves.observe(&save(1, 3), start);
+        let held = saves.observe(&save(2, 5), start);
+        let still = saves.observe(&save(3, 7), due - TRANSCRIPT_SAVED_INTERVAL / 2);
+        let released = saves.observe(&save(3, 7), due);
+        let ended = saves.observe(&HashMap::new(), due);
+
+        assert_eq!(told_messages(&first.0), [&json!(3)]);
+        assert_eq!(first.1, None);
+        assert_eq!((again.0.len(), again.1), (0, None));
+        assert_eq!((held.0.len(), held.1), (0, Some(due)));
+        assert_eq!((still.0.len(), still.1), (0, Some(due)));
+        assert_eq!(told_messages(&released.0), [&json!(7)]);
+        assert_eq!((ended.0.len(), ended.1), (0, None));
+    }
+
+    /// Each `(saves, messages, ended)` is observed inside the interval of the
+    /// first, so only an end skips the wait, and only for a save not yet told.
+    #[test_case(&[(1, 3, false), (2, 5, false), (2, 5, true)], &[&[3], &[], &[5]] ; "a_save_held_in_the_wait_is_told_when_its_invocation_ends")]
+    #[test_case(&[(1, 3, false), (2, 6, true)], &[&[3], &[6]] ; "the_save_an_invocation_ends_with_is_told_at_once")]
+    #[test_case(&[(1, 3, false), (1, 3, true)], &[&[3], &[]] ; "an_end_already_told_is_not_told_again")]
+    fn an_ended_invocation_is_told_its_last_save_at_once(
+        observed: &[(u64, usize, bool)],
+        expected: &[&[u64]],
+    ) {
+        let mut saves = TranscriptSaves::new(SessionId::from(FIXTURE_SESSION_ID));
+        let now = Instant::now();
+
+        let told: Vec<Vec<u64>> = observed
+            .iter()
+            .map(|&(count, messages, ended)| {
+                let (notices, _) = saves.observe(&saved(count, messages, ended), now);
+                told_messages(&notices)
+                    .into_iter()
+                    .filter_map(Value::as_u64)
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(told, expected);
+    }
+
+    fn agent_card() -> TaskCard {
+        TaskCard {
+            kind: JobKind::Agent,
+            owner: JobOwner::Child {
+                invocation_id: PARENT_INVOCATION.into(),
+            },
+            shell: None,
+            task_id: TASK.into(),
+            invocation_id: INVOCATION.into(),
+            call_id: CALL.into(),
+            root_call_id: CALL.into(),
+            label: LABEL.into(),
+            state: RUNNING.into(),
+            background: true,
+            mode: MODE.into(),
+            generation: 1,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_060,
+            result: None,
+            output_ref: None,
+            result_preview: None,
+            result_truncated: false,
+            reports: vec![REPORT.into()],
+            reports_truncated: false,
+            duration_ms: None,
+        }
+    }
+
+    fn workflow_card() -> WorkflowRunCard {
+        serde_json::from_value(json!({
+            "run_id": RUN_ID,
+            "display_name": "Review the release",
+            "workflow_name": "release-review",
+            "status": "active",
+            "phase": PHASE,
+            "phases": ["Plan", PHASE],
+            "phase_history": [{"title": "Plan", "started_at": 1_700_000_000}, {"title": PHASE, "started_at": 1_700_000_030}],
+            "agent_budget": 8,
+            "usage": {"agents_admitted": 3, "tokens_used": 120_000},
+            "roster": [],
+            "logs": [{"at": 1_700_000_031, "message": "Reviewing 3 changes"}],
+            "created_at": 1_700_000_000,
+            "updated_at": 1_700_000_031,
+        }))
+        .unwrap()
+    }
+
+    /// What the web client parses for each task method: what it sends and
+    /// what it is answered.
+    #[test]
+    fn task_methods_speak_what_the_web_client_reads() {
+        let session_id = SessionId::from(FIXTURE_SESSION_ID);
+        web_fixture(
+            "task-guide",
+            &json!(Guide {
+                session_id: session_id.clone(),
+                task_id: TASK.into(),
+                message: GUIDANCE.into(),
+                interrupt: true,
+            }),
+        );
+        web_fixture(
+            "task-guide-result",
+            &json!(Guided {
+                task_id: TASK.into(),
+                state: RUNNING.into(),
+                guidance: Guidance::Replacing,
+            }),
+        );
+        web_fixture(
+            "task-list",
+            &json!(SessionTasks {
+                session_id: session_id.clone(),
+            }),
+        );
+        web_fixture(
+            "task-list-result",
+            &json!(TaskList {
+                tasks: vec![agent_card()],
+                workflows: vec![workflow_card()],
+            }),
+        );
+        web_fixture(
+            "task-transcript",
+            &json!(read(Some(TRANSCRIPT_PAGE_MESSAGES), None)),
+        );
+        let from_end = read(None, Some(ReadFrom::End));
+        web_fixture("task-transcript-end", &json!(from_end));
+        let registry = ToolRegistry::new();
+        let storage = TempDir::new().unwrap();
+        let (updates, span) = transcript_page(
+            &registry,
+            vec![Message::user(GUIDANCE.into()), assistant(REPLY)],
+            &from_end,
+            Path::new("/"),
+            &StateDir::from_path(storage.path().to_path_buf()),
+        )
+        .unwrap();
+        let mut page = json!(TranscriptPage {
+            task_id: TASK.into(),
+            invocation_id: INVOCATION.into(),
+            updates,
+            next_cursor: span.next_cursor(),
+            prev_cursor: span.prev_cursor(),
+            total: span.total,
+        });
+        for update in page["updates"].as_array_mut().unwrap() {
+            update["messageId"] = json!(FIXTURE_MESSAGE_ID);
+        }
+        web_fixture("task-transcript-result", &page);
+        let (saved, _) = TranscriptSaves::new(session_id).observe(&save(1, 2), Instant::now());
+        web_fixture("task-transcript-saved", &saved[0]);
+    }
+}

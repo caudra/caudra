@@ -62,7 +62,7 @@ impl History {
         }
     }
 
-    pub(super) fn install(&mut self, mut staged: Self) {
+    pub(crate) fn install(&mut self, mut staged: Self) {
         staged.mirror = self.mirror.take();
         *self = staged;
         self.publish();
@@ -115,6 +115,18 @@ impl History {
         self.mirror = Some(mirror);
         self.publish();
         self
+    }
+
+    /// Seeds the rewrite generation the session was saved in, which every
+    /// swap of the conversation carries one on.
+    pub fn with_rewrite_generation(mut self, generation: u64) -> Self {
+        self.snapshot.rewrite_generation = generation;
+        self
+    }
+
+    /// The rewrite generation the conversation is in now.
+    pub fn rewrite_generation(&self) -> u64 {
+        self.snapshot.rewrite_generation
     }
 
     /// Seeds the archive with what earlier sessions' compactions replaced, so
@@ -170,6 +182,14 @@ impl History {
 
     pub(super) fn transcript(&self) -> impl DoubleEndedIterator<Item = &HistoryItem> {
         self.archived.iter().chain(self.active_items())
+    }
+
+    /// Every call id the session used, across compaction seams.
+    pub(super) fn call_ids(&self) -> impl Iterator<Item = &str> {
+        self.transcript().filter_map(|item| match &item.kind {
+            HistoryItemKind::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
     }
 
     pub fn latest_user_request(&self) -> Option<&str> {
@@ -280,6 +300,7 @@ impl History {
         self.snapshot = HistorySnapshot {
             epoch: next_epoch(),
             messages: Arc::new(items),
+            rewrite_generation: self.snapshot.rewrite_generation + 1,
         };
         self.messages = messages;
         self.publish();

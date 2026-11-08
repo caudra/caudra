@@ -50,14 +50,69 @@ impl ModeModels {
         }
     }
 
+    fn chosen(&self, mode: StoredMode) -> Option<&String> {
+        match mode {
+            StoredMode::Plan => self.plan.as_ref(),
+            StoredMode::Build => self.build.as_ref(),
+        }
+    }
+
     /// The entry for `mode`, then the other mode's. The cross-mode fallback is
     /// what keeps a pair that never diverged behaving as one choice.
-    fn resolve(mut self, mode: StoredMode) -> Option<String> {
+    fn resolve(&self, mode: StoredMode) -> Option<&String> {
         let other = match mode {
             StoredMode::Plan => StoredMode::Build,
             StoredMode::Build => StoredMode::Plan,
         };
-        self.slot(mode).take().or_else(|| self.slot(other).take())
+        self.chosen(mode).or_else(|| self.chosen(other))
+    }
+}
+
+/// Every stored model choice, read at once so a caller can answer
+/// [`read_model`] from memory and keep it current as the user picks.
+#[derive(Debug, Default)]
+pub struct ModelChoices {
+    by_mode: ModeModels,
+    legacy: Option<String>,
+}
+
+impl ModelChoices {
+    pub fn load(dir: &StateDir) -> Self {
+        Self {
+            by_mode: state::get(dir, SCOPE_GLOBAL, SELECTED_BY_MODE)
+                .unwrap_or_else(|error| {
+                    warn!(%error, "failed to read selected models");
+                    None
+                })
+                .unwrap_or_default(),
+            legacy: state::get(dir, SCOPE_GLOBAL, SELECTED).unwrap_or_else(|error| {
+                warn!(%error, "failed to read selected model");
+                None
+            }),
+        }
+    }
+
+    /// The model last chosen for `mode`, falling back to the other mode's
+    /// choice and then to the pre-split setting.
+    pub fn resolve(&self, mode: StoredMode) -> Option<String> {
+        self.by_mode
+            .resolve(mode)
+            .or(self.legacy.as_ref())
+            .filter(|spec| !spec.is_empty())
+            .cloned()
+    }
+
+    /// What [`persist_model`] stores.
+    pub fn choose(&mut self, mode: StoredMode, spec: &str) {
+        *self.by_mode.slot(mode) = Some(spec.to_owned());
+    }
+
+    /// What [`persist_model_for_every_mode`] stores.
+    pub fn choose_for_every_mode(&mut self, spec: &str) {
+        self.by_mode = ModeModels {
+            plan: Some(spec.to_owned()),
+            build: Some(spec.to_owned()),
+        };
     }
 }
 
@@ -95,30 +150,23 @@ pub fn persist_model_for_every_mode(dir: &StateDir, spec: &str) {
 /// The model last chosen for `mode`, falling back to the other mode's choice and
 /// then to the pre-split setting.
 pub fn read_model(dir: &StateDir, mode: StoredMode) -> Option<String> {
-    state::get::<ModeModels>(dir, SCOPE_GLOBAL, SELECTED_BY_MODE)
-        .unwrap_or_else(|error| {
-            warn!(%error, "failed to read selected models");
-            None
-        })
-        .and_then(|models| models.resolve(mode))
-        .or_else(|| {
-            state::get::<String>(dir, SCOPE_GLOBAL, SELECTED).unwrap_or_else(|error| {
-                warn!(%error, "failed to read selected model");
-                None
-            })
-        })
-        .filter(|spec| !spec.is_empty())
+    ModelChoices::load(dir).resolve(mode)
 }
 
 pub fn push_recent(dir: &StateDir, spec: &str) -> Vec<String> {
     let mut recents = read_recents(dir);
-    recents.retain(|s| s != spec);
-    recents.insert(0, spec.to_owned());
-    recents.truncate(MAX_RECENTS);
+    add_recent(&mut recents, spec);
     if let Err(error) = state::set(dir, SCOPE_GLOBAL, RECENT, &recents) {
         warn!(%error, "failed to persist recent models");
     }
     recents
+}
+
+/// Moves `spec` to the front of `recents` as [`push_recent`] stores it.
+pub fn add_recent(recents: &mut Vec<String>, spec: &str) {
+    recents.retain(|s| s != spec);
+    recents.insert(0, spec.to_owned());
+    recents.truncate(MAX_RECENTS);
 }
 
 pub fn read_recents(dir: &StateDir) -> Vec<String> {
@@ -134,20 +182,49 @@ pub fn read_recents(dir: &StateDir) -> Vec<String> {
 /// answers the list as stored. The error reaches the caller because the user
 /// asked for this change and has to hear when it did not stick.
 pub fn toggle_favorite(dir: &StateDir, spec: &str) -> Result<Vec<String>, StorageError> {
+    mark_favorite(dir, spec, |marked| !marked)
+}
+
+/// Marks or unmarks `spec` whatever it was, so a client that missed
+/// another's change still gets the state it asked for.
+pub fn set_favorite(
+    dir: &StateDir,
+    spec: &str,
+    favorite: bool,
+) -> Result<Vec<String>, StorageError> {
+    mark_favorite(dir, spec, |_| favorite)
+}
+
+/// Gives `spec` the mark `wanted` picks from the one it has, a new one
+/// first, and answers the list as stored.
+fn mark_favorite(
+    dir: &StateDir,
+    spec: &str,
+    wanted: impl FnOnce(bool) -> bool,
+) -> Result<Vec<String>, StorageError> {
     state::update(
         dir,
         SCOPE_GLOBAL,
         FAVORITES,
         |favorites: &mut Vec<String>| {
-            match favorites.iter().position(|favorite| favorite == spec) {
-                Some(index) => {
-                    favorites.remove(index);
-                }
-                None => favorites.insert(0, spec.to_owned()),
-            }
+            let favorite = wanted(favorites.iter().any(|favorite| favorite == spec));
+            mark_favorite_in(favorites, spec, favorite);
             favorites.clone()
         },
     )
+}
+
+/// Gives `spec` the mark `favorite` in `favorites` as [`set_favorite`]
+/// stores it, a new one first.
+pub fn mark_favorite_in(favorites: &mut Vec<String>, spec: &str, favorite: bool) {
+    let position = favorites.iter().position(|marked| marked == spec);
+    match (position, favorite) {
+        (Some(index), false) => {
+            favorites.remove(index);
+        }
+        (None, true) => favorites.insert(0, spec.to_owned()),
+        (Some(_), true) | (None, false) => {}
+    }
 }
 
 pub fn read_favorites(dir: &StateDir) -> Vec<String> {
@@ -329,6 +406,19 @@ mod tests {
         let favorites = toggle_favorite(&dir, PLAN_MODEL).unwrap();
         assert_eq!(favorites, [BUILD_MODEL]);
         assert_eq!(read_favorites(&dir), favorites);
+    }
+
+    #[test_case(true, &[BUILD_MODEL, PLAN_MODEL] ; "marking_a_favorite_keeps_its_place")]
+    #[test_case(false, &[BUILD_MODEL] ; "unmarking_removes_it")]
+    fn set_favorite_gives_the_mark_asked_for_whatever_it_was(favorite: bool, expected: &[&str]) {
+        let (_tmp, dir) = state_dir();
+        toggle_favorite(&dir, PLAN_MODEL).unwrap();
+        toggle_favorite(&dir, BUILD_MODEL).unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(set_favorite(&dir, PLAN_MODEL, favorite).unwrap(), expected);
+        }
+        assert_eq!(read_favorites(&dir), expected);
     }
 
     #[test]

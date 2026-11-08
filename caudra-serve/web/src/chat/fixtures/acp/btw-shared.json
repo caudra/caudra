@@ -1,0 +1,63 @@
+[
+  {
+    "method": "_caudra/btw/started",
+    "params": {
+      "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+      "asideId": "17",
+      "runId": 17,
+      "threadId": 3,
+      "taskId": "native-task",
+      "controller": {
+        "id": "CDcHjQuzqZTiHXXc2Xiib",
+        "label": "Firefox on macOS"
+      },
+      "question": "what does the retry loop back off to?"
+    }
+  },
+  {
+    "method": "_caudra/btw/update",
+    "params": {
+      "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+      "asideId": "17",
+      "runId": 17,
+      "threadId": 3,
+      "taskId": "native-task",
+      "controller": {
+        "id": "CDcHjQuzqZTiHXXc2Xiib",
+        "label": "Firefox on macOS"
+      },
+      "type": "tool",
+      "toolCallId": "toolu_01",
+      "tool": "file_read",
+      "status": "running",
+      "summary": "src/retry.rs"
+    }
+  },
+  {
+    "method": "_caudra/btw/ended",
+    "params": {
+      "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+      "asideId": "17",
+      "runId": 17,
+      "threadId": 3,
+      "taskId": "native-task",
+      "controller": {
+        "id": "CDcHjQuzqZTiHXXc2Xiib",
+        "label": "Firefox on macOS"
+      },
+      "outcome": "answered",
+      "answer": "Thirty seconds, doubling from one."
+    }
+  },
+  {
+    "method": "_caudra/btw/started",
+    "params": {
+      "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+      "asideId": "17",
+      "runId": 17,
+      "threadId": 3,
+      "clarifying": true,
+      "question": "what does the retry loop back off to?"
+    }
+  }
+]

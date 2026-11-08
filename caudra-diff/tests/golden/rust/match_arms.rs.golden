@@ -1,0 +1,20 @@
+=== before
+fn label(level: Level) -> &'static str {
+    match level {
+        Level::Trace => "[-trace-]",
+[-        Level::Debug => "debug",
+-]        Level::Info => "[-info-]",
+        Level::Warn => "[-warn-]",
+        Level::Error => "[-error-]",
+    }
+}
+=== after
+fn label(level: Level) -> &'static str {
+    match level {
+        Level::Trace => "{+TRACE+}",
+        Level::Info => "{+INFO+}",
+        Level::Warn => "{+WARN+}",
+{+        Level::Notice => "NOTICE",
++}        Level::Error => "{+ERROR+}",
+    }
+}

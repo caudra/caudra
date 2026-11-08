@@ -15,7 +15,6 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_config::{ClockFormat, FeatureMode};
 use caudra_storage::StateDir;
 use caudra_storage::decision_log::{DecisionFilter, DecisionLog, DecisionLogError};
-use caudra_storage::decisions::persist_active_decision_endpoint;
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionDatabase;
@@ -84,8 +83,8 @@ fn next_decision_endpoint(providers: &ProvidersConfig, active: Option<&str>) -> 
     valid.get(next).map(|name| (*name).clone())
 }
 
-/// A fresh engine for `name` over the `shared` settings. The active row moves
-/// only once it builds, so a failed switch leaves everything as it was.
+/// A fresh engine for `name` over the `shared` settings, which leaves
+/// everything as it was when it does not build.
 fn switch_decisions(
     shared: &DecisionsConfig,
     state_dir: &StateDir,
@@ -98,9 +97,7 @@ fn switch_decisions(
                 .ok_or_else(|| DecisionsError::UnknownEndpoint(name.into()))
         })
         .transpose()?;
-    let decisions = Decisions::new(shared.clone().with_endpoint(endpoint), state_dir)?;
-    persist_active_decision_endpoint(state_dir, name).map_err(DecisionsError::ActiveRow)?;
-    Ok(decisions)
+    Decisions::new(shared.clone().with_endpoint(endpoint), state_dir)
 }
 
 /// A fresh engine for `config`, or `None` when `current` already runs it and nothing asks
@@ -173,6 +170,7 @@ impl App {
             });
         match switch_decisions(&shared, &self.storage, name, providers) {
             Ok(decisions) => {
+                self.prefs.select_decision_endpoint(name);
                 self.adopt_decisions(&decisions);
                 self.flash(switched(&decisions));
                 Some(decisions)
@@ -327,8 +325,12 @@ impl App {
 
     /// Keeps the row a note drew for `agent`, `None` being the main agent,
     /// whatever `show_decisions` says. The session's row goes to the writer
-    /// first, so the decision has one to reference.
+    /// first, so the decision has one to reference. A runtime that writes
+    /// the session keeps the row itself.
     pub(super) fn record_engine_decision(&mut self, note: &DecisionNote, agent: Option<String>) {
+        if self.runtime_records_events {
+            return;
+        }
         self.checkpoint_now();
         let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
         self.storage_writer
@@ -436,10 +438,10 @@ mod tests {
 
     use super::*;
     use crate::agent::shared_queue;
-    use crate::app::Msg;
     use crate::app::tests::{
         DECISIONS_TEST_BASE_URL, click_status, cmd, private_tempdir, tempdir_app,
     };
+    use crate::app::{Msg, prefs};
     use crate::components::Action;
     use crate::components::Overlay;
     use crate::components::keybindings::key;
@@ -481,8 +483,7 @@ mod tests {
     /// Isolate the canonical database from other apps on this test thread.
     fn isolated_app() -> (TempDir, App) {
         let (tmp, _dir, _writer, mut app) = tempdir_app();
-        let (queue, _receiver) = shared_queue::queue();
-        app.queue.set_shared(queue);
+        app.queue.set_shared(shared_queue::unclaimed_queue());
         (tmp, app)
     }
 
@@ -733,6 +734,7 @@ mod tests {
                 .and_then(|decisions| decisions.session()),
             Some(app.state.session.id)
         );
+        prefs::flushed().recv().unwrap();
         assert_eq!(
             read_active_decision_endpoint(&app.storage).as_deref(),
             Some(ENDPOINT)
@@ -751,6 +753,7 @@ mod tests {
         );
 
         assert_eq!(active_name(&app), None);
+        prefs::flushed().recv().unwrap();
         assert_eq!(read_active_decision_endpoint(&app.storage), None);
         assert_eq!(app.status_bar.flash_text(), Some(DECISIONS_OFF));
     }
@@ -789,6 +792,7 @@ mod tests {
         );
 
         assert_eq!(active_name(&app).as_deref(), Some(ENDPOINT));
+        prefs::flushed().recv().unwrap();
         assert_eq!(
             read_active_decision_endpoint(&app.storage).as_deref(),
             Some(ENDPOINT)

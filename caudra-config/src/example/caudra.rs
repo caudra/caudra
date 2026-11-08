@@ -1,16 +1,19 @@
+use crate::browser::{BROWSER_TABLE, BrowserConfig};
 use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig, FeatureMode};
 use crate::experimental::{Feature, FeatureFlags};
 use crate::files::{self, CONFIG_FILES};
+use crate::images::{IMAGES_TABLE, ImagesConfig};
+use crate::link::LINK_TABLE;
 use crate::models::ModelsConfig;
 use crate::shell_env::ShellEnvConfig;
 use crate::steering::{SteeringConfig, SteeringRule, SteeringRulesConfig};
 use crate::websearch::{WEBSEARCH_KEY, WebsearchBackendName, WebsearchConfig};
 use crate::{
-    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigValue, DEFAULT_BUILTINS,
+    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigValue, DEFAULT_BUILTINS, LinkConfig,
     MIN_TOOL_OUTPUT_LINES, MessagingConfig, NATIVE_PLUGIN_OPTIONS, ProviderConfig, RetentionConfig,
-    SnapshotsConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig,
-    WebConfig, WorktreesConfig,
+    ServeConfig, SnapshotsConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
+    ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
 };
 
 use super::{Document, Entry, Header, Table, code_list, global_location, preamble};
@@ -22,8 +25,8 @@ const USAGE: &str = "To change a setting, copy its line into your caudra.toml un
      [table] header, remove the \"#\", and set your value. A value in angle brackets, such as \
      <string>, marks a setting that has no default.";
 const PROJECT_SCOPE: &str = "A project .caudra/caudra.toml takes the same settings, except \
-     [experimental], [automations], [agent.shell_env], [web], [websearch], and the ones marked \
-     global-only.";
+     [experimental], [automations], [agent.shell_env], [images], [web], [websearch], [browser], \
+     [link], and the ones marked global-only.";
 const SHELL_ENV_ABOUT: &str = "Variables local shell commands receive beyond the fixed \
      allowlist. Only the global caudra.toml may hold this table.";
 const EXPERIMENTAL_ABOUT: &str = "Experimental features stay off until you turn them on, and each \
@@ -41,6 +44,9 @@ const TELEMETRY_ABOUT: &str = "Each setting that names an environment variable g
 const DECISIONS_ABOUT: &str = "Shared settings for the typed decision engine, which runs only \
      while a decision endpoint is active. Endpoints are `[decisions.<name>]` tables in the global \
      providers.toml. Timeouts and thresholds are global-only.";
+const IMAGES_ABOUT: &str = "The model behind `image_generate`. Image endpoints of your own are \
+     `[images.<name>]` tables in the global providers.toml. Only the global caudra.toml may hold \
+     this table, because the model decides what image calls cost.";
 const DECISION_FEATURES_ABOUT: &str = "`off` turns a feature off, `shadow` collects predictions \
      without applying them, `advise` adds caution or suggestions, and `enforce` applies the \
      feature's own behavior. Each feature lists the modes it takes.";
@@ -59,6 +65,17 @@ const AUTOPILOT_ABOUT: &str =
 const WEB_ABOUT: &str = "Private targets `webfetch` may reach in local sessions, besides the \
      public internet. A redirect may lead to a listed target only from another one. Only the \
      global caudra.toml may hold this table, and a change applies at once.";
+const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, besides \
+     localhost and the addresses it listens on. The web server needs `serve = true` under \
+     [experimental]. Only the global caudra.toml may hold this table, \
+     and a change applies when the server starts.";
+const LINK_ABOUT: &str = "What a hub this process links to may do here: `caudra node` on \
+     a machine of its own, or the TUI. A session a hub starts, the files it reads, and the \
+     terminals it opens stay inside `roots`. Only the global caudra.toml may hold this table, and \
+     a change applies when the process starts.";
+const BROWSER_ABOUT: &str = "The browser `caudra serve` runs for each project. Only the global \
+     caudra.toml may hold this table, because it names a program Caudra runs, and a change \
+     applies when the server starts.";
 
 /// Every `caudra.toml` setting with its default, type, bounds, and
 /// environment variable.
@@ -141,6 +158,7 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed("telemetry".into()), TelemetryConfig::FIELDS)
             .about(TELEMETRY_ABOUT),
         Table::of(Header::Fixed("worktrees".into()), WorktreesConfig::FIELDS),
+        Table::of(Header::Fixed(IMAGES_TABLE.into()), ImagesConfig::FIELDS).about(IMAGES_ABOUT),
         Table::of(Header::Fixed("decisions".into()), DecisionsConfig::FIELDS)
             .about(DECISIONS_ABOUT),
         Table::new(
@@ -161,6 +179,9 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed("autopilot".into()), AutopilotConfig::FIELDS)
             .about(AUTOPILOT_ABOUT),
         Table::of(Header::Fixed("web".into()), WebConfig::FIELDS).about(WEB_ABOUT),
+        Table::of(Header::Fixed("serve".into()), ServeConfig::FIELDS).about(SERVE_ABOUT),
+        Table::of(Header::Fixed(LINK_TABLE.into()), LinkConfig::FIELDS).about(LINK_ABOUT),
+        Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),
     ]);

@@ -244,6 +244,7 @@ pub(crate) mod test_support {
     /// `%PDF-1.7`, as base64.
     pub(crate) const DOCUMENT_DATA: &str = "JVBERi0xLjc=";
     pub(crate) const DOCUMENT_PAGES: usize = 3;
+    pub(crate) const DOCUMENT_QUESTION: &str = "summarize the attached paper";
 
     pub(crate) const CREDENTIAL_IN_URL: &str =
         "credentials travel in headers, never in a URL a dry run shows";
@@ -421,6 +422,14 @@ pub(crate) mod test_support {
         )]
     }
 
+    /// A prompt the user attached `document` to.
+    pub(crate) fn attached_document(document: DocumentSource) -> Vec<Message> {
+        vec![Message {
+            documents: vec![document],
+            ..Message::user(DOCUMENT_QUESTION.into())
+        }]
+    }
+
     /// A fetch call and the result holding `document`.
     pub(crate) fn fetch_exchange(document: DocumentSource) -> Vec<Message> {
         let call = Message {
@@ -452,7 +461,7 @@ pub(crate) mod test_support {
                     loaded.push(source.load_from(store));
                 }
             }
-            for document in message.tool_result_documents.values_mut().flatten() {
+            for document in message.all_documents_mut() {
                 loaded.push(document.load_from(store));
             }
         }
@@ -474,7 +483,7 @@ pub(crate) mod test_support {
                     source.store_in(&store).unwrap();
                 }
             }
-            for document in message.tool_result_documents.values_mut().flatten() {
+            for document in message.all_documents_mut() {
                 document.store_in(&store).unwrap();
             }
             let parent_id = items.last().map(|item| item.id);

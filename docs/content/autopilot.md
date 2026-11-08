@@ -213,7 +213,7 @@ caudra -p --autopilot "/goal The test suite passes"
 
 With no one present, an item the delegate leaves to you becomes a denial. The result reports how autopilot ended, and the exit code follows `is_error`, so a budget or error end fails the run and a stall that autopilot recovered from does not.
 
-SDK clients engage with `autopilot_start`, stop with `autopilot_stop`, and read the state with `autopilot_status`. Autopilot events arrive as system messages. See [Headless Mode](/docs/headless/#autopilot) for the controls, the events, and the `autopilot` object in a `-p` result. ACP refuses `--autopilot`, because its client owns the permission prompts.
+SDK clients engage with `autopilot_start`, stop with `autopilot_stop`, and read the state with `autopilot_status`. Autopilot events arrive as system messages. See [Headless Mode](/docs/headless/#autopilot) for the controls, the events, and the `autopilot` object in a `-p` result. ACP refuses `--autopilot`. An ACP client engages and stops autopilot with [`_caudra/autopilot/control`](/docs/acp/#native-session-controls-experimental), and still gets each permission prompt while autopilot decides it.
 
 ## Automations
 

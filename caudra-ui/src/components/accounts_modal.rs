@@ -6,7 +6,7 @@
 use std::mem;
 
 use caudra_config::ClockFormat;
-use caudra_config::providers::SwitchStrategy;
+use caudra_config::providers::{SwitchStrategy, SwitchingDef};
 use caudra_grab::grab_scope;
 use caudra_providers::Billing;
 use caudra_providers::accounts::{
@@ -25,10 +25,10 @@ use ratatui::text::{Line, Span};
 
 use super::gauge::{CELL_EIGHTHS, GAUGE_CLOSE, GAUGE_OPEN, fill, track};
 use super::keybindings::{Bind, key};
-use super::list_picker::{ListPicker, PickerAction, PickerItem};
+use super::list_picker::{FooterBuilder, ListPicker, PickerAction, PickerItem};
 use super::tooltip::Tip;
 use super::usage_modal::format_reset;
-use super::{Hint, Overlay, format_elapsed};
+use super::{Hint, Overlay, SubscriptionProvider, format_elapsed};
 use crate::components::docs_link::DocsTopic;
 use crate::repaint::Cadence;
 use crate::theme;
@@ -72,12 +72,21 @@ const TIP_RENAME: &str = "Renames the selected account";
 const TIP_REMOVE: &str =
     "Signs out of the selected account and removes its providers.toml entry. Asks twice";
 const TIP_ORDER: &str = "Moves the selected account up or down the order Auto tries";
-const TIP_STRATEGY: &str = "Switches Auto between ordered (top to bottom) and paced (the account furthest ahead of its quota)";
+const TIP_STRATEGY: &str = "Cycles Auto through drain (the account that resets soonest), ordered (top to bottom), and paced (the account furthest ahead of its quota)";
+const TIP_THRESHOLDS: &str =
+    "Sets the quota left at which Auto moves a conversation off an account";
 const TIP_ACROSS: &str = "Adds the selected account's provider to the order Auto moves conversations across, or drops it. Alt+↑↓ moves it";
 const TIP_REFRESH: &str = "Asks each subscription for a new quota reading";
 const TIP_CLOSE: &str = "Closes the accounts list";
 const TIP_SAVE_NAME: &str = "Saves the new name";
 const TIP_KEEP_NAME: &str = "Keeps the old name and goes back to the list";
+const TIP_SAVE_THRESHOLDS: &str = "Saves the thresholds to providers.toml";
+const TIP_KEEP_THRESHOLDS: &str = "Keeps the thresholds and goes back to the list";
+const THRESHOLDS_HINT: &str = "Two numbers, percent left: switch_below, then prefer_below. 5 20 is the default. 0 1 uses each account until the provider refuses it.";
+const THRESHOLDS_FORMAT: &str = "Type two whole numbers, such as 5 20.";
+const WARM_SWITCH_WARNING: &str =
+    "Each account then runs out mid-conversation, and the switch rebuilds the prompt cache.";
+const OVERAGE_WARNING: &str = "A Claude account with extra usage turned on may start paid overage at 100% instead of refusing. Caudra has not verified this.";
 const TIP_CARD_SELECT: &str = "Moves between the choices";
 const TIP_CARD_CHOOSE: &str = "Takes the highlighted choice";
 const TIP_CARD_WAIT: &str = "Closes the card and lets the request wait for the account to refill";
@@ -87,6 +96,7 @@ const ADD_KEY: Bind = letter('n', "n");
 const RENAME_KEY: Bind = letter('r', "r");
 const REMOVE_KEY: Bind = letter('d', "d");
 const STRATEGY_KEY: Bind = letter('s', "s");
+const THRESHOLDS_KEY: Bind = letter('t', "t");
 const MOVE_UP_KEY: Bind = Bind {
     code: KeyCode::Up,
     modifiers: KeyModifiers::CONTROL,
@@ -144,6 +154,10 @@ pub enum AccountsAction {
         offset: isize,
     },
     Strategy(SwitchStrategy),
+    Thresholds {
+        switch_below: u8,
+        prefer_below: u8,
+    },
     /// The providers Auto moves a conversation across, first to last.
     ProviderOrder(Vec<String>),
     Refresh,
@@ -242,9 +256,20 @@ impl PickerItem for CardRow {
     }
 }
 
+enum EditKind {
+    Rename,
+    Thresholds,
+}
+
 enum Stage {
-    List { pending_remove: Option<String> },
-    Rename(RowKey, Box<TextField>),
+    List {
+        pending_remove: Option<String>,
+    },
+    Edit {
+        kind: EditKind,
+        key: RowKey,
+        field: Box<TextField>,
+    },
     Card(Box<AccountExhaustion>),
 }
 
@@ -341,11 +366,11 @@ impl AccountsModal {
     }
 
     /// The provider a key acts on: the selected account's, the one being
-    /// renamed, or the spent one the card is about.
+    /// edited, or the spent one the card is about.
     pub fn provider(&self) -> Option<&str> {
         match &self.flow.as_ref()?.stage {
             Stage::Card(exhaustion) => Some(&exhaustion.provider),
-            Stage::Rename(key, _) => Some(&key.provider),
+            Stage::Edit { key, .. } => Some(&key.provider),
             Stage::List { .. } => self
                 .picker
                 .selected_item()
@@ -360,7 +385,7 @@ impl AccountsModal {
     pub(crate) fn text_input_active(&self) -> bool {
         matches!(
             self.flow.as_ref().map(|flow| &flow.stage),
-            Some(Stage::Rename(..))
+            Some(Stage::Edit { .. })
         )
     }
 
@@ -413,12 +438,19 @@ impl AccountsModal {
                 let action = self.card.handle_key(event);
                 self.map_card_action(action)
             }
-            Stage::Rename(..) if event.code == KeyCode::Enter => self.finish_rename(),
-            Stage::Rename(..) if event.code == KeyCode::Esc => {
+            Stage::Edit {
+                kind: EditKind::Rename,
+                ..
+            } if event.code == KeyCode::Enter => self.finish_rename(),
+            Stage::Edit {
+                kind: EditKind::Thresholds,
+                ..
+            } if event.code == KeyCode::Enter => self.finish_thresholds(),
+            Stage::Edit { .. } if event.code == KeyCode::Esc => {
                 self.back_to_list();
                 AccountsAction::Consumed
             }
-            Stage::Rename(_, field) => {
+            Stage::Edit { field, .. } => {
                 let edit = field.handle_key(event);
                 self.picker.mirror_search(field);
                 match edit {
@@ -446,7 +478,7 @@ impl AccountsModal {
 
     pub fn handle_text(&mut self, text: &str, paste: bool) -> bool {
         match self.flow.as_mut().map(|flow| &mut flow.stage) {
-            Some(Stage::Rename(_, field)) => {
+            Some(Stage::Edit { field, .. }) => {
                 field.handle_text(text, paste);
                 self.picker.mirror_search(field);
                 true
@@ -463,7 +495,7 @@ impl AccountsModal {
                 let action = self.card.handle_mouse(event);
                 self.map_card_action(action)
             }
-            Some(Stage::Rename(..)) => match self.picker.handle_footer_mouse(event) {
+            Some(Stage::Edit { .. }) => match self.picker.handle_footer_mouse(event) {
                 Some(key) => self.handle_key(key),
                 None => AccountsAction::Consumed,
             },
@@ -512,8 +544,9 @@ impl AccountsModal {
         }
         if STRATEGY_KEY.matches(event) {
             let strategy = match self.selected_pool().map(|pool| pool.pool.strategy) {
+                Some(SwitchStrategy::Drain) | None => SwitchStrategy::Ordered,
                 Some(SwitchStrategy::Ordered) => SwitchStrategy::Paced,
-                _ => SwitchStrategy::Ordered,
+                Some(SwitchStrategy::Paced) => SwitchStrategy::Drain,
             };
             return AccountsAction::Strategy(strategy);
         }
@@ -528,12 +561,16 @@ impl AccountsModal {
         let Some(account) = selected else {
             return self.forward_to_list(event);
         };
+        let row = RowKey {
+            provider: self.provider().unwrap_or_default().to_owned(),
+            name: account.name.clone(),
+        };
+        if THRESHOLDS_KEY.matches(event) {
+            return self.start_edit(EditKind::Thresholds, row);
+        }
         if RENAME_KEY.matches(event) {
             return match orderable(&account) {
-                true => self.start_rename(RowKey {
-                    provider: self.provider().unwrap_or_default().to_owned(),
-                    name: account.name,
-                }),
+                true => self.start_edit(EditKind::Rename, row),
                 false => self.refuse(&account),
             };
         }
@@ -696,19 +733,37 @@ impl AccountsModal {
         AccountsAction::Consumed
     }
 
-    fn start_rename(&mut self, key: RowKey) -> AccountsAction {
+    fn start_edit(&mut self, kind: EditKind, key: RowKey) -> AccountsAction {
         let Some(flow) = &mut self.flow else {
             return AccountsAction::Consumed;
         };
-        let field = Box::new(TextField::with_text(FieldKind::Line, &key.name));
-        let title = format!(" Rename {} ", key.name);
-        flow.stage = Stage::Rename(key, field);
+        let (text, title, info, footer): (String, String, String, FooterBuilder) = match kind {
+            EditKind::Rename => (
+                key.name.clone(),
+                format!(" Rename {} ", key.name),
+                RENAME_HINT.to_owned(),
+                rename_footer,
+            ),
+            EditKind::Thresholds => {
+                let Some(pool) = flow.view.pool(&key.provider) else {
+                    return AccountsAction::Consumed;
+                };
+                (
+                    format!("{} {}", pool.pool.switch_below, pool.pool.prefer_below),
+                    format!(" Thresholds for {} ", pool.display),
+                    [THRESHOLDS_HINT, &full_drain_warning(&key.provider)].join(" "),
+                    thresholds_footer,
+                )
+            }
+        };
+        let field = Box::new(TextField::with_text(FieldKind::Line, &text));
+        flow.stage = Stage::Edit { kind, key, field };
         self.picker.set_error_text(None);
-        self.picker.set_info_text(Some(RENAME_HINT.into()));
-        self.picker.set_footer_builder(rename_footer);
+        self.picker.set_info_text(Some(info));
+        self.picker.set_footer_builder(footer);
         self.picker.open(Vec::new(), title);
         if let Some(Flow {
-            stage: Stage::Rename(_, field),
+            stage: Stage::Edit { field, .. },
             ..
         }) = &self.flow
         {
@@ -717,9 +772,41 @@ impl AccountsModal {
         AccountsAction::Consumed
     }
 
+    fn finish_thresholds(&mut self) -> AccountsAction {
+        let Some(Flow {
+            view,
+            stage: Stage::Edit { key, field, .. },
+        }) = &self.flow
+        else {
+            return AccountsAction::Consumed;
+        };
+        let current = view
+            .pool(&key.provider)
+            .map(|pool| (pool.pool.switch_below, pool.pool.prefer_below));
+        match parse_thresholds(&field.text(), &key.provider) {
+            Ok(typed) if Some(typed) == current => {
+                self.back_to_list();
+                AccountsAction::Consumed
+            }
+            Ok((switch_below, prefer_below)) => {
+                self.back_to_list();
+                AccountsAction::Thresholds {
+                    switch_below,
+                    prefer_below,
+                }
+            }
+            Err(error) => {
+                self.picker.set_error_text(Some(error));
+                AccountsAction::Consumed
+            }
+        }
+    }
+
     fn finish_rename(&mut self) -> AccountsAction {
         let Some(Flow {
-            stage: Stage::Rename(from, field),
+            stage: Stage::Edit {
+                key: from, field, ..
+            },
             ..
         }) = &self.flow
         else {
@@ -754,7 +841,7 @@ impl AccountsModal {
                 pending_remove: None,
             },
         ) {
-            Stage::Rename(key, _) => Some(key),
+            Stage::Edit { key, .. } => Some(key),
             Stage::Card(shown) => {
                 self.waiting = Some(shown);
                 None
@@ -960,21 +1047,55 @@ fn policy_line(pool: &PoolStatus) -> String {
         }
         AccountSelection::Auto => {
             let order = match pool.strategy {
+                SwitchStrategy::Drain => "uses the one whose quota resets soonest",
                 SwitchStrategy::Ordered => "tries them top to bottom",
                 SwitchStrategy::Paced => "uses the one furthest ahead of its quota",
             };
-            format!(
-                "Auto, {}: {order}, moves below {}% left, or below {}% once the prompt cache is cold.",
-                pool.strategy.as_str(),
-                pool.switch_below,
-                pool.prefer_below
-            )
+            let strategy = pool.strategy.as_str();
+            let prefer_below = pool.prefer_below;
+            match pool.switch_below {
+                0 => format!(
+                    "Auto, {strategy}: {order}, moves when the provider refuses an account, or below {prefer_below}% once the prompt cache is cold. {}",
+                    full_drain_warning(&pool.provider)
+                ),
+                switch_below => format!(
+                    "Auto, {strategy}: {order}, moves below {switch_below}% left, or below {prefer_below}% once the prompt cache is cold."
+                ),
+            }
         }
     };
     match pool.overridden {
         true => format!("{line} {OVERRIDDEN_NOTE}"),
         false => line,
     }
+}
+
+fn full_drain_warning(provider: &str) -> String {
+    match SubscriptionProvider::from_slug(provider) {
+        Some(SubscriptionProvider::Anthropic) => format!("{WARM_SWITCH_WARNING} {OVERAGE_WARNING}"),
+        _ => WARM_SWITCH_WARNING.to_owned(),
+    }
+}
+
+/// `switch_below` then `prefer_below`, apart by spaces, a slash or a comma.
+fn parse_thresholds(text: &str, provider: &str) -> Result<(u8, u8), String> {
+    let numbers: Vec<u8> = text
+        .split(|separator: char| separator.is_whitespace() || matches!(separator, '/' | ','))
+        .filter(|part| !part.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| THRESHOLDS_FORMAT.to_owned())?;
+    let &[switch_below, prefer_below] = numbers.as_slice() else {
+        return Err(THRESHOLDS_FORMAT.to_owned());
+    };
+    SwitchingDef {
+        switch_below,
+        prefer_below,
+        ..SwitchingDef::default()
+    }
+    .validate(provider)
+    .map(|()| (switch_below, prefer_below))
+    .map_err(|error| error.to_string())
 }
 
 fn account_row(
@@ -1227,6 +1348,7 @@ fn list_footer() -> Vec<Hint> {
         Hint::bind(REMOVE_KEY, "remove").tip(TIP_REMOVE),
         Hint::inert(ORDER_KEYS, "order").tip(TIP_ORDER),
         Hint::bind(STRATEGY_KEY, "strategy").tip(TIP_STRATEGY),
+        Hint::bind(THRESHOLDS_KEY, "thresholds").tip(TIP_THRESHOLDS),
         Hint::bind(ORDER_KEY, "across providers").tip(TIP_ACROSS),
         Hint::bind(key::REFRESH, "refresh").tip(TIP_REFRESH),
         Hint::bind(key::ESC, "close").tip(TIP_CLOSE),
@@ -1240,6 +1362,13 @@ fn rename_footer() -> Vec<Hint> {
     ]
 }
 
+fn thresholds_footer() -> Vec<Hint> {
+    vec![
+        Hint::bind(key::ENTER, "save").tip(TIP_SAVE_THRESHOLDS),
+        Hint::bind(key::ESC, "cancel").tip(TIP_KEEP_THRESHOLDS),
+    ]
+}
+
 fn card_footer() -> Vec<Hint> {
     vec![
         Hint::inert("↑↓", "select").tip(TIP_CARD_SELECT),
@@ -1250,6 +1379,7 @@ fn card_footer() -> Vec<Hint> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use caudra_config::providers::AccountsConfigError;
     use caudra_providers::accounts::{AccountAlternative, WindowKind};
     use crossterm::event::{KeyEvent, MouseEventKind};
     use test_case::test_case;
@@ -1268,6 +1398,7 @@ pub(crate) mod tests {
     const ENV_VAR: &str = "ANTHROPIC_API_KEY";
     const NOW_MS: u64 = 1_767_225_600_000;
     const HOUR_MS: u64 = 3_600_000;
+    const DEFAULT_THRESHOLDS: &str = "5 20";
 
     fn account(name: &str, kind: AccountKind, billing: Billing) -> AccountStatus {
         AccountStatus {
@@ -1284,6 +1415,7 @@ pub(crate) mod tests {
             blocked_until: None,
             tier: AccountTier::Healthy,
             left_percent: None,
+            tightest_window: None,
         }
     }
 
@@ -1435,6 +1567,7 @@ pub(crate) mod tests {
 
     #[test_case(list_footer ; "list")]
     #[test_case(rename_footer ; "rename")]
+    #[test_case(thresholds_footer ; "thresholds")]
     #[test_case(card_footer ; "card")]
     fn every_footer_hint_explains_itself(footer: fn() -> Vec<Hint>) {
         for hint in footer() {
@@ -1526,13 +1659,99 @@ pub(crate) mod tests {
 
     #[test_case(AUTO_KEY, AccountsAction::Select { selection: AccountSelection::Auto, retry: false } ; "a_turns_auto_on")]
     #[test_case(ADD_KEY, AccountsAction::SignIn(None) ; "n_adds_an_account")]
-    #[test_case(STRATEGY_KEY, AccountsAction::Strategy(SwitchStrategy::Paced) ; "s_flips_the_strategy")]
     #[test_case(key::REFRESH, AccountsAction::Refresh ; "ctrl_r_refreshes")]
     #[test_case(MOVE_DOWN_KEY, AccountsAction::Move { name: name(PERSONAL), offset: 1 } ; "ctrl_down_moves_later")]
     fn a_key_asks_for_its_change(bind: Bind, expected: AccountsAction) {
         let mut modal = opened(pool());
 
         assert_eq!(press(&mut modal, bind), expected);
+    }
+
+    #[test_case(SwitchStrategy::Drain, SwitchStrategy::Ordered ; "drain_to_ordered")]
+    #[test_case(SwitchStrategy::Ordered, SwitchStrategy::Paced ; "ordered_to_paced")]
+    #[test_case(SwitchStrategy::Paced, SwitchStrategy::Drain ; "paced_back_to_drain")]
+    fn s_cycles_the_strategy(current: SwitchStrategy, next: SwitchStrategy) {
+        let mut shown = pool();
+        shown.providers[0].pool.strategy = current;
+        let mut modal = opened(shown);
+
+        assert_eq!(
+            press(&mut modal, STRATEGY_KEY),
+            AccountsAction::Strategy(next)
+        );
+    }
+
+    fn typed_thresholds(text: &str) -> (AccountsModal, AccountsAction) {
+        let mut modal = opened(pool());
+        press(&mut modal, THRESHOLDS_KEY);
+        for _ in DEFAULT_THRESHOLDS.chars() {
+            modal.handle_key(KeyEvent::from(KeyCode::Backspace));
+        }
+        modal.handle_text(text, false);
+        let action = press(&mut modal, key::ENTER);
+        (modal, action)
+    }
+
+    #[test]
+    fn t_opens_the_thresholds_on_their_current_values() {
+        let mut modal = opened(pool());
+
+        assert_eq!(press(&mut modal, THRESHOLDS_KEY), AccountsAction::Consumed);
+        assert!(modal.text_input_active());
+        assert_eq!(modal.picker.search_text(), DEFAULT_THRESHOLDS);
+        assert!(
+            modal
+                .picker
+                .info_text()
+                .is_some_and(|info| info.contains(OVERAGE_WARNING))
+        );
+    }
+
+    #[test_case("0 1", 0, 1 ; "full_drain")]
+    #[test_case("10/30", 10, 30 ; "slash")]
+    #[test_case(" 2, 15 ", 2, 15 ; "comma")]
+    fn typed_thresholds_are_saved(text: &str, switch_below: u8, prefer_below: u8) {
+        let (modal, action) = typed_thresholds(text);
+
+        assert_eq!(
+            action,
+            AccountsAction::Thresholds {
+                switch_below,
+                prefer_below,
+            }
+        );
+        assert!(!modal.text_input_active());
+    }
+
+    #[test]
+    fn unchanged_thresholds_save_nothing() {
+        let (modal, action) = typed_thresholds(DEFAULT_THRESHOLDS);
+
+        assert_eq!(action, AccountsAction::Consumed);
+        assert!(!modal.text_input_active());
+    }
+
+    #[test_case("abc", THRESHOLDS_FORMAT.to_owned() ; "not_numbers")]
+    #[test_case("5", THRESHOLDS_FORMAT.to_owned() ; "one_number")]
+    #[test_case("300 400", THRESHOLDS_FORMAT.to_owned() ; "too_large")]
+    #[test_case("20 5", AccountsConfigError::Thresholds { provider: PROVIDER.into(), switch_below: 20, prefer_below: 5 }.to_string() ; "crossed")]
+    fn bad_thresholds_are_refused_in_place(text: &str, expected: String) {
+        let (modal, action) = typed_thresholds(text);
+
+        assert_eq!(action, AccountsAction::Consumed);
+        assert!(modal.text_input_active());
+        assert_eq!(modal.picker.error_text(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn escape_keeps_the_thresholds() {
+        let mut modal = opened(pool());
+        press(&mut modal, THRESHOLDS_KEY);
+        modal.handle_text("0", false);
+
+        assert_eq!(press(&mut modal, key::ESC), AccountsAction::Consumed);
+        assert!(!modal.text_input_active());
+        assert_eq!(modal.selected_name(), Some(PERSONAL));
     }
 
     #[test]
@@ -1688,6 +1907,7 @@ pub(crate) mod tests {
 
     #[test_case(None, "One account: every request goes to it. n adds another." ; "a_single_account")]
     #[test_case(Some(SwitchStrategy::Paced), "Auto, paced: uses the one furthest ahead of its quota, moves below 5% left, or below 20% once the prompt cache is cold." ; "paced")]
+    #[test_case(Some(SwitchStrategy::Drain), "Auto, drain: uses the one whose quota resets soonest, moves below 5% left, or below 20% once the prompt cache is cold." ; "drain")]
     fn the_policy_line_says_how_requests_are_routed(
         strategy: Option<SwitchStrategy>,
         expected: &str,
@@ -1701,6 +1921,25 @@ pub(crate) mod tests {
         }
 
         assert_eq!(policy_line(&shown.providers[0].pool), expected);
+    }
+
+    #[test_case(PROVIDER, true ; "claude_warns_of_overage")]
+    #[test_case(OPENAI, false ; "others_warn_of_the_cache")]
+    fn full_drain_warns_in_the_policy_line(provider: &str, overage: bool) {
+        let mut shown = pool();
+        let pool = &mut shown.providers[0].pool;
+        pool.provider = provider.into();
+        pool.switch_below = 0;
+        pool.prefer_below = 1;
+
+        let line = policy_line(pool);
+
+        assert!(
+            line.contains("moves when the provider refuses an account, or below 1%"),
+            "{line}"
+        );
+        assert!(line.contains(WARM_SWITCH_WARNING), "{line}");
+        assert_eq!(line.contains(OVERAGE_WARNING), overage, "{line}");
     }
 
     #[test]

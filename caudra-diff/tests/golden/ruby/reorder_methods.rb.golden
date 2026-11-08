@@ -1,0 +1,24 @@
+=== before
+class Lines
+<~  def blank?(line)
+    line.strip.empty?
+  end
+
+~>  def count(text)
+    text.lines.reject do |line|
+      blank?(line)
+    end.size
+  end
+end
+=== after
+class Lines
+  def count(text)
+    text.lines.reject do |line|
+      blank?(line)
+    end.size
+  end
+<~
+  def blank?(line)
+    line.strip.empty?
+  end
+~>end

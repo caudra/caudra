@@ -1,0 +1,30 @@
+=== before
+def start(service):
+[-    service.reset()
+    service.load_config()
+    service.warm_cache()
+-]    service.run()
+
+
+def restart(service):
+    service.stop()
+[-    service.reset()
+    service.load_config()
+    service.warm_cache()
+-]    service.run()
+=== after
+{+def prepare(service):
+    service.reset()
+    service.load_config()
+    service.warm_cache()
+
+
++}def start(service):
+{+    prepare(service)
++}    service.run()
+
+
+def restart(service):
+    service.stop()
+{+    prepare(service)
++}    service.run()

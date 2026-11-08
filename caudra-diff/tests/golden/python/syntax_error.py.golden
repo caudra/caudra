@@ -1,0 +1,14 @@
+=== before
+def area(width, height):
+    return width * height
+
+
+def label(name):
+    return "[-box-] " + name)
+=== after
+def area(width, height):
+    return width * height{+ * 2+}
+
+
+def label(name):
+    return "{+crate+} " + name)

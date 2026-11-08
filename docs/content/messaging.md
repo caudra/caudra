@@ -3,7 +3,7 @@ title: "Cross-session messaging"
 description: "Let live sessions and scripts on one machine message each other (experimental)."
 ---
 
-The experimental messaging MVP lets live main sessions on the same Unix host exchange text, including sessions in separate terminals or TUI tabs. It supports the TUI and an active one-shot `--print` run, and scripts can send with [`caudra message`](#messages-from-scripts). Subagents, the SDK, ACP, remote Workcell sessions, and managed sandbox sessions are outside this scope.
+The experimental messaging MVP lets live main sessions on the same Unix host exchange text, including sessions in separate terminals or TUI tabs. It supports the TUI, an active one-shot `--print` run, and local [SDK and ACP sessions](/docs/headless/#cross-session-messaging), and scripts can send with [`caudra message`](#messages-from-scripts). Subagents, remote Workcell sessions, and managed sandbox sessions are outside this scope.
 
 An [automation](/docs/automations/#messaging) can take part too. Its `message_received` trigger reacts to the messages its session receives, and with `consume` it takes them from the model. It sends with `reply`, `send`, `publish`, and `broadcast`.
 
@@ -17,7 +17,9 @@ cross_session_messaging = true
 inbound = "auto"
 ```
 
-A project cannot enable the experiment. An inbound setting or saved session cannot enable it either. With the switch off, Caudra creates no messaging endpoint and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
+A project cannot enable the experiment. An inbound setting or saved session cannot enable it either. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
+
+On Linux and macOS, a TUI with this switch or the experimental `serve` switch on lists its sessions on a local socket, so the [web server](/docs/serve/#session-status) can show what each one does. A session on a remote workspace is not listed. A sandboxed session is, since its TUI runs on this machine. A title longer than 256 bytes is listed cut to that length, and a session whose directory path is longer than 4096 bytes is not listed. Any Caudra process of your user on this machine can read that list: each session's id, title, and directory, whether it is working, idle, or waiting on a permission request or a question, and the names of the subagents it runs. The list holds no conversation text. Only your user may enter the socket's directory, and each side checks that the process on the other end runs as your user before it reads or sends anything. A TUI holds a lock on what it leaves in that directory while it runs, and a TUI that starts removes what a TUI killed or crashed left there, once no TUI holds it and nothing listens on its socket. A TUI that does not answer within 2 seconds, such as one suspended with Ctrl-Z, is left out of the list until it answers again. TUIs with the switch off do not use up the room messaging has for finding the others, while discovery can read every TUI running, up to 128 of them. One that answers the list with an error, or runs another version of Caudra, can still use it up. The list shows at most 128 sessions, and of one TUI's sessions only as many as fit its 64 KiB reply, always chosen in the same order. With the switch off, a TUI refuses every message sent to that socket.
 
 ## Find peers and review messages
 
@@ -151,7 +153,7 @@ stateDiagram-v2
 
 ### How a member works on an item
 
-A live TUI member looks for work while it idles and holds one item at a time across all its groups. It takes only an item whose message its [inbound policy](/docs/permissions/#cross-session-messages) would deliver automatically, so under `auto` it leaves script publications to members with `accept`. A member never takes an item from its own publication, and a ReadOnly session takes none because its agent cannot report an outcome. The item starts a turn of its own as a work assignment that names the group, the work item, and the attempt. A `--print` run never takes work.
+A live member looks for work while it idles and holds one item at a time across all its groups. Members are TUI sessions, and [SDK and ACP sessions](/docs/headless/#cross-session-messaging) opened with saved memberships. A member takes only an item whose message its [inbound policy](/docs/permissions/#cross-session-messages) would deliver automatically, so under `auto` it leaves script publications to members with `accept`. A member never takes an item from its own publication, and a ReadOnly session takes none because its agent cannot report an outcome. The item starts a turn of its own as a work assignment that names the group, the work item, and the attempt. A `--print` run never takes work.
 
 The member holds a 120-second lease on the item and renews it every 20 seconds while its turn runs, including waits for the model, a tool, or your permission review. The agent reports the outcome with the `work_assignment` tool:
 

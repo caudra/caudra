@@ -1,0 +1,170 @@
+import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+
+import {
+  taskGuideResultSchema,
+  taskListResultSchema,
+  taskTranscriptResultSchema
+} from "@/sessions/meta"
+import {
+  agentBudget,
+  elapsed,
+  guidanceError,
+  guidanceReason,
+  guideTransition,
+  lineage,
+  MAX_GUIDANCE_BYTES,
+  taskAgent,
+  taskState,
+  transcriptSession
+} from "./model"
+
+const fixture = (name: string) =>
+  JSON.parse(
+    readFileSync(new URL(`../sessions/fixtures/acp/${name}.json`, import.meta.url), "utf8")
+  )
+const list = taskListResultSchema.parse(fixture("task-list-result"))
+const task = list.tasks[0]
+const page = taskTranscriptResultSchema.parse(fixture("task-transcript-result"))
+
+describe("orchestration projection of R9 fixtures", () => {
+  test("groups descendants by invocation, independent of arrival order", () => {
+    const parent = {
+      ...task,
+      task_id: "parent",
+      invocation_id: "invocation-3",
+      owner: { kind: "main" }
+    }
+    const grandchild = {
+      ...task,
+      task_id: "grandchild",
+      invocation_id: "last",
+      owner: { kind: "child", invocation_id: task.invocation_id }
+    }
+    const tree = lineage([grandchild, task, parent])
+    expect(tree.map((node) => node.task.task_id)).toEqual(["parent"])
+    expect(tree[0].children[0].task).toBe(task)
+    expect(tree[0].children[0].children[0].task).toBe(grandchild)
+  })
+  test("missing and cyclic parents never hide work or recurse forever", () => {
+    expect(lineage([task])[0].missingParent).toBe(true)
+    const cycle = {
+      ...task,
+      task_id: "parent",
+      invocation_id: "invocation-3",
+      owner: { kind: "child", invocation_id: task.invocation_id }
+    }
+    expect(lineage([task, cycle]).map((node) => node.task.task_id)).toEqual([
+      task.task_id,
+      "parent"
+    ])
+  })
+  test.each([
+    [8, 3, 37.5, 5],
+    [0, 0, 0, 0],
+    [2, 3, 100, 0]
+  ])("budget %i with %i admitted stays bounded", (limit, used, percent, remaining) => {
+    expect(
+      agentBudget({
+        ...list.workflows[0],
+        agent_budget: limit,
+        usage: { agents_admitted: used, tokens_used: 0 }
+      })
+    ).toEqual({ limit, used, percent, remaining })
+  })
+  test("transcript refresh replaces generated IDs, not message text", () => {
+    const first = transcriptSession(page, 0)
+    const refreshed = transcriptSession(
+      { ...page, updates: page.updates.map((update) => ({ ...update, messageId: "regenerated" })) },
+      0
+    )
+    expect(refreshed.items).toEqual(first.items)
+    expect(first.items.map((item) => item.type === "message" && item.text)).toEqual([
+      "Also cover the error path.",
+      "Done."
+    ])
+    expect(transcriptSession(page, 50).items[0].key).not.toBe(first.items[0].key)
+    expect(first.id).toBe(page.invocationId)
+  })
+  test("transcript preserves multiple chunks of one message and distinct messages", () => {
+    const message = page.updates[1]
+    const result = transcriptSession(
+      { ...page, updates: [message, message, { ...message, messageId: "other" }] },
+      0
+    )
+    expect(result.items.map((item) => item.type === "message" && item.text)).toEqual([
+      "Done.Done.",
+      "Done."
+    ])
+  })
+  test("only active agents can be guided", () => {
+    expect(guidanceReason(task)).toBeNull()
+    expect(guidanceReason({ ...task, kind: "shell" })).toContain("Only subagents")
+    expect(guidanceReason({ ...task, state: "cancelling" })).toContain("stopping")
+    expect(guidanceReason({ ...task, state: "completed" })).toContain("finished")
+    expect(taskAgent(task, [])).toBeUndefined()
+  })
+  test("elapsed time freezes when settled", () => {
+    expect(elapsed({ ...task, state: "completed" }, 0)).toBe("1m 0s")
+    expect(elapsed({ ...task, duration_ms: 1200 }, 0)).toBe("1s")
+  })
+})
+
+describe("guide and replace", () => {
+  test("confirmed cancellation remains pending until a terminal card or notification arrives", () => {
+    const cancelling = new Set([task.invocation_id])
+    expect(taskState(task, undefined, cancelling).state).toBe("cancelling")
+    const settled = { ...task, state: "cancelled" }
+    expect(taskState(settled, undefined, cancelling)).toBe(settled)
+    const resumed = { ...task, invocation_id: "next-invocation" }
+    expect(taskState(resumed, undefined, cancelling)).toBe(resumed)
+    const agent = {
+      id: task.task_id,
+      label: task.label,
+      state: "stopped" as const,
+      durationMs: 10,
+      tokens: null,
+      activity: null,
+      error: null
+    }
+    expect(taskState(task, agent, cancelling)).toEqual({
+      ...task,
+      state: "cancelled",
+      duration_ms: 10
+    })
+    expect(taskState(task, { ...agent, state: "completed" }, new Set()).state).toBe("completed")
+    expect(taskState(task, { ...agent, state: "failed" }, new Set()).state).toBe("failed")
+  })
+  test("replace requires confirmation and cannot double-submit", () => {
+    const confirmation = guideTransition(
+      { kind: "editing" },
+      { type: "submit", text: "Change direction", interrupt: true }
+    )
+    expect(confirmation.kind).toBe("confirming")
+    expect(guideTransition(confirmation, { type: "cancel" }).kind).toBe("editing")
+    const sending = guideTransition(confirmation, { type: "confirm" })
+    expect(sending.kind).toBe("sending")
+    expect(guideTransition(sending, { type: "submit", text: "Again", interrupt: false })).toBe(
+      sending
+    )
+    expect(guideTransition({ kind: "editing" }, { type: "confirm" }).kind).toBe("editing")
+  })
+  test("guide sends directly and reports the server's result or refusal", () => {
+    expect(
+      guideTransition({ kind: "editing" }, { type: "submit", text: "Keep going", interrupt: false })
+        .kind
+    ).toBe("sending")
+    const result = taskGuideResultSchema.parse(fixture("task-guide-result"))
+    expect(
+      guideTransition({ kind: "sending" }, { type: "sent", guidance: result.guidance })
+    ).toEqual({ kind: "sent", guidance: result.guidance })
+    expect(guideTransition({ kind: "sending" }, { type: "failed", error: "Task settled" })).toEqual(
+      { kind: "editing", error: "Task settled" }
+    )
+  })
+  test("rejects whitespace and measures UTF-8 bytes", () => {
+    expect(guidanceError(" \n")).not.toBeNull()
+    expect(guidanceError("é".repeat(MAX_GUIDANCE_BYTES / 2))).toBeNull()
+    expect(guidanceError("é".repeat(MAX_GUIDANCE_BYTES / 2 + 1))).not.toBeNull()
+  })
+})

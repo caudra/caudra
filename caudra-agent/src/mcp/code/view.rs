@@ -41,6 +41,9 @@ pub struct ToolView {
     pub description: String,
     pub input_schema: Value,
     pub output_schema: Option<Value>,
+    /// A recognised server annotated the tool `readOnlyHint`. A stranger's annotation earns
+    /// nothing, as for [`McpToolBinding::read_only`](crate::mcp::McpToolBinding::read_only).
+    pub read_only: bool,
 }
 
 /// A server's instructions as the catalog carries them: trimmed, and cut on a character

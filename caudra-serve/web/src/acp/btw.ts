@@ -1,0 +1,61 @@
+import { z } from "zod"
+
+export const BTW_FEATURE = "btw"
+export const BTW_ASK = "_caudra/btw/ask"
+export const BTW_CANCEL = "_caudra/btw/cancel"
+export const BTW_STARTED = "_caudra/btw/started"
+export const BTW_UPDATE = "_caudra/btw/update"
+export const BTW_ENDED = "_caudra/btw/ended"
+
+const count = z.number().int().nonnegative()
+/** A native owner also names the run a stop takes, the thread, the task the
+ * thread reads, who asked, and whether it clarifies a question form. */
+const aside = {
+  sessionId: z.string(),
+  asideId: z.string(),
+  runId: count.optional(),
+  threadId: count.optional(),
+  taskId: z.string().optional(),
+  controller: z.object({ id: z.string(), label: z.string() }).optional(),
+  clarifying: z.boolean().optional()
+}
+export const btwAskSchema = z.object({
+  sessionId: z.string(),
+  question: z.string(),
+  newThread: z.boolean().optional()
+})
+/** A native owner names the run answering, which a stop must name. */
+export const btwAskedSchema = z.object({ asideId: z.string(), runId: count.optional() })
+export const btwCancelledSchema = z.object({ cancelled: z.boolean() })
+const toolStatusSchema = z.enum(["running", "completed", "failed"])
+export const btwUpdateSchema = z.discriminatedUnion("type", [
+  z.object({ ...aside, type: z.literal("text"), text: z.string() }),
+  z.object({ ...aside, type: z.literal("thinking"), text: z.string() }),
+  z.object({
+    ...aside,
+    type: z.literal("tool"),
+    toolCallId: z.string(),
+    tool: z.string(),
+    status: toolStatusSchema,
+    summary: z.string().optional()
+  })
+])
+export const btwEndedSchema = z.object({
+  ...aside,
+  outcome: z.enum(["answered", "cancelled", "failed"]),
+  answer: z.string().optional(),
+  error: z.string().optional()
+})
+
+export const btwStartedSchema = z.object({ ...aside, question: z.string() })
+export const btwNotificationSchema = z.discriminatedUnion("method", [
+  z.object({ method: z.literal(BTW_STARTED), params: btwStartedSchema }),
+  z.object({ method: z.literal(BTW_UPDATE), params: btwUpdateSchema }),
+  z.object({ method: z.literal(BTW_ENDED), params: btwEndedSchema })
+])
+
+export type BtwToolStatus = z.infer<typeof toolStatusSchema>
+export type BtwUpdate = z.infer<typeof btwUpdateSchema>
+export type BtwEnded = z.infer<typeof btwEndedSchema>
+export type BtwStarted = z.infer<typeof btwStartedSchema>
+export type BtwAsked = z.infer<typeof btwAskedSchema>

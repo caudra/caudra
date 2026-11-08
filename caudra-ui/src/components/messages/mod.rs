@@ -12,10 +12,11 @@ use self::thinking::ThinkingWindow;
 use layout::{SegmentChrome, SegmentKind};
 
 use super::tool_display::{
-    AUTOPILOT_BODY_INDENT, DECISION_PREFIX, RenderCtx, ScrollTail, ToolLines, append_annotation,
-    assistant_style, autopilot_style, build_instructions_lines, build_tool_lines, clock_ticks,
-    done_style, draws_live_script, error_style, keeps_clock, names_tool, notice_style, shell_job,
-    thinking_style, truncate_to_header, user_style,
+    AUTOPILOT_BODY_INDENT, DECISION_PREFIX, RenderCtx, ScrollTail, THINKING_SIGIL, ToolLines,
+    append_annotation, assistant_style, autopilot_style, build_instructions_lines,
+    build_tool_lines, clock_ticks, done_style, draws_live_script, error_style, keeps_clock,
+    names_tool, notice_style, returned_result, shell_job, thinking_style, truncate_to_header,
+    user_style,
 };
 use super::{
     DisplayMessage, DisplayRole, DisplaySource, GoalTone, ToolProgress, ToolRole, ToolStatus,
@@ -25,7 +26,7 @@ use super::{
     code_view::{
         self, BatchLiveMap, BatchProgressMap, BatchStartedMap, BatchViewMap, BatchViews,
         CardPolicy, Disclosure, InnerTarget, RenderLimits, RowTarget, ScrollSpan, ScrollWindow,
-        SubagentModels,
+        SubagentModel, SubagentModels,
     },
     command_text, memory_card, peer_card, review, task_card, workflow_card,
     workflow_card::CardHit,
@@ -37,6 +38,7 @@ use crate::components::input::image_chip_label;
 use crate::components::keybindings::key;
 use crate::components::producer::Producer;
 use crate::components::prompt_progress::{self, PromptProgress, PromptRate};
+use crate::diff_worker::SyntaxDiffs;
 use crate::highlight;
 use crate::inline_image::{self, ImageRef, ImageSpan};
 use crate::markdown::{
@@ -771,6 +773,13 @@ enum CardState {
     Full,
 }
 
+/// Whether a rebuilt card queues the syntax diffs it drew without.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffRequests {
+    Queue,
+    Skip,
+}
+
 /// What one batch child's window is filed under. A child has no tool id of
 /// its own, so it borrows its parent's and adds the roster index, the way an
 /// instruction segment borrows its parent's with a suffix.
@@ -1012,6 +1021,7 @@ pub struct MessagesPanel {
     cache: SegmentCache,
     last_total_lines: u32,
     hl_worker: RenderWorker,
+    syntax_diffs: SyntaxDiffs,
     theme_generation: u64,
     /// The picture store's generation this transcript last drew against.
     image_generation: u64,
@@ -1190,6 +1200,7 @@ impl MessagesPanel {
             cache: SegmentCache::new(),
             last_total_lines: 0,
             hl_worker: RenderWorker::new(),
+            syntax_diffs: SyntaxDiffs::new(),
             theme_generation: theme::generation(),
             image_generation: inline_image::generation(),
             highlight_segment: None,
@@ -1363,12 +1374,22 @@ impl MessagesPanel {
     /// blocks were kept has only text, and keeps resting at the budget.
     ///
     /// A card with a picture rests open too, since the picture is what the
-    /// call was for.
+    /// call was for, and so does a returned result, whose tree is all the
+    /// call said.
     fn rests_whole(&self, msg_index: usize) -> bool {
+        let msg = &self.messages[msg_index];
         matches!(
-            self.messages[msg_index].tool_output.as_deref(),
-            Some(ToolOutput::Mcp(_) | ToolOutput::Image { .. } | ToolOutput::SavedImage { .. })
-        )
+            msg.tool_output.as_deref(),
+            Some(
+                ToolOutput::Mcp(_)
+                    | ToolOutput::Image { .. }
+                    | ToolOutput::SavedImage { .. }
+                    | ToolOutput::HtmlRender { .. }
+            )
+        ) || msg
+            .role
+            .tool_name()
+            .is_some_and(|tool| returned_result(tool, msg.tool_raw_input.as_deref()).is_some())
     }
 
     /// Resolved from the message rather than tracked alongside it, so a
@@ -3138,7 +3159,11 @@ impl MessagesPanel {
         self.token_scale
     }
 
-    pub fn set_tool_model(&mut self, tool_id: &str, model: &str) {
+    pub fn set_tool_model(&mut self, tool_id: &str, model: &str, thinking: Option<&str>) {
+        let model = SubagentModel {
+            model: model.to_owned(),
+            thinking: thinking.map(str::to_owned),
+        };
         if self.tool_card(tool_id).is_none()
             && let Some((batch_id, index)) = batch_child_id(tool_id)
             && self.tool_card(batch_id).is_some()
@@ -3148,19 +3173,12 @@ impl MessagesPanel {
                 .children
                 .entry(batch_id.to_owned())
                 .or_default();
-            if children.get(&index).is_none_or(|known| known != model) {
-                Arc::make_mut(children).insert(index, model.to_owned());
+            if children.get(&index) != Some(&model) {
+                Arc::make_mut(children).insert(index, model);
                 self.mark_card_dirty(batch_id);
             }
-        } else if self
-            .subagent_models
-            .cards
-            .get(tool_id)
-            .is_none_or(|known| known != model)
-        {
-            self.subagent_models
-                .cards
-                .insert(tool_id.to_owned(), model.to_owned());
+        } else if self.subagent_models.cards.get(tool_id) != Some(&model) {
+            self.subagent_models.cards.insert(tool_id.to_owned(), model);
             self.mark_card_dirty(tool_id);
         }
     }
@@ -3169,7 +3187,7 @@ impl MessagesPanel {
         batch_child_id(tool_id)
             .and_then(|(batch_id, index)| self.subagent_models.children.get(batch_id)?.get(&index))
             .or_else(|| self.subagent_models.cards.get(tool_id))
-            .map(String::as_str)
+            .map(|model| model.model.as_str())
     }
 
     pub fn set_tool_progress(&mut self, tool_id: &str, report: SubagentProgress) {
@@ -4665,7 +4683,10 @@ impl MessagesPanel {
     /// run inside [`Self::view`], which is why a running tool had to claim it
     /// was animating: it was the only way to keep them fed.
     pub fn tick(&mut self) -> Dirty {
-        self.drain_highlights() | self.poll_live_bufs() | self.refresh_images()
+        self.drain_syntax_diffs()
+            | self.drain_highlights()
+            | self.poll_live_bufs()
+            | self.refresh_images()
     }
 
     /// Redraws the segments holding a picture once anything they could show
@@ -4704,6 +4725,7 @@ impl MessagesPanel {
             Cadence::when(smooth, Cadence::SMOOTH),
             Cadence::when(self.show_idle_splash(), self.idle_splash.cadence()),
             Cadence::when(inline_image::is_pending(), Cadence::PENDING),
+            Cadence::when(self.syntax_diffs.is_pending(), Cadence::PENDING),
         ])
     }
 
@@ -6194,9 +6216,25 @@ impl MessagesPanel {
         self.rebuild_tool_lines(tool_id);
     }
 
+    /// Rebuilds the cards drawn before their change's syntax diff landed.
+    /// Such a rebuild queues no diff of its own: a card showing more changes
+    /// than the cache holds would otherwise evict one diff with the next and
+    /// queue the first again, for as long as the panel lives.
+    fn drain_syntax_diffs(&mut self) -> Dirty {
+        let cards = self.syntax_diffs.landed();
+        for tool_id in &cards {
+            self.redraw_tool_lines(tool_id, DiffRequests::Skip);
+        }
+        Dirty::from(!cards.is_empty())
+    }
+
     /// Leaves hover alone, so the clock-driven refresh cannot cancel the
     /// reader's pointer every frame.
     fn rebuild_tool_lines(&mut self, tool_id: &str) {
+        self.redraw_tool_lines(tool_id, DiffRequests::Queue);
+    }
+
+    fn redraw_tool_lines(&mut self, tool_id: &str, diffs: DiffRequests) {
         let Some((msg_idx, t)) = self.tool_card(tool_id) else {
             return;
         };
@@ -6209,6 +6247,9 @@ impl MessagesPanel {
         // Before the build: the syntax set may finish loading while it runs.
         let ready = highlight::is_ready();
         let tl = self.build_anchored_tool_lines(tool_id, msg_idx, msg_idx, status, exp);
+        if diffs == DiffRequests::Queue {
+            self.syntax_diffs.request(tool_id, &tl.highlight);
+        }
         let msg = &self.messages[msg_idx];
 
         let instructions = msg
@@ -6288,6 +6329,7 @@ impl MessagesPanel {
                         !ready,
                     )
                 };
+                self.syntax_diffs.request(&id, &tl.highlight);
                 let drawn = tl.lines.len();
                 let mut seg = Segment::with_tool(id.clone(), SegmentKind::ToolBlock, Some(i));
                 seg.search_text = tl.search_text.clone();
@@ -6818,14 +6860,11 @@ fn thought_line(title: Option<&str>, duration: Option<Duration>, done: bool) -> 
     } else {
         theme.todo_in_progress
     };
-    let mut spans = Vec::new();
-    if !done && let Some(duration) = duration {
-        spans.push(Span::styled(
-            spinner_str(duration.as_millis()),
-            theme.spinner,
-        ));
-    }
-    spans.push(Span::styled(label, header_style));
+    let lead = match duration {
+        Some(duration) if !done => Span::styled(spinner_str(duration.as_millis()), theme.spinner),
+        _ => Span::styled(format!("{THINKING_SIGIL} "), header_style),
+    };
+    let mut spans = vec![lead, Span::styled(label, header_style)];
     if let Some(title) = title {
         spans.push(Span::styled(format!(": {title}"), header_style));
     }

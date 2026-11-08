@@ -8,11 +8,12 @@
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::iter;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -20,24 +21,45 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) mod config_reload;
+mod control;
 mod fork_tab;
+mod linked;
 mod peers;
+mod root_mcp;
+mod worktree_removal;
 
-use config_reload::ConfigReload;
 pub use config_reload::SettingsReloader;
+use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
+pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
+use linked::{LinkedFork, TabLink, TabRequest};
+use root_mcp::{RootMcp, RootMcps};
+use worktree_removal::{
+    LocalRemoval, Progress as RemovalProgress, REMOVAL_UNDER_WAY, refuse_open_elsewhere, works_in,
+};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use caudra_agent::peers::PeerHost;
+use caudra_acp::{
+    AcpRuntime, AcpRuntimeResolver, NativeAttachment, Open, SharedMcp, SharedMcpStart,
+    TabAutomations, TabMcp, TabParams, TabWorkspace,
+};
+use caudra_agent::agent::change_recording::RecorderSlot;
+use caudra_agent::automation::catalog::Frontend;
+use caudra_agent::headless::{Duty, RemoteEnvironment, TabRuntime};
+use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
+use caudra_agent::session::changes::{ChangeStores, SessionChanges};
+use caudra_agent::session::persist::SessionWriter;
+use caudra_agent::session::work::PlanEntry;
+use caudra_agent::tools::PathLocks;
+use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
-use peers::PeerRegistration;
+use peers::{PeerRegistration, Release, Vacating};
 
 use crate::sandbox::{
     LiveOperation, NETWORK_RECOVERY, NetworkGate, SandboxAttachment, SandboxConnector,
     SandboxControl, SandboxReadiness,
 };
-use caudra_agent::automation::frontend::wake_origin;
 use caudra_agent::autopilot::autopilot_caveats;
 use caudra_agent::background::BackgroundTransition;
 use caudra_agent::code::runner as code_runner;
@@ -48,6 +70,13 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
+use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
+use caudra_agent::session::control::{
+    BEING_REMOVED, ControlError, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
+    QueueRequest, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
+    Transition, WorkspaceRebindTarget,
+};
+use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::workflow::WorkflowTransition;
@@ -57,17 +86,18 @@ use caudra_agent::worktree::{
     plan_close,
 };
 use caudra_agent::{
-    AgentConfig, AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, McpCommand,
-    McpConfigErrors, McpHandle, SettingsChange, mcp,
+    AgentConfig, AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, McpCommand, McpHandle,
+    McpSnapshotReader, SettingsChange,
 };
 use caudra_automation::request::ProfileArming;
 use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
 use caudra_config::decision_features_file::set_decision_feature_mode;
+use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::sandbox::SandboxName;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureMode, ModelPolicy, SnapshotsConfig,
-    UiConfig, fail_closed_permissions,
+    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, FeatureMode, ModelPolicy,
+    PermissionsConfig, SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
@@ -79,48 +109,50 @@ use caudra_providers::accounts::{Reroute, save_login};
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::openai_auth;
 use caudra_providers::provider::{Provider, fetch_all_models, from_model, unconfigured};
-use caudra_providers::{AgentError, HistoryItem, Message, Model, UserFailure};
+use caudra_providers::{AgentError, Message, Model, UserFailure};
 use caudra_storage::StateDir;
 use caudra_storage::StorageError;
 use caudra_storage::accounts::AccountName;
-use caudra_storage::changelog;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::{CaudraId, CaudraIdParseError, SessionRef};
+use caudra_storage::id::{CaudraId, CaudraIdParseError};
 use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
-    SessionDatabase, SessionError, SessionLease, SessionLocation, SessionRelocation, StoredImage,
-    StoredMode, TitleSource, normalize_title,
+    SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation,
+    SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
 };
 use caudra_storage::state::WorkspaceTabs;
 use caudra_storage::workflow::WorkflowRunStatus;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::worktrees;
 use caudra_workbench::WorkbenchAction;
-use caudra_workcell::{ShellEnvironmentTarget, WebsearchControl};
-use caudra_workspace::WorkspaceControlCommand;
+use caudra_workcell::{ShellEnvironmentTarget, WebsearchControl, automation_http_client};
+use caudra_workspace::{WorkspaceControlCommand, WorkspaceSession};
 use crossterm::event::KeyEventKind;
 use crossterm::event::{
     Event, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
+use futures_lite::future::{self, Boxed};
 use jiff::Timestamp;
 use ratatui::CompletedFrame;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::agent::{AgentCommand, AgentHandles, ModelSlot, shared_queue::QueueItem};
-use crate::app::background_delivery::{DeliveryFailure, DeliveryReply};
+use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
+use crate::app::background_delivery::DeliveryReply;
 use crate::app::decisions::feature_saved;
-use crate::app::file_revert::{self, RecorderSlot};
 use crate::app::permission_editor::{ConversationPermissions, attach_session_permissions};
+use crate::app::prefs::{self, Prefs};
 use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
 };
+use crate::app::step::{Landed, Restore};
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
-    App, Msg, Notification, QueuedMessage, SubmitOutcome, session_has_content, turn_response,
+    App, ClientStateSink, Msg, Notification, PreparedSessionReset, QueuedMessage,
+    session_has_content, turn_response,
 };
 use crate::appearance::{self, AutoSwitch, Observation};
 use crate::color_compat;
@@ -136,17 +168,17 @@ use crate::config_problems::ConfigProblems;
 use crate::inline_image;
 use crate::input::InputReader;
 use crate::loading_screen::{LoadPhase, LoadProgress, LoadingScreen};
+use crate::off_loop::{Releases, let_go_off_loop};
 use crate::repaint::{Dirty, FrameLimiter, IDLE_POLL};
 use crate::theme;
-use crate::update::{self, UpdateFlow, UpdateNotice};
+use crate::update::{UpdateFlow, UpdateNotice};
 use crate::{
-    AppSession, ChangeServiceFactory, PatternSuggestionLoader, PermissionAuthorityFactory,
-    SessionRelocationHandoff, SessionTab,
+    AppSession, PatternSuggestionLoader, PermissionAuthorityFactory, SessionRelocationHandoff,
+    SessionTab,
 };
 use crate::{load_app_session, open_app_session_with_cursor_reporting};
 
 use crate::pane_signals::PaneSignals;
-use crate::storage_writer::StorageWriter;
 use crate::terminal;
 use caudra_terminal_host::orca::HostRequest;
 use caudra_terminal_host::reporter::ReporterHandle;
@@ -160,12 +192,6 @@ const DELIVERY_SITE_REPLY: &str = "delivery_reply";
 const DELIVERY_SITE_CHECKPOINT: &str = "checkpoint";
 const DELIVERY_SITE_QUEUE_DRAINED: &str = "queue_drained";
 const DELIVERY_SITE_TERMINAL: &str = "terminal_event";
-const DELIVERY_SITE_MAILBOX: &str = "mailbox_persist";
-const DELIVERY_SITE_WORKFLOW_CLAIM: &str = "workflow_claim";
-const DELIVERY_SITE_BACKGROUND_CLAIM: &str = "background_claim";
-const DELIVERY_SITE_MAILBOX_RUN: &str = "mailbox_run";
-const DELIVERY_SITE_PEER_RUN: &str = "peer_run";
-const WAKE_RUN_NOT_STARTED: &str = "the woken run could not start";
 const NO_GLOBAL_CONFIG: &str = "No global config directory to save the decision feature in";
 /// Messages from other sessions wait for the user to let them in.
 const PEER_MESSAGES_BLOCKER: &str = "Peer messages await approval";
@@ -178,6 +204,7 @@ const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// write waits up to five for it, and the writer runs its writes one after
 /// another. A move that gave up sooner would fail under ordinary contention.
 const RELOCATION_STORAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITER_STILL_SHARED: &str = "storage writer still has active owners";
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const DELETE_BUSY_ERR: &str = "wait for the session to become idle before deleting it";
 const MODEL_POLICY_ERR: &str = "Model is not allowed by policy";
@@ -332,7 +359,19 @@ pub(crate) struct ShutdownReport {
     pub sandbox_control: Option<SandboxControl>,
 }
 
+/// Hears the models each discovery listing finds.
+pub type ModelsListed = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
+/// Opens a tab's session on the process's embedded host.
+pub type TabOpener =
+    Arc<dyn Fn(Open, TabParams) -> Boxed<Result<NativeAttachment, String>> + Send + Sync>;
+
 pub struct EventLoopParams {
+    pub linked: Option<LinkedTabs>,
+    pub opener: TabOpener,
+    /// The process's embedded host, which lists what this loop's discovery
+    /// finds rather than running its own.
+    pub models_listed: ModelsListed,
     pub peer_host: Option<Arc<PeerHost>>,
     pub model: Model,
     pub needs_login: bool,
@@ -355,8 +394,9 @@ pub struct EventLoopParams {
     pub autopilot: AutopilotConfig,
     pub ui_config: UiConfig,
     pub snapshots: SnapshotsConfig,
+    pub models: ModelsConfig,
     /// Opens the change records of a local session's directory.
-    pub change_factory: Option<ChangeServiceFactory>,
+    pub change_stores: ChangeStores,
     pub allow_workspace_recovery: bool,
     pub input_history_size: usize,
     pub max_log_files: u32,
@@ -396,6 +436,8 @@ pub struct EventLoopParams {
     /// says.
     pub host_workspaces: Option<Arc<dyn Workspaces>>,
     pub workspace_session: Option<caudra_workspace::WorkspaceSession>,
+    /// The platform inside the remote Workcell a workspace session runs on.
+    pub remote_platform: Option<String>,
     /// The local Workcell's web search, which `[websearch]` edits apply to. `None` when the
     /// web tools run on a remote Workcell, which keeps its own environment.
     pub websearch: Option<WebsearchControl>,
@@ -656,10 +698,16 @@ fn parse_session_id(id: &str) -> Result<CaudraId, String> {
 }
 
 struct SessionRuntime {
+    link: TabLink,
     peer: Option<PeerRegistration>,
-    app: App,
+    /// What other processes of this user are told the session does.
+    presence: Option<PeerPresence>,
+    /// Boxed so opening a tab moves a pointer, not about 100 KiB: inline, the
+    /// copies on the way here overflowed a 1 MiB (Windows) main thread.
+    app: Box<App>,
     lease: Arc<SessionLease>,
     handles: AgentHandles,
+    handling_control: bool,
     shell_tx: flume::Sender<ShellEvent>,
     shell_rx: flume::Receiver<ShellEvent>,
     last_status: SessionStatus,
@@ -671,11 +719,147 @@ struct SessionRuntime {
     /// The last selection handed over for adoption, so one that fails to
     /// apply is not asked for again every tick.
     requested_adoption: Option<(AgentMode, String)>,
+    vacating: Option<Vacating>,
+    /// The MCP servers of the directory the tab works in.
+    mcp: Arc<RootMcp>,
 }
 
 impl SessionRuntime {
+    /// Flags the tab while it falls behind its session's events, and reloads it once the
+    /// session cut them at the tab's ceiling. A run that ended or started in the events the
+    /// tab never read ends or starts here as though the tab had read it.
+    fn follow_events(&mut self) -> Option<Vec<Action>> {
+        self.app.lagging_events = self.handles.agent_rx.lagging();
+        if !self.handles.agent_rx.resynced() {
+            return None;
+        }
+        let read = self.handles.agent_rx.read();
+        let snapshot = self.handles.resubscribe().clone();
+        let missed_boundary = snapshot
+            .run_boundary
+            .as_ref()
+            .filter(|boundary| boundary.sequence > read);
+        warn!(
+            session_id = %self.id(),
+            read,
+            sequence = snapshot.sequence,
+            missed_boundary = missed_boundary.is_some(),
+            "tab fell behind its session's events past the ceiling, reloading it"
+        );
+        let mut actions = missed_boundary
+            .and_then(|boundary| self.handle_agent(Box::new(Envelope::clone(&boundary.envelope))))
+            .unwrap_or_default();
+        actions.extend(self.app.reload_after_cut(&snapshot));
+        Some(actions)
+    }
+
+    fn handle_agent(&mut self, mut envelope: Box<Envelope>) -> Option<Vec<Action>> {
+        self.app.follow_runs(&mut envelope);
+        let current = is_current_top_level(self.app.run_id, &envelope);
+        if envelope.run_id >= self.app.agent_first_run_id
+            && envelope.subagent.is_none()
+            && envelope.task.is_none()
+            && envelope.workflow.is_none()
+        {
+            self.app.produced_in(&envelope.event);
+        }
+        let terminal = current
+            && matches!(
+                &envelope.event,
+                AgentEvent::Done { .. } | AgentEvent::Error { .. }
+            );
+        match &envelope.event {
+            AgentEvent::QueueDrained => {
+                if current {
+                    self.notifications.on_drain();
+                    let final_save = self.delivery_idle();
+                    self.app.persist_or_retry_background_delivery(
+                        final_save,
+                        DELIVERY_SITE_QUEUE_DRAINED,
+                        Instant::now(),
+                    );
+                }
+                return None;
+            }
+            AgentEvent::QueueItemConsumed { .. } | AgentEvent::QueueBatchConsumed { .. }
+                if current =>
+            {
+                self.notifications.on_queue_item_consumed();
+                if self.app.exit_on_done {
+                    self.app.clear_exit_request();
+                }
+            }
+            AgentEvent::TurnComplete(turn) if current => {
+                self.notifications.on_turn_complete(&turn.message);
+            }
+            event if current => self.notifications.on_done(event),
+            _ => {}
+        }
+        let actions = self.app.update(Msg::Agent(envelope));
+        if terminal {
+            let final_save = self.delivery_idle();
+            self.app.persist_or_retry_background_delivery(
+                final_save,
+                DELIVERY_SITE_TERMINAL,
+                Instant::now(),
+            );
+        }
+        Some(actions)
+    }
+
     fn id(&self) -> CaudraId {
         self.app.state.session.id
+    }
+
+    fn stepping(&self) -> bool {
+        self.app.stepping()
+    }
+
+    /// Runs the agent of the fresh session the app reset to, under `lease`,
+    /// letting go of the departing session's off the loop, since the
+    /// retiring agent may have let go of its share already.
+    fn start_new_session(&mut self, lease: Arc<SessionLease>, ctx: &SpawnCtx) {
+        let departing = mem::replace(&mut self.lease, lease);
+        if let Err(error) = self.open_session(ctx) {
+            self.app.flash(error);
+        }
+        ctx.releases.let_go(departing);
+    }
+
+    /// Puts another session in this tab, in the order a session retires:
+    /// `prepare` does everything that could refuse the next one, so a
+    /// refusal leaves this session running, then its automations and
+    /// workflows stop, then `commit` saves it through the shared writer and
+    /// installs the next, whose own runtime the result opens. A session that
+    /// stays after all starts them again at a boundary of its own.
+    fn replace_session<Prepared, T>(
+        &mut self,
+        ctx: &SpawnCtx,
+        prepare: impl FnOnce(&App) -> Result<Prepared, String>,
+        commit: impl FnOnce(&mut App, Prepared) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let prepared = prepare(&self.app)?;
+        self.close_peer();
+        self.handles.quiesce();
+        self.take_published();
+        commit(&mut self.app, prepared).inspect_err(|_| {
+            let history = self.handles.history.load().messages.to_vec();
+            let rewrite_generation = self.app.state.session.meta.rewrite_generation;
+            if let Err(error) = self.restore(history, rewrite_generation, None, ctx) {
+                warn!(%error, "the session that stays did not restart its work");
+            }
+            self.install_peer();
+        })
+    }
+
+    /// Hands the app what the session's runtime already published, so the
+    /// session leaving the tab saves it in its own record rather than the
+    /// next one hearing it. What those events ask of the tab is for a
+    /// session on its way out, so it is dropped.
+    fn take_published(&mut self) {
+        while let Ok(envelope) = self.handles.agent_rx.try_recv() {
+            let _ = self.handle_agent(Box::new(envelope));
+        }
     }
 
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
@@ -696,8 +880,8 @@ impl SessionRuntime {
     }
 
     fn work_quiescent(&self) -> bool {
-        self.handles.queue.is_empty()
-            && !self.handles.queue.adoption_pending()
+        self.handles.queue.sender().is_empty()
+            && !self.handles.queue.sender().adoption_pending()
             && self.running_quiescent()
     }
 
@@ -716,7 +900,7 @@ impl SessionRuntime {
             return;
         }
         self.requested_adoption = Some(key);
-        self.handles.queue.request_adoption(input);
+        self.handles.queue.sender().request_adoption(input);
     }
 
     /// The agent loop reports nothing when it adopts, so the applied state is
@@ -736,8 +920,7 @@ impl SessionRuntime {
             && self.handles.active_background_tasks() == 0
             && self
                 .handles
-                .background
-                .as_ref()
+                .background()
                 .is_none_or(|background| !background.has_pending())
             && self.app.background_claims.is_empty()
             && !self.app.background_delivery.pending()
@@ -770,11 +953,46 @@ impl SessionRuntime {
     }
 
     fn delivery_idle(&self) -> bool {
-        !self.handles.queue.has_priority_input() && !self.handles.queue.is_processing()
+        !self.handles.queue.sender().has_priority_input()
+            && !self.handles.queue.sender().is_processing()
     }
 
     fn parent_ready(&self) -> bool {
         self.delivery_idle() && !self.app.holds_recovery_text()
+    }
+
+    /// The session as the automatic-input scheduler reads it.
+    fn scheduler_facts(&self) -> SessionFacts {
+        SessionFacts {
+            prompt_waiting: !self.delivery_idle(),
+            quiescent: self.quiescent(),
+            running: self.app.status != Status::Idle,
+            awaiting_input: self.app.awaiting_input(),
+            holds_recovery: self.app.holds_recovery_text(),
+            admission_blocked: self.app.sandbox_network_dispatch_blocker().is_some(),
+            paused: self.handles.queue.sender().controller_paused(),
+            suppressed: self.app.automatic_wakes_suppressed,
+            retry_pending: self.app.background_delivery.retry_pending(Instant::now()),
+            tasks_running: self.handles.active_background_tasks() > 0,
+        }
+    }
+
+    fn admits(&self, input: AutomaticInput) -> bool {
+        input.admits(&self.scheduler_facts()) == Verdict::Start
+    }
+
+    /// Whether the session's next turn may go: the runtime holds its own automatic runs while
+    /// it may not.
+    fn next_turn_ready(&self) -> bool {
+        self.app.status == Status::Idle
+            && !self.app.awaiting_input()
+            && !self.app.has_session_work()
+            && !self.app.automatic_wakes_suppressed
+            && !self.app.holds_recovery_text()
+            && !self.app.plan_choice_pending()
+            && self.app.shell.active_ids().is_empty()
+            && self.app.sandbox_network_dispatch_blocker().is_none()
+            && !crate::sandbox::transfer::active()
     }
 
     /// What keeps the session from settling, as its automations see it; empty once it has.
@@ -787,7 +1005,7 @@ impl SessionRuntime {
             (status == SessionStatus::Working || !self.running_quiescent())
                 .then_some(SettleBlocker::Busy),
             input.map(|wait| SettleBlocker::NeedsInput(wait.input)),
-            (!self.handles.queue.is_empty()).then_some(SettleBlocker::PromptQueued),
+            (!self.handles.queue.sender().is_empty()).then_some(SettleBlocker::PromptQueued),
             self.peer_work_pending()
                 .then_some(SettleBlocker::PeerMessages),
             self.handles
@@ -804,25 +1022,24 @@ impl SessionRuntime {
         .collect()
     }
 
-    /// Tells the session's automations what this tick saw, then claims the turn its next `next`
-    /// delivery asks for once nothing waits ahead of it. The claim marks the item delivered, so
-    /// it comes only after every check that could stop the turn.
-    fn sync_automations(&mut self) -> Option<Vec<Action>> {
-        if !self.app.has_automations() {
-            return None;
+    /// Tells the session's automations what this tick saw, then lets the session start the turn
+    /// its next `next` delivery asks for while it could take one in. Suppressed automatic wakes
+    /// do not hold a delivery: the runtime's own latch and limits do.
+    fn sync_automations(&mut self) {
+        if !self.app.has_automations() || self.stepping() {
+            self.handles.allow_automation_delivery(false);
+            return;
         }
         self.sync_peer_facts();
         let blockers = self.settle_blockers();
         let held_messages = self.holds_peer_messages();
         let name = self.messaging_name();
         self.app.observe_automations(held_messages, name, blockers);
-        if !self.parent_ready()
-            || crate::sandbox::transfer::active()
-            || !self.app.automation_delivery_due()
-        {
-            return None;
-        }
-        self.app.deliver_automation_item()
+        self.handles.allow_automation_delivery(
+            self.admits(AutomaticInput::Automation)
+                && !crate::sandbox::transfer::active()
+                && self.app.automation_delivery_due(),
+        );
     }
 
     fn pane_status(&self) -> PaneStatus {
@@ -844,14 +1061,13 @@ impl SessionRuntime {
             status,
             runtime_busy(
                 self.app.has_session_work(),
-                agent_stopped || self.handles.queue.is_empty(),
-                !agent_stopped && self.handles.queue.is_processing(),
+                agent_stopped || self.handles.queue.sender().is_empty(),
+                !agent_stopped && self.handles.queue.sender().is_processing(),
                 self.handles.active_background_tasks(),
                 self.app.shell.active_ids().len(),
             ) || self
                 .handles
-                .background
-                .as_ref()
+                .background()
                 .is_some_and(|background| background.has_pending())
                 || !self.app.background_claims.is_empty()
                 || self.app.background_delivery.pending()
@@ -1139,24 +1355,36 @@ fn validate_session_focus(
     }
     StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)
         .map_err(|error| error.to_string())?;
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    validate_session_cwd(session, &canonical_cwd(&cwd)?)
+    validate_session_cwd(session)
 }
 
-fn validate_session_cwd(session: &AppSession, process_cwd: &Path) -> Result<(), String> {
+/// A local session opens wherever it works, as long as that directory is
+/// still there.
+fn validate_session_cwd(session: &AppSession) -> Result<(), String> {
     StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)
         .map_err(|error| error.to_string())?;
-    let session_cwd = canonical_cwd(Path::new(&session.cwd))?;
-    if session_cwd == process_cwd {
-        return Ok(());
-    }
-    Err(format!(
-        "Session {} belongs to {}; current working directory is {}. Use /cd {} before opening it",
-        session.id,
-        session_cwd.display(),
-        process_cwd.display(),
-        session_cwd.display()
-    ))
+    canonical_cwd(Path::new(&session.cwd)).map(drop)
+}
+
+fn same_directory(first: &Path, second: &Path) -> bool {
+    canonical_cwd(first)
+        .is_ok_and(|first| canonical_cwd(second).is_ok_and(|second| first == second))
+}
+
+/// The tabs `/cd` from tab `asking` moves: that one, and every tab still in
+/// `process_root`. A tab another root opened stays where it is.
+fn tabs_moving_with_cd<'a>(
+    tab_roots: impl Iterator<Item = &'a Path>,
+    asking: usize,
+    process_root: &Path,
+) -> Vec<usize> {
+    tab_roots
+        .enumerate()
+        .filter(|&(index, root)| {
+            index == asking || canonical_cwd(root).is_ok_and(|root| root == process_root)
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Blocking, and deliberately so: both halves are disk work. Reported together
@@ -1183,6 +1411,32 @@ fn measure_storage(storage: &StateDir, unavailable: Option<String>) -> StorageFe
     }))
 }
 
+/// The one writer this process keeps for `storage`, which the headless
+/// sessions it runs there share, with its notices shown on screen.
+fn session_writer(storage: &StateDir, warnings: flume::Sender<String>) -> Arc<SessionWriter> {
+    let writer = SessionWriter::shared(storage);
+    writer.listen(warnings);
+    writer
+}
+
+/// A relocation moves the state dir out from under the writer, so it needs
+/// the writer stopped. While anyone else in the process still holds it, their
+/// writes could land in the old database, so the relocation is refused; the
+/// exit's own saves settle either way.
+fn stop_writer_for_relocation(writer: Arc<SessionWriter>) -> Result<(), String> {
+    match Arc::try_unwrap(writer) {
+        Ok(writer) => writer
+            .shutdown_checked(RELOCATION_STORAGE_TIMEOUT)
+            .map_err(|error| error.to_string()),
+        Err(writer) => {
+            if let Err(error) = writer.settle(RELOCATION_STORAGE_TIMEOUT) {
+                warn!(%error, "storage writer did not settle before exit");
+            }
+            Err(WRITER_STILL_SHARED.to_owned())
+        }
+    }
+}
+
 fn prepare_session_for_runtime(
     mut session: AppSession,
     workspace: Option<&caudra_workspace::WorkspaceSession>,
@@ -1203,11 +1457,7 @@ fn prepare_session_for_runtime(
             .map_err(|error| error.to_string())?;
         return Ok(session);
     }
-    let process_cwd = canonical_cwd(
-        &std::env::current_dir()
-            .map_err(|error| format!("failed to read current directory: {error}"))?,
-    )?;
-    validate_session_cwd(&session, &process_cwd)?;
+    validate_session_cwd(&session)?;
     if !allow_workspace_recovery && session.meta.pending_revert.is_some() {
         return Err(format!(
             "Session {} has a pending revert; resolve it before moving sessions",
@@ -1219,7 +1469,10 @@ fn prepare_session_for_runtime(
 
 /// Everything needed to bring up a new session runtime after startup.
 struct SpawnCtx {
+    opener: TabOpener,
     peer_host: Option<Arc<PeerHost>>,
+    /// Lists every session with what it does, messaging or not.
+    status_host: Option<Arc<PeerHost>>,
     storage: StateDir,
     background_enabled: bool,
     config: AgentConfig,
@@ -1227,7 +1480,8 @@ struct SpawnCtx {
     autopilot: AutopilotConfig,
     ui_config: UiConfig,
     snapshots: SnapshotsConfig,
-    change_factory: Option<ChangeServiceFactory>,
+    models: ModelsConfig,
+    change_stores: ChangeStores,
     allow_workspace_recovery: bool,
     input_history_size: usize,
     max_log_files: u32,
@@ -1251,11 +1505,17 @@ struct SpawnCtx {
     keymap_reader: KeymapReader,
     hint_reader: HintReader,
     lua_event_handle: EventHandle,
-    mcp_handle: Option<McpHandle>,
-    mcp_config_errors: McpConfigErrors,
+    /// The MCP servers of the process's directory, which a new tab there and
+    /// every workspace tab run.
+    mcp: Arc<RootMcp>,
+    root_mcps: Arc<RootMcps>,
+    /// Starts the servers of a directory a tab opens in, where none run yet.
+    start_mcp: fn(&Path) -> RootMcp,
+    /// The model a new tab starts on.
     model_slot: Arc<ArcSwap<ModelSlot>>,
     available_models: Arc<ArcSwapOption<Vec<String>>>,
-    storage_writer: Arc<StorageWriter>,
+    models_listed: ModelsListed,
+    storage_writer: Arc<SessionWriter>,
     model_policy: Arc<ModelPolicy>,
     prompt_profiles: Arc<PromptProfileCatalog>,
     default_prompt_profile: Option<Arc<SystemPromptProfile>>,
@@ -1266,21 +1526,37 @@ struct SpawnCtx {
     update_notice: Arc<UpdateNotice>,
     update_flow: UpdateFlow,
     config_problems: Arc<ConfigProblems>,
-    workspace_session: Option<caudra_workspace::WorkspaceSession>,
+    workspace_session: Option<WorkspaceSession>,
     websearch: Option<WebsearchControl>,
     /// The directory Caudra itself runs in, kept only for a sandbox session:
     /// there `{cwd}` names a path inside the VM, and the host checkout is a
     /// second, separate source of instruction files.
     host_cwd: Option<PathBuf>,
+    remote_platform: Option<String>,
     local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
+    releases: Releases,
+    /// Who writes the sessions this context's tabs open: the tab, until RT5-10 makes the
+    /// session's runtime the writer and deletes this along with [`Duty::Client`].
+    persistence: Duty,
 }
 
 impl SpawnCtx {
-    fn spawn_fresh_runtime(
+    fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
+        if !self.model_policy.allows(spec) {
+            return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
+        }
+        let mut model = Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))?;
+        let provider = from_model(&mut model, self.timeouts)
+            .map_err(|e| format!("{PROVIDER_INIT_ERR}: {e}"))?;
+        Ok((model, Arc::from(provider)))
+    }
+
+    /// A new session where `current` works, reserved for a tab of its own.
+    fn fresh_tab(
         &self,
         current: &AppSession,
         mode: Option<StoredMode>,
-    ) -> Result<SessionRuntime, String> {
+    ) -> Result<SessionTab, String> {
         let mut session = current.workspace_binding().map_or_else(
             || AppSession::new(&current.model, &current.cwd),
             |binding| AppSession::new_with_workspace(&current.model, &current.cwd, binding.clone()),
@@ -1288,12 +1564,22 @@ impl SpawnCtx {
         session.meta.mode = mode;
         let lease = SessionLease::acquire(&self.storage, session.id)
             .map_err(|error| format!("Failed to reserve new session: {error}"))?;
+        Ok(SessionTab {
+            session,
+            lease: Arc::new(lease),
+            link_private: false,
+            cursor: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn spawn_fresh_runtime(
+        &self,
+        current: &AppSession,
+        mode: Option<StoredMode>,
+    ) -> Result<SessionRuntime, String> {
         self.spawn_runtime(
-            SessionTab {
-                session,
-                lease: Arc::new(lease),
-                cursor: None,
-            },
+            self.fresh_tab(current, mode)?,
             Vec::new(),
             LoadProgress::SILENT,
         )
@@ -1301,19 +1587,16 @@ impl SpawnCtx {
 
     /// The session that implements a plan starts in Build, so it never makes
     /// a plan of its own before it takes the handed-over one.
+    fn plan_tab(&self, source: &App) -> Result<SessionTab, String> {
+        check_plan_source(source)?;
+        self.fresh_tab(&source.state.session, Some(StoredMode::Build))
+    }
+
+    #[cfg(test)]
     fn spawn_plan_runtime(&self, source: &App) -> Result<SessionRuntime, String> {
-        source.check_run_admission()?;
-        if source.permission_mutation_pending() {
-            return Err(crate::app::permission_editor::PERMISSION_WORKER_BUSY.into());
-        }
-        let mut runtime =
-            self.spawn_fresh_runtime(&source.state.session, Some(StoredMode::Build))?;
-        if let Err(error) = runtime.app.admit_run() {
-            runtime.app.discard_unstarted_session(runtime.id());
-            runtime.handles.cancel();
-            return Err(error);
-        }
-        Ok(runtime)
+        let runtime =
+            self.spawn_runtime(self.plan_tab(source)?, Vec::new(), LoadProgress::SILENT)?;
+        admit_plan_runtime(Some(source), runtime)
     }
 
     fn resolve_prompt_profile(
@@ -1353,6 +1636,172 @@ impl SpawnCtx {
         Ok(profile)
     }
 
+    /// The process's permissions forked for `session`, with the project and
+    /// its permissions file taken from the directory the session works in.
+    /// A file that fails to load denies every tool call there until it loads.
+    fn session_permissions(&self, session: &AppSession) -> PermissionManager {
+        let permissions = self.permissions.fork_session(session.id);
+        let Some(root) = self.foreign_root(session) else {
+            return permissions;
+        };
+        permissions.set_project_with_config(root, self.permissions_in(root));
+        permissions
+    }
+
+    /// The permissions file in `root`, every tool call there denied while it
+    /// fails to load.
+    fn permissions_in(&self, root: &Path) -> PermissionsConfig {
+        try_load_permissions(root).unwrap_or_else(|error| {
+            warn!(%error, root = %root.display(), "permissions failed closed");
+            self.config_problems
+                .set(PERMISSIONS_FILE, error, PERMISSIONS_FAILED_CLOSED);
+            fail_closed_permissions()
+        })
+    }
+
+    /// The directory `session` works in, when it is a local one other than
+    /// the process's, whose files it then reads on its own.
+    fn foreign_root<'a>(&self, session: &'a AppSession) -> Option<&'a Path> {
+        let root = Path::new(&session.cwd);
+        (self.workspace_session.is_none()
+            && canonical_cwd(root).is_ok_and(|root| root != self.permissions.project_cwd()))
+        .then_some(root)
+    }
+
+    /// The MCP servers a local tab working in `cwd` runs, started unless a
+    /// tab there or the process already runs them.
+    fn mcp_for(&self, cwd: &Path) -> Arc<RootMcp> {
+        match canonical_cwd(cwd) {
+            Ok(root) if self.workspace_session.is_none() => {
+                self.root_mcps.acquire(&root, self.start_mcp)
+            }
+            _ => Arc::clone(&self.mcp),
+        }
+    }
+
+    /// Opens `app`'s session on the host as the tab holds it, under `lease`, on the profile the
+    /// tab resolved for it. A workspace session opens in the directory Caudra runs in.
+    fn attach_open(&self, app: &App, lease: &Arc<SessionLease>) -> Open {
+        let mut session = AppSession::clone(&app.state.session);
+        session.meta.system_prompt_profile = Some(app.state.system_prompt_profile_name.clone());
+        let cwd = self
+            .host_cwd
+            .clone()
+            .filter(|_| app.workspace_session.is_some())
+            .unwrap_or_else(|| PathBuf::from(&session.cwd));
+        Open::Attach {
+            session: Box::new(session),
+            lease: Arc::clone(lease),
+            cwd,
+            plan: app.state.plan.target(),
+        }
+    }
+
+    /// What the tab showing `app` asks of the session it opens on the host: the tab keeps its
+    /// permissions, model, file locks, change recorder and MCP servers, still numbers the runs
+    /// it prompts, and says when the runs nobody prompted may start. The session's runtime
+    /// schedules them and registers its peer.
+    /// Who saves it is the context's [`Self::persistence`].
+    fn tab_params(
+        &self,
+        app: &App,
+        mcp: &Arc<RootMcp>,
+        model: &Arc<ArcSwap<ModelSlot>>,
+        path_locks: Arc<PathLocks>,
+        armings: Vec<ProfileArming>,
+    ) -> TabParams {
+        TabParams {
+            runtime: TabRuntime {
+                permissions: Some(Arc::clone(&app.permissions)),
+                model: Some(Arc::clone(model)),
+                path_locks: Some(path_locks),
+                tool_output_lines: self.ui_config.tool_output_lines,
+                changes: Some(Arc::clone(&app.change_recorder)),
+                announce_drain: true,
+                render_html: true,
+                open_on_restore_error: true,
+                task_host: true,
+                peer_checkpoint: true,
+                persistence: self.persistence,
+                handed_resume: true,
+                peer_hold: Some(app.peer_hold.clone()),
+                without_background: !self.background_enabled,
+                plan_entry: PlanEntry::Keep,
+                ..TabRuntime::default()
+            },
+            prompt_slots: Some(Arc::new(self.lua_event_handle.clone())),
+            mcp: Some(TabMcp {
+                // The tab holds the servers it opens the session on, and lets them go as it moves.
+                opened: SharedMcp {
+                    handle: mcp.handle.clone(),
+                    hold: Arc::new(()),
+                },
+                start: self.mcp_start(),
+            }),
+            automation_launch: TabAutomations {
+                frontend: Frontend::Tui,
+                armings,
+                user_config_dir: None,
+            },
+            workspace: self.tab_workspace(app),
+            resolver: Some(self.resolver(app.state.system_prompt_profile.as_ref())),
+            ..TabParams::default()
+        }
+    }
+
+    /// Hands over the servers of the root a local cd moves the tab's session to.
+    fn mcp_start(&self) -> SharedMcpStart {
+        let root_mcps = Arc::clone(&self.root_mcps);
+        let start = self.start_mcp;
+        Arc::new(move |cwd: PathBuf| {
+            let servers = root_mcps.acquire(&cwd, start);
+            Box::pin(future::ready(SharedMcp {
+                handle: servers.handle.clone(),
+                hold: servers,
+            }))
+        })
+    }
+
+    /// The sandbox workspace `app`'s session works in, which the host never resolves itself.
+    fn tab_workspace(&self, app: &App) -> Option<TabWorkspace> {
+        Some(TabWorkspace {
+            session: app.workspace_session.clone()?,
+            project_context: Arc::clone(app.remote_project_context.as_ref()?),
+            binding: app.state.session.workspace_binding()?.clone(),
+            environment: RemoteEnvironment {
+                cwd: app.state.session.cwd.clone(),
+                platform: self.remote_platform.clone()?,
+            },
+            host_cwd: self.host_cwd.clone()?,
+        })
+    }
+
+    /// Resolves what a tab's session runs with from this process's config, keeping `profile`
+    /// in its catalog.
+    fn resolver(&self, profile: Option<&Arc<SystemPromptProfile>>) -> AcpRuntimeResolver {
+        let config = self.config.clone();
+        let snapshots = self.snapshots;
+        let change_stores = self.change_stores.clone();
+        let prompt_profiles = Arc::clone(&self.prompt_profiles).keeping(profile);
+        let local_documents = self.local_documents.clone();
+        let automations = self.automations.clone();
+        let autopilot = self.autopilot.clone();
+        Arc::new(move |_, _| {
+            Ok(AcpRuntime {
+                config: config.clone(),
+                snapshots,
+                change_stores: change_stores.clone(),
+                prompt_profiles: Arc::clone(&prompt_profiles),
+                registry: Arc::clone(ToolRegistry::global_arc()),
+                local_documents: local_documents.clone(),
+                automations: automations.clone(),
+                autopilot: autopilot.clone(),
+                automation_http: automation_http_client(),
+                ..AcpRuntime::default()
+            })
+        })
+    }
+
     /// `automations` are `--automation` entries, which only the session focused at launch takes.
     fn spawn_runtime(
         &self,
@@ -1360,17 +1809,42 @@ impl SpawnCtx {
         automations: Vec<ProfileArming>,
         progress: LoadProgress<'_>,
     ) -> Result<SessionRuntime, String> {
-        let started = Instant::now();
-        let mut phase_start = started;
-        let mut lap = || {
-            let elapsed = phase_start.elapsed().as_millis() as u64;
-            phase_start = Instant::now();
-            elapsed
+        self.spawn_runtime_on(tab, self.model_slot.load_full(), automations, progress)
+    }
+
+    /// [`Self::spawn_runtime`] on `model` instead of the new-tab default. A remote session waits
+    /// here for the network; [`EventLoop::open_tab`] waits off the loop instead.
+    fn spawn_runtime_on(
+        &self,
+        tab: SessionTab,
+        model: Arc<ModelSlot>,
+        automations: Vec<ProfileArming>,
+        progress: LoadProgress<'_>,
+    ) -> Result<SessionRuntime, String> {
+        let mut admitted = self.admit_tab(tab)?;
+        let remote = match &self.workspace_session {
+            Some(workspace) => {
+                let (session, remote) = smol::block_on(resume_remote(
+                    admitted.session,
+                    workspace.clone(),
+                    self.config.features,
+                ))?;
+                admitted.session = session;
+                Some(remote)
+            }
+            None => None,
         };
+        self.finish_runtime(admitted, remote, model, automations, progress)
+    }
+
+    /// Checks `tab`'s lease, the part of an open that never leaves this machine.
+    fn admit_tab(&self, tab: SessionTab) -> Result<AdmittedTab, String> {
+        let started = Instant::now();
         let SessionTab {
-            mut session,
+            session,
             lease,
             cursor,
+            link_private,
         } = tab;
         // Before anything writes this session back. The first save otherwise
         // finds no cursor and rewrites every payload the session holds.
@@ -1380,28 +1854,41 @@ impl SpawnCtx {
         lease
             .validate(&self.storage, session.id)
             .map_err(|error| error.to_string())?;
-        let session_id = session.id;
-        let workspace_session = if let Some(workspace) = &self.workspace_session {
-            let workspace = smol::block_on(caudra_agent::resume_workspace_session(
-                &mut session,
-                workspace,
-            ))?;
-            Some(workspace)
-        } else {
-            None
+        lease
+            .set_private(link_private)
+            .map_err(|error| error.to_string())?;
+        Ok(AdmittedTab {
+            session,
+            lease,
+            started,
+        })
+    }
+
+    /// Starts the runtime of a tab [`Self::admit_tab`] admitted, on the workspace and project
+    /// context a remote session resumed with.
+    fn finish_runtime(
+        &self,
+        tab: AdmittedTab,
+        remote: Option<RemoteOpening>,
+        model: Arc<ModelSlot>,
+        automations: Vec<ProfileArming>,
+        progress: LoadProgress<'_>,
+    ) -> Result<SessionRuntime, String> {
+        let AdmittedTab {
+            session,
+            lease,
+            started,
+        } = tab;
+        let mut phase_start = started;
+        let mut lap = || {
+            let elapsed = phase_start.elapsed().as_millis() as u64;
+            phase_start = Instant::now();
+            elapsed
         };
-        let remote_project_context = workspace_session
-            .as_ref()
-            .map(|workspace| {
-                smol::block_on(
-                    caudra_agent::remote_project_context::load_remote_project_context(
-                        workspace,
-                        self.config.features,
-                    ),
-                )
-                .map_err(|error| error.to_string())
-            })
-            .transpose()?;
+        let session_id = session.id;
+        let (workspace_session, remote_project_context) = remote
+            .map(|remote| (remote.workspace, remote.context))
+            .unzip();
         let mut session = prepare_session_for_runtime(
             session,
             workspace_session.as_ref(),
@@ -1423,33 +1910,24 @@ impl SpawnCtx {
                 return Err("Remote session belongs to a different workspace cursor".into());
             }
         }
-        let changes = file_revert::session_changes(
+        let changes = SessionChanges::open(
             &mut session,
             workspace_session.as_ref(),
-            self.change_factory.as_ref(),
+            &self.change_stores,
             &self.snapshots,
         );
         let change_recorder =
-            RecorderSlot::new(ArcSwapOption::from(changes.recorder.map(Arc::new)));
+            RecorderSlot::new(ArcSwapOption::from(changes.recorder.clone().map(Arc::new)));
         let prepare_ms = lap();
         progress.phase(LoadPhase::History);
-        let initial_history = match crate::active_session_history(&session) {
-            Ok(history) => history,
-            Err(error) => {
-                tracing::error!(%error, session_id = %session.id, "failed to restore active history");
-                Vec::new()
-            }
-        };
-        let active_history_ms = lap();
-        let archived_history = crate::archived_session_history(&session);
-        let todos = crate::session_todos(&session, &archived_history, &initial_history);
-        let archived_history_ms = lap();
-        let restore_session = !initial_history.is_empty()
+        let restore_session = crate::active_session_history(&session)
+            .is_ok_and(|history| !history.is_empty())
             || session_has_content(&session, self.ui_config.default_mode);
+        let history_ms = lap();
         let (system_prompt_profile_name, system_prompt_profile) =
             self.resolve_prompt_profile(&session)?;
         progress.phase(LoadPhase::Permissions);
-        let permissions = Arc::new(self.permissions.fork_session(session.id));
+        let permissions = Arc::new(self.session_permissions(&session));
         // Publishing writes the session out so a conversation grant has a row
         // to be fenced against. A session holding nothing has nothing to keep,
         // so it earns its row at its first run instead of at startup.
@@ -1464,47 +1942,33 @@ impl SpawnCtx {
             ConversationPermissions::Pending
         };
         permissions.set_session_mode(session.meta.permission_mode.clone());
-        let goal = caudra_agent::GoalHandle::from_meta(&session.meta);
         let permissions_ms = lap();
-        progress.phase(LoadPhase::Subagents);
-        let subagent_history = crate::agent::stored_subagent_history(&session);
-        let subagent_history_ms = lap();
-        progress.phase(LoadPhase::Agent);
-        let mut handles = AgentHandles::spawn(
-            &self.model_slot,
-            initial_history,
-            archived_history,
-            todos,
-            self.config.clone(),
-            self.ui_config.tool_output_lines,
-            &permissions,
-            Some(SessionRef::from(session.id)),
-            Some(Arc::clone(&lease)),
-            self.timeouts,
-            self.lua_event_handle.clone(),
-            self.mcp_handle.clone(),
-            self.mcp_config_errors.clone(),
-            Arc::clone(&self.model_policy),
-            goal,
-            subagent_history,
-            system_prompt_profile.clone(),
-            Arc::clone(&self.prompt_profiles),
-            Some(self.storage.clone()),
-            Arc::clone(&change_recorder),
-            workspace_session.clone(),
-            remote_project_context.clone(),
-            self.host_cwd.clone(),
-            self.local_documents.clone(),
-            self.background_enabled,
-        );
-        let agent_spawn_ms = lap();
+        let mcp = self.mcp_for(Path::new(&session.cwd));
+        let model_slot = Arc::new(ArcSwap::new(model));
+        let commands = if self.no_commands {
+            Arc::from([])
+        } else if let Some(context) = &remote_project_context {
+            Arc::from(caudra_agent::command::discover_remote_commands(
+                context,
+                &self.config.builtin_skills.packs(),
+            ))
+        } else if let Some(root) = self.foreign_root(&session) {
+            Arc::from(caudra_agent::command::discover_commands(
+                root,
+                &self.config.builtin_skills.packs(),
+            ))
+        } else {
+            Arc::clone(&self.custom_commands)
+        };
         let mut app = App::new(
-            &self.model_slot.load().model,
+            &model_slot.load().model,
             session,
             self.storage.clone(),
             Arc::clone(&self.available_models),
-            handles.mcp_reader(),
-            handles.mcp_config_errors.clone(),
+            mcp.handle
+                .as_ref()
+                .map_or_else(McpSnapshotReader::empty, McpHandle::reader),
+            mcp.errors(),
             self.lua_command_reader.clone(),
             self.keymap_reader.clone(),
             self.hint_reader.clone(),
@@ -1515,16 +1979,7 @@ impl SpawnCtx {
             self.docs,
             self.release_notes,
             permissions,
-            if self.no_commands {
-                Arc::from([])
-            } else if let Some(context) = &remote_project_context {
-                Arc::from(caudra_agent::command::discover_remote_commands(
-                    context,
-                    &self.config.builtin_skills.packs(),
-                ))
-            } else {
-                Arc::clone(&self.custom_commands)
-            },
+            commands,
             self.lua_event_handle.clone(),
             Arc::clone(&self.model_policy),
             Arc::clone(&self.prompt_profiles),
@@ -1557,11 +2012,13 @@ impl SpawnCtx {
         app.reconcile_plan_target();
         let app_new_ms = lap();
         app.snapshots_config = self.snapshots;
-        app.change_factory = self.change_factory.clone();
-        app.local_changes = changes.local;
+        app.models_config = self.models.clone();
+        app.change_stores = self.change_stores.clone();
+        let first = changes.first;
+        app.changes = changes;
         app.change_recorder = change_recorder;
         // Publishing already saved the coverage of a session worth saving.
-        app.reconcile_loaded_session(changes.first, false);
+        app.reconcile_loaded_session(first, false);
         app.refresh_record_index();
         app.live_sessions = Arc::clone(&self.live_sessions);
         app.update_notice = Arc::clone(&self.update_notice);
@@ -1569,8 +2026,16 @@ impl SpawnCtx {
         app.state.system_prompt_profile_name = system_prompt_profile_name;
         app.state.system_prompt_profile = system_prompt_profile;
         app.state.system_prompt_profile_override = self.prompt_profile_override.is_some();
-        handles.apply_to_app(&mut app);
         app.restore_autopilot(self.autopilot.clone());
+        progress.phase(LoadPhase::Agent);
+        let handles = AgentHandles::attach(
+            &self.opener,
+            self.attach_open(&app, &lease),
+            self.tab_params(&app, &mcp, &model_slot, Arc::default(), automations),
+            mcp.errors(),
+        )?;
+        handles.attach_app(&mut app);
+        let attach_ms = lap();
         progress.phase(LoadPhase::Transcript);
         if restore_session {
             app.restore_resumed_session();
@@ -1579,26 +2044,27 @@ impl SpawnCtx {
         // once the restore that draws it has run.
         app.refresh_workflow_cards();
         app.set_pattern_suggestion_loader(self.pattern_suggestion_loader.clone());
-        handles.start_automations(&mut app, &self.automations, automations);
         info!(
             session_id = %session_id,
             prepare_ms,
-            active_history_ms,
-            archived_history_ms,
+            history_ms,
             permissions_ms,
-            subagent_history_ms,
-            agent_spawn_ms,
             app_new_ms,
+            attach_ms,
             restore_ms = lap(),
             total_ms = started.elapsed().as_millis() as u64,
             "session runtime spawned"
         );
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
+        app.client_state_sink = handles.client_state_runtime().map(ClientStateSink::new);
         Ok(SessionRuntime {
+            link: TabLink::default(),
             peer: None,
+            presence: None,
             app,
             lease,
             handles,
+            handling_control: false,
             shell_tx,
             shell_rx,
             last_status: SessionStatus::Idle,
@@ -1606,10 +2072,125 @@ impl SpawnCtx {
             notifications: RunNotificationState::default(),
             restore_transitions: Vec::new(),
             requested_adoption: None,
+            vacating: None,
+            mcp,
         })
     }
 }
 
+/// A tab whose lease this process checked, waiting for its runtime.
+struct AdmittedTab {
+    session: AppSession,
+    lease: Arc<SessionLease>,
+    started: Instant,
+}
+
+/// The workspace a remote session resumed in and the project context it works with.
+struct RemoteOpening {
+    workspace: WorkspaceSession,
+    context: Arc<RemoteProjectContext>,
+}
+
+type Resumed = Result<(AppSession, RemoteOpening), String>;
+
+/// The network round trips of opening a remote session: resuming it in `workspace` and loading
+/// the project context there.
+async fn resume_remote(
+    mut session: AppSession,
+    workspace: WorkspaceSession,
+    features: FeatureFlags,
+) -> Resumed {
+    let workspace = caudra_agent::resume_workspace_session(&mut session, &workspace).await?;
+    let context = load_remote_project_context(&workspace, features)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((session, RemoteOpening { workspace, context }))
+}
+
+/// A remote session opening in a tab of its own, which waits off the loop
+/// for the network behind every open asked before it.
+struct PendingOpen {
+    id: CaudraId,
+    lease: Arc<SessionLease>,
+    started: Instant,
+    model: Arc<ModelSlot>,
+    then: OpenThen,
+    /// The focuses asked for the session while it opens, which land once it does.
+    joined: Vec<Joined>,
+    loading: LoadingScreen,
+    /// The round trips, until they start.
+    resume: Option<Boxed<Resumed>>,
+}
+
+/// What follows once the runtime of a tab opening off the loop starts, or
+/// fails to.
+enum OpenThen {
+    /// A stored session brought up for focus.
+    Focus(OpenTiming),
+    /// A fork from tab `source`, with what it tells the new tab.
+    Fork {
+        source: CaudraId,
+        notice: Option<String>,
+    },
+    /// A busy tab's `/new`, then the actions that followed it.
+    Fresh { source: CaudraId, rest: Vec<Action> },
+    /// A busy tab's plan, implemented in a session of its own.
+    Plan {
+        source: CaudraId,
+        handoff: Box<PlanHandoff>,
+    },
+    /// A linked hub's fork, which hears once the tab opens.
+    LinkedFork(Box<LinkedFork>),
+}
+
+/// Who asked to focus a session, and the hit to land on once it is focused.
+struct Joined {
+    asker: Asker,
+    jump: Option<HistoryRef>,
+}
+
+/// What opening a stored session for focus cost before its runtime starts.
+struct OpenTiming {
+    started: Instant,
+    lease_ms: u64,
+    read_ms: u64,
+    read: Instant,
+}
+
+/// A stored session [`EventLoop::focus_session`] opens in a tab of its own.
+struct FocusOpen {
+    tab: SessionTab,
+    loading: LoadingScreen,
+    timing: OpenTiming,
+}
+
+/// Refuses a plan handoff the source session cannot start a run for.
+fn check_plan_source(source: &App) -> Result<(), String> {
+    source.check_run_admission()?;
+    if source.permission_mutation_pending() {
+        return Err(crate::app::permission_editor::PERMISSION_WORKER_BUSY.into());
+    }
+    Ok(())
+}
+
+/// Admits the first run of the runtime a plan handoff opened, checking the source again if its
+/// tab is still open, and discards the runtime's session when either refuses.
+fn admit_plan_runtime(
+    source: Option<&App>,
+    mut runtime: SessionRuntime,
+) -> Result<SessionRuntime, String> {
+    if let Err(error) = source
+        .map_or(Ok(()), check_plan_source)
+        .and_then(|()| runtime.app.admit_run())
+    {
+        runtime.app.discard_unstarted_session(runtime.id());
+        runtime.handles.cancel();
+        return Err(error);
+    }
+    Ok(runtime)
+}
+
+/// The servers `servers` holds, shared with a tab's session while it holds them.
 /// Installs the startup theme, following the terminal background when the
 /// theme in use has a light half. Only the in-memory name is set, so the pick
 /// the user saved interactively survives.
@@ -1694,6 +2275,7 @@ fn apply_theme(name: &str, warnings: &mut Vec<String>) {
 }
 
 pub(crate) struct EventLoop<'t> {
+    linked: Option<LinkedTabs>,
     terminal: &'t mut ratatui::DefaultTerminal,
     sessions: Vec<SessionRuntime>,
     focused: usize,
@@ -1712,17 +2294,29 @@ pub(crate) struct EventLoop<'t> {
     warn_tx: flume::Sender<String>,
     title_rx: flume::Receiver<GeneratedTitle>,
     title_tx: flume::Sender<GeneratedTitle>,
+    opening_rx: flume::Receiver<OpeningPrompt>,
+    opening_tx: flume::Sender<OpeningPrompt>,
+    retitled_rx: flume::Receiver<Retitled>,
+    retitled_tx: flume::Sender<Retitled>,
     caveat_rx: flume::Receiver<AutopilotCaveats>,
     caveat_tx: flume::Sender<AutopilotCaveats>,
+    /// Remote opens, oldest first: only the oldest one's round trips run.
+    pending_opens: VecDeque<PendingOpen>,
+    resumed_rx: flume::Receiver<Box<Resumed>>,
+    resumed_tx: flume::Sender<Box<Resumed>>,
     ui_action_rx: flume::Receiver<UiAction>,
     worktrees: Backend,
     host_workspaces: Option<Arc<dyn Workspaces>>,
     _model_fetch_task: smol::Task<()>,
+    models_discovered: flume::Receiver<()>,
     relocation: Option<PendingRelocation>,
     sandbox: Option<SandboxAttachment>,
     sandbox_control: Option<SandboxControl>,
     sandbox_workflows: Vec<SessionTransition>,
     config_reload: ConfigReload,
+    release_rx: Option<flume::Receiver<ReleaseRequest>>,
+    releases: Vec<Release>,
+    local_removal: Option<LocalRemoval>,
 }
 
 struct SessionTransition {
@@ -1749,18 +2343,26 @@ impl SessionTransition {
     }
 
     fn reserve(handles: &AgentHandles) -> Result<Self, String> {
-        let background = handles
-            .background
-            .as_ref()
-            .map(crate::agent::reserve_background_transition)
-            .transpose()?;
+        let background = Self::reserve_background(handles)?;
         let workflow = handles
             .workflow_handle()
             .map(|workflow| smol::block_on(workflow.suspend()).map_err(|error| error.to_string()))
             .transpose()?;
         Ok(Self {
-            _background: background,
             _workflow: workflow,
+            ..background
+        })
+    }
+
+    /// Holds only the session's background tasks still, for a tab that moves alone.
+    fn reserve_background(handles: &AgentHandles) -> Result<Self, String> {
+        Ok(Self {
+            _background: handles
+                .background()
+                .as_ref()
+                .map(crate::agent::reserve_background_transition)
+                .transpose()?,
+            _workflow: None,
         })
     }
 }
@@ -1795,18 +2397,26 @@ struct WorkspaceTabsSnapshot {
 /// One item from any of the event loop's sources; `None` from `next_wake`
 /// means the wait timed out (animation/idle tick).
 enum Wake {
+    LinkedTab(Box<TabRequest>),
     Input(Event),
     InputGone,
     Ui(UiAction),
     Agent(usize, Box<caudra_agent::Envelope>),
+    Control(usize, Box<RuntimeRequest>),
     Automation(usize, Box<AutomationEvent>),
     Background,
+    RunFinished,
     Delivery(usize, Box<DeliveryReply>),
     Shell(usize, ShellEvent),
     Warn(String),
     Title(GeneratedTitle),
+    OpeningPrompt(OpeningPrompt),
+    Resumed(Box<Resumed>),
+    Stepped(usize, Box<Landed>),
+    Retitled(Retitled),
     Caveats(AutopilotCaveats),
-    Config(BTreeSet<ConfigSource>),
+    Config(ConfigChange),
+    Release(ReleaseRequest),
 }
 
 /// What an engagement of session `id` runs without, as its autopilot events.
@@ -1823,6 +2433,27 @@ struct GeneratedTitle {
     result: Result<String, String>,
 }
 
+/// Who hears how a retitle or a focus went: a Lua caller, or the tab that
+/// asked, the focused one when none did, and only when it failed.
+enum Asker {
+    Reply(flume::Sender<UiReply>),
+    Tab(Option<CaudraId>),
+}
+
+/// The prompt that opened session `id`, read off the loop for the title
+/// tab `tab` asked for.
+struct OpeningPrompt {
+    id: CaudraId,
+    tab: CaudraId,
+    prompt: Result<String, String>,
+}
+
+/// How a stored session's retitle, written off the loop, went.
+struct Retitled {
+    asker: Asker,
+    outcome: Result<(), String>,
+}
+
 struct BackgroundModels {
     available: Arc<ArcSwapOption<Vec<String>>>,
     warn_rx: flume::Receiver<String>,
@@ -1832,6 +2463,7 @@ struct BackgroundModels {
 
 fn merge_batch(
     available: &Arc<ArcSwapOption<Vec<String>>>,
+    listed: &ModelsListed,
     batch: caudra_providers::provider::ModelBatch,
     warn_tx: &flume::Sender<String>,
 ) {
@@ -1848,46 +2480,54 @@ fn merge_batch(
         }
     }
     available.store(Some(Arc::new(merged)));
+    listed(batch.models);
 }
 
+/// Resolves the model `slot` holds again, with the provider built anew, as
+/// discovery or a provider's new credentials describe it now.
+fn reresolve_model_slot(slot: &ArcSwap<ModelSlot>, timeouts: Timeouts) {
+    let current = slot.load_full();
+    let spec = current.model.spec();
+    let mut resolved = match Model::from_spec(&spec) {
+        Ok(model) => model,
+        Err(error) => {
+            warn!(%spec, %error, "failed to resolve model again");
+            return;
+        }
+    };
+    let provider = match from_model(&mut resolved, timeouts) {
+        Ok(provider) => provider,
+        Err(error) => {
+            warn!(%spec, %error, "failed to create provider again");
+            return;
+        }
+    };
+    slot.store(Arc::new(ModelSlot {
+        model: resolved,
+        provider: Arc::from(provider),
+        home: current.home.clone(),
+    }));
+}
+
+/// `discovered` hears once every provider has answered, for the loop to
+/// resolve each tab's model again.
 fn spawn_model_fetch(
-    model_slot: &Arc<ArcSwap<ModelSlot>>,
-    timeouts: Timeouts,
     policy: Arc<ModelPolicy>,
+    listed: ModelsListed,
+    discovered: flume::Sender<()>,
 ) -> BackgroundModels {
     let available: Arc<ArcSwapOption<Vec<String>>> = Arc::new(ArcSwapOption::empty());
     let bg = Arc::clone(&available);
     let (warn_tx, warn_rx) = flume::unbounded::<String>();
     let warn_tx_bg = warn_tx.clone();
-    let model_slot = Arc::clone(model_slot);
     let task = smol::spawn(async move {
         let warn_tx = warn_tx_bg;
         let done = Box::new(move || {
-            let current = model_slot.load_full();
-            let spec = current.model.spec();
-            let mut resolved = match Model::from_spec(&spec) {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!(spec = %spec, error = %e, "failed to resolve model after discovery");
-                    return;
-                }
-            };
-            let provider = match from_model(&mut resolved, timeouts) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(spec = %spec, error = %e, "failed to create provider after discovery");
-                    return;
-                }
-            };
-            model_slot.store(Arc::new(ModelSlot {
-                model: resolved,
-                provider: Arc::from(provider),
-                home: current.home.clone(),
-            }));
+            let _ = discovered.send(());
         });
         fetch_all_models(
             &policy,
-            |batch| merge_batch(&bg, batch, &warn_tx),
+            |batch| merge_batch(&bg, &listed, batch, &warn_tx),
             Some(done),
         )
         .await;
@@ -1955,6 +2595,9 @@ impl<'t> EventLoop<'t> {
         loading: LoadingScreen,
     ) -> Result<Self> {
         let EventLoopParams {
+            linked,
+            opener,
+            models_listed,
             peer_host,
             mut model,
             needs_login,
@@ -1973,7 +2616,8 @@ impl<'t> EventLoop<'t> {
             autopilot,
             ui_config,
             snapshots,
-            change_factory,
+            models,
+            change_stores,
             allow_workspace_recovery,
             input_history_size,
             max_log_files,
@@ -2004,6 +2648,7 @@ impl<'t> EventLoop<'t> {
             worktrees,
             host_workspaces,
             workspace_session,
+            remote_platform,
             websearch,
             remote_project_context: _,
             local_documents,
@@ -2028,7 +2673,8 @@ impl<'t> EventLoop<'t> {
         let cwd =
             canonical_cwd(&std::env::current_dir().context("read current working directory")?)
                 .map_err(|error| eyre!(error))?;
-        let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start(&cwd));
+        let root_mcps = RootMcps::default();
+        let process_mcp = root_mcps.acquire(&cwd, RootMcp::start);
         let mcp_ms = lap();
 
         let (provider, login) = startup_provider(
@@ -2042,10 +2688,18 @@ impl<'t> EventLoop<'t> {
             provider,
             home: None,
         }));
-        let bg = spawn_model_fetch(&model_slot, timeouts, Arc::clone(&model_policy));
-        let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
+        let (discovered, models_discovered) = flume::bounded(1);
+        let bg = spawn_model_fetch(
+            Arc::clone(&model_policy),
+            Arc::clone(&models_listed),
+            discovered,
+        );
+        let storage_writer = session_writer(&storage, bg.warn_tx.clone());
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
+        let (opening_tx, opening_rx) = flume::unbounded::<OpeningPrompt>();
+        let (retitled_tx, retitled_rx) = flume::unbounded::<Retitled>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
+        let (resumed_tx, resumed_rx) = flume::unbounded::<Box<Resumed>>();
 
         match ui_config.math {
             caudra_config::MathStyle::Unicode => caudra_markdown::render::MathStyle::Unicode,
@@ -2063,8 +2717,11 @@ impl<'t> EventLoop<'t> {
 
         let pane_signals = PaneSignals::new(ui_config.notifications, host_reporter);
         let mut ctx = SpawnCtx {
-            peer_host: peer_host.filter(|_| {
-                config.features.enabled(Feature::CrossSessionMessaging)
+            opener,
+            status_host: peer_host.clone(),
+            peer_host: peer_host.filter(|host| {
+                host.messaging()
+                    && config.features.enabled(Feature::CrossSessionMessaging)
                     && workspace_session.is_none()
                     && sandbox_name.is_none()
             }),
@@ -2075,7 +2732,8 @@ impl<'t> EventLoop<'t> {
             autopilot,
             ui_config,
             snapshots,
-            change_factory,
+            models,
+            change_stores,
             allow_workspace_recovery,
             input_history_size,
             max_log_files,
@@ -2097,10 +2755,12 @@ impl<'t> EventLoop<'t> {
             keymap_reader,
             hint_reader,
             lua_event_handle,
-            mcp_handle,
-            mcp_config_errors,
+            mcp: process_mcp,
+            root_mcps: Arc::new(root_mcps),
+            start_mcp: RootMcp::start,
             model_slot,
             available_models: bg.available,
+            models_listed,
             storage_writer,
             model_policy,
             prompt_profiles,
@@ -2112,12 +2772,16 @@ impl<'t> EventLoop<'t> {
             config_problems: Arc::default(),
             host_cwd: workspace_session.as_ref().map(|_| cwd.clone()),
             workspace_session,
+            remote_platform,
             websearch,
             local_documents,
+            releases: Releases::default(),
+            persistence: Duty::Client,
         };
 
         let provider_ms = lap();
 
+        let serving = ctx.config.features.enabled(Feature::Serve);
         let count = sessions.len();
         let armings = launch_armings(count, focused, launch_automations);
         let progress = loading.progress();
@@ -2145,7 +2809,7 @@ impl<'t> EventLoop<'t> {
         let focused = focused.min(runtimes.len() - 1);
         let app = &mut runtimes[focused].app;
         if launch_autopilot {
-            app.engage_autopilot(false);
+            app.engage_autopilot_alone();
         }
         app.install_initial_seed(initial_seed);
         app.exit_on_done = exit_on_done;
@@ -2159,12 +2823,14 @@ impl<'t> EventLoop<'t> {
         }
         app.open_awaiting_mcp_trust(show_login);
         app.open_awaiting_permission_config_trust(show_login);
-        if !ctx.mcp_config_errors.is_empty() {
-            let msg = format!("MCP config error: {}", ctx.mcp_config_errors);
+        let mcp_config_errors = ctx.mcp.errors();
+        if !mcp_config_errors.is_empty() {
+            let msg = format!("MCP config error: {mcp_config_errors}");
             app.flash(msg);
         }
         if ctx
-            .mcp_handle
+            .mcp
+            .handle
             .as_ref()
             .is_some_and(McpHandle::has_enabled_server)
             && let Some(reason) = code_runner::unavailable()
@@ -2175,16 +2841,21 @@ impl<'t> EventLoop<'t> {
             app.flash(w);
         }
         for runtime in &mut runtimes {
-            runtime.install_peer(&ctx);
+            runtime.install_peer();
         }
         if joined_groups {
             runtimes[focused].warn_joined_groups();
         }
-
         let input = InputReader::spawn();
         terminal::set_appearance_reporting(true);
+        let release_rx = ctx
+            .status_host
+            .as_deref()
+            .filter(|_| serving)
+            .map(PeerHost::take_releases);
 
         let mut event_loop = Self {
+            linked,
             terminal,
             sessions: runtimes,
             focused,
@@ -2201,24 +2872,65 @@ impl<'t> EventLoop<'t> {
             warn_tx: bg.warn_tx,
             title_rx,
             title_tx,
+            opening_rx,
+            opening_tx,
+            retitled_rx,
+            retitled_tx,
             caveat_rx,
             caveat_tx,
+            pending_opens: VecDeque::new(),
+            resumed_rx,
+            resumed_tx,
             ui_action_rx,
             worktrees,
             host_workspaces,
             _model_fetch_task: bg.task,
+            models_discovered,
             relocation: None,
             sandbox: None,
             sandbox_control: None,
             sandbox_workflows: Vec::new(),
             config_reload: ConfigReload::new(settings_reloader, &cwd),
+            release_rx,
+            releases: Vec::new(),
+            local_removal: None,
         };
         event_loop.check_config_files(&cwd);
+        event_loop.sync_linked_tabs();
+        event_loop.refresh_link_status();
         Ok(event_loop)
     }
 
     fn focused_app(&mut self) -> &mut App {
         &mut self.sessions[self.focused].app
+    }
+
+    /// The new-tab default and every tab's chosen model.
+    fn model_slots(&self) -> impl Iterator<Item = &ArcSwap<ModelSlot>> {
+        std::iter::once(self.ctx.model_slot.as_ref()).chain(
+            self.sessions
+                .iter()
+                .map(|runtime| runtime.handles.model_slot.as_ref()),
+        )
+    }
+
+    /// Each root's servers the process and its tabs hold, once.
+    fn root_mcps(&self) -> Vec<Arc<RootMcp>> {
+        let mut roots: Vec<Arc<RootMcp>> = Vec::new();
+        for root in
+            std::iter::once(&self.ctx.mcp).chain(self.sessions.iter().map(|runtime| &runtime.mcp))
+        {
+            if !roots.iter().any(|held| Arc::ptr_eq(held, root)) {
+                roots.push(Arc::clone(root));
+            }
+        }
+        roots
+    }
+
+    fn refresh_model_slots(&self) {
+        for slot in self.model_slots() {
+            reresolve_model_slot(slot, self.ctx.timeouts);
+        }
     }
 
     /// Records the release this start runs, and shows the notes owed for an
@@ -2233,7 +2945,7 @@ impl<'t> EventLoop<'t> {
             // inventory loads, after this.
             app.any_overlay_open() || app.permission_job_pending(),
         );
-        match changelog::on_start(&self.ctx.storage, update::CURRENT, open_now) {
+        match Prefs::shared(&self.ctx.storage).start_changelog(open_now) {
             Ok(Some(since)) => self.focused_app().open_changelog_after_update(since),
             Ok(None) => {}
             Err(error) => warn!(%error, open_now, "failed to record the release this start runs"),
@@ -2298,6 +3010,9 @@ impl<'t> EventLoop<'t> {
     /// it; the next frame shows it again. A load that succeeds keeps the card
     /// in [`Self::loading`] until that frame is composed.
     fn show_loading(&mut self, title: &str) -> LoadingScreen {
+        if self.open_card_up() {
+            return LoadingScreen::idle();
+        }
         let screen = match self.paint() {
             Ok(frame) => frame.buffer.clone(),
             Err(error) => {
@@ -2309,6 +3024,12 @@ impl<'t> EventLoop<'t> {
             tracing::debug!(%error, "cursor failed to hide under the loading card");
         }
         LoadingScreen::show(&screen, title)
+    }
+
+    fn open_card_up(&self) -> bool {
+        self.pending_opens
+            .iter()
+            .any(|open| open.loading.is_active())
     }
 
     pub(crate) fn run(mut self, mut initial_prompt: Option<String>) -> Result<ShutdownReport> {
@@ -2355,7 +3076,8 @@ impl<'t> EventLoop<'t> {
                 .sessions
                 .iter()
                 .any(|rt| rt.app.exit_request != ExitRequest::None);
-            let owed = dirty.take();
+            // The card of a remote open paints its cells until the open ends.
+            let owed = !self.open_card_up() && dirty.take();
             let painted = owed && limiter.admit(Instant::now(), urgent);
             if painted {
                 urgent = false;
@@ -2385,6 +3107,9 @@ impl<'t> EventLoop<'t> {
             let mut timeout = cadence.frame().unwrap_or(IDLE_POLL);
             if held {
                 timeout = limiter.hold(Instant::now(), timeout);
+            }
+            for runtime in &mut self.sessions {
+                runtime.handles.follow_background();
             }
             match self.next_wake(timeout) {
                 // Any event can change the screen, so paint after handling it
@@ -2417,30 +3142,67 @@ impl<'t> EventLoop<'t> {
     /// Wait for the next event from any source, or time out so animations
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
     /// already pending.
+    /// While a remote open or a session's step waits, input, UI actions, linked
+    /// tabs, tab controls and config changes wait in their channels, as they
+    /// did while the loop waited on the network or the session itself. The
+    /// stepping session's own events wait until its step lands.
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
-        let mut sel = flume::Selector::new().recv(self.input.receiver(), |res| match res {
-            Ok(ev) => Some(Wake::Input(ev)),
-            Err(_) => Some(Wake::InputGone),
-        });
-        if !self.ui_action_rx.is_disconnected() {
-            sel = sel.recv(&self.ui_action_rx, |res| res.ok().map(Wake::Ui));
+        let holding =
+            !self.pending_opens.is_empty() || self.sessions.iter().any(SessionRuntime::stepping);
+        let mut sel = flume::Selector::new();
+        if !holding {
+            sel = sel.recv(self.input.receiver(), |res| match res {
+                Ok(ev) => Some(Wake::Input(ev)),
+                Err(_) => Some(Wake::InputGone),
+            });
+            if !self.ui_action_rx.is_disconnected() {
+                sel = sel.recv(&self.ui_action_rx, |res| res.ok().map(Wake::Ui));
+            }
         }
+        sel = sel.recv(&self.resumed_rx, |res| res.ok().map(Wake::Resumed));
         sel = sel.recv(&self.warn_rx, |res| res.ok().map(Wake::Warn));
         sel = sel.recv(&self.title_rx, |res| res.ok().map(Wake::Title));
+        sel = sel.recv(&self.opening_rx, |res| res.ok().map(Wake::OpeningPrompt));
+        sel = sel.recv(&self.retitled_rx, |res| res.ok().map(Wake::Retitled));
+        if let Some(releases) = &self.release_rx {
+            sel = sel.recv(releases, |res| res.ok().map(Wake::Release));
+        }
+        if !holding && let Some(linked) = &self.linked {
+            sel = sel.recv(&linked.incoming, |res| {
+                res.ok().map(|request| Wake::LinkedTab(Box::new(request)))
+            });
+        }
         sel = sel.recv(&self.caveat_rx, |res| res.ok().map(Wake::Caveats));
-        sel = sel.recv(self.config_reload.changes(), |res| {
-            res.ok().map(Wake::Config)
-        });
+        if !holding {
+            sel = sel.recv(self.config_reload.changes(), |res| {
+                res.ok().map(Wake::Config)
+            });
+        }
         for (i, rt) in self.sessions.iter().enumerate() {
+            if !holding {
+                sel = sel.recv(&rt.handles.control_rx, move |res| {
+                    res.ok().map(|request| Wake::Control(i, Box::new(request)))
+                });
+            }
+            if let Some(step) = &rt.app.step {
+                sel = step.select(sel, move |landed| Some(Wake::Stepped(i, Box::new(landed))));
+                continue;
+            }
             sel = sel.recv(&rt.app.background_delivery.replies, move |res| {
                 res.ok().map(|reply| Wake::Delivery(i, Box::new(reply)))
             });
-            if rt.handles.background.is_some() {
-                sel = sel.recv(&rt.handles.background_wake_rx, |_| Some(Wake::Background));
+            if let Some(wake) = rt.handles.background_wake() {
+                sel = sel.recv(wake, |_| Some(Wake::Background));
+            }
+            let run_finished = rt.handles.queue.sender().run_finished();
+            if !run_finished.is_disconnected() {
+                sel = sel.recv(run_finished, |_| Some(Wake::RunFinished));
             }
             if !rt.handles.agent_rx.is_disconnected() {
-                sel = sel.recv(&rt.handles.agent_rx, move |res| {
-                    res.ok().map(|env| Wake::Agent(i, Box::new(env)))
+                sel = rt.handles.agent_rx.select(sel, move |res| {
+                    res.ok()
+                        .and_then(|event| event.into_envelope())
+                        .map(|env| Wake::Agent(i, Box::new(env.into_envelope())))
                 });
             }
             if let Some(events) = rt.handles.automation_events() {
@@ -2457,16 +3219,18 @@ impl<'t> EventLoop<'t> {
 
     fn handle_wake(&mut self, wake: Wake) -> Result<()> {
         match wake {
+            Wake::LinkedTab(request) => self.open_linked_tab(*request),
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
+            Wake::Control(i, request) => self.apply_session_control(i, *request),
             Wake::Automation(i, event) => {
                 let session = &mut self.sessions[i];
                 session.notifications.on_automation_event(&event);
                 let _ = session.app.handle_automation_event(*event);
             }
-            Wake::Background => {}
+            Wake::Background | Wake::RunFinished => {}
             Wake::Delivery(index, reply) => {
                 if let Err(failure) = self.sessions[index].app.apply_delivery_reply(*reply) {
                     self.sessions[index].app.delivery_failed(
@@ -2485,6 +3249,10 @@ impl<'t> EventLoop<'t> {
                 self.focused_app().flash(warning);
             }
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
+            Wake::OpeningPrompt(opening) => self.name_session(opening),
+            Wake::Resumed(resumed) => self.finish_open(*resumed),
+            Wake::Stepped(index, landed) => self.land_step(index, *landed),
+            Wake::Retitled(Retitled { asker, outcome }) => self.answer(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
                 if let Some(index) = self.position(id) {
                     for event in events {
@@ -2492,7 +3260,8 @@ impl<'t> EventLoop<'t> {
                     }
                 }
             }
-            Wake::Config(sources) => self.apply_config_changes(sources),
+            Wake::Config(change) => self.apply_config_change(change),
+            Wake::Release(request) => self.hear_release(request),
         }
         Ok(())
     }
@@ -2502,13 +3271,7 @@ impl<'t> EventLoop<'t> {
             self.sessions[index].app.handle_shell_event(event);
             return;
         };
-        let Some(current) = self.sessions[index].app.workspace_session.as_ref() else {
-            return;
-        };
-        if current.cursor() != &previous {
-            self.sessions[index]
-                .app
-                .flash("cd: workspace cursor changed while resolving the directory".into());
+        if self.sessions[index].app.workspace_session.is_none() {
             return;
         }
         let change = match *result {
@@ -2518,47 +3281,28 @@ impl<'t> EventLoop<'t> {
                 return;
             }
         };
-        if !self.sessions[index].quiescent() {
-            self.sessions[index].app.flash(
-                "cd: session acquired active or queued work while resolving the directory".into(),
-            );
-            return;
+        if let Err(error) = self.start_remote_cd(index, previous, Box::new(change)) {
+            self.sessions[index].app.flash(error.to_string());
         }
-        let workspace = change.workspace.clone();
-        let _transition = match SessionTransition::reserve(&self.sessions[index].handles) {
-            Ok(transition) => transition,
-            Err(error) => {
-                self.sessions[index].app.flash(error);
-                return;
+    }
+
+    fn land_step(&mut self, index: usize, landed: Landed) {
+        let runtime = &mut self.sessions[index];
+        match runtime.land_step(landed, &self.ctx) {
+            Ok(Some(_)) => {
+                let moved = format!("cd {}", runtime.app.state.session.cwd);
+                runtime.app.flash(moved);
             }
-        };
-        let context = Arc::clone(&change.context);
-        let display_path = change.display_path.clone();
-        if let Err(error) = self.sessions[index]
-            .app
-            .install_remote_working_directory(change)
-        {
-            self.sessions[index].app.flash(error);
-            return;
+            Ok(None) => {}
+            Err(error) => runtime.app.flash(error.to_string()),
         }
-        let history = self.sessions[index]
-            .app
-            .shared_history
-            .as_ref()
-            .map(|history| history.load().messages.as_ref().clone())
-            .unwrap_or_default();
-        self.sessions[index]
-            .handles
-            .rebind_workspace(workspace, context);
-        self.respawn_agent(index, history);
-        self.sessions[index].app.flash(format!("cd {display_path}"));
     }
 
     /// The one save trigger. A checkpoint writes only on a real change, so
     /// every tool result reaches disk within a frame while an idle session
     /// writes nothing.
     fn checkpoint_all(&mut self) {
-        for rt in &mut self.sessions {
+        for rt in self.sessions.iter_mut().filter(|rt| !rt.stepping()) {
             rt.app.checkpoint();
             if !rt.restore_transitions.is_empty() && !rt.app.has_lifecycle_work() {
                 match self
@@ -2621,6 +3365,7 @@ impl<'t> EventLoop<'t> {
     /// still drain their floats, or a plugin writing to a window nobody is
     /// looking at would lose the output.
     fn tick(&mut self) -> Dirty {
+        self.sync_linked_tabs();
         let blocked: Vec<_> = self
             .sessions
             .iter()
@@ -2629,6 +3374,9 @@ impl<'t> EventLoop<'t> {
         self.sync_auto_theme();
         let mut dirty = self.poll_appearance();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
+            if rt.stepping() {
+                continue;
+            }
             if i == self.focused {
                 dirty |= rt.app.tick();
             } else {
@@ -2647,16 +3395,14 @@ impl<'t> EventLoop<'t> {
         for (runtime, previous) in self.sessions.iter_mut().zip(blocked) {
             let current = runtime.app.sandbox_network_dispatch_blocker();
             if previous.is_some() && current.is_none() {
-                runtime.handles.queue.wake_dispatch();
+                runtime.handles.queue.sender().wake_dispatch();
             }
             if current == Some(NETWORK_RECOVERY) && previous != current {
                 runtime.app.flash(NETWORK_RECOVERY.into());
                 if runtime.app.status == Status::Streaming {
                     let run_id = runtime.app.begin_main_cancel(true, true);
-                    let _ = runtime
-                        .handles
-                        .cmd_tx
-                        .try_send(AgentCommand::Cancel { run_id });
+                    let run_id = runtime.latest_run(run_id);
+                    let _ = runtime.handles.run_command(AgentCommand::Cancel { run_id });
                 }
             }
         }
@@ -2790,7 +3536,7 @@ impl<'t> EventLoop<'t> {
                 let queues: Vec<_> = self
                     .sessions
                     .iter()
-                    .map(|runtime| runtime.handles.queue.clone())
+                    .map(|runtime| runtime.handles.queue.sender().clone())
                     .collect();
                 let _claims: Vec<_> = queues.iter().map(|queue| queue.lock_dispatch()).collect();
                 let admitted = admitted.and_then(|reservations| {
@@ -2933,11 +3679,11 @@ impl<'t> EventLoop<'t> {
             && self.sandbox_control.is_none()
             && SessionTransition::release_settled(
                 &mut self.sandbox_workflows,
-                self.sessions.iter().map(|runtime| &runtime.app),
+                self.sessions.iter().map(|runtime| &*runtime.app),
             )
         {
             for runtime in &self.sessions {
-                runtime.handles.queue.wake_dispatch();
+                runtime.handles.queue.sender().wake_dispatch();
             }
         }
     }
@@ -2999,51 +3745,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_agent(&mut self, idx: usize, envelope: Box<caudra_agent::Envelope>) {
-        let rt = &mut self.sessions[idx];
-        let current = is_current_top_level(rt.app.run_id, &envelope);
-        let terminal = current
-            && matches!(
-                &envelope.event,
-                AgentEvent::Done { .. } | AgentEvent::Error { .. }
-            );
-        match &envelope.event {
-            AgentEvent::QueueDrained => {
-                if current {
-                    rt.notifications.on_drain();
-                    let final_save = rt.delivery_idle();
-                    rt.app.persist_or_retry_background_delivery(
-                        final_save,
-                        DELIVERY_SITE_QUEUE_DRAINED,
-                        Instant::now(),
-                    );
-                }
-                return;
-            }
-            AgentEvent::QueueItemConsumed { .. } | AgentEvent::QueueBatchConsumed { .. }
-                if current =>
-            {
-                rt.notifications.on_queue_item_consumed();
-                if rt.app.exit_on_done {
-                    rt.app.clear_exit_request();
-                }
-            }
-            AgentEvent::TurnComplete(turn) if current => {
-                rt.notifications.on_turn_complete(&turn.message);
-            }
-            event if current => rt.notifications.on_done(event),
-            _ => {}
+        if let Some(actions) = self.sessions[idx].handle_agent(envelope) {
+            self.dispatch(idx, actions);
         }
-        let actions = self.sessions[idx].app.update(Msg::Agent(envelope));
-        if terminal {
-            let rt = &mut self.sessions[idx];
-            let final_save = rt.delivery_idle();
-            rt.app.persist_or_retry_background_delivery(
-                final_save,
-                DELIVERY_SITE_TERMINAL,
-                Instant::now(),
-            );
-        }
-        self.dispatch(idx, actions);
     }
 
     fn drain_channels(&mut self) -> Result<Dirty> {
@@ -3061,50 +3765,60 @@ impl<'t> EventLoop<'t> {
                 None => break,
             }
         }
+        for index in 0..self.sessions.len() {
+            if self.sessions[index].stepping() {
+                continue;
+            }
+            let lagging = self.sessions[index].app.lagging_events;
+            if let Some(actions) = self.sessions[index].follow_events() {
+                self.dispatch(index, actions);
+                dirty = Dirty::YES;
+            }
+            dirty |= Dirty::from(lagging != self.sessions[index].app.lagging_events);
+        }
 
-        let slot_model = self.ctx.model_slot.load();
-        let spec = slot_model.model.spec();
-        for rt in &mut self.sessions {
-            if rt.app.state.session.model != spec
-                || rt.app.state.model.context_window != slot_model.model.context_window
+        if self.models_discovered.try_recv().is_ok() {
+            self.refresh_model_slots();
+        }
+        for rt in self.sessions.iter_mut().filter(|rt| !rt.stepping()) {
+            let slot = rt.handles.model_slot.load();
+            if rt.app.state.session.model != slot.model.spec()
+                || rt.app.state.model.context_window != slot.model.context_window
             {
-                rt.app.update_model(&slot_model.model);
+                rt.app.update_model(&slot.model);
                 dirty = Dirty::YES;
             }
         }
-        drop(slot_model);
 
+        dirty |= self.advance_releases();
+        dirty |= self.advance_vacates();
+        dirty |= self.advance_local_removal();
         // `emit_focus_change` and `emit_status_changes` only fire Lua
         // autocmds. Anything a handler does comes back as a `UiAction` on the
         // next wake, which repaints then.
         self.emit_focus_change();
         dirty |= self.sync_peers();
         dirty |= self.sync_peer_work();
-        dirty |= self.start_mailbox_runs();
         for runtime in &mut self.sessions {
             dirty |= Dirty::from(runtime.app.observe_terminal_saves());
+            runtime.commit_selection();
         }
-        dirty |= self.start_peer_runs();
         for runtime in &self.sessions {
-            let ready = runtime.app.status == Status::Idle
-                && !runtime.app.awaiting_input()
-                && !runtime.app.has_session_work()
-                && !runtime.app.automatic_wakes_suppressed
-                && !runtime.app.holds_recovery_text()
-                && runtime.app.shell.active_ids().is_empty();
-            runtime.handles.queue.allow_next_turn(ready);
+            runtime.handles.allow_next_turn(runtime.next_turn_ready());
+            runtime.handles.allow_automatic_runs(&runtime.app);
         }
         for runtime in &mut self.sessions {
             dirty |= runtime.sync_adopted_selection();
             runtime.request_settled_adoption();
         }
-        dirty |= self.start_interrupted_resumes();
-        dirty |= self.start_goal_checkins();
-        dirty |= self.sync_automations();
+        dirty |= self.restore_interruptions();
+        self.sync_automations();
+        self.sync_config_watches();
         self.emit_status_changes();
         self.publish_live_sessions();
         dirty |= self.emit_task_changes();
         self.emit_pane_signals();
+        self.report_presences();
         // An `exit_on_done` exit waits on `QueueDrained`; a dead agent loop
         // can never send it, so fail instead of hanging forever.
         if let Some(runtime) = self.sessions.iter().find(|rt| {
@@ -3255,7 +3969,7 @@ impl<'t> EventLoop<'t> {
             if !focused {
                 background.push((rt.app.state.session.title.clone(), previous, status));
             }
-            handle.fire_autocmd(
+            handle.fire_session_autocmd(
                 "SessionStatusChanged",
                 json!({
                     "session_id": rt.id(),
@@ -3263,6 +3977,7 @@ impl<'t> EventLoop<'t> {
                     "status": status.as_str(),
                     "focused": focused,
                 }),
+                rt.app.local_directory(),
             );
         }
         // A session you cannot see has no other way to say it wants you, so
@@ -3284,8 +3999,9 @@ impl<'t> EventLoop<'t> {
         for rt in &mut self.sessions {
             dirty |= rt.app.reconcile_tasks();
             let session_id = rt.app.state.session.id;
+            let directory = rt.app.local_directory();
             diff_task_states(&mut rt.last_tasks, rt.app.task_states(), |task| {
-                handle.fire_autocmd(
+                handle.fire_session_autocmd(
                     "TaskStatusChanged",
                     json!({
                         "session_id": session_id,
@@ -3293,6 +4009,7 @@ impl<'t> EventLoop<'t> {
                         "name": task.name,
                         "status": task.status,
                     }),
+                    directory.clone(),
                 );
             });
         }
@@ -3330,7 +4047,7 @@ impl<'t> EventLoop<'t> {
                 rt.notifications.reconcile(
                     rt.app.attention(),
                     rt.last_status,
-                    rt.handles.queue.is_empty(),
+                    rt.handles.queue.sender().is_empty(),
                     self.terminal_focused,
                 )
             } else {
@@ -3364,6 +4081,7 @@ impl<'t> EventLoop<'t> {
                 activity: Some(rt.display_status().activity()),
                 focused: i == self.focused,
                 checkout: None,
+                arrangement: SessionArrangement::default(),
             })
             .collect();
         if self.ctx.live_sessions.load().as_slice() != rows {
@@ -3391,176 +4109,27 @@ impl<'t> EventLoop<'t> {
             .fire_autocmd("SessionFocusChanged", data);
     }
 
-    /// One turn per quiet session for everything that arrived while it was
-    /// busy: mailbox wakes and settled workflow runs share the preamble, so a
-    /// burst of either wakes the model once.
-    fn start_mailbox_runs(&mut self) -> Dirty {
-        if crate::sandbox::transfer::active() {
-            return Dirty::NO;
-        }
-        let now = Instant::now();
-        let ready: Vec<_> = self
-            .sessions
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, runtime)| {
-                if !runtime.parent_ready()
-                    || runtime.app.status != Status::Idle
-                    || runtime.app.awaiting_input()
-                    || runtime.app.automatic_wakes_suppressed
-                    || runtime.app.sandbox_network_dispatch_blocker().is_some()
-                {
-                    return None;
-                }
-                if !runtime.app.persist_or_retry_background_delivery(
-                    true,
-                    DELIVERY_SITE_MAILBOX,
-                    now,
-                ) {
-                    return None;
-                }
-                if runtime.app.background_delivery.pending() {
-                    return None;
-                }
-                let mut preamble = runtime.handles.claim_mailbox_wake();
-                let woken = !preamble.is_empty();
-                match runtime.app.claim_workflow_completions() {
-                    Ok(messages) => preamble.extend(messages),
-                    Err(error) => {
-                        runtime.app.release_background_claims();
-                        runtime.app.delivery_failed(
-                            DELIVERY_SITE_WORKFLOW_CLAIM,
-                            DeliveryFailure::Save(error),
-                            now,
-                        );
-                        return None;
-                    }
-                }
-                let claimed_before_background = preamble.len();
-                if let Some(background) = &runtime.handles.background {
-                    match background.claim_messages() {
-                        Ok(messages) => {
-                            runtime.app.background_claims = messages.clone();
-                            preamble.extend(messages);
-                        }
-                        Err(error) => {
-                            runtime.app.release_background_claims();
-                            let failure = if background.failure().is_some() {
-                                DeliveryFailure::Halted(error)
-                            } else {
-                                DeliveryFailure::Save(error)
-                            };
-                            runtime.app.delivery_failed(
-                                DELIVERY_SITE_BACKGROUND_CLAIM,
-                                failure,
-                                now,
-                            );
-                            return None;
-                        }
-                    }
-                }
-                let started_by = wake_origin(
-                    woken,
-                    claimed_before_background,
-                    preamble.len() - claimed_before_background,
-                );
-                (!preamble.is_empty()).then_some((index, preamble, started_by))
-            })
-            .collect();
-
-        let dirty = Dirty::from(!ready.is_empty());
-        for (index, preamble, started_by) in ready {
-            let actions = self.sessions[index]
-                .app
-                .start_mailbox_run(preamble, started_by);
-            if actions.is_empty() {
-                self.sessions[index].app.release_background_claims();
-                self.sessions[index].app.delivery_failed(
-                    DELIVERY_SITE_MAILBOX_RUN,
-                    DeliveryFailure::Save(WAKE_RUN_NOT_STARTED.into()),
-                    now,
-                );
-            }
-            self.dispatch(index, actions);
-        }
-        dirty
-    }
-
     /// Lets each session's automations see this tick, and a settled session start the turn its
-    /// next `next` delivery asks for. Unlike the wakes above, a delivery goes on while automatic
-    /// wakes are suppressed: the runtime's own latch and limits hold it.
-    fn sync_automations(&mut self) -> Dirty {
-        let mut dirty = Dirty::NO;
-        for index in 0..self.sessions.len() {
-            if let Some(actions) = self.sessions[index].sync_automations() {
-                self.dispatch(index, actions);
-                dirty = Dirty::YES;
-            }
+    /// next `next` delivery asks for.
+    fn sync_automations(&mut self) {
+        for runtime in &mut self.sessions {
+            runtime.sync_automations();
         }
-        dirty
     }
 
-    /// Takes what a session's reopening found cut off, and resumes it once
-    /// the session is quiet enough for a run of its own.
-    fn start_interrupted_resumes(&mut self) -> Dirty {
+    /// Shows what each session's reopening found cut off. Under `auto` the session resumes it
+    /// on its own.
+    fn restore_interruptions(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         let configured = self.ctx.config.resume_interrupted;
         let max_age_hours = self.ctx.config.resume_max_age_hours;
         for runtime in &mut self.sessions {
-            if let Some((work, dangling)) = runtime.handles.interrupted.take() {
+            if let Some((work, dangling)) = runtime.handles.restored.take() {
                 runtime
                     .app
                     .restore_interruption(work, dangling, configured, max_age_hours);
                 dirty = Dirty::YES;
             }
-        }
-        if crate::sandbox::transfer::active() {
-            return dirty;
-        }
-        let ready: Vec<_> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, runtime)| {
-                (runtime.quiescent()
-                    && runtime.handles.queue.is_empty()
-                    && runtime.app.sandbox_network_dispatch_blocker().is_none()
-                    && runtime.app.interrupted_resume_due())
-                .then_some(index)
-            })
-            .collect();
-        for index in ready {
-            let actions = self.sessions[index].app.resume_interrupted();
-            self.dispatch(index, actions);
-            dirty = Dirty::YES;
-        }
-        dirty
-    }
-
-    fn start_goal_checkins(&mut self) -> Dirty {
-        if crate::sandbox::transfer::active() {
-            return Dirty::NO;
-        }
-        let now = Instant::now();
-        let ready: Vec<_> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, runtime)| {
-                (runtime.quiescent()
-                    && runtime.handles.queue.is_empty()
-                    && !runtime.app.automatic_wakes_suppressed
-                    && !runtime.app.background_delivery.retry_pending(now)
-                    && runtime.app.sandbox_network_dispatch_blocker().is_none()
-                    && runtime.app.goal_checkin_due()
-                    && runtime.handles.active_background_tasks() == 0)
-                    .then_some(index)
-            })
-            .collect();
-        let dirty = Dirty::from(!ready.is_empty());
-        for index in ready {
-            let actions = self.sessions[index].app.start_goal_checkin();
-            self.dispatch(index, actions);
         }
         dirty
     }
@@ -3574,10 +4143,9 @@ impl<'t> EventLoop<'t> {
             return;
         }
         match req {
-            SessionRequest::List => {
+            SessionRequest::List { cwd } => {
                 let storage = self.ctx.storage.clone();
                 smol::unblock(move || {
-                    let cwd = std::env::current_dir().unwrap_or_default();
                     let reply = AppSession::list(&cwd.to_string_lossy(), &storage)
                         .map_err(|e| e.to_string())
                         .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
@@ -3630,10 +4198,13 @@ impl<'t> EventLoop<'t> {
             SessionRequest::Current => {
                 let _ = reply_tx.send(Ok(json!(self.sessions[self.focused].id())));
             }
-            SessionRequest::New { prompt, focus } => {
+            SessionRequest::New { prompt, focus, cwd } => {
+                if let Err(error) = self.admit_new_session(&cwd) {
+                    let _ = reply_tx.send(Err(error));
+                    return;
+                }
                 let session = {
                     let slot = self.ctx.model_slot.load();
-                    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
                     AppSession::new(&slot.model.spec(), &cwd.to_string_lossy())
                 };
                 let lease = match SessionLease::acquire(&self.ctx.storage, session.id) {
@@ -3647,6 +4218,7 @@ impl<'t> EventLoop<'t> {
                     SessionTab {
                         session,
                         lease,
+                        link_private: false,
                         cursor: None,
                     },
                     Vec::new(),
@@ -3686,18 +4258,18 @@ impl<'t> EventLoop<'t> {
                 };
                 let _ = reply_tx.send(idx.and_then(|idx| self.submit_text(idx, text, admission)));
             }
-            SessionRequest::Focus { id } => {
-                let reply = parse_session_id(&id)
-                    .and_then(|id| self.focus_session(id))
-                    .map(|()| json!(true));
-                let _ = reply_tx.send(reply);
-            }
-            SessionRequest::SetTitle { id, title } => {
-                let reply = parse_session_id(&id)
-                    .and_then(|id| self.set_session_title(id, &title))
-                    .map(|()| json!(true));
-                let _ = reply_tx.send(reply);
-            }
+            SessionRequest::Focus { id } => match parse_session_id(&id) {
+                Ok(id) => self.focus_session(id, Asker::Reply(reply_tx), None),
+                Err(error) => {
+                    let _ = reply_tx.send(Err(error));
+                }
+            },
+            SessionRequest::SetTitle { id, title } => match parse_session_id(&id) {
+                Ok(id) => self.set_session_title(id, &title, Asker::Reply(reply_tx)),
+                Err(error) => {
+                    let _ = reply_tx.send(Err(error));
+                }
+            },
         }
     }
 
@@ -3706,6 +4278,7 @@ impl<'t> EventLoop<'t> {
     /// another process could reopen the session halfway through it.
     fn release_for_delete(&mut self, id: CaudraId) -> Result<Arc<SessionLease>, String> {
         let Some(i) = self.position(id) else {
+            self.ctx.releases.settle(id);
             return SessionLease::acquire(&self.ctx.storage, id)
                 .map(Arc::new)
                 .map_err(|error| error.to_string());
@@ -3716,10 +4289,7 @@ impl<'t> EventLoop<'t> {
         if !self.sessions[i].quiescent() {
             return Err(DELETE_BUSY_ERR.into());
         }
-        let SessionRuntime {
-            mut handles, lease, ..
-        } = self.remove_runtime(i);
-        handles.shutdown_workflow();
+        let SessionRuntime { handles, lease, .. } = self.remove_runtime(i);
         handles.cancel();
         Ok(lease)
     }
@@ -3733,7 +4303,7 @@ impl<'t> EventLoop<'t> {
             return Err(DELETE_BUSY_ERR.into());
         }
         let lease = Arc::clone(&focused.lease);
-        self.reset_in_place(self.focused)?;
+        self.reset_in_place(self.focused, App::prepare_session_reset)?;
         Ok(lease)
     }
 
@@ -3749,34 +4319,72 @@ impl<'t> EventLoop<'t> {
     }
 
     /// A live session is retitled in memory and saved on its own schedule; a
-    /// stored one is loaded, retitled, and written back under a lease.
-    fn set_session_title(&mut self, id: CaudraId, title: &str) -> Result<(), String> {
-        let title = normalize_title(title);
+    /// stored one is loaded, retitled, and written back under a lease, off the
+    /// loop, and `asker` hears how it went once it lands.
+    fn set_session_title(&mut self, id: CaudraId, title: &str, asker: Asker) {
         if let Some(i) = self.position(id) {
-            self.sessions[i].app.state.session_mut().set_title(title);
-            return Ok(());
+            let outcome = self
+                .session_control(i, |reply| ControlRequest::SetTitle {
+                    title: title.to_owned(),
+                    reply,
+                })
+                .map_err(|error| error.to_string());
+            self.answer(asker, outcome);
+            return;
         }
-        let _lease =
-            SessionLease::acquire(&self.ctx.storage, id).map_err(|error| error.to_string())?;
-        let mut session = load_app_session(id, &self.ctx.storage).map_err(|e| e.to_string())?;
-        session.set_title(title);
-        self.ctx
-            .storage_writer
-            .save_sync(Arc::new(session))
-            .map_err(|error| error.to_string())
+        let title = normalize_title(title);
+        let storage = self.ctx.storage.clone();
+        let writer = Arc::clone(&self.ctx.storage_writer);
+        let retitled = self.retitled_tx.clone();
+        self.ctx.releases.lease_off_loop(id, move || {
+            let outcome = retitle_stored(&storage, &writer, id, title);
+            let _ = retitled.send(Retitled { asker, outcome });
+        });
+    }
+
+    fn answer(&mut self, asker: Asker, outcome: Result<(), String>) {
+        match (asker, outcome) {
+            (Asker::Reply(reply), outcome) => {
+                let _ = reply.send(outcome.map(|()| json!(true)));
+            }
+            (Asker::Tab(_), Ok(())) => {}
+            (Asker::Tab(tab), Err(error)) => self.flash_tab(tab, error),
+        }
+    }
+
+    /// Flashes on tab `tab`, or on the focused one once it closed or when none is named.
+    fn flash_tab(&mut self, tab: Option<CaudraId>, message: String) {
+        let index = tab.and_then(|id| self.position(id)).unwrap_or(self.focused);
+        self.sessions[index].app.flash(message);
     }
 
     /// The prompt that opened the session, which is what a title is about. A
-    /// live session answers from memory; a stored one is read under a lease,
-    /// the same way [`Self::set_session_title`] writes one back.
-    fn session_opening_prompt(&self, id: CaudraId) -> Result<String, String> {
+    /// live session answers from memory; a stored one is read under a lease
+    /// off the loop, the way [`retitle_stored`] writes one back, and comes
+    /// back as [`Wake::OpeningPrompt`].
+    fn read_opening_prompt(&mut self, id: CaudraId, tab: CaudraId) {
         if let Some(i) = self.position(id) {
-            return opening_prompt(self.sessions[i].app.state.session.messages());
+            let prompt = opening_prompt(self.sessions[i].app.state.session.messages());
+            self.name_session(OpeningPrompt { id, tab, prompt });
+            return;
         }
-        let _lease =
-            SessionLease::acquire(&self.ctx.storage, id).map_err(|error| error.to_string())?;
-        let session = load_app_session(id, &self.ctx.storage).map_err(|e| e.to_string())?;
-        opening_prompt(session.messages())
+        let storage = self.ctx.storage.clone();
+        let opening = self.opening_tx.clone();
+        self.ctx.releases.lease_off_loop(id, move || {
+            let prompt = stored_opening_prompt(&storage, id);
+            let _ = opening.send(OpeningPrompt { id, tab, prompt });
+        });
+    }
+
+    /// Tells the tab that asked, or the focused one once it closed.
+    fn name_session(&mut self, OpeningPrompt { id, tab, prompt }: OpeningPrompt) {
+        match prompt {
+            Ok(prompt) => {
+                self.spawn_title(id, prompt);
+                self.flash_tab(Some(tab), NAMING_SESSION.into());
+            }
+            Err(error) => self.flash_tab(Some(tab), error),
+        }
     }
 
     /// Detached, because a title takes a network round trip and the picker
@@ -3822,7 +4430,12 @@ impl<'t> EventLoop<'t> {
             let policy = Arc::clone(&self.ctx.model_policy);
             let caveat_tx = self.caveat_tx.clone();
             smol::spawn(async move {
-                let events = autopilot_caveats(&autopilot, decisions, chat_model, policy).await;
+                let mut events = Vec::new();
+                if let Some(caveats) =
+                    autopilot_caveats(&autopilot, decisions, chat_model, policy).await
+                {
+                    caveats.announce(&autopilot, |event| events.push(event));
+                }
                 if !events.is_empty() {
                     let _ = caveat_tx.send(AutopilotCaveats { id, events });
                 }
@@ -3832,9 +4445,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn apply_generated_title(&mut self, id: CaudraId, result: Result<String, String>) {
-        let outcome = result.and_then(|title| self.set_session_title(id, &title));
-        if let Err(error) = outcome {
-            self.focused_app().flash(error);
+        match result {
+            Ok(title) => self.set_session_title(id, &title, Asker::Tab(None)),
+            Err(error) => self.focused_app().flash(error),
         }
     }
 
@@ -3889,25 +4502,29 @@ impl<'t> EventLoop<'t> {
             commits: Vec::new(),
             paste_ranges: Vec::new(),
         };
-        match self.sessions[idx]
-            .app
-            .submit_prompt_with_admission(msg, admission)
+        match self
+            .session_control(idx, |reply| {
+                ControlRequest::Queue(QueueRequest::Submit {
+                    prompt: QueuePrompt::Draft(msg),
+                    admission,
+                    controller: None,
+                    reply,
+                })
+            })
+            .map_err(|error| error.to_string())?
+            .outcome
         {
-            SubmitOutcome::Started(actions) => {
-                self.dispatch(idx, actions);
-                Ok(json!("started"))
-            }
-            SubmitOutcome::Queued => Ok(json!(match admission {
-                caudra_agent::PromptAdmission::Queue => "queued",
-                caudra_agent::PromptAdmission::Steer => "steered",
-                caudra_agent::PromptAdmission::Interrupt => unreachable!(),
-            })),
-            SubmitOutcome::Replacing(actions) => {
-                self.dispatch(idx, actions);
-                Ok(json!("replacing"))
-            }
-            SubmitOutcome::Rejected(e) => Err(e.into()),
-            SubmitOutcome::NeedsModeDecision(_) => Err(crate::app::MODE_DECISION_ERR.into()),
+            QueueOutcome::Started { .. } => Ok(json!("started")),
+            QueueOutcome::Queued(_) => Ok(json!("queued")),
+            QueueOutcome::Steered(_) => Ok(json!("steered")),
+            QueueOutcome::Replaced { .. } => Ok(json!("replacing")),
+            QueueOutcome::Refused(reason) => Err(match reason {
+                QueueRefusal::PlanChoice => crate::app::MODE_DECISION_ERR.into(),
+                QueueRefusal::Closed => crate::app::queue::NO_QUEUE_ERR.into(),
+                QueueRefusal::Busy => crate::app::queue::REPLACE_BUSY_ERR.into(),
+                QueueRefusal::Held => crate::app::queue::HELD_QUEUE_ERR.into(),
+                QueueRefusal::AdmissionBlocked(message) => message,
+            }),
         }
     }
 
@@ -3915,29 +4532,41 @@ impl<'t> EventLoop<'t> {
         self.sessions.iter().position(|rt| rt.id() == id)
     }
 
-    /// The single place that removes a runtime: keeps `focused` pointing at
-    /// the same session afterwards. The focused runtime itself is never
-    /// removable, so `sessions` stays non-empty.
     fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
-        debug_assert_ne!(idx, self.focused);
-        let mut rt = self.sessions.remove(idx);
-        rt.close_peer();
-        if idx < self.focused {
-            self.focused -= 1;
-        }
-        rt
+        remove_tab(&mut self.sessions, &mut self.focused, idx)
     }
 
     fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
-        rt.install_peer(&self.ctx);
+        rt.install_peer();
+        rt.sync_link(&self.ctx, self.linked.as_ref());
         self.sessions.push(rt);
+        self.refresh_link_status();
         self.sessions.len() - 1
     }
 
     /// Focus a live session, or bring a stored one up: in place when the
     /// focused session is a blank idle one (nothing worth keeping), otherwise
-    /// as a new runtime so the session you came from stays live.
-    fn focus_session(&mut self, id: CaudraId) -> Result<(), String> {
+    /// as a new runtime so the session you came from stays live. `asker`
+    /// hears how it went, and `jump` is the hit to land on once it is focused.
+    fn focus_session(&mut self, id: CaudraId, asker: Asker, jump: Option<HistoryRef>) {
+        let focus = Joined { asker, jump };
+        if let Some(open) = self.pending_opens.iter_mut().find(|open| open.id == id) {
+            return open.joined.push(focus);
+        }
+        match self.bring_up(id) {
+            Ok(None) => self.focus_landed(id, focus),
+            Ok(Some(FocusOpen {
+                tab,
+                loading,
+                timing,
+            })) => self.open_tab(tab, OpenThen::Focus(timing), vec![focus], loading),
+            Err(error) => self.answer(focus.asker, Err(error)),
+        }
+    }
+
+    /// Focuses session `id`, unless it needs a runtime of its own, which
+    /// comes back to open.
+    fn bring_up(&mut self, id: CaudraId) -> Result<Option<FocusOpen>, String> {
         if crate::sandbox::transfer::active() && self.sessions[self.focused].id() != id {
             self.cancel_transfers();
             return Err(
@@ -3950,7 +4579,7 @@ impl<'t> EventLoop<'t> {
                 self.sessions[i].app.workspace_session.as_ref(),
             )?;
             self.focused = i;
-            return Ok(());
+            return Ok(None);
         }
         let started = Instant::now();
         let mut phase_start = started;
@@ -3962,6 +4591,7 @@ impl<'t> EventLoop<'t> {
         // The title is unknown until the session is read.
         let loading = self.show_loading("");
         let progress = loading.progress();
+        self.ctx.releases.settle(id);
         let lease = Arc::new(
             SessionLease::acquire(&self.ctx.storage, id)
                 .map_err(|error| format!("Failed to open session: {error}"))?,
@@ -3981,45 +4611,257 @@ impl<'t> EventLoop<'t> {
         let focused = &mut self.sessions[self.focused];
         let reuses_tab = focused.quiescent()
             && !focused.app.has_content()
-            && self.ctx.workspace_session.is_none();
+            && self.ctx.workspace_session.is_none()
+            && same_directory(
+                Path::new(&focused.app.state.session.cwd),
+                Path::new(&session.cwd),
+            );
         if reuses_tab {
             let model = focused.app.state.model.clone();
-            focused.close_peer();
-            let loaded = match focused
-                .app
-                .apply_loaded_session_reporting(session, &model, progress)
-            {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    focused.install_peer(&self.ctx);
-                    return Err(error);
-                }
-            };
+            let loaded = focused.replace_session(
+                &self.ctx,
+                |app| app.prepare_load(session, progress),
+                |app, prepared| app.commit_load(prepared, &model, progress),
+            )?;
             focused.app.state.system_prompt_profile_name = profile_name;
             focused.app.state.system_prompt_profile = profile;
             focused.app.state.system_prompt_profile_override =
                 self.ctx.prompt_profile_override.is_some();
-            let old_lease = std::mem::replace(&mut self.sessions[self.focused].lease, lease);
+            let old_lease = mem::replace(&mut self.sessions[self.focused].lease, lease);
             self.loading = loading;
             log_session_opened(id, reuses_tab, lease_ms, read_ms, lap(), started);
             self.dispatch(self.focused, vec![Action::LoadSession(Box::new(loaded))]);
-            drop(old_lease);
-            return Ok(());
+            self.ctx.releases.let_go(old_lease);
+            return Ok(None);
         }
-        let runtime = self.ctx.spawn_runtime(
-            SessionTab {
+        Ok(Some(FocusOpen {
+            tab: SessionTab {
                 session,
                 lease,
+                link_private: false,
                 cursor: None,
             },
-            Vec::new(),
-            progress,
-        )?;
-        self.loading = loading;
-        log_session_opened(id, reuses_tab, lease_ms, read_ms, lap(), started);
-        let idx = self.push_runtime(runtime);
-        self.focused = idx;
-        Ok(())
+            loading,
+            timing: OpenTiming {
+                started,
+                lease_ms,
+                read_ms,
+                read: phase_start,
+            },
+        }))
+    }
+
+    /// Tells `focus`'s asker session `id` is focused, then lands on its jump.
+    fn focus_landed(&mut self, id: CaudraId, Joined { asker, jump }: Joined) {
+        self.answer(asker, Ok(()));
+        let focused = &mut self.sessions[self.focused].app;
+        if let Some(reference) = jump
+            && focused.state.session.id == id
+        {
+            focused.jump_to_history(reference);
+        }
+    }
+
+    /// Opens `tab` in a tab of its own, does what `then` says, and lands the
+    /// `joined` focuses. A remote session waits for its round trips off the
+    /// loop, behind every open asked before it, with `loading` up meanwhile.
+    fn open_tab(
+        &mut self,
+        tab: SessionTab,
+        then: OpenThen,
+        joined: Vec<Joined>,
+        loading: LoadingScreen,
+    ) {
+        let model = self.ctx.model_slot.load_full();
+        let Some(workspace) = self.ctx.workspace_session.clone() else {
+            let runtime = self
+                .ctx
+                .spawn_runtime_on(tab, model, Vec::new(), loading.progress());
+            return self.opened(runtime, then, joined, loading);
+        };
+        let AdmittedTab {
+            session,
+            lease,
+            started,
+        } = match self.ctx.admit_tab(tab) {
+            Ok(admitted) => admitted,
+            Err(error) => return self.opened(Err(error), then, joined, loading),
+        };
+        self.pending_opens.push_back(PendingOpen {
+            id: session.id,
+            lease,
+            started,
+            model,
+            then,
+            joined,
+            loading,
+            resume: Some(Box::pin(resume_remote(
+                session,
+                workspace,
+                self.ctx.config.features,
+            ))),
+        });
+        self.resume_next();
+    }
+
+    /// Starts the round trips of the oldest remote open, unless they run.
+    fn resume_next(&mut self) {
+        let Some(resume) = self
+            .pending_opens
+            .front_mut()
+            .and_then(|open| open.resume.take())
+        else {
+            return;
+        };
+        let resumed = self.resumed_tx.clone();
+        smol::spawn(async move {
+            let _ = resumed.send(Box::new(resume.await));
+        })
+        .detach();
+    }
+
+    /// Starts the runtime of the oldest remote open, whose round trips came
+    /// back, and the round trips of the next one.
+    fn finish_open(&mut self, resumed: Resumed) {
+        let Some(PendingOpen {
+            lease,
+            started,
+            model,
+            then,
+            joined,
+            loading,
+            ..
+        }) = self.pending_opens.pop_front()
+        else {
+            return;
+        };
+        self.resume_next();
+        let runtime = resumed.and_then(|(session, remote)| {
+            self.ctx.finish_runtime(
+                AdmittedTab {
+                    session,
+                    lease,
+                    started,
+                },
+                Some(remote),
+                model,
+                Vec::new(),
+                loading.progress(),
+            )
+        });
+        self.opened(runtime, then, joined, loading);
+    }
+
+    /// Puts the runtime an open started in a tab of its own as `then` says,
+    /// or tells whoever asked why it did not start, then lands the `joined`
+    /// focuses or tells them why they cannot.
+    fn opened(
+        &mut self,
+        runtime: Result<SessionRuntime, String>,
+        then: OpenThen,
+        joined: Vec<Joined>,
+        loading: LoadingScreen,
+    ) {
+        let landed = match runtime {
+            Ok(runtime) => self.place(runtime, then, loading),
+            Err(error) => {
+                drop(loading);
+                self.refuse_open(then, error.clone());
+                Err(error)
+            }
+        };
+        for focus in joined {
+            match &landed {
+                Ok(id) => {
+                    if let Some(index) = self.position(*id) {
+                        self.focused = index;
+                    }
+                    self.focus_landed(*id, focus);
+                }
+                Err(error) => self.answer(focus.asker, Err(error.clone())),
+            }
+        }
+    }
+
+    /// Tells whoever `then` answers to that its tab did not open.
+    fn refuse_open(&mut self, then: OpenThen, error: String) {
+        match then {
+            OpenThen::Focus(_) => {}
+            OpenThen::Fork { source, .. }
+            | OpenThen::Fresh { source, .. }
+            | OpenThen::Plan { source, .. } => self.flash_tab(Some(source), error),
+            OpenThen::LinkedFork(fork) => fork.refuse(error),
+        }
+    }
+
+    /// Puts `runtime` in a tab of its own as `then` says, and names the
+    /// session that landed, or why none did.
+    fn place(
+        &mut self,
+        runtime: SessionRuntime,
+        then: OpenThen,
+        loading: LoadingScreen,
+    ) -> Result<CaudraId, String> {
+        let id = runtime.id();
+        match then {
+            OpenThen::Focus(timing) => {
+                self.loading = loading;
+                let open_ms = timing.read.elapsed().as_millis() as u64;
+                log_session_opened(
+                    id,
+                    false,
+                    timing.lease_ms,
+                    timing.read_ms,
+                    open_ms,
+                    timing.started,
+                );
+                self.focused = self.push_runtime(runtime);
+            }
+            OpenThen::Fork { notice, .. } => {
+                self.loading = loading;
+                let child = self.push_runtime(runtime);
+                if let Some(message) = notice {
+                    self.sessions[child].app.flash(message);
+                }
+                self.sessions[child].app.checkpoint_now();
+                self.focused = child;
+                caudra_otel::emit::session_started(
+                    caudra_otel::emit::START_FORK,
+                    Some(&id.to_string()),
+                );
+            }
+            OpenThen::Fresh { rest, .. } => {
+                self.focused = self.push_runtime(runtime);
+                caudra_otel::emit::session_started(
+                    caudra_otel::emit::START_FRESH,
+                    Some(&id.to_string()),
+                );
+                self.dispatch(self.focused, rest);
+            }
+            OpenThen::Plan { source, handoff } => {
+                let source = self.position(source);
+                let checked = source.map(|index| &*self.sessions[index].app);
+                let runtime = admit_plan_runtime(checked, runtime).inspect_err(|error| {
+                    let tab = source.map(|index| self.sessions[index].id());
+                    self.flash_tab(tab, error.clone());
+                })?;
+                if let Some(index) = source {
+                    self.sessions[index].app.consume_plan();
+                }
+                let child = self.push_runtime(runtime);
+                self.focused = child;
+                caudra_otel::emit::session_started(
+                    caudra_otel::emit::START_FRESH,
+                    Some(&id.to_string()),
+                );
+                let app = &mut self.sessions[child].app;
+                app.adopt_plan(&handoff);
+                let actions = app.finish_plan_handoff(*handoff);
+                self.dispatch(child, actions);
+            }
+            OpenThen::LinkedFork(fork) => return self.land_linked_fork(runtime, *fork),
+        }
+        Ok(id)
     }
 
     fn cancel_transfers(&mut self) {
@@ -4048,7 +4890,7 @@ impl<'t> EventLoop<'t> {
             .then_some(runtime.id());
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {
-                let actions = self.sessions[self.focused].app.update(msg);
+                let actions = self.controlled_input(self.focused, msg);
                 self.dispatch(self.focused, actions);
             }
             let runtime = &mut self.sessions[self.focused];
@@ -4198,11 +5040,12 @@ impl<'t> EventLoop<'t> {
         (latest, leftover)
     }
 
-    fn dispatch(&mut self, mut idx: usize, actions: Vec<Action>) {
+    fn dispatch(&mut self, idx: usize, actions: Vec<Action>) {
         if crate::sandbox::transfer::active() {
             return;
         }
-        for action in actions {
+        let mut actions = actions.into_iter();
+        while let Some(action) = actions.next() {
             if self.relocation.is_some() {
                 break;
             }
@@ -4211,66 +5054,77 @@ impl<'t> EventLoop<'t> {
                 continue;
             }
             if matches!(&action, Action::RequestNewSession) {
-                if !self.request_new_session(idx) {
-                    break;
-                }
-                idx = self.focused;
-                continue;
+                self.request_new_session(idx, actions.collect());
+                break;
             }
             self.handle_action(idx, action);
         }
         let _ = self.sync_peers();
     }
 
-    fn request_new_session(&mut self, idx: usize) -> bool {
-        if !self.sessions[idx].work_quiescent() {
-            let runtime = match self
-                .ctx
-                .spawn_fresh_runtime(&self.sessions[idx].app.state.session, None)
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    self.sessions[idx].app.flash(error);
-                    return false;
-                }
-            };
-            let child = self.push_runtime(runtime);
-            self.focused = child;
-            caudra_otel::emit::session_started(
-                caudra_otel::emit::START_FRESH,
-                Some(&self.sessions[child].id().to_string()),
-            );
-            return true;
+    /// Refuses a new session in `cwd` while a removal holds the worktree it
+    /// is in.
+    fn admit_new_session(&self, cwd: &Path) -> Result<(), String> {
+        if self
+            .linked
+            .as_ref()
+            .is_some_and(|linked| linked.being_removed(cwd))
+        {
+            return Err(BEING_REMOVED.into());
         }
-        match self.reset_in_place(idx) {
-            Ok(()) => true,
-            Err(error) => {
-                self.sessions[idx].app.flash(error);
-                false
+        Ok(())
+    }
+
+    /// `/new` from the tab at `idx`, then `rest`, the actions that followed
+    /// it, in the tab focused once the new session is.
+    fn request_new_session(&mut self, idx: usize, rest: Vec<Action>) {
+        let cwd = Path::new(&self.sessions[idx].app.state.session.cwd);
+        if let Err(error) = self.admit_new_session(cwd) {
+            return self.sessions[idx].app.flash(error);
+        }
+        if !self.sessions[idx].work_quiescent() {
+            let source = self.sessions[idx].id();
+            match self
+                .ctx
+                .fresh_tab(&self.sessions[idx].app.state.session, None)
+            {
+                Ok(tab) => self.open_tab(
+                    tab,
+                    OpenThen::Fresh { source, rest },
+                    Vec::new(),
+                    LoadingScreen::idle(),
+                ),
+                Err(error) => self.sessions[idx].app.flash(error),
             }
+            return;
+        }
+        match self.reset_in_place(idx, App::prepare_session_reset) {
+            Ok(()) => self.dispatch(self.focused, rest),
+            Err(error) => self.sessions[idx].app.flash(error),
         }
     }
 
-    /// Swaps a fresh session into the runtime at `idx`, the way an idle
-    /// `/new` does. The retiring session is saved and its runtime work torn
-    /// down before this returns.
-    fn reset_in_place(&mut self, idx: usize) -> Result<(), String> {
-        self.sessions[idx].close_peer();
-        match self.sessions[idx].app.try_reset_session() {
-            Ok(actions) => {
-                self.dispatch(idx, actions);
-                Ok(())
-            }
-            Err(error) => {
-                self.sessions[idx].install_peer(&self.ctx);
-                Err(error)
-            }
-        }
+    /// Swaps the fresh session `prepare` makes ready into the runtime at
+    /// `idx`, the way an idle `/new` does. The retiring session's runtime
+    /// work is torn down and the session saved before this returns.
+    fn reset_in_place(
+        &mut self,
+        idx: usize,
+        prepare: impl FnOnce(&App) -> Result<PreparedSessionReset, String>,
+    ) -> Result<(), String> {
+        let actions =
+            self.sessions[idx].replace_session(&self.ctx, prepare, App::commit_session_reset)?;
+        self.dispatch(idx, actions);
+        Ok(())
     }
 
     fn clear_and_implement(&mut self, idx: usize, handoff: PlanHandoff) {
         let target = if self.sessions[idx].work_quiescent() {
-            let actions = match self.sessions[idx].app.reset_session_for_plan() {
+            let actions = match self.sessions[idx].replace_session(
+                &self.ctx,
+                App::prepare_plan_reset,
+                App::commit_plan_reset,
+            ) {
                 Ok(actions) => actions,
                 Err(error) => {
                     self.sessions[idx].app.flash(error);
@@ -4280,52 +5134,22 @@ impl<'t> EventLoop<'t> {
             self.dispatch(idx, actions);
             idx
         } else {
-            let runtime = match self.ctx.spawn_plan_runtime(&self.sessions[idx].app) {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    self.sessions[idx].app.flash(error);
-                    return;
+            match self.ctx.plan_tab(&self.sessions[idx].app) {
+                Ok(tab) => {
+                    let then = OpenThen::Plan {
+                        source: self.sessions[idx].id(),
+                        handoff: Box::new(handoff),
+                    };
+                    self.open_tab(tab, then, Vec::new(), LoadingScreen::idle());
                 }
-            };
-            self.sessions[idx].app.consume_plan();
-            let child = self.push_runtime(runtime);
-            self.focused = child;
-            caudra_otel::emit::session_started(
-                caudra_otel::emit::START_FRESH,
-                Some(&self.sessions[child].id().to_string()),
-            );
-            child
+                Err(error) => self.sessions[idx].app.flash(error),
+            }
+            return;
         };
         let app = &mut self.sessions[target].app;
         app.adopt_plan(&handoff);
         let actions = app.finish_plan_handoff(handoff);
         self.dispatch(target, actions);
-    }
-
-    fn workspace_group_quiescent(&self, idx: usize) -> bool {
-        if let Some(target) = self.sessions[idx].app.state.session.workspace_binding() {
-            return matching_remote_workspace_quiescent(
-                target,
-                self.sessions.iter().map(|runtime| {
-                    (
-                        runtime.app.state.session.workspace_binding(),
-                        runtime.quiescent(),
-                    )
-                }),
-            );
-        }
-        let Ok(target) = canonical_cwd(Path::new(&self.sessions[idx].app.state.session.cwd)) else {
-            return false;
-        };
-        matching_workspace_quiescent(
-            &target,
-            self.sessions.iter().map(|runtime| {
-                (
-                    Path::new(&runtime.app.state.session.cwd),
-                    runtime.quiescent(),
-                )
-            }),
-        )
     }
 
     fn relocation_inventory(&self) -> Result<Vec<SessionLocation>, String> {
@@ -4335,33 +5159,6 @@ impl<'t> EventLoop<'t> {
                 .iter()
                 .map(|runtime| runtime.app.state.session.as_ref()),
         )
-    }
-
-    fn reserve_workspace_restore(&mut self, idx: usize) -> Result<(), String> {
-        if !self.workspace_group_quiescent(idx) {
-            return Err(crate::app::REVERT_BUSY_MSG.into());
-        }
-        let target = &self.sessions[idx].app.state.session;
-        let mut transitions = Vec::new();
-        for runtime in &self.sessions {
-            let session = &runtime.app.state.session;
-            let same_workspace = match target.workspace_binding() {
-                Some(binding) => session.workspace_binding() == Some(binding),
-                None => {
-                    canonical_cwd(Path::new(&target.cwd))?
-                        == canonical_cwd(Path::new(&session.cwd))?
-                }
-            };
-            if same_workspace {
-                transitions.push(SessionTransition::reserve(&runtime.handles)?);
-            }
-        }
-        self.sessions[idx].restore_transitions = transitions;
-        for runtime in &mut self.sessions {
-            runtime.close_peer();
-            runtime.install_peer(&self.ctx);
-        }
-        Ok(())
     }
 
     fn relocation_available(&self) -> Result<(), String> {
@@ -4436,6 +5233,7 @@ impl<'t> EventLoop<'t> {
         selected.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         for id in selected {
             if self.position(id).is_none() {
+                self.ctx.releases.settle(id);
                 leases.push(Arc::new(
                     SessionLease::acquire(&self.ctx.storage, id)
                         .map_err(|error| error.to_string())?,
@@ -4484,38 +5282,35 @@ impl<'t> EventLoop<'t> {
         })
     }
 
-    /// Whether the process moved to `cwd`; a refusal is flashed.
+    /// Whether the process moved to `cwd`, with the tabs [`tabs_moving_with_cd`]
+    /// picks; a refusal is flashed.
     fn change_working_directory(&mut self, idx: usize, cwd: PathBuf) -> bool {
-        if let Some(error) = cwd_change_blocker(self.sessions.iter().map(|runtime| {
-            (
-                runtime.quiescent(),
-                runtime.app.state.session.meta.pending_revert.is_some(),
-            )
-        })) {
-            self.sessions[idx].app.flash(error.into());
-            return false;
-        }
-
-        let mut transitions = Vec::new();
-        for runtime in &self.sessions {
-            match SessionTransition::reserve(&runtime.handles) {
-                Ok(transition) => transitions.push(transition),
+        let moving = tabs_moving_with_cd(
+            self.sessions
+                .iter()
+                .map(|runtime| Path::new(&runtime.app.state.session.cwd)),
+            idx,
+            &self.ctx.permissions.project_cwd(),
+        );
+        let transitions =
+            match control::prepare_workspace_rebind(&mut self.sessions, &moving, &self.ctx) {
+                Ok(transitions) => transitions,
                 Err(error) => {
-                    self.sessions[idx].app.flash(error);
+                    self.sessions[idx].app.flash(error.to_string());
                     return false;
                 }
-            }
-        }
-        for runtime in &mut self.sessions {
-            runtime.close_peer();
+            };
+        for &index in &moving {
+            self.sessions[index].close_peer();
         }
         if let Err(error) = std::env::set_current_dir(&cwd) {
-            for runtime in &mut self.sessions {
-                runtime.install_peer(&self.ctx);
+            for &index in &moving {
+                self.sessions[index].install_peer();
             }
             self.sessions[idx].app.flash(format!("cd: {error}"));
             return false;
         }
+        self.ctx.mcp = self.ctx.mcp_for(&cwd);
         let permissions = self
             .checked_permissions(&cwd)
             .unwrap_or_else(|_| fail_closed_permissions());
@@ -4523,27 +5318,25 @@ impl<'t> EventLoop<'t> {
             .permissions
             .set_project_with_config(&cwd, permissions.clone());
         self.config_reload.rewatch(&cwd);
-        for runtime in &mut self.sessions {
-            runtime.handles.shutdown_workflow();
-            runtime
-                .app
-                .install_working_directory(&cwd, permissions.clone());
-            runtime.app.checkpoint_now();
-        }
-        for index in 0..self.sessions.len() {
-            let history = self.sessions[index]
-                .app
-                .shared_history
-                .as_ref()
-                .map(|history| history.load().messages.as_ref().clone())
-                .unwrap_or_default();
-            self.respawn_agent(index, history);
+        let mut rebind_error = None;
+        for (&index, reserved) in moving.iter().zip(&transitions) {
+            if let Err(error) = self.sessions[index].apply_prepared_workspace_rebind(
+                WorkspaceRebindTarget::Local {
+                    cwd: cwd.clone(),
+                    permissions: permissions.clone(),
+                },
+                reserved,
+                &self.ctx,
+            ) {
+                rebind_error.get_or_insert(error);
+            }
         }
         self.sessions[idx]
             .app
             .open_awaiting_permission_config_trust(false);
         let mut save_error = None;
-        for runtime in &self.sessions {
+        for &index in &moving {
+            let runtime = &self.sessions[index];
             if runtime.app.has_content()
                 && let Err(error) = self
                     .ctx
@@ -4554,7 +5347,11 @@ impl<'t> EventLoop<'t> {
                 save_error = Some(error);
             }
         }
-        if let Some(error) = save_error {
+        if let Some(error) = rebind_error {
+            self.sessions[idx].app.flash(format!(
+                "cd: changed working directory but failed to rebind every session: {error}"
+            ));
+        } else if let Some(error) = save_error {
             self.sessions[idx].app.flash(format!(
                 "cd: changed working directory but failed to persist every session: {error}"
             ));
@@ -4568,32 +5365,16 @@ impl<'t> EventLoop<'t> {
 
     /// Opens a session that works in another checkout of this repository.
     /// Inside a host that manages worktrees it resumes in that checkout's
-    /// workspace; otherwise this process changes directory there first, as
-    /// `/cd` would, and a session another Caudra has open is refused before
-    /// anything moves.
+    /// workspace; otherwise it opens in a tab of its own, working there.
     fn open_session_elsewhere(&mut self, idx: usize, id: CaudraId, cwd: &Path) {
-        if let Some(host) = self.worktrees.host() {
-            let outcome = resume_in_host(host, &self.ctx.storage, id, cwd);
-            self.sessions[idx]
-                .app
-                .flash(outcome.unwrap_or_else(|error| error));
-            return;
-        }
-        let opened = SessionLease::acquire(&self.ctx.storage, id)
-            .map_err(|error| format!("Failed to open session: {error}"))
-            .and_then(|_| cwd.canonicalize().map_err(|error| format!("cd: {error}")));
-        let cwd = match opened {
-            Ok(cwd) => cwd,
-            Err(error) => {
-                self.sessions[idx].app.flash(error);
-                return;
-            }
+        let Some(host) = self.worktrees.host() else {
+            let tab = self.sessions[idx].id();
+            return self.focus_session(id, Asker::Tab(Some(tab)), None);
         };
-        if self.change_working_directory(idx, cwd)
-            && let Err(error) = self.focus_session(id)
-        {
-            self.sessions[idx].app.flash(error);
-        }
+        let outcome = resume_in_host(host, &self.ctx.storage, id, cwd);
+        self.sessions[idx]
+            .app
+            .flash(outcome.unwrap_or_else(|error| error));
     }
 
     /// Goes to a search hit in another session: focuses it, here or after moving to the
@@ -4604,27 +5385,18 @@ impl<'t> EventLoop<'t> {
         let here = canonical_cwd(Path::new(&self.sessions[idx].app.state.session.cwd)).ok();
         let elsewhere =
             cwd.filter(|cwd| self.position(id).is_none() && cwd.canonicalize().ok() != here);
-        match elsewhere {
-            Some(cwd) if let Some(host) = self.worktrees.host() => {
-                let outcome = resume_in_host(host, &self.ctx.storage, id, cwd)
-                    .map(|outcome| format!("{outcome}; {HIT_JUMP_STAYS}"));
-                self.sessions[idx]
-                    .app
-                    .flash(outcome.unwrap_or_else(|error| error));
-                return;
-            }
-            Some(cwd) => self.open_session_elsewhere(idx, id, cwd),
-            None => {
-                if let Err(error) = self.focus_session(id) {
-                    self.sessions[idx].app.flash(error);
-                    return;
-                }
-            }
+        if let Some(cwd) = elsewhere
+            && let Some(host) = self.worktrees.host()
+        {
+            let outcome = resume_in_host(host, &self.ctx.storage, id, cwd)
+                .map(|outcome| format!("{outcome}; {HIT_JUMP_STAYS}"));
+            self.sessions[idx]
+                .app
+                .flash(outcome.unwrap_or_else(|error| error));
+            return;
         }
-        let focused = &mut self.sessions[self.focused].app;
-        if focused.state.session.id == id {
-            focused.jump_to_history(reference);
-        }
+        let tab = self.sessions[idx].id();
+        self.focus_session(id, Asker::Tab(Some(tab)), Some(reference));
     }
 
     /// The host a fork from the session at `idx` opens a tab in, when a
@@ -4715,11 +5487,74 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Checks what `/cd` and relocation check, since the UI restarts around
-    /// every worktree change, and reserves each session's workflows until
-    /// then. The sessions a change moves must be free to, which is asked
-    /// before anything is created, merged or stashed.
+    /// Runs a worktree change from the tab at `idx`. The other tabs working
+    /// in a worktree being removed or closed leave it first, as
+    /// [`LocalRemoval`] says, and the UI restarts for the change only once
+    /// they have.
+    fn run_worktree(&mut self, idx: usize, request: WorktreeRequest) {
+        if self.local_removal.is_some() {
+            self.sessions[idx].app.flash(REMOVAL_UNDER_WAY.to_owned());
+            return;
+        }
+        match self.check_worktree(&request) {
+            Ok(()) => {
+                let progress = LocalRemoval::start(request, idx, &mut self.sessions, &self.ctx);
+                self.settle_local_removal(progress);
+            }
+            Err(error) => self.sessions[idx].app.flash(error),
+        }
+    }
+
+    /// Moves a local removal waiting for tabs to leave its worktree one step.
+    fn advance_local_removal(&mut self) -> Dirty {
+        let Some(removal) = self.local_removal.take() else {
+            return Dirty::NO;
+        };
+        let progress = removal.advance();
+        let settled = !matches!(progress, RemovalProgress::Waiting(_));
+        self.settle_local_removal(progress);
+        Dirty::from(settled)
+    }
+
+    fn settle_local_removal(&mut self, progress: RemovalProgress) {
+        match progress {
+            RemovalProgress::Waiting(removal) => self.local_removal = Some(removal),
+            RemovalProgress::Vacated { request, requester } => {
+                let idx = self.position(requester).unwrap_or(self.focused);
+                match self.prepare_worktree(request) {
+                    Ok(pending) => {
+                        self.focused = idx;
+                        self.relocation = Some(pending);
+                    }
+                    Err(error) => self.sessions[idx].app.flash(error),
+                }
+            }
+            RemovalProgress::Kept { requester, reason } => {
+                let idx = self.position(requester).unwrap_or(self.focused);
+                self.sessions[idx].app.flash(reason);
+            }
+        }
+    }
+
+    /// Checks the change as [`Self::check_worktree`] does, and reserves each
+    /// session's workflows until the UI restarts around it.
     fn prepare_worktree(&self, request: WorktreeRequest) -> Result<PendingRelocation, String> {
+        self.check_worktree(&request)?;
+        let mut workflows = Vec::with_capacity(self.sessions.len());
+        for runtime in &self.sessions {
+            workflows.push(SessionTransition::reserve(&runtime.handles)?);
+        }
+        Ok(PendingRelocation {
+            handoff: Handoff::Worktree(request),
+            _workflows: workflows,
+        })
+    }
+
+    /// Checks what `/cd` and relocation check, since the UI restarts around
+    /// every worktree change. The sessions a change moves must be free to,
+    /// which is asked before anything is created, merged or stashed, and no
+    /// other process may have a session open in a worktree being removed.
+    fn check_worktree(&self, request: &WorktreeRequest) -> Result<(), String> {
         self.relocation_available()?;
         if let Some(error) = cwd_change_blocker(self.sessions.iter().map(|runtime| {
             (
@@ -4736,21 +5571,20 @@ impl<'t> EventLoop<'t> {
         {
             return Err(RELOCATION_WORKBENCH_ERR.into());
         }
-        let moving: Vec<_> = match &request {
+        let moving: Vec<_> = match request {
             WorktreeRequest::Create(create) => self
                 .sessions
                 .iter()
                 .filter(|runtime| runtime.id() == create.session)
                 .collect(),
             WorktreeRequest::Remove(RemoveRequest { root, .. })
-            | WorktreeRequest::Close(CloseRequest { root, .. }) => self
-                .sessions
-                .iter()
-                .filter(|runtime| {
-                    canonical_cwd(Path::new(&runtime.app.state.session.cwd))
-                        .is_ok_and(|cwd| cwd.starts_with(root))
-                })
-                .collect(),
+            | WorktreeRequest::Close(CloseRequest { root, .. }) => {
+                refuse_open_elsewhere(&self.ctx.storage, root)?;
+                self.sessions
+                    .iter()
+                    .filter(|runtime| works_in(runtime, root))
+                    .collect()
+            }
         };
         if !moving.is_empty() {
             let database = SessionDatabase::open_state(&self.ctx.storage)
@@ -4761,35 +5595,7 @@ impl<'t> EventLoop<'t> {
                 refuse_pending_source_revert(&database, &runtime.app.state.session.cwd, &ids)?;
             }
         }
-        let mut workflows = Vec::with_capacity(self.sessions.len());
-        for runtime in &self.sessions {
-            workflows.push(SessionTransition::reserve(&runtime.handles)?);
-        }
-        Ok(PendingRelocation {
-            handoff: Handoff::Worktree(request),
-            _workflows: workflows,
-        })
-    }
-
-    fn respawn_agent(&mut self, idx: usize, history: Vec<HistoryItem>) {
-        let rt = &mut self.sessions[idx];
-        rt.close_peer();
-        rt.reset_run_notifications();
-        let lua_handle = rt.app.lua_event_handle.clone();
-        let permissions = Arc::clone(&rt.app.permissions);
-        rt.handles.respawn(
-            history,
-            &self.ctx.model_slot,
-            self.ctx.config.clone(),
-            self.ctx.ui_config.tool_output_lines,
-            &permissions,
-            &mut rt.app,
-            lua_handle,
-            Some(Arc::clone(&rt.lease)),
-        );
-        rt.handles
-            .start_automations(&mut rt.app, &self.ctx.automations, Vec::new());
-        rt.install_peer(&self.ctx);
+        Ok(())
     }
 
     fn handle_action(&mut self, idx: usize, action: Action) {
@@ -4806,49 +5612,24 @@ impl<'t> EventLoop<'t> {
             }
             Action::SetPeerInbound(policy) => self.set_peer_inbound(idx, policy),
             Action::SendMessage(input) => {
-                let rt = &mut self.sessions[idx];
-                rt.reset_run_notifications();
-                let mut input = *input;
-                prepend_preamble(&mut input.preamble, rt.app.shell.drain_results());
-                let run_id = rt.app.run_id;
-                rt.handles.queue.push(QueueItem::Message {
-                    text: input.message.clone(),
-                    image_count: input.images.len(),
-                    paste_ranges: Vec::new(),
-                    input: Box::new(input),
-                    run_id,
-                    admission: caudra_agent::PromptAdmission::Queue,
-                    displayed: true,
-                });
+                if let Err(error) =
+                    self.session_control(idx, |reply| ControlRequest::SendInput { input, reply })
+                {
+                    self.sessions[idx].app.flash(error.to_string());
+                }
             }
             Action::CancelAgent { run_id } => {
-                let rt = &mut self.sessions[idx];
-                rt.notifications.reset();
-                rt.pause_peer_work();
-                let _ = rt.handles.cmd_tx.try_send(AgentCommand::Cancel { run_id });
-                rt.app.stop_background_work();
+                self.sessions[idx].cancel_run(run_id);
             }
             Action::CancelSubagent { tool_use_id } => {
-                if let Some(background) = &self.sessions[idx].handles.background
-                    && background.resident_status(&tool_use_id).is_some()
-                {
-                    if let Err(error) = smol::block_on(background.cancel(&tool_use_id)) {
-                        self.sessions[idx].app.flash(error);
-                    }
-                    return;
-                }
-                let _ = self.sessions[idx]
-                    .handles
-                    .cmd_tx
-                    .try_send(AgentCommand::CancelSubagent { tool_use_id });
+                self.sessions[idx].cancel_task(tool_use_id);
             }
             Action::RequestNewSession | Action::ClearAndImplement(_) => {
                 unreachable!("handled by dispatch")
             }
             Action::FocusSession(id) => {
-                if let Err(error) = self.focus_session(id) {
-                    self.sessions[idx].app.flash(error);
-                }
+                let tab = self.sessions[idx].id();
+                self.focus_session(id, Asker::Tab(Some(tab)), None);
             }
             Action::OpenSessionElsewhere { id, cwd } => self.open_session_elsewhere(idx, id, &cwd),
             Action::OpenHistoryHit { reference, cwd } => {
@@ -4866,37 +5647,28 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::SetSessionTitle { id, title } => {
-                if let Err(error) = self.set_session_title(id, &title) {
-                    self.sessions[idx].app.flash(error);
-                }
+                let tab = self.sessions[idx].id();
+                self.set_session_title(id, &title, Asker::Tab(Some(tab)));
             }
-            Action::GenerateSessionTitle(id) => match self.session_opening_prompt(id) {
-                Ok(prompt) => {
-                    self.spawn_title(id, prompt);
-                    self.sessions[idx].app.flash(NAMING_SESSION.into());
-                }
-                Err(error) => self.sessions[idx].app.flash(error),
-            },
-            Action::NewSession(lease) => {
-                let old_lease = std::mem::replace(&mut self.sessions[idx].lease, lease);
-                self.respawn_agent(idx, Vec::new());
-                drop(old_lease);
+            Action::GenerateSessionTitle(id) => {
+                let tab = self.sessions[idx].id();
+                self.read_opening_prompt(id, tab);
             }
+            Action::NewSession(lease) => self.sessions[idx].start_new_session(lease, &self.ctx),
             Action::LoadSession(loaded) => {
-                let loaded = *loaded;
-                if loaded.model_spec != self.ctx.model_slot.load().model.spec()
-                    && self.ctx.model_policy.allows(&loaded.model_spec)
-                    && let Ok(mut new_model) = Model::from_spec(&loaded.model_spec)
-                    && let Ok(new_provider) = from_model(&mut new_model, self.ctx.timeouts)
-                {
-                    self.sessions[idx].app.usage_slot.store(None);
-                    self.ctx.model_slot.store(Arc::new(ModelSlot {
-                        model: new_model,
-                        provider: Arc::from(new_provider),
-                        home: None,
-                    }));
+                if let Err(error) = self.sessions[idx].load_history(*loaded, &self.ctx) {
+                    self.sessions[idx].app.flash(error.to_string());
                 }
-                self.respawn_agent(idx, loaded.messages);
+            }
+            Action::RequestFork(item_id) => {
+                match self.session_control(idx, |reply| ControlRequest::Fork {
+                    item_id,
+                    into: None,
+                    reply,
+                }) {
+                    Ok(forked) => self.handle_action(idx, Action::ForkSession(Box::new(forked))),
+                    Err(error) => self.sessions[idx].app.flash(error.to_string()),
+                }
             }
             Action::ForkSession(forked) => {
                 let ForkedSession {
@@ -4933,56 +5705,33 @@ impl<'t> EventLoop<'t> {
                         SessionTab {
                             session,
                             lease,
+                            link_private: false,
                             cursor: None,
                         },
                         None,
                     ),
                 };
                 let loading = self.show_loading(&tab.session.title);
-                let runtime = match self.ctx.spawn_runtime(tab, Vec::new(), loading.progress()) {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        drop(loading);
-                        self.sessions[idx].app.flash(error);
-                        return;
-                    }
+                let then = OpenThen::Fork {
+                    source: self.sessions[idx].id(),
+                    notice: fork_tab::joined([host_warning, warning]),
                 };
-                self.loading = loading;
-                let child = self.push_runtime(runtime);
-                if let Some(message) = fork_tab::joined([host_warning, warning]) {
-                    self.sessions[child].app.flash(message);
-                }
-                self.sessions[child].app.checkpoint_now();
-                self.focused = child;
-                caudra_otel::emit::session_started(
-                    caudra_otel::emit::START_FORK,
-                    Some(&id.to_string()),
-                );
+                self.open_tab(tab, then, Vec::new(), loading);
             }
             Action::RevertSession { source, mode } => {
-                if let Err(error) = self.reserve_workspace_restore(idx) {
-                    self.sessions[idx].app.flash(error);
-                    return;
-                }
-                let actions = self.sessions[idx].app.revert_at(source, mode);
-                self.dispatch(idx, actions);
+                let item_id = crate::app::source_target_id(source);
+                self.start_restore(idx, Restore::Revert { item_id, mode });
             }
-            Action::RewindSession(entry) => {
-                if let Err(error) = self.reserve_workspace_restore(idx) {
-                    self.sessions[idx].app.flash(error);
-                    return;
-                }
-                let actions = self.sessions[idx].app.rewind_to(entry);
-                self.dispatch(idx, actions);
-            }
-            Action::UnrevertSession => {
-                if let Err(error) = self.reserve_workspace_restore(idx) {
-                    self.sessions[idx].app.flash(error);
-                    return;
-                }
-                let actions = self.sessions[idx].app.unrevert();
-                self.dispatch(idx, actions);
-            }
+            Action::RewindSession(entry) => match self.sessions[idx].app.rewind_message(&entry) {
+                Ok(message) => self.start_restore(
+                    idx,
+                    Restore::Rewind {
+                        message: Some(message),
+                    },
+                ),
+                Err(error) => self.sessions[idx].app.flash(error),
+            },
+            Action::UnrevertSession => self.start_restore(idx, Restore::Unrevert),
             Action::ChangeWorkingDirectory(cwd) => {
                 self.change_working_directory(idx, cwd);
             }
@@ -5001,13 +5750,8 @@ impl<'t> EventLoop<'t> {
             Action::OpenWorktrees(view) => self.open_worktrees(idx, view),
             Action::OpenWorktree(root) => self.open_worktree(idx, &root),
             Action::InspectWorktreeRemoval(root) => self.inspect_worktree_removal(idx, root),
-            Action::RunWorktree(request) => match self.prepare_worktree(request) {
-                Ok(pending) => {
-                    self.focused = idx;
-                    self.relocation = Some(pending);
-                }
-                Err(error) => self.sessions[idx].app.flash(error),
-            },
+            Action::RunWorktree(request) => self.run_worktree(idx, request),
+            Action::Link(command) => self.link_command(idx, command),
             Action::RemoteControl(args) => {
                 if matches!(
                     WorkspaceControlCommand::parse(&args),
@@ -5066,8 +5810,9 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::ChangeModel(spec) => {
-                if let Err(e) = self.change_model(&spec) {
-                    self.focused_app().flash(e);
+                match self.session_control(idx, |reply| ControlRequest::SetModel { spec, reply }) {
+                    Ok(_) => self.adopt_default_model(idx),
+                    Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }
             }
             Action::SwitchTaskModel { task_id, spec } => match self.resolve_model(&spec) {
@@ -5078,12 +5823,35 @@ impl<'t> EventLoop<'t> {
             },
             Action::AdoptLiveSwitch(spec) => self.adopt_live_switch(idx, &spec),
             Action::CompleteProviderSetup(spec) => {
-                if let Err(error) = self.change_model_with(&spec, App::select_setup_model) {
-                    self.focused_app().flash(error);
+                match self.sessions[idx].change_model_with(
+                    &spec,
+                    App::select_setup_model,
+                    &self.ctx,
+                ) {
+                    Ok(()) => self.adopt_default_model(idx),
+                    Err(error) => self.sessions[idx].app.flash(error),
                 }
             }
             Action::ChangeSystemPromptProfile(name) => {
-                self.change_system_prompt_profile(idx, &name);
+                let switched = self.sessions[idx]
+                    .profile_switch_needed(&name, &self.ctx)
+                    .and_then(|needed| {
+                        if !needed {
+                            return Ok(());
+                        }
+                        let profile = self
+                            .ctx
+                            .resolve_bound_profile(Some(&name))
+                            .map_err(ControlError::Failed)?;
+                        self.session_control(idx, |reply| ControlRequest::Transition {
+                            transition: Transition::Profile { name, profile },
+                            reply,
+                        })
+                        .map(drop)
+                    });
+                if let Err(error) = switched {
+                    self.sessions[idx].app.flash(error.to_string());
+                }
             }
             Action::RefreshProvider { slug } => self.refresh_provider(slug),
             Action::FollowReroute(reroute) => self.follow_reroute(idx, &reroute),
@@ -5120,8 +5888,14 @@ impl<'t> EventLoop<'t> {
 
                 match result {
                     Ok(()) => {
-                        let activated =
-                            self.change_model_with(&model_spec, App::select_setup_model);
+                        let activated = self.sessions[idx].change_model_with(
+                            &model_spec,
+                            App::select_setup_model,
+                            &self.ctx,
+                        );
+                        if activated.is_ok() {
+                            self.adopt_default_model(idx);
+                        }
                         self.refresh_models();
                         self.sessions[idx].app.flash(match activated {
                             Ok(()) => format!(
@@ -5165,33 +5939,44 @@ impl<'t> EventLoop<'t> {
                 self.set_decision_feature(idx, &feature, &mode);
             }
             Action::Compact => {
-                let rt = &mut self.sessions[idx];
-                rt.reset_run_notifications();
-                let run_id = rt.app.run_id;
-                rt.handles.queue.push(QueueItem::Compact { run_id });
+                if let Err(error) =
+                    self.session_control(idx, |reply| ControlRequest::Compact { reply })
+                {
+                    self.sessions[idx].app.flash(error.to_string());
+                }
             }
             Action::ToggleMcp(server_name, enabled) => {
-                self.sessions[idx].handles.send_mcp(McpCommand::Toggle {
-                    server: server_name,
-                    enabled,
-                });
+                self.control_mcp(
+                    idx,
+                    McpCommand::Toggle {
+                        server: server_name,
+                        enabled,
+                    },
+                );
             }
             Action::TrustMcpOnce(server_name) => {
-                self.sessions[idx].handles.send_mcp(McpCommand::TrustOnce {
-                    server: server_name,
-                });
+                self.control_mcp(
+                    idx,
+                    McpCommand::TrustOnce {
+                        server: server_name,
+                    },
+                );
             }
             Action::TrustMcpProject(server_name) => {
-                self.sessions[idx]
-                    .handles
-                    .send_mcp(McpCommand::TrustProject {
+                self.control_mcp(
+                    idx,
+                    McpCommand::TrustProject {
                         server: server_name,
-                    });
+                    },
+                );
             }
             Action::RejectMcp(server_name) => {
-                self.sessions[idx].handles.send_mcp(McpCommand::Reject {
-                    server: server_name,
-                });
+                self.control_mcp(
+                    idx,
+                    McpCommand::Reject {
+                        server: server_name,
+                    },
+                );
             }
             Action::ShellCommand {
                 id,
@@ -5229,17 +6014,25 @@ impl<'t> EventLoop<'t> {
             }
             Action::OpenUrl(target) => {
                 if terminal::local_url_opener_available() {
-                    let valid = url::Url::parse(&target).is_ok_and(|url| {
-                        matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-                    });
-                    if !valid {
-                        self.sessions[idx]
-                            .app
-                            .flash(format!("Invalid web URL: {target}"));
-                    } else if let Err(error) = open::that(&target) {
-                        self.sessions[idx]
-                            .app
-                            .flash(format!("Failed to open URL: {error}"));
+                    if let Some(path) = html_render::local_preview_target(&target) {
+                        if let Err(error) = open::that(&path) {
+                            self.sessions[idx]
+                                .app
+                                .flash(format!("Failed to open preview: {error}"));
+                        }
+                    } else {
+                        let valid = url::Url::parse(&target).is_ok_and(|url| {
+                            matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                        });
+                        if !valid {
+                            self.sessions[idx]
+                                .app
+                                .flash(format!("Invalid web URL: {target}"));
+                        } else if let Err(error) = open::that(&target) {
+                            self.sessions[idx]
+                                .app
+                                .flash(format!("Failed to open URL: {error}"));
+                        }
                     }
                 }
             }
@@ -5253,13 +6046,13 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::Btw(question) => {
-                self.sessions[idx].app.start_btw(question);
+                self.start_own_aside(idx, |app| app.start_btw(question));
             }
             Action::Catchup(focus) => {
-                self.sessions[idx].app.start_catchup(&focus);
+                self.start_own_aside(idx, |app| app.start_catchup(&focus));
             }
             Action::Extract => {
-                let chat = self.ctx.model_slot.load_full();
+                let chat = self.sessions[idx].handles.model_slot.load_full();
                 self.sessions[idx]
                     .app
                     .start_extract(self.ctx.timeouts, &chat);
@@ -5342,111 +6135,59 @@ impl<'t> EventLoop<'t> {
     }
 
     fn change_model(&mut self, spec: &str) -> Result<(), String> {
-        self.change_model_with(spec, App::select_model)
+        self.session_control(self.focused, |reply| ControlRequest::SetModel {
+            spec: spec.to_owned(),
+            reply,
+        })
+        .map_err(|error| error.to_string())?;
+        self.adopt_default_model(self.focused);
+        Ok(())
     }
 
-    /// A pick made while the main run works also reaches it, at its next
-    /// request, when the run is on the slot the pick replaces.
-    fn change_model_with(
-        &mut self,
-        spec: &str,
-        select: fn(&mut App, &Model),
-    ) -> Result<(), String> {
-        let (new_model, provider) = self.resolve_model(spec)?;
-        let replaced = self.ctx.model_slot.load().model.spec();
-        let app = self.focused_app();
-        let thinking = app.state.thinking.clone();
-        select(app, &new_model);
-        app.record_recent_model(spec);
-        app.usage_slot.store(None);
-        app.forward_main_model(
-            &replaced,
-            SettingsChange {
-                route: Some((Arc::clone(&provider), new_model.clone())),
-                thinking: (app.state.thinking != thinking).then(|| app.state.thinking.clone()),
-            },
-        );
-        self.ctx.model_slot.store(Arc::new(ModelSlot {
-            model: new_model,
-            provider,
-            home: None,
-        }));
-        Ok(())
+    /// A model picked here is also the one the next new tab starts on. A
+    /// hub's pick for its own tab leaves that default alone.
+    fn adopt_default_model(&self, idx: usize) {
+        self.ctx
+            .model_slot
+            .store(self.sessions[idx].handles.model_slot.load_full());
     }
 
     /// Checked as a pick is made, so a model that cannot run is refused here
     /// rather than once a conversation is already moving to it.
     fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
-        if !self.ctx.model_policy.allows(spec) {
-            return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
-        }
-        let mut model = Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))?;
-        let provider = from_model(&mut model, self.ctx.timeouts)
-            .map_err(|e| format!("{PROVIDER_INIT_ERR}: {e}"))?;
-        Ok((model, Arc::from(provider)))
+        self.ctx.resolve_model(spec)
     }
 
     /// The main run took a pick mid-run, so automatic continuations start
     /// from the model it moved to rather than the one it started on.
     fn adopt_live_switch(&mut self, idx: usize, spec: &str) {
-        let selected = self.ctx.model_slot.load_full();
+        let runtime = &mut self.sessions[idx];
+        let selected = runtime.handles.model_slot.load_full();
         if selected.model.spec() != spec {
             return;
         }
-        let runtime = &mut self.sessions[idx];
         runtime.handles.effective_model_slot.store(selected);
         runtime.app.sync_execution_mode();
     }
 
-    fn change_system_prompt_profile(&mut self, idx: usize, name: &str) {
-        if self.sessions[idx].app.state.system_prompt_profile_name == name {
-            return;
+    fn control_mcp(&mut self, idx: usize, command: McpCommand) {
+        if let Err(error) =
+            self.session_control(idx, |reply| ControlRequest::Mcp { command, reply })
+        {
+            self.sessions[idx].app.flash(error.to_string());
         }
-        if self.ctx.prompt_profile_override.is_some() {
-            self.sessions[idx].app.flash(
-                "System prompt is fixed by --system-prompt-profile for this invocation".into(),
-            );
-            return;
-        }
-        if !self.sessions[idx].quiescent() {
-            self.sessions[idx].app.flash(
-                "Cannot switch system prompt while the session has active or queued work".into(),
-            );
-            return;
-        }
-        let profile = match self.ctx.resolve_bound_profile(Some(name)) {
-            Ok(profile) => profile,
-            Err(error) => {
-                self.sessions[idx].app.flash(error.to_string());
-                return;
-            }
-        };
-        let history = self.sessions[idx]
-            .app
-            .shared_history
-            .as_ref()
-            .map(|history| history.load().messages.as_ref().clone())
-            .unwrap_or_default();
-        self.sessions[idx].app.state.system_prompt_profile_name = name.to_owned();
-        self.sessions[idx].app.state.system_prompt_profile = profile;
-        self.sessions[idx].app.invalidate_permission_authority();
-        self.sessions[idx].app.checkpoint_now();
-        self.sessions[idx]
-            .app
-            .flash(format!("System prompt: {name}"));
-        self.respawn_agent(idx, history);
-        self.sessions[idx].app.sync_automation_profile();
     }
 
     fn refresh_models(&self) {
         let available = Arc::clone(&self.ctx.available_models);
+        let listed = Arc::clone(&self.ctx.models_listed);
         let warn_tx = self.warn_tx.clone();
         let policy = Arc::clone(&self.ctx.model_policy);
         available.store(None);
         smol::spawn(async move {
             fetch_all_models(
                 &policy,
-                |batch| merge_batch(&available, batch, &warn_tx),
+                |batch| merge_batch(&available, &listed, batch, &warn_tx),
                 None,
             )
             .await;
@@ -5478,7 +6219,13 @@ impl<'t> EventLoop<'t> {
     }
 
     fn fetch_usage(&mut self, previous: Option<&UsageFetchState>) {
-        let provider = Arc::clone(&self.ctx.model_slot.load().provider);
+        let provider = Arc::clone(
+            &self.sessions[self.focused]
+                .handles
+                .model_slot
+                .load()
+                .provider,
+        );
         let slot = Arc::clone(&self.focused_app().usage_slot);
         let last = previous.and_then(UsageFetchState::last_good).cloned();
         slot.store(Some(Arc::new(UsageFetchState::Loading {
@@ -5510,7 +6257,8 @@ impl<'t> EventLoop<'t> {
 
     /// Moving back to the model the user chose drops the record of it.
     fn follow_reroute(&mut self, idx: usize, reroute: &Reroute) {
-        let current = self.ctx.model_slot.load_full();
+        let chosen = &self.sessions[idx].handles.model_slot;
+        let current = chosen.load_full();
         if current.model.spec() != reroute.from {
             return;
         }
@@ -5538,26 +6286,22 @@ impl<'t> EventLoop<'t> {
             model,
             provider: Arc::from(provider),
         });
-        let effective = &self.sessions[idx].handles.effective_model_slot;
+        let handles = &self.sessions[idx].handles;
+        let effective = &handles.effective_model_slot;
         if effective.load().model.spec() == reroute.from {
             effective.store(Arc::clone(&followed));
         }
-        self.ctx.model_slot.store(followed);
+        handles.model_slot.store(followed);
     }
 
     fn refresh_provider(&mut self, slug: String) {
-        let current = self.ctx.model_slot.load_full();
-        let mut model = current.model.clone();
-        if model.provider.to_string() == slug {
-            if let Ok(provider) =
-                caudra_providers::provider::from_model(&mut model, self.ctx.timeouts)
-            {
-                self.focused_app().usage_slot.store(None);
-                self.ctx.model_slot.store(Arc::new(ModelSlot {
-                    model,
-                    provider: Arc::from(provider),
-                    home: current.home.clone(),
-                }));
+        let current = self.sessions[self.focused].handles.model_slot.load_full();
+        if current.model.provider.to_string() == slug {
+            self.focused_app().usage_slot.store(None);
+            for slot in self.model_slots() {
+                if slot.load().model.provider.to_string() == slug {
+                    reresolve_model_slot(slot, self.ctx.timeouts);
+                }
             }
         } else if let Some(builtin) = caudra_config::providers::builtin_provider(&slug)
             && let Err(e) = self.change_model(builtin.default_model)
@@ -5582,6 +6326,15 @@ impl<'t> EventLoop<'t> {
     }
 
     fn shutdown(mut self, state: PaneState) -> Result<ShutdownReport> {
+        // An open still waiting saves nothing, as one that failed.
+        self.pending_opens.clear();
+        // A step landing late would leave the session where its runtime no
+        // longer is, so each one ends before the sessions close.
+        for runtime in &mut self.sessions {
+            if let Err(error) = runtime.finish_step(&self.ctx) {
+                warn!(session_id = %runtime.id(), %error, "a step failed to land at shutdown");
+            }
+        }
         let started = Instant::now();
         let relocating =
             self.relocation.is_some() || self.sandbox.is_some() || self.sandbox_control.is_some();
@@ -5593,17 +6346,19 @@ impl<'t> EventLoop<'t> {
             elapsed
         };
         let exit = self.sessions[self.focused].app.exit_request;
-        if let Some(ref h) = self.ctx.mcp_handle {
-            mcp::kill_process_groups(&h.reader().load().pids);
+        let root_mcps = self.root_mcps();
+        for root in &root_mcps {
+            root.kill_process_groups();
         }
-        // Workflows first: their runs are interrupted and journaled while the
-        // store is still open, and their agents are gone before the loops
-        // are asked to quiesce.
+        // The order headless closes a session in, ending in one final save:
+        // automations; runs, subagents, background tasks and workflows, whose
+        // runs are journaled while the store is still open; the loops, whose
+        // assemblers and sidecars report last; their events; the permissions
+        // and the rest of the record; the barrier.
         for rt in &mut self.sessions {
             rt.close_peer();
             rt.app.prepare_shutdown();
-            rt.handles.shutdown_workflow();
-            let _ = rt.handles.cmd_tx.try_send(AgentCommand::CancelAll);
+            rt.handles.begin_close();
         }
         let kill_mcp_ms = lap();
         let deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
@@ -5650,8 +6405,10 @@ impl<'t> EventLoop<'t> {
                 ..
             } = rt;
             app.disconnect_agent_queue();
-            apps.push((app, lease));
-            agent_tasks.push(handles.into_task());
+            let private = lease.is_private();
+            let (task, events) = handles.into_task_and_events();
+            apps.push((app, lease, private, events));
+            agent_tasks.push(task);
         }
         let agents_joined = crate::agent::join_all(
             agent_tasks,
@@ -5660,13 +6417,18 @@ impl<'t> EventLoop<'t> {
         if relocating && !agents_joined {
             relocation_error.get_or_insert_with(|| "agents did not finish".to_owned());
         }
+        for (app, _, _, events) in &mut apps {
+            while let Ok(envelope) = events.try_recv() {
+                app.update(Msg::Agent(Box::new(envelope)));
+            }
+        }
         let join_agents_ms = lap();
 
         let mut tabs = Vec::with_capacity(apps.len());
         // Split across the two operations so a slow exit points at one of
         // them instead of at the whole phase.
         let (mut checkpoint_ms, mut session_clone_ms) = (0, 0);
-        for (mut app, lease) in apps {
+        for (mut app, lease, link_private, _) in apps {
             let mut step = Instant::now();
             let mut step_ms = || {
                 let elapsed = step.elapsed().as_millis() as u64;
@@ -5689,6 +6451,7 @@ impl<'t> EventLoop<'t> {
             tabs.push(SessionTab {
                 session: Arc::unwrap_or_clone(app.state.session),
                 lease,
+                link_private,
                 cursor: None,
             });
             session_clone_ms += step_ms();
@@ -5699,23 +6462,26 @@ impl<'t> EventLoop<'t> {
                 .persist_workspace_tabs(final_workspace_tabs.cwd, final_workspace_tabs.tabs);
         }
         let save_sessions_ms = lap();
-        if let Some(ref h) = self.ctx.mcp_handle {
-            smol::block_on(h.shutdown());
+        for root in &root_mcps {
+            root.shutdown();
         }
         let mcp_shutdown_ms = lap();
-        match Arc::try_unwrap(self.ctx.storage_writer) {
-            Ok(writer) if relocating => {
-                if let Err(error) = writer.shutdown_checked(RELOCATION_STORAGE_TIMEOUT) {
-                    relocation_error = Some(error.to_string());
-                }
+        if prefs::flushed()
+            .recv_timeout(AGENT_SHUTDOWN_TIMEOUT)
+            .is_err()
+        {
+            warn!(timeout = ?AGENT_SHUTDOWN_TIMEOUT, "preferences were not saved before exit");
+        }
+        // The writer is the process's for this state dir and outlives the
+        // screen while headless sessions hold it, so a plain exit waits for
+        // it to settle rather than to stop.
+        if relocating {
+            if let Err(error) = stop_writer_for_relocation(self.ctx.storage_writer) {
+                warn!(error, "storage writer not stopped before relocation");
+                relocation_error = Some(error);
             }
-            Ok(writer) => writer.shutdown(AGENT_SHUTDOWN_TIMEOUT),
-            Err(_) => {
-                warn!("storage writer has outstanding references, skipping graceful shutdown");
-                if relocating {
-                    relocation_error = Some("storage writer still has active owners".to_owned());
-                }
-            }
+        } else if let Err(error) = self.ctx.storage_writer.settle(AGENT_SHUTDOWN_TIMEOUT) {
+            warn!(%error, "storage writer did not settle before exit");
         }
         let storage_drain_ms = lap();
         info!(
@@ -5789,6 +6555,28 @@ fn scroll_step(modifiers: KeyModifiers, lines: u32) -> u32 {
 
 /// Only the two transitions worth interrupting for: a background session that
 /// wants an answer, and one that just finished. Everything else is noise.
+/// Loads the stored session `id`, retitles it, and writes it back under its
+/// lease.
+fn retitle_stored(
+    storage: &StateDir,
+    writer: &SessionWriter,
+    id: CaudraId,
+    title: String,
+) -> Result<(), String> {
+    let _lease = SessionLease::acquire(storage, id).map_err(|error| error.to_string())?;
+    let mut session = load_app_session(id, storage).map_err(|error| error.to_string())?;
+    session.set_title(title);
+    writer
+        .save_sync(Arc::new(session))
+        .map_err(|error| error.to_string())
+}
+
+fn stored_opening_prompt(storage: &StateDir, id: CaudraId) -> Result<String, String> {
+    let _lease = SessionLease::acquire(storage, id).map_err(|error| error.to_string())?;
+    let session = load_app_session(id, storage).map_err(|error| error.to_string())?;
+    opening_prompt(session.messages())
+}
+
 fn background_flash(title: &str, previous: SessionStatus, status: SessionStatus) -> Option<String> {
     let mark = match (previous, status) {
         (_, SessionStatus::NeedsInput) => NEEDS_INPUT_MARK,
@@ -5798,35 +6586,69 @@ fn background_flash(title: &str, previous: SessionStatus, status: SessionStatus)
     Some(format!("{mark} {title} · {SESSIONS_COMMAND}"))
 }
 
+/// The single place that removes a tab from `sessions`: keeps `focused`
+/// pointing at the same session afterwards. The focused tab itself is never
+/// removable, so `sessions` stays non-empty.
+fn remove_tab(
+    sessions: &mut Vec<SessionRuntime>,
+    focused: &mut usize,
+    idx: usize,
+) -> SessionRuntime {
+    debug_assert_ne!(idx, *focused);
+    let mut rt = sessions.remove(idx);
+    rt.withdraw_link();
+    rt.close_peer();
+    if idx < *focused {
+        *focused -= 1;
+    }
+    rt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::automation_runtime::{COURIER_MESSAGE, LinkedAutomations};
+    use crate::app::tests::automation_runtime::LinkedAutomations;
     use crate::app::tests::{plan_app, private_tempdir, test_app};
     use crate::app::{Mode, PlanState};
     use crate::components::changelog_modal::fixture as changelog_fixture;
     use crate::components::docs_modal::fixture as docs_fixture;
     use crate::components::{key, test_model};
     use crate::sandbox::transfer::{TransferCommand, TransferLink, TransferScope};
+    use crate::test_host;
+    use caudra_agent::McpConfigErrors;
     use caudra_agent::background::BackgroundTasks;
+    use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
+    use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
+    use caudra_agent::session::BacklogLimits;
+    use caudra_agent::session::control::{ControlReply, SessionControl};
     use caudra_agent::tools::native::plan::PlanTarget;
-    use caudra_agent::{AgentMode, McpSnapshotReader, SubagentInfo, ToolDoneEvent};
+    use caudra_agent::types::{AskedQuestion, QuestionEvent};
+    use caudra_agent::{AgentMode, McpSnapshotReader, QueueItemId, SubagentInfo, ToolDoneEvent};
     use caudra_automation::event::InputKind;
     use caudra_config::providers::{Protocol, ProviderDef};
     use caudra_config::sandbox::Revision;
     use caudra_config::{FeatureFlags, PermissionsConfig, ToolKey};
     use caudra_providers::copilot_auth::CopilotIdentity;
     use caudra_providers::provider::BoxFuture;
+    use caudra_providers::tokens::estimate_tokens;
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
-    use caudra_storage::sessions::PendingConversationRevert;
-    use caudra_workspace::WorkspacePath;
+    use caudra_storage::history_search::HistoryStream;
+    use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
+    use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::layout::Rect;
+    use ratatui::{DefaultTerminal, Terminal, TerminalOptions, Viewport};
     use serde_json::Value;
+    use std::env;
     use std::process;
+    use std::thread::JoinHandle;
     use tempfile::TempDir;
     use test_case::test_case;
 
+    pub(super) const NO_BACKGROUND: &str = "the tab runs no background tasks";
+    pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
     const MISSING_PLAN_PROFILE: &str = "missing-plan-handoff-profile";
     const PLAN_TRANSACTION_BLOCKED: &str = "plan handoff did not fail at its admission boundary";
     const PLANNED_PROMPT: &str = "Plan the change.";
@@ -6009,12 +6831,21 @@ mod tests {
         }
     }
 
+    /// A directory's MCP servers as a test starts them: none, whatever the
+    /// user's own config holds.
+    pub(super) fn idle_mcp(root: &Path) -> RootMcp {
+        RootMcp::new(None, McpConfigErrors::new(root.to_path_buf()))
+    }
+
     fn plan_spawn_context(source: &mut App) -> SpawnCtx {
+        let root_mcps = Arc::new(RootMcps::default());
         let path = Path::new(&source.state.session.cwd).join(source.state.plan.path().unwrap());
         source.state.plan = PlanState::Ready(path);
-        source.state.session_mut().cwd = std::env::current_dir().unwrap().to_str().unwrap().into();
+        source.state.session_mut().cwd = source.permissions.project_cwd().to_string_lossy().into();
         SpawnCtx {
+            opener: test_host::opener(source.storage.clone(), test_model()),
             peer_host: None,
+            status_host: None,
             storage: source.storage.clone(),
             background_enabled: false,
             config: AgentConfig {
@@ -6026,7 +6857,8 @@ mod tests {
             autopilot: AutopilotConfig::default(),
             ui_config: UiConfig::default(),
             snapshots: SnapshotsConfig::default(),
-            change_factory: None,
+            models: ModelsConfig::default(),
+            change_stores: ChangeStores::default(),
             allow_workspace_recovery: false,
             input_history_size: RELOCATION_INPUT_HISTORY,
             max_log_files: caudra_storage::log::DEFAULT_MAX_FILES,
@@ -6048,15 +6880,17 @@ mod tests {
             keymap_reader: KeymapReader::empty(),
             hint_reader: HintReader::empty(),
             lua_event_handle: EventHandle::disconnected_for_test(),
-            mcp_handle: None,
-            mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
+            mcp: root_mcps.acquire(&source.permissions.project_cwd(), idle_mcp),
+            root_mcps,
+            start_mcp: idle_mcp,
             model_slot: Arc::new(ArcSwap::from_pointee(ModelSlot {
                 model: test_model(),
                 provider: Arc::new(PlanProvider),
                 home: None,
             })),
             available_models: Arc::new(ArcSwapOption::empty()),
-            storage_writer: Arc::new(StorageWriter::new(
+            models_listed: Arc::new(|_| {}),
+            storage_writer: Arc::new(SessionWriter::new(
                 source.storage.clone(),
                 flume::unbounded().0,
             )),
@@ -6071,7 +6905,10 @@ mod tests {
             workspace_session: None,
             websearch: None,
             host_cwd: None,
+            remote_platform: None,
             local_documents: None,
+            releases: Releases::default(),
+            persistence: Duty::Client,
         }
     }
 
@@ -6100,7 +6937,7 @@ mod tests {
         if reservation {
             ctx.storage = StateDir::from_path(blocked);
         } else if admission {
-            ctx.storage_writer = Arc::new(StorageWriter::new(
+            ctx.storage_writer = Arc::new(SessionWriter::new(
                 StateDir::from_path(blocked),
                 flume::unbounded().0,
             ));
@@ -6264,6 +7101,54 @@ mod tests {
         }
     }
 
+    /// A local `/cd` holds each tab it moves still once and moves it, background tasks and
+    /// all.
+    #[test]
+    fn a_local_cd_moves_a_tab_running_background_tasks() {
+        let (runtime, ctx) = idle_runtime_with_background();
+        let destination = tempfile::tempdir().unwrap();
+        let cwd = canonical_cwd(destination.path()).unwrap();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        assert!(event_loop.change_working_directory(0, cwd.clone()));
+
+        let app = &event_loop.sessions[0].app;
+        let moved = format!("cd {}", cwd.display());
+        assert_eq!(app.status_bar.flash_text(), Some(moved.as_str()));
+        assert_eq!(app.state.session.cwd, cwd.to_string_lossy());
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// A local `/cd` refuses while another workspace transition holds the tab's background
+    /// tasks, and leaves the process and the tab where they were.
+    #[test]
+    fn a_local_cd_refuses_while_a_workspace_transition_holds_the_tab() {
+        let (runtime, ctx) = idle_runtime_with_background();
+        let background = runtime.handles.background().expect(NO_BACKGROUND);
+        let held = background.suspend().unwrap();
+        let refusal = background.suspend().err().expect(TRANSITION_NOT_HELD);
+        let process = env::current_dir().unwrap();
+        let tab = runtime.app.state.session.cwd.clone();
+        let destination = tempfile::tempdir().unwrap();
+        let reload = config_reload::tests::tab_roots_only(Path::new(&tab));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let moved =
+            event_loop.change_working_directory(0, canonical_cwd(destination.path()).unwrap());
+
+        let app = &event_loop.sessions[0].app;
+        assert!(!moved);
+        assert_eq!(app.status_bar.flash_text(), Some(refusal.as_str()));
+        assert_eq!(env::current_dir().unwrap(), process);
+        assert_eq!(app.state.session.cwd, tab);
+        drop(held);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
     const OBSERVATION: &str = "failed";
     const SHELL_RESULT: &str = "command finished";
     const HOST_BLOCKER: &str = "Permission requested";
@@ -6279,18 +7164,19 @@ mod tests {
     const RELOCATION_VERSION: i64 = 7;
     const RELOCATION_INPUT_HISTORY: usize = 100;
     const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+    const BLOCKED_WORKSPACE_PARENT: &str = "a-file-not-a-directory";
     const LAUNCH_AUTOMATION: &str = "nightly";
     const PERMISSION_ID: &str = "permission";
     const PERMISSION_TOOL: &str = "bash";
-    const CLAIMED_ONLY_WHEN_DELIVERED: &str =
-        "a delivery must leave the outbox exactly when its turn starts";
+    const DELIVERY_LET_GO: &str =
+        "a tab must let a delivery take its turn exactly while its session could take one in";
     const NOTICE_AUTOMATION: &str = "watchdog";
     const NOTICE_TEXT: &str = "still working";
     const NOTICE_FIRE_ID: &str = "notice-firing";
 
-    fn relocation_app(storage: StateDir, cwd: &Path, writer: Arc<StorageWriter>) -> App {
+    fn relocation_app(storage: StateDir, cwd: &Path, writer: Arc<SessionWriter>) -> App {
         let session = AppSession::new(RELOCATION_MODEL, cwd.to_str().unwrap());
-        App::new(
+        *App::new(
             &test_model(),
             session,
             storage,
@@ -6337,7 +7223,7 @@ mod tests {
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let source = TempDir::new().unwrap();
         let destination = TempDir::new().unwrap();
-        let writer = Arc::new(StorageWriter::new(storage.clone(), flume::unbounded().0));
+        let writer = Arc::new(SessionWriter::new(storage.clone(), flume::unbounded().0));
         let mut app = relocation_app(storage.clone(), source.path(), Arc::clone(&writer));
         let command = format!("/sessions move {}", destination.path().display());
         app.update(Msg::Paste(command.clone()));
@@ -6416,13 +7302,55 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn the_screen_shares_its_state_dirs_writer_and_hears_its_notices() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let headless = SessionWriter::shared(&storage);
+        let (warn_tx, warn_rx) = flume::unbounded();
+
+        let screen = session_writer(&storage, warn_tx);
+
+        assert!(Arc::ptr_eq(&screen, &headless));
+        let blocked = temp.path().join(BLOCKED_WORKSPACE_PARENT);
+        fs::write(&blocked, []).unwrap();
+        headless.persist_workspace_tabs(blocked.join(REMOTE_ROOT), WorkspaceTabs::default());
+        warn_rx.recv_timeout(WRITER_DRAIN_TIMEOUT).unwrap();
+    }
+
+    #[test_case(false; "last_holder_stops_it")]
+    #[test_case(true; "another_holder_refuses")]
+    fn relocation_stops_the_writer_only_as_its_last_holder(shared: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let screen = session_writer(&storage, flume::unbounded().0);
+        let headless = shared.then(|| SessionWriter::shared(&storage));
+        let session = Arc::new(AppSession::new(RELOCATION_MODEL, RELOCATION_SOURCE));
+        screen.send(Arc::clone(&session));
+
+        let stopped = stop_writer_for_relocation(screen);
+
+        assert_eq!(
+            stopped.err().as_deref(),
+            shared.then_some(WRITER_STILL_SHARED)
+        );
+        assert!(load_app_session(session.id, &storage).is_ok());
+        if let Some(headless) = headless {
+            headless
+                .flushed()
+                .recv_timeout(WRITER_DRAIN_TIMEOUT)
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     #[test_case(false; "unsaved_blank_current")]
     #[test_case(true; "owned_deleted_blank_current")]
     fn relocation_inventory_keeps_blank_live_sessions_until_final_save(deleted: bool) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let source = TempDir::new().unwrap();
-        let writer = Arc::new(StorageWriter::new(storage.clone(), flume::unbounded().0));
+        let writer = Arc::new(SessionWriter::new(storage.clone(), flume::unbounded().0));
         let mut app = relocation_app(storage.clone(), source.path(), Arc::clone(&writer));
         if deleted {
             app.update(Msg::Paste(RELOCATION_DRAFT.into()));
@@ -6843,7 +7771,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -7198,16 +8125,52 @@ mod tests {
     }
 
     #[test]
-    fn focus_validation_rejects_a_stored_session_from_another_cwd() {
-        let current = TempDir::new().unwrap();
+    fn focus_validation_admits_a_stored_session_from_another_cwd_while_it_exists() {
         let other = TempDir::new().unwrap();
         let session = AppSession::new("test-model", &other.path().to_string_lossy());
 
-        let error =
-            validate_session_cwd(&session, &canonical_cwd(current.path()).unwrap()).unwrap_err();
+        validate_session_cwd(&session).unwrap();
+        drop(other);
+        assert!(validate_session_cwd(&session).is_err());
+    }
 
-        assert!(error.contains("Use /cd"), "{error}");
-        assert!(error.contains(&session.id.to_string()), "{error}");
+    #[test]
+    fn a_tab_in_another_root_takes_its_project_and_servers_from_that_root() {
+        let (process_tab, ctx) = idle_runtime_with_context();
+        let process_root = ctx.permissions.project_cwd();
+        let other = TempDir::new().unwrap();
+        let session = AppSession::new(
+            &process_tab.app.state.session.model,
+            &other.path().to_string_lossy(),
+        );
+
+        let other_tab = ctx.spawn_fresh_runtime(&session, None).unwrap();
+
+        assert_eq!(
+            other_tab.app.permissions.project_cwd(),
+            canonical_cwd(other.path()).unwrap()
+        );
+        assert_eq!(process_tab.app.permissions.project_cwd(), process_root);
+        assert_eq!(ctx.permissions.project_cwd(), process_root);
+        assert!(!Arc::ptr_eq(&other_tab.mcp, &ctx.mcp));
+        assert!(Arc::ptr_eq(&process_tab.mcp, &ctx.mcp));
+        for runtime in [process_tab, other_tab] {
+            runtime.handles.cancel();
+        }
+    }
+
+    #[test_case(0, &[0, 2] ; "from_a_tab_in_the_process_root")]
+    #[test_case(1, &[0, 1, 2] ; "from_a_hub_tab_in_another_root")]
+    fn cd_leaves_a_hub_tab_in_another_root_where_it_is(asking: usize, expected: &[usize]) {
+        let process = TempDir::new().unwrap();
+        let hub = TempDir::new().unwrap();
+        let process_root = canonical_cwd(process.path()).unwrap();
+        let roots = [process.path(), hub.path(), process.path(), hub.path()];
+
+        assert_eq!(
+            tabs_moving_with_cd(roots.into_iter(), asking, &process_root),
+            expected
+        );
     }
 
     #[test_case(3, 1, &[0, 1, 0] ; "the_focused_tab")]
@@ -7231,11 +8194,182 @@ mod tests {
     }
 
     /// A fresh session whose agent loop waits for its first prompt.
-    fn idle_runtime() -> SessionRuntime {
+    pub(super) fn idle_runtime() -> SessionRuntime {
+        idle_runtime_with_writer().0
+    }
+
+    /// [`idle_runtime`] and the storage writer that saves it.
+    pub(super) fn idle_runtime_with_writer() -> (SessionRuntime, Arc<SessionWriter>) {
+        let (runtime, ctx) = idle_runtime_with_context();
+        (runtime, Arc::clone(&ctx.storage_writer))
+    }
+
+    /// [`idle_runtime`] and the context it was spawned in. The tokenizer is
+    /// warmed first: cold, it loads inside the new agent's startup, on the one
+    /// executor thread an adopted ACP host shares, so a caller's first reply
+    /// deadline would wait on it.
+    pub(super) fn idle_runtime_with_context() -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_saved_by(Duty::Client)
+    }
+
+    /// [`idle_runtime_with_context`], its session saved by `persistence`.
+    fn idle_runtime_saved_by(persistence: Duty) -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_configured(|ctx| ctx.persistence = persistence)
+    }
+
+    /// [`idle_runtime_with_context`] running background tasks, as a tab of an interactive
+    /// TUI does.
+    pub(super) fn idle_runtime_with_background() -> (SessionRuntime, SpawnCtx) {
+        let (runtime, ctx) = idle_runtime_configured(|ctx| ctx.background_enabled = true);
+        assert!(runtime.handles.background().is_some(), "{NO_BACKGROUND}");
+        (runtime, ctx)
+    }
+
+    fn idle_runtime_configured(
+        configure: impl FnOnce(&mut SpawnCtx),
+    ) -> (SessionRuntime, SpawnCtx) {
+        estimate_tokens("");
         let mut source = plan_app();
-        plan_spawn_context(&mut source)
+        let mut ctx = plan_spawn_context(&mut source);
+        configure(&mut ctx);
+        let runtime = ctx
             .spawn_fresh_runtime(&source.state.session, None)
-            .unwrap()
+            .unwrap();
+        (runtime, ctx)
+    }
+
+    /// A terminal of no size that writes nothing until it draws, which a test
+    /// never asks it to.
+    pub(super) fn undrawn_terminal() -> DefaultTerminal {
+        Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::default()),
+            },
+        )
+        .unwrap()
+    }
+
+    /// An event loop over `sessions` that reads no input and probes no
+    /// terminal, the first of them focused.
+    pub(super) fn quiet_event_loop(
+        terminal: &mut DefaultTerminal,
+        sessions: Vec<SessionRuntime>,
+        ctx: SpawnCtx,
+        config_reload: ConfigReload,
+    ) -> EventLoop<'_> {
+        let (warn_tx, warn_rx) = flume::unbounded();
+        let (title_tx, title_rx) = flume::unbounded();
+        let (opening_tx, opening_rx) = flume::unbounded();
+        let (retitled_tx, retitled_rx) = flume::unbounded();
+        let (caveat_tx, caveat_rx) = flume::unbounded();
+        let (resumed_tx, resumed_rx) = flume::unbounded();
+        EventLoop {
+            linked: None,
+            terminal,
+            sessions,
+            focused: 0,
+            started: Instant::now(),
+            last_focused: None,
+            last_workspace_tabs: None,
+            terminal_focused: true,
+            loading: LoadingScreen::idle(),
+            pane_signals: PaneSignals::silent(),
+            ctx,
+            input: InputReader::detached(),
+            auto_theme: None,
+            warn_rx,
+            warn_tx,
+            title_rx,
+            title_tx,
+            opening_rx,
+            opening_tx,
+            retitled_rx,
+            retitled_tx,
+            caveat_rx,
+            caveat_tx,
+            pending_opens: VecDeque::new(),
+            resumed_rx,
+            resumed_tx,
+            ui_action_rx: flume::unbounded().1,
+            worktrees: Backend::git(None),
+            host_workspaces: None,
+            _model_fetch_task: smol::spawn(async {}),
+            models_discovered: flume::bounded(1).1,
+            relocation: None,
+            sandbox: None,
+            sandbox_control: None,
+            sandbox_workflows: Vec::new(),
+            config_reload,
+            release_rx: None,
+            releases: Vec::new(),
+            local_removal: None,
+        }
+    }
+
+    #[test_case(false; "cancelled_run")]
+    #[test_case(true; "retired_agent")]
+    fn a_compaction_barrier_survives_cancel_but_not_agent_replacement(retired: bool) {
+        const COMPACTED: u64 = 1;
+        let mut runtime = idle_runtime();
+        let (tx, rx) = flume::unbounded();
+        let sender = caudra_agent::EventSender::new(tx.clone(), runtime.app.run_id);
+        sender
+            .send(AgentEvent::CompactionDone {
+                rewrite_generation: COMPACTED,
+            })
+            .unwrap();
+        runtime.app.begin_main_cancel(true, true);
+        if retired {
+            runtime.handles.apply_to_app(&mut runtime.app);
+        }
+        let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
+        let event = AgentEvent::MessageStarted {
+            id: CaudraId::generate(),
+            model: runtime.app.state.model.spec(),
+            thinking: None,
+        };
+        caudra_agent::EventSender::new(tx, runtime.app.run_id)
+            .send(event)
+            .unwrap();
+        let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
+        let expected = if retired { 0 } else { COMPACTED };
+        assert_eq!(runtime.app.agent_rewrite_generation, expected);
+        runtime.handles.cancel();
+    }
+
+    /// A compaction between runs that ends cancelled, which the tab never called off, notifies
+    /// and reaches the tab's handlers as the failure the tab always saw; a turn the session
+    /// cancelled stays a stop.
+    #[test_case(AgentEvent::Compacting, PaneState::Error; "compaction")]
+    #[test_case(AgentEvent::TextDelta { text: String::new() }, PaneState::Idle; "turn")]
+    fn a_cancelled_compaction_ends_as_a_failure(first: AgentEvent, expected: PaneState) {
+        let mut runtime = idle_runtime();
+        let (tx, rx) = flume::unbounded();
+        let sender = caudra_agent::EventSender::new(tx, runtime.app.run_id);
+        let cancelled = AgentEvent::Done {
+            usage: TokenUsage::default(),
+            num_turns: 0,
+            reason: DoneReason::Cancelled,
+        };
+        for event in [first, cancelled] {
+            sender.send(event).unwrap();
+            let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
+        }
+        runtime.notifications.on_drain();
+
+        assert_eq!(
+            runtime
+                .notifications
+                .pane_status(PaneStatus::new(PaneState::Idle), false)
+                .state,
+            expected
+        );
+        assert_eq!(
+            matches!(runtime.app.status, Status::Error { .. }),
+            expected == PaneState::Error
+        );
+        runtime.handles.cancel();
     }
 
     #[test_case(|_| {}, true; "fully_drained")]
@@ -7296,11 +8430,11 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    fn start_a_run(runtime: &mut SessionRuntime) {
+    pub(super) fn start_a_run(runtime: &mut SessionRuntime) {
         runtime.app.status = Status::Streaming;
     }
 
-    fn open_a_permission_prompt(runtime: &mut SessionRuntime) {
+    pub(super) fn open_a_permission_prompt(runtime: &mut SessionRuntime) {
         runtime.app.permission_prompt.open(
             PERMISSION_ID.into(),
             ToolKey::native(PERMISSION_TOOL),
@@ -7345,7 +8479,7 @@ mod tests {
     #[test_case(|runtime| runtime.app.automatic_wakes_suppressed = true, true ; "automatic_wakes_suppressed")]
     #[test_case(start_a_run, false ; "a_run_goes_on")]
     #[test_case(leave_an_agent_event, false ; "agent_events_go_first")]
-    fn a_settled_session_starts_the_turn_its_next_delivery_asks_for(
+    fn a_settled_session_lets_its_next_delivery_take_its_turn(
         hold: fn(&mut SessionRuntime),
         delivers: bool,
     ) {
@@ -7353,16 +8487,12 @@ mod tests {
         let linked = LinkedAutomations::courier(&mut runtime.app);
         hold(&mut runtime);
 
-        let actions = runtime.sync_automations();
+        runtime.sync_automations();
 
-        let delivered = actions.is_some_and(|actions| {
-            matches!(&actions[..], [Action::SendMessage(input)] if input.preamble.iter().any(|message| message.display_text.as_deref() == Some(COURIER_MESSAGE)))
-        });
-        assert_eq!(delivered, delivers);
         assert_eq!(
-            linked.state().outbox.is_empty(),
+            runtime.handles.automation_delivery_allowed(),
             delivers,
-            "{CLAIMED_ONLY_WHEN_DELIVERED}"
+            "{DELIVERY_LET_GO}"
         );
         linked.stop();
         runtime.handles.cancel();
@@ -7405,7 +8535,7 @@ mod tests {
 
         runtime.request_settled_adoption();
         smol::block_on(async {
-            while runtime.handles.queue.adoption_pending() {
+            while runtime.handles.queue.sender().adoption_pending() {
                 futures_lite::future::yield_now().await;
             }
         });
@@ -7415,5 +8545,716 @@ mod tests {
         assert!(runtime.app.unapplied_selection().is_none());
         assert_eq!(runtime.sync_adopted_selection(), Dirty::NO);
         runtime.handles.cancel();
+    }
+
+    const STALL_LIMITS: BacklogLimits = BacklogLimits {
+        escalation: 1,
+        ceiling: 1,
+    };
+    const HELD_PERMISSION: &str = "held-permission";
+    const HELD_QUESTION: &str = "held-question";
+    const HELD_QUESTION_TEXT: &str = "Which backend should the cache use?";
+    const HELD_QUESTION_HEADER: &str = "Backend";
+    const GAP_PERMISSION: &str = "gap-permission";
+    const ASKS: [&str; 3] = [HELD_PERMISSION, HELD_QUESTION, GAP_PERMISSION];
+    const PERMISSION_COMMAND: &str = "cargo build";
+    const ESCALATION: &str = "the command writes outside the project";
+    const QUEUED_PROMPT: &str = "Run the tests next.";
+    const TAB_NOT_CUT: &str = "a tab stalled past its ceiling must be cut to a resync";
+    const TAB_CUT: &str = "a tab that saves its session must keep every event";
+
+    /// Whether the tab runs, the asks it holds, and how its permission prompt reads.
+    type TabState = (bool, Vec<&'static str>, Option<AutopilotNote>);
+
+    fn publish(runtime: &SessionRuntime, event: AgentEvent) {
+        runtime
+            .handles
+            .agent_tx
+            .send(Envelope {
+                task: None,
+                event,
+                subagent: None,
+                run_id: runtime.app.run_id,
+                workflow: None,
+            })
+            .unwrap();
+    }
+
+    fn permission(id: &str, note: AutopilotNote) -> Box<PermissionRequest> {
+        let AgentEvent::PermissionRequest(mut request) =
+            crate::app::tests::permission_event(id, PERMISSION_COMMAND)
+        else {
+            unreachable!()
+        };
+        request.presentation.autopilot = Some(note);
+        request
+    }
+
+    fn escalated() -> AutopilotNote {
+        AutopilotNote::Escalated {
+            reason: ESCALATION.into(),
+        }
+    }
+
+    fn ask_held_prompts(runtime: &mut SessionRuntime) {
+        start_a_run(runtime);
+        publish(
+            runtime,
+            AgentEvent::PermissionRequest(permission(HELD_PERMISSION, escalated())),
+        );
+        publish(
+            runtime,
+            AgentEvent::Question(Box::new(QuestionEvent {
+                request_id: HELD_QUESTION.into(),
+                questions: vec![AskedQuestion {
+                    question: HELD_QUESTION_TEXT.into(),
+                    header: HELD_QUESTION_HEADER.into(),
+                    ..AskedQuestion::default()
+                }],
+                ..QuestionEvent::default()
+            })),
+        );
+    }
+
+    fn ask_a_deciding_prompt(runtime: &mut SessionRuntime) {
+        start_a_run(runtime);
+        publish(
+            runtime,
+            AgentEvent::PermissionRequest(permission(HELD_PERMISSION, AutopilotNote::Deciding)),
+        );
+    }
+
+    fn end_the_run(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::Done {
+                usage: TokenUsage::default(),
+                num_turns: 1,
+                reason: DoneReason::EndTurn,
+            },
+        );
+    }
+
+    fn start_a_queued_run(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::QueueItemConsumed {
+                id: QueueItemId::new(),
+                message_id: None,
+                text: QUEUED_PROMPT.into(),
+                images: Vec::new(),
+            },
+        );
+    }
+
+    fn answer_held_prompts(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::PermissionRequestResolved {
+                request_id: HELD_PERMISSION.into(),
+                source_request_id: HELD_PERMISSION.into(),
+                by: None,
+            },
+        );
+        publish(
+            runtime,
+            AgentEvent::QuestionClosed {
+                request_id: HELD_QUESTION.into(),
+            },
+        );
+    }
+
+    fn escalate_the_held_prompt(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::PermissionRequestUpdated(permission(HELD_PERMISSION, escalated())),
+        );
+    }
+
+    fn ask_and_escalate_a_prompt(runtime: &SessionRuntime) {
+        publish(
+            runtime,
+            AgentEvent::PermissionRequest(permission(GAP_PERMISSION, AutopilotNote::Deciding)),
+        );
+        publish(
+            runtime,
+            AgentEvent::PermissionRequestUpdated(permission(GAP_PERMISSION, escalated())),
+        );
+    }
+
+    fn tab_state(tab: &SessionRuntime) -> TabState {
+        (
+            tab.app.status == Status::Streaming,
+            ASKS.into_iter()
+                .filter(|request_id| tab.app.holds_ask(request_id))
+                .collect(),
+            tab.app.permission_prompt.autopilot_note().cloned(),
+        )
+    }
+
+    /// The tab's state after the wake loop takes `before`, then after it takes `gap` too, on
+    /// a session its runtime writes. A `stalled` tab has a ceiling of one event, so the wake
+    /// loop cuts it and reloads it. Otherwise the tab reads every event.
+    fn tab_around_gap(
+        stalled: bool,
+        before: fn(&mut SessionRuntime),
+        gap: fn(&SessionRuntime),
+    ) -> [TabState; 2] {
+        let (runtime, ctx) = idle_runtime_saved_by(Duty::Runtime);
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        before(&mut event_loop.sessions[0]);
+        let _ = event_loop.drain_channels().unwrap();
+        let tab = &event_loop.sessions[0];
+        let before_gap = tab_state(tab);
+        if stalled {
+            tab.handles.bound(&STALL_LIMITS);
+        }
+        publish(tab, AgentEvent::ThinkingBoundary);
+        gap(tab);
+        assert_eq!(tab.handles.agent_rx.resynced(), stalled, "{TAB_NOT_CUT}");
+        let _ = event_loop.drain_channels().unwrap();
+        let after_gap = tab_state(&event_loop.sessions[0]);
+        event_loop.sessions.remove(0).handles.cancel();
+        [before_gap, after_gap]
+    }
+
+    #[test_case(start_a_run, end_the_run, (true, vec![], None), (false, vec![], None); "a_run_ends")]
+    #[test_case(|_| {}, start_a_queued_run, (false, vec![], None), (true, vec![], None); "a_queued_run_starts")]
+    #[test_case(ask_held_prompts, answer_held_prompts, (true, vec![HELD_PERMISSION, HELD_QUESTION], Some(escalated())), (true, vec![], None); "held_prompts_are_answered")]
+    #[test_case(ask_a_deciding_prompt, escalate_the_held_prompt, (true, vec![HELD_PERMISSION], Some(AutopilotNote::Deciding)), (true, vec![HELD_PERMISSION], Some(escalated())); "a_held_prompt_escalates")]
+    #[test_case(start_a_run, ask_and_escalate_a_prompt, (true, vec![], None), (true, vec![GAP_PERMISSION], Some(escalated())); "a_prompt_is_asked_and_escalates")]
+    fn a_tab_cut_in_a_gap_reloads_as_a_tab_that_read_it(
+        before: fn(&mut SessionRuntime),
+        gap: fn(&SessionRuntime),
+        before_gap: TabState,
+        after_gap: TabState,
+    ) {
+        let expected = [before_gap, after_gap];
+        assert_eq!(tab_around_gap(false, before, gap), expected);
+        assert_eq!(tab_around_gap(true, before, gap), expected);
+    }
+
+    /// Until the session's runtime writes it, a reload would lose what only the tab keeps.
+    #[test]
+    fn a_tab_that_saves_its_session_is_flagged_but_never_cut_past_its_ceiling() {
+        let (mut tab, _ctx) = idle_runtime_saved_by(Duty::Client);
+        tab.handles.bound(&STALL_LIMITS);
+        let published = STALL_LIMITS.ceiling + 2;
+        for _ in 0..published {
+            publish(&tab, AgentEvent::ThinkingBoundary);
+        }
+
+        assert!(tab.follow_events().is_none(), "{TAB_CUT}");
+        assert!(!tab.handles.agent_rx.resynced(), "{TAB_CUT}");
+        assert!(tab.handles.agent_rx.len() >= published, "{TAB_CUT}");
+        assert!(tab.app.lagging_events);
+        tab.handles.cancel();
+    }
+
+    #[test]
+    fn renaming_a_stored_session_never_waits_on_the_writer() {
+        const RENAME_STALLED: &str = "renaming a stored session must not wait on the writer";
+        const RENAME_DEADLINE: Duration = Duration::from_secs(5);
+        const STORED_TITLE: &str = "renamed off the loop";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        let stored = AppSession::new(RELOCATION_MODEL, &cwd);
+        let id = stored.id;
+        ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
+        let writer = Arc::clone(&ctx.storage_writer);
+        let storage = ctx.storage.clone();
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let paused = writer.pause();
+        let (renamed, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(RENAME_DEADLINE).is_err();
+            drop(paused);
+            stalled
+        });
+
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        event_loop.handle_session_request(
+            SessionRequest::SetTitle {
+                id: id.to_string(),
+                title: STORED_TITLE.into(),
+            },
+            reply_tx,
+        );
+        let _ = renamed.send(());
+
+        assert!(!watchdog.join().unwrap(), "{RENAME_STALLED}");
+        let Retitled { asker, outcome } = event_loop.retitled_rx.recv().unwrap();
+        event_loop.answer(asker, outcome);
+        assert_eq!(reply_rx.recv().unwrap().unwrap(), json!(true));
+        assert_eq!(load_app_session(id, &storage).unwrap().title, STORED_TITLE);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const TITLE_READ_DEADLINE: Duration = Duration::from_secs(5);
+    const OPENING_PROMPT: &str = "name the session this opened";
+
+    fn stored_to_name(ctx: &SpawnCtx, cwd: &str) -> CaudraId {
+        let mut stored = AppSession::new(RELOCATION_MODEL, cwd);
+        stored.replace_messages(crate::history_items(&[Message::user(
+            OPENING_PROMPT.into(),
+        )]));
+        let id = stored.id;
+        ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
+        id
+    }
+
+    /// The holder is the lock every lease takes, which a stalled process
+    /// keeps; a stored session's opening prompt is read under its lease.
+    #[test_case(true; "stored")]
+    #[test_case(false; "missing")]
+    fn naming_a_stored_session_never_waits_on_the_state_database(stored: bool) {
+        const NAMING_STALLED: &str = "naming a stored session must not wait on the state database";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        let id = if stored {
+            stored_to_name(&ctx, &cwd)
+        } else {
+            CaudraId::generate()
+        };
+        let storage = ctx.storage.clone();
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let catalog = hold_lease_catalog(&storage).unwrap();
+        let (asked, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(TITLE_READ_DEADLINE).is_err();
+            drop(catalog);
+            stalled
+        });
+
+        event_loop.handle_action(0, Action::GenerateSessionTitle(id));
+        let _ = asked.send(());
+
+        assert!(!watchdog.join().unwrap(), "{NAMING_STALLED}");
+        let opening = event_loop.opening_rx.recv().unwrap();
+        if stored {
+            assert_eq!(opening.prompt.as_deref(), Ok(OPENING_PROMPT));
+        } else {
+            let missing = load_app_session(id, &storage).unwrap_err().to_string();
+            assert_eq!(opening.prompt.as_ref(), Err(&missing));
+            event_loop.name_session(opening);
+            let flash = event_loop.sessions[0].app.status_bar.flash_text();
+            assert_eq!(flash, Some(missing.as_str()));
+        }
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// The read waits for a release of the same session this process started,
+    /// as reopening it would, without the loop waiting with it.
+    #[test]
+    fn a_title_read_waits_for_its_leases_release() {
+        const READ_STALLED: &str = "a title read must wait for a release off the loop";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        let id = stored_to_name(&ctx, &cwd);
+        let releasing = Arc::new(SessionLease::acquire(&ctx.storage, id).unwrap());
+        ctx.releases.let_go(Arc::clone(&releasing));
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (asked, done) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = done.recv_timeout(TITLE_READ_DEADLINE).is_err();
+            drop(releasing);
+            stalled
+        });
+
+        event_loop.handle_action(0, Action::GenerateSessionTitle(id));
+        let _ = asked.send(());
+
+        assert!(!watchdog.join().unwrap(), "{READ_STALLED}");
+        let opening = event_loop.opening_rx.recv().unwrap();
+        assert_eq!(opening.prompt.as_deref(), Ok(OPENING_PROMPT));
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const OPEN_DEADLINE: Duration = Duration::from_secs(5);
+    const OPEN_STALLED: &str = "opening a remote tab must not wait on the network";
+    const OPEN_UNFINISHED: &str = "a remote open must finish once its round trips come back";
+    const LEASE_KEPT: &str = "a remote open that ended without a tab must let its lease go";
+    const STORED_BINDING: &str = "stored";
+    const REMOTE_BINDING: &str = "remote";
+    const REMOTE_CWD: &str = "nested";
+    const REMOTE_PLATFORM: &str = "linux";
+    const HELD_TITLE: &str = "titled once the open finished";
+    const MISSING_SESSION: &str = "Failed to load session:";
+    const CLAIMED_RESULT: &str = "a background result the tab claimed";
+
+    /// Where a site asked to open a session hears how it went, when not on its tab.
+    type Asked = Option<flume::Receiver<UiReply>>;
+
+    /// A binding to a remote workspace's `REMOTE_CWD`.
+    fn stored_remote_binding() -> StoredWorkspaceBinding {
+        let (workspace, service) = remote_workspace(STORED_BINDING, "");
+        let nested = smol::block_on(service.resolve_directory(
+            workspace.binding(),
+            workspace.cursor(),
+            &WorkspacePath::new(REMOTE_CWD).unwrap(),
+        ))
+        .unwrap();
+        StoredWorkspaceBinding::new_with_cursor(workspace.binding().clone(), nested.cursor, None)
+            .unwrap()
+    }
+
+    /// A stored session bound to a remote workspace, working in its `REMOTE_CWD`.
+    fn stored_remote_session(ctx: &SpawnCtx) -> CaudraId {
+        let stored =
+            AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
+        let id = stored.id;
+        ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
+        id
+    }
+
+    /// An event loop on a remote workspace whose round trips wait on the
+    /// returned sender, and a stored session there to open.
+    fn remote_event_loop(
+        terminal: &mut DefaultTerminal,
+    ) -> (EventLoop<'_>, CaudraId, flume::Sender<WorkspaceError>) {
+        let (runtime, mut ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        let id = stored_remote_session(&ctx);
+        let (gate, held) = flume::unbounded();
+        ctx.workspace_session = Some(gated_remote_workspace(REMOTE_BINDING, "", held).0);
+        ctx.remote_platform = Some(REMOTE_PLATFORM.into());
+        ctx.host_cwd = Some(PathBuf::from(&cwd));
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        (
+            quiet_event_loop(terminal, vec![runtime], ctx, reload),
+            id,
+            gate,
+        )
+    }
+
+    /// Holds the round trips behind `gate` until the returned sender is heard
+    /// from or the deadline passes, then fails them with `failure` or lets
+    /// them through. The thread returns whether the deadline passed first.
+    fn hold_network(
+        gate: flume::Sender<WorkspaceError>,
+        failure: Option<WorkspaceError>,
+    ) -> (flume::Sender<()>, JoinHandle<bool>) {
+        let (done, heard) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = heard.recv_timeout(OPEN_DEADLINE).is_err();
+            if let Some(failure) = failure {
+                let _ = gate.send(failure);
+            }
+            stalled
+        });
+        (done, watchdog)
+    }
+
+    fn finish_remote_open(event_loop: &mut EventLoop<'_>) {
+        let resumed = event_loop
+            .resumed_rx
+            .recv_timeout(OPEN_DEADLINE)
+            .expect(OPEN_UNFINISHED);
+        event_loop.handle_wake(Wake::Resumed(resumed)).unwrap();
+    }
+
+    fn close_tabs(mut event_loop: EventLoop<'_>) {
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
+    }
+
+    fn focus_from_tab(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+        event_loop.handle_action(0, Action::FocusSession(id));
+        None
+    }
+
+    fn focus_from_lua(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        event_loop.handle_session_request(SessionRequest::Focus { id: id.to_string() }, reply_tx);
+        Some(reply_rx)
+    }
+
+    fn open_elsewhere(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+        let cwd = PathBuf::from(REMOTE_CWD);
+        event_loop.handle_action(0, Action::OpenSessionElsewhere { id, cwd });
+        None
+    }
+
+    fn open_history_hit(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Asked {
+        let reference = HistoryRef {
+            session: id,
+            stream: HistoryStream::Main,
+            item: CaudraId::generate(),
+        };
+        event_loop.handle_action(
+            0,
+            Action::OpenHistoryHit {
+                reference,
+                cwd: None,
+            },
+        );
+        None
+    }
+
+    /// Asserts what a site's open did once it finished.
+    pub(super) type Landed = Box<dyn FnOnce(&mut EventLoop<'_>)>;
+
+    /// The focus `asked` for session `id` landed, on its hit when it `jumps`.
+    fn focus_lands(asked: Asked, id: CaudraId, jumps: bool) -> Landed {
+        Box::new(move |event_loop| {
+            let focused = &event_loop.sessions[event_loop.focused].app;
+            assert_eq!(focused.state.session.id, id);
+            assert_eq!(focused.history_jump_pending(), jumps);
+            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
+            if let Some(reply) = asked {
+                assert_eq!(reply.recv().unwrap(), Ok(json!(true)));
+            }
+        })
+    }
+
+    fn focus_action(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        focus_lands(focus_from_tab(event_loop, id), id, false)
+    }
+
+    fn lua_focus_request(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        focus_lands(focus_from_lua(event_loop, id), id, false)
+    }
+
+    fn open_elsewhere_lands(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        focus_lands(open_elsewhere(event_loop, id), id, false)
+    }
+
+    fn history_hit(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        focus_lands(open_history_hit(event_loop, id), id, true)
+    }
+
+    /// The stored session `id` as a fork of it would hand it over, under its lease.
+    pub(super) fn forked(event_loop: &EventLoop<'_>, id: CaudraId) -> ForkedSession {
+        ForkedSession {
+            session: load_app_session(id, &event_loop.ctx.storage).unwrap(),
+            lease: Arc::new(SessionLease::acquire(&event_loop.ctx.storage, id).unwrap()),
+            draft: None,
+            warning: None,
+        }
+    }
+
+    fn fork_into_tab(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        let fork = forked(event_loop, id);
+        event_loop.handle_action(0, Action::ForkSession(Box::new(fork)));
+        Box::new(move |event_loop| {
+            assert_eq!(event_loop.sessions.len(), 2);
+            let child = &event_loop.sessions[event_loop.focused].app;
+            assert_eq!(child.state.session.id, id);
+            assert_eq!(child.status_bar.flash_text(), None);
+        })
+    }
+
+    /// Binds tab 0's session to the remote workspace, working in `REMOTE_CWD`,
+    /// and leaves a background result claimed there, so a new session opens
+    /// in a tab of its own.
+    fn busy_remote_tab(event_loop: &mut EventLoop<'_>) {
+        let tab = &mut event_loop.sessions[0];
+        let mut session =
+            AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
+        session.id = tab.app.state.session.id;
+        tab.app.state.session = Arc::new(session);
+        tab.app
+            .background_claims
+            .push(Message::user(CLAIMED_RESULT.into()));
+    }
+
+    /// `/new` in a busy tab, then a focus on a session nobody stored, which
+    /// fails on the tab focused once the new session is.
+    fn busy_new_session(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
+        busy_remote_tab(event_loop);
+        let missing = CaudraId::generate();
+        let actions = vec![Action::RequestNewSession, Action::FocusSession(missing)];
+        event_loop.dispatch(0, actions);
+        Box::new(|event_loop| {
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(event_loop.focused, 1);
+            let fresh = &event_loop.sessions[1].app;
+            assert_eq!(fresh.state.session.cwd, REMOTE_CWD);
+            let flash = fresh.status_bar.flash_text().unwrap_or_default();
+            assert!(flash.starts_with(MISSING_SESSION), "{flash}");
+            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
+        })
+    }
+
+    /// A busy tab's plan, handed to a session of its own.
+    fn busy_plan_handoff(event_loop: &mut EventLoop<'_>, _: CaudraId) -> Landed {
+        let mut planner = plan_app();
+        plan_spawn_context(&mut planner);
+        let handoff = captured_plan_action(&mut planner);
+        busy_remote_tab(event_loop);
+        event_loop.dispatch(0, vec![Action::ClearAndImplement(Box::new(handoff))]);
+        Box::new(move |event_loop| {
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(event_loop.focused, 1);
+            let child = &event_loop.sessions[1].app;
+            assert_eq!(child.state.mode, Mode::Build);
+            assert_eq!(child.status, Status::Streaming);
+            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
+            drop(planner);
+        })
+    }
+
+    #[test_case(focus_action; "focus_action")]
+    #[test_case(lua_focus_request; "lua_focus_request")]
+    #[test_case(open_elsewhere_lands; "open_elsewhere")]
+    #[test_case(history_hit; "history_hit")]
+    #[test_case(fork_into_tab; "fork_into_tab")]
+    #[test_case(busy_new_session; "busy_new_session")]
+    #[test_case(busy_plan_handoff; "busy_plan_handoff")]
+    #[test_case(linked::tests::fork_for_hub; "linked_fork")]
+    fn opening_a_remote_tab_never_waits_on_the_network(
+        open: fn(&mut EventLoop<'_>, CaudraId) -> Landed,
+    ) {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let (opened, watchdog) = hold_network(gate, None);
+
+        let landed = open(&mut event_loop, id);
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        finish_remote_open(&mut event_loop);
+        landed(&mut event_loop);
+        close_tabs(event_loop);
+    }
+
+    #[test]
+    fn a_focus_on_an_opening_session_joins_its_open() {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let (opened, watchdog) = hold_network(gate, None);
+
+        focus_from_tab(&mut event_loop, id);
+        let asked = focus_from_lua(&mut event_loop, id);
+        let early = asked.as_ref().unwrap().try_recv();
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        assert_eq!(early, Err(flume::TryRecvError::Empty));
+        finish_remote_open(&mut event_loop);
+        assert_eq!(event_loop.sessions.len(), 2);
+        focus_lands(asked, id, false)(&mut event_loop);
+        close_tabs(event_loop);
+    }
+
+    /// The source tab is being removed by the time the plan's session opens,
+    /// so the handoff is refused as it would have been before the open.
+    #[test]
+    fn a_plan_handoff_checks_its_source_again_once_the_session_opens() {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let (opened, watchdog) = hold_network(gate, None);
+
+        let landed = busy_plan_handoff(&mut event_loop, id);
+        event_loop.sessions[0].app.being_removed = true;
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        finish_remote_open(&mut event_loop);
+        assert_eq!((event_loop.sessions.len(), event_loop.focused), (1, 0));
+        assert_eq!(
+            event_loop.sessions[0].app.status_bar.flash_text(),
+            Some(BEING_REMOVED)
+        );
+        drop(landed);
+        close_tabs(event_loop);
+    }
+
+    #[test]
+    fn a_pending_remote_open_holds_input_and_controls() {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let (opened, watchdog) = hold_network(gate, None);
+
+        event_loop.handle_action(0, Action::FocusSession(id));
+        event_loop.input.feed(Event::FocusGained);
+        let (reply, titled) = ControlReply::channel();
+        event_loop.sessions[0]
+            .handles
+            .request(
+                ControlRequest::SetTitle {
+                    title: HELD_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let held = (
+            event_loop.input.receiver().len(),
+            event_loop.sessions[0].handles.control_rx.len(),
+        );
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        assert_eq!(held, (1, 1));
+        finish_remote_open(&mut event_loop);
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        while Instant::now() < deadline
+            && !(event_loop.input.receiver().is_empty()
+                && event_loop.sessions[0].handles.control_rx.is_empty())
+        {
+            if let Some(wake) = event_loop.next_wake(OPEN_DEADLINE) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+        }
+        assert!(event_loop.input.receiver().is_empty());
+        assert!(matches!(titled.try_recv(), Ok(Ok(()))));
+        assert_eq!(event_loop.sessions[0].app.state.session.title, HELD_TITLE);
+        close_tabs(event_loop);
+    }
+
+    #[test_case(focus_from_tab; "asked_from_a_tab")]
+    #[test_case(focus_from_lua; "asked_from_lua")]
+    fn a_failed_remote_open_tells_its_asker(open: fn(&mut EventLoop<'_>, CaudraId) -> Asked) {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let storage = event_loop.ctx.storage.clone();
+        let (opened, watchdog) = hold_network(gate, Some(WorkspaceError::Unavailable));
+
+        let asked = open(&mut event_loop, id);
+        let _ = opened.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        finish_remote_open(&mut event_loop);
+        let failure = WorkspaceError::Unavailable.to_string();
+        match asked {
+            Some(reply) => assert_eq!(reply.recv().unwrap(), Err(failure)),
+            None => assert_eq!(
+                event_loop.sessions[0].app.status_bar.flash_text(),
+                Some(failure.as_str())
+            ),
+        }
+        assert_eq!((event_loop.sessions.len(), event_loop.focused), (1, 0));
+        assert!(SessionLease::acquire(&storage, id).is_ok(), "{LEASE_KEPT}");
+        close_tabs(event_loop);
+    }
+
+    #[test]
+    fn an_open_pending_at_exit_lets_its_lease_go() {
+        let mut terminal = undrawn_terminal();
+        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
+        let storage = event_loop.ctx.storage.clone();
+        let (exited, watchdog) = hold_network(gate, None);
+
+        event_loop.handle_action(0, Action::FocusSession(id));
+        drop(event_loop.shutdown(PaneState::Idle).unwrap());
+        let lease = SessionLease::acquire(&storage, id);
+        let _ = exited.send(());
+
+        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
+        assert!(lease.is_ok(), "{LEASE_KEPT}");
     }
 }

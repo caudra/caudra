@@ -100,14 +100,14 @@ mod tests {
 
     use super::*;
 
-    const SOURCE: &[u8] = b"let meta = #{ name: \"review\" };";
-    const REPLACEMENT: &[u8] = b"let meta = #{ name: \"other\" };";
+    const SOURCE: &[u8] = b"export const meta = { name: \"review\" };";
+    const REPLACEMENT: &[u8] = b"export const meta = { name: \"other\" };";
     const MAX_BYTES: usize = 1024;
     const READS_OPENED_INODE: &str =
         "the bytes must come from the descriptor that was opened, not from the path";
 
     fn source_file(temp: &TempDir) -> PathBuf {
-        let path = temp.path().join("workflow.rhai");
+        let path = temp.path().join("workflow.ts");
         fs::write(&path, SOURCE).unwrap();
         path
     }
@@ -131,7 +131,7 @@ mod tests {
     fn a_symlink_is_refused() {
         let temp = TempDir::new().unwrap();
         let target = source_file(&temp);
-        let link = temp.path().join("link.rhai");
+        let link = temp.path().join("link.ts");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let error = read_bounded_regular_file(&link, MAX_BYTES).unwrap_err();
@@ -177,7 +177,7 @@ mod tests {
     fn a_rename_after_open_does_not_change_what_is_read() {
         let temp = TempDir::new().unwrap();
         let path = source_file(&temp);
-        let replacement = temp.path().join("replacement.rhai");
+        let replacement = temp.path().join("replacement.ts");
         fs::write(&replacement, REPLACEMENT).unwrap();
 
         let file = open_regular(&path).unwrap();

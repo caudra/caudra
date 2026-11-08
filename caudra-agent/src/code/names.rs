@@ -9,9 +9,11 @@ pub const HISTORY_MODULE: &str = "history";
 pub const MCP_MODULE: &str = "mcp";
 pub const DECISIONS_MODULE: &str = "decisions";
 pub const IMAGE_MODULE: &str = "image";
+pub const RENDER_MODULE: &str = "render";
 pub const HOST_MODULE: &str = "host";
 pub const WORKFLOW_MODULE: &str = "workflow";
 pub const AUTOMATION_MODULE: &str = "automation";
+pub const BROWSER_MODULE: &str = "browser";
 pub const SEARCH_HELPER: &str = "search";
 pub const SERVERS_HELPER: &str = "servers";
 pub const RESOURCES_HELPER: &str = "resources";
@@ -28,203 +30,157 @@ pub const RENAMED_GLOBALS: &[(&str, &str)] = &[
     (DECIDE_HELPER, "await decisions.decide"),
     (RERANK_HELPER, "await decisions.rerank"),
 ];
-/// What the stubs import from `typing`, which no namespace may shadow.
-pub const STUB_IMPORTS: &str = "from typing import Any, Literal, overload";
-
-const TYPING_NAMES: &[&str] = &["Any", "Literal", "overload"];
-const BUILTINS: &[&str] = &[
-    "abs",
-    "aiter",
-    "all",
-    "anext",
-    "any",
-    "ascii",
-    "bin",
-    "bool",
-    "breakpoint",
-    "bytearray",
-    "bytes",
-    "callable",
-    "chr",
-    "classmethod",
-    "compile",
-    "complex",
-    "copyright",
-    "credits",
-    "delattr",
-    "dict",
-    "dir",
-    "divmod",
-    "enumerate",
+/// What the JavaScript runtime's prelude defines beside `help`.
+pub const STORE: &str = "store";
+pub const LOAD: &str = "load";
+pub const CONSOLE: &str = "console";
+/// Words JavaScript in strict mode or TypeScript's declarations cannot bind as a namespace.
+const JS_RESERVED: &[&str] = &[
+    "arguments",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
     "eval",
-    "exec",
-    "exit",
-    "filter",
-    "float",
-    "format",
-    "frozenset",
-    "getattr",
-    "globals",
-    "hasattr",
-    "hash",
-    "help",
-    "hex",
-    "id",
-    "input",
-    "int",
-    "isinstance",
-    "issubclass",
-    "iter",
-    "len",
-    "license",
-    "list",
-    "locals",
-    "map",
-    "max",
-    "memoryview",
-    "min",
-    "next",
-    "object",
-    "oct",
-    "open",
-    "ord",
-    "pow",
-    "print",
-    "property",
-    "quit",
-    "range",
-    "repr",
-    "reversed",
-    "round",
-    "set",
-    "setattr",
-    "slice",
-    "sorted",
-    "staticmethod",
-    "str",
-    "sum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
     "super",
-    "tuple",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "any",
+    "bigint",
+    "boolean",
+    "declare",
+    "module",
+    "namespace",
+    "never",
+    "number",
+    "object",
+    "string",
+    "symbol",
     "type",
-    "vars",
-    "zip",
-    "Ellipsis",
-    "NotImplemented",
-    "BaseException",
-    "BaseExceptionGroup",
-    "Exception",
-    "ExceptionGroup",
-    "ArithmeticError",
-    "AssertionError",
-    "AttributeError",
-    "BlockingIOError",
-    "BrokenPipeError",
-    "BufferError",
-    "ChildProcessError",
-    "ConnectionAbortedError",
-    "ConnectionError",
-    "ConnectionRefusedError",
-    "ConnectionResetError",
-    "EOFError",
-    "EnvironmentError",
-    "FileExistsError",
-    "FileNotFoundError",
-    "FloatingPointError",
-    "GeneratorExit",
-    "IOError",
-    "ImportError",
-    "IndentationError",
-    "IndexError",
-    "InterruptedError",
-    "IsADirectoryError",
-    "KeyError",
-    "KeyboardInterrupt",
-    "LookupError",
-    "MemoryError",
-    "ModuleNotFoundError",
-    "NameError",
-    "NotADirectoryError",
-    "NotImplementedError",
-    "OSError",
-    "OverflowError",
-    "PermissionError",
-    "ProcessLookupError",
-    "RecursionError",
-    "ReferenceError",
-    "RuntimeError",
-    "StopAsyncIteration",
-    "StopIteration",
-    "SyntaxError",
-    "SystemError",
-    "SystemExit",
-    "TabError",
-    "TimeoutError",
-    "TypeError",
-    "UnboundLocalError",
-    "UnicodeDecodeError",
-    "UnicodeEncodeError",
-    "UnicodeError",
-    "UnicodeTranslateError",
-    "ValueError",
-    "ZeroDivisionError",
-    "Warning",
-    "BytesWarning",
-    "DeprecationWarning",
-    "EncodingWarning",
-    "FutureWarning",
-    "ImportWarning",
-    "PendingDeprecationWarning",
-    "ResourceWarning",
-    "RuntimeWarning",
-    "SyntaxWarning",
-    "UnicodeWarning",
-    "UserWarning",
+    "undefined",
+    "unknown",
 ];
-/// The standard library modules the sandbox resolves.
-const STDLIB_MODULES: &[&str] = &[
-    "asyncio",
-    "base64",
-    "binascii",
-    "bisect",
-    "collections",
-    "copy",
-    "csv",
-    "dataclasses",
-    "datetime",
-    "decimal",
-    "functools",
-    "hashlib",
-    "itertools",
-    "json",
-    "math",
-    "os",
-    "pathlib",
-    "posixpath",
-    "random",
-    "re",
-    "sys",
-    "time",
-    "tomllib",
-    "typing",
-    "unicodedata",
+/// Globals of the JavaScript the runtime runs, which no namespace may shadow.
+const JS_GLOBALS: &[&str] = &[
+    STORE,
+    LOAD,
+    CONSOLE,
+    "globalThis",
+    "Infinity",
+    "NaN",
+    "AggregateError",
+    "Array",
+    "ArrayBuffer",
+    "Atomics",
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
+    "Boolean",
+    "DataView",
+    "Date",
+    "Error",
+    "EvalError",
+    "FinalizationRegistry",
+    "Float32Array",
+    "Float64Array",
+    "Function",
+    "Int8Array",
+    "Int16Array",
+    "Int32Array",
+    "Intl",
+    "Iterator",
+    "JSON",
+    "Map",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "RangeError",
+    "ReferenceError",
+    "Reflect",
+    "RegExp",
+    "Set",
+    "SharedArrayBuffer",
+    "String",
+    "Symbol",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Uint16Array",
+    "Uint32Array",
+    "WeakMap",
+    "WeakRef",
+    "WeakSet",
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+    "escape",
+    "isFinite",
+    "isNaN",
+    "parseFloat",
+    "parseInt",
+    "unescape",
 ];
 
-/// What an old global raises: the call that replaced it.
+/// What an old global throws: the call that replaced it.
 pub fn renamed(name: &str) -> Option<String> {
     RENAMED_GLOBALS
         .iter()
         .find(|(old, _)| *old == name)
-        .map(|(_, new)| format!("name '{name}' is not defined; call `{new}(...)` instead"))
+        .map(|(_, new)| format!("`{name}` is not defined. Call `{new}(...)` instead"))
 }
 
 /// Whether `name` is a module's namespace, a global the host defines or once defined, or a name
-/// Python or the stubs already bind.
+/// JavaScript already binds.
 pub fn is_reserved(name: &str) -> bool {
     name == HELP
         || MODULE_DOCS.iter().any(|doc| doc.namespace == name)
         || name == caudra_pstack::NAME
         || RENAMED_GLOBALS.iter().any(|(old, _)| *old == name)
-        || [BUILTINS, TYPING_NAMES, STDLIB_MODULES]
+        || [JS_RESERVED, JS_GLOBALS]
             .iter()
             .any(|reserved| reserved.contains(&name))
 }
@@ -232,27 +188,26 @@ pub fn is_reserved(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTINS, DECIDE_HELPER, HISTORY_MODULE, STDLIB_MODULES, TYPING_NAMES, is_reserved, renamed,
+        CONSOLE, DECIDE_HELPER, HISTORY_MODULE, JS_GLOBALS, JS_RESERVED, STORE, is_reserved,
+        renamed,
     };
-    use crate::code::MODULE_DOCS;
+    use crate::code::{MODULE_DOCS, pstack};
     use test_case::test_case;
 
-    #[test_case("bisect")]
-    #[test_case("csv")]
-    #[test_case("decimal")]
-    #[test_case("hashlib")]
-    #[test_case("posixpath")]
-    #[test_case("tomllib")]
     #[test_case(HISTORY_MODULE)]
     #[test_case(DECIDE_HELPER)]
+    #[test_case("delete")]
+    #[test_case("Math")]
+    #[test_case(CONSOLE)]
+    #[test_case(STORE)]
     fn reserved_names_cannot_be_shadowed_by_a_server(name: &str) {
         assert!(is_reserved(name));
     }
 
     #[test]
-    fn no_module_namespace_shadows_python() {
-        for doc in MODULE_DOCS {
-            let clash = [BUILTINS, TYPING_NAMES, STDLIB_MODULES]
+    fn no_module_namespace_shadows_javascript() {
+        for doc in MODULE_DOCS.iter().copied().chain([&pstack::DOC]) {
+            let clash = [JS_RESERVED, JS_GLOBALS]
                 .iter()
                 .any(|names| names.contains(&doc.namespace));
             assert!(!clash, "{}", doc.namespace);
@@ -273,6 +228,7 @@ mod tests {
                 "history.search",
                 "history.read",
                 "image.generate",
+                "render.html",
                 "workflow.start"
             ]
         );
@@ -288,7 +244,7 @@ mod tests {
     fn an_old_global_names_its_replacement() {
         assert_eq!(
             renamed(DECIDE_HELPER).as_deref(),
-            Some("name 'decide' is not defined; call `await decisions.decide(...)` instead")
+            Some("`decide` is not defined. Call `await decisions.decide(...)` instead")
         );
         assert_eq!(renamed(HISTORY_MODULE), None);
     }

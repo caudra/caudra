@@ -31,9 +31,11 @@ pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(unix)]
 mod imp {
     use std::fs::File;
-    use std::io::{Write, stdout};
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::io::{Write, stdin, stdout};
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
     use std::time::{Duration, Instant};
+
+    use rustix::{process, termios};
 
     use super::da1_answered;
 
@@ -70,11 +72,17 @@ mod imp {
 
     fn open_tty() -> Option<(Option<File>, RawFd)> {
         if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-            return Some((None, libc::STDIN_FILENO));
+            return in_foreground(stdin()).then_some((None, libc::STDIN_FILENO));
         }
         let file = File::open("/dev/tty").ok()?;
         let fd = file.as_raw_fd();
-        Some((Some(file), fd))
+        in_foreground(&file).then_some((Some(file), fd))
+    }
+
+    /// The kernel stops a whole background process group that reads the
+    /// terminal (SIGTTIN), and with `tostop` set one that writes to it too.
+    fn in_foreground(tty: impl AsFd) -> bool {
+        termios::tcgetpgrp(tty).is_ok_and(|group| group == process::getpgrp())
     }
 
     fn wait_readable(fd: RawFd, timeout: Duration) -> bool {
@@ -122,5 +130,99 @@ mod tests {
     #[test_case(b"hi", b"hello", None; "needle_longer_than_haystack")]
     fn find_needle(hay: &[u8], needle: &[u8], expected: Option<usize>) {
         assert_eq!(find(hay, needle), expected);
+    }
+
+    #[cfg(unix)]
+    mod background_group {
+        use std::env;
+        use std::io::{Read, Write};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::Duration;
+
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        use super::super::query;
+
+        const ROLE: &str = "CAUDRA_TTY_QUERY_TEST_ROLE";
+        const STDIN: &str = "CAUDRA_TTY_QUERY_TEST_STDIN";
+        const LEADER: &str = "leader";
+        const PROBE: &str = "probe";
+        const TERMINAL_STDIN: &str = "terminal";
+        const NULL_STDIN: &str = "null";
+        const TEST: &str = "tty_query::tests::background_group::a_probe_from_a_background_process_group_returns_without_stopping";
+        /// Queued before the probe starts, so one that reads finds input and is stopped.
+        const PENDING_REPLY: &[u8] = b"\x1b[?65;1c\n";
+        const PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+        const PROBE_STOPPED: &str = "the probe was stopped reading its terminal";
+
+        /// Runs as three processes: this test opens a pty, a session leader
+        /// holds it as its controlling terminal in the foreground, and the
+        /// probe runs in a process group of its own, in the background.
+        #[test]
+        fn a_probe_from_a_background_process_group_returns_without_stopping() {
+            match env::var(ROLE).as_deref() {
+                Ok(LEADER) => lead(),
+                Ok(PROBE) => assert_eq!(query(b"", PROBE_TIMEOUT), None),
+                _ => {
+                    for stdin in [TERMINAL_STDIN, NULL_STDIN] {
+                        let (succeeded, transcript) = run_leader(stdin);
+                        assert!(!transcript.contains(PROBE_STOPPED), "{stdin}: {transcript}");
+                        assert!(succeeded, "{stdin}: {transcript}");
+                    }
+                }
+            }
+        }
+
+        fn run_leader(stdin: &str) -> (bool, String) {
+            let pty = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut reader = pty.master.try_clone_reader().unwrap();
+            let mut writer = pty.master.take_writer().unwrap();
+            writer.write_all(PENDING_REPLY).unwrap();
+            let mut leader = CommandBuilder::new(env::current_exe().unwrap());
+            leader.args(["--exact", TEST, "--nocapture"]);
+            leader.env(ROLE, LEADER);
+            leader.env(STDIN, stdin);
+            let mut child = pty.slave.spawn_command(leader).unwrap();
+            drop(pty.slave);
+            let transcript = thread::spawn(move || {
+                let mut transcript = Vec::new();
+                let _ = reader.read_to_end(&mut transcript);
+                transcript
+            });
+            let succeeded = child.wait().unwrap().success();
+            drop(writer);
+            drop(pty.master);
+            let transcript = transcript.join().unwrap();
+            (succeeded, String::from_utf8_lossy(&transcript).into_owned())
+        }
+
+        fn lead() {
+            let stdin = match env::var(STDIN).as_deref() {
+                Ok(NULL_STDIN) => Stdio::null(),
+                _ => Stdio::inherit(),
+            };
+            let mut probe = Command::new(env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(ROLE, PROBE)
+                .stdin(stdin)
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = Pid::from_raw(probe.id() as i32).unwrap();
+            let changed = WaitIdOptions::EXITED | WaitIdOptions::STOPPED | WaitIdOptions::NOWAIT;
+            let stopped = waitid(WaitId::Pid(pid), changed)
+                .unwrap()
+                .unwrap()
+                .stopped();
+            if stopped {
+                probe.kill().unwrap();
+            }
+            let status = probe.wait().unwrap();
+            assert!(!stopped, "{PROBE_STOPPED}");
+            assert!(status.success());
+        }
     }
 }

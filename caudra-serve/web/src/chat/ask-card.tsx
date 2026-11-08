@@ -1,0 +1,266 @@
+import type { EnumOption, PermissionOptionKind } from "@agentclientprotocol/sdk"
+import { useMemo, useState, type FormEvent, type ReactNode } from "react"
+
+import type { AskAnswer } from "@/acp/connection"
+import { brief } from "@/chat/budget"
+import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
+import { QuestionCard } from "@/chat/question-card"
+import { BoundedText, commandOf, Diff, ToolContent } from "@/chat/tool-card"
+import type { Ask, RequestId } from "@/chat/types"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { useApp } from "@/store"
+
+type PermissionAsk = Extract<Ask, { kind: "permission" }>
+type FormAsk = Extract<Ask, { kind: "form" }>
+type Answer = (requestId: RequestId, answer: AskAnswer) => void
+
+const REJECTS: ReadonlySet<PermissionOptionKind> = new Set(["reject_once", "reject_always"])
+const SUBMIT = "Answer"
+const DECLINE = "Skip"
+const DISMISS = "Dismiss"
+const INPUT_LABEL = "Input"
+const UNTITLED_ASK = "Allow this tool call?"
+
+/** The file a file tool would write and what it would put there, from its
+ * input: an edit's replaced and replacing text, or a whole new file. */
+export function inputDiff(rawInput: unknown): { path: string; oldText: string | null; newText: string } | null {
+  const input = typeof rawInput === "object" && rawInput !== null ? (rawInput as Record<string, unknown>) : null
+  const path = input?.filePath ?? input?.path
+  if (typeof path !== "string") {
+    return null
+  }
+  if (typeof input?.oldString === "string" && typeof input.newString === "string") {
+    return { path, oldText: input.oldString, newText: input.newString }
+  }
+  return typeof input?.content === "string" ? { path, oldText: null, newText: input.content } : null
+}
+
+/** Everything the call would be run with, open when nothing above shows it. */
+function RawInput({ input, open }: { input: unknown; open: boolean }) {
+  const text = useMemo(() => JSON.stringify(input, null, 2), [input])
+  if (input === undefined || input === null) {
+    return null
+  }
+  return (
+    <details open={open} className="text-xs" data-testid="raw-input">
+      <summary className="cursor-pointer text-muted-foreground select-none">{INPUT_LABEL}</summary>
+      <BoundedText
+        text={text}
+        className="mt-1 max-h-64 overflow-auto rounded-md bg-muted p-2 font-mono whitespace-pre-wrap"
+      />
+    </details>
+  )
+}
+
+/** The call to allow as the agent asked about it: what it runs or writes,
+ * the scopes and cautions the agent sent, its whole input, and the options
+ * by the agent's own names. One that stands in for a call too long to show
+ * can only be rejected or dismissed. */
+export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: Answer }) {
+  const { toolCall } = ask
+  const options = ask.replaced ? ask.options.filter((option) => REJECTS.has(option.kind)) : ask.options
+  const command = commandOf(toolCall.rawInput)
+  const diff = inputDiff(toolCall.rawInput)
+  return (
+    <Card size="sm" className="border-amber-500/50" data-testid="permission-card">
+      <CardHeader>
+        <CardTitle>{brief(toolCall.title || UNTITLED_ASK)}</CardTitle>
+      </CardHeader>
+      <CardContent className="flex max-h-[60vh] flex-col gap-2 overflow-auto">
+        {command !== null && (
+          <BoundedText text={command} className="max-h-64 overflow-auto rounded-md bg-muted p-2 font-mono text-xs whitespace-pre-wrap" />
+        )}
+        {diff !== null && <Diff path={diff.path} oldText={diff.oldText} newText={diff.newText} />}
+        {(toolCall.content ?? []).map((content, index) => (
+          <ToolContent key={index} content={content} />
+        ))}
+        <RawInput input={toolCall.rawInput} open={command === null && diff === null} />
+      </CardContent>
+      <CardFooter className="flex flex-wrap gap-2">
+        {options.map((option) => (
+          <Button
+            key={option.optionId}
+            size="sm"
+            variant={REJECTS.has(option.kind) ? "outline" : "default"}
+            data-kind={option.kind}
+            onClick={() => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })}
+          >
+            {brief(option.name)}
+          </Button>
+        ))}
+        {ask.replaced && (
+          <Button size="sm" variant="outline" onClick={() => answer(ask.requestId, { outcome: { outcome: "cancelled" } })}>
+            {DISMISS}
+          </Button>
+        )}
+      </CardFooter>
+    </Card>
+  )
+}
+
+function Options({
+  field,
+  options,
+  many,
+  draft,
+  onChange,
+}: {
+  field: Field
+  options: EnumOption[]
+  many: boolean
+  draft: Draft
+  onChange: (draft: Draft) => void
+}) {
+  const picked = Array.isArray(draft) ? draft : []
+  return options.map((option) => (
+    <label key={option.const} className="flex items-center gap-2">
+      <input
+        type={many ? "checkbox" : "radio"}
+        name={field.name}
+        checked={many ? picked.includes(option.const) : draft === option.const}
+        onChange={(event) =>
+          onChange(
+            many
+              ? event.target.checked
+                ? [...picked, option.const]
+                : picked.filter((chosen) => chosen !== option.const)
+              : option.const
+          )
+        }
+      />
+      {brief(option.title)}
+    </label>
+  ))
+}
+
+function Control({ field, draft, onChange }: { field: Field; draft: Draft; onChange: (draft: Draft) => void }) {
+  const { control } = field
+  switch (control.kind) {
+    case "boolean":
+      return (
+        <input
+          type="checkbox"
+          name={field.name}
+          checked={draft === true}
+          onChange={(event) => onChange(event.target.checked)}
+          className="size-4"
+        />
+      )
+    case "choice":
+    case "choices":
+      return <Options field={field} options={control.options} many={control.kind === "choices"} draft={draft} onChange={onChange} />
+    case "number":
+      return (
+        <Input
+          type="number"
+          name={field.name}
+          inputMode={control.integer ? "numeric" : "decimal"}
+          step={control.integer ? 1 : "any"}
+          min={control.minimum ?? undefined}
+          max={control.maximum ?? undefined}
+          value={typeof draft === "string" ? draft : ""}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      )
+    case "text":
+      return (
+        <Input
+          name={field.name}
+          value={typeof draft === "string" ? draft : ""}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      )
+  }
+}
+
+function FieldRow({ field, error, children }: { field: Field; error: string | undefined; children: ReactNode }) {
+  const inline = field.control.kind === "boolean"
+  const Wrapper = field.control.kind === "choice" || field.control.kind === "choices" ? "fieldset" : "label"
+  const title = (
+    <span className="font-medium">
+      {brief(field.title)}
+      {field.required && <span aria-hidden> *</span>}
+    </span>
+  )
+  return (
+    <Wrapper className={inline ? "flex items-center gap-2 text-sm" : "flex flex-col gap-1 text-sm"} data-field={field.name}>
+      {Wrapper === "fieldset" ? <legend className="mb-1">{title}</legend> : !inline && title}
+      {children}
+      {inline && title}
+      {field.description && <BoundedText text={field.description} className="font-sans text-xs whitespace-pre-wrap text-muted-foreground" />}
+      {error && (
+        <span role="alert" className="text-xs text-destructive">
+          {error}
+        </span>
+      )}
+    </Wrapper>
+  )
+}
+
+/** A form the agent or an MCP server asks the user to fill, sent back with
+ * each value typed as its schema says once every field checks out. One that
+ * stands in for a form too long to show can only be declined. */
+export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
+  const [fields] = useState(() => fieldsOf(ask.schema))
+  const [drafts, setDrafts] = useState<Drafts>(() => draftsOf(fields))
+  const [errors, setErrors] = useState(byField<string>)
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    const checked = submission(fields, drafts)
+    if (ask.replaced) {
+      return
+    }
+    if ("errors" in checked) {
+      setErrors(checked.errors)
+    } else {
+      answer(ask.requestId, { action: "accept", content: checked.content })
+    }
+  }
+  return (
+    <Card size="sm" className="border-sky-500/50" data-testid="question-card">
+      <form onSubmit={submit} noValidate className="contents">
+        <CardHeader>
+          <CardTitle>
+            <BoundedText text={ask.message} className="font-sans whitespace-pre-wrap" />
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="flex max-h-[60vh] flex-col gap-3 overflow-auto">
+          {fields.map((field) => (
+            <FieldRow key={field.name} field={field} error={errors[field.name]}>
+              <Control
+                field={field}
+                draft={drafts[field.name] ?? field.initial}
+                onChange={(draft) => setDrafts((current) => withDraft(current, field.name, draft))}
+              />
+            </FieldRow>
+          ))}
+        </CardContent>
+        <CardFooter className="flex gap-2">
+          {!ask.replaced && (
+            <Button type="submit" size="sm">
+              {SUBMIT}
+            </Button>
+          )}
+          <Button type="button" size="sm" variant="outline" onClick={() => answer(ask.requestId, { action: "decline" })}>
+            {DECLINE}
+          </Button>
+        </CardFooter>
+      </form>
+    </Card>
+  )
+}
+
+/** A question the agent waits on: a tool to allow, or a form to fill. */
+export function AskCard({ ask }: { ask: Ask }) {
+  const answer = useApp((state) => state.answer)
+  switch (ask.kind) {
+    case "permission":
+      return <PermissionCard ask={ask} answer={answer} />
+    case "form":
+      return <FormCard ask={ask} answer={answer} />
+    case "question":
+      return <QuestionCard ask={ask} answer={answer} />
+  }
+}

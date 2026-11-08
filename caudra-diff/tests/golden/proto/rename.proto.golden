@@ -1,0 +1,14 @@
+=== before
+syntax = "proto3";
+
+message Entry {
+  string [-title-] = 1;
+  int64 created = 2;
+}
+=== after
+syntax = "proto3";
+
+message Entry {
+  string {+name+} = 1;
+  int64 created = 2;
+}

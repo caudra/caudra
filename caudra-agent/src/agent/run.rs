@@ -1,5 +1,7 @@
+use crate::AnswerBroker;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::{
@@ -7,7 +9,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use std::{env, mem};
 
 use crate::tools::json_repair::RepairState;
 use futures_lite::future;
@@ -19,13 +20,14 @@ use caudra_providers::calibration;
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
-    AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE, HistoryItem,
-    HistoryItemKind, Message, Model, ModelError, ModelPurpose, ReasoningSource, RequestOptions,
-    Role, StandingReminderKind, StopReason, StreamResponse, ThinkingConfig, Timeouts, TokenUsage,
-    UserOrigin, estimate_tokens_cached,
+    AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
+    DocumentSource, HistoryItem, HistoryItemKind, Message, Model, ModelError, ModelPurpose,
+    ReasoningSource, RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse,
+    ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
 };
 
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
+use super::call_ids::CallIds;
 use super::commit_preamble;
 use super::compaction;
 use super::goal::{
@@ -64,7 +66,7 @@ use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextPublisher, ContextReadiness,
-    ContextSnapshot, RequestPrefix, estimate_context_usage, estimate_unscaled_request,
+    ContextSnapshot, MainPrefix, RequestPrefix, estimate_context_usage, estimate_unscaled_request,
 };
 use crate::decisions::output_pointers::output_focus;
 use crate::decisions::questions as decision_questions;
@@ -93,7 +95,7 @@ use crate::tools::{
     BATCH_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
 };
 use crate::tools::{Deadline, FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext};
-use crate::types::{AutopilotEvent, TodoItem, TodoStatus};
+use crate::types::{AutopilotEvent, CompactOutcome, TodoItem, TodoStatus};
 use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, BackgroundReminderContext,
@@ -554,8 +556,9 @@ pub struct Agent<'h> {
     tools_fixed: bool,
     mode: AgentMode,
     plan: Option<PlanTarget>,
-    user_response_rx: Option<Arc<async_lock::Mutex<flume::Receiver<String>>>>,
+    answers: Option<Arc<AnswerBroker>>,
     interrupt_source: Option<Arc<dyn InterruptSource>>,
+    main_prefix: Option<MainPrefix>,
     cancel: CancelToken,
     retry_now: Nudge,
     stream_retry: StreamRetry,
@@ -741,8 +744,9 @@ impl<'h> Agent<'h> {
             tools_fixed: run.tools_fixed,
             mode: AgentMode::default(),
             plan: None,
-            user_response_rx: None,
+            answers: None,
             interrupt_source: None,
+            main_prefix: None,
             cancel: CancelToken::none(),
             retry_now: Nudge::default(),
             stream_retry: StreamRetry::default(),
@@ -927,11 +931,8 @@ impl<'h> Agent<'h> {
         self
     }
 
-    pub fn with_user_response_rx(
-        mut self,
-        rx: Arc<async_lock::Mutex<flume::Receiver<String>>>,
-    ) -> Self {
-        self.user_response_rx = Some(rx);
+    pub fn with_answers(mut self, rx: Arc<AnswerBroker>) -> Self {
+        self.answers = Some(rx);
         self
     }
 
@@ -978,6 +979,13 @@ impl<'h> Agent<'h> {
 
     pub fn with_cache_warmer(mut self, warmer: CacheWarmer) -> Self {
         self.cache_warmer = Some(warmer);
+        self
+    }
+
+    /// Keeps the main conversation's prefix in `slot` as each request binds
+    /// it, for a host with no prefix of its own to offer a side question.
+    pub fn with_main_prefix(mut self, slot: MainPrefix) -> Self {
+        self.main_prefix = Some(slot);
         self
     }
 
@@ -1055,6 +1063,7 @@ impl<'h> Agent<'h> {
         queued: bool,
         peer_wake: bool,
     ) -> Result<DoneReason, AgentError> {
+        caudra_providers::tokens::loaded().await;
         self.goal_blocks = 0;
         if let Some(name) = self.active_prompt_profile_name.as_deref() {
             self.prompt_profiles
@@ -1104,6 +1113,9 @@ impl<'h> Agent<'h> {
                 .flat_map(|input| &input.preamble)
                 .any(|message| message.first_text_content().is_some_and(is_resume_nudge));
             self.prepare_resume(prompted, reminded);
+        }
+        if let Some(automation) = &self.automation {
+            automation.booted().await;
         }
         self.rollback_len = self.history.len();
         let message = self.push_user_inputs(inputs, queued).await;
@@ -1282,17 +1294,22 @@ impl<'h> Agent<'h> {
     /// run's trigger fires when it is dropped at the end of the turn, so
     /// sharing it cancels every title that outlives the prompt it names.
     /// [`TITLE_TIMEOUT`](title) is what bounds the request instead.
+    ///
+    /// Nor does the title keep the session's events open: a session that
+    /// stops before its title answers stops without waiting, and keeps no
+    /// generated title.
     fn spawn_title(&self, prompt: String) {
         let provider = Arc::clone(&self.provider);
         let model = Arc::clone(&self.model);
         let timeouts = self.timeouts;
         let model_policy = Arc::clone(&self.model_policy);
         let cancel = CancelToken::none();
-        let event_tx = self.event_tx.clone();
+        let events = self.event_tx.downgrade();
         smol::spawn(async move {
             if let Ok((resolved, outcome)) =
                 title::for_prompt(&provider, &model, timeouts, &model_policy, &prompt, &cancel)
                     .await
+                && let Some(event_tx) = events.upgrade()
             {
                 event_tx.try_send(AgentEvent::SessionTitle {
                     title: outcome.title,
@@ -1351,7 +1368,10 @@ impl<'h> Agent<'h> {
         let mut standing = self.standing_reminders(self.history.as_slice()).await;
         if let Some(peers) = &self.peers {
             let human_input = inputs.iter().any(|input| {
-                !input.message.trim().is_empty() || !input.images.is_empty() || input.resume
+                !input.message.trim().is_empty()
+                    || !input.images.is_empty()
+                    || !input.documents.is_empty()
+                    || input.resume
             });
             let mut descriptor = peers.descriptor();
             descriptor.mode = self.mode.clone();
@@ -1385,7 +1405,11 @@ impl<'h> Agent<'h> {
         let mut arrivals = Vec::new();
         for input in &mut inputs {
             arrivals.append(&mut input.preamble);
-            standing.append(&mut self.mention_preamble(&input.mentions, &mut budget).await);
+            standing.append(
+                &mut self
+                    .mention_preamble(&input.mentions, &mut input.documents, &mut budget)
+                    .await,
+            );
             standing.append(&mut self.commit_preamble(&input.commits, &mut budget).await);
         }
         let media = self.media_store();
@@ -1396,11 +1420,16 @@ impl<'h> Agent<'h> {
 
         let mut telemetry = Vec::with_capacity(inputs.len());
         for mut input in inputs {
-            if input.message.trim().is_empty() && input.images.is_empty() {
+            if input.message.trim().is_empty()
+                && input.images.is_empty()
+                && input.documents.is_empty()
+            {
                 continue;
             }
             if let Some(store) = &media {
                 input.images = crate::media::stored_images(input.images, store.clone()).await;
+                input.documents =
+                    crate::media::stored_documents(input.documents, store.clone()).await;
             }
             telemetry.push(input.message.clone());
             let message = if queued {
@@ -1410,12 +1439,23 @@ impl<'h> Agent<'h> {
             } else {
                 Message::user_with_images(input.message, input.images)
             };
-            let group_id = CaudraId::generate();
+            let documents = input.documents.clone();
+            let message = Message {
+                documents: input.documents,
+                ..message
+            };
+            let group_id = input.message_id.unwrap_or_else(CaudraId::generate);
             self.history.push_in(message, group_id);
             if self.is_main_session() {
                 let _ = self
                     .event_tx
                     .send(AgentEvent::UserExchangeAdmitted { group_id });
+                if !documents.is_empty() {
+                    let _ = self.event_tx.send(AgentEvent::UserDocumentsStored {
+                        group_id,
+                        documents,
+                    });
+                }
             }
         }
         if !telemetry.is_empty()
@@ -1436,7 +1476,15 @@ impl<'h> Agent<'h> {
     /// throwaway file tracker because Workcell records every successful read
     /// against the tracker it is given, and seeing 20 lines must not clear a
     /// later edit's staleness check on the whole file.
-    async fn mention_preamble(&self, mentions: &[Mention], budget: &mut usize) -> Vec<Message> {
+    ///
+    /// A mentioned PDF joins the prompt's `documents`, so it travels with the
+    /// user's message the way an attached one does.
+    async fn mention_preamble(
+        &self,
+        mentions: &[Mention],
+        documents: &mut Vec<DocumentSource>,
+        budget: &mut usize,
+    ) -> Vec<Message> {
         if mentions.is_empty() {
             return Vec::new();
         }
@@ -1444,7 +1492,7 @@ impl<'h> Agent<'h> {
             file_tracker: FileReadTracker::fresh(),
             ..self.tool_context()
         };
-        mention_preamble::build(
+        let mut messages = mention_preamble::build_beside(
             mentions,
             mention_preamble::Resolution {
                 root: &self.permissions.project_cwd(),
@@ -1455,8 +1503,13 @@ impl<'h> Agent<'h> {
                 remote_context: self.remote_project_context.as_ref(),
             },
             budget,
+            documents,
         )
-        .await
+        .await;
+        for message in &mut messages {
+            documents.append(&mut message.documents);
+        }
+        messages
     }
 
     /// Resolves the caller's commit references into hidden context. Unlike a
@@ -1939,9 +1992,10 @@ impl<'h> Agent<'h> {
         self.is_main_session()
             && self.tool_context().tool_available(QUESTION_TOOL_NAME)
             && (self.local_tools.contains_key(QUESTION_TOOL_NAME)
-                || self.user_response_rx.as_ref().is_some_and(|receiver| {
-                    receiver.try_lock().is_some_and(|rx| !rx.is_disconnected())
-                }))
+                || self
+                    .answers
+                    .as_ref()
+                    .is_some_and(|answers| answers.is_open()))
             && !self.terminal_report_ready()
             && !self.cancel.is_cancelled()
             && !self
@@ -2468,7 +2522,7 @@ impl<'h> Agent<'h> {
             &self.model_policy,
             self.timeouts,
         );
-        let cwd = env::current_dir().unwrap_or_else(|_| self.permissions.project_cwd());
+        let cwd = self.permissions.project_cwd();
         let inventory = ContextInventory::collect(
             &cwd,
             &self.registry,
@@ -2500,24 +2554,29 @@ impl<'h> Agent<'h> {
         }));
     }
 
-    /// A task's prefix, as the request about to go out binds it, for a side
-    /// question over that task. The main session's is published by its host.
+    /// The prefix the request about to go out binds, for a side question over
+    /// this conversation: a task's in its publisher, the main session's in
+    /// the slot a headless host gave it. The TUI publishes its own.
     fn publish_request_prefix(&self) {
-        let Some(publisher) = self
-            .context_publisher
-            .as_ref()
-            .filter(|_| !self.is_main_session())
-        else {
+        let main = self.is_main_session();
+        let slot = self.main_prefix.as_ref().filter(|_| main);
+        let publisher = self.context_publisher.as_ref().filter(|_| !main);
+        if slot.is_none() && publisher.is_none() {
             return;
-        };
-        publisher.publish_prefix(RequestPrefix {
+        }
+        let prefix = RequestPrefix {
             provider: Arc::clone(&self.provider),
             model: Model::clone(&self.model),
             system: self.system.clone(),
             tools: self.tools.clone(),
             opts: self.opts.clone(),
             cache_key: self.cache_key.clone(),
-        });
+        };
+        if let Some(slot) = slot {
+            slot.store(Some(Arc::new(prefix)));
+        } else if let Some(publisher) = publisher {
+            publisher.publish_prefix(prefix);
+        }
     }
 
     fn publish_prepared_context(&self) {
@@ -2572,6 +2631,9 @@ impl<'h> Agent<'h> {
         } else {
             false
         };
+        // Eager dispatch can prompt before the response ends, so the delegate
+        // must already hold the conversation this request sends.
+        self.observe_autopilot();
         let sent_at_history_len = self.history.len();
         self.tool_name_aliases = None;
         let repair_state = Arc::new(RepairState::default());
@@ -2637,8 +2699,10 @@ impl<'h> Agent<'h> {
                 self.opts.clone(),
                 self.cache_key.as_ref(),
                 self.speculative.as_ref(),
+                CallIds::new(self.history.call_ids()),
                 &mut stream_retry,
                 self.live.as_ref(),
+                Some(&self.permissions.project_cwd()),
             )
             .await;
             let opts = self.opts.clamped(&self.model);
@@ -4063,14 +4127,17 @@ impl<'h> Agent<'h> {
             error!(error = %err, attempts = self.reauth_attempts, "max re-auth attempts reached");
             return Err(err);
         }
-        let Some(rx) = self.user_response_rx.as_ref().map(Arc::clone) else {
+        let Some(rx) = self.answers.as_ref().map(Arc::clone) else {
             error!(error = %err, model = %self.model.id, turns = self.num_turns, "stream_message failed");
             return Err(err);
         };
         self.reauth_attempts += 1;
         warn!(error = %err, attempt = self.reauth_attempts, "auth error, waiting for re-authentication");
-        self.event_tx.send(AgentEvent::AuthRequired)?;
-        let rx = rx.lock().await;
+        let rx = rx
+            .request(&self.event_tx, |request_id| AgentEvent::AuthRequired {
+                request_id,
+            })
+            .await;
         enum Wake {
             Response(Result<String, flume::RecvError>),
             Poll,
@@ -4543,7 +4610,7 @@ impl<'h> Agent<'h> {
             tool_use_id: None,
             root_tool_use_id: self.root_tool_use_id.clone(),
             local_root_tool_use_id: None,
-            user_response_rx: self.user_response_rx.clone(),
+            answers: self.answers.clone(),
             loaded_instructions: self.loaded_instructions.clone(),
             cancel: self.cancel.clone(),
             mcp: self.mcp.clone().map(|mcp| {
@@ -4774,7 +4841,6 @@ impl<'h> Agent<'h> {
                     ActiveContext {
                         provider: &self.provider,
                         model: &self.model,
-                        system: &self.system,
                         tools: &self.tools,
                         tool_filter: &self.tool_filter,
                         mode: &self.mode,
@@ -4816,7 +4882,6 @@ impl<'h> Agent<'h> {
         self.code.forget_references();
         self.recent_calls =
             RecentCalls::with_threshold(steering::lock(&self.steering).repeat_threshold());
-        self.event_tx.send(AgentEvent::CompactionDone)?;
         self.push_injected(Message::synthetic(compaction::continue_message(
             &self.config,
         )));
@@ -4843,6 +4908,7 @@ impl<'h> Agent<'h> {
             ExtractedCommand::Interrupt(input, run_id, id) => {
                 self.event_tx.send(AgentEvent::QueueItemConsumed {
                     id,
+                    message_id: input.message_id,
                     text: input.message.clone(),
                     images: input.images.clone(),
                 })?;
@@ -4855,6 +4921,7 @@ impl<'h> Agent<'h> {
                         .iter()
                         .map(|queued| QueueConsumedItem {
                             id: queued.id,
+                            message_id: queued.input.message_id,
                             text: queued.input.message.clone(),
                             images: queued.input.images.clone(),
                         })
@@ -4866,8 +4933,20 @@ impl<'h> Agent<'h> {
                 )
                 .await;
             }
-            ExtractedCommand::Compact(_) => {
-                self.do_compact().await?;
+            ExtractedCommand::Compact { id, message_id, .. } => {
+                if let Some(message_id) = message_id {
+                    self.event_tx
+                        .try_send(AgentEvent::QueueCompactStarted { id, message_id });
+                }
+                let result = self.do_compact().await;
+                if let Some(message_id) = message_id {
+                    self.event_tx.try_send(AgentEvent::QueueCompactFinished {
+                        id,
+                        message_id,
+                        outcome: CompactOutcome::of(&result),
+                    });
+                }
+                result?;
             }
         }
         Ok(true)
@@ -5529,7 +5608,7 @@ pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
 /// with neither bytes nor a reference is never sent and costs nothing.
 fn document_tokens(message: &Message) -> u32 {
     let tokens: usize = message
-        .result_documents()
+        .all_documents()
         .filter(|document| document.data.is_some() || document.stored.is_some())
         .map(|document| document.page_count.saturating_mul(DOCUMENT_TOKENS_PER_PAGE))
         .sum();
@@ -5633,15 +5712,20 @@ mod tests {
     include!("peer_tests.rs");
     include!("question_nudge_tests.rs");
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use caudra_providers::TokenScale;
     use std::collections::{HashMap, VecDeque};
+    use std::fs;
     use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use caudra_config::decisions::DecisionsConfig;
     use caudra_config::steering::SteeringConfig;
-    use caudra_config::{CompactionBuffer, DEFAULT_WORK_NUDGE_COMPACTIONS};
+    use caudra_config::{
+        CompactionBuffer, DEFAULT_WORK_NUDGE_COMPACTIONS, DefaultEffect, PermissionsConfig,
+    };
     use caudra_decision::{
         ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer,
         Usage,
@@ -5651,7 +5735,7 @@ mod tests {
         AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, ContentBlock, ImageMediaType,
         ImageSource, InvalidToolInput, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
         Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse, TaskEventOrigin,
-        TokenUsage, WorkflowEventOrigin, invalid_tool_input,
+        TokenUsage, WorkflowEventOrigin, invalid_tool_input, project_messages,
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
@@ -5663,17 +5747,20 @@ mod tests {
     };
     use isahc::error::ErrorKind as HttpErrorKind;
     use serde_json::Value;
+    use smol::Timer;
     use test_case::test_case;
 
     use super::*;
     use crate::agent::RefreshedContext;
     use crate::agent::SettingsChange;
     use crate::agent::goal_progress::MAX_STALLED_TURNS;
+    use crate::agent::mention_preamble::test_support::{pdf_bytes, register_text_read};
     use crate::background_reminder::{RuntimeHealth, RuntimeSnapshot, render};
     use crate::cancel::CancelTrigger;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::{DecisionNote, DecisionState};
     use crate::mcp::tool_names;
+    use crate::media::load_stored_media;
     use crate::memory::relevance::RECALL_OPEN;
     use crate::memory::relevance::tests::{
         NoteEngine, RELEVANT, assert_effects, note_decisions, note_store,
@@ -5681,6 +5768,7 @@ mod tests {
     use crate::permissions::{PermissionManager, PermissionMode};
     use crate::remote_project_context::{RemoteAssetIdentity, RemoteSkill};
     use crate::restart::{StopCause, nudge};
+    use crate::session_fork::before_prompt;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::peers;
     use crate::tools::native::tests::tempdir;
@@ -5724,6 +5812,10 @@ mod tests {
     const RANKED_SECOND: &str = "alpha-helper";
     const EFFECT_TEST_TIMEOUT: Duration = Duration::from_secs(10);
     const RETRY_STATUS: u16 = 429;
+    /// Retryable but no outage, so the transport gives up once its attempts are spent.
+    const BUDGETED_STATUS: u16 = 500;
+    const BUDGETED_BODY: &str =
+        r#"{"error":{"type":"api_error","message":"internal server error"}}"#;
     const LONG_RETRY_AFTER: Duration = Duration::from_secs(13 * 60 * 60);
     const WEEKLY_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     const RETRY_BODY: &str =
@@ -7131,6 +7223,11 @@ mod tests {
     const FAVORITES_LISTED: &str = "<system-reminder>\n# Model favorites\n\n- `anthropic/claude-opus-5-5`: lane Best\n</system-reminder>";
     const MCP_SERVERS_LISTED: &str = "<system-reminder>\n# MCP servers\n\n## github\n- list_issues(owner: str)\n</system-reminder>";
     const MENTION_BODY: &str = "<file path=\"a.rs\">fn main() {}</file>";
+    const MENTIONED_PDF: &str = "spec.pdf";
+    const MENTIONED_PDF_PAGES: usize = 2;
+    const PDF_PROMPT: &str = "summarize @spec.pdf";
+    const EXPECT_PDF_ON_PROMPT: &str = "a mentioned PDF rides on the user's message";
+    const EXPECT_PDF_BY_REFERENCE: &str = "a saved session names the PDF by its stored hash";
     /// Standing, not per turn: the block stays in the transcript and the
     /// contract says the most recent one is the one in force.
     const EXPECTED_MODE_ANNOUNCEMENTS: usize = 1;
@@ -7404,7 +7501,9 @@ mod tests {
             );
             assert!(!events.try_iter().any(|envelope| matches!(
                 envelope.event,
-                AgentEvent::Compacting | AgentEvent::CompactionDone | AgentEvent::Injected { .. }
+                AgentEvent::Compacting
+                    | AgentEvent::CompactionDone { .. }
+                    | AgentEvent::Injected { .. }
             )));
         });
     }
@@ -7514,7 +7613,11 @@ mod tests {
             });
             if queued {
                 agent.interrupt_source =
-                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact(0)]));
+                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact {
+                        run_id: 0,
+                        id: QueueItemId::new(),
+                        message_id: None,
+                    }]));
                 assert!(agent.handle_queued_command().await.unwrap());
             } else {
                 assert!(agent.try_auto_compact().await.unwrap());
@@ -7641,7 +7744,7 @@ mod tests {
                 assert_eq!(agent.system, old_system);
                 assert!(!events.iter().any(|event| matches!(
                     event,
-                    AgentEvent::CompactionDone
+                    AgentEvent::CompactionDone { .. }
                         | AgentEvent::TurnComplete(_)
                         | AgentEvent::Injected { .. }
                 )));
@@ -7658,9 +7761,9 @@ mod tests {
                 let injected = events.iter().position(|event| matches!(event, AgentEvent::Injected { text, .. } if text == REFRESHED_ENVIRONMENT)).unwrap();
                 let done = events
                     .iter()
-                    .position(|event| matches!(event, AgentEvent::CompactionDone))
+                    .position(|event| matches!(event, AgentEvent::CompactionDone { rewrite_generation } if *rewrite_generation == agent.history.rewrite_generation()))
                     .unwrap();
-                assert!(injected < done);
+                assert!(done < injected);
                 assert!(
                     agent
                         .standing_reminders(agent.history.as_slice())
@@ -7721,7 +7824,7 @@ mod tests {
             )));
             assert!(!events.iter().any(|event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
                     | AgentEvent::TurnComplete(_)
                     | AgentEvent::Injected { .. }
             )));
@@ -8589,6 +8692,7 @@ mod tests {
             mode: AgentMode::Build,
             plan: None,
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),
@@ -8596,6 +8700,7 @@ mod tests {
             fast: false,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
@@ -8625,6 +8730,33 @@ mod tests {
                 })
                 .count()
         })
+    }
+
+    #[test_case(false; "immediate")]
+    #[test_case(true; "queued")]
+    fn session_activity_admission_preserves_supplied_message_id(queued: bool) {
+        smol::block_on(async {
+            let mut history = History::default();
+            let (mut agent, events) = make_agent(MockProvider::new(Vec::new()), &mut history);
+            let group_id = CaudraId::generate();
+            let input = AgentInput {
+                message_id: Some(group_id),
+                ..default_input()
+            };
+            agent.push_user_inputs(vec![input], queued).await;
+            drop(agent);
+
+            let admitted: Vec<_> = events
+                .try_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::UserExchangeAdmitted { group_id } => Some(group_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(admitted, [group_id]);
+            assert_eq!(history.active_items().len(), 1);
+            assert_eq!(history.active_items()[0].group_id, group_id);
+        });
     }
 
     #[test_case(false; "completed")]
@@ -9035,9 +9167,7 @@ mod tests {
             };
             let mut history = History::new(Vec::new());
             let (agent, event_rx) = make_agent(provider, &mut history);
-            let (_answer_tx, answer_rx) = flume::unbounded();
-            let mut agent =
-                agent.with_user_response_rx(Arc::new(async_lock::Mutex::new(answer_rx)));
+            let mut agent = agent.with_answers(Arc::default());
 
             let outcome = agent.wait_for_reauth(auth_error(), true).await.unwrap();
 
@@ -9052,8 +9182,9 @@ mod tests {
                 events.as_slice(),
                 [
                     AgentEvent::StreamReset,
-                    AgentEvent::AuthRequired,
-                    AgentEvent::AuthRestored
+                    AgentEvent::AuthRequired { .. },
+                    AgentEvent::AuthRestored,
+                    AgentEvent::QuestionClosed { .. }
                 ]
             ));
         });
@@ -9068,12 +9199,20 @@ mod tests {
             };
             let mut history = History::new(Vec::new());
             let (agent, event_rx) = make_agent(provider, &mut history);
-            let (answer_tx, answer_rx) = flume::unbounded();
-            answer_tx.send(String::new()).unwrap();
-            let mut agent =
-                agent.with_user_response_rx(Arc::new(async_lock::Mutex::new(answer_rx)));
-
-            let outcome = agent.wait_for_reauth(auth_error(), false).await.unwrap();
+            let broker = Arc::new(AnswerBroker::default());
+            let mut agent = agent.with_answers(Arc::clone(&broker));
+            let (outcome, ()) =
+                futures_lite::future::zip(agent.wait_for_reauth(auth_error(), false), async {
+                    let AgentEvent::AuthRequired { request_id } =
+                        event_rx.recv_async().await.unwrap().event
+                    else {
+                        panic!("re-authentication publishes its request id");
+                    };
+                    assert!(broker.answer(&request_id, String::new()));
+                    assert!(!broker.answer(&request_id, String::new()));
+                })
+                .await;
+            let outcome = outcome.unwrap();
 
             assert!(matches!(outcome, TurnOutcome::Continue));
             assert_eq!(state.reloads.load(Ordering::SeqCst), 0);
@@ -9084,7 +9223,10 @@ mod tests {
             let events: Vec<_> = event_rx.try_iter().map(|event| event.event).collect();
             assert!(matches!(
                 events.as_slice(),
-                [AgentEvent::AuthRequired, AgentEvent::AuthRestored]
+                [
+                    AgentEvent::QuestionResolved { .. },
+                    AgentEvent::AuthRestored
+                ]
             ));
         });
     }
@@ -9098,9 +9240,7 @@ mod tests {
             };
             let mut history = History::new(Vec::new());
             let (agent, event_rx) = make_agent(provider, &mut history);
-            let (_answer_tx, answer_rx) = flume::unbounded();
-            let mut agent =
-                agent.with_user_response_rx(Arc::new(async_lock::Mutex::new(answer_rx)));
+            let mut agent = agent.with_answers(Arc::default());
 
             assert_eq!(
                 agent.run(default_input()).await.unwrap(),
@@ -9116,8 +9256,9 @@ mod tests {
                     AgentEvent::MessageStarted { .. },
                     AgentEvent::TextDelta { text },
                     AgentEvent::StreamReset,
-                    AgentEvent::AuthRequired,
+                    AgentEvent::AuthRequired { .. },
                     AgentEvent::AuthRestored,
+                    AgentEvent::QuestionClosed { .. },
                     AgentEvent::MessageStarted { .. },
                     AgentEvent::TurnComplete(_),
                     AgentEvent::Done { .. }
@@ -10178,7 +10319,11 @@ mod tests {
             });
             if queued {
                 agent.interrupt_source =
-                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact(0)]));
+                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact {
+                        run_id: 0,
+                        id: QueueItemId::new(),
+                        message_id: None,
+                    }]));
                 assert!(agent.handle_queued_command().await.unwrap());
             } else {
                 assert!(agent.try_auto_compact().await.unwrap());
@@ -10498,6 +10643,88 @@ mod tests {
                     .any(|message| message.first_text_content() == Some(MENTION_BODY)),
                 "the mention body must still reach the model"
             );
+        });
+    }
+
+    /// A mentioned PDF reaches the model on the prompt, as an attached one
+    /// does, so the saved session keeps it by reference: a reload loads its
+    /// bytes back and a rewind hands it back with the prompt.
+    #[test]
+    fn a_mentioned_pdf_rides_on_the_prompt_through_a_reload_and_a_rewind() {
+        smol::block_on(async {
+            let project = tempdir();
+            let state = tempdir();
+            let pdf = pdf_bytes(MENTIONED_PDF_PAGES);
+            fs::write(project.path().join(MENTIONED_PDF), &pdf).unwrap();
+            let encoded = BASE64.encode(&pdf);
+            let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let mut history = History::new(Vec::new());
+            let (mut agent, _event_rx) = make_agent_configured(provider, &mut history, |params| {
+                params.model.supports_pdf = true;
+                params.permissions = Arc::new(PermissionManager::new_nonpersistent(
+                    PermissionsConfig {
+                        default: DefaultEffect::Allow,
+                        ..Default::default()
+                    },
+                    project.path().to_path_buf(),
+                    Arc::default(),
+                ));
+                params.tool_output_store = Some(Arc::new(ToolOutputStore::new(
+                    StateDir::from_path(state.path().into()),
+                )));
+            });
+            register_text_read(&agent.registry, project.path());
+            let mut input = default_input();
+            input.message = PDF_PROMPT.into();
+            input.mentions = vec![Mention::new(MENTIONED_PDF, None)];
+
+            agent.run(input).await.unwrap();
+            drop(agent);
+
+            let sent = requests.lock().unwrap()[0].clone();
+            let carrying: Vec<&Message> = sent
+                .iter()
+                .filter(|message| !message.documents.is_empty())
+                .collect();
+            let [prompt] = carrying.as_slice() else {
+                panic!("{EXPECT_PDF_ON_PROMPT}: {sent:?}");
+            };
+            assert_eq!(
+                prompt.user_text(),
+                Some(PDF_PROMPT),
+                "{EXPECT_PDF_ON_PROMPT}"
+            );
+            assert_eq!(prompt.documents[0].data.as_deref(), Some(encoded.as_str()));
+
+            let saved = serde_json::to_string(&history.into_items()).unwrap();
+            assert!(!saved.contains(&encoded), "{EXPECT_PDF_BY_REFERENCE}");
+            let items: Vec<HistoryItem> = serde_json::from_str(&saved).unwrap();
+            let mut reloaded = project_messages(&items).unwrap();
+            let store = MediaStore::new(&StateDir::from_path(state.path().into()));
+            load_stored_media(&mut reloaded, &store).await;
+            let reloaded: Vec<_> = reloaded
+                .iter()
+                .flat_map(|message| &message.documents)
+                .map(|document| document.data.as_deref())
+                .collect();
+            assert_eq!(reloaded, [Some(encoded.as_str())]);
+
+            let group = items
+                .iter()
+                .find(|item| {
+                    matches!(&item.kind, HistoryItemKind::User { documents, .. } if !documents.is_empty())
+                })
+                .expect(EXPECT_PDF_ON_PROMPT)
+                .group_id;
+            let rewound = before_prompt(&items, group).unwrap();
+            assert_eq!(rewound.text, PDF_PROMPT);
+            let names: Vec<_> = rewound
+                .documents
+                .iter()
+                .map(|document| document.filename.as_deref())
+                .collect();
+            assert_eq!(names, [Some(MENTIONED_PDF)]);
         });
     }
 
@@ -11554,7 +11781,10 @@ mod tests {
             );
             let events = drain_events(&events);
             assert_eq!(
-                has_event(&events, |event| matches!(event, AgentEvent::CompactionDone)),
+                has_event(&events, |event| matches!(
+                    event,
+                    AgentEvent::CompactionDone { .. }
+                )),
                 compact
             );
             assert!(!has_event(&events, |event| matches!(
@@ -11686,9 +11916,70 @@ mod tests {
         });
     }
 
+    #[test_case(CompactOutcome::Done; "done")]
+    #[test_case(CompactOutcome::Failed { reason: REFRESH_FAILED.into() }; "failed")]
+    #[test_case(CompactOutcome::Cancelled; "cancelled")]
+    fn controlled_in_turn_compaction_publishes_its_own_outcome(expected: CompactOutcome) {
+        smol::block_on(future::race(
+            async {
+                let id = QueueItemId::new();
+                let message_id = CaudraId::generate();
+                let mut history = History::new(vec![Message::user(GO.into())]);
+                let provider_result = match &expected {
+                    CompactOutcome::Done => Ok(text_response(StopReason::EndTurn)),
+                    CompactOutcome::Failed { reason } => Err(AgentError::Config {
+                        message: reason.clone(),
+                    }),
+                    CompactOutcome::Cancelled => Err(AgentError::Cancelled),
+                };
+                let (mut agent, events) = make_agent(
+                    MockProvider::with_results(vec![provider_result]),
+                    &mut history,
+                );
+                agent.interrupt_source =
+                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact {
+                        run_id: 0,
+                        id,
+                        message_id: Some(message_id),
+                    }]));
+                let result = agent.handle_queued_command().await;
+                assert_eq!(result.is_ok(), matches!(expected, CompactOutcome::Done));
+                let compact: Vec<_> = events
+                    .try_iter()
+                    .filter_map(|envelope| match envelope.event {
+                        AgentEvent::QueueCompactStarted {
+                            id: actual,
+                            message_id: actual_message,
+                        } => {
+                            assert_eq!((actual, actual_message), (id, message_id));
+                            Some(None)
+                        }
+                        AgentEvent::QueueCompactFinished {
+                            id: actual,
+                            message_id: actual_message,
+                            outcome,
+                        } => {
+                            assert_eq!((actual, actual_message), (id, message_id));
+                            Some(Some(outcome))
+                        }
+                        AgentEvent::Done { .. } => {
+                            panic!("in-turn compact ended the containing prompt")
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(compact, vec![None, Some(expected)]);
+            },
+            async {
+                Timer::after(EFFECT_TEST_TIMEOUT).await;
+                panic!("controlled compact did not finish");
+            },
+        ));
+    }
+
     #[test_case(
         (0..10).map(|i| Message::user(format!("msg {i}"))).collect(),
-        vec![ExtractedCommand::Compact(0)],
+        vec![ExtractedCommand::Compact { run_id: 0, id: QueueItemId::new(), message_id: None }],
         vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn), text_response(StopReason::EndTurn)]
         ; "compaction_via_interrupt_source"
     )]
@@ -12563,6 +12854,14 @@ mod tests {
         }
     }
 
+    fn budgeted_error() -> AgentError {
+        AgentError::Api {
+            status: BUDGETED_STATUS,
+            message: BUDGETED_BODY.into(),
+            retry_after: Some(Duration::ZERO),
+        }
+    }
+
     #[test_case(false; "without_tools")]
     #[test_case(true; "completed_tool_is_not_replayed")]
     fn an_immediately_ready_retry_timer_resumes_the_request(completed_tool: bool) {
@@ -12624,8 +12923,8 @@ mod tests {
     fn retry_budget_exhaustion_returns_the_provider_error() {
         smol::block_on(async {
             let provider = StubStreamProvider {
-                fail_status: Some(RETRY_STATUS),
-                fail_body: Some(RETRY_BODY),
+                fail_status: Some(BUDGETED_STATUS),
+                fail_body: Some(BUDGETED_BODY),
                 fail_retry_after: Some(Duration::ZERO),
                 ..Default::default()
             };
@@ -12636,8 +12935,8 @@ mod tests {
             let error = agent.run(default_input()).await.unwrap_err();
             assert!(matches!(
                 error,
-                AgentError::Api { status: RETRY_STATUS, message, retry_after: Some(Duration::ZERO) }
-                    if message == RETRY_BODY
+                AgentError::Api { status: BUDGETED_STATUS, message, retry_after: Some(Duration::ZERO) }
+                    if message == BUDGETED_BODY
             ));
             drop(agent);
 
@@ -12655,7 +12954,7 @@ mod tests {
             assert_eq!(
                 retries,
                 (1..=EXPECTED_RETRY_BUDGET)
-                    .map(|attempt| (attempt, RETRY_REASON.into(), 0))
+                    .map(|attempt| (attempt, budgeted_error().retry_message(), 0))
                     .collect::<Vec<_>>()
             );
             assert_eq!(
@@ -12747,7 +13046,7 @@ mod tests {
     fn partial_stream_retries_share_the_transport_budget(mixed: bool) {
         smol::block_on(async {
             let responses = (0..=EXPECTED_RETRY_BUDGET)
-                .map(|attempt| (!mixed || attempt % 2 == 1, Err(retry_error(Duration::ZERO))))
+                .map(|attempt| (!mixed || attempt % 2 == 1, Err(budgeted_error())))
                 .collect();
             let provider = PartialStreamProvider::new(responses, false);
             let requests = Arc::clone(&provider.requests);
@@ -12758,7 +13057,7 @@ mod tests {
             assert!(matches!(
                 agent.run(default_input()).await,
                 Err(AgentError::Api {
-                    status: RETRY_STATUS,
+                    status: BUDGETED_STATUS,
                     ..
                 })
             ));
@@ -12841,16 +13140,14 @@ mod tests {
     fn partial_stream_retry_budget_resets_at_recovery_boundaries(new_invocation: bool) {
         smol::block_on(async {
             let mut responses: Vec<_> = (0..EXPECTED_RETRY_BUDGET)
-                .map(|_| (true, Err(retry_error(Duration::ZERO))))
+                .map(|_| (true, Err(budgeted_error())))
                 .collect();
             responses.push(if new_invocation {
-                (false, Err(retry_error(Duration::ZERO)))
+                (false, Err(budgeted_error()))
             } else {
                 (false, Ok(tool_use_response(TEST_TOOL, json!({}))))
             });
-            responses.extend(
-                (0..EXPECTED_RETRY_BUDGET).map(|_| (true, Err(retry_error(Duration::ZERO)))),
-            );
+            responses.extend((0..EXPECTED_RETRY_BUDGET).map(|_| (true, Err(budgeted_error()))));
             responses.push((false, Ok(text_response(StopReason::EndTurn))));
             let provider = PartialStreamProvider::new(responses, false);
             let requests = Arc::clone(&provider.requests);
@@ -12862,7 +13159,7 @@ mod tests {
                 assert!(matches!(
                     agent.run(default_input()).await,
                     Err(AgentError::Api {
-                        status: RETRY_STATUS,
+                        status: BUDGETED_STATUS,
                         ..
                     })
                 ));
@@ -13674,7 +13971,7 @@ mod tests {
             }
             assert!(has_event(&drain_events(&events), |event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
             )));
         });
     }
@@ -13799,7 +14096,7 @@ mod tests {
             let events = drain_events(&events);
             assert!(has_event(&events, |event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
             )));
             assert_eq!(events.iter().filter(|event| matches!(&event.event, AgentEvent::Injected { text, .. } if text.starts_with(STEERING_CUSTOM))).count(), budget as usize);
         });
@@ -13876,6 +14173,85 @@ mod tests {
                 *seen.lock().unwrap(),
                 Some(PlanTarget::Local(expected.into()))
             );
+        });
+    }
+
+    const REUSED_CALL_ID: &str = "call_0";
+    const OTHER_CALL_ID: &str = "call_1";
+
+    fn call_with_id(id: &str, attempt: usize) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    id,
+                    TEST_TOOL,
+                    json!({"attempt": attempt}),
+                )],
+                ..Default::default()
+            },
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        }
+    }
+
+    /// Outputs are stored and listed by call id across the session, so two
+    /// calls never share one, whatever ids the model sent. The provider reads
+    /// back the ids the session stored, each paired with its own result.
+    #[test_case(REUSED_CALL_ID, REUSED_CALL_ID ; "an_id_reused_on_the_next_turn")]
+    #[test_case("", "" ; "empty_ids")]
+    #[test_case(REUSED_CALL_ID, OTHER_CALL_ID ; "unique_ids_are_kept")]
+    fn every_call_stores_its_output_under_its_own_id(first: &str, second: &str) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![
+                call_with_id(first, 1),
+                call_with_id(second, 2),
+                text_response(StopReason::EndTurn),
+            ]);
+            let sent = Arc::clone(&provider.captured_messages);
+            let mut history = History::default();
+            let (mut agent, events) = make_agent(provider, &mut history);
+            agent.tools = json!([{"name": TEST_TOOL, "input_schema": {"type": "object"}}]);
+            agent.local_tools = Arc::new(HashMap::from([(
+                TEST_TOOL.into(),
+                audited_local_tool(ToolEffect::Isolated, |input, _| {
+                    let output = input["attempt"].to_string();
+                    Box::pin(async move { Ok(output) })
+                }),
+            )]));
+
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            drop(agent);
+            let stored: HashMap<String, String> = events
+                .drain()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::ToolDone(done) => Some((done.id, done.output.as_text())),
+                    _ => None,
+                })
+                .collect();
+            let calls: Vec<String> = history.call_ids().map(str::to_owned).collect();
+
+            assert_eq!(calls.len(), 2);
+            assert_eq!(stored.len(), 2, "{stored:?}");
+            assert_eq!(stored[&calls[0]], "1");
+            assert_eq!(stored[&calls[1]], "2");
+            if !first.is_empty() {
+                assert_eq!(calls[0], first);
+            }
+            assert_eq!(calls[1] == second, first != second);
+            let last_request = sent.lock().unwrap().last().unwrap().clone();
+            let paired: Vec<String> = last_request
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(paired, calls);
         });
     }
 

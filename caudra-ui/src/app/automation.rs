@@ -1,13 +1,16 @@
-//! The session's side of its automation runtime: what the runtime hears from this session, the
-//! busy-period tracker behind `idle`, the `next` deliveries the session starts, and the controls
-//! its saves keep. `AgentHandles` owns the runtime; the link holds a handle, which still reads
-//! the final mirror once the runtime has stopped, so the last save keeps its counters.
+//! The session's side of its automation runtime: what the runtime hears from this session,
+//! whether it could take in the turn a `next` delivery asks for, which its runtime starts, and
+//! the controls its saves keep. The session's
+//! `SessionRuntimes` owns the runtime and its signal tally; the link holds the running
+//! automations, whose handle still reads the final mirror once the runtime has stopped, so the
+//! last save keeps its counters.
 //!
 //! It also hosts `/automations`: the inspector, the chip, and the failure flash. Every request
 //! goes out from a task of its own and its answer lands on a later tick, so the loop never
 //! waits on the runtime.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_agent::GoalResult;
@@ -15,19 +18,20 @@ use caudra_agent::automation::busy::pause_reason;
 pub(crate) use caudra_agent::automation::frontend::InputWait;
 pub(super) use caudra_agent::automation::frontend::run_end;
 use caudra_agent::automation::frontend::{
-    SessionSignals, autopilot_view, claim_next, delivery_due, goal_finished, goal_stalled,
-    mode_name, needs_input, profile_armings, saved_controls, set_claimed_goal,
+    autopilot_view, goal_finished, goal_stalled, mode_name, needs_input, profile_armings,
 };
 use caudra_agent::automation::handle::AutomationHandle;
-use caudra_agent::automation::outbox::claim_message;
 use caudra_agent::peers::{AssignedWork, WorkPause, WorkReported, WorkState};
 use caudra_agent::permissions::AutopilotNote;
+use caudra_agent::session::control::AutomationControl;
+use caudra_agent::session::persist::Barrier;
+use caudra_agent::session::{ObservedSession, SessionAutomations};
 use caudra_automation::event::{
     GoalView, HeldWork, InputKind, PausedWork, SessionStatus, SessionView, StartedBy, TurnOutcome,
     WorkView,
 };
 use caudra_automation::request::{
-    AutomationError, AutomationRequest, AutomationResponse, OutboxClaim, SessionSignal,
+    AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
 };
 use caudra_automation::snapshot::{
     ArmOrigin, AutomationEvent, FiringStatus, FiringSummary, PauseSource, SettleBlocker,
@@ -36,10 +40,10 @@ use caudra_automation::untrusted::Untrusted;
 use caudra_config::{Feature, ToolKey};
 use caudra_providers::{AutomationEventOrigin, Message, PeerMessageOrigin};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::StoredAutomationControls;
 use serde_json::Value;
 use tracing::{debug, warn};
 
+use super::permission_editor::ConversationPermissions;
 use super::{AUTOMATION_NOTICE_PREFIX, App, PendingInput};
 use crate::components::automation_inspector::AutomationAction;
 use crate::components::command::words::{ARM_ARG, DISARM_ARG};
@@ -49,7 +53,6 @@ use crate::components::{Action, Overlay, Status, escape_terminal_controls};
 use crate::repaint::{Cadence, Dirty};
 
 pub(super) const SAVE_FAILED: &str = "Automations need this session saved, and saving it failed";
-pub(super) const CLAIM_FAILED: &str = "An automation delivery could not be claimed";
 pub(super) const UNAVAILABLE_MSG: &str = "Automations are unavailable in this session";
 pub(super) const AUTOMATIONS_USAGE: &str = "Usage: /automations [arm NAME [{json}] | disarm NAME]";
 pub(super) const ARGS_NOT_JSON: &str = "Automation args are not valid JSON: ";
@@ -66,12 +69,12 @@ const REPLY_WAIT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const REPLY_MISSING: &str = "the automation runtime must answer a request in flight";
 
-/// The session's side of its runtime: what it last told it, shared with every frontend, and
-/// what only the TUI keeps.
+/// The session's running automations, and what only the TUI keeps of them.
 #[derive(Default)]
 pub(crate) struct AutomationLink {
-    handle: Option<AutomationHandle>,
-    signals: SessionSignals,
+    automations: Option<Arc<SessionAutomations>>,
+    /// The save a `SaveSession` asked for, on its way to disk.
+    saving: Option<AutomationSave>,
     /// The consumer groups the session takes work from, as its peer registration last had them.
     groups: Vec<String>,
     /// The item a run took in, and the paused items the history last answered with, both moved
@@ -82,6 +85,13 @@ pub(crate) struct AutomationLink {
     unseen_failures: usize,
     /// When each automation's failure last flashed.
     failure_flashes: HashMap<String, Instant>,
+}
+
+/// A save for the automations that asked for it: they hear `Saved` once it and the rows queued
+/// before it are on disk.
+struct AutomationSave {
+    automations: Arc<SessionAutomations>,
+    barrier: Barrier,
 }
 
 /// Where an answer lands: in the inspector, or as a flash for the command that asked.
@@ -119,11 +129,18 @@ impl Replies {
 }
 
 impl AutomationLink {
-    pub(crate) fn new(handle: AutomationHandle, facts: SessionView) -> Self {
+    pub(crate) fn new(automations: Arc<SessionAutomations>) -> Self {
         Self {
-            handle: Some(handle),
-            signals: SessionSignals::new(facts),
+            automations: Some(automations),
             ..Self::default()
+        }
+    }
+
+    /// Whether the link serves `current`, the automations the session runs now.
+    pub(crate) fn serves(&self, current: Option<&Arc<SessionAutomations>>) -> bool {
+        match (&self.automations, current) {
+            (Some(served), Some(current)) => Arc::ptr_eq(served, current),
+            (served, current) => served.is_none() && current.is_none(),
         }
     }
 
@@ -142,12 +159,18 @@ impl AutomationLink {
 }
 
 impl App {
+    /// The automations serving this session, never ones a session change left behind.
+    pub(super) fn session_automations(&self) -> Option<&Arc<SessionAutomations>> {
+        self.automation
+            .automations
+            .as_ref()
+            .filter(|automations| automations.handle().session_id() == self.state.session.id)
+    }
+
     /// The runtime serving this session, never one a session change left behind.
     pub(super) fn automation_handle(&self) -> Option<&AutomationHandle> {
-        self.automation
-            .handle
-            .as_ref()
-            .filter(|handle| handle.session_id() == self.state.session.id)
+        self.session_automations()
+            .map(|automations| automations.handle())
     }
 
     pub(crate) fn has_automations(&self) -> bool {
@@ -156,7 +179,7 @@ impl App {
 
     fn signal_automations(&self, signal: SessionSignal) {
         if let Some(handle) = self.automation_handle() {
-            handle.signal(signal);
+            handle.automation_signal(signal);
         }
     }
 
@@ -331,13 +354,31 @@ impl App {
     /// keeps the chip on the mirror: a session change replaces the runtime without an event to
     /// say so.
     pub(super) fn poll_automations(&mut self) -> Dirty {
-        let mut dirty = Dirty::NO;
+        let mut dirty = self.land_automation_save() | self.open_booted_inspector();
         while let Ok(reply) = self.automation.replies.rx.try_recv() {
             self.land_automation_reply(reply);
             dirty = Dirty::YES;
         }
         self.reread_automations(Instant::now());
         dirty | self.refresh_automation_chip()
+    }
+
+    /// Opens the inspector that waited for the runtime's boot, once the runtime booted.
+    fn open_booted_inspector(&mut self) -> Dirty {
+        if !self.automation_inspector.awaits_boot() {
+            return Dirty::NO;
+        }
+        let Some(state) = self
+            .automation_handle()
+            .filter(|handle| handle.is_booted())
+            .map(AutomationHandle::state)
+        else {
+            return Dirty::NO;
+        };
+        for request in self.automation_inspector.booted(state) {
+            self.request_automations(ReplyTo::Inspector, request);
+        }
+        Dirty::YES
     }
 
     /// Sends what the inspector reads again at `now`: another session's selected automation.
@@ -347,10 +388,15 @@ impl App {
         }
     }
 
-    /// A request in flight is looked at on the pending frame, so its answer lands promptly
-    /// rather than on the inspector's one-second clock.
+    /// A request or a save in flight is looked at on the pending frame, so its answer lands
+    /// promptly rather than on the inspector's one-second clock.
     pub(super) fn automation_cadence(&self) -> Cadence {
-        Cadence::when(self.automation.replies.awaited(), Cadence::PENDING)
+        Cadence::when(
+            self.automation.replies.awaited()
+                || self.automation.saving.is_some()
+                || self.automation_inspector.awaits_boot(),
+            Cadence::PENDING,
+        )
     }
 
     /// Blocks until the runtime answers a request in flight, lands the answer, and hands back
@@ -376,7 +422,7 @@ impl App {
         };
         let replies = self.automation.replies.tx.clone();
         smol::spawn(async move {
-            let result = handle.request(request.clone()).await;
+            let result = handle.automation_control(request.clone()).await;
             let _ = replies.send(AutomationReply {
                 session_id: handle.session_id(),
                 to,
@@ -448,13 +494,21 @@ impl App {
         if self.refuse_disabled(Feature::Automations) {
             return;
         }
-        let Some(state) = self.automation_handle().map(AutomationHandle::state) else {
+        let Some(booted) = self
+            .automation_handle()
+            .map(|handle| handle.is_booted().then(|| handle.state()))
+        else {
             self.flash(UNAVAILABLE_MSG.into());
             return;
         };
         self.automation.unseen_failures = 0;
-        for request in self.automation_inspector.open(state, focus) {
-            self.request_automations(ReplyTo::Inspector, request);
+        match booted {
+            Some(state) => {
+                for request in self.automation_inspector.open(state, focus) {
+                    self.request_automations(ReplyTo::Inspector, request);
+                }
+            }
+            None => self.automation_inspector.open_booting(focus),
         }
         let _ = self.refresh_automation_chip();
     }
@@ -486,12 +540,55 @@ impl App {
         }
     }
 
-    /// The runtime writes nothing until the session has its row.
+    /// The runtime writes nothing until the session has its row, so it hears `Saved` only once
+    /// a save went through, behind a barrier as headless answers it. Publishing a session's
+    /// permissions saves it first; any other session saves its record as it stands now, its
+    /// automation controls included, and the answer lands on a later tick.
     fn save_for_automations(&mut self) {
-        match self.publish_conversation_permissions() {
-            Ok(()) => self.signal_automations(SessionSignal::Saved),
+        let Some(automations) = self.session_automations().cloned() else {
+            return;
+        };
+        let publishing = matches!(
+            self.conversation_permissions,
+            ConversationPermissions::Pending
+        );
+        if let Err(error) = self.publish_conversation_permissions() {
+            self.flash(format!("{SAVE_FAILED}: {error}"));
+            return;
+        }
+        if publishing {
+            automations.handle().signal(SessionSignal::Saved);
+            return;
+        }
+        self.update_record();
+        let ack = self
+            .storage_writer
+            .save_acked(Arc::clone(&self.state.session));
+        let barrier = self.storage_writer.barrier(vec![ack], None);
+        self.automation.saving = Some(AutomationSave {
+            automations,
+            barrier,
+        });
+    }
+
+    /// Tells the automations that asked for a save once it is on disk, or says it failed.
+    fn land_automation_save(&mut self) -> Dirty {
+        let Some(result) = self
+            .automation
+            .saving
+            .as_mut()
+            .and_then(|saving| saving.barrier.answered())
+        else {
+            return Dirty::NO;
+        };
+        let Some(AutomationSave { automations, .. }) = self.automation.saving.take() else {
+            return Dirty::NO;
+        };
+        match result {
+            Ok(()) => automations.handle().signal(SessionSignal::Saved),
             Err(error) => self.flash(format!("{SAVE_FAILED}: {error}")),
         }
+        Dirty::YES
     }
 
     /// Brings the runtime up to date with what the event loop sees each tick: the facts its
@@ -503,32 +600,15 @@ impl App {
         name: Option<String>,
         blockers: Vec<SettleBlocker>,
     ) {
-        let Some(now) = self.automation_handle().map(AutomationHandle::now_ms) else {
+        let Some(automations) = self.session_automations() else {
             return;
         };
-        self.sync_automation_facts(held_messages, name, now);
-        let wait = self.input_wait(held_messages);
-        let signals = [
-            self.automation.signals.wait(wait),
-            self.automation.signals.settle(blockers, now),
-        ];
-        for signal in signals.into_iter().flatten() {
-            self.signal_automations(signal);
-        }
-    }
-
-    fn sync_automation_facts(&mut self, held_messages: bool, name: Option<String>, now: i64) {
-        self.automation
-            .signals
-            .observe_goal(self.state.goal.snapshot());
-        let since = self
-            .automation
-            .signals
-            .status_since(self.automation_status(held_messages), now);
-        let facts = self.automation_facts(held_messages, name, since);
-        if let Some(signal) = self.automation.signals.facts(facts) {
-            self.signal_automations(signal);
-        }
+        automations.observe(ObservedSession {
+            facts: self.automation_facts(held_messages, name, 0),
+            goal: self.state.goal.snapshot(),
+            wait: self.input_wait(held_messages),
+            blockers,
+        });
     }
 
     /// What the open question form waits on, by its autopilot note.
@@ -540,10 +620,9 @@ impl App {
     }
 
     /// The wait the runtime last heard of, when it is the open question form's own.
-    pub(super) fn question_wait(&self) -> Option<&InputWait> {
+    pub(super) fn question_wait(&self) -> Option<InputWait> {
         let asked = self.question_card_wait()?;
-        self.automation
-            .signals
+        self.session_automations()?
             .input()
             .filter(|wait| wait.input == asked && wait.tool.is_none())
     }
@@ -552,7 +631,7 @@ impl App {
     /// start over.
     pub(super) fn renew_question_wait(&self) {
         if let Some(wait) = self.question_wait() {
-            self.signal_automations(needs_input(wait));
+            self.signal_automations(needs_input(&wait));
         }
     }
 
@@ -576,25 +655,25 @@ impl App {
     }
 
     pub(super) fn automation_run_started(&mut self, started_by: StartedBy) {
-        let Some(now) = self.automation_handle().map(AutomationHandle::now_ms) else {
-            return;
-        };
-        self.automation
-            .signals
-            .run_started(started_by, now, self.state.cost);
+        if let Some(automations) = self.session_automations() {
+            automations.run_started(self.run_id, started_by, self.state.cost);
+        }
     }
 
     /// A queued prompt the agent picked up on its own starts a run when none is in flight, as
     /// a restored queue or a follow-up after the last run does.
     pub(super) fn automation_queue_consumed(&mut self) {
-        if !self.automation.signals.running() {
+        if self
+            .session_automations()
+            .is_some_and(|automations| !automations.running())
+        {
             self.automation_run_started(StartedBy::User);
         }
     }
 
     pub(super) fn automation_injected(&mut self, origin: &AutomationEventOrigin) {
-        if self.has_automations() {
-            self.automation.signals.injected(origin);
+        if let Some(automations) = self.session_automations() {
+            automations.injected(origin);
         }
     }
 
@@ -602,10 +681,10 @@ impl App {
     /// assigns is the item the session holds: taking it in changes nothing the history's version
     /// would show.
     pub(super) fn automation_peer_injected(&mut self, origin: &PeerMessageOrigin) {
-        if !self.has_automations() {
+        let Some(automations) = self.session_automations() else {
             return;
-        }
-        self.automation.signals.busy.peer_injected(origin);
+        };
+        automations.peer_injected(origin);
         if let Some(assignment) = &origin.assignment {
             self.automation.work.held = Some(HeldWork {
                 group: assignment.group.clone(),
@@ -620,31 +699,29 @@ impl App {
     /// follows at once rather than once the history answers again, so the `idle` the period
     /// settles into already shows it.
     pub(crate) fn automation_work_reported(&mut self, reports: Vec<WorkReported>) {
-        if !self.has_automations() {
+        let Some(automations) = self.session_automations().cloned() else {
             return;
-        }
+        };
         for report in reports {
             follow_report(&mut self.automation.work, &report);
-            self.automation.signals.busy.work_reported(report);
+            automations.work_reported(report);
         }
     }
 
     pub(super) fn automation_turn_complete(&mut self, message: &Message) {
-        self.automation.signals.turn_complete(message);
+        if let Some(automations) = self.session_automations() {
+            automations.turn_complete(message);
+        }
     }
 
     /// The agent pauses work a run took in and reported nothing for before the run ends, so the
     /// session holds none once it has.
     pub(super) fn automation_run_ended(&mut self, outcome: TurnOutcome, error: Option<String>) {
-        if !self.has_automations() {
+        let Some(automations) = self.session_automations().cloned() else {
             return;
-        }
+        };
         self.automation.work.held = None;
-        let signal = self
-            .automation
-            .signals
-            .run_ended(outcome, error, self.state.cost);
-        self.signal_automations(signal);
+        automations.run_ended(outcome, error, self.state.cost);
     }
 
     pub(super) fn automation_goal_finished(&self, result: &GoalResult, autopilot_owned: bool) {
@@ -664,12 +741,8 @@ impl App {
         message: &str,
         autopilot_owned: bool,
     ) {
-        if self.has_automations() {
-            self.signal_automations(self.automation.signals.goal_cleared(
-                condition,
-                message,
-                autopilot_owned,
-            ));
+        if let Some(automations) = self.session_automations() {
+            automations.goal_cleared(condition, message, autopilot_owned);
         }
     }
 
@@ -678,87 +751,13 @@ impl App {
     /// joins the period that settle closes, and an item waits on nothing that still holds.
     /// Suppressed automatic wakes do not hold it: the runtime's own latch and limits do.
     pub(crate) fn automation_delivery_due(&self) -> bool {
-        let Some(handle) = self.automation_handle() else {
+        let Some(automations) = self.session_automations() else {
             return false;
         };
         self.status == Status::Idle
             && !self.has_modal_overlay()
             && self.check_run_admission().is_ok()
-            && self.automation.signals.settled()
-            && delivery_due(handle)
-    }
-
-    /// Starts the turn the next `next` item asks for. The turn is admitted before the claim,
-    /// because the runtime records an item delivered as it hands it over.
-    pub(crate) fn deliver_automation_item(&mut self) -> Option<Vec<Action>> {
-        if let Err(error) = self.admit_run() {
-            self.flash(error);
-            return None;
-        }
-        let claim = self.claim_automation_item()?;
-        Some(self.start_automation_run(claim))
-    }
-
-    /// Claims the next item for a turn. The runtime records it delivered before answering, so
-    /// the caller has already checked everything that could stop that turn. A runtime that is
-    /// stopping answers `Unavailable` and keeps its items, which is no failure to show.
-    fn claim_automation_item(&mut self) -> Option<OutboxClaim> {
-        let handle = self.automation_handle()?.clone();
-        match smol::block_on(claim_next(&handle)) {
-            Ok(claim) => claim,
-            Err(AutomationError::Unavailable) => {
-                debug!(
-                    session_id = %self.state.session.id,
-                    "automation runtime stopped before its delivery claim"
-                );
-                None
-            }
-            Err(error) => {
-                warn!(
-                    %error,
-                    session_id = %self.state.session.id,
-                    "automation delivery claim failed"
-                );
-                self.flash(format!("{CLAIM_FAILED}: {error}"));
-                None
-            }
-        }
-    }
-
-    /// Starts the turn a claimed item asked for. Unlike a mailbox wake it ignores
-    /// `automatic_wakes_suppressed`, so deliveries go on after an error: the runtime's latch,
-    /// turn rate, cap and backoff already let it through.
-    pub(super) fn start_automation_run(&mut self, claim: OutboxClaim) -> Vec<Action> {
-        if let Some(goal) = &claim.goal
-            && let Some(refusal) =
-                set_claimed_goal(&self.state.goal, goal, self.state.autopilot.owns_goal())
-        {
-            self.flash(format!(
-                "{AUTOMATION_NOTICE_PREFIX} {}: {refusal}",
-                escape_terminal_controls(&claim.automation)
-            ));
-        }
-        let mut input = self.continuation_input();
-        input.preamble.push(claim_message(&claim));
-        let OutboxClaim {
-            automation,
-            fire_id,
-            ..
-        } = claim;
-        self.start_admitted_run(
-            input,
-            String::new(),
-            StartedBy::Automation {
-                automation,
-                fire_id,
-            },
-        )
-    }
-
-    /// What `SessionMeta.automations` keeps while a runtime serves this session; `None` leaves
-    /// the stored value as it is.
-    pub(super) fn stored_automation_controls(&self) -> Option<StoredAutomationControls> {
-        self.automation_handle().map(saved_controls)
+            && automations.due()
     }
 }
 
@@ -861,7 +860,9 @@ fn follow_report(work: &mut WorkView, report: &WorkReported) {
 mod tests {
     use caudra_agent::AgentEvent;
     use caudra_agent::peers::{COMPLETION_REQUIRED, PAUSED_BY_CANCEL};
-    use caudra_automation::event::{Audience, PauseReason, SenderKind, WorkOutcome, WorkReport};
+    use caudra_automation::event::{
+        Audience, IdleDetail, PauseReason, SenderKind, WorkOutcome, WorkReport,
+    };
     use caudra_automation::meta::TriggerKind;
     use caudra_automation::snapshot::ErrorView;
     use caudra_providers::{PeerAssignment, PeerAudience};
@@ -907,6 +908,12 @@ mod tests {
     const TOPIC: &str = "ci.failures";
     const PEER_TEXT: &str = "the linker step is flaky again";
     const UNKNOWN_REASON: &str = "paused by a later build";
+
+    /// The busy period the automations' tally closes at `LATER`.
+    fn settled(app: &App) -> Option<IdleDetail> {
+        app.session_automations()?
+            .signals(|signals| signals.busy.settle(LATER))
+    }
 
     fn held_item(work: &str) -> HeldWork {
         HeldWork {
@@ -1037,7 +1044,7 @@ mod tests {
             }),
             repeats: 1,
             attempts: 0,
-            operations: 0,
+            polls: 0,
             state_outcome: None,
             queued_at: NOW,
             deferred_until: None,
@@ -1231,7 +1238,7 @@ mod tests {
             app.automation_facts(false, None, SINCE).work.held,
             held.map(held_item)
         );
-        let Some(idle) = app.automation.signals.busy.settle(LATER) else {
+        let Some(idle) = settled(&app) else {
             panic!("{NOT_SETTLED}");
         };
         assert_eq!(idle.started_by, expected);
@@ -1255,7 +1262,7 @@ mod tests {
                 paused: vec![paused_item(WORK, PauseReason::TurnLimit)],
             }
         );
-        let Some(idle) = app.automation.signals.busy.settle(LATER) else {
+        let Some(idle) = settled(&app) else {
             panic!("{NOT_SETTLED}");
         };
         assert_eq!(

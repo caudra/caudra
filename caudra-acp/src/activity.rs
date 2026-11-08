@@ -1,0 +1,144 @@
+//! What each session a shared host runs is doing, told to whoever shows it:
+//! a turn running, a question or permission request waiting on an answer,
+//! and the subagents still running.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agent_client_protocol_schema::v1::SessionId;
+use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
+
+/// What one session is doing, as it changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub session: String,
+    pub state: PaneState,
+    /// Oldest first.
+    pub subagents: Vec<PaneSubagent>,
+}
+
+/// What a sink hears of one session: what it does each time that changes,
+/// then that it ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityChange {
+    Doing(SessionActivity),
+    /// The session closed and stopped, so nothing more is told of it.
+    Ended {
+        session: String,
+    },
+}
+
+/// Takes each change. It is called under the session's own lock, or in the
+/// host's loop, so it only hands the change on.
+pub type ActivitySink = Arc<dyn Fn(ActivityChange) + Send + Sync>;
+
+/// One session's activity and what its sink was last told.
+pub(crate) struct Activity {
+    session: SessionId,
+    sink: ActivitySink,
+    subagents: Vec<PaneSubagent>,
+    told: Option<PaneState>,
+    subagents_moved: bool,
+}
+
+impl Activity {
+    pub(crate) fn new(session: SessionId, sink: ActivitySink) -> Self {
+        Self {
+            session,
+            sink,
+            subagents: Vec::new(),
+            told: None,
+            subagents_moved: false,
+        }
+    }
+
+    pub(crate) fn subagent_started(&mut self, id: &str, name: &str) {
+        if self.subagents.iter().any(|subagent| subagent.id == id) {
+            return;
+        }
+        self.subagents.push(PaneSubagent {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            started_at_ms: wall_ms(),
+        });
+        self.subagents_moved = true;
+    }
+
+    pub(crate) fn subagent_ended(&mut self, id: &str) {
+        let before = self.subagents.len();
+        self.subagents.retain(|subagent| subagent.id != id);
+        self.subagents_moved |= self.subagents.len() != before;
+    }
+
+    /// Tells the sink `state`, unless it was told that already and no
+    /// subagent started or ended since.
+    pub(crate) fn tell(&mut self, state: PaneState) {
+        if self.told == Some(state) && !self.subagents_moved {
+            return;
+        }
+        self.told = Some(state);
+        self.subagents_moved = false;
+        (self.sink)(ActivityChange::Doing(SessionActivity {
+            session: self.session.0.to_string(),
+            state,
+            subagents: self.subagents.clone(),
+        }));
+    }
+
+    pub(crate) fn end(&self) {
+        (self.sink)(ActivityChange::Ended {
+            session: self.session.0.to_string(),
+        });
+    }
+}
+
+/// Blocked on the first request waiting on an answer, a permission request
+/// before a question, else working while a turn runs, else idle.
+pub(crate) fn session_state(
+    waiting: impl IntoIterator<Item = BlockKind>,
+    turn_running: bool,
+) -> PaneState {
+    let mut blocked = None;
+    for kind in waiting {
+        if kind == BlockKind::Permission {
+            return PaneState::Blocked(Some(kind));
+        }
+        blocked = Some(kind);
+    }
+    match blocked {
+        Some(kind) => PaneState::Blocked(Some(kind)),
+        None if turn_running => PaneState::Working,
+        None => PaneState::Idle,
+    }
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case(&[], false, PaneState::Idle ; "idle")]
+    #[test_case(&[], true, PaneState::Working ; "working")]
+    #[test_case(&[BlockKind::Question], false, PaneState::Blocked(Some(BlockKind::Question)) ; "question_without_a_turn")]
+    #[test_case(&[BlockKind::Question, BlockKind::Permission], true, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_question")]
+    #[test_case(&[BlockKind::Permission, BlockKind::Question], true, PaneState::Blocked(Some(BlockKind::Permission)) ; "permission_over_a_later_question")]
+    fn a_session_is_blocked_over_working_over_idle(
+        waiting: &[BlockKind],
+        turn_running: bool,
+        expected: PaneState,
+    ) {
+        assert_eq!(
+            session_state(waiting.iter().copied(), turn_running),
+            expected
+        );
+    }
+}

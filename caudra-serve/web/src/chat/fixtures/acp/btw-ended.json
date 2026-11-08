@@ -1,0 +1,37 @@
+[
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "label": "Firefox on macOS"
+    },
+    "outcome": "answered",
+    "answer": "Thirty seconds, doubling from one."
+  },
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "label": "Firefox on macOS"
+    },
+    "outcome": "cancelled"
+  },
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "CDcHjQuzqZTiHXXc2Xiib",
+      "label": "Firefox on macOS"
+    },
+    "outcome": "failed",
+    "error": "the provider is unavailable"
+  }
+]

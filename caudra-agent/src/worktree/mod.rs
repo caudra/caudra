@@ -8,19 +8,25 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_config::{WorktreeBackend, WorktreesConfig};
 use caudra_storage::id::CaudraId;
 use caudra_storage::{paths, random_task_id};
 use caudra_terminal_host::HostError;
+use caudra_terminal_host::bounded_process::ProcessGroups;
 use caudra_terminal_host::workspaces::{HostLocation, Opened, Workspaces};
 use thiserror::Error;
 use tracing::warn;
 
-use git::{Git, GitError};
+use git::{Git, GitError, QUERY_TIMEOUT};
 
 /// Starts every branch Caudra names itself, so its worktrees stand out.
 pub const GENERATED_BRANCH_PREFIX: &str = "caudra/";
+/// How long a worktree removal waits for the sessions working in it to
+/// leave: the time of one git question, which a hub removal does not ask
+/// instead, so it still fits the time git may take.
+pub const CLOSING_WITHIN: Duration = QUERY_TIMEOUT;
 const WORKTREES_DIR: &str = "worktrees";
 const HOME_PREFIX: &str = "~/";
 const SLUG_SEPARATOR: char = '-';
@@ -73,6 +79,10 @@ pub struct Backend {
     /// Where git puts checkouts when configured, else under the data
     /// directory.
     directory: Option<PathBuf>,
+    /// Runs the git that creates and removes worktrees in process groups of
+    /// its own, tracked there, so a Ctrl-C meant for this process leaves it
+    /// to finish.
+    apart: Option<ProcessGroups>,
 }
 
 impl Backend {
@@ -80,6 +90,7 @@ impl Backend {
         Self {
             host: host.filter(|_| config.backend.unwrap_or_default() == WorktreeBackend::Auto),
             directory: config.directory.as_deref().map(expand_home),
+            apart: None,
         }
     }
 
@@ -87,6 +98,17 @@ impl Backend {
         Self {
             host: None,
             directory,
+            apart: None,
+        }
+    }
+
+    /// Runs the git that creates and removes worktrees as
+    /// [`run_apart`](caudra_terminal_host::bounded_process::run_apart) does,
+    /// tracked in `groups`.
+    pub fn running_apart(self, groups: ProcessGroups) -> Self {
+        Self {
+            apart: Some(groups),
+            ..self
         }
     }
 
@@ -99,6 +121,12 @@ impl Backend {
 
     pub fn host(&self) -> Option<&dyn Workspaces> {
         self.host.as_deref()
+    }
+
+    /// Git in `dir`, run as this backend runs the git of its worktree
+    /// changes.
+    pub fn git_in<'a>(&'a self, dir: &'a Path) -> Git<'a> {
+        Git::apart(dir, self.apart.as_ref())
     }
 }
 
@@ -115,6 +143,32 @@ pub struct CreateRequest {
     pub branch: Option<String>,
     /// A revision of `source`.
     pub base: String,
+    /// Moves the source's uncommitted changes along.
+    pub carry: bool,
+}
+
+impl CreateRequest {
+    pub fn worktree(&self) -> NewWorktree<'_> {
+        NewWorktree {
+            source: &self.source,
+            main_root: &self.main_root,
+            branch: self.branch.as_deref(),
+            base: &self.base,
+            carry: self.carry,
+        }
+    }
+}
+
+/// The worktree [`create`] makes, whoever then works in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewWorktree<'a> {
+    /// The root of the checkout the worktree branches off.
+    pub source: &'a Path,
+    pub main_root: &'a Path,
+    /// `None` lets the backend name it.
+    pub branch: Option<&'a str>,
+    /// A revision of `source`.
+    pub base: &'a str,
     /// Moves the source's uncommitted changes along.
     pub carry: bool,
 }
@@ -236,15 +290,14 @@ pub struct Created {
 /// uncommitted changes when asked to. They carry only onto the commit they
 /// were made on, where they always apply; should that still fail, they go
 /// back to the source and the worktree stays.
-pub fn create(backend: &Backend, request: &CreateRequest) -> Result<Created, WorktreeError> {
-    let source = Git::new(&request.source);
-    let base = source.commit(&request.base)?;
+pub fn create(backend: &Backend, request: &NewWorktree<'_>) -> Result<Created, WorktreeError> {
+    let source = backend.git_in(request.source);
+    let base = source.commit(request.base)?;
     if request.carry && base != source.head()? {
         return Err(WorktreeError::CarryNeedsHead);
     }
     let branch = request
         .branch
-        .as_deref()
         .map(|name| source.branch_name(name))
         .transpose()?;
     let stash = if request.carry {
@@ -270,7 +323,7 @@ pub fn create(backend: &Backend, request: &CreateRequest) -> Result<Created, Wor
 
 fn add(
     backend: &Backend,
-    request: &CreateRequest,
+    request: &NewWorktree<'_>,
     branch: Option<String>,
     base: &str,
 ) -> Result<Created, WorktreeError> {
@@ -283,7 +336,7 @@ fn add(
         }
         branch => branch,
     };
-    match host.create(&request.main_root, branch.as_deref(), base) {
+    match host.create(request.main_root, branch.as_deref(), base) {
         Ok(opened) => Ok(Created {
             root: canonical(opened.root.clone())?,
             branch: opened.branch.clone(),
@@ -302,7 +355,7 @@ fn add(
 
 fn add_with_git(
     backend: &Backend,
-    request: &CreateRequest,
+    request: &NewWorktree<'_>,
     branch: Option<String>,
     base: &str,
 ) -> Result<Created, WorktreeError> {
@@ -316,7 +369,7 @@ fn add_with_git(
             source,
         }
     })?;
-    let path = checkout_path(&directory, &request.main_root, &branch);
+    let path = checkout_path(&directory, request.main_root, &branch);
     if path.exists() {
         return Err(WorktreeError::Exists(path));
     }
@@ -326,7 +379,9 @@ fn add_with_git(
             source,
         })?;
     }
-    Git::new(&request.source).add_worktree(&path, &branch, base)?;
+    backend
+        .git_in(request.source)
+        .add_worktree(&path, &branch, base)?;
     Ok(Created {
         root: canonical(path)?,
         branch: Some(branch),
@@ -340,7 +395,7 @@ fn add_with_git(
 /// it could not be dropped. When it will not apply it goes back into the
 /// source, and the error says why the changes did not come along.
 fn carry(source: &Git<'_>, root: &Path, stash: &str) -> Result<Option<String>, String> {
-    let error = match Git::new(root).stash_apply(stash) {
+    let error = match source.at(root).stash_apply(stash) {
         Ok(()) => {
             return Ok(source
                 .stash_drop(stash)
@@ -381,7 +436,7 @@ impl Removal {
         request: &RemoveRequest,
     ) -> Result<(Self, Option<String>), WorktreeError> {
         let stash = match request.changes {
-            Changes::Stash => Git::new(&request.root).stash_push(REMOVAL_MESSAGE)?,
+            Changes::Stash => backend.git_in(&request.root).stash_push(REMOVAL_MESSAGE)?,
             Changes::None | Changes::Discard => None,
         };
         let located = backend
@@ -409,7 +464,9 @@ impl Removal {
         {
             return Ok(());
         }
-        Ok(Git::new(&self.main_root).remove_worktree(&self.root, self.force)?)
+        Ok(backend
+            .git_in(&self.main_root)
+            .remove_worktree(&self.root, self.force)?)
     }
 }
 
@@ -490,6 +547,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use caudra_storage::checkout;
     use caudra_storage::id::CaudraId;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -505,6 +563,9 @@ mod tests {
     const MAIN_ROOT: &str = "/work/app";
     const BRANCH: &str = "feature/login";
     const WORKTREES: &str = "worktrees";
+    const UNICODE_DIRECTORY: &str = "arbres ü 項目";
+    const UNICODE_BRANCH: &str = "feature/ünï-項目";
+    const UNICODE_FILE: &str = "notes é 説明.txt";
 
     fn git_backend(repository: &Repository) -> Backend {
         Backend::git(Some(repository.sibling(WORKTREES)))
@@ -529,7 +590,7 @@ mod tests {
 
         let created = create(
             &git_backend(&repository),
-            &create_request(&repository, "HEAD", true),
+            &create_request(&repository, "HEAD", true).worktree(),
         )
         .unwrap();
 
@@ -565,7 +626,7 @@ mod tests {
 
         let error = create(
             &git_backend(&repository),
-            &create_request(&repository, "HEAD~1", true),
+            &create_request(&repository, "HEAD~1", true).worktree(),
         )
         .unwrap_err();
 
@@ -585,7 +646,7 @@ mod tests {
 
         let error = create(
             &git_backend(&repository),
-            &create_request(&repository, "HEAD", false),
+            &create_request(&repository, "HEAD", false).worktree(),
         )
         .unwrap_err();
 
@@ -597,7 +658,11 @@ mod tests {
     fn a_dirty_worktree_is_removed_as_asked_and_keeps_its_branch(changes: Changes) {
         let repository = Repository::new();
         let backend = git_backend(&repository);
-        let created = create(&backend, &create_request(&repository, "HEAD", false)).unwrap();
+        let created = create(
+            &backend,
+            &create_request(&repository, "HEAD", false).worktree(),
+        )
+        .unwrap();
         repository.edit(&created.root);
 
         let (removal, stash) = Removal::prepare(
@@ -634,7 +699,11 @@ mod tests {
     fn a_clean_removal_refuses_changes_made_since() {
         let repository = Repository::new();
         let backend = git_backend(&repository);
-        let created = create(&backend, &create_request(&repository, "HEAD", false)).unwrap();
+        let created = create(
+            &backend,
+            &create_request(&repository, "HEAD", false).worktree(),
+        )
+        .unwrap();
         let (removal, _) = Removal::prepare(
             &backend,
             &RemoveRequest {
@@ -647,8 +716,60 @@ mod tests {
         .unwrap();
         repository.edit(&created.root);
 
-        assert!(matches!(removal.run(&backend), Err(WorktreeError::Git(_))));
+        assert!(matches!(
+            removal.run(&backend),
+            Err(WorktreeError::Git(error)) if error.is_conflict()
+        ));
         assert!(Git::new(&created.root).is_dirty().unwrap());
+    }
+
+    /// Git runs with its messages in C, and still takes and prints names
+    /// outside ASCII whole: the worktree's directory, its branch, and the
+    /// files changed in it.
+    #[test]
+    fn a_worktree_named_outside_ascii_is_created_listed_and_removed() {
+        let repository = Repository::new();
+        let backend = Backend::git(Some(repository.sibling(UNICODE_DIRECTORY)));
+        let created = create(
+            &backend,
+            &CreateRequest {
+                branch: Some(UNICODE_BRANCH.into()),
+                ..create_request(&repository, "HEAD", false)
+            }
+            .worktree(),
+        )
+        .unwrap();
+        let listed = checkout::members(&checkout::discover(&created.root).unwrap().repository);
+        fs::write(created.root.join(UNICODE_FILE), EDITED).unwrap();
+        let changed = Git::new(&created.root).changed_files().unwrap();
+        fs::remove_file(created.root.join(UNICODE_FILE)).unwrap();
+
+        let (removal, _) = Removal::prepare(
+            &backend,
+            &RemoveRequest {
+                root: created.root.clone(),
+                main_root: repository.root.clone(),
+                branch: created.branch.clone(),
+                changes: Changes::None,
+            },
+        )
+        .unwrap();
+        removal.run(&backend).unwrap();
+
+        assert!(
+            created.root.to_string_lossy().contains(UNICODE_DIRECTORY),
+            "{}",
+            created.root.display()
+        );
+        assert_eq!(created.branch.as_deref(), Some(UNICODE_BRANCH));
+        assert!(
+            listed.iter().any(|member| member.root == created.root
+                && member.branch.as_deref() == Some(UNICODE_BRANCH)),
+            "{listed:?}"
+        );
+        assert_eq!(changed, [UNICODE_FILE]);
+        assert!(!created.root.exists());
+        assert!(repository.git().has_branch(UNICODE_BRANCH).unwrap());
     }
 
     fn commit(root: &Path, message: &str) {
@@ -661,7 +782,7 @@ mod tests {
     fn linked(repository: &Repository) -> PathBuf {
         create(
             &git_backend(repository),
-            &create_request(repository, "HEAD", false),
+            &create_request(repository, "HEAD", false).worktree(),
         )
         .unwrap()
         .root

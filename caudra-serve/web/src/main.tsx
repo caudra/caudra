@@ -1,0 +1,48 @@
+import "@/lib/zod-jitless"
+import { setNonce } from "get-nonce"
+import { StrictMode } from "react"
+import { createRoot } from "react-dom/client"
+
+import "./index.css"
+import { RouterProvider } from "@tanstack/react-router"
+import { openAcpSocket, socketUrl } from "@/acp/socket"
+import { appRouter, routerSessionRoute, syncSessionRoute } from "@/router"
+import { takeLoginCode } from "@/lib/login-link"
+import { randomId } from "@/lib/random-id"
+import { createAppStore, StoreContext } from "@/store"
+
+const styleNonce = document.querySelector<HTMLMetaElement>(
+  'meta[property="csp-nonce"]'
+)?.nonce
+if (styleNonce) {
+  setNonce(styleNonce)
+}
+
+const loginCode = takeLoginCode()
+const router = appRouter()
+const store = createAppStore({
+  fetch: (path, init) => fetch(path, init),
+  storage: localStorage,
+  tabStorage: sessionStorage,
+  openSocket: (ticket, node, instance) => openAcpSocket(socketUrl(location, node, instance), ticket),
+  route: routerSessionRoute(router, localStorage),
+  schedule: (flush) => requestAnimationFrame(flush),
+  newPromptId: randomId,
+  setTimeout: (run, ms) => {
+    const timer = setTimeout(run, ms)
+    return () => clearTimeout(timer)
+  },
+})
+const redeem = () => void store.getState().connect(takeLoginCode())
+syncSessionRoute(router, store)
+addEventListener("hashchange", redeem)
+void store.getState().connect(loginCode)
+store.getState().watch()
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <StoreContext.Provider value={store}>
+      <RouterProvider router={router} />
+    </StoreContext.Provider>
+  </StrictMode>
+)

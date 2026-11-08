@@ -5,6 +5,7 @@
 pub mod across;
 pub mod credential;
 mod health;
+mod keepalive;
 pub mod login;
 pub mod manage;
 pub mod policy;
@@ -15,17 +16,18 @@ mod router;
 
 pub use across::{CrossRoute, cross_route};
 pub use credential::{AccountCredential, AccountSecret, CredentialSource};
+pub use keepalive::start_account_refresh;
 pub use login::{
     LoginCredential, LoginTarget, SavedLogin, login_target, save_login, suggest_account_name,
 };
 pub use manage::{
     SignedOut, forget_account, move_account, rename_account, set_provider_order, set_strategy,
-    sign_out,
+    set_thresholds, sign_out,
 };
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
     AccountKind, AccountOverrideError, AccountStatus, PoolStatus, account_providers,
-    fetch_account_usage, invalidate, oauth_account, parse_account_override,
+    api_key_account, fetch_account_usage, invalidate, oauth_account, parse_account_override,
     parse_account_overrides, pool_status, require_account, select_account, set_process_selection,
 };
 pub use route::{

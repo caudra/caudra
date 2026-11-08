@@ -231,6 +231,8 @@ Any number of commits can stay open at once, and a folder folded under one commi
 
 Diffs open as read-only tabs. Discarding is destructive. On one file it asks for a second press of the same key or a second click of `↺`. On a folder or a whole section it raises a dialog instead, because a row says how many paths it covers and not what is in them.
 
+A file with a merge conflict, marked `!`, opens as two diffs against the common ancestor git recorded. The first shows ours, which is `HEAD`, and the second shows theirs, the commit being merged. Each section header names the branch when Caudra can find one. When a hunk changes base lines that the other side also changed, its header says `conflicts with theirs` or `conflicts with ours`. A side that deleted the file is one row that says so. A remote workspace has no conflict view yet, so open the file itself to read its conflict markers.
+
 Caudra reads and writes the repository directly with [gix](https://github.com/GitoxideLabs/gitoxide), so nothing here shells out to `git`. Staging works on whole files. Hunk-level staging, committing, and branch operations are not part of this view, so use the terminal or ask the agent.
 
 A directory outside a repository says so rather than failing.

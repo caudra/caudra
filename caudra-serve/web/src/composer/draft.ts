@@ -1,0 +1,246 @@
+import type { ContentBlock } from "@agentclientprotocol/sdk"
+import { NEWER_SERVER } from "@/acp/composer"
+import type { QueuedDelivery } from "@/acp/controls"
+
+export const LARGE_PASTE_BYTES = 32 * 1024
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024
+export const MAX_PDF_BYTES = 5 * 1024 * 1024
+export const PDF_TOO_LARGE = "PDFs must be 5 MiB or smaller."
+export const MAX_ATTACHMENT_BYTES = MAX_IMAGE_BYTES
+export const MAX_ATTACHMENTS = 8
+export const MAX_TEXT_BYTES = 512 * 1024
+export const MAX_PROMPT_WIRE_BYTES = 7 * 1024 * 1024
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+export const UNSUPPORTED_IMAGE =
+  "Use a PNG, JPEG, WebP or GIF image. HEIC and other file types are not supported."
+export const IMAGE_TOO_LARGE = "Images must be 5 MiB or smaller."
+export const ATTACHMENTS_TOO_LARGE = "Keep attachments under 5 MiB in total, with at most 8 files."
+export const TEXT_TOO_LARGE = "Keep each message under 512 KiB of text."
+export const PROMPT_TOO_LARGE = "This message is too large to send. Remove an attachment or shorten the text."
+export const MAX_CONTEXT_BYTES = 16 * 1024
+export const MAX_CONTEXT_TOTAL_BYTES = 64 * 1024
+export const CONTEXT_TOO_LARGE = "Each quote must be 16 KiB or smaller. Select less text."
+export const CONTEXTS_TOO_LARGE = "Keep quotes under 64 KiB in total. Remove one first."
+const CONTEXT_SCHEME = "context:"
+const ATTACHMENT_LABELS: Record<Attachment["kind"], string> = {
+  image: "Image",
+  resource: "File",
+  text: "Text",
+  context: "Quote"
+}
+
+export interface ContextSource {
+  kind: "selection" | "file" | "browser" | "resource"
+  uri?: string
+  line?: number
+}
+export interface Context {
+  label: string
+  text: string
+  source?: ContextSource
+}
+export type Attachment = { id: string; name: string; size: number } & (
+  | { kind: "image"; mimeType: string; data: string }
+  | { kind: "text"; text: string }
+  | { kind: "context"; text: string; source?: ContextSource }
+  | { kind: "resource"; block: Exclude<ContentBlock, { type: "text" | "image" }> }
+)
+export type ContextAttachment = Extract<Attachment, { kind: "context" }>
+export interface Draft {
+  text: string
+  attachments: Attachment[]
+}
+export type Delivery = QueuedDelivery | "steer"
+export const EMPTY_DRAFT: Draft = { text: "", attachments: [] }
+
+export function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+export function largePaste(text: string): boolean {
+  return byteLength(text) >= LARGE_PASTE_BYTES
+}
+
+export function imageRefusal(file: Pick<File, "size" | "type">): string | null {
+  if (!IMAGE_TYPES.includes(file.type)) return UNSUPPORTED_IMAGE
+  return file.size > MAX_IMAGE_BYTES ? IMAGE_TOO_LARGE : null
+}
+
+export function draftRefusal(draft: Draft): string | null {
+  const textBytes =
+    byteLength(draft.text) +
+    draft.attachments.reduce(
+      (size, item) =>
+        size +
+        (item.kind === "text" ||
+        item.kind === "context" ||
+        (item.kind === "resource" && item.block.type === "resource" && "text" in item.block.resource)
+          ? item.size
+          : 0),
+      0
+    )
+  if (textBytes > MAX_TEXT_BYTES) return TEXT_TOO_LARGE
+  const contexts = draft.attachments.filter((item) => item.kind === "context")
+  if (contexts.some((item) => item.size > MAX_CONTEXT_BYTES)) return CONTEXT_TOO_LARGE
+  if (contexts.reduce((size, item) => size + item.size, 0) > MAX_CONTEXT_TOTAL_BYTES)
+    return CONTEXTS_TOO_LARGE
+  if (
+    draft.attachments.length - contexts.length > MAX_ATTACHMENTS ||
+    draft.attachments.reduce((size, item) => size + item.size, 0) > MAX_ATTACHMENT_BYTES
+  )
+    return ATTACHMENTS_TOO_LARGE
+  if (byteLength(JSON.stringify(promptBlocks(draft))) > MAX_PROMPT_WIRE_BYTES) return PROMPT_TOO_LARGE
+  return null
+}
+
+export function hasPrompt(draft: Draft): boolean {
+  return draft.text.trim() !== "" || draft.attachments.length > 0
+}
+
+export function promptBlocks(draft: Draft): ContentBlock[] {
+  return [
+    ...(draft.text.trim() ? [{ type: "text" as const, text: draft.text }] : []),
+    ...draft.attachments.map((attachment): ContentBlock =>
+      attachment.kind === "resource"
+        ? attachment.block
+        : attachment.kind === "image"
+          ? { type: "image", mimeType: attachment.mimeType, data: attachment.data }
+          : {
+              type: "resource",
+              resource: {
+                uri:
+                  attachment.kind === "context"
+                    ? contextUri(attachment)
+                    : `attachment:${attachment.id}/${encodeURIComponent(attachment.name)}`,
+                mimeType: "text/plain",
+                text: attachment.text
+              }
+            }
+    )
+  ]
+}
+
+export function contextUri({ name, source }: ContextAttachment): string {
+  if (!source?.uri) return `${CONTEXT_SCHEME}${encodeURIComponent(name)}`
+  return source.line ? `${source.uri}#L${source.line}` : source.uri
+}
+
+export function contextAttachment({ label, text, source }: Context): ContextAttachment {
+  return { id: crypto.randomUUID(), kind: "context", name: label, size: byteLength(text), text, source }
+}
+
+export function promptLabel(draft: Draft): string {
+  return [draft.text, ...draft.attachments.map((item) => `[${ATTACHMENT_LABELS[item.kind]}: ${item.name}]`)]
+    .filter(Boolean)
+    .join("\n")
+}
+
+export async function imageAttachment(file: File): Promise<Attachment> {
+  const refusal = imageRefusal(file)
+  if (refusal) throw new Error(refusal)
+  const data = await fileBase64(file)
+  return {
+    id: crypto.randomUUID(),
+    kind: "image",
+    name: file.name || "Pasted image",
+    size: file.size,
+    mimeType: file.type,
+    data
+  }
+}
+
+function fileBase64(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(",")[1])
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}. Try attaching it again.`))
+    reader.readAsDataURL(file)
+  })
+}
+
+export async function readAttachment(file: File, pdf: boolean): Promise<Attachment> {
+  if (file.type !== "application/pdf") return imageAttachment(file)
+  if (!pdf) throw new Error(NEWER_SERVER)
+  if (file.size > MAX_PDF_BYTES) throw new Error(PDF_TOO_LARGE)
+  const id = crypto.randomUUID()
+  return {
+    id,
+    kind: "resource",
+    name: file.name,
+    size: file.size,
+    block: {
+      type: "resource",
+      resource: {
+        uri: `attachment:${id}/${encodeURIComponent(file.name)}`,
+        mimeType: "application/pdf",
+        blob: await fileBase64(file)
+      }
+    }
+  }
+}
+
+export function fileMention(cwd: string, path: string): Attachment | null {
+  if (
+    !cwd.startsWith("/") ||
+    path.startsWith("/") ||
+    path.includes("\\") ||
+    path.split("/").some((part) => part === ".." || part === "." || part === "") ||
+    path.includes("\0")
+  )
+    return null
+  const uri = `file://${cwd.replace(/\/$/, "").split("/").map(encodeURIComponent).join("/")}/${path.split("/").map(encodeURIComponent).join("/")}`
+  return {
+    id: crypto.randomUUID(),
+    kind: "resource",
+    name: path,
+    size: 0,
+    block: { type: "resource_link", name: path, uri }
+  }
+}
+
+export function draftFromBlocks(blocks: ContentBlock[]): Draft {
+  const text: string[] = []
+  const attachments: Attachment[] = []
+  for (const block of blocks) {
+    const id = crypto.randomUUID()
+    if (block.type === "text") text.push(block.text)
+    else if (block.type === "image")
+      attachments.push({
+        id,
+        kind: "image",
+        name: "Image",
+        data: block.data,
+        mimeType: block.mimeType,
+        size: Math.floor((block.data.length * 3) / 4)
+      })
+    else {
+      const name =
+        block.type === "resource_link"
+          ? block.name
+          : block.type === "resource"
+            ? resourceName(block.resource.uri)
+            : "Audio"
+      const size =
+        block.type === "resource"
+          ? "text" in block.resource
+            ? byteLength(block.resource.text)
+            : Math.floor((block.resource.blob.length * 3) / 4)
+          : 0
+      attachments.push({ id, kind: "resource", name, size, block })
+    }
+  }
+  return { text: text.join("\n"), attachments }
+}
+
+function resourceName(uri: string): string {
+  const name = uri.split("/").at(-1) || "Document"
+  try {
+    return decodeURIComponent(name)
+  } catch {
+    return name
+  }
+}
+
+export function textAttachment(text: string): Attachment {
+  return { id: crypto.randomUUID(), kind: "text", name: "Pasted text.txt", size: byteLength(text), text }
+}

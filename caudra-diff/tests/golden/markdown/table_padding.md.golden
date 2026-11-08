@@ -1,0 +1,13 @@
+=== before
+| Spec | Authors |
+|------|---------|
+| Paxos | Leslie Lamport[_ _]|
+| Raft | Diego Ongaro[_ _]|
+| Chord | Ion Stoica[_ _]|
+=== after
+| Spec | Authors |
+|------|---------|
+| Paxos | Leslie Lamport[_            _]|
+| Raft | Diego Ongaro[_              _]|
+{+| Viewstamped Replication | Brian Oki, Barbara Liskov |
++}| Chord | Ion Stoica[_                _]|

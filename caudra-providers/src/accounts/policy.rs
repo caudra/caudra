@@ -1,5 +1,5 @@
 //! The pure rules that pick an account for a request: switching thresholds,
-//! billing eligibility, cache-warm stickiness, and the two strategies. Callers
+//! billing eligibility, cache-warm stickiness, and the three strategies. Callers
 //! pass what they know about each account and the time; nothing here reads a
 //! clock or storage.
 
@@ -20,8 +20,10 @@ const ALL_TIERS: [AccountTier; 3] = [AccountTier::Healthy, AccountTier::Low, Acc
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
-    /// Fail over in priority order, and return to the primary after its reset.
+    /// Use the account whose quota resets soonest, so none of it expires unused.
     #[default]
+    Drain,
+    /// Fail over in priority order, and return to the primary after its reset.
     Ordered,
     /// Spread load by schedule, so capacity about to reset is used first.
     Paced,
@@ -388,6 +390,10 @@ impl<'a> Pool<'a> {
     /// `group` is in priority order.
     fn best(&self, group: &[usize]) -> Option<usize> {
         match self.input.strategy {
+            Strategy::Drain => group
+                .iter()
+                .copied()
+                .min_by_key(|index| self.drain_reset(*index).unwrap_or(u64::MAX)),
             Strategy::Ordered => group.first().copied(),
             Strategy::Paced => group.iter().copied().reduce(|best, next| {
                 if self.paces_ahead(next, best) {
@@ -449,6 +455,18 @@ impl<'a> Pool<'a> {
         })
     }
 
+    /// When every counted window has refilled: the latest reset still ahead.
+    fn drain_reset(&self, index: usize) -> Option<u64> {
+        let input = self.input;
+        counted(
+            input.candidates[index].windows,
+            input.watched,
+            input.model_id,
+        )
+        .filter_map(|window| window.resets_at.filter(|reset| *reset > input.now_ms))
+        .max()
+    }
+
     fn position(&self, name: &str) -> Option<usize> {
         self.input
             .candidates
@@ -501,6 +519,10 @@ mod tests {
     const THRESHOLDS: Thresholds = Thresholds {
         switch_below: 5.0,
         prefer_below: 20.0,
+    };
+    const FULL_DRAIN: Thresholds = Thresholds {
+        switch_below: 0.0,
+        prefer_below: 1.0,
     };
     const WATCH_FIVE_HOUR: &[&str] = &[CONFIG_FIVE_HOUR];
     const WATCH_WEEKLY: &[&str] = &[CONFIG_WEEKLY];
@@ -586,7 +608,15 @@ mod tests {
     }
 
     fn weekly(used: f32) -> QuotaWindow {
-        QuotaWindow::new(WindowKind::Weekly, used, Some(NOW_MS + DAY_MS))
+        weekly_in(used, 1)
+    }
+
+    fn weekly_in(used: f32, days_left: u64) -> QuotaWindow {
+        QuotaWindow::new(WindowKind::Weekly, used, Some(NOW_MS + days_left * DAY_MS))
+    }
+
+    fn weekly_refilled(used: f32) -> QuotaWindow {
+        QuotaWindow::new(WindowKind::Weekly, used, Some(NOW_MS - 1))
     }
 
     fn opus_weekly(used: f32) -> QuotaWindow {
@@ -748,6 +778,35 @@ mod tests {
         );
     }
 
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_in(70.0, 2))], Lineage::New { parent: None }, chose(1, None) ; "soonest_reset_wins")]
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_in(70.0, 2))], Lineage::Cold { current: PRIMARY }, chose(1, Some(SwitchReason::Rebalanced)) ; "cold_moves_to_a_sooner_reset")]
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_in(70.0, 2))], Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_ignores_the_reset")]
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_refilled(99.0))], Lineage::Cold { current: SECONDARY }, chose(0, Some(SwitchReason::Rebalanced)) ; "cold_moves_on_once_the_drained_account_resets")]
+    #[test_case(vec![sub(PRIMARY), sub(SECONDARY).with(weekly_in(50.0, 6))], Lineage::New { parent: None }, chose(1, None) ; "unknown_reset_sorts_last")]
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 3)), sub(SECONDARY).with(weekly_in(60.0, 3))], Lineage::New { parent: None }, chose(0, None) ; "tie_goes_to_priority")]
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(85.0, 1)), sub(SECONDARY).with(weekly_in(10.0, 6))], Lineage::Cold { current: PRIMARY }, chose(1, Some(SwitchReason::Low { window: WindowKind::Weekly, used_percent: 85 })) ; "cold_leaves_a_low_account_for_a_healthy_one")]
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 2)).with(paced(50.0, 4)), sub(SECONDARY).with(weekly_in(10.0, 6)).with(paced(50.0, 1))], Lineage::New { parent: None }, chose(0, None) ; "five_hour_reset_does_not_decide")]
+    fn auto_drain_decides(accounts: Vec<Account>, lineage: Lineage<'static>, expected: Decision) {
+        assert_eq!(
+            run(&accounts, Selection::Auto, Strategy::Drain, lineage),
+            expected
+        );
+    }
+
+    #[test_case(sub(PRIMARY).with(weekly_in(99.0, 2)), Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_stays_at_one_percent")]
+    #[test_case(sub(PRIMARY).with(weekly_in(99.0, 2)), Lineage::Cold { current: PRIMARY }, chose(0, None) ; "cold_stays_at_one_percent")]
+    #[test_case(sub(PRIMARY).with(weekly_in(100.0, 2)), Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_stays_until_refused")]
+    #[test_case(sub(PRIMARY).with(weekly_in(100.0, 2)).blocked(), Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::RateLimited { until_ms: Some(BLOCKED_UNTIL) })) ; "refusal_moves_on")]
+    fn full_drain_decides(drained: Account, lineage: Lineage<'static>, expected: Decision) {
+        let accounts = [drained, sub(SECONDARY).with(weekly_in(0.0, 6))];
+        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+        let input = PolicyInput {
+            thresholds: FULL_DRAIN,
+            ..input(&candidates, Selection::Auto, Strategy::Drain, lineage)
+        };
+        assert_eq!(decide(&input), expected);
+    }
+
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], SECONDARY, Lineage::Warm { current: SECONDARY }, chose(1, None) ; "pinned_account_serves")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], SECONDARY, Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "pinning_moves_the_lineage")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], SECONDARY, Lineage::New { parent: Some(PRIMARY) }, chose(1, None) ; "new_lineage_is_not_a_move")]
@@ -774,6 +833,7 @@ mod tests {
 
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(85.0)), sub(SPARE).with(five_hour(99.0)), metered(METERED), sub(RETIRED).unusable(Unusable::SignedOut)], Strategy::Ordered, vec![3, 1, 2] ; "ordered_by_tier_then_priority")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(paced(10.0, 4)), sub(SPARE).with(paced(30.0, 1)), metered(METERED)], Strategy::Paced, vec![2, 1, 3] ; "paced_by_tier_then_slack")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(weekly_in(10.0, 6)), sub(SPARE).with(weekly_in(30.0, 2)), metered(METERED)], Strategy::Drain, vec![2, 1, 3] ; "drain_by_tier_then_reset")]
     fn alternatives_rank_the_rest(
         accounts: Vec<Account>,
         strategy: Strategy,

@@ -1,7 +1,7 @@
 //! The command line of upstream's `statechart.mjs`, with `compare-charts.mjs` as a third command:
 //! `from-spec` checks a spec and draws its charts, `from-chart` writes a spec from an agreed chart
 //! and checks that the spec draws it back, and `compare` compares two charts. tla-checker stands
-//! in for TLC, mappings are Rhai, and the charts stay Mermaid source: there is no `--png`.
+//! in for TLC, mappings run on the JavaScript runtime, and the charts stay Mermaid source: there is no `--png`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -52,8 +52,9 @@ const FROM_SPEC_FLAGS: [&str; 10] = [
 const FROM_CHART_FLAGS: [&str; 4] = [MODULE, EXPECT_BROKEN, TITLE, OUT];
 const SPEC_EXTENSION: &str = ".tla";
 const CFG_EXTENSION: &str = ".cfg";
-const MAP_EXTENSION: &str = ".map.rhai";
-const JAVASCRIPT_EXTENSIONS: [&str; 3] = [".mjs", ".js", ".cjs"];
+const MAP_EXTENSION: &str = ".map.mjs";
+const RHAI_EXTENSION: &str = ".rhai";
+const JAVASCRIPT_EXTENSION: &str = ".mjs";
 const OUT_SUFFIX: &str = "-statechart";
 const FIXED_NAME: &str = "Fixed";
 const AGREED_NAME: &str = "Agreed";
@@ -109,12 +110,14 @@ const HELP_FROM_SPEC: &str = r#"from-spec SPEC.tla
                      check is "not checked" in the stories.
   --label TEXT       The name of the --fixed or --against model in the charts and the stories.
                      Default: "the fix", or "the spec".
-  --map FILE         The labels for each model state and step, in Rhai. Default: SPEC.map.rhai
-                     next to the spec. When the file does not exist, the command writes one from
-                     the spec's VARIABLES and actions to fill in, and exits 2 before it checks the
-                     spec. Its comments say what each function gets. The mapping holds only
-                     functions: state(v, facts) is required, and step, guard, timer, cause, group,
-                     detail, reader_actions, region_names, legend, and group_colors are optional.
+  --map FILE         The labels for each model state and step, as a JavaScript module. Default:
+                     SPEC.map.mjs next to the spec. When the file does not exist, the command
+                     writes one from the spec's VARIABLES and actions to fill in, and exits 2
+                     before it checks the spec. Its comments say what each export gets. It must
+                     export the function state(v, facts). It may export the functions step,
+                     guard, timer, cause, group, and detail, and the constants readerActions,
+                     regionNames, legend, and groupColors. It runs in a sandbox and cannot
+                     import other modules.
 
   With --fixed or --against, SPEC.tla (and FIXED.tla) models the code, and the command finds each
   condition of an action that no comment ties to code with a file and line, as in \* pay.ts:120.
@@ -127,7 +130,7 @@ const HELP_FROM_SPEC: &str = r#"from-spec SPEC.tla
   command warns when no config beside AGREED.tla has an expect line for that module."#;
 
 const HELP_FROM_CHART: &str = r#"from-chart CHART.mmd
-  Writes NAME.tla, NAME.cfg, and NAME.map.rhai next to the chart. When NAME.tla already exists, it
+  Writes NAME.tla, NAME.cfg, and NAME.map.mjs next to the chart. When NAME.tla already exists, it
   writes none of them. Then it checks the spec as from-spec does, and compares the chart that the
   spec draws with CHART.mmd.
 
@@ -734,17 +737,23 @@ fn second_model(
     }))
 }
 
-fn refuse_javascript(map: &Named) -> Result<(), CannotFinish> {
-    if JAVASCRIPT_EXTENSIONS
-        .iter()
-        .any(|extension| map.shown.ends_with(extension))
-    {
-        return Err(CannotFinish::new(format!(
-            "{}: a mapping is Rhai, not JavaScript. Write it as {}, with the same functions; a new one beside the spec starts from the spec's variables and actions.",
-            map.shown, MAP_EXTENSION
-        )));
+/// Refuses a Rhai mapping: one passed as `--map`, or one beside the spec in place of the
+/// JavaScript mapping the command reads.
+fn refuse_rhai(host: &dyn Host, map: &Named) -> Result<(), CannotFinish> {
+    let Some(stem) = map
+        .shown
+        .strip_suffix(RHAI_EXTENSION)
+        .or_else(|| map.shown.strip_suffix(JAVASCRIPT_EXTENSION))
+    else {
+        return Ok(());
+    };
+    let rhai = format!("{stem}{RHAI_EXTENSION}");
+    if map.shown != rhai && (map.path.exists() || !named(host, &rhai).path.exists()) {
+        return Ok(());
     }
-    Ok(())
+    Err(CannotFinish::new(format!(
+        "{rhai}: mappings are JavaScript now. Write the labels in {stem}{JAVASCRIPT_EXTENSION}, which exports what `--map` in the from-spec help lists."
+    )))
 }
 
 fn load_mapping(map: &Named) -> Result<Mapping, CannotFinish> {
@@ -779,7 +788,7 @@ fn from_spec(host: &dyn Host, args: &Args, report: &mut Report) -> Result<i32, C
     let second = second_model(host, args, other_cfg.as_deref())?;
     let model = read_input(host, input, &cfg, &args.expected)?;
     let out = out_dir(host, args, &name)?;
-    refuse_javascript(&map)?;
+    refuse_rhai(host, &map)?;
     if !map.path.exists() {
         write(&map.path, &scaffold(&name, &read(&named(host, input))?))?;
         return Err(CannotFinish::new(format!(
@@ -894,6 +903,7 @@ fn from_chart(host: &dyn Host, args: &Args, report: &mut Report) -> Result<i32, 
     }
     let model = read_input(host, &spec, &cfg, &args.expected)?;
     let out = out_dir(host, args, &name)?;
+    refuse_rhai(host, &map)?;
     let mapping = load_mapping(&map)?;
     in_work_folder(&out, |work| {
         let checks = work.path().join(CHECKS);
@@ -1229,18 +1239,21 @@ mod tests {
     use crate::host::fake::FakeHost;
     use crate::scripts::statechart::testing::fixture;
 
-    const SYNC_FILES: [&str; 3] = ["Sync.tla", "Sync.cfg", "Sync.map.rhai"];
+    const SYNC_FILES: [&str; 3] = ["Sync.tla", "Sync.cfg", "Sync.map.mjs"];
     const SYNC_SPEC: &str = "Sync.tla";
     const SYNC_FIXED: &str = "SyncFixed.tla";
     const SYNC_OUT: &str = "Sync-statechart";
     const SYNC_RULE: &str = "NeverSyncedWhileOffline";
-    const SYNC_MAP: &str = "Sync.map.rhai";
+    const SYNC_MAP: &str = "Sync.map.mjs";
+    const SYNC_RHAI_MAP: &str = "Sync.map.rhai";
+    const RHAI_REFUSED: &str =
+        "Sync.map.rhai: mappings are JavaScript now. Write the labels in Sync.map.mjs,";
     const SYNC_CHART: &str = "from_chart/sync.mmd";
     const SYNC_DRAWN: &str = "gold/Sync/chart.mmd";
     const SAVE_FILES: [&str; 5] = [
         "SaveCode.tla",
         "SaveCode.cfg",
-        "SaveCode.map.rhai",
+        "SaveCode.map.mjs",
         "SaveAgreed.tla",
         "SaveAgreedBug.cfg",
     ];
@@ -1410,7 +1423,7 @@ mod tests {
     }
 
     #[test_case(&[FROM_SPEC, SYNC_SPEC, PNG], "--png: this command writes only the Mermaid charts"; "png is refused")]
-    #[test_case(&[FROM_SPEC, SYNC_SPEC, MAP, "Sync.map.mjs"], "Sync.map.mjs: a mapping is Rhai, not JavaScript"; "a javascript mapping is refused")]
+    #[test_case(&[FROM_SPEC, SYNC_SPEC, MAP, SYNC_RHAI_MAP], RHAI_REFUSED; "a rhai mapping is refused")]
     #[test_case(&[FROM_SPEC, SYNC_SPEC, FIXED_CONFIG, "Sync.cfg"], "--fixed-config needs --fixed"; "a fixed config needs the fix")]
     #[test_case(&[FROM_SPEC, SYNC_SPEC, AGAINST_CONFIG, "Sync.cfg"], "--against-config needs --against"; "an against config needs the agreed spec")]
     #[test_case(&[FROM_SPEC, SYNC_SPEC, FIXED, SYNC_FIXED, AGAINST, SYNC_FIXED], "use --fixed or --against, not both"; "fixed and against are exclusive")]
@@ -1425,8 +1438,23 @@ mod tests {
         let output = call(&host, words);
         assert_eq!(output.code, CANNOT_FINISH);
         assert!(output.stderr.contains(message), "{}", output.stderr);
-        assert!(!dir.path().join(SYNC_OUT).exists());
-        assert!(!dir.path().join("Sync.map.mjs").exists());
+        assert_eq!(entries(dir.path()), ["Sync.cfg", SYNC_MAP, SYNC_SPEC]);
+    }
+
+    #[test_case(&[FROM_SPEC, SYNC_SPEC], &SYNC_FILES[..2]; "from spec")]
+    #[test_case(&[FROM_CHART, "sync.mmd"], &[SYNC_CHART, SYNC_FILES[0], SYNC_FILES[1]]; "from chart with the spec kept")]
+    fn a_rhai_mapping_beside_the_spec_is_refused(words: &[&str], files: &[&str]) {
+        let (dir, host) = project(files);
+        fs::write(
+            dir.path().join(SYNC_RHAI_MAP),
+            "fn state(v) { v.connection }\n",
+        )
+        .expect("the old mapping writes");
+        let before = entries(dir.path());
+        let output = call(&host, words);
+        assert_eq!(output.code, CANNOT_FINISH);
+        assert!(output.stderr.contains(RHAI_REFUSED), "{}", output.stderr);
+        assert_eq!(entries(dir.path()), before);
     }
 
     #[test_case(&[FROM_SPEC, SYNC_SPEC], true; "from spec writes")]

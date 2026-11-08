@@ -413,6 +413,16 @@ impl Provider for Xai {
         Box::pin(self.fetch_usage_at(BILLING_URL))
     }
 
+    fn renew_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async {
+            if self.is_oauth() && self.store.is_some() {
+                self.refresh_oauth(Vec::new()).await
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async {
             if self.is_oauth() {

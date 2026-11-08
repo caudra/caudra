@@ -283,8 +283,8 @@ mod tests {
 
     const SOURCE: &[u8] = b"let meta = #{ name: \"review\" };";
     const OTHER_SOURCE: &[u8] = b"let meta = #{ name: \"review\" }; ";
-    const SOURCE_PATH: &str = ".caudra/workflows/review.rhai";
-    const OTHER_SOURCE_PATH: &str = ".caudra/workflows/deploy.rhai";
+    const SOURCE_PATH: &str = ".caudra/workflows/review.ts";
+    const OTHER_SOURCE_PATH: &str = ".caudra/workflows/deploy.ts";
     const LANGUAGE_VERSION: u32 = 1;
     const ABI_VERSION: u32 = 1;
     const WORKFLOW_SOURCE_DIGEST: &str =
@@ -444,9 +444,9 @@ mod tests {
         );
     }
 
-    #[test_case("./.caudra/workflows/review.rhai"; "leading_dot")]
-    #[test_case(".caudra//workflows/review.rhai"; "double_separator")]
-    #[test_case(".caudra/./workflows/review.rhai/"; "inner_dot_and_trailing_separator")]
+    #[test_case("./.caudra/workflows/review.ts"; "leading_dot")]
+    #[test_case(".caudra//workflows/review.ts"; "double_separator")]
+    #[test_case(".caudra/./workflows/review.ts/"; "inner_dot_and_trailing_separator")]
     fn equivalent_paths_share_one_entry(spelling: &str) {
         let (_temp, state_dir, project) = setup();
         let domain = TrustDomain::Workflow;
@@ -467,9 +467,9 @@ mod tests {
 
     #[test_case(""; "empty")]
     #[test_case("."; "only_dot")]
-    #[test_case("/etc/workflow.rhai"; "absolute")]
-    #[test_case("../review.rhai"; "parent")]
-    #[test_case("workflows/../../review.rhai"; "inner_parent")]
+    #[test_case("/etc/workflow.ts"; "absolute")]
+    #[test_case("../review.ts"; "parent")]
+    #[test_case("workflows/../../review.ts"; "inner_parent")]
     fn escaping_paths_are_refused(spelling: &str) {
         let (_temp, state_dir, project) = setup();
         let domain = TrustDomain::Automation;
@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test_case(SOURCE_PATH, SOURCE, true ; "identical_source")]
-    #[test_case("./.caudra/workflows/review.rhai", SOURCE, true ; "equivalent_spelling")]
+    #[test_case("./.caudra/workflows/review.ts", SOURCE, true ; "equivalent_spelling")]
     #[test_case(OTHER_SOURCE_PATH, SOURCE, false ; "other_path")]
     #[test_case(SOURCE_PATH, OTHER_SOURCE, false ; "changed_bytes")]
     fn a_worktree_inherits_only_the_identical_source(path: &str, bytes: &[u8], inherited: bool) {

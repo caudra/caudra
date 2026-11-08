@@ -13,6 +13,7 @@ test-support = []
 async-trait = { workspace = true }
 caudra-providers = { workspace = true }
 caudra-automation = { workspace = true }
+caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
 caudra-decision = { workspace = true }
 caudra-diff = { workspace = true }
@@ -34,6 +35,7 @@ caudra-terminal-host = { workspace = true }
 caudra-workspace = { workspace = true }
 caudra-workflow = { workspace = true }
 workcell-tool-contract = { workspace = true }
+workcell-js-runtime = { workspace = true }
 grep-regex = { workspace = true }
 regex = { workspace = true }
 globset = { workspace = true }
@@ -73,4 +75,5 @@ tree-sitter-bash = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+caudra-terminal-host = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }

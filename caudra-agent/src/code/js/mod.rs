@@ -1,0 +1,701 @@
+//! Runs `code` snippets as TypeScript on Workcell's JavaScript runtime, durably.
+//!
+//! A snippet is an async function body, checked against the declarations of everything its
+//! gateway exposes, stripped to JavaScript, then run in a fresh guest restored from one image of
+//! [`PRELUDE`]. The prelude is the same for every run: each namespace is a proxy whose members are
+//! async host calls, resolved by name when first read. Every such call, `help()` among them, is
+//! journaled before the gateway makes it, so a run a crash stopped resumes (see
+//! [`JsRunner::resume`]) without repeating a call that was not safe to repeat. `console`,
+//! `store` and `load` are answered synchronously, identically on every attempt, and need no
+//! journal.
+
+mod capture;
+mod host;
+mod python;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_lock::OnceCell;
+use caudra_storage::id::CaudraId;
+use caudra_storage::script_runs::ScriptSurface;
+use caudra_storage::sessions::{SessionDatabase, SessionError};
+use serde_json::Value;
+use smol::Task;
+use workcell_js_runtime::{
+    CallId, Category, Checker, Diagnostic, DurableError, DurableRun, HostCall, Image, Journal,
+    Limits, Phase, PhaseSink, Runtime, StartRecord, State, Surface, Termination, source_digest,
+};
+
+use self::host::{is_help, script_call, settlement, sync_host};
+use self::store::{CodeSink, Shared, SharedState, Store, lock};
+use super::runner::{
+    ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
+    ScriptException, ScriptHost, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptReply,
+    ScriptResume, ScriptRun, ScriptRunner, ScriptStatus,
+};
+use crate::cancel::CancelToken;
+use crate::script_journal::{ScriptJournalError, StoredJournal};
+
+const PRELUDE: &str = include_str!("prelude.js");
+/// Host calls in flight at once; later ones wait their turn.
+const MAX_CONCURRENT_CALLS: usize = 8;
+/// Host calls one run may make. One past it rejects where it was made; `help()` is free. The runtime's own, larger cap ends a run that keeps calling anyway.
+const MAX_HOST_CALLS: usize = 100;
+/// QuickJS interrupt polls one run may spend, about 10^9 bytecode operations.
+const POLL_BUDGET: u64 = 100_000;
+const BYTES_PER_MIB: usize = 1024 * 1024;
+/// Linear memory one run may grow to.
+const MEMORY_BYTES: usize = 256 * BYTES_PER_MIB;
+/// Time inside the guest across one run. A run's deadline bounds its real time; this stays fixed
+/// because the limits are part of the image a resume must match.
+const GUEST_WALL_TIME: Duration = Duration::from_secs(600);
+const MICROS_PER_MILLI: u64 = 1_000;
+const RUNNING: &str = "running";
+const TYPE_ERROR: &str = "TypeError";
+const ERROR: &str = "Error";
+const CALL_CAP_MESSAGE: &str = "this run reached its limit of host calls; continue in another run, keeping what you need with store()";
+const NEVER_SETTLES: &str =
+    "the snippet awaits a promise nothing will settle, so it can never finish";
+const STORE_UNREADABLE: &str = "the stored values are not valid JSON";
+
+static IMAGE: OnceCell<Image> = OnceCell::new();
+
+/// Runs snippets on the process's JavaScript runtime and its shared type checker.
+#[derive(Default)]
+pub struct JsRunner {
+    /// `None` uses the process's shared checker.
+    checker: Option<&'static Checker>,
+}
+
+impl JsRunner {
+    /// Starts compiling the runtime and the type checker in the background.
+    pub fn warm() {
+        workcell_js_runtime::warm();
+        Checker::warm();
+    }
+
+    #[cfg(test)]
+    fn with_checker(checker: &'static Checker) -> Self {
+        Self {
+            checker: Some(checker),
+        }
+    }
+
+    /// Resumes a stored code run, which a crash left running, from its journal. Calls the run
+    /// already settled are fed back, not made again; one in flight at the crash is made again only
+    /// when its module says that is safe, and otherwise rejects where it was awaited.
+    async fn pick_up(&self, resume: ScriptResume) -> ScriptOutcome {
+        let ScriptResume {
+            state_dir,
+            run_id,
+            code,
+            host,
+            cancel,
+        } = resume;
+        let started = Instant::now();
+        let status = Status::new(host.clone());
+        let javascript = match self.strip(code, &status).await {
+            Ok(javascript) => javascript,
+            Err(output) => return outcome(Some(*output)),
+        };
+        let image = match image(&*status).await {
+            Ok(image) => image,
+            Err(message) => return unavailable(message),
+        };
+        let resumed = smol::unblock(move || {
+            StoredJournal::resume(SessionDatabase::open(&state_dir)?, run_id)
+        })
+        .await;
+        let (journal_sink, journal) = match resumed {
+            Ok(resumed) => resumed,
+            Err(error) => return unavailable(error.to_string()),
+        };
+        let start = journal
+            .start()
+            .store
+            .as_deref()
+            .map(Store::parse)
+            .transpose();
+        let Ok(start) = start else {
+            return unavailable(STORE_UNREADABLE.to_owned());
+        };
+        let shared = Shared::new(start.unwrap_or_default());
+        let run = Prepared {
+            image,
+            javascript,
+            journal,
+            journal_sink: Some(journal_sink),
+            shared,
+            host,
+            status,
+            cancel,
+            started,
+        };
+        outcome(run.drive().await)
+    }
+
+    async fn checker(&self, status: &Arc<Status>) -> Result<&'static Checker, String> {
+        match self.checker {
+            Some(checker) => Ok(checker),
+            None => Checker::shared(&**status)
+                .await
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    /// The snippet as JavaScript, checked against `host`'s declarations, or why it cannot run.
+    async fn check(&self, code: String, status: &Arc<Status>) -> Result<String, Box<ScriptOutput>> {
+        let checker = self.checker(status).await.map_err(refusal)?;
+        let declarations = status.host.declarations();
+        let progress: Arc<dyn PhaseSink> = status.clone();
+        let (code, checked) = smol::unblock(move || {
+            let checked = checker.check_and_strip(&declarations, &code, &progress);
+            (code, checked)
+        })
+        .await;
+        let checked = checked.map_err(|error| refusal(error.to_string()))?;
+        if python::refused(&code, &checked.diagnostics) {
+            return Err(Box::new(ScriptOutput::refused(
+                ScriptStatus::Rejected,
+                python::GUIDANCE,
+            )));
+        }
+        javascript(checked.diagnostics, checked.javascript)
+    }
+
+    /// The snippet as JavaScript with its types removed, unchecked: a resume runs what was
+    /// checked when it started.
+    async fn strip(&self, code: String, status: &Arc<Status>) -> Result<String, Box<ScriptOutput>> {
+        let checker = self.checker(status).await.map_err(refusal)?;
+        let progress: Arc<dyn PhaseSink> = status.clone();
+        let checked = smol::unblock(move || checker.strip(&code, &progress))
+            .await
+            .map_err(|error| refusal(error.to_string()))?;
+        javascript(checked.diagnostics, checked.javascript)
+    }
+
+    async fn execute(&self, run: ScriptRun) -> ScriptOutcome {
+        let started = Instant::now();
+        let ScriptRun {
+            code,
+            host,
+            mut state,
+            cancel,
+            reset,
+            timeout,
+            record,
+        } = run;
+        let kept = state.take().and_then(ReplState::into_inner::<String>);
+        let status = Status::new(host.clone());
+        let (start, note) = match (reset, &record) {
+            (true, _) => (Store::default(), None),
+            (false, Some(record)) => match stored_start(record).await {
+                Ok(start) => (start, None),
+                Err(error) => {
+                    tracing::warn!(%error, session = %record.session_id, "could not read the stored code values");
+                    (Store::default(), Some(ReplNote::RestoreFailed))
+                }
+            },
+            (false, None) => match kept.as_deref().map(Store::parse).transpose() {
+                Ok(start) => (start.unwrap_or_default(), None),
+                Err(_) => (Store::default(), Some(ReplNote::RestoreFailed)),
+            },
+        };
+        let start_json = start.to_json();
+        state.keep(Some(ReplState::new(start_json.len(), start_json.clone())));
+        let image = match image(&*status).await {
+            Ok(image) => image,
+            Err(message) => return unavailable(message),
+        };
+        let javascript = match self.check(code, &status).await {
+            Ok(javascript) => javascript,
+            Err(output) => return outcome(Some(*output)),
+        };
+        let now_ms = now_unix_micros() / MICROS_PER_MILLI;
+        let start_record = StartRecord {
+            surface: Surface::Code,
+            seed: fastrand::u64(..),
+            start_unix_ms: now_ms,
+            deadline_unix_ms: timeout.map(|timeout| {
+                now_ms.saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
+            }),
+            fingerprint: image.fingerprint().digest(),
+            source: source_digest(&javascript),
+            store: Some(start_json),
+        };
+        let (journal_sink, journal) = match record {
+            Some(record) => match begin(record, start_record).await {
+                Ok((sink, journal)) => (Some(sink), journal),
+                Err(error) => return unavailable(error.to_string()),
+            },
+            None => (None, Journal::new(start_record)),
+        };
+        let shared = Shared::new(start);
+        let run = Prepared {
+            image,
+            javascript,
+            journal,
+            journal_sink,
+            shared: shared.clone(),
+            host,
+            status,
+            cancel,
+            started,
+        };
+        let output = run.drive().await;
+        let returned = output
+            .as_ref()
+            .is_some_and(|output| output.status == ScriptStatus::Completed);
+        let end = lock(&shared).end(returned).to_json();
+        state.keep(Some(ReplState::new(end.len(), end)));
+        ScriptOutcome {
+            note,
+            ..outcome(output)
+        }
+    }
+}
+
+impl ScriptRunner for JsRunner {
+    fn run(&self, run: ScriptRun) -> RunFuture {
+        let runner = Self {
+            checker: self.checker,
+        };
+        Box::pin(async move { runner.execute(run).await })
+    }
+
+    fn resume(&self, resume: ScriptResume) -> RunFuture {
+        let runner = Self {
+            checker: self.checker,
+        };
+        Box::pin(async move { runner.pick_up(resume).await })
+    }
+}
+
+/// What the run's card says it is doing, told to the host only when it changes.
+struct Status {
+    host: Arc<dyn ScriptHost>,
+    last: Mutex<String>,
+}
+
+impl Status {
+    fn new(host: Arc<dyn ScriptHost>) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            last: Mutex::default(),
+        })
+    }
+
+    fn set(&self, status: &str) {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != status {
+            status.clone_into(&mut last);
+            self.host.status(status);
+        }
+    }
+}
+
+impl PhaseSink for Status {
+    fn publish(&self, phase: Phase) {
+        self.set(phase.label());
+    }
+}
+
+/// A run ready to start or resume.
+struct Prepared {
+    image: &'static Image,
+    javascript: String,
+    journal: Journal,
+    journal_sink: Option<StoredJournal>,
+    shared: SharedState,
+    host: Arc<dyn ScriptHost>,
+    status: Arc<Status>,
+    cancel: CancelToken,
+    started: Instant,
+}
+
+impl Prepared {
+    /// Runs until the script settles and every call it made, awaited or not, has settled too.
+    /// `None` when it was cancelled before the script settled. The guest is stopped on a cancel
+    /// from its start on, replay included.
+    async fn drive(self) -> Option<ScriptOutput> {
+        let Self {
+            image,
+            javascript,
+            journal,
+            journal_sink,
+            shared,
+            host,
+            status,
+            cancel,
+            started,
+        } = self;
+        status.set(RUNNING);
+        let sink = CodeSink {
+            journal: journal_sink,
+            shared: shared.clone(),
+            status: status.clone(),
+        };
+        let sync = sync_host(host.clone(), shared.clone());
+        let safety = host.clone();
+        let replay_safe = move |call: &HostCall| {
+            script_call(&*safety, call).is_ok_and(|call| safety.replay_safe(&call))
+        };
+        let created =
+            smol::unblock(move || DurableRun::new(image, journal, sync, sink, replay_safe)).await;
+        let durable = match created {
+            Ok(durable) => durable.draining(),
+            Err(error) => return Some(failed(&error, &shared, started)),
+        };
+        let (mut durable, opened) = durable
+            .off_thread(cancel.cancelled(), move |durable| {
+                durable.start(&javascript, now_unix_micros())
+            })
+            .await;
+        let mut step = match opened {
+            Ok(step) => step,
+            Err(error) => return Some(failed(&error, &shared, started)),
+        };
+        let mut calls = Calls::new(host);
+        let state = loop {
+            calls.dispatch(step.dispatch);
+            let waiting = calls.waiting();
+            if matches!(step.state, State::Terminated(_))
+                || (step.state != State::Pending && waiting == 0)
+            {
+                break step.state.clone();
+            }
+            if cancel.is_cancelled() {
+                break stopped(&step.state);
+            }
+            if waiting == 0 {
+                break State::Pending;
+            }
+            status.set(&format!(
+                "waiting on {waiting} call{}",
+                if waiting == 1 { "" } else { "s" }
+            ));
+            let Ok((call, reply)) = cancel.race(calls.next()).await else {
+                break stopped(&step.state);
+            };
+            status.set(RUNNING);
+            let (back, settled) = durable
+                .off_thread(cancel.cancelled(), move |durable| {
+                    durable.settle(
+                        call,
+                        reply.as_deref().map_err(String::as_str),
+                        now_unix_micros(),
+                    )
+                })
+                .await;
+            durable = back;
+            step = match settled {
+                Ok(step) => step,
+                Err(_) if step.state != State::Pending => break step.state.clone(),
+                Err(error) => return Some(failed(&error, &shared, started)),
+            };
+        };
+        if step.state == State::Pending || calls.waiting() > 0 {
+            let cancelled = smol::unblock(move || durable.cancel()).await;
+            if let Err(error) = cancelled {
+                tracing::warn!(%error, "could not record the end of a stopped code run");
+            }
+        }
+        status.set("");
+        rendered(state, &shared, started)
+    }
+}
+
+/// The host calls a run has made and not yet settled: at most [`MAX_CONCURRENT_CALLS`] running,
+/// the rest queued, and their replies in the order they arrive.
+struct Calls {
+    host: Arc<dyn ScriptHost>,
+    queued: VecDeque<(CallId, ScriptCall)>,
+    running: HashMap<CallId, Task<()>>,
+    made: usize,
+    unsettled: usize,
+    replies: flume::Sender<(CallId, Result<String, String>)>,
+    arrived: flume::Receiver<(CallId, Result<String, String>)>,
+}
+
+impl Calls {
+    fn new(host: Arc<dyn ScriptHost>) -> Self {
+        let (replies, arrived) = flume::unbounded();
+        Self {
+            host,
+            queued: VecDeque::new(),
+            running: HashMap::new(),
+            made: 0,
+            unsettled: 0,
+            replies,
+            arrived,
+        }
+    }
+
+    fn dispatch(&mut self, calls: Vec<HostCall>) {
+        for call in calls {
+            self.unsettled += 1;
+            if !is_help(&call) {
+                self.made += 1;
+            }
+            match script_call(&*self.host, &call) {
+                Err(error) => self.reply(call.id, Err(error)),
+                Ok(_) if self.made > MAX_HOST_CALLS && !is_help(&call) => self.reply(
+                    call.id,
+                    Err(ScriptError::new(ScriptErrorKind::Runtime, CALL_CAP_MESSAGE)),
+                ),
+                Ok(script) => self.queued.push_back((call.id, script)),
+            }
+        }
+        self.start_queued();
+    }
+
+    fn start_queued(&mut self) {
+        while self.running.len() < MAX_CONCURRENT_CALLS
+            && let Some((id, call)) = self.queued.pop_front()
+        {
+            match self.host.call(call) {
+                ScriptInvocation::Ready(reply) => self.reply(id, reply),
+                ScriptInvocation::Deferred(reply) => {
+                    let replies = self.replies.clone();
+                    let task = smol::spawn(async move {
+                        let _ = replies.send((id, settlement(reply.await)));
+                    });
+                    self.running.insert(id, task);
+                }
+            }
+        }
+    }
+
+    fn reply(&self, id: CallId, reply: ScriptReply) {
+        let _ = self.replies.send((id, settlement(reply)));
+    }
+
+    fn waiting(&self) -> usize {
+        self.unsettled
+    }
+
+    async fn next(&mut self) -> (CallId, Result<String, String>) {
+        let arrived = self.arrived.recv_async().await;
+        let (id, reply) = arrived.unwrap_or_else(|_| unreachable!("the calls hold a sender"));
+        self.unsettled -= 1;
+        self.running.remove(&id);
+        self.start_queued();
+        (id, reply)
+    }
+}
+
+/// What a run stopped by the user or its deadline comes to: what the script returned or threw
+/// when it had already settled, its calls left unfinished, and cancelled otherwise.
+fn stopped(state: &State) -> State {
+    match state {
+        State::Pending => State::Terminated(Termination::Cancelled),
+        settled => settled.clone(),
+    }
+}
+
+/// The process's image of [`PRELUDE`], prepared on first use.
+async fn image(progress: &dyn PhaseSink) -> Result<&'static Image, String> {
+    IMAGE
+        .get_or_try_init(|| async {
+            let runtime = Runtime::shared_with(progress)
+                .await
+                .map_err(|error| error.to_string())?;
+            smol::unblock(move || Image::prepare(&runtime, PRELUDE, limits()))
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+}
+
+fn limits() -> Limits {
+    Limits {
+        polls: POLL_BUDGET,
+        wall_time: GUEST_WALL_TIME,
+        memory_bytes: MEMORY_BYTES,
+        ..Limits::default()
+    }
+}
+
+/// The store the newest finished run of `record`'s conversation ended on.
+async fn stored_start(record: &RunRecord) -> Result<Store, String> {
+    let state_dir = record.state_dir.clone();
+    let session = record.session_id;
+    let conversation = record.conversation.clone();
+    let stored = smol::unblock(move || -> Result<Option<String>, SessionError> {
+        SessionDatabase::open(&state_dir)?.newest_script_store(
+            session,
+            ScriptSurface::Code,
+            &conversation,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    stored
+        .as_deref()
+        .map(Store::parse)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|error| error.to_string())
+}
+
+async fn begin(
+    record: RunRecord,
+    start: StartRecord,
+) -> Result<(StoredJournal, Journal), ScriptJournalError> {
+    smol::unblock(move || {
+        StoredJournal::begin(
+            SessionDatabase::open(&record.state_dir)?,
+            CaudraId::generate().to_string(),
+            record.session_id,
+            None,
+            Some(record.tool_use_id),
+            start,
+        )
+    })
+    .await
+}
+
+/// The checked JavaScript, or the type errors that refuse it, each at its line and column.
+fn javascript(
+    diagnostics: Vec<Diagnostic>,
+    javascript: Option<String>,
+) -> Result<String, Box<ScriptOutput>> {
+    let errors: Vec<String> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.category == Category::Error)
+        .map(ToString::to_string)
+        .collect();
+    match javascript {
+        Some(javascript) if errors.is_empty() => Ok(javascript),
+        _ => Err(Box::new(ScriptOutput {
+            exception: Some(ScriptException {
+                kind: TYPE_ERROR.to_owned(),
+                message: errors.join("\n"),
+            }),
+            diagnostic: None,
+            ..ScriptOutput::refused(ScriptStatus::Rejected, String::new())
+        })),
+    }
+}
+
+fn rendered(state: State, shared: &SharedState, started: Instant) -> Option<ScriptOutput> {
+    let mut output = streams(ScriptStatus::Completed, shared, started);
+    match state {
+        State::Fulfilled(json) => {
+            output.result = json
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or(Value::Null);
+        }
+        State::Rejected(thrown) => {
+            output.status = ScriptStatus::Exception;
+            output.exception = Some(exception(&thrown));
+        }
+        State::Terminated(Termination::Cancelled) => return None,
+        State::Terminated(termination) => {
+            output.status = ScriptStatus::Limited;
+            output.diagnostic = Some(limit(termination));
+        }
+        State::Pending => {
+            output.status = ScriptStatus::Exception;
+            output.exception = Some(exception(NEVER_SETTLES));
+        }
+    }
+    Some(output)
+}
+
+/// A run its driver ended: past its deadline, or with a journal or runtime it could not use.
+fn failed(error: &DurableError, shared: &SharedState, started: Instant) -> ScriptOutput {
+    let deadline = matches!(error, DurableError::DeadlineExpired { .. });
+    ScriptOutput {
+        diagnostic: Some(error.to_string()),
+        timed_out: deadline,
+        ..streams(
+            match deadline {
+                true => ScriptStatus::Limited,
+                false => ScriptStatus::Unavailable,
+            },
+            shared,
+            started,
+        )
+    }
+}
+
+fn streams(status: ScriptStatus, shared: &SharedState, started: Instant) -> ScriptOutput {
+    let shared = lock(shared);
+    ScriptOutput {
+        status,
+        result: Value::Null,
+        stdout: shared.stdout.text.clone(),
+        stderr: shared.stderr.text.clone(),
+        stdout_truncated: shared.stdout.truncated,
+        stderr_truncated: shared.stderr.truncated,
+        exception: None,
+        diagnostic: None,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        timed_out: false,
+    }
+}
+
+/// `Name: message` as the guest describes what a snippet threw, its stack after it.
+fn exception(thrown: &str) -> ScriptException {
+    let named = thrown.split_once(": ").filter(|(name, _)| {
+        !name.is_empty() && name.chars().all(|char| char.is_ascii_alphanumeric())
+    });
+    let (kind, message) = named.unwrap_or((ERROR, thrown));
+    ScriptException {
+        kind: kind.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn limit(termination: Termination) -> String {
+    match termination {
+        Termination::PollBudget => {
+            "The snippet used up its compute budget and was stopped. Do less work in one run."
+                .to_owned()
+        }
+        Termination::WallTime => "The snippet computed for too long and was stopped.".to_owned(),
+        Termination::MemoryCap => format!(
+            "The snippet needed more than the {} MiB of memory a run may use and was stopped.",
+            MEMORY_BYTES / BYTES_PER_MIB
+        ),
+        Termination::HostCallCap => {
+            "The snippet kept making host calls past its limit and was stopped.".to_owned()
+        }
+        Termination::StackOverflow => "The snippet recursed too deeply and was stopped.".to_owned(),
+        Termination::Host(reason) => reason,
+        Termination::Cancelled => String::new(),
+    }
+}
+
+fn outcome(output: Option<ScriptOutput>) -> ScriptOutcome {
+    ScriptOutcome {
+        output,
+        ..ScriptOutcome::default()
+    }
+}
+
+fn unavailable(message: String) -> ScriptOutcome {
+    outcome(Some(refused_unavailable(message)))
+}
+
+fn refused_unavailable(message: String) -> ScriptOutput {
+    ScriptOutput::refused(ScriptStatus::Unavailable, message)
+}
+
+fn refusal(message: String) -> Box<ScriptOutput> {
+    Box::new(refused_unavailable(message))
+}
+
+fn now_unix_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+        })
+}

@@ -1,0 +1,284 @@
+import { expect, test } from "bun:test"
+
+import {
+  ATTACHMENTS_TOO_LARGE,
+  CONTEXTS_TOO_LARGE,
+  CONTEXT_TOO_LARGE,
+  IMAGE_TOO_LARGE,
+  LARGE_PASTE_BYTES,
+  MAX_ATTACHMENTS,
+  MAX_CONTEXT_BYTES,
+  MAX_CONTEXT_TOTAL_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_PROMPT_WIRE_BYTES,
+  MAX_TEXT_BYTES,
+  TEXT_TOO_LARGE,
+  PROMPT_TOO_LARGE,
+  UNSUPPORTED_IMAGE,
+  byteLength,
+  contextAttachment,
+  draftRefusal,
+  hasPrompt,
+  imageRefusal,
+  largePaste,
+  promptBlocks,
+  fileMention,
+  draftFromBlocks,
+  readAttachment,
+  MAX_PDF_BYTES,
+  PDF_TOO_LARGE,
+  textAttachment,
+  type Attachment
+} from "@/composer/draft"
+import { readCatalog, modelGroups } from "@/composer/catalog"
+import {
+  NEWER_SERVER,
+  PDF_FEATURE,
+  RETRY_FEATURE,
+  messageId,
+  serverFeatures
+} from "@/acp/composer"
+import {
+  commandSuggestions,
+  complete,
+  fileProvider,
+  tokenRanges,
+  triggerAt,
+  type KnownTokens
+} from "@/composer/suggestions"
+import { Refused } from "@/lib/api"
+
+const IMAGE: Attachment = {
+  id: "image",
+  kind: "image",
+  name: "sample.png",
+  size: 3,
+  mimeType: "image/png",
+  data: "YWJj"
+}
+const TEXT = "Keep this text intact."
+const COMMAND = { name: "skill", description: "Load a skill", input: { hint: "optional instructions" } }
+const QUOTE = "Quoted reply text."
+const KNOWN: KnownTokens = {
+  commands: new Set(["compact", "review"]),
+  sessions: new Set(["s1"]),
+  files: new Set(["src/main.rs", "docs/a b.md"])
+}
+
+test.each([
+  ["/", 1, "command", ""],
+  ["/ski", 4, "command", "ski"],
+  [" @src/main.rs", 13, "mention", "src/main.rs"],
+  ["see @src/main.rs", 8, "mention", "src"],
+  ["user@host", 9, null, ""],
+  ["read /tmp/file", 14, null, ""],
+  ["/tmp/file", 9, null, ""],
+  ["/skill instructions", 19, null, ""],
+  ["@path next", 10, null, ""]
+] as const)("trigger in %s at %i", (text, cursor, kind, query) => {
+  const trigger = triggerAt(text, cursor)
+  expect(trigger?.kind ?? null).toBe(kind)
+  if (kind) expect(trigger?.query).toBe(query)
+})
+
+test("completion replaces the whole token even when the cursor is in its middle", () => {
+  const text = "see @src/main.rs next"
+  const result = complete(text, triggerAt(text, 8)!, "@src/lib.rs")
+  expect(result.text).toBe("see @src/lib.rs  next")
+  expect(result.cursor).toBe(16)
+  expect(commandSuggestions([COMMAND], "ski")[0].detail).toContain(COMMAND.input.hint)
+})
+
+test.each([LARGE_PASTE_BYTES - 1, LARGE_PASTE_BYTES, LARGE_PASTE_BYTES + 1])(
+  "large paste uses UTF-8 bytes at %i",
+  (size) => {
+    expect(largePaste("a".repeat(size))).toBe(size >= LARGE_PASTE_BYTES)
+  }
+)
+
+test("multibyte text becomes an attachment at the byte threshold", () => {
+  const text = "é".repeat(LARGE_PASTE_BYTES / 2)
+  expect(largePaste(text)).toBe(true)
+  expect(textAttachment(text).size).toBe(byteLength(text))
+})
+
+test.each([
+  ["image/png", MAX_IMAGE_BYTES, null],
+  ["image/jpeg", MAX_IMAGE_BYTES + 1, IMAGE_TOO_LARGE],
+  ["image/heic", 1, UNSUPPORTED_IMAGE],
+  ["image/svg+xml", 1, UNSUPPORTED_IMAGE],
+  ["text/plain", 1, UNSUPPORTED_IMAGE]
+])("image rules for %s of %i bytes", (type, size, refusal) => {
+  expect(imageRefusal({ type: type as string, size: size as number })).toBe(refusal)
+})
+
+test("attachments send image bytes and embedded text, not their chip labels", () => {
+  const attachment = textAttachment(TEXT)
+  const blocks = promptBlocks({ text: "Inspect these", attachments: [IMAGE, attachment] })
+  expect(blocks).toEqual([
+    { type: "text", text: "Inspect these" },
+    { type: "image", data: IMAGE.data, mimeType: IMAGE.mimeType },
+    {
+      type: "resource",
+      resource: { uri: `attachment:${attachment.id}/Pasted%20text.txt`, mimeType: "text/plain", text: TEXT }
+    }
+  ])
+  expect(hasPrompt({ text: "", attachments: [IMAGE] })).toBe(true)
+  expect(hasPrompt({ text: " \n", attachments: [] })).toBe(false)
+})
+
+test("aggregate image and text limits reject oversized messages", () => {
+  expect(draftRefusal({ text: "", attachments: [{ ...IMAGE, size: MAX_IMAGE_BYTES }, IMAGE] })).toBe(
+    ATTACHMENTS_TOO_LARGE
+  )
+  expect(draftRefusal({ text: "", attachments: Array(MAX_ATTACHMENTS + 1).fill(IMAGE) })).toBe(
+    ATTACHMENTS_TOO_LARGE
+  )
+  expect(draftRefusal({ text: "x".repeat(MAX_TEXT_BYTES), attachments: [textAttachment(TEXT)] })).toBe(
+    TEXT_TOO_LARGE
+  )
+})
+
+test("wire size includes base64 and JSON escapes before a prompt is sent", () => {
+  const image = {
+    ...IMAGE,
+    size: MAX_IMAGE_BYTES - MAX_TEXT_BYTES,
+    data: "A".repeat(Math.ceil((MAX_IMAGE_BYTES - MAX_TEXT_BYTES) / 3) * 4)
+  }
+  const escaped = { text: "\u0000".repeat(MAX_TEXT_BYTES), attachments: [image] }
+  expect(byteLength(JSON.stringify(promptBlocks(escaped)))).toBeGreaterThan(MAX_PROMPT_WIRE_BYTES)
+  expect(draftRefusal(escaped)).toBe(PROMPT_TOO_LARGE)
+})
+
+test("file suggestions use the authenticated quick-open interface and preserve ranking", async () => {
+  const requests: string[] = []
+  const provider = fileProvider(async (path) => {
+    requests.push(path)
+    return Response.json(["src/lib.ts", "../secret", "/outside", "src/main.ts"])
+  })
+  expect(await provider("tree id", "src/", new AbortController().signal)).toEqual([
+    "src/lib.ts",
+    "src/main.ts"
+  ])
+  expect(requests).toEqual(["/api/n/self/worktrees/tree%20id/quick-open?q=src%2F"])
+})
+
+test("only a missing file endpoint falls back to no results", async () => {
+  const missing = fileProvider(async () => {
+    throw new Refused("Not found", 404)
+  })
+  expect(await missing("tree", "", new AbortController().signal)).toEqual([])
+  const refused = fileProvider(async () => {
+    throw new Refused("Forbidden", 403)
+  })
+  await expect(refused("tree", "", new AbortController().signal)).rejects.toThrow("Forbidden")
+})
+
+test("model catalog accepts the server shape and rejects malformed entries", () => {
+  const catalog = {
+    defaultModel: "p/m",
+    models: [{ id: "p/m", name: "m", provider: "p", contextWindow: 128000, efforts: ["high"], fast: false }]
+  }
+  expect(readCatalog(catalog)).toEqual(catalog)
+  expect(readCatalog({ models: [{ id: "p/m" }] })).toBeNull()
+})
+
+test("favourites lead the filtered model picker without duplicate models", () => {
+  const model = { id: "p/one", name: "One", provider: "p", contextWindow: 128000, efforts: [], fast: false }
+  const favorite = { ...model, id: "p/two", name: "Two", favorite: true }
+  const catalog = { defaultModel: model.id, models: [model, favorite] }
+  expect(modelGroups(catalog, "")).toEqual([
+    { name: "Favorites", models: [favorite] },
+    { name: "All models", models: [model] }
+  ])
+  expect(modelGroups(catalog, "one")).toEqual([{ name: "All models", models: [model] }])
+})
+
+test.each(["../secret", "/outside", "src/../secret", "a\\b", "", "a\0b"])(
+  "file mentions refuse unsafe paths",
+  (path) => {
+    expect(fileMention("/project", path)).toBeNull()
+  }
+)
+
+test("file mention links encode paths and survive a rewind with image and document blocks", () => {
+  const mention = fileMention("/project space", "src/a #?.ts")!
+  const blocks = promptBlocks({ text: TEXT, attachments: [IMAGE, mention, textAttachment(TEXT)] })
+  expect(blocks[2]).toEqual({
+    type: "resource_link",
+    name: "src/a #?.ts",
+    uri: "file:///project%20space/src/a%20%23%3F.ts"
+  })
+  expect(promptBlocks(draftFromBlocks(blocks))).toEqual(blocks)
+})
+
+test("PDF gates and size limits refuse before reading file bytes", async () => {
+  await expect(
+    readAttachment(new File(["pdf"], "test.pdf", { type: "application/pdf" }), false)
+  ).rejects.toThrow(NEWER_SERVER)
+  await expect(
+    readAttachment(
+      new File([new Uint8Array(MAX_PDF_BYTES + 1)], "test.pdf", { type: "application/pdf" }),
+      true
+    )
+  ).rejects.toThrow(PDF_TOO_LARGE)
+  expect(serverFeatures({ protocolVersion: 1, agentCapabilities: {} })).toEqual([])
+  expect(
+    serverFeatures({
+      protocolVersion: 1,
+      agentCapabilities: { _meta: { caudra: { features: [RETRY_FEATURE, PDF_FEATURE] } } }
+    })
+  ).toEqual([RETRY_FEATURE, PDF_FEATURE])
+})
+
+test("message ids use the server's base58 encoding of sixteen bytes", () => {
+  expect(messageId(new Uint8Array(16))).toBe("1111111111111111")
+  expect(messageId(new Uint8Array(16).fill(255))).toBe("YcVfxkQb6JRzqk5kF2tNLv")
+})
+
+test.each([
+  ["/compact now", [["command", 0, 8]]],
+  ["/unknown now", []],
+  [" /compact", []],
+  ["read @src/main.rs please", [["mention", 5, 17]]],
+  ["read @src/main.rs:10-20", [["mention", 5, 23]]],
+  ["read @src/other.rs", []],
+  ['open @"docs/a b.md" now', [["mention", 5, 19]]],
+  ['open @"docs/a b.md', []],
+  ["user@src/main.rs", []],
+  ["ask @session:s1 and @session:s2", [["mention", 4, 15]]],
+  ["/review @src/main.rs", [["command", 0, 7], ["mention", 8, 20]]],
+  ["مرحبا @src/main.rs", [["mention", 6, 18]]]
+] as const)("token ranges in %p", (text, expected) => {
+  expect(tokenRanges(text, KNOWN).map(({ kind, start, end }) => [kind, start, end])).toEqual(
+    expected.map((range) => [...range])
+  )
+})
+
+test("quotes travel as embedded text resources named by their source", () => {
+  const reply = contextAttachment({ label: "Reply", text: QUOTE, source: { kind: "selection" } })
+  const file = contextAttachment({ label: "src/a.ts:3-4", text: QUOTE, source: { kind: "file", uri: "src/a.ts", line: 3 } })
+  const page = contextAttachment({ label: "button", text: QUOTE, source: { kind: "browser", uri: "http://127.0.0.1/" } })
+  expect(promptBlocks({ text: "", attachments: [reply, file, page] })).toEqual(
+    ["context:Reply", "src/a.ts#L3", "http://127.0.0.1/"].map((uri) => ({
+      type: "resource",
+      resource: { uri, mimeType: "text/plain", text: QUOTE }
+    }))
+  )
+  expect(hasPrompt({ text: "", attachments: [reply] })).toBe(true)
+})
+
+test.each([
+  [[MAX_CONTEXT_BYTES], null],
+  [[MAX_CONTEXT_BYTES + 1], CONTEXT_TOO_LARGE],
+  [Array(MAX_CONTEXT_TOTAL_BYTES / MAX_CONTEXT_BYTES).fill(MAX_CONTEXT_BYTES), null],
+  [[...Array(MAX_CONTEXT_TOTAL_BYTES / MAX_CONTEXT_BYTES).fill(MAX_CONTEXT_BYTES), 1], CONTEXTS_TOO_LARGE]
+] as const)("quote limits for sizes %p", (sizes, refusal) => {
+  const attachments = sizes.map((size) => contextAttachment({ label: "Reply", text: "é".repeat(size / 2) + "a".repeat(size % 2) }))
+  expect(draftRefusal({ text: "", attachments })).toBe(refusal)
+})
+
+test("quotes do not count against the file attachment limit", () => {
+  const quotes = Array.from({ length: 2 }, () => contextAttachment({ label: "Reply", text: QUOTE }))
+  expect(draftRefusal({ text: "", attachments: [...Array(MAX_ATTACHMENTS).fill(IMAGE), ...quotes] })).toBeNull()
+})

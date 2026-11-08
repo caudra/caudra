@@ -1,0 +1,16 @@
+=== before
+fn save(&mut self, path: &Path) -> io::Result<()> {
+[_    _]let data = self.encode();
+[_    _]fs::write(path, data)?;
+[_    _]self.mark_clean();
+    Ok(())
+}
+=== after
+fn save(&mut self, path: &Path) -> io::Result<()> {
+{+    if self.dirty {
++}[_        _]let data = self.encode();
+[_        _]fs::write(path, data)?;
+[_        _]self.mark_clean();
+{+    }
++}    Ok(())
+}

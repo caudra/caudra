@@ -26,14 +26,16 @@ For a larger change, open an issue first and describe your plan. That covers new
 
 Install these yourself:
 
-- [rustup](https://rustup.rs). `rust-toolchain.toml` pins Rust 1.99.1, and rustup fetches it with clippy and rustfmt the first time you build.
+- [rustup](https://rustup.rs). `rust-toolchain.toml` pins Rust 1.99.1, and rustup fetches it with clippy, rustfmt, and the `wasm32-unknown-unknown` target the first time you build.
+- clang with the WebAssembly backend, and `llvm-ar`, to build the QuickJS guest behind the `code` tool: `apt install clang llvm` or `brew install llvm`. On Windows, the LLVM installer's default location, `C:\Program Files\LLVM`, works.
 - GNU Make and Bash for the targets in the `Makefile`, and [cargo-nextest](https://nexte.st) for the tests.
-- Python 3, which builds the worker behind the `code` tool, and [ripgrep](https://github.com/BurntSushi/ripgrep), which some tests call.
+- Python 3, which runs the build helpers in `scripts/`, and [ripgrep](https://github.com/BurntSushi/ripgrep), which some tests call.
+- [bun](https://bun.sh) for the web UI that the Make targets embed. Pass `WEB_UI=0` to build without it.
 - [stylua](https://github.com/JohnnyMorganz/StyLua), [ruff](https://docs.astral.sh/ruff/), [ty](https://github.com/astral-sh/ty), and [cargo-machete](https://github.com/bnjbvr/cargo-machete) for the formatting and lint checks.
 
 On Windows, run Make from Git Bash and install GNU Make separately. CI provisions GNU Make explicitly. The Makefile uses `python3` by default. If your Python 3 executable is named `python`, use `make PYTHON=python <target>`.
 
-Build logic stays in Cargo and Python. Application development, native builds, and docs generation do not require Bun, Node.js, or a website checkout.
+Build logic stays in Cargo and Python. A plain `cargo build` and docs generation do not require Bun, Node.js, or a website checkout. The Make targets that compile Caudra embed the web UI, so they run bun unless `CAUDRA_WEB_UI_DIST` names a stamped prebuilt one, as [Web UI](README.md#web-ui) describes.
 
 ### First build
 
@@ -43,9 +45,16 @@ cd caudra
 make run           # start a debug build
 ```
 
-Cargo-compiling targets depend on `code-worker` automatically: `build`, `check`, `run`, `test`, `lint`, `install`, `install-fast`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. No manual bootstrap is needed. The first run downloads and compiles the worker, and later runs reuse it. Run `make code-worker` for an optional warmup. A plain `cargo build` works without the worker, but in that binary the `code` tool cannot run, and it says so at startup.
+Cargo-compiling targets depend on `js-guest` automatically: `build`, `check`, `run`, `test`, `test-all`, `lint`, `install`, `install-fast`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. It builds the QuickJS WebAssembly module and downloads the pinned TypeScript compiler that `workcell-js-runtime` embeds, so no manual bootstrap is needed. Later runs reuse both until their sources or the toolchain change. Run `make js-guest` for an optional warmup.
 
 A debug build keeps its own config, sessions, sign-ins, and logs in `caudra-debug` directories, such as `~/.config/caudra-debug/`. Your everyday Caudra keeps using its own, and the two share only project `.caudra/` directories. Sign in once inside the debug build with `make run ARGS='-- auth login'`. The `run` target passes `ARGS` to Cargo, so arguments for Caudra go after the `--`. To choose another directory name, set `CAUDRA_NAMESPACE`.
+
+### Git hooks
+
+Run `make hooks` once per clone. It points `core.hooksPath` at `scripts/githooks/` in the main checkout, so every worktree of the clone uses the same hooks.
+
+- `pre-push` refuses a push that adds a binary file over 256 KiB or any file over 8 MiB. It checks every commit in the push, so a file that a later commit deletes still counts. It skips objects that a remote-tracking branch already has. If a large file belongs in the repository, add its path or a glob to `scripts/large-files-allowlist.txt`, one per line. CI runs the same check on pull requests and on pushes to `main` and `release/**`, so `git push --no-verify` does not get a file past it.
+- `post-checkout` runs when `git worktree add` creates a worktree. It copies `target/js-guest/` from the main checkout, so the new worktree neither rebuilds the QuickJS guest nor downloads TypeScript again. It also hard-links the build artifacts of registry crates from `target/debug/`.
 
 ## Everyday commands
 
@@ -54,7 +63,8 @@ The `Makefile` holds the commands that CI runs:
 ```sh
 make check      # type-check every crate, without codegen
 make lint       # clippy over every crate, warnings are errors
-make test       # every test, under nextest
+make test       # build every test, run the ones your changes reach
+make test-all   # every test, under nextest
 make fmt        # format the Rust, Lua, and Python sources
 make gen-docs   # regenerate the generated docs
 make ci         # most application CI checks in one go
@@ -62,7 +72,7 @@ make ci         # most application CI checks in one go
 
 Pass extra Cargo flags with `ARGS='...'`, such as `make build ARGS='--release'`, `make check ARGS='--all-targets'`, or `make test ARGS='--no-fail-fast'`.
 
-`make check` and `make test` always cover the whole workspace, even if you add `-p` through `ARGS`, and `make lint` does too. The full test suite takes a while, so run Cargo directly while you work on one crate:
+`make check` and `make lint` always cover the whole workspace, even if you add `-p` through `ARGS`. `make test` builds every test binary, then runs the tests of the crates your branch changed and of every crate that depends on them. It compares against the merge base with the branch's upstream, else `main`, and counts uncommitted and untracked files. Set `TEST_BASE` to compare against another branch, as in `make test TEST_BASE=origin/main`. A change to `Cargo.lock`, a `Cargo.toml`, a `build.rs`, `.config/`, `scripts/`, or `workcell/crates/js-guest/` runs every test, and so does a branch with no changes. The selection follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that start the binary. `make test-all` runs every test, as CI does. The full suite takes a while, so run Cargo directly while you work on one crate:
 
 ```sh
 cargo check -p caudra-ui --tests
@@ -70,23 +80,22 @@ cargo clippy -p caudra-ui --tests -- -D warnings
 cargo nextest run -p caudra-ui
 ```
 
-The Make targets set `WORKCELL_BUNDLED_MONTY_WORKER` to the worker from `make code-worker`. Before using Cargo directly, run `make code-worker` if no Make build has prepared it yet, and export the same value in your shell. Then Cargo and Make build the same way, and switching between them does not trigger rebuilds:
+The Make targets set `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to the files from `make js-guest`. Before using Cargo directly, run `make js-guest` if no Make build has prepared them yet, and export the same values in your shell. Then Cargo and Make build the same way, and switching between them does not trigger rebuilds. Without them, any build that includes `workcell-js-runtime` fails and names the fix:
 
 ```sh
-export WORKCELL_BUNDLED_MONTY_WORKER="$PWD/target/code-worker/bin/monty"
+export WORKCELL_JS_GUEST_WASM="$PWD/target/js-guest/js-guest.wasm"
+export WORKCELL_TYPESCRIPT_JS_GZ="$PWD/target/js-guest/typescript.js.gz"
 ```
-
-On Windows, use `monty.exe` in that path.
 
 Run tests with nextest rather than `cargo test`. nextest gives every test its own process, and some UI tests share global state that a single process would mix up.
 
 Debug builds leave out debug info for dependencies and vendored C code, which keeps linking fast. Caudra's own crates keep it. To step into one dependency in a debugger, add `[profile.dev.package.<name>] debug = true` to `Cargo.toml`.
 
-Before you ask for review, run `make ci`. CI also runs the macOS and Windows builds and the Nix build. Website checks run in the separate website repository.
+Before you ask for review, run `make ci`. CI also runs the macOS and Windows builds and the Nix build.
 
 ## MCP server tests
 
-`make test-mcp-servers` runs the `code` tool against real MCP servers: server-everything, Executor, and Home Assistant, each pinned in a Dockerfile under `tests/mcp-servers/`. It needs Docker, and a remote daemon works through `DOCKER_HOST`. CI never runs these tests, and `make test` skips them. `scripts/mcp-servers.py` builds the images, starts and onboards Home Assistant, runs the tests, and then removes every container labelled `caudra-mcp-it`.
+`make test-mcp-servers` runs the `code` tool against real MCP servers: server-everything, Executor, and Home Assistant, each pinned in a Dockerfile under `tests/mcp-servers/`. It needs Docker, and a remote daemon works through `DOCKER_HOST`. CI never runs these tests, and neither `make test` nor `make test-all` runs them. `scripts/mcp-servers.py` builds the images, starts and onboards Home Assistant, runs the tests, and then removes every container labelled `caudra-mcp-it`.
 
 The tests in `caudra-workcell/tests/mcp_servers/` run fixed snippets through the `code` gateway. The ones in `tests/mcp_sessions/` drive the `caudra` binary over stream-json, as an SDK client would, and answer its permission prompts. Their model answers come from cassettes in `tests/mcp_sessions/cassettes/`, so they need no model and no credentials. When a change alters what Caudra asks the model, record them again with a real model:
 
@@ -142,7 +151,7 @@ Some pages are generated by `caudra-docgen`: tools, providers, configuration, re
 
 Tests resolve every docs link and section anchor, so update the links when you rename a heading. [docs/AGENTS.md](docs/AGENTS.md) holds the voice, structure, and format rules. Source moves must preserve public `/docs/` URLs, example downloads, and section anchors.
 
-The website is maintained separately and consumes these canonical sources. Its design, recordings, publishing, and JavaScript tooling belong to that repository. Native builds and offline docs read the checked-in sources directly.
+The website at caudra.ai is built from these canonical sources. Native builds and offline docs read the checked-in sources directly.
 
 ## Keeping the model list current
 
@@ -203,7 +212,7 @@ The optional args are `base` (default `"main"`), `check` (`"make check"`), `brie
 
 ## Working on Workcell
 
-The file, shell, web, Python, and source-code tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell). Its crates live under `workcell/` as local members of this Rust workspace and share the root `Cargo.lock`.
+The file, shell, web, code, and source-code tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell). Its crates live under `workcell/` as local members of this Rust workspace and share the root `Cargo.lock`.
 
 Edit Workcell in this checkout and use the same Cargo and Make commands as for Caudra. For example, check the adapter after a tool change:
 
@@ -220,7 +229,7 @@ The flake supports x86_64 and aarch64 Linux, and Apple Silicon macOS. Intel macO
 CI checks the flake when the Nix files, the Rust or Lua sources, or the docs change. If you edit `flake.nix`, run the same checks locally:
 
 ```sh
-nix build         # release build with the Python worker embedded
+nix build         # release build with the JavaScript runtime embedded
 nix fmt           # format the Nix files
 nix flake check   # includes the Git dependency hash check
 ```
@@ -241,13 +250,9 @@ The hybrid profile requires the Ubicloud integration and account-level Premium R
 
 `CAUDRA_EXPANDED_ATTRIBUTION=false` or `0` selects compact attribution, also the default when unset. The installed bundle keeps readable licenses and notices plus a compressed evidence/source companion. `true` or `1` selects the expanded audit tree. Both modes perform the same license validation. The selected mode is recorded in artifacts and fixed for the release attempt. Installers follow the verified artifact rather than querying repository variables.
 
-Release archives include their license bundles and the embedded Python worker. Binary distribution clearance does not imply clearance to distribute every dependency source or build cache. Review the attribution evidence and unresolved exceptions before publication. Repository-level immutable releases and protected release tags are recommended operational settings, not guarantees made by the workflow.
+Release archives hold the `caudra` binary and its license bundle. Binary distribution clearance does not imply clearance to distribute every dependency source or build cache. Review the attribution evidence and unresolved exceptions before publication. Repository-level immutable releases and protected release tags are recommended operational settings, not guarantees made by the workflow.
 
-The website deploys separately. Verified development commits propose a `docs-source.json` update in the website repository. The GitHub App merges only its unchanged, pin-only PR after the canonical website checks pass. Website `main` deploys to a persistent preview, while pull requests retain their own previews. This flow does not require GitHub's native auto-merge feature or bypass branch protections.
-
-After the complete release workflow succeeds, the source automation dispatches the published release identity to the website repository. The website independently verifies the release, successful source run, and exact tag commit before building production inputs. Production uses that release commit, not a newer development pin. Drafts, failed releases, moved tags, and stale automatic release requests cannot promote a preview to production. Self-updates use the installer attached to the selected GitHub Release.
-
-Configure `WEBSITE_APP_ID` and `WEBSITE_APP_PRIVATE_KEY` in the application repository. Install the App only on the website repository with Contents and Pull requests write permissions and Actions read permission. The latter lets the bot verify private website CI before merging. Deploy the website workflow changes before enabling the source automation changes so development pin updates cannot reach the old production-on-main path.
+The website deploys separately. `.github/workflows/website-docs.yml` keeps it current: after a successful `Rust` run on `main` it proposes the new docs commit to the website, and after a successful release it sends the release identity there. Production docs always come from the latest published release. The workflow needs the `WEBSITE_APP_ID` variable and the `WEBSITE_APP_PRIVATE_KEY` secret of the website GitHub App. Self-updates use the installer attached to the selected GitHub Release.
 
 ### Versions and persisted formats
 

@@ -536,7 +536,8 @@ fn touch(file: &File) -> io::Result<()> {
     file.set_modified(SystemTime::now())
 }
 
-fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+/// The width and height `bytes` encode, read from the header alone.
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?

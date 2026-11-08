@@ -19,7 +19,9 @@ mod store;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
+    fs,
     future::{self, Future},
+    io,
     mem::size_of,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -150,6 +152,17 @@ pub struct ChangeStore {
 #[derive(Clone)]
 pub struct SnapshotManager {
     store: ChangeStore,
+}
+
+/// A store [`SnapshotManager::bind`] validated, created only once [`Self::open`] runs.
+#[derive(Clone)]
+pub struct BoundStore {
+    access: WorkspaceSnapshotAccess,
+    private_root: PathBuf,
+    excluded_paths: Vec<PathBuf>,
+    binding: String,
+    /// Where the store lives, in the spelling validation resolved.
+    root: PathBuf,
 }
 
 pub struct PreparedRevert {
@@ -382,6 +395,35 @@ impl ChangeStore {
     }
 }
 
+impl BoundStore {
+    /// Whether anything created the store yet. One whose presence cannot be told counts as there,
+    /// so opening it reports why.
+    pub async fn exists(&self) -> bool {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            !matches!(fs::symlink_metadata(root), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        })
+        .await
+        .unwrap_or(true)
+    }
+
+    /// Opens the store, creating it if need be.
+    pub async fn open(&self) -> Result<SnapshotManager, SnapshotError> {
+        let bound = self.clone();
+        let inner = tokio::task::spawn_blocking(move || {
+            let workspace = bound.access.root();
+            let store = Store::open(&bound.private_root, Some(workspace), &bound.binding, true)?;
+            let exclusions = configured_exclusions(workspace, &bound.excluded_paths)?;
+            Inner::open(store, Some((bound.access, exclusions)))
+        })
+        .await
+        .map_err(|_| SnapshotError::OperationFailed)??;
+        Ok(SnapshotManager {
+            store: ChangeStore::new(inner),
+        })
+    }
+}
+
 impl SnapshotManager {
     /// Opens, creating it if need be, the store beneath `private_root` that belongs to one
     /// workspace binding. `private_root` must be an absolute private directory outside the
@@ -392,22 +434,40 @@ impl SnapshotManager {
         excluded_paths: &[PathBuf],
         binding: &str,
     ) -> Result<Self, SnapshotError> {
+        Self::bind(access, private_root, excluded_paths, binding)
+            .await?
+            .open()
+            .await
+    }
+
+    /// Validates what [`Self::open_bound`] validates and creates nothing, so a store nothing
+    /// writes to never costs a write to disk.
+    pub async fn bind(
+        access: WorkspaceSnapshotAccess,
+        private_root: impl AsRef<Path>,
+        excluded_paths: &[PathBuf],
+        binding: &str,
+    ) -> Result<BoundStore, SnapshotError> {
         if !access.allow_write() {
             return Err(SnapshotError::InvalidConfiguration);
         }
         let private_root = private_root.as_ref().to_path_buf();
         let excluded_paths = excluded_paths.to_vec();
         let binding = binding.to_owned();
-        let inner = tokio::task::spawn_blocking(move || {
-            let store = Store::open(&private_root, Some(access.root()), &binding, true)?;
-            let exclusions = configured_exclusions(access.root(), &excluded_paths)?;
-            Inner::open(store, Some((access, exclusions)))
+        tokio::task::spawn_blocking(move || {
+            let root =
+                store::validate(&private_root, Some(access.root()), &binding)?.join(&binding);
+            configured_exclusions(access.root(), &excluded_paths)?;
+            Ok(BoundStore {
+                access,
+                private_root,
+                excluded_paths,
+                binding,
+                root,
+            })
         })
         .await
-        .map_err(|_| SnapshotError::OperationFailed)??;
-        Ok(Self {
-            store: ChangeStore::new(inner),
-        })
+        .map_err(|_| SnapshotError::OperationFailed)?
     }
 
     #[must_use]
@@ -951,6 +1011,10 @@ mod tests {
     const NOTHING_WRITTEN: &str = "a refused revert must leave the workspace as it was";
     const LEFT_TO_WRITER: &str = "a revert must leave what another writer wrote while it ran";
     const KEPT: &str = "collection must keep what a record, an open record or a revert needs";
+    const CLEAN_SWEEP_SYNCS_NOTHING: &str =
+        "opening a store without temporaries must sync none of its directories";
+    /// Named as a crash leaves a temporary.
+    const STRAY_TEMPORARY: &str = ".left-by-a-crash.tmp";
 
     struct Fixture {
         workspace: TempDir,
@@ -2436,5 +2500,29 @@ mod tests {
 
         assert_eq!(refused, Some(SnapshotError::UnhealthyStorage));
         assert!(later.exists());
+    }
+
+    #[tokio::test]
+    async fn opening_syncs_only_the_directories_whose_temporaries_it_removed() {
+        let mut fixture = Fixture::new().await;
+        fixture.reopen().await;
+        assert!(swept(&fixture).is_empty(), "{CLEAN_SWEEP_SYNCS_NOTHING}");
+
+        let root = fixture.inner().store.root().to_path_buf();
+        let stray = [
+            root.join(RECORDS).join(STRAY_TEMPORARY),
+            root.join(STRAY_TEMPORARY),
+        ];
+        for path in &stray {
+            write_private(path, b"");
+        }
+        fixture.reopen().await;
+
+        assert_eq!(swept(&fixture), [root.join(RECORDS), root]);
+        assert!(stray.iter().all(|path| !path.exists()));
+    }
+
+    fn swept(fixture: &Fixture) -> Vec<PathBuf> {
+        fixture.hooks().swept.lock().unwrap().clone()
     }
 }

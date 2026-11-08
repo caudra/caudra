@@ -6,9 +6,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::journal::CallKind;
+use crate::host::CallKind;
 
-pub const WORKFLOW_LANGUAGE_VERSION: u32 = 1;
+/// 1 was Rhai; 2 is TypeScript on the JavaScript runtime.
+pub const WORKFLOW_LANGUAGE_VERSION: u32 = 2;
 pub const WORKFLOW_ABI_VERSION: u32 = 1;
 pub const DEFAULT_AGENT_BUDGET: u32 = 128;
 pub const MAX_AGENT_BUDGET: u32 = 256;

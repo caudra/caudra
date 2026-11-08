@@ -1,0 +1,32 @@
+=== before
+export function open(view) {
+[-  view.reset();
+  view.loadSettings();
+  view.focus();
+-]  view.show();
+}
+
+export function reopen(view) {
+  view.hide();
+[-  view.reset();
+  view.loadSettings();
+  view.focus();
+-]  view.show();
+}
+=== after
+{+function prepare(view) {
+  view.reset();
+  view.loadSettings();
+  view.focus();
+}
+
++}export function open(view) {
+{+  prepare(view);
++}  view.show();
+}
+
+export function reopen(view) {
+  view.hide();
+{+  prepare(view);
++}  view.show();
+}

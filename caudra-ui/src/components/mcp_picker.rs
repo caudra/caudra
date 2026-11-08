@@ -37,7 +37,7 @@ const REFUSED_HEADING: &str = "Refused: ";
 const SWITCH_ACCOUNT_PREFIX: &str = "Run 'caudra mcp auth ";
 const SWITCH_ACCOUNT_SUFFIX: &str = "' to sign in with another account.";
 const EXECUTOR_NATIVE_HINT: &str = "Executor asks the model to approve its runs. Add ?elicitation_mode=native to the URL so Caudra asks you.";
-const EXECUTOR_PASSTHROUGH_HINT: &str = "Executor's own tool takes code, so the model writes Python that sends code to it. Add ?mode=passthrough to the URL for its plain tools.";
+const EXECUTOR_PASSTHROUGH_HINT: &str = "Executor's own tool takes code, so the model writes JavaScript that sends code to it. Add ?mode=passthrough to the URL for its plain tools.";
 /// Worded as `/tools` and `/context` word the same states.
 const VIA_MCP: &str = "via code";
 const NAMESPACE_INFIX: &str = " as ";
@@ -904,20 +904,20 @@ mod tests {
         assert_eq!(picker.picker.error_text(), None);
     }
 
-    /// Without the code worker no server can be reached, so the banner says so first.
+    /// Without the code runner no server can be reached, so the banner says so first.
     #[test]
-    fn the_banner_leads_with_a_missing_code_worker() {
-        const NO_WORKER: &str = "MCP code mode needs the code worker";
+    fn the_banner_leads_with_an_unavailable_code_runner() {
+        const NO_RUNNER: &str = "MCP code mode needs the code runner";
         let broken = broken_config_errors();
         assert_eq!(banner(None, &no_errors()), None);
         assert_eq!(
-            banner(Some(NO_WORKER.to_owned()), &no_errors()).as_deref(),
-            Some(NO_WORKER)
+            banner(Some(NO_RUNNER.to_owned()), &no_errors()).as_deref(),
+            Some(NO_RUNNER)
         );
         assert_eq!(banner(None, &broken), Some(broken.to_string()));
-        let both = banner(Some(NO_WORKER.to_owned()), &broken).expect("banner");
+        let both = banner(Some(NO_RUNNER.to_owned()), &broken).expect("banner");
         assert!(
-            both.starts_with(NO_WORKER) && both.ends_with(&broken.to_string()),
+            both.starts_with(NO_RUNNER) && both.ends_with(&broken.to_string()),
             "{both}"
         );
     }
@@ -1029,8 +1029,8 @@ mod tests {
     const HYPHENATED_SERVER: &str = "git-hub";
     const UNDERSCORED_SERVER: &str = "git_hub";
     const SECOND_NAMESPACE: &str = "git_hub_2";
-    const RESERVED_SERVER: &str = "json";
-    const RESERVED_NAMESPACE: &str = "json_";
+    const RESERVED_SERVER: &str = "console";
+    const RESERVED_NAMESPACE: &str = "console_";
 
     fn tools_part(namespace: Option<&str>) -> String {
         let infix = namespace.map_or_else(String::new, |namespace| {

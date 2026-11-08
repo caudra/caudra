@@ -1,0 +1,216 @@
+//! Tool cards on the wire.
+//!
+//! A [`ToolOutput`] rides in its stored form except where that form drops
+//! what a live card draws: an answered form's questions, a batch child's
+//! refusal and accounting, an MCP answer's helper. Those variants, and the
+//! `code` run whose calls nest whole cards, are mirrored.
+
+use caudra_providers::DocumentSource;
+use caudra_storage::tool_ledger::ToolOutcome;
+use caudra_storage::tool_outputs::ToolOutputRef;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::payload::WireBufferSnapshot;
+use super::project::Project;
+use crate::code::output::{
+    CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent, HostedResult,
+};
+use crate::mcp::output::{McpHelper, McpInteraction, McpOutput};
+use crate::tools::{ToolEffect, ToolFailure};
+use crate::types::{
+    Answer, AnswerSheet, Answerer, BatchProgressEvent, BatchToolEntry, BatchToolStatus,
+    QuestionOption, ToolAccounting, ToolDoneEvent, ToolInput, ToolOutput, ToolOutputLimits,
+    ToolStartEvent,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WireToolOutput {
+    /// Every variant whose stored form loses nothing.
+    Card(ToolOutput),
+    Answers(WireAnswerSheet),
+    Batch {
+        entries: Vec<WireBatchToolEntry>,
+        text: String,
+    },
+    Mcp(WireMcpOutput),
+    Code(Box<WireCodeOutput>),
+}
+
+impl Project for ToolOutput {
+    type Wire = WireToolOutput;
+
+    fn project(&self) -> WireToolOutput {
+        match self {
+            Self::Answers(sheet) => WireToolOutput::Answers(sheet.project()),
+            Self::Batch { entries, text } => WireToolOutput::Batch {
+                entries: entries.project(),
+                text: text.clone(),
+            },
+            Self::Mcp(output) => WireToolOutput::Mcp(output.project()),
+            Self::Code(output) => WireToolOutput::Code(Box::new(output.project())),
+            Self::Plain(_)
+            | Self::Markdown(_)
+            | Self::ReadCode { .. }
+            | Self::ReadDir(_)
+            | Self::Diff { .. }
+            | Self::TodoList(_)
+            | Self::WriteCode { .. }
+            | Self::Patch { .. }
+            | Self::GrepResult { .. }
+            | Self::Index(_)
+            | Self::Memory(_)
+            | Self::Skill(_)
+            | Self::SourceCodeGraph { .. }
+            | Self::Shell(_)
+            | Self::Environment { .. }
+            | Self::Instructions { .. }
+            | Self::Image { .. }
+            | Self::SavedImage { .. }
+            | Self::HtmlRender { .. }
+            | Self::WorkflowRun(_)
+            | Self::Tasks(_)
+            | Self::Peers(_) => WireToolOutput::Card(self.clone()),
+        }
+    }
+}
+
+wire_struct!(
+    /// An answer with the form it was picked against, which its stored form
+    /// leaves to the tool call's input.
+    WireAnswer from Answer {
+        header: String,
+        labels: Vec<String>,
+        question: String,
+        options: Vec<QuestionOption>,
+        by: Answerer,
+    }
+);
+
+wire_struct!(WireAnswerSheet from AnswerSheet {
+    answers: Vec<WireAnswer>,
+    note: String,
+});
+
+/// An MCP answer and the helper its stored form drops.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireMcpOutput {
+    pub output: McpOutput,
+    pub helper: Option<McpHelper>,
+}
+
+impl Project for McpOutput {
+    type Wire = WireMcpOutput;
+
+    fn project(&self) -> WireMcpOutput {
+        WireMcpOutput {
+            output: self.clone(),
+            helper: self.helper,
+        }
+    }
+}
+
+wire_struct!(WireToolAccounting from ToolAccounting {
+    duration_ms: u64,
+    source: Option<String>,
+    outcome: Option<ToolOutcome>,
+    model_tokens: u32,
+});
+
+wire_struct!(WireToolOutputLimits from ToolOutputLimits {
+    max_lines: usize,
+    max_bytes: usize,
+});
+
+wire_struct!(WireBatchToolEntry from BatchToolEntry {
+    tool: String,
+    effect: ToolEffect,
+    summary: String,
+    status: BatchToolStatus,
+    input: Option<ToolInput>,
+    raw_input: Option<Value>,
+    output: Option<WireToolOutput>,
+    annotation: Option<String>,
+    model_suffix: Option<String>,
+    refused: bool,
+    accounting: WireToolAccounting,
+});
+
+wire_struct!(WireBatchProgress from BatchProgressEvent {
+    id: String,
+    index: usize,
+    entry: WireBatchToolEntry,
+});
+
+wire_struct!(WireHostedResult from HostedResult {
+    tool: String,
+    source: Option<String>,
+    effect: ToolEffect,
+    input: Option<ToolInput>,
+    output: Option<WireToolOutput>,
+    annotation: Option<String>,
+});
+
+wire_struct!(WireCodeCall from CodeCall {
+    server: String,
+    tool: String,
+    called_as: String,
+    title: Option<String>,
+    input: Value,
+    status: CodeCallStatus,
+    output: Option<WireMcpOutput>,
+    error: Option<String>,
+    failure: Option<ToolFailure>,
+    duration_ms: u64,
+    interactions: Vec<McpInteraction>,
+    helper: Option<McpHelper>,
+    hosted: Option<Box<WireHostedResult>>,
+});
+
+wire_struct!(WireCodeOutput from CodeOutput {
+    code: String,
+    calls: Vec<WireCodeCall>,
+    stdout: String,
+    result: Option<String>,
+    outcome: CodeOutcome,
+    state_note: Option<String>,
+    printed_repeats: Vec<usize>,
+    result_repeats: Option<usize>,
+    duration_ms: Option<u64>,
+});
+
+wire_struct!(WireCodeProgress from CodeProgressEvent {
+    id: String,
+    index: usize,
+    call: WireCodeCall,
+});
+
+wire_struct!(WireToolStart from ToolStartEvent {
+    id: String,
+    tool: String,
+    effect: ToolEffect,
+    summary: String,
+    render_header: Option<WireBufferSnapshot>,
+    annotation: Option<String>,
+    input: Option<ToolInput>,
+    raw_input: Option<Value>,
+    output: Option<WireToolOutput>,
+});
+
+wire_struct!(WireToolDone from ToolDoneEvent {
+    id: String,
+    tool: String,
+    output: WireToolOutput,
+    is_error: bool,
+    annotation: Option<String>,
+    written_path: Option<String>,
+    written_paths: Vec<String>,
+    remote_written_paths: bool,
+    output_ref: Option<ToolOutputRef>,
+    output_limits: Option<WireToolOutputLimits>,
+    model_suffix: Option<String>,
+    model_output: Option<String>,
+    model_output_from_ref: bool,
+    documents: Vec<DocumentSource>,
+    accounting: WireToolAccounting,
+});

@@ -4,7 +4,7 @@
 //! the card and row a spent account raises so the user can move elsewhere.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_agent::automation::clock::{Clock, SystemClock};
 use caudra_config::providers::{ProvidersConfig, resolve_display_name};
@@ -13,10 +13,11 @@ use caudra_providers::accounts::{
     Reroute, RerouteReason, RoutedAccount, SelectionMode, SwitchReason, WindowKind,
     account_providers, fetch_account_usage, forget_account, move_account, pool_status,
     rename_account, select_account, set_process_selection, set_provider_order, set_strategy,
+    set_thresholds,
 };
 use caudra_providers::{AgentError, Billing, Timeouts};
 use caudra_storage::account_switches::StoredAccountSwitch;
-use caudra_storage::accounts::AccountSelection;
+use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::sessions::SessionDatabase;
 use crossterm::event::{KeyEvent, MouseEvent};
 use tracing::warn;
@@ -36,6 +37,8 @@ const NO_SUBSCRIPTION: &str = "No signed-in subscription to ask for its quota.";
 const MIN_POOL_FOR_CHIP: usize = 2;
 /// A reading this fresh is kept when `/accounts` opens, so opening it again
 /// and again stays clear of a provider's usage limit. Ctrl+R asks anyway.
+/// How often the footer's account quota is asked for again while the session runs.
+const FOOTER_QUOTA_REFRESH: Duration = Duration::from_secs(5 * 60);
 const OPEN_REFRESH_AGE: Duration = Duration::from_secs(60);
 
 impl App {
@@ -119,7 +122,9 @@ impl App {
             }
             AccountsAction::Rename { from, to } => {
                 keep = Some(to.to_string());
-                rename_account(&self.storage, &provider, &from, &to)
+                rename_account(&self.storage, &provider, &from, &to).map(|()| {
+                    follow_rename(self.routed_account.as_mut(), &provider, &from, &to);
+                })
             }
             AccountsAction::Remove(name) => {
                 forget_account(&self.storage, &provider, &name).map(drop)
@@ -129,6 +134,10 @@ impl App {
                 move_account(&provider, &name, offset).map(drop)
             }
             AccountsAction::Strategy(strategy) => set_strategy(&provider, strategy),
+            AccountsAction::Thresholds {
+                switch_below,
+                prefer_below,
+            } => set_thresholds(&provider, switch_below, prefer_below),
             AccountsAction::ProviderOrder(order) => set_provider_order(&order),
             AccountsAction::Browse => Ok(()),
         };
@@ -177,10 +186,35 @@ impl App {
             return Dirty::NO;
         };
         if !self.accounts_modal.is_open() {
-            return Dirty::NO;
+            self.reload_usage_accounts();
+            return Dirty::YES;
         }
+        self.reload_usage_accounts();
         self.reload_accounts((!failures.is_empty()).then(|| failures.join("; ")));
         Dirty::YES
+    }
+
+    /// Asks the routed subscription for its quota once per
+    /// [`FOOTER_QUOTA_REFRESH`], so the footer follows it between requests.
+    pub(super) fn poll_footer_quota(&mut self) -> Dirty {
+        let Some(routed) = self.routed_account.as_ref() else {
+            return Dirty::NO;
+        };
+        if self
+            .last_footer_quota
+            .is_some_and(|last| last.elapsed() < FOOTER_QUOTA_REFRESH)
+        {
+            return Dirty::NO;
+        }
+        let subscription = self.usage_accounts.iter().any(|account| {
+            account.name == routed.name && account.kind == AccountKind::Subscription
+        });
+        if subscription {
+            let target = (routed.provider.clone(), routed.name.clone());
+            self.last_footer_quota = Some(Instant::now());
+            self.fetch_quotas(vec![target]);
+        }
+        Dirty::NO
     }
 
     fn reload_accounts(&mut self, error: Option<String>) {
@@ -238,6 +272,22 @@ impl App {
         self.usage_accounts = pool_status(&model.provider, Some(&model.id))
             .map(|pool| current_first(pool, current))
             .unwrap_or_default();
+        self.sync_routed_quota();
+    }
+
+    fn sync_routed_quota(&mut self) {
+        let Some(routed) = self.routed_account.as_mut() else {
+            return;
+        };
+        if let Some(account) = self
+            .usage_accounts
+            .iter()
+            .find(|account| account.name == routed.name)
+        {
+            routed.left_percent = account.left_percent;
+            routed.tightest_window = account.tightest_window.clone();
+            routed.tier = account.tier;
+        }
     }
 
     /// Cuts the wait of the request a spent account holds up, as the status
@@ -399,8 +449,23 @@ pub(super) fn account_chip<'a>(
             name: &account.name,
             auto: account.mode == SelectionMode::Auto,
             left_percent: account.left_percent,
+            window: account.tightest_window.as_ref(),
             tier: account.tier,
         })
+}
+
+/// The chip names a renamed account by its new name before the next request.
+fn follow_rename(
+    routed: Option<&mut RoutedAccount>,
+    provider: &str,
+    from: &AccountName,
+    to: &AccountName,
+) {
+    if let Some(account) =
+        routed.filter(|account| account.provider == provider && account.name == from.as_str())
+    {
+        account.name = to.to_string();
+    }
 }
 
 /// Whether the quota reading, if any, is older than [`OPEN_REFRESH_AGE`].
@@ -584,6 +649,7 @@ mod tests {
     const MINUTE_MS: u64 = 60_000;
     const PROVIDER: &str = "anthropic";
     const DISPLAY: &str = "Anthropic";
+    const OPENAI: &str = "openai";
     const OPENAI_DISPLAY: &str = "OpenAI";
     const PERSONAL: &str = "personal";
     const WORK: &str = "work";
@@ -715,6 +781,28 @@ mod tests {
         assert_eq!(exhausted_row(DISPLAY, &exhaustion, NOW_MS), expected);
     }
 
+    #[test_case(PROVIDER, PERSONAL, WORK ; "the_routed_account_takes_its_new_name")]
+    #[test_case(OPENAI, PERSONAL, PERSONAL ; "another_providers_account_is_left_alone")]
+    #[test_case(PROVIDER, API, API ; "another_account_is_left_alone")]
+    fn a_rename_moves_the_chip(provider: &str, routed_name: &str, expected: &str) {
+        let mut routed = RoutedAccount {
+            provider: PROVIDER.into(),
+            name: routed_name.into(),
+            billing: Billing::Subscription,
+            mode: SelectionMode::Auto,
+            left_percent: None,
+            tightest_window: None,
+            tier: AccountTier::Healthy,
+            pool_size: 2,
+        };
+        let from = AccountName::new(PERSONAL).unwrap();
+        let to = AccountName::new(WORK).unwrap();
+
+        follow_rename(Some(&mut routed), provider, &from, &to);
+
+        assert_eq!(routed.name, expected);
+    }
+
     fn status(name: &str, kind: AccountKind, observed_at: u64) -> AccountStatus {
         AccountStatus {
             name: name.into(),
@@ -730,6 +818,7 @@ mod tests {
             blocked_until: None,
             tier: AccountTier::Healthy,
             left_percent: None,
+            tightest_window: None,
         }
     }
 

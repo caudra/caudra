@@ -6,6 +6,9 @@ use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use workcell_mcp_files::{FileToolGroup, catalog};
 
+const FIRST_LINE_OF_TWO: &str =
+    "1: visible\n[truncated: showing lines up to 1 of 2; continue with offset=2]";
+
 fn expected_tools(fixture: &str) -> Value {
     let fixture: Value = serde_json::from_str(fixture).expect("filesystem catalog fixture");
     #[cfg(feature = "index")]
@@ -120,7 +123,7 @@ async fn dispatch_routes_known_names_and_separates_rendering_from_record() {
     };
     // The content block is the model-facing rendering and the structured
     // content is the canonical record, so neither restates the other.
-    assert_eq!(content.text, "1: visible");
+    assert_eq!(content.text, FIRST_LINE_OF_TWO);
     assert_eq!(structured["text"], json!("visible"));
     assert_eq!(structured["lineStart"], json!(1));
     assert_eq!(structured.get("numberedText"), None);

@@ -6,6 +6,9 @@
 //! and the status line can say *which* file is being edited before the model
 //! has finished saying it.
 
+use std::path::Path;
+
+use crate::code::CODE_LANGUAGE;
 use crate::tools::{CODE_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, SHELL_TOOL_NAME, relative_path};
 
 /// Wide enough for a path or a short command, short enough that a header row
@@ -77,7 +80,7 @@ const SCRIPT_TOOLS: &[ScriptTool] = &[
     },
     ScriptTool {
         tool: CODE_TOOL_NAME,
-        language: "python",
+        language: CODE_LANGUAGE,
         key: "code",
         names_row: true,
     },
@@ -210,8 +213,9 @@ pub(crate) fn size_label(lines: usize) -> Option<String> {
 ///
 /// A member the object never declares is not a member still being written, so
 /// the closing brace is what lets a call that omits one of its headline
-/// arguments settle rather than be rescanned to the cap.
-pub(crate) fn preview_for(tool: &str, json: &str) -> Option<Preview> {
+/// arguments settle rather than be rescanned to the cap. A path is named from
+/// `root`, the session's directory, and as written when there is none.
+pub(crate) fn preview_for(tool: &str, json: &str, root: Option<&Path>) -> Option<Preview> {
     // An unknown tool is previewed by the first argument that is not a
     // payload: one slot, filled by predicate rather than by name.
     let keys: &[&str] = match rule(tool) {
@@ -234,9 +238,9 @@ pub(crate) fn preview_for(tool: &str, json: &str) -> Option<Preview> {
         // Shortened even while it is still being typed: `strip_prefix` matches
         // whole components, so a half-written path either shortens correctly or
         // stays as it came.
-        match PATH_KEYS.iter().any(|path| same_key(path, &slot.key)) {
-            true => text.push_str(&relative_path(&slot.value)),
-            false => text.push_str(&slot.value),
+        match root.filter(|_| PATH_KEYS.iter().any(|path| same_key(path, &slot.key))) {
+            Some(root) => text.push_str(&relative_path(&slot.value, root)),
+            None => text.push_str(&slot.value),
         }
         every &= slot.complete;
     }
@@ -530,8 +534,11 @@ impl<'a> Scanner<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{PREVIEW_SCAN_CAP, Preview, preview_for, size_label};
-    use crate::tools::CODE_TOOL_NAME;
+    use crate::code::CODE_LANGUAGE;
+    use crate::tools::{CODE_TOOL_NAME, TEST_ROOT};
     use test_case::test_case;
 
     const EDIT: &str = "file_edit";
@@ -539,13 +546,15 @@ mod tests {
     const MEMORY: &str = "memory";
 
     fn text_of(tool: &str, json: &str) -> Option<String> {
-        preview_for(tool, json).map(|p| p.text)
+        preview_for(tool, json, Some(Path::new(TEST_ROOT))).map(|p| p.text)
     }
 
     #[test_case(EDIT, r#"{"filePath": "src/app.rs""#, Some("src/app.rs") ; "truncated_before_closing_brace")]
     #[test_case(EDIT, r#"{"filePath": "src/ap"#, Some("src/ap") ; "truncated_mid_value")]
     #[test_case(EDIT, r#"{"filePa"#, None ; "truncated_mid_key")]
     #[test_case(EDIT, r#"{"filePath": ""#, None ; "value_not_started")]
+    #[test_case(EDIT, r#"{"filePath": "/project/src/a.rs""#, Some("src/a.rs") ; "path_under_the_session_root")]
+    #[test_case(EDIT, r#"{"filePath": "/elsewhere/a.rs""#, Some("/elsewhere/a.rs") ; "path_outside_the_session_root")]
     #[test_case(EDIT, r#"{"file_path": "a.rs""#, Some("a.rs") ; "snake_case_key")]
     #[test_case(EDIT, r#"{"FILEPATH": "a.rs""#, Some("a.rs") ; "upper_case_key")]
     #[test_case(EDIT, "{", None ; "object_only")]
@@ -555,7 +564,7 @@ mod tests {
     #[test_case(SHELL, r#"{"command": "a\nb""#, Some("a b") ; "escape_collapses_to_space")]
     #[test_case(SHELL, r#"{"command": "a\"#, Some("a") ; "truncated_mid_escape")]
     #[test_case(SHELL, r#"{"command": "sp   aced""#, Some("sp aced") ; "whitespace_collapsed")]
-    #[test_case(CODE_TOOL_NAME, r#"{"code": "print(1)""#, None ; "blob_tool_suppressed")]
+    #[test_case(CODE_TOOL_NAME, r#"{"code": "return 1""#, None ; "blob_tool_suppressed")]
     #[test_case("batch", r#"{"tool_calls": []}"#, None ; "aggregate_tool_suppressed")]
     #[test_case("mcp_File_read", r#"{"filePath": "a.rs""#, Some("a.rs") ; "mcp_qualified_name")]
     #[test_case("some_plugin_tool", r#"{"target": "thing""#, Some("thing") ; "unknown_tool_fallback")]
@@ -582,7 +591,12 @@ mod tests {
     #[test_case(r#"{"command": "write", "path": "a.md""#, true ; "both_arrived_whole")]
     #[test_case(r#"{"command": "write", "path": "a.m"#, false ; "second_still_arriving")]
     fn a_composite_preview_settles_when_it_cannot_grow(json: &str, expected: bool) {
-        assert_eq!(preview_for(MEMORY, json).unwrap().complete, expected);
+        assert_eq!(
+            preview_for(MEMORY, json, Some(Path::new(TEST_ROOT)))
+                .unwrap()
+                .complete,
+            expected
+        );
     }
 
     #[test]
@@ -605,16 +619,15 @@ mod tests {
 
     #[test]
     fn an_absolute_path_shortens_before_it_is_finished() {
-        let cwd = std::env::current_dir().unwrap();
-        let json = format!(r#"{{"filePath": "{}/src/ap"#, cwd.display());
+        let json = format!(r#"{{"filePath": "{TEST_ROOT}/src/ap"#);
         assert_eq!(text_of(EDIT, &json).as_deref(), Some("src/ap"));
     }
 
     #[test]
     fn completeness_tracks_the_closing_quote() {
-        let growing = preview_for(SHELL, r#"{"command": "ec"#).unwrap();
+        let growing = preview_for(SHELL, r#"{"command": "ec"#, None).unwrap();
         assert!(!growing.complete);
-        let done = preview_for(SHELL, r#"{"command": "echo""#).unwrap();
+        let done = preview_for(SHELL, r#"{"command": "echo""#, None).unwrap();
         assert!(done.complete);
     }
 
@@ -657,7 +670,7 @@ mod tests {
     #[test]
     fn an_overlong_value_is_cut_with_an_ellipsis() {
         let json = format!(r#"{{"command": "{}""#, "a".repeat(500));
-        let Preview { text, .. } = preview_for(SHELL, &json).unwrap();
+        let Preview { text, .. } = preview_for(SHELL, &json, None).unwrap();
         assert!(text.ends_with('…'), "{text}");
         assert_eq!(text.chars().count(), super::PREVIEW_MAX_CHARS + 1);
     }
@@ -667,7 +680,7 @@ mod tests {
         because the call is named by the file it writes";
 
     #[test_case(SHELL, Some(("bash", "command", true)) ; "a_command_names_its_own_row")]
-    #[test_case(CODE_TOOL_NAME, Some(("python", "code", true)) ; "a_script_names_its_own_row")]
+    #[test_case(CODE_TOOL_NAME, Some((CODE_LANGUAGE, "code", true)) ; "a_script_names_its_own_row")]
     #[test_case(IMAGE, Some(("markdown", "prompt", false)) ; "a_prompt_names_no_row")]
     #[test_case(EDIT, None ; "a_tool_called_with_arguments_has_no_script")]
     fn a_tools_script_argument(tool: &str, expected: Option<(&str, &str, bool)>) {
@@ -691,8 +704,7 @@ mod tests {
     /// moment the call is dispatched.
     #[test]
     fn a_generations_path_shortens_before_it_is_finished() {
-        let cwd = std::env::current_dir().unwrap();
-        let json = format!(r#"{{"out": "{}/assets/he"#, cwd.display());
+        let json = format!(r#"{{"out": "{TEST_ROOT}/assets/he"#);
         assert_eq!(text_of(IMAGE, &json).as_deref(), Some("assets/he"));
     }
 }

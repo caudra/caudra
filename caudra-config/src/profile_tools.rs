@@ -10,7 +10,7 @@ use crate::{
 };
 
 pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
-    (ToolPolicyGroup::Web, &["websearch", "webfetch"]),
+    (ToolPolicyGroup::Web, &["websearch", "webfetch", "browser"]),
     (
         ToolPolicyGroup::Files,
         &[
@@ -39,7 +39,10 @@ pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
         ToolPolicyGroup::Support,
         &["batch", "question", "request_secret", "todo_write", "plan"],
     ),
-    (ToolPolicyGroup::Images, &["view_image", "image_generate"]),
+    (
+        ToolPolicyGroup::Images,
+        &["view_image", "image_generate", "html_render"],
+    ),
     (
         ToolPolicyGroup::Messaging,
         &[

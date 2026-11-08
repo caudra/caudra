@@ -1,0 +1,663 @@
+use futures::{
+    Future, FutureExt, StreamExt,
+    channel::{mpsc, oneshot},
+    future::{BoxFuture, Either, Shared, poll_fn, select},
+    io::AsyncReadExt,
+    stream::FuturesUnordered,
+    task::AtomicWaker,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex, atomic::AtomicUsize},
+    task::{Context, Poll},
+};
+use yamux::{Config, Connection, Mode};
+
+use crate::{
+    CloseCode, LinkError, MAX_HANDSHAKE, MAX_PLAINTEXT, PIPE_CAPACITY, PublicIdentity, Result,
+    Session, WIRE_VERSION,
+    channel::{Channel, Closures, TrackedStream},
+    clock::{Clock, Liveness, SystemClock},
+    control::{
+        Control, Counter, Hello, HelloAck, MAX_CONTROL_MESSAGE, Message, read_bytes, read_json,
+        write_bytes, write_json,
+    },
+    handshake::{Permit, deadline},
+    secure::SecureIo,
+};
+
+pub const MAX_STREAMS: usize = 64;
+pub const MAX_DATA_STREAMS: usize = MAX_STREAMS - 1;
+const CONTROL_WIRE_ID: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    Control,
+    Acp,
+    Http,
+    Native,
+}
+
+impl ChannelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Acp => "acp",
+            Self::Http => "http",
+            Self::Native => "native",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenHeader {
+    pub v: u16,
+    pub kind: String,
+    pub request_id: String,
+    pub controller: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_version: Option<u32>,
+}
+
+impl OpenHeader {
+    pub fn new(kind: ChannelKind, request_id: String, controller: String) -> Self {
+        Self {
+            v: WIRE_VERSION,
+            kind: kind.as_str().into(),
+            request_id,
+            controller,
+            session: None,
+            native_version: None,
+        }
+    }
+
+    fn validate(&self, negotiated: &HelloAck) -> Result<()> {
+        if self.v != WIRE_VERSION {
+            return Err(LinkError::Closed(CloseCode::VersionMismatch));
+        }
+        if self.request_id.is_empty() || self.controller.is_empty() {
+            return Err(LinkError::Closed(CloseCode::PolicyDenied));
+        }
+        match self.kind.as_str() {
+            "acp" | "http" => Ok(()),
+            "native"
+                if self.native_version.is_some()
+                    && self.native_version == negotiated.native_version =>
+            {
+                Ok(())
+            }
+            "native" => Err(LinkError::Closed(CloseCode::VersionMismatch)),
+            _ => Err(LinkError::Protocol("unknown channel kind")),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OpenResponse {
+    Opened { request_id: String },
+    Refused { request_id: String, code: CloseCode },
+}
+
+pub type ChannelPolicy = Arc<dyn Fn(&OpenHeader) -> Result<()> + Send + Sync>;
+
+pub struct LinkOptions {
+    pub hello: Hello,
+    pub link_epoch: Counter,
+    pub authorize: ChannelPolicy,
+}
+
+#[derive(Debug, Clone)]
+pub struct Negotiated {
+    pub peer: Hello,
+    pub selected: HelloAck,
+}
+
+type Ready = Shared<BoxFuture<'static, std::result::Result<Negotiated, CloseCode>>>;
+type DriverFuture = BoxFuture<'static, Result<()>>;
+
+#[derive(Clone)]
+pub struct Link {
+    requests: Arc<Mutex<mpsc::Sender<Request>>>,
+    incoming: Arc<futures::lock::Mutex<mpsc::Receiver<(OpenHeader, Responder)>>>,
+    ready: Ready,
+    control: Control,
+    streams: Arc<AtomicUsize>,
+    closed: Arc<Termination>,
+    closures: Arc<Closures>,
+    liveness: Arc<Liveness>,
+}
+
+pub struct Driver {
+    future: DriverFuture,
+}
+
+impl Future for Driver {
+    type Output = Result<()>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.future.as_mut().poll(cx)
+    }
+}
+
+struct Request(oneshot::Sender<TrackedStream>);
+enum Decision {
+    Accept(oneshot::Sender<Result<Channel>>),
+    Refuse(CloseCode),
+}
+
+pub struct Responder {
+    decision: oneshot::Sender<Decision>,
+}
+
+impl Responder {
+    pub async fn accept(self) -> Result<Channel> {
+        let (send, receive) = oneshot::channel();
+        self.decision
+            .send(Decision::Accept(send))
+            .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
+        receive
+            .await
+            .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?
+    }
+
+    pub fn refuse(self, code: CloseCode) -> Result<()> {
+        self.decision
+            .send(Decision::Refuse(code))
+            .map_err(|_| LinkError::Closed(CloseCode::LinkLost))
+    }
+}
+
+impl Link {
+    pub fn start(session: Session, options: LinkOptions) -> Result<(Self, Driver)> {
+        Self::start_with_clock(session, options, Box::new(SystemClock))
+    }
+
+    pub(crate) fn start_with_clock(
+        mut session: Session,
+        options: LinkOptions,
+        clock: Box<dyn Clock>,
+    ) -> Result<(Self, Driver)> {
+        options.hello.verify_identity(&session.local)?;
+        let liveness = Arc::new(Liveness::new(clock));
+        session.records.liveness = liveness.clone();
+        let mut config = Config::default();
+        config
+            .set_max_num_streams(MAX_STREAMS)
+            .set_max_connection_receive_window(Some(MAX_STREAMS * PIPE_CAPACITY))
+            .set_split_send_size(MAX_PLAINTEXT);
+        let mode = if session.node {
+            Mode::Client
+        } else {
+            Mode::Server
+        };
+        let connection = Connection::new(SecureIo::new(session.records), config, mode);
+        let (requests, receiver) = mpsc::channel(MAX_STREAMS);
+        let (incoming, channels) = mpsc::channel(MAX_DATA_STREAMS);
+        let (ready_send, ready_receive) = oneshot::channel();
+        let ready = ready_receive
+            .map(|result| result.unwrap_or(Err(CloseCode::LinkLost)))
+            .boxed()
+            .shared();
+        let link = Self {
+            requests: Arc::new(Mutex::new(requests)),
+            incoming: Arc::new(futures::lock::Mutex::new(channels)),
+            ready,
+            control: Control::new(),
+            streams: Arc::default(),
+            closed: Arc::default(),
+            closures: Arc::default(),
+            liveness: liveness.clone(),
+        };
+        let (control_send, control_receive) = oneshot::channel();
+        let guard = DriverGuard {
+            control: link.control.clone(),
+            closed: link.closed.clone(),
+            _permit: session.permit,
+        };
+        let driver_link = link.clone();
+        let future = async move {
+            let mut guard = guard;
+            let mux = drive_mux(
+                connection,
+                receiver,
+                incoming,
+                control_send,
+                &driver_link,
+                &options,
+            );
+            let control = async {
+                let result = deadline(negotiate(
+                    &driver_link,
+                    control_receive,
+                    session.node,
+                    &session.peer,
+                    &options,
+                ))
+                .await;
+                let (stream, negotiated) = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = ready_send.send(Err(error.close_code()));
+                        return Err(error);
+                    }
+                };
+                let _ = ready_send.send(Ok(negotiated));
+                drive_control(
+                    stream,
+                    &driver_link.control,
+                    &liveness,
+                    &driver_link.closures,
+                )
+                .await
+            };
+            let io = select(Box::pin(mux), Box::pin(control));
+            let result = match select(Box::pin(io), Box::pin(driver_link.closed.wait())).await {
+                Either::Left((Either::Left((result, _)) | Either::Right((result, _)), _))
+                | Either::Right((result, _)) => result,
+            };
+            guard.close(
+                result
+                    .as_ref()
+                    .err()
+                    .map_or(CloseCode::Normal, LinkError::close_code),
+            );
+            result
+        }
+        .boxed();
+        Ok((link, Driver { future }))
+    }
+
+    pub async fn ready(&self) -> Result<Negotiated> {
+        self.ready.clone().await.map_err(LinkError::Closed)
+    }
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    fn request(&self, request: Request) -> Result<()> {
+        self.requests
+            .lock()
+            .map_err(|_| LinkError::Closed(CloseCode::ProtocolError))?
+            .try_send(request)
+            .map_err(|error| {
+                LinkError::Closed(if error.is_full() {
+                    CloseCode::SlowConsumer
+                } else {
+                    CloseCode::LinkLost
+                })
+            })
+    }
+
+    pub(crate) async fn raw_stream(&self) -> Result<TrackedStream> {
+        let (send, receive) = oneshot::channel();
+        self.request(Request(send))?;
+        receive
+            .await
+            .map_err(|_| LinkError::Closed(CloseCode::LinkLost))
+    }
+
+    pub async fn open(&self, header: OpenHeader) -> Result<Channel> {
+        let negotiated = self.ready().await?;
+        header.validate(&negotiated.selected)?;
+        let permit = Permit::acquire(&self.streams, MAX_DATA_STREAMS)?;
+        deadline(async {
+            let mut stream = self.raw_stream().await?;
+            write_json(&mut stream, &header, MAX_HANDSHAKE).await?;
+            match read_json(&mut stream, MAX_HANDSHAKE).await? {
+                OpenResponse::Opened { request_id } if request_id == header.request_id => {
+                    Ok(Channel::new(
+                        stream,
+                        permit,
+                        self.control.clone(),
+                        self.closed.clone(),
+                        self.liveness.clone(),
+                    ))
+                }
+                OpenResponse::Refused { request_id, code } if request_id == header.request_id => {
+                    Err(LinkError::Closed(code))
+                }
+                _ => Err(LinkError::Protocol(
+                    "channel response has the wrong request ID",
+                )),
+            }
+        })
+        .await
+    }
+
+    pub async fn accept(&self) -> Result<(OpenHeader, Responder)> {
+        self.ready().await?;
+        self.incoming
+            .lock()
+            .await
+            .next()
+            .await
+            .ok_or(LinkError::Closed(CloseCode::LinkLost))
+    }
+
+    pub fn close(&self, code: CloseCode) {
+        self.closed.close(code.clone());
+        self.control.close(code);
+    }
+}
+
+struct DriverGuard {
+    control: Control,
+    closed: Arc<Termination>,
+    _permit: Option<Permit>,
+}
+
+impl DriverGuard {
+    fn close(&mut self, code: CloseCode) {
+        self.closed.close(code.clone());
+        self.control.close(code);
+    }
+}
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        let code = self
+            .closed
+            .code
+            .lock()
+            .ok()
+            .and_then(|closed| closed.clone())
+            .unwrap_or(CloseCode::LinkLost);
+        self.control.close(code.clone());
+        self.closed.close(code);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Termination {
+    code: Mutex<Option<CloseCode>>,
+    waker: AtomicWaker,
+}
+
+impl Termination {
+    pub(crate) fn check_open(&self) -> io::Result<()> {
+        if let Some(code) = &*self
+            .code
+            .lock()
+            .map_err(|_| io::Error::other("link state lock failed"))?
+        {
+            return Err(io::Error::other(LinkError::Closed(code.clone())));
+        }
+        Ok(())
+    }
+
+    fn close(&self, code: CloseCode) {
+        if let Ok(mut closed) = self.code.lock() {
+            closed.get_or_insert(code);
+        }
+        self.waker.wake();
+    }
+
+    async fn wait(&self) -> Result<()> {
+        poll_fn(|cx| {
+            self.waker.register(cx.waker());
+            match self.code.lock() {
+                Ok(code) => match &*code {
+                    Some(code) => Poll::Ready(Err(LinkError::Closed(code.clone()))),
+                    None => Poll::Pending,
+                },
+                Err(_) => Poll::Ready(Err(LinkError::Closed(CloseCode::ProtocolError))),
+            }
+        })
+        .await
+    }
+}
+
+async fn drive_mux(
+    mut connection: Connection<SecureIo>,
+    mut requests: mpsc::Receiver<Request>,
+    incoming: mpsc::Sender<(OpenHeader, Responder)>,
+    control_send: oneshot::Sender<TrackedStream>,
+    link: &Link,
+    options: &LinkOptions,
+) -> Result<()> {
+    let mut pending = None;
+    let mut control_send = Some(control_send);
+    let mut tasks: FuturesUnordered<BoxFuture<'_, Result<()>>> = FuturesUnordered::new();
+    poll_fn(|cx| {
+        if pending.is_none()
+            && let Poll::Ready(Some(Request(request))) = requests.poll_next_unpin(cx)
+        {
+            pending = Some(request);
+        }
+        if pending.is_some()
+            && let Poll::Ready(result) = connection.poll_new_outbound(cx)
+        {
+            let stream = result.map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
+            let stream = link.closures.track(stream)?;
+            if let Some(request) = pending.take() {
+                let _ = request.send(stream);
+            }
+            cx.waker().wake_by_ref();
+        }
+        match connection.poll_next_inbound(cx) {
+            Poll::Ready(Some(Ok(stream))) => {
+                let stream = link.closures.track(stream)?;
+                if stream.id() == CONTROL_WIRE_ID {
+                    let sender = control_send
+                        .take()
+                        .ok_or(LinkError::Protocol("duplicate control channel"))?;
+                    sender
+                        .send(stream)
+                        .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
+                } else {
+                    let permit = Permit::acquire(&link.streams, MAX_DATA_STREAMS)?;
+                    let sender = incoming.clone();
+                    tasks.push(receive_channel(stream, permit, link, options, sender).boxed());
+                }
+                cx.waker().wake_by_ref();
+            }
+            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+                return Poll::Ready(Err(LinkError::Closed(CloseCode::LinkLost)));
+            }
+            Poll::Pending => {}
+        }
+        while let Poll::Ready(Some(result)) = tasks.poll_next_unpin(cx) {
+            result?;
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn receive_channel(
+    mut stream: TrackedStream,
+    permit: Permit,
+    link: &Link,
+    options: &LinkOptions,
+    mut incoming: mpsc::Sender<(OpenHeader, Responder)>,
+) -> Result<()> {
+    let channel = stream.id().to_string();
+    let result = deadline(async {
+        let negotiated = link.ready().await?;
+        let header: OpenHeader = read_json(&mut stream, MAX_HANDSHAKE).await?;
+        let request_id = header.request_id.clone();
+        let decision = match header
+            .validate(&negotiated.selected)
+            .and_then(|()| (options.authorize)(&header))
+        {
+            Ok(()) => {
+                let (send, receive) = oneshot::channel();
+                incoming
+                    .try_send((header, Responder { decision: send }))
+                    .map_err(|_| LinkError::Closed(CloseCode::SlowConsumer))?;
+                receive
+                    .await
+                    .unwrap_or(Decision::Refuse(CloseCode::PolicyDenied))
+            }
+            Err(error) => Decision::Refuse(error.close_code()),
+        };
+        match decision {
+            Decision::Accept(sender) => {
+                write_json(
+                    &mut stream,
+                    &OpenResponse::Opened { request_id },
+                    MAX_HANDSHAKE,
+                )
+                .await?;
+                let _ = sender.send(Ok(Channel::new(
+                    stream,
+                    permit,
+                    link.control.clone(),
+                    link.closed.clone(),
+                    link.liveness.clone(),
+                )));
+            }
+            Decision::Refuse(code) => {
+                write_json(
+                    &mut stream,
+                    &OpenResponse::Refused {
+                        request_id,
+                        code: code.clone(),
+                    },
+                    MAX_HANDSHAKE,
+                )
+                .await?;
+                link.control.send(Message::ChannelClosed {
+                    channel: channel.clone(),
+                    code,
+                })?;
+            }
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = result {
+        link.control.send(Message::ChannelClosed {
+            channel,
+            code: error.close_code(),
+        })?;
+    }
+    Ok(())
+}
+
+async fn negotiate(
+    link: &Link,
+    incoming: oneshot::Receiver<TrackedStream>,
+    node: bool,
+    peer: &PublicIdentity,
+    options: &LinkOptions,
+) -> Result<(TrackedStream, Negotiated)> {
+    let mut stream = if node {
+        let mut stream = link.raw_stream().await?;
+        let header = OpenHeader::new(
+            ChannelKind::Control,
+            options.hello.instance.to_string(),
+            options.hello.instance.to_string(),
+        );
+        write_json(&mut stream, &header, MAX_HANDSHAKE).await?;
+        match read_json(&mut stream, MAX_HANDSHAKE).await? {
+            OpenResponse::Opened { request_id } if request_id == header.request_id => {}
+            _ => return Err(LinkError::Protocol("control channel refused")),
+        }
+        stream
+    } else {
+        let mut stream = incoming
+            .await
+            .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
+        let header: OpenHeader = read_json(&mut stream, MAX_HANDSHAKE).await?;
+        if header.v != WIRE_VERSION
+            || header.kind != ChannelKind::Control.as_str()
+            || header.controller.is_empty()
+            || header.request_id.is_empty()
+        {
+            return Err(LinkError::Protocol("first stream must open control"));
+        }
+        write_json(
+            &mut stream,
+            &OpenResponse::Opened {
+                request_id: header.request_id,
+            },
+            MAX_HANDSHAKE,
+        )
+        .await?;
+        stream
+    };
+    write_bytes(
+        &mut stream,
+        &Message::Hello(options.hello.clone()).encode()?,
+    )
+    .await?;
+    let Message::Hello(hello) =
+        Message::decode(&read_bytes(&mut stream, MAX_CONTROL_MESSAGE).await?)?
+    else {
+        return Err(LinkError::Protocol("expected hello"));
+    };
+    hello.verify_identity(peer)?;
+    let selected = if node {
+        let Message::HelloAck(selected) =
+            Message::decode(&read_bytes(&mut stream, MAX_CONTROL_MESSAGE).await?)?
+        else {
+            return Err(LinkError::Protocol("expected hello_ack"));
+        };
+        if options.hello.negotiate(&hello, selected.link_epoch)? != selected {
+            return Err(LinkError::Closed(CloseCode::VersionMismatch));
+        }
+        selected
+    } else {
+        let selected = options.hello.negotiate(&hello, options.link_epoch)?;
+        write_bytes(&mut stream, &Message::HelloAck(selected.clone()).encode()?).await?;
+        selected
+    };
+    Ok((
+        stream,
+        Negotiated {
+            peer: hello,
+            selected,
+        },
+    ))
+}
+
+async fn drive_control(
+    stream: TrackedStream,
+    control: &Control,
+    liveness: &Liveness,
+    closures: &Closures,
+) -> Result<()> {
+    let (mut reader, mut writer) = AsyncReadExt::split(stream);
+    let read = async {
+        loop {
+            let message = Message::decode(&read_bytes(&mut reader, MAX_CONTROL_MESSAGE).await?)?;
+            match message {
+                Message::Hello(_) | Message::HelloAck(_) => {
+                    return Err(LinkError::Protocol("duplicate hello"));
+                }
+                Message::Ping { nonce } => control.outgoing.push(Message::Pong { nonce })?,
+                Message::Pong { .. } => {}
+                Message::ChannelClosed { channel, code } => {
+                    let id = channel
+                        .parse()
+                        .map_err(|_| LinkError::Protocol("invalid channel ID"))?;
+                    closures.receive(id, code.clone())?;
+                    if code != CloseCode::Normal {
+                        control
+                            .incoming
+                            .push(Message::ChannelClosed { channel, code })?;
+                    }
+                }
+                message => control.incoming.push(message)?,
+            }
+        }
+    };
+    let write = async {
+        loop {
+            let message = control.outgoing.pop().await?;
+            write_bytes(&mut writer, &message.encode()?).await?;
+        }
+    };
+    let io = select(Box::pin(read), Box::pin(write));
+    match select(Box::pin(io), Box::pin(liveness.run(control))).await {
+        Either::Left((Either::Left((result, _)) | Either::Right((result, _)), _))
+        | Either::Right((result, _)) => result,
+    }
+}

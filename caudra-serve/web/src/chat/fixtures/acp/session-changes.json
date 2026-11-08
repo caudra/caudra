@@ -1,0 +1,37 @@
+{
+  "source": "toolOutputs",
+  "turns": [
+    {
+      "messageId": "CUhBfhm2csHNXtpwnyEjF",
+      "files": [
+        {
+          "path": "src/lib.rs",
+          "kind": "modified",
+          "additions": 1,
+          "deletions": 1
+        }
+      ],
+      "omittedFiles": 0,
+      "mayMissEdits": false
+    },
+    {
+      "messageId": "CUhBfhm2csHNXtpwnyEjH",
+      "files": [
+        {
+          "path": "src/new.rs",
+          "kind": "added",
+          "additions": 1,
+          "deletions": 0
+        },
+        {
+          "path": "src/old.rs",
+          "kind": "deleted",
+          "additions": 0,
+          "deletions": 1
+        }
+      ],
+      "omittedFiles": 0,
+      "mayMissEdits": true
+    }
+  ]
+}

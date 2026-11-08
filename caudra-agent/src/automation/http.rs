@@ -468,7 +468,7 @@ mod tests {
 
     fn meta() -> AutomationMeta {
         parse_meta(&format!(
-            r#"let meta = #{{ name: "probe", description: "Probe", triggers: [#{{ kind: "armed" }}], network: ["{API_ORIGIN}", "{LOOPBACK_ORIGIN}"], secrets: ["{KEY_VAR}", "{BAD_KEY_VAR}", "{AGENT_VAR}", "{URL_VAR}", "{ELSEWHERE_URL_VAR}"] }};"#
+            r#"export const meta = {{ name: "probe", description: "Probe", triggers: [{{ kind: "armed" }}], network: ["{API_ORIGIN}", "{LOOPBACK_ORIGIN}"], secrets: ["{KEY_VAR}", "{BAD_KEY_VAR}", "{AGENT_VAR}", "{URL_VAR}", "{ELSEWHERE_URL_VAR}"] }};"#
         ))
         .unwrap()
     }

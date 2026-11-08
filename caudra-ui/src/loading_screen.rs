@@ -40,7 +40,6 @@ pub(crate) enum LoadPhase {
     Reading,
     History,
     Permissions,
-    Subagents,
     Agent,
     Transcript,
 }
@@ -51,7 +50,6 @@ impl LoadPhase {
             Self::Reading => "Reading the session",
             Self::History => "Restoring history",
             Self::Permissions => "Checking permissions",
-            Self::Subagents => "Restoring subagents",
             Self::Agent => "Starting the agent",
             Self::Transcript => "Drawing the transcript",
         }
@@ -806,7 +804,7 @@ mod tests {
             count: 2,
             title: TITLE.to_owned(),
         });
-        animator.update(Update::Phase(LoadPhase::Subagents));
+        animator.update(Update::Phase(LoadPhase::Agent));
         animator.tick(started + ELAPSED_SHOWN_FROM * 3, screen.area, &mut out);
         assert_ne!(out.buffer(), &screen);
         assert!(animator.finish(screen.area, &mut out));

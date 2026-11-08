@@ -1,5 +1,7 @@
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -19,6 +21,7 @@ use crate::error::PluginError;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions_with_trust};
 use crate::runtime::{self, ClickFallback, LuaThread, Request, RestoreItem};
 use caudra_agent::prompt::ResolvedSlots;
+use caudra_agent::session::turn::PromptSlotSource;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a blocked caller looks up to check the runtime still exists.
@@ -63,15 +66,30 @@ impl Drop for PluginHost {
 
 impl PluginHost {
     pub fn new(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
-        Self::with_jit(registry, true)
+        Self::with_jit(registry, true, None)
     }
 
     /// `jit: false` (the `--no-jit` flag) runs plugin Lua on the O1
     /// interpreter with full debug info. Applied at VM creation, so
     /// every chunk gets it, init.lua files included.
-    pub fn with_jit(registry: Arc<ToolRegistry>, jit: bool) -> Result<Self, PluginError> {
+    ///
+    /// `session_dir` names the one session a host serves, as each `caudra
+    /// acp` and `caudra serve` session has its own. Plugin code outside a
+    /// tool call resolves relative paths there; with `None` it uses the
+    /// process directory.
+    pub fn with_jit(
+        registry: Arc<ToolRegistry>,
+        jit: bool,
+        session_dir: Option<PathBuf>,
+    ) -> Result<Self, PluginError> {
         let plugin_rules = Arc::new(PluginRuleStore::default());
-        let lua = runtime::spawn(registry, &LUA_LIB, jit, Arc::clone(&plugin_rules))?;
+        let lua = runtime::spawn(
+            registry,
+            &LUA_LIB,
+            jit,
+            Arc::clone(&plugin_rules),
+            session_dir,
+        )?;
         Ok(Self {
             lua: Some(lua),
             plugin_rules,
@@ -448,12 +466,21 @@ impl EventHandle {
         }
     }
 
-    pub fn run_command(&self, plugin: Arc<str>, command: Arc<str>, args: String, depth: u8) {
+    /// Runs a slash command a session in `session_dir` ran.
+    pub fn run_command(
+        &self,
+        plugin: Arc<str>,
+        command: Arc<str>,
+        args: String,
+        depth: u8,
+        session_dir: Option<PathBuf>,
+    ) {
         let _ = self.prio_tx.try_send(Request::RunCommand {
             plugin,
             command,
             args,
             depth,
+            session_dir,
         });
     }
 
@@ -590,17 +617,43 @@ impl EventHandle {
         }
     }
 
+    /// Fires a global UI event, whose callbacks resolve paths in the process directory.
     pub fn fire_autocmd(&self, event: &str, data: serde_json::Value) {
+        self.send_autocmd(event, data, None);
+    }
+
+    /// Fires an event about the session in `session_dir`, whose callbacks resolve paths there.
+    pub fn fire_session_autocmd(
+        &self,
+        event: &str,
+        data: serde_json::Value,
+        session_dir: Option<PathBuf>,
+    ) {
+        self.send_autocmd(event, data, session_dir);
+    }
+
+    fn send_autocmd(&self, event: &str, data: serde_json::Value, session_dir: Option<PathBuf>) {
         let _ = self.tx.try_send(Request::FireAutocmd {
             event: event.to_owned(),
             data,
+            session_dir,
         });
     }
 
-    pub fn run_keybind_callback(&self, id: u64) -> bool {
+    /// Runs the callback of a key pressed in the session in `session_dir`.
+    pub fn run_keybind_callback(&self, id: u64, session_dir: Option<PathBuf>) -> bool {
         self.prio_tx
-            .try_send(Request::RunKeybindCallback { id })
+            .try_send(Request::RunKeybindCallback { id, session_dir })
             .is_ok()
+    }
+}
+
+impl PromptSlotSource for EventHandle {
+    fn collect<'a>(
+        &'a self,
+        config: &'a AgentConfig,
+    ) -> Pin<Box<dyn Future<Output = ResolvedSlots> + Send + 'a>> {
+        Box::pin(self.collect_prompt_slots_async(config))
     }
 }
 
@@ -668,7 +721,7 @@ mod tests {
     #[test]
     fn with_jit_off_requires_bundled_modules_and_registers_tools() {
         let reg = Arc::new(ToolRegistry::new());
-        let host = PluginHost::with_jit(Arc::clone(&reg), false).unwrap();
+        let host = PluginHost::with_jit(Arc::clone(&reg), false, None).unwrap();
         host.load_source(
             "jit_off",
             r#"
@@ -946,6 +999,7 @@ mod tests {
             arglead: "al".into(),
             cursorpos: cmdline.len(),
             cmdline: cmdline.clone(),
+            session_dir: None,
         }));
         assert_eq!(values, vec![format!("al|{cmdline}|{}", cmdline.len())]);
     }
@@ -960,6 +1014,7 @@ mod tests {
             Arc::from("/greet"),
             "world".into(),
             2,
+            None,
         );
         let req = prio_rx.try_recv().unwrap();
         match req {
@@ -968,6 +1023,7 @@ mod tests {
                 command,
                 args,
                 depth,
+                ..
             } => {
                 assert_eq!(plugin.as_ref(), "myplugin");
                 assert_eq!(command.as_ref(), "/greet");
@@ -1073,7 +1129,7 @@ mod tests {
         );
 
         let handle = host.event_handle();
-        handle.run_keybind_callback(entry.id);
+        handle.run_keybind_callback(entry.id, None);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1136,7 +1192,7 @@ mod tests {
         assert!(handle.is_disconnected());
         let slots = handle.collect_prompt_slots(&AgentConfig::default());
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
-        assert!(!handle.run_keybind_callback(1));
+        assert!(!handle.run_keybind_callback(1, None));
         let restoring = Arc::new(AtomicBool::new(true));
         handle.send_restore_complete(Arc::clone(&restoring));
         assert!(!restoring.load(Ordering::Relaxed));

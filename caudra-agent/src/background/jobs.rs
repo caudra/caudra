@@ -42,7 +42,6 @@ const MAX_OWNER_ACTIVE: usize = 16;
 pub const MAX_DEFERRED_QUESTIONS: usize = 3;
 const CAPACITY: &str = "session or owner job admission capacity exhausted";
 const QUESTION_CAPACITY: &str = "deferred question capacity exhausted";
-const QUESTION_CLOSED: &str = "the question is no longer open";
 const QUESTION_IDENTITY: &str = "question";
 const QUESTION_MODE: &str = "question";
 const QUESTION_OUTPUT_LABEL: &str = "output-question";
@@ -385,7 +384,7 @@ impl JobScope {
                     false
                 };
                 let retry = RuntimeRetry::new(None, &cancelled);
-                let database = SessionDatabase::open_runtime(&dir, &retry)
+                let database = SessionDatabase::runtime(&dir, &retry)
                     .map_err(|error| format!("job checkpoint connection setup: {error}"))?;
                 #[cfg(test)]
                 saving.set(true);
@@ -530,10 +529,9 @@ impl JobScope {
         execute: F,
     ) -> Result<TaskCard, String>
     where
-        F: FnOnce(CancelToken, TaskProvenance, flume::Receiver<String>) -> Fut + Send + 'static,
+        F: FnOnce(CancelToken, TaskProvenance) -> Fut + Send + 'static,
         Fut: Future<Output = ToolDoneEvent> + Send + 'static,
     {
-        let tasks = self.tasks.clone();
         let spec = JobSpec {
             call_id: metadata.call_id.clone(),
             root_call_id: metadata.root_call_id.clone(),
@@ -543,20 +541,8 @@ impl JobScope {
             payload: JobPayload::Question(metadata),
             wait_nudge: None,
         };
-        self.admit_job(
-            spec,
-            history,
-            cancel,
-            deadline,
-            move |cancel, provenance| {
-                let (desk, answers) = tasks.open_desk(&provenance.task_id);
-                async move {
-                    let _desk = desk;
-                    execute(cancel, provenance, answers).await
-                }
-            },
-        )
-        .await
+        self.admit_job(spec, history, cancel, deadline, execute)
+            .await
     }
 
     async fn admit_job<F, Fut>(
@@ -653,7 +639,7 @@ impl JobScope {
             reservation.check()?;
             let cancelled = || reservation.is_cancelled();
             let retry = RuntimeRetry::new(reservation.runtime_deadline(), &cancelled);
-            let database = SessionDatabase::open_runtime(&dir, &retry)
+            let database = SessionDatabase::runtime(&dir, &retry)
                 .map_err(|error| format!("job identity connection setup: {error}"))?;
             let lease = history.reserve_generated(&identity, |id| {
                 database
@@ -724,7 +710,7 @@ impl JobScope {
                 };
                 let admitted = scope
                     .tasks
-                    .persist_record(record, Some(admission.clone()), TranscriptWrite::Keep)
+                    .persist_record(record, Some(admission.clone()), TranscriptWrite::Keep, None)
                     .await;
                 scope.tasks.lock().admitting.remove(&driver_id);
                 if let Err(error) = admitted {
@@ -877,6 +863,7 @@ impl JobScope {
         self.tasks.stage_terminal(Terminal {
             record,
             transcript: TranscriptWrite::Keep,
+            messages: None,
             output,
             busy: 0,
         });
@@ -1113,42 +1100,7 @@ fn open_questions(state: &State, owner: &JobOwner) -> usize {
         .count()
 }
 
-/// The open end of one deferred question's answer channel. Dropped when the
-/// question settles, so a late answer is refused rather than lost.
-struct AnswerDesk {
-    tasks: BackgroundTasks,
-    task_id: String,
-}
-
-impl Drop for AnswerDesk {
-    fn drop(&mut self) {
-        self.tasks.lock().answers.remove(&self.task_id);
-    }
-}
-
 impl BackgroundTasks {
-    fn open_desk(&self, task_id: &str) -> (AnswerDesk, flume::Receiver<String>) {
-        let (sender, answers) = flume::bounded(1);
-        self.lock().answers.insert(task_id.to_owned(), sender);
-        let desk = AnswerDesk {
-            tasks: self.clone(),
-            task_id: task_id.to_owned(),
-        };
-        (desk, answers)
-    }
-
-    /// Hands the user's reply to the deferred question `task_id` is waiting
-    /// on, in the shape the question form sends. Refused once it is no longer
-    /// open: answered, withdrawn, or stopped.
-    pub fn answer_question(&self, task_id: &str, reply: String) -> Result<(), String> {
-        self.lock()
-            .answers
-            .get(task_id)
-            .ok_or(QUESTION_CLOSED)?
-            .try_send(reply)
-            .map_err(|_| QUESTION_CLOSED.to_owned())
-    }
-
     /// Deferred questions the main agent is still waiting on.
     pub fn open_questions(&self) -> usize {
         open_questions(&self.lock(), &JobOwner::Main)
@@ -1178,8 +1130,8 @@ mod tests {
 
     use super::{
         BackgroundTasks, CLOSED, FOREIGN_JOB, JobScope, MAX_DEFERRED_QUESTIONS, QUESTION_CAPACITY,
-        QUESTION_CLOSED, QuestionJobMetadata, RETRY_MISMATCH, RunningShell, STALE_INVOCATION,
-        ShellJobMetadata, WaitNudge,
+        QuestionJobMetadata, RETRY_MISMATCH, RunningShell, STALE_INVOCATION, ShellJobMetadata,
+        WaitNudge,
     };
     use crate::{
         AgentEvent, AgentMode, Envelope, History, SharedBuf, SnapshotLine, StoredSession,
@@ -1250,6 +1202,7 @@ mod tests {
         session: StoredSession,
         tasks: BackgroundTasks,
         history: SubagentHistoryStore,
+        answers: crate::AnswerBroker,
     }
 
     impl Fixture {
@@ -1267,6 +1220,7 @@ mod tests {
                 session,
                 tasks,
                 history: SubagentHistoryStore::default(),
+                answers: crate::AnswerBroker::default(),
             }
         }
     }
@@ -2484,7 +2438,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             };
@@ -2847,14 +2800,14 @@ mod tests {
     }
 
     /// Admits a question whose job settles with the reply it is handed, or
-    /// as withdrawn when cancelled. `opened` fires once its answer desk is
-    /// open.
+    /// as withdrawn when cancelled. `opened` carries its request id.
     async fn ask(
         fixture: &Fixture,
         call: &str,
-        opened: flume::Sender<()>,
+        opened: flume::Sender<String>,
     ) -> Result<TaskCard, String> {
         let call_id = call.to_owned();
+        let broker = fixture.answers.fork();
         fixture
             .tasks
             .main_scope()
@@ -2863,8 +2816,14 @@ mod tests {
                 &fixture.history,
                 &CancelToken::none(),
                 Deadline::None,
-                move |cancel, _, answers| async move {
-                    let _ = opened.send(());
+                move |cancel, _| async move {
+                    let answers = broker
+                        .ask(
+                            &crate::EventSender::new(flume::unbounded().0, 0),
+                            crate::types::QuestionEvent::default(),
+                        )
+                        .await;
+                    let _ = opened.send(answers.request_id().to_owned());
                     let mut done = match cancel.race(answers.recv_async()).await {
                         Ok(Ok(reply)) => ToolDoneEvent::error(call_id, reply),
                         _ => ToolDoneEvent::error(call_id, WITHDRAWN_TEXT),
@@ -2888,7 +2847,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_question_takes_its_answer_from_its_desk() {
+    fn a_deferred_question_takes_its_answer_by_id() {
         smol::block_on(async {
             let fixture = Fixture::new().await;
             let (opened, open) = flume::unbounded();
@@ -2897,13 +2856,10 @@ mod tests {
                 (card.kind, card.label.as_str()),
                 (JobKind::Question, QUESTION_LABEL)
             );
-            open.recv_async().await.unwrap();
+            let request_id = open.recv_async().await.unwrap();
             assert_eq!(fixture.tasks.open_questions(), 1);
 
-            fixture
-                .tasks
-                .answer_question(&card.task_id, ANSWER.into())
-                .unwrap();
+            assert!(fixture.answers.answer(&request_id, ANSWER.into()));
             fixture.tasks.join_jobs().await.unwrap();
             fixture
                 .tasks
@@ -2913,12 +2869,8 @@ mod tests {
                 .unwrap();
 
             assert_eq!(fixture.tasks.open_questions(), 0);
-            assert_eq!(
-                fixture
-                    .tasks
-                    .answer_question(&card.task_id, ANSWER.into())
-                    .unwrap_err(),
-                QUESTION_CLOSED,
+            assert!(
+                !fixture.answers.answer(&request_id, ANSWER.into()),
                 "{LATE_ANSWER}"
             );
             assert_eq!(
@@ -3003,11 +2955,8 @@ mod tests {
             let fixture = Fixture::new().await;
             let (opened, open) = flume::unbounded();
             let card = ask(&fixture, CALL, opened).await.unwrap();
-            open.recv_async().await.unwrap();
-            fixture
-                .tasks
-                .answer_question(&card.task_id, ANSWER.into())
-                .unwrap();
+            let request_id = open.recv_async().await.unwrap();
+            assert!(fixture.answers.answer(&request_id, ANSWER.into()));
             fixture.tasks.join_jobs().await.unwrap();
             let mut record = fixture.tasks.record(&card.invocation_id).unwrap();
             record.state = "running".into();

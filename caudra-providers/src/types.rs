@@ -267,10 +267,17 @@ pub const DOCUMENT_TOKENS_PER_PAGE: usize = 4_500;
 const DOCUMENT_REQUEST_BYTES: usize = 24 * 1024 * 1024;
 pub const DOCUMENT_OMITTED_PREFIX: &str = "[PDF not attached to this request: ";
 const DOCUMENT_OMITTED_SUFFIX: &str = ". Fetch it again to read it.]";
+const PROMPT_DOCUMENT_OMITTED_SUFFIX: &str = ". Ask the user to attach it again to read it.]";
+pub const DOCUMENT_UNREADABLE_PREFIX: &str =
+    "[The user attached a PDF, but this model cannot read PDFs: ";
+const DOCUMENT_UNREADABLE_SUFFIX: &str = "]";
+pub const DOCUMENT_UNAVAILABLE_PREFIX: &str = "[PDF unavailable: ";
+const DOCUMENT_UNAVAILABLE_SUFFIX: &str = " is missing from the media store]";
 const DOCUMENT_NOTE_SEPARATOR: &str = "\n\n";
 
-/// A PDF a tool returned for the model to read. It travels inside that
-/// tool's result, so the model treats it as tool output.
+/// A PDF for the model to read: one a tool returned, which travels inside
+/// that tool's result so the model treats it as tool output, or one the user
+/// attached to a prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentSource {
     pub url: String,
@@ -310,15 +317,44 @@ impl DocumentSource {
             .as_deref()
             .map(|name| format!("{name}, "))
             .unwrap_or_default();
+        format!(
+            "{DOCUMENT_OMITTED_PREFIX}{name}{} from {}{DOCUMENT_OMITTED_SUFFIX}",
+            self.pages(),
+            self.url
+        )
+    }
+
+    /// What stands in a prompt for the user's PDF when the request carries no
+    /// file: one the model could read but this request leaves out, or one
+    /// the model cannot read at all.
+    fn prompt_note(&self, readable: bool) -> String {
+        let (prefix, suffix) = if readable {
+            (DOCUMENT_OMITTED_PREFIX, PROMPT_DOCUMENT_OMITTED_SUFFIX)
+        } else {
+            (DOCUMENT_UNREADABLE_PREFIX, DOCUMENT_UNREADABLE_SUFFIX)
+        };
+        format!("{prefix}{}, {}{suffix}", self.name(), self.pages())
+    }
+
+    /// What stands for the user's PDF once the media store lost its bytes.
+    pub fn unavailable_note(&self) -> String {
+        format!(
+            "{DOCUMENT_UNAVAILABLE_PREFIX}{}{DOCUMENT_UNAVAILABLE_SUFFIX}",
+            self.name()
+        )
+    }
+
+    fn name(&self) -> &str {
+        self.filename.as_deref().unwrap_or(&self.url)
+    }
+
+    fn pages(&self) -> String {
         let unit = if self.page_count == 1 {
             "page"
         } else {
             "pages"
         };
-        format!(
-            "{DOCUMENT_OMITTED_PREFIX}{name}{} {unit} from {}{DOCUMENT_OMITTED_SUFFIX}",
-            self.page_count, self.url
-        )
+        format!("{} {unit}", self.page_count)
     }
 }
 
@@ -341,10 +377,12 @@ pub const INVALID_TOOL_JSON_KEY: &str = "INVALID_JSON";
 /// restores them.
 ///
 /// For models without vision, image blocks become a text note instead of a
-/// wire block the API would reject. A PDF stays attached while the model
-/// reads PDFs and the PDF is among the newest that fit its page budget and the
-/// request byte cap. Every other one, including those a restored session no
-/// longer holds the bytes of, becomes a note at the end of its tool result.
+/// wire block the API would reject. A PDF, whether the user attached it or a
+/// tool returned it, stays attached while the model reads PDFs and the PDF is
+/// among the newest that fit its page budget and the request byte cap. Every
+/// other one, including those a restored session no longer holds the bytes
+/// of, becomes a note: at the start of the user's prompt, or at the end of
+/// its tool result.
 pub fn adapt_attachments_for_model<'a>(
     model: &Model,
     messages: &'a [Message],
@@ -373,7 +411,7 @@ pub fn adapt_attachments_for_model<'a>(
                     }
                 }
             }
-            detach_documents(&mut m, &mut kept);
+            detach_documents(&mut m, &mut kept, model.supports_pdf);
             m
         })
         .collect();
@@ -384,10 +422,8 @@ pub fn adapt_attachments_for_model<'a>(
 /// still hold their bytes, for as long as they fit the model's page budget
 /// and the request byte cap.
 fn kept_documents(model: &Model, messages: &[Message]) -> Vec<bool> {
-    let documents: Vec<&DocumentSource> = messages
-        .iter()
-        .flat_map(Message::result_documents)
-        .collect();
+    let documents: Vec<&DocumentSource> =
+        messages.iter().flat_map(Message::all_documents).collect();
     let mut kept = vec![false; documents.len()];
     if !model.supports_pdf {
         return kept;
@@ -408,9 +444,20 @@ fn kept_documents(model: &Model, messages: &[Message]) -> Vec<bool> {
 }
 
 /// Leaves attached the documents `kept` names, in
-/// [`Message::result_documents`] order, and turns the rest into notes at the
-/// end of their tool results.
-fn detach_documents(message: &mut Message, kept: &mut impl Iterator<Item = bool>) {
+/// [`Message::all_documents`] order, and turns the rest into notes: the
+/// user's before the prompt's text, a tool's at the end of its result.
+fn detach_documents(message: &mut Message, kept: &mut impl Iterator<Item = bool>, readable: bool) {
+    let mut notes = Vec::new();
+    message.documents.retain(|document| {
+        let keep = kept.next().unwrap_or(false);
+        if !keep {
+            notes.push(ContentBlock::Text {
+                text: document.prompt_note(readable),
+            });
+        }
+        keep
+    });
+    message.content.splice(..0, notes);
     for block in &mut message.content {
         let ContentBlock::ToolResult {
             tool_use_id,
@@ -825,6 +872,11 @@ pub struct Message {
     /// derived from `ContentBlock` can send one or drop its bytes.
     #[serde(skip)]
     pub tool_result_documents: BTreeMap<String, Vec<DocumentSource>>,
+    /// Host-only: the PDFs the user attached to this prompt, which the model
+    /// reads before its text. Kept beside the content for the same reason as
+    /// `tool_result_documents`.
+    #[serde(skip)]
+    pub documents: Vec<DocumentSource>,
     /// Session-owned artifacts retained by a compacted summary. Host-only:
     /// provider payloads must see retrieval IDs only when summary text cites them.
     #[serde(skip)]
@@ -1080,9 +1132,21 @@ impl Message {
             .flatten()
     }
 
+    /// Every document the message sends, in the order it sends them: the
+    /// user's, then each tool result's.
+    pub fn all_documents(&self) -> impl Iterator<Item = &DocumentSource> {
+        self.documents.iter().chain(self.result_documents())
+    }
+
+    pub fn all_documents_mut(&mut self) -> impl Iterator<Item = &mut DocumentSource> {
+        self.documents
+            .iter_mut()
+            .chain(self.tool_result_documents.values_mut().flatten())
+    }
+
     /// Turns every document into its note, for a request that carries none.
     pub fn detach_documents(&mut self) {
-        detach_documents(self, &mut iter::repeat(false));
+        detach_documents(self, &mut iter::repeat(false), true);
     }
 }
 
@@ -1910,9 +1974,10 @@ mod tests {
     use super::*;
     use crate::model::ThinkingSupport as Support;
     use crate::providers::test_support::{
-        DOCUMENT_CALL, DOCUMENT_DATA, DOCUMENT_RESULT, PEER_ATTACK, PEER_TEXT, assert_peer_framing,
-        assigned_message_origin, automation_message_origin, document, fetched_document,
-        peer_message_origin, script_message_origin,
+        DOCUMENT_CALL, DOCUMENT_DATA, DOCUMENT_NAME, DOCUMENT_PAGES, DOCUMENT_QUESTION,
+        DOCUMENT_RESULT, PEER_ATTACK, PEER_TEXT, assert_peer_framing, assigned_message_origin,
+        automation_message_origin, document, fetched_document, peer_message_origin,
+        script_message_origin,
     };
     use test_case::test_case;
 
@@ -2376,6 +2441,84 @@ mod tests {
             )
         );
         assert!(held.omitted_note().starts_with(DOCUMENT_OMITTED_PREFIX));
+    }
+
+    fn prompt_with(document: DocumentSource) -> Message {
+        Message {
+            documents: vec![document],
+            ..Message::user(DOCUMENT_QUESTION.into())
+        }
+    }
+
+    fn pdf_model(supports_pdf: bool) -> Model {
+        let mut model = clamp_test_model(crate::provider::ProviderKind::Anthropic);
+        model.supports_pdf = supports_pdf;
+        model
+    }
+
+    /// The note leads the prompt where the file would have, so the model
+    /// reads that a PDF came with the question rather than missing it.
+    #[test_case(false, DOCUMENT_UNREADABLE_PREFIX ; "a_model_without_pdf_input")]
+    #[test_case(true, DOCUMENT_OMITTED_PREFIX ; "a_pdf_whose_bytes_are_gone")]
+    fn a_prompt_pdf_the_request_cannot_carry_leads_it_as_a_note(supports_pdf: bool, prefix: &str) {
+        let data = (!supports_pdf).then_some(DOCUMENT_DATA);
+        let messages = [prompt_with(document(data))];
+        let adapted = adapt_attachments_for_model(&pdf_model(supports_pdf), &messages);
+        assert!(adapted[0].documents.is_empty());
+        let note = messages[0].documents[0].prompt_note(supports_pdf);
+        assert!(note.starts_with(prefix), "{note}");
+        assert!(note.contains(DOCUMENT_NAME) && note.contains(&DOCUMENT_PAGES.to_string()));
+        assert_eq!(
+            serde_json::to_value(&adapted[0].content).unwrap(),
+            json!([
+                {"type": "text", "text": note},
+                {"type": "text", "text": DOCUMENT_QUESTION},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_prompt_pdf_a_reading_model_can_carry_stays_attached() {
+        let messages = [prompt_with(document(Some(DOCUMENT_DATA)))];
+        let adapted = adapt_attachments_for_model(&pdf_model(true), &messages);
+        assert!(matches!(adapted, Cow::Borrowed(_)));
+    }
+
+    /// The prompt's PDF and a fetched one share the page budget, newest
+    /// first, whichever kind is newer.
+    #[test_case(true ; "the_prompt_is_newer")]
+    #[test_case(false ; "the_fetch_is_newer")]
+    fn prompt_and_fetched_pdfs_share_the_page_budget(prompt_is_newer: bool) {
+        let model = pdf_model(true);
+        let pages = model.pdf_page_budget() / 2 + 1;
+        let held = DocumentSource {
+            page_count: pages,
+            ..document(Some(DOCUMENT_DATA))
+        };
+        let prompt = prompt_with(held.clone());
+        let fetched = fetched_document(held);
+        let messages = if prompt_is_newer {
+            [fetched, prompt]
+        } else {
+            [prompt, fetched]
+        };
+        let adapted = adapt_attachments_for_model(&model, &messages);
+        let (prompt, fetched) = if prompt_is_newer {
+            (&adapted[1], &adapted[0])
+        } else {
+            (&adapted[0], &adapted[1])
+        };
+        assert_eq!(prompt.documents.is_empty(), !prompt_is_newer);
+        assert_eq!(fetched.tool_result_documents.is_empty(), prompt_is_newer);
+    }
+
+    #[test]
+    fn compaction_detaches_a_prompt_pdf_into_its_note() {
+        let mut message = prompt_with(document(Some(DOCUMENT_DATA)));
+        let note = message.documents[0].prompt_note(true);
+        message.detach_documents();
+        assert!(message.documents.is_empty());
+        assert!(matches!(&message.content[0], ContentBlock::Text { text } if *text == note));
     }
 
     #[test]

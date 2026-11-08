@@ -8,8 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::meta::{ArmMode, AutomationMeta, Trigger};
 
 /// Part of every source digest, so a script approved for one interpreter is not trusted by
-/// another.
-pub const AUTOMATION_LANGUAGE_VERSION: u32 = 1;
+/// another: 1 was Rhai, 2 is TypeScript.
+pub const AUTOMATION_LANGUAGE_VERSION: u32 = 2;
+/// The extensions an automation script's file may have: TypeScript, or JavaScript, which is
+/// TypeScript too.
+pub const SCRIPT_EXTENSIONS: [&str; 2] = ["ts", "js"];
+/// The extension of the Rhai automations earlier releases ran.
+pub const RHAI_EXTENSION: &str = "rhai";
+/// Why discovery refuses a `.rhai` file.
+pub const RHAI_REFUSED: &str = "Rhai automations no longer run. Rewrite this one in TypeScript: https://caudra.ai/docs/automations/#write-one";
 pub const AUTOMATION_ABI_VERSION: u32 = 1;
 pub const STEM_MISMATCH: &str = "the file name must equal meta.name";
 pub const ALWAYS_OUTSIDE_USER_SCOPE: &str =

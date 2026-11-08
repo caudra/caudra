@@ -37,8 +37,8 @@ deployment controllers, lease brokers, ontology tools, or harness-specific state
 - `crates/mcp-shell` owns immutable shell permission policy, command execution, process cleanup,
   output bounds, and progress streaming.
 - `crates/mcp-web` owns web tool schemas, provider lowering, fetch extraction, and parser bounds.
-- `crates/mcp-code` owns code tool schemas, worker-process supervision, interpreter isolation, value
-  rendering, and the failure taxonomy.
+- `crates/mcp-code` owns code tool schemas, run limits and concurrency, value rendering, and the
+  failure taxonomy. It runs snippets on `crates/js-runtime` and adds no host modules.
 - `crates/source-code-graph` owns the protocol-neutral ranking engine: extraction, the resolution ladder,
   PageRank, BM25, fusion, the fact cache, and optional git signals behind its `git` feature. It has
   no filesystem access and no protocol dependency; keep it that way. Every reference count it
@@ -51,8 +51,15 @@ deployment controllers, lease brokers, ontology tools, or harness-specific state
   MCP projection. It never opens a path: confinement is delegated to `mcp-files`, which stays the
   only resolver in the process. Do not add a write verb to it — `file_edit` and `file_apply_patch`
   already own mutation, with revalidation and atomic publication.
-- `crates/monty-worker` owns build-time worker validation, embedded bytes, secure extraction, and
-  executable leases. It must remain optional for native code consumers.
+- `crates/js-runtime` owns the Wasmtime engine, the guest's host imports, limits, snapshots, replay,
+  and the TypeScript checker. Its `build.rs` precompiles the guest for the build's `TARGET` and
+  prepares the checker's TypeScript snapshot, and one `#[allow(unsafe_code)]` function in
+  `src/engine.rs` loads the precompiled guest with `Module::deserialize`. It is the crate's only
+  unsafe code, and the crate never caches compiled modules or snapshots on disk.
+- `crates/js-guest` is the QuickJS guest, built for `wasm32-unknown-unknown` by
+  `scripts/build-js-guest.py` from its own `Cargo.lock`, outside the workspace. It holds the rest of
+  Workcell's unsafe code, confined to `src/abi.rs` and checked by its own `[lints]` and the wasm32
+  Clippy run in the root `make lint`.
 - `crates/output-filter` owns the declarative rule corpus and the engine that renders command output
   for a model. `rules/` is vendored verbatim from RTK and must stay byte-identical so a refresh is a
   clean copy; `rules-workcell/` holds rules authored here. Both are build inputs; do not add operator
@@ -72,10 +79,6 @@ deployment controllers, lease brokers, ontology tools, or harness-specific state
 
 Keep the tool crates independent from the host. Do not make them depend on client SDKs, harnesses,
 container APIs, tenant identity, or host authentication.
-
-`WorkerSource` is the worker-resolution contract. Explicit paths are authoritative. Discovery checks
-beside the host executable, then a configured bundle, then `PATH`. `CodeToolGroup` owns any bundled
-worker lease for the full pool lifetime; hosts supply cache and source policy, not extraction logic.
 
 ## Security Model
 
@@ -114,12 +117,10 @@ worker lease for the full pool lifetime; hosts supply cache and source policy, n
 - Source-icon output and resolution must remain process-level opt-in for every web tool. Disabled mode
   must issue no icon requests and must omit provider-supplied inline icon fields.
 - Authentication credentials must be bounded, redacted, and compared in constant time.
-- Bundled Monty bytes must remain target-validated, digest-addressed, atomically extracted, and
-  protected by private directories and interprocess leases. Cache roots are operator-controlled and
-  must never default to a predictable shared temporary directory.
-- `WORKCELL_BUNDLED_MONTY_WORKER` is a build input. Runtime worker selection must use
-  `WORKCELL_MCP_CODE_WORKER`, `--code-worker`, or the cache setting without treating build paths as
-  operator configuration.
+- The guest gets no WASI and no host import beyond those `crates/js-runtime` defines. Every limit stop
+  discards the instance; never reuse one after a trap or interrupt.
+- `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` are build inputs that `make js-guest` writes.
+  Never commit the artifacts or read them at runtime.
 
 ## Protocol Contracts
 
@@ -136,7 +137,7 @@ worker lease for the full pool lifetime; hosts supply cache and source policy, n
 
 ## Coding Rules
 
-- Use stable Rust 1.99 and forbid unsafe code.
+- Use stable Rust 1.99 and forbid unsafe code outside the two places named above.
 - Keep changes minimal and focused; avoid speculative abstractions.
 - Prefer bounded inputs, outputs, queues, concurrency, deadlines, and retained state.
 - Use structured, redacted error variants instead of attaching arbitrary I/O or parser errors.
@@ -174,7 +175,7 @@ Run before considering a change complete:
 make -C workcell
 ```
 
-From the repository root, `make -C workcell` defaults to `ci`: `code-worker`, `fmt-check`, `check`, `check-native`, `clippy`, `test`,
+From the repository root, `make -C workcell` defaults to `ci`: `fmt-check`, `check`, `check-native`, `clippy`, `test`,
 `release`. It costs minutes, so it is the gate rather than the loop. There are no per-crate targets;
 use Cargo directly while iterating.
 
@@ -182,9 +183,8 @@ That gate includes `check-native`, which builds every `workcell` facade feature 
 fails if `rmcp` becomes reachable from the neutral tree. A workspace-wide `cargo check` cannot catch
 that regression, because feature unification always resolves `mcp` in.
 
-For code worker or packaging changes, verify both explicit-path and bundled sources, then execute a
-real snippet through an optimized binary copied away from any adjacent worker. This proves the
-embedded fallback works rather than accidentally resolving the development worker.
+For code tool or packaging changes, execute a real snippet through an optimized binary, for example
+`make -C workcell docker-smoke`.
 
 For source-code-graph changes that could affect cost, re-run `cargo run -p workcell-mcp-source-code-graph --release --example graph_build_bench`
 over a real tree. The standing target is the upstream `ripwire` binary with its on-disk cache warm,

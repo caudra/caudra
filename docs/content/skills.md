@@ -18,7 +18,7 @@ Personal skills come from one directory. Caudra takes the first of these that ex
 3. `~/.config/opencode/skills/`
 4. `~/.agents/skills/`
 
-Project skills work the same way at each level of the walk from your current directory up to the `.git` root. At every level Caudra takes the first of `.caudra/skills/`, `.claude/skills/`, `.opencode/skills/`, `.agents/skills/` that exists, and skips the others.
+Project skills work the same way at each level of the walk from the session's directory up to the `.git` root. At every level Caudra takes the first of `.caudra/skills/`, `.claude/skills/`, `.opencode/skills/`, `.agents/skills/` that exists, and skips the others.
 
 The `.claude`, `.opencode` and `.agents` directories are there so skills you already wrote for other agents keep working. Once you make a `.caudra/skills/` next to them, they stop being read. An empty `~/.config/caudra/skills/` counts as existing, so it switches the compatibility directories off. Delete it if you want them back.
 
@@ -94,15 +94,15 @@ Until the agent loads it, the skill costs one line in the `skill` tool's list. `
 
 ### caudra-workflow-dev
 
-It needs `experimental.workflows`. With workflows on, it is on by default. It is the complete authoring guide for [workflows](/docs/workflows/): where a script goes and which scope to choose, the `meta` header rules, every host function with its result shape and failure modes, the parts of Rhai that trip people up, how replay and resume constrain a script, prompt patterns for untrusted agent output, three complete worked scripts, and a table of common errors with their fixes. With it loaded, "write me a workflow that reviews a branch with three readers and verifies their findings" produces a file the agent can validate and start in the same session. The examples in the guide are compiled and smoke-run by Caudra's own test suite, so they cannot drift from the engine.
+It needs `experimental.workflows`. With workflows on, it is on by default. It is the complete authoring guide for [workflows](/docs/workflows/): where a script goes and which scope to choose, the `meta` header rules, every host function with its result shape and failure modes, the TypeScript checks that trip people up, how replay and resume constrain a script, prompt patterns for untrusted agent output, three complete worked scripts, and a table of common errors with their fixes. With it loaded, "write me a workflow that reviews a branch with three readers and verifies their findings" produces a file the agent can validate and start in the same session. The examples in the guide are type-checked and smoke-run by Caudra's own test suite, so they cannot drift from the engine.
 
 The agent writes to the project directory when the plan belongs to the repository and to your user directory when it is personal. A project script still needs your approval in `/workflows` before it can start. The agent cannot grant that.
 
 ### caudra-automation-dev
 
-It needs `experimental.automations`. With automations on, it is on by default. It is the complete authoring guide for [automations](/docs/automations/#write-one): where a script goes and which scope to choose, the header and its triggers, every event field and host function, how untrusted text and state behave, the limits and how to end a loop, the parts of Rhai that trip people up, complete worked scripts, and a table of common mistakes with their fixes. The worked scripts are the examples Caudra's own test suite replays against scripted events, so they cannot drift from the engine.
+It needs `experimental.automations`. With automations on, it is on by default. It is the complete authoring guide for [automations](/docs/automations/#write-one): where a script goes and which scope to choose, the header and its triggers, every event field and host function, how untrusted text and state behave, the limits and how to end a loop, the parts of TypeScript that trip people up, complete worked scripts, and a table of common mistakes with their fixes. The worked scripts are the examples Caudra's own test suite replays against scripted events, so they cannot drift from the engine.
 
-The agent validates the script with [`automation.validate()`](/docs/code/#tools-reached-from-code) and can arm it with `automation.arm(name, args)`. Caudra asks for permission unless a rule, YOLO or autopilot approves. Approval also trusts an untrusted project script's exact reviewed digest. The agent tells you what it armed and with which args. See [Write one](/docs/automations/#write-one) for disarming, deleting and permission scopes.
+The agent validates the script with [`automation.validate()`](/docs/code/#tools-reached-from-code) and can arm it with `automation.arm(name, { args })`. Caudra asks for permission unless a rule, YOLO or autopilot approves. Approval also trusts an untrusted project script's exact reviewed digest. The agent tells you what it armed and with which args. See [Write one](/docs/automations/#write-one) for disarming, deleting and permission scopes.
 
 ### caudra-plugin-dev
 

@@ -1,0 +1,262 @@
+import type { StateCreator } from "zustand/vanilla"
+
+import type { ChatSession } from "@/chat/types"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { isRevoked, linkedMachines, machineReachable, remoteMachines, servesTerminals, type AppState } from "@/store"
+import type { Fetch, TokenStorage } from "@/store/shell"
+import { terminalsApi, type TerminalInfo } from "@/terminal/api"
+import {
+  openTerminalSocket,
+  TerminalGone,
+  TerminalLink,
+  terminalSocketUrl,
+  type Screen,
+  type SocketEvents,
+  type TerminalSocket,
+} from "@/terminal/link"
+
+/** Which terminal the tab shows, so a reload shows it again. */
+export const SHOWN_TERMINAL = "caudra-shown-terminal"
+
+/** The chat, or a terminal of a node, the server's own when `node` is absent. */
+export type MainView = { kind: "chat" } | { kind: "terminal"; id: number; node?: NodeId }
+
+/** Opens the socket of `node`'s terminal `id` with a ticket, asking for output from `cursor`. */
+export type OpenNodeTerminalSocket = (
+  id: number,
+  cursor: number,
+  ticket: string,
+  events: SocketEvents,
+  node: NodeId
+) => TerminalSocket
+
+export interface TerminalDeps {
+  fetch: Fetch
+  storage: TokenStorage
+  setTimeout: (run: () => void, ms: number) => () => void
+  openTerminalSocket?: OpenNodeTerminalSocket
+  /** Keeps the shown terminal across a reload of this tab. */
+  tabStorage?: TokenStorage
+}
+
+export interface TerminalsState {
+  /** The terminals of the server's own node and of every linked machine
+   * that runs them for this server. */
+  terminals: TerminalInfo[]
+  view: MainView
+  terminalError: string | null
+  refreshTerminals: () => Promise<void>
+  /** Starts a terminal in `cwd` on `node`, the server's own unless given,
+   * running the server's Caudra on session `resume` when there is one, and
+   * shows it. */
+  openTerminal: (cwd: string, resume?: string, node?: NodeId) => Promise<void>
+  closeTerminal: (id: number, node?: NodeId) => Promise<void>
+  showTerminal: (id: number, node?: NodeId) => void
+  showChat: () => void
+  /** Opens the session in Caudra's terminal UI in a new terminal, once the
+   * chat here let go of it. */
+  openInTerminal: (sessionId: string) => Promise<void>
+  /** Streams `node`'s terminal `id` to `screen` until the link is disposed. */
+  linkTerminal: (id: number, screen: Screen, node?: NodeId) => TerminalLink
+  resizeTerminal: (id: number, cols: number, rows: number, node?: NodeId) => void
+}
+
+export const NOT_LINKED_REFUSAL = "This machine is not linked now."
+export const NO_TERMINALS_REFUSAL = "This machine runs no terminals for this server."
+
+/** Names a terminal among every node's: its tab, and what a reload shows again. */
+export function terminalKey({ id, node }: Pick<TerminalInfo, "id" | "node">): string {
+  return node === undefined || node === SELF_NODE ? String(id) : `${node}/${id}`
+}
+
+/** The terminals the tabs show: every node's but a revoked one's, which
+ * the page cannot reach again. */
+export function shownTerminals(state: AppState): TerminalInfo[] {
+  return state.terminals.filter((terminal) => !isRevoked(state, nodeOf(terminal)))
+}
+
+/** Why `node` starts no terminal for this server now, or null when it does. */
+export function newTerminalRefusal(state: AppState, node: NodeId): string | null {
+  if (node === SELF_NODE) return null
+  const machine = remoteMachines(state).find((linked) => linked.id === node)
+  if (machine === undefined || !machineReachable(state, node)) return NOT_LINKED_REFUSAL
+  return servesTerminals(machine) ? null : NO_TERMINALS_REFUSAL
+}
+
+export const EPHEMERAL_REFUSAL =
+  "This server keeps its sessions only while it runs, and Caudra in a terminal does not find them."
+export const RECONNECTING_REFUSAL = "The chat is reconnecting to the server. Try again once it is back."
+export const CLOSED_REFUSAL = "The server closed it so its worktree could be removed. Reopen it first."
+export const ELSEWHERE_REFUSAL = "It runs on another machine, and the terminals here run on the server's."
+
+/** Why the session cannot open in a terminal now, or `null` when it can.
+ * A session the chat holds opens once it let go, which takes the chat's
+ * connection; one another process holds, only after that process exits. */
+export function terminalRefusal(
+  state: Pick<AppState, "info" | "chatConnection">,
+  session: ChatSession
+): string | null {
+  if (state.info?.ephemeral === true) {
+    return EPHEMERAL_REFUSAL
+  }
+  if (nodeOf(session) !== SELF_NODE) {
+    return ELSEWHERE_REFUSAL
+  }
+  if (session.readiness === "ready" && state.chatConnection !== "open") {
+    return RECONNECTING_REFUSAL
+  }
+  if (session.cwd === null) {
+    return "Where the session runs is not known yet."
+  }
+  if (session.readiness === "closed") {
+    return CLOSED_REFUSAL
+  }
+  if (session.readiness === "held") {
+    return "Another process holds it open. Quit it there first."
+  }
+  if (session.readiness === "loading") {
+    return "The session is still loading."
+  }
+  if (session.turn !== null) {
+    return "Stop the running turn first."
+  }
+  return null
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+const defaultSocket: OpenNodeTerminalSocket = (id, cursor, ticket, events, node) =>
+  openTerminalSocket(terminalSocketUrl(location, id, cursor, node), ticket, events)
+
+/** The view of `node`'s terminal `id`, which names no node for the server's own. */
+function terminalView(id: number, node: NodeId): MainView {
+  return node === SELF_NODE ? { kind: "terminal", id } : { kind: "terminal", id, node }
+}
+
+function isTerminal(terminal: TerminalInfo, id: number, node: NodeId): boolean {
+  return terminal.id === id && nodeOf(terminal) === node
+}
+
+export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState, [], [], TerminalsState> {
+  return (set, get) => {
+    const api = (node: NodeId) => terminalsApi(deps.fetch, deps.storage, node)
+    const openSocket = deps.openTerminalSocket ?? defaultSocket
+    let restored = false
+
+    function show(view: MainView) {
+      set({ view })
+      if (view.kind === "terminal") {
+        deps.tabStorage?.setItem(SHOWN_TERMINAL, terminalKey(view))
+      } else {
+        deps.tabStorage?.removeItem(SHOWN_TERMINAL)
+      }
+    }
+
+    function remove(id: number, node: NodeId) {
+      set({ terminals: get().terminals.filter((terminal) => !isTerminal(terminal, id, node)) })
+      const { view } = get()
+      if (view.kind === "terminal" && view.id === id && nodeOf(view) === node) {
+        show({ kind: "chat" })
+      }
+    }
+
+    function ended(id: number, node: NodeId) {
+      set({
+        terminals: get().terminals.map((terminal) =>
+          isTerminal(terminal, id, node) ? { ...terminal, exited: true } : terminal
+        ),
+      })
+    }
+
+    /** Lists the terminals of the server's own node and of every linked
+     * machine that runs them. A node that does not answer keeps what it
+     * listed before; the server's own says why. */
+    async function refreshTerminals() {
+      const nodes = [SELF_NODE, ...linkedMachines(get()).filter(servesTerminals).map((node) => node.id)]
+      const lists = await Promise.allSettled(nodes.map((node) => api(node).list()))
+      const before = get().terminals
+      const listed = nodes.map((node, index) => {
+        const list = lists[index]!
+        return list.status === "fulfilled" ? list.value : before.filter((terminal) => nodeOf(terminal) === node)
+      })
+      const unasked = before.filter((terminal) => !nodes.includes(nodeOf(terminal)))
+      const terminals = [...listed.flat(), ...unasked]
+      const own = lists[0]!
+      set({ terminals, terminalError: own.status === "rejected" ? message(own.reason) : null })
+      if (own.status === "rejected") return
+      const { view } = get()
+      if (view.kind === "terminal" && !terminals.some((terminal) => isTerminal(terminal, view.id, nodeOf(view)))) {
+        show({ kind: "chat" })
+      }
+      if (!restored) {
+        restored = true
+        const shown = terminals.find((terminal) => terminalKey(terminal) === deps.tabStorage?.getItem(SHOWN_TERMINAL))
+        if (shown !== undefined) {
+          show(terminalView(shown.id, nodeOf(shown)))
+        }
+      }
+    }
+
+    return {
+      terminals: [],
+      view: { kind: "chat" },
+      terminalError: null,
+      refreshTerminals,
+      openTerminal: async (cwd, resume, node = SELF_NODE) => {
+        try {
+          const terminal = await api(node).open(cwd, resume)
+          set({ terminals: [...get().terminals, terminal], terminalError: null })
+          show(terminalView(terminal.id, node))
+        } catch (error) {
+          set({ terminalError: message(error) })
+        }
+      },
+      closeTerminal: async (id, node = SELF_NODE) => {
+        try {
+          await api(node).close(id)
+        } catch (error) {
+          if (!(error instanceof TerminalGone)) {
+            set({ terminalError: message(error) })
+            return
+          }
+        }
+        remove(id, node)
+      },
+      showTerminal: (id, node = SELF_NODE) => show(terminalView(id, node)),
+      showChat: () => show({ kind: "chat" }),
+      openInTerminal: async (sessionId) => {
+        const session = get().sessions[sessionId]
+        if (session === undefined || session.cwd === null || terminalRefusal(get(), session) !== null) {
+          return
+        }
+        try {
+          if (session.readiness === "ready") {
+            await get().release(sessionId)
+          }
+        } catch (error) {
+          set({ terminalError: message(error) })
+          return
+        }
+        await get().openTerminal(session.cwd, sessionId)
+      },
+      linkTerminal: (id, screen, node = SELF_NODE) =>
+        new TerminalLink(id, screen, {
+          ticket: api(node).ticket,
+          openSocket: (terminal, cursor, ticket, events) => openSocket(terminal, cursor, ticket, events, node),
+          setTimeout: deps.setTimeout,
+          ended: (terminal) => ended(terminal, node),
+        }),
+      resizeTerminal: (id, cols, rows, node = SELF_NODE) => {
+        api(node).resize(id, cols, rows).catch((error: unknown) => {
+          if (error instanceof TerminalGone) {
+            ended(id, node)
+          } else {
+            console.debug("Caudra did not resize the terminal", error)
+          }
+        })
+      },
+    }
+  }
+}

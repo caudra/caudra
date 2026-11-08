@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::time::Duration;
 
-use caudra_script::{canonical_json, sha256_hex};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
+use workcell_js_runtime::{StopHandle, canonical_json, sha256_hex};
 
 use crate::event::Audience;
 use crate::limits::LimitRefusal;
@@ -30,15 +30,18 @@ const FAILURE_SEPARATOR: &str = ": ";
 
 pub type HostResult<T> = Result<T, HostError>;
 
-/// The session a firing runs in. Host calls arrive one at a time, in call order, over the
-/// bridge from the interpreter thread.
+/// The session a firing runs in. Host calls arrive one at a time, in call order, on the thread
+/// that runs the firing.
 pub trait AutomationHost {
     /// Unix milliseconds. A dry run answers the time of the firing it replays.
     fn now_ms(&self) -> i64;
     /// A read-only comparison with a local branch. Queries are not actions or journal entries.
     fn git_compare(&self, base: &str) -> Result<Option<GitCompare>, Failure>;
-    /// Polled while the script runs, so a pause, disarm or shutdown ends the firing at once.
+    /// Polled between host calls, so a pause, disarm or shutdown ends the firing there.
     fn interrupted(&self) -> Option<Interruption>;
+    /// Takes the handle that stops the running script at its next interrupt poll, for a pause,
+    /// disarm or shutdown that arrives while the script computes.
+    fn watch(&self, _stop: StopHandle) {}
     /// Asked before the firing's first action that [`ActionKind::charges`]: cooldown,
     /// `max_per_hour` and the failure backoff. `Ok` charges the firing as acting.
     fn admit(&self) -> Result<(), LimitRefusal>;
@@ -67,7 +70,7 @@ pub enum GitOperation {
 }
 
 /// Where a request sits in its firing: its place in call order, and the position of the call
-/// in the script when Rhai knows it.
+/// in the script when the runtime reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CallSite {
     pub seq: u32,
@@ -333,7 +336,7 @@ pub struct WorkflowStarted {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HostError {
-    /// The outside world failed: the script may catch it as `#{ kind, message }`.
+    /// The outside world failed: the script may catch it as an `AutomationError` with `kind` and `message`.
     #[error(transparent)]
     Failure(#[from] Failure),
     /// Policy the host enforces, such as the origin a `url_env` resolved to. Ends the firing.
@@ -343,7 +346,7 @@ pub enum HostError {
     Interrupted(#[from] Interruption),
 }
 
-/// A failure a script may catch: `catch (err)` binds `#{ kind, message }`. Its text, which
+/// A failure a script may catch: `catch (err)` binds an `AutomationError` with `kind` and `message`. Its text, which
 /// storage keeps as the action's error, parses back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[error("{}{FAILURE_SEPARATOR}{message}", .kind.as_str())]
@@ -390,7 +393,7 @@ pub enum FailureKind {
     /// `set_goal` while the active goal is the one autopilot set, even with `replace: true`.
     GoalOwnedByAutopilot,
     InvalidArgument,
-    /// An ordinary Rhai error.
+    /// An ordinary JavaScript error.
     Script,
 }
 

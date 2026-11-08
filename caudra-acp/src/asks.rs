@@ -1,11 +1,16 @@
-use std::collections::HashMap;
+use caudra_agent::tools::native::question::asked_questions;
+use caudra_agent::types::{Answerer, QuestionEvent, QuestionSource};
+use caudra_agent::{AnswerBroker, EventSender};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::{iter, mem};
 
 use agent_client_protocol_schema::v1::{
     AgentNotification, AgentRequest, CompleteElicitationNotification, ContentBlock, ElicitationId,
-    InitializeRequest, RequestPermissionRequest, RequestPermissionResponse, SessionId,
-    SessionUpdate, TextContent, ToolCallContent, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+    ExtRequest, InitializeRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SessionId, SessionUpdate, TextContent, ToolCallContent, ToolCallId,
+    ToolCallUpdate, ToolCallUpdateFields,
 };
 use caudra_agent::ElicitAction;
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest, ElicitResponse, Elicitor};
@@ -13,18 +18,24 @@ use caudra_agent::mcp::elicitation::ElicitForm;
 use caudra_agent::mcp::elicitor::ElicitorFactory;
 use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::permissions::{
-    EngineFlag, PermissionAdvisory, PermissionAnswer, PermissionRequest as CaudraPermissionRequest,
+    EngineFlag, PermissionAdvisory, PermissionAnswer, PermissionManager,
+    PermissionRequest as CaudraPermissionRequest,
 };
+use caudra_agent::session::RunCancels;
+use caudra_agent::session::control::CancelTarget;
 use caudra_agent::tools::native::secret::{self, SecretRequest};
 use caudra_agent::tools::{
     LocalToolFn, LocalTools, QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolContext, ToolEffect,
     ToolError, ToolFailure, typed_local_tool,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::child_work::ChildTier;
-use crate::outbound::{AskKind, Outbound, PendingState, next_request_id};
+use crate::elicitation::ReplyFormat;
+use crate::outbound::{
+    AskCaps, AskKind, Outbound, PendingState, Rendering, Undeliverable, next_request_id,
+};
 use crate::session::SessionState;
 use crate::translate::OpenCalls;
 use crate::{elicitation, locked, permissions};
@@ -35,16 +46,24 @@ pub(crate) const CLIENT_QUESTIONS_VIA_PERMISSION: &str = "caudra/questionsViaPer
 /// A client that relied on that convention before the flag existed, so it is
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
+pub(crate) const NATIVE_QUESTION: &str = "_caudra/question";
+pub(crate) const NATIVE_QUESTION_RESOLVED: &str = "_caudra/question/resolved";
+pub(crate) const NATIVE_PERMISSION_RESOLVED: &str = "_caudra/permission/resolved";
 const DECISION_ADVISORY_GUIDANCE: &str = "Decision engine estimates do not authorize this action.";
 /// Joins a call's id to a child's index: a `batch` or `code` child runs as
 /// `<parent>:<n>`, and its own children append another `:<n>`.
 const CHILD_CALL_SEPARATOR: char = ':';
 const NO_SESSION: &str = "no session";
 const NO_ANSWER_CHANNEL: &str = "no answer channel";
+const RESULT_FIELD: &str = "result";
+const ACTION_FIELD: &str = "action";
+const ACCEPT_ACTION: &str = "accept";
+const CANCEL_ACTION: &str = "cancel";
 
 /// How the client said, on `initialize`, it can be asked things.
 #[derive(Clone, Default)]
 pub(crate) struct ClientProfile {
+    pub(crate) structured: bool,
     pub(crate) elicits_form: bool,
     pub(crate) elicits_url: bool,
     pub(crate) asks_via_permission: bool,
@@ -66,6 +85,14 @@ pub(crate) struct ClientUpdates {
 }
 
 impl ClientProfile {
+    pub(crate) fn ask_caps(&self) -> AskCaps {
+        AskCaps {
+            form: self.elicits_form,
+            url: self.elicits_url,
+            questions_as_permission: self.asks_via_permission,
+        }
+    }
+
     pub(crate) fn from_initialize(request: &InitializeRequest) -> Self {
         let capabilities = &request.client_capabilities;
         let session = capabilities.session.as_ref();
@@ -80,6 +107,12 @@ impl ClientProfile {
             .as_ref()
             .is_some_and(|info| info.name == PERMISSION_QUESTION_CLIENT);
         Self {
+            structured: capabilities
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(crate::structured::CAPABILITY))
+                .and_then(Value::as_u64)
+                == Some(1),
             updates: ClientUpdates {
                 compaction: session.is_some_and(|session| session.compaction.is_some()),
                 notices: session.is_some_and(|session| session.notices.is_some()),
@@ -139,10 +172,7 @@ impl ClientProfile {
     }
 }
 
-/// Shadows the Lua `question` tool: asks the client and blocks the tool call
-/// until the answer comes back. Both transports settle on the interactive
-/// answer channel, so they share `AskKind::Elicitation`; permission requests
-/// proper use their broker.
+/// Shadows the native question tool with the client's form or permission UI.
 fn question_tool(outbound: Outbound, pending: PendingState, via_permission: bool) -> LocalToolFn {
     typed_local_tool(ToolEffect::Unknown, move |input, ctx| {
         let outbound = outbound.clone();
@@ -154,35 +184,57 @@ fn question_tool(outbound: Outbound, pending: PendingState, via_permission: bool
                 .map(ToString::to_string)
                 .ok_or(NO_SESSION)?;
             let tool_call_id = shown_tool_call(&ctx);
-            let request = if via_permission {
-                AgentRequest::RequestPermissionRequest(
+            let (request, rendering) = if via_permission {
+                let request =
                     elicitation::question_permission_request(&session_id, tool_call_id, &input)
-                        .map_err(unaskable)?,
+                        .map_err(unaskable)?;
+                (
+                    AgentRequest::RequestPermissionRequest(request),
+                    Rendering::QuestionAsPermission,
                 )
             } else {
-                AgentRequest::CreateElicitationRequest(
-                    elicitation::form_request(&session_id, tool_call_id, &input)
-                        .map_err(unaskable)?,
+                let request = elicitation::form_request(&session_id, tool_call_id, &input)
+                    .map_err(unaskable)?;
+                (
+                    AgentRequest::CreateElicitationRequest(request),
+                    Rendering::Form,
                 )
             };
-            let rx = ctx.user_response_rx.as_ref().ok_or(NO_ANSWER_CHANNEL)?;
+            let rx = ctx.answers.as_ref().ok_or(NO_ANSWER_CHANNEL)?;
 
-            let guard = rx.lock().await;
-            let id = outbound.ask(&pending, AskKind::Elicitation, request);
+            let guard = rx
+                .ask(
+                    &ctx.event_tx,
+                    QuestionEvent {
+                        questions: asked_questions(&input),
+                        call_id: ctx.tool_use_id.clone(),
+                        ..QuestionEvent::default()
+                    },
+                )
+                .await;
+            let Ok(id) = outbound.ask(
+                &pending,
+                AskKind::Elicitation {
+                    request_id: guard.request_id().to_owned(),
+                    reply: ReplyFormat::Question {
+                        input: input.clone(),
+                        via_permission,
+                    },
+                },
+                rendering,
+                request,
+                None,
+            ) else {
+                return Ok(elicitation::DISMISSED.to_owned());
+            };
             let response = ctx.cancel.race(guard.recv_async()).await;
-            // Cleared while still holding the channel, so a stale id cannot
-            // clobber whatever ask comes next.
-            let _ = locked(&pending).asks.remove(&id);
+            outbound.forget(&pending, id);
             drop(guard);
 
             let Ok(Ok(raw)) = response else {
                 return Ok(elicitation::DISMISSED.to_owned());
             };
-            Ok(if via_permission {
-                elicitation::format_permission_answer(&input, &raw)
-            } else {
-                elicitation::format_response(&input, &raw)
-            })
+            Ok(elicitation::format_native_answer(&input, &raw))
         })
     })
 }
@@ -206,7 +258,7 @@ fn secret_tool(outbound: Outbound, pending: PendingState) -> LocalToolFn {
                 .map(ToString::to_string)
                 .ok_or(NO_SESSION)?;
             let rx = ctx
-                .user_response_rx
+                .answers
                 .as_ref()
                 .ok_or_else(|| ToolError::new(ToolFailure::Other, secret::NO_UI))?;
             let create = elicitation::secret_request(
@@ -215,19 +267,35 @@ fn secret_tool(outbound: Outbound, pending: PendingState) -> LocalToolFn {
                 &request,
                 secrets.contains(&request.name),
             );
-            let guard = rx.lock().await;
-            let id = outbound.ask(
+            let guard = rx
+                .ask(
+                    &ctx.event_tx,
+                    QuestionEvent {
+                        questions: vec![request.question(secrets.contains(&request.name))],
+                        call_id: ctx.tool_use_id.clone(),
+                        ..QuestionEvent::default()
+                    },
+                )
+                .await;
+            let Ok(id) = outbound.ask(
                 &pending,
-                AskKind::Elicitation,
+                AskKind::Elicitation {
+                    request_id: guard.request_id().to_owned(),
+                    reply: ReplyFormat::Secret,
+                },
+                Rendering::Form,
                 AgentRequest::CreateElicitationRequest(create),
-            );
+                None,
+            ) else {
+                return Err(ToolError::new(ToolFailure::Other, secret::NO_UI));
+            };
             let response = ctx.cancel.race(guard.recv_async()).await;
-            let _ = locked(&pending).asks.remove(&id);
+            outbound.forget(&pending, id);
             drop(guard);
             let Ok(Ok(raw)) = response else {
                 return Err(ToolError::new(ToolFailure::Cancelled, secret::CANCELLED));
             };
-            secret::store(secrets, &request.name, elicitation::secret_reply(&raw))
+            secret::store(secrets, &request.name, secret::SecretReply::decode(&raw))
                 .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error.to_string()))
         })
     })
@@ -252,6 +320,8 @@ pub(crate) struct McpElicitor {
     client: McpElicitors,
     session_id: String,
     tool_call_id: Option<String>,
+    answers: Arc<AnswerBroker>,
+    events: EventSender,
     /// The id each URL elicitation was forwarded under, by its server and the
     /// server's own id, so the server's completion notice reaches the client.
     forwarded_urls: Mutex<HashMap<(String, String), String>>,
@@ -262,11 +332,15 @@ impl McpElicitor {
         client: McpElicitors,
         session_id: String,
         tool_call_id: Option<String>,
+        answers: Arc<AnswerBroker>,
+        events: EventSender,
     ) -> Self {
         Self {
             client,
             session_id,
             tool_call_id,
+            answers,
+            events,
             forwarded_urls: Mutex::default(),
         }
     }
@@ -274,13 +348,13 @@ impl McpElicitor {
 
 /// Forgets an ask whose wait was dropped, so its late result is discarded.
 struct ForgetAsk<'a> {
-    pending: &'a PendingState,
+    client: &'a McpElicitors,
     id: i64,
 }
 
 impl Drop for ForgetAsk<'_> {
     fn drop(&mut self) {
-        locked(self.pending).asks.remove(&self.id);
+        self.client.outbound.forget(&self.client.pending, self.id);
     }
 }
 
@@ -289,11 +363,12 @@ impl ElicitorFactory for McpElicitors {
     /// subagent's call is scoped to the parent's tool call, the only one of
     /// its calls the client has seen.
     fn for_call(&self, ctx: &ToolContext) -> Option<Arc<dyn Elicitor>> {
-        ctx.user_response_rx.as_ref()?;
         Some(Arc::new(McpElicitor::new(
             self.clone(),
             ctx.session_id.as_ref()?.to_string(),
             shown_tool_call(ctx),
+            Arc::clone(ctx.answers.as_ref()?),
+            ctx.event_tx.clone(),
         )))
     }
 }
@@ -315,9 +390,13 @@ impl Elicitor for McpElicitor {
         request: ElicitRequest,
     ) -> BoxFuture<'a, ElicitResponse> {
         Box::pin(async move {
-            let (rendered, form) = match &request.mode {
-                ElicitMode::Form { schema } => (self.client.form, ElicitForm::parse(schema).ok()),
-                ElicitMode::Url { .. } => (self.client.url, None),
+            let (rendered, rendering, form) = match &request.mode {
+                ElicitMode::Form { schema } => (
+                    self.client.form,
+                    Rendering::Form,
+                    ElicitForm::parse(schema).ok(),
+                ),
+                ElicitMode::Url { .. } => (self.client.url, Rendering::Url, None),
             };
             if !rendered {
                 return ElicitResponse::unanswered(ElicitAction::Decline);
@@ -335,6 +414,39 @@ impl Elicitor for McpElicitor {
                     return ElicitResponse::unanswered(ElicitAction::Decline);
                 }
             };
+            let answer = self
+                .answers
+                .ask(
+                    &self.events,
+                    QuestionEvent {
+                        questions: form.as_ref().map(ElicitForm::questions).unwrap_or_default(),
+                        source: Some(QuestionSource::Mcp {
+                            server: server.to_owned(),
+                            kind: request.kind,
+                            message: request.message.clone(),
+                            url: match &request.mode {
+                                ElicitMode::Url { url, .. } => Some(url.clone()),
+                                _ => None,
+                            },
+                        }),
+                        call_id: self.tool_call_id.clone(),
+                        ..QuestionEvent::default()
+                    },
+                )
+                .await;
+            let asked = self.client.outbound.ask(
+                &self.client.pending,
+                AskKind::Elicitation {
+                    request_id: answer.request_id().to_owned(),
+                    reply: ReplyFormat::Mcp,
+                },
+                rendering,
+                AgentRequest::CreateElicitationRequest(create),
+                None,
+            );
+            let Ok(id) = asked else {
+                return ElicitResponse::unanswered(ElicitAction::Cancel);
+            };
             if let ElicitMode::Url {
                 elicitation_id: Some(server_id),
                 ..
@@ -342,18 +454,12 @@ impl Elicitor for McpElicitor {
             {
                 locked(&self.forwarded_urls).insert((server.to_owned(), server_id), forwarded_id);
             }
-            let (answer_tx, answer) = flume::bounded(1);
-            let id = self.client.outbound.ask(
-                &self.client.pending,
-                AskKind::McpElicitation(answer_tx),
-                AgentRequest::CreateElicitationRequest(create),
-            );
             let _forget = ForgetAsk {
-                pending: &self.client.pending,
+                client: &self.client,
                 id,
             };
-            let result = answer.recv_async().await.unwrap_or(Value::Null);
-            elicitation::mcp_response(result, form.as_ref())
+            let result = answer.recv_async().await.unwrap_or_default();
+            elicitation::mcp_answer(&result, form.as_ref())
         })
     }
 
@@ -369,36 +475,94 @@ impl Elicitor for McpElicitor {
     }
 }
 
-/// Hands the client's answer to whatever in `session` waits on it.
-pub(crate) fn settle(session: &SessionState, kind: AskKind, raw: &Value) {
+/// Settles as cancelled each of `ids` that [`Outbound::join`] or
+/// [`Outbound::attach`] found nobody can be sent, unless one was sent it
+/// since.
+pub(crate) fn cancel_unsent(session: &SessionState, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    for (_, kind) in session.outbound.withdraw_unsent(&session.pending, ids) {
+        let cancelled = match kind {
+            AskKind::Permission { .. } | AskKind::ResolvedPermission => {
+                json!(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Cancelled
+                ))
+            }
+            AskKind::Elicitation { .. } => {
+                json!({ ACTION_FIELD: CANCEL_ACTION })
+            }
+        };
+        settle(
+            session,
+            kind,
+            &json!({ RESULT_FIELD: cancelled }),
+            false,
+            Answerer::User,
+        );
+    }
+}
+
+/// A connection sent a stand-in saw no question, so its acceptance cancels.
+pub(crate) fn settle(
+    session: &SessionState,
+    kind: AskKind,
+    raw: &Value,
+    replaced: bool,
+    by: Answerer,
+) {
+    let raw = &*as_shown(raw, replaced);
     match kind {
         AskKind::Permission {
             request_id,
             exact_project_deny,
+            ..
         } => {
-            let permissions = &session.handle.permissions;
+            let permissions = session.owner.permissions();
             let answer = permission_answer(raw, exact_project_deny);
-            if !permissions.answer(&request_id, answer)
+            if !permissions.answer_as(&request_id, answer, by.clone())
                 && permissions.pending_request(&request_id).is_some()
             {
                 warn!(%request_id, "permission response failed; denying request");
-                permissions.answer(&request_id, PermissionAnswer::Deny);
+                permissions.answer_as(&request_id, PermissionAnswer::Deny, by);
             }
         }
         AskKind::ResolvedPermission => {}
         // The waiting question tool parses this; an error response decodes to
         // nothing and counts as a dismissal.
-        AskKind::Elicitation => {
-            let answer = raw
-                .get("result")
-                .cloned()
-                .unwrap_or(Value::Null)
-                .to_string();
-            let _ = session.handle.answer_tx.send(answer);
+        AskKind::Elicitation { request_id, reply } => {
+            let result = raw.get(RESULT_FIELD).cloned().unwrap_or(Value::Null);
+            session
+                .owner
+                .answers()
+                .answer_as(&request_id, reply.decode(&result), by);
         }
-        AskKind::McpElicitation(answer) => {
-            let _ = answer.send(raw.get("result").cloned().unwrap_or(Value::Null));
-        }
+    }
+}
+
+/// `raw`, but a cancel where it accepts a form, or picks a permission
+/// option other than a rejection, its connection was sent as a stand-in.
+fn as_shown(raw: &Value, replaced: bool) -> Cow<'_, Value> {
+    let Some(result) = raw.get(RESULT_FIELD).filter(|_| replaced) else {
+        return Cow::Borrowed(raw);
+    };
+    let accepts = result.get(ACTION_FIELD).and_then(Value::as_str) == Some(ACCEPT_ACTION);
+    let approves =
+        serde_json::from_value::<RequestPermissionResponse>(result.clone()).is_ok_and(|response| {
+            match response.outcome {
+                RequestPermissionOutcome::Selected(selected) => {
+                    !permissions::rejects(&selected.option_id.0)
+                }
+                _ => false,
+            }
+        });
+    if accepts {
+        Cow::Owned(json!({ RESULT_FIELD: { ACTION_FIELD: CANCEL_ACTION } }))
+    } else if approves {
+        let cancelled = RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
+        Cow::Owned(json!({ RESULT_FIELD: cancelled }))
+    } else {
+        Cow::Borrowed(raw)
     }
 }
 
@@ -436,39 +600,72 @@ pub(crate) fn shown_call<'a>(announced: &OpenCalls, id: &'a str) -> &'a str {
 /// The request keeps its own title, content, and input, so the user approves
 /// the inner call even when it is shown on its parent's card.
 pub(crate) fn request_permission(
-    outbound: &Outbound,
-    pending: &PendingState,
+    asker: &PermissionAsker<'_>,
     sid: &SessionId,
     announced: &OpenCalls,
     request: CaudraPermissionRequest,
 ) {
     let tool_call_id = shown_call(announced, &request.id).to_owned();
-    ask_permission(outbound, pending, sid, tool_call_id, request);
+    ask_permission(asker, sid, tool_call_id, request, None);
 }
 
-/// Asks the client about `request` on the card `tool_call_id` names.
+/// Where a session's permission requests go: its client, and the broker
+/// that settles one no connection could be sent.
+pub(crate) struct PermissionAsker<'a> {
+    pub(crate) outbound: &'a Outbound,
+    pub(crate) pending: &'a PendingState,
+    pub(crate) permissions: &'a PermissionManager,
+}
+
+/// Asks the client about `request` on the card `tool_call_id` names, for
+/// `subagent` when one asks. One no connection could be sent is settled as
+/// a client cancelling it would.
 pub(crate) fn ask_permission(
-    outbound: &Outbound,
-    pending: &PendingState,
+    asker: &PermissionAsker<'_>,
     sid: &SessionId,
     tool_call_id: String,
     request: CaudraPermissionRequest,
+    subagent: Option<&str>,
 ) {
-    let fields = ToolCallUpdateFields::new()
-        .title(request.presentation.action.clone())
-        .content(permission_content(&request))
-        .raw_input(request.input.clone());
-    let tool_call_id = ToolCallId::from(tool_call_id);
-    let client_request = AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
-        sid.clone(),
-        ToolCallUpdate::new(tool_call_id, fields),
-        permissions::permission_options(),
-    ));
+    let client_request = permission_request(sid, tool_call_id.clone(), &request);
+    let exact_project_deny = permissions::exact_project_deny_is_representable(&request);
     let kind = AskKind::Permission {
         request_id: request.id.clone(),
-        exact_project_deny: permissions::exact_project_deny_is_representable(&request),
+        exact_project_deny,
+        tool_call_id,
     };
-    outbound.ask(pending, kind, client_request);
+    let asked = asker.outbound.ask(
+        asker.pending,
+        kind,
+        Rendering::Permission,
+        client_request,
+        subagent,
+    );
+    if asked == Err(Undeliverable) {
+        let cancelled = permissions::outcome_to_answer(
+            &RequestPermissionOutcome::Cancelled,
+            exact_project_deny,
+        );
+        asker.permissions.answer(&request.id, cancelled);
+    }
+}
+
+/// What the client is asked about `request`, on the card `tool_call_id`
+/// names.
+fn permission_request(
+    sid: &SessionId,
+    tool_call_id: String,
+    request: &CaudraPermissionRequest,
+) -> AgentRequest {
+    let fields = ToolCallUpdateFields::new()
+        .title(request.presentation.action.clone())
+        .content(permission_content(request))
+        .raw_input(request.input.clone());
+    AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
+        sid.clone(),
+        ToolCallUpdate::new(ToolCallId::from(tool_call_id), fields),
+        permissions::permission_options(),
+    ))
 }
 
 fn permission_content(request: &CaudraPermissionRequest) -> Vec<ToolCallContent> {
@@ -501,36 +698,37 @@ fn permission_content(request: &CaudraPermissionRequest) -> Vec<ToolCallContent>
     )))]
 }
 
-pub(crate) fn update_presented_permission(
-    outbound: &Outbound,
-    pending: &PendingState,
-    sid: &SessionId,
-    announced: &OpenCalls,
-    request: &CaudraPermissionRequest,
-) {
-    let tool_call_id = shown_call(announced, &request.id).to_owned();
-    present_permission_update(outbound, pending, sid, tool_call_id, request);
-}
-
-/// Shows the client what changed about a request it is still asking about.
+/// Shows the client what changed about a request it is still asking about,
+/// for `subagent` when one asks: only to the connections that know it, on
+/// the card each ask of it was asked on, and asks it as it is now of
+/// whoever attaches later. A browser asked it is asked it again, and one
+/// shown less of the change answers as one sent a stand-in.
 pub(crate) fn present_permission_update(
     outbound: &Outbound,
     pending: &PendingState,
     sid: &SessionId,
-    tool_call_id: String,
     request: &CaudraPermissionRequest,
+    subagent: Option<&str>,
 ) {
-    let active = locked(pending).asks.values().any(
-        |kind| matches!(kind, AskKind::Permission { request_id, .. } if request_id == &request.id),
-    );
-    if active {
-        outbound.session_update(
-            sid,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                ToolCallId::from(tool_call_id),
-                ToolCallUpdateFields::new().content(permission_content(request)),
-            )),
-        );
+    let mut by_card: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for (&id, kind) in &locked(pending).asks {
+        if let AskKind::Permission {
+            request_id,
+            tool_call_id,
+            ..
+        } = kind
+            && request_id == &request.id
+        {
+            by_card.entry(tool_call_id.clone()).or_default().push(id);
+        }
+    }
+    for (tool_call_id, asks) in by_card {
+        let amended = permission_request(sid, tool_call_id.clone(), request);
+        let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            ToolCallId::from(tool_call_id),
+            ToolCallUpdateFields::new().content(permission_content(request)),
+        ));
+        outbound.amend_asks(&asks, sid, update, &amended, subagent);
     }
 }
 
@@ -562,27 +760,98 @@ pub(crate) fn resolve_presented_permission(
     }
 }
 
+pub(crate) fn resolve_presented_question(
+    outbound: &Outbound,
+    pending: &PendingState,
+    request_id: &str,
+) {
+    let ids: Vec<_> = locked(pending)
+        .asks
+        .iter()
+        .filter_map(|(&id, kind)| match kind {
+            AskKind::Elicitation {
+                request_id: candidate,
+                ..
+            } if candidate == request_id => Some(id),
+            _ => None,
+        })
+        .collect();
+    for id in ids {
+        outbound.forget(pending, id);
+    }
+}
+
+pub(crate) fn present_native_question(
+    outbound: &Outbound,
+    pending: &PendingState,
+    sid: &SessionId,
+    question: &QuestionEvent,
+    subagent: Option<&str>,
+) {
+    let payload = json!({"sessionId": sid, "question": question, "subagentId": subagent});
+    let Ok(params) = serde_json::value::to_raw_value(&payload) else {
+        return;
+    };
+    let request_id = &question.request_id;
+    if outbound
+        .ask(
+            pending,
+            AskKind::Elicitation {
+                request_id: request_id.clone(),
+                reply: ReplyFormat::Native,
+            },
+            Rendering::NativeQuestion,
+            AgentRequest::ExtMethodRequest(ExtRequest::new(NATIVE_QUESTION, params.into())),
+            subagent,
+        )
+        .is_err()
+    {
+        warn!(%request_id, "native question could not be sent to ACP clients");
+    }
+}
+
+pub(crate) fn accepts_response(pending: &PendingState, id: i64, raw: &Value) -> bool {
+    !matches!(
+        locked(pending).asks.get(&id),
+        Some(AskKind::Elicitation {
+            reply: ReplyFormat::Native,
+            ..
+        })
+    ) || raw
+        .get(RESULT_FIELD)
+        .and_then(|result| result.get("reply"))
+        .is_some()
+}
+
 /// Takes back every question `session` still has before its client: the
 /// client is told each is withdrawn, and whatever waits on one hears a deny
-/// or a cancel. A question tool's wait ends with the cancelled run instead,
-/// since an answer it no longer reads would reach its next question.
-pub(crate) fn withdraw_asks(session: &SessionState, outbound: &Outbound) {
+/// or a cancel. The running run is cancelled before any of them lands, so the
+/// call that asked never hands its deny to the model as the run goes on.
+pub(crate) fn withdraw_asks(session: &SessionState, cancels: &RunCancels) {
     let asks = mem::take(&mut locked(&session.pending).asks);
+    if asks
+        .values()
+        .any(|kind| !matches!(kind, AskKind::ResolvedPermission))
+    {
+        cancels.cancel(CancelTarget::Current);
+    }
     for (id, kind) in asks {
         match kind {
             AskKind::ResolvedPermission => continue,
             AskKind::Permission { request_id, .. } => {
                 session
-                    .handle
-                    .permissions
+                    .owner
+                    .permissions()
                     .answer(&request_id, PermissionAnswer::Deny);
             }
-            AskKind::Elicitation => {}
-            AskKind::McpElicitation(answer) => {
-                let _ = answer.send(Value::Null);
+            AskKind::Elicitation { request_id, reply } => {
+                session
+                    .owner
+                    .answers()
+                    .answer(&request_id, reply.decode(&Value::Null));
             }
         }
-        outbound.cancel_request(id);
+        session.outbound.cancel_request(id);
     }
 }
 
@@ -591,6 +860,7 @@ mod tests {
     use caudra_agent::permissions::PermissionLifetime;
     use caudra_agent::secrets::SecretVaults;
     use caudra_agent::tools::test_support::stub_ctx;
+    use caudra_agent::types::AskedQuestion;
     use caudra_agent::{AgentMode, McpCallFacts, McpServerKind};
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
@@ -599,10 +869,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::outbound::CANCEL_REQUEST_METHOD;
+    use crate::outbound::{Answer, CANCEL_REQUEST_METHOD, ConnectionId};
     use crate::test_support::{
         ADVISORY_PROBABILITY, ANSWERED_ID, CAUDRA_REQUEST_ID, DELETE_CAUTION, MCP_TOOL_CALL,
-        advisory_request, allow_once, mcp_form, selected_permission,
+        TestServer, advisory_request, allow_once, mcp_form, permission_manager,
+        selected_permission, settled,
     };
 
     const UPLOAD_CAUTION: &str = "Decision engine caution: May upload or send data (88%).";
@@ -622,6 +893,85 @@ mod tests {
     /// Some providers mint ids that already contain the separator.
     const COLON_CALL: &str = "functions.batch:3";
     const COLON_CALL_CHILD: &str = "functions.batch:3:0";
+    const DECLINE_ACTION: &str = "decline";
+    /// A line limit no elicitation's routing fits in.
+    const SMALL_LINE: usize = 1024;
+    const UNROUTABLE_LINE: usize = 1;
+
+    #[test_case(SMALL_LINE, false; "stand_in_cannot_answer")]
+    #[test_case(UNROUTABLE_LINE, false; "unroutable_question_keeps_native_owner")]
+    #[test_case(UNROUTABLE_LINE, true; "late_unroutable_client_keeps_question_replay")]
+    fn an_unreadable_native_question_waits_for_a_client_that_can_read_it(
+        max_line: usize,
+        late: bool,
+    ) {
+        let mut test = Box::new(TestServer::with_session());
+        let _requests = test.adopt_session_control();
+        test.session_mut().outbound = Outbound::unattached();
+        let (limited, frames) = test.connect_taking(max_line);
+        if !late {
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&limited].outbound)
+                    .is_empty()
+            );
+        }
+        let question = QuestionEvent {
+            request_id: test.answers.request_id().to_owned(),
+            questions: vec![AskedQuestion {
+                question: MCP_NOTE.repeat(SMALL_LINE),
+                ..AskedQuestion::default()
+            }],
+            ..QuestionEvent::default()
+        };
+        present_native_question(
+            &test.session().outbound,
+            &test.session().pending,
+            &test.sid,
+            &question,
+            None,
+        );
+        if late {
+            let unsent = test
+                .session()
+                .outbound
+                .join(&test.server.connections[&limited].outbound);
+            assert!(unsent.is_empty());
+            cancel_unsent(test.session(), &unsent);
+        }
+        if max_line == SMALL_LINE {
+            let shown = frames.try_recv().unwrap().message();
+            assert_eq!(shown["method"], NATIVE_QUESTION);
+            assert_eq!(shown["params"]["_meta"]["caudra"]["replaced"], true);
+            test.server.server.handle_response(
+                limited,
+                &json!({"id": shown["id"], "result": {"reply": MCP_NOTE}}),
+            );
+        } else {
+            assert!(frames.is_empty());
+        }
+        assert!(
+            test.session()
+                .owner
+                .answers()
+                .is_pending(test.answers.request_id())
+        );
+        let (readable, readable_frames) = test.connect();
+        assert!(
+            test.session()
+                .outbound
+                .join(&test.server.connections[&readable].outbound)
+                .is_empty()
+        );
+        let whole = readable_frames.try_recv().unwrap().message();
+        assert_eq!(whole["params"]["question"], json!(question));
+        test.server.server.handle_response(
+            readable,
+            &json!({"id": whole["id"], "result": {"reply": MCP_NOTE}}),
+        );
+        assert_eq!(test.answers.try_recv().unwrap(), MCP_NOTE);
+    }
 
     #[test_case(EngineFlag::Deletes, ADVISORY_PROBABILITY, Some(DELETE_CAUTION); "known_caution")]
     #[test_case(EngineFlag::Uploads, ADVISORY_PROBABILITY, Some(UPLOAD_CAUTION); "upload_caution")]
@@ -671,8 +1021,14 @@ mod tests {
         let sid = SessionId::from(SessionRef::generate().to_string());
         let announced = OpenCalls::new();
         let mut request = advisory_request(EngineFlag::Deletes, ADVISORY_PROBABILITY);
-        request_permission(&outbound, &pending, &sid, &announced, request.clone());
-        let initial = out_rx.try_recv().unwrap().message;
+        let permissions = permission_manager();
+        let asker = PermissionAsker {
+            outbound: &outbound,
+            pending: &pending,
+            permissions: &permissions,
+        };
+        request_permission(&asker, &sid, &announced, request.clone());
+        let initial = out_rx.try_recv().unwrap().message();
         assert!(
             initial["params"]["toolCall"]["content"][0]["content"]["text"]
                 .as_str()
@@ -681,8 +1037,8 @@ mod tests {
         );
         let pending_id = *locked(&pending).asks.keys().next().unwrap();
         request.presentation.advisories[0].flag = EngineFlag::Uploads;
-        update_presented_permission(&outbound, &pending, &sid, &announced, &request);
-        let updated = out_rx.try_recv().unwrap().message;
+        present_permission_update(&outbound, &pending, &sid, &request, None);
+        let updated = out_rx.try_recv().unwrap().message();
         assert_eq!(updated["method"], "session/update");
         assert_eq!(updated["params"]["update"]["toolCallId"], CAUDRA_REQUEST_ID);
         assert!(updated["params"]["update"]["rawInput"].is_null());
@@ -690,11 +1046,49 @@ mod tests {
         assert!(locked(&pending).asks.contains_key(&pending_id));
         resolve_presented_permission(&outbound, &pending, CAUDRA_REQUEST_ID);
         assert_eq!(
-            out_rx.try_recv().unwrap().message["method"],
+            out_rx.try_recv().unwrap().message()["method"],
             CANCEL_REQUEST_METHOD
         );
-        update_presented_permission(&outbound, &pending, &sid, &announced, &request);
+        present_permission_update(&outbound, &pending, &sid, &request, None);
         assert!(out_rx.is_empty());
+    }
+
+    /// A connection shown an open permission whole, then only part of a
+    /// change to what it shows, answers it as one sent a stand-in.
+    #[test_case(MCP_NOTE.len() => false ; "a_change_shown_whole")]
+    #[test_case(SMALL_LINE => true ; "a_change_shown_shortened")]
+    fn a_permission_changed_past_the_line_limit_is_answered_as_a_stand_in(
+        note_bytes: usize,
+    ) -> bool {
+        let (outbound, frames) = Outbound::connection(ConnectionId::TEST, usize::MAX, SMALL_LINE);
+        outbound.renders(&AskCaps::default());
+        let pending = PendingState::default();
+        let sid = SessionId::from(SessionRef::generate().to_string());
+        let announced = OpenCalls::new();
+        let mut request = advisory_request(EngineFlag::Deletes, f64::NAN);
+        let permissions = permission_manager();
+        let asker = PermissionAsker {
+            outbound: &outbound,
+            pending: &pending,
+            permissions: &permissions,
+        };
+        request_permission(&asker, &sid, &announced, request.clone());
+        let asked = frames.queue.try_recv().unwrap().message();
+        assert!(asked["params"]["_meta"].is_null(), "{asked}");
+        let id = *locked(&pending).asks.keys().next().unwrap();
+        request.mcp = Some(McpCallFacts {
+            kind: McpServerKind::HomeAssistant,
+            read_only: false,
+            note: Some("n".repeat(note_bytes)),
+        });
+
+        present_permission_update(&outbound, &pending, &sid, &request, None);
+
+        let Answer::First { replaced, .. } = outbound.answer(&pending, id, ConnectionId::TEST)
+        else {
+            panic!("the first answer");
+        };
+        replaced
     }
 
     /// The client approves on a card it has, but answers the broker's own
@@ -716,8 +1110,14 @@ mod tests {
         let mut request = advisory_request(EngineFlag::Deletes, ADVISORY_PROBABILITY);
         request.id = request_id.to_owned();
 
-        request_permission(&outbound, &pending, &sid, &announced, request.clone());
-        let asked = out_rx.try_recv().unwrap().message;
+        let permissions = permission_manager();
+        let asker = PermissionAsker {
+            outbound: &outbound,
+            pending: &pending,
+            permissions: &permissions,
+        };
+        request_permission(&asker, &sid, &announced, request.clone());
+        let asked = out_rx.try_recv().unwrap().message();
         assert_eq!(asked["params"]["toolCall"]["toolCallId"], shown);
         assert_eq!(
             asked["params"]["toolCall"]["title"],
@@ -729,9 +1129,49 @@ mod tests {
             Some(AskKind::Permission { request_id: asked_for, .. }) if asked_for == request_id
         ));
 
-        update_presented_permission(&outbound, &pending, &sid, &announced, &request);
-        let updated = out_rx.try_recv().unwrap().message;
+        present_permission_update(&outbound, &pending, &sid, &request, None);
+        let updated = out_rx.try_recv().unwrap().message();
         assert_eq!(updated["params"]["update"]["toolCallId"], shown);
+    }
+
+    /// A change to an open permission is shown, and asked again, on the card
+    /// it was asked on, which is not the one its own id names.
+    #[test]
+    fn a_changed_permission_stays_on_the_card_it_was_asked_on() {
+        let (outbound, frames) = Outbound::connection(ConnectionId::TEST, usize::MAX, SMALL_LINE);
+        outbound.renders(&AskCaps::default());
+        let pending = PendingState::default();
+        let sid = SessionId::from(SessionRef::generate().to_string());
+        let mut request = advisory_request(EngineFlag::Deletes, ADVISORY_PROBABILITY);
+        request.id = MCP_CHILD_CALL.to_owned();
+        let permissions = permission_manager();
+        let asker = PermissionAsker {
+            outbound: &outbound,
+            pending: &pending,
+            permissions: &permissions,
+        };
+        ask_permission(
+            &asker,
+            &sid,
+            MCP_TOOL_CALL.to_owned(),
+            request.clone(),
+            None,
+        );
+        request.presentation.advisories[0].flag = EngineFlag::Uploads;
+
+        present_permission_update(&outbound, &pending, &sid, &request, None);
+
+        let cards: Vec<Value> = frames
+            .queue
+            .drain()
+            .map(|frame| {
+                let message = frame.message();
+                let params = &message["params"];
+                let card = params.get("update").unwrap_or(&params["toolCall"]);
+                card["toolCallId"].clone()
+            })
+            .collect();
+        assert_eq!(cards, [MCP_TOOL_CALL; 3]);
     }
 
     fn allow_exact(lifetime: PermissionLifetime) -> PermissionAnswer {
@@ -766,6 +1206,8 @@ mod tests {
             },
             SessionRef::generate().to_string(),
             Some(MCP_TOOL_CALL.into()),
+            Arc::default(),
+            EventSender::new(flume::unbounded().0, 0),
         )
     }
 
@@ -777,6 +1219,96 @@ mod tests {
             },
             ..mcp_form()
         }
+    }
+
+    fn answer(action: &str) -> Value {
+        json!({ "id": ANSWERED_ID, RESULT_FIELD: { ACTION_FIELD: action, "content": {} } })
+    }
+
+    /// A connection sent a form as a stand-in was shown none of it, so its
+    /// acceptance cancels; any other answer, and any other connection's
+    /// acceptance, stands.
+    #[test_case(ACCEPT_ACTION, true, CANCEL_ACTION ; "a_stand_in_accepted_cancels")]
+    #[test_case(ACCEPT_ACTION, false, ACCEPT_ACTION ; "the_form_accepted_accepts")]
+    #[test_case(DECLINE_ACTION, true, DECLINE_ACTION ; "a_stand_in_declined_declines")]
+    fn an_answer_counts_only_what_its_connection_was_shown(
+        action: &str,
+        replaced: bool,
+        settled: &str,
+    ) {
+        let raw = answer(action);
+
+        let shown = as_shown(&raw, replaced);
+
+        assert_eq!(shown[RESULT_FIELD][ACTION_FIELD], settled);
+    }
+
+    /// A question takes only the answer to its own ask: one left on the
+    /// shared channel for an earlier ask, such as its cancel, is dropped.
+    #[test]
+    fn a_question_takes_only_the_answer_to_its_own_ask() {
+        let broker = AnswerBroker::default();
+        let events = EventSender::new(flume::unbounded().0, 0);
+        let earlier = broker.register(&events, |request_id| {
+            caudra_agent::AgentEvent::AuthRequired { request_id }
+        });
+        let current = broker.register(&events, |request_id| {
+            caudra_agent::AgentEvent::AuthRequired { request_id }
+        });
+        let stale_id = earlier.request_id().to_owned();
+        drop(earlier);
+        assert!(!broker.answer(&stale_id, CANCEL_ACTION.into()));
+        assert!(broker.answer(current.request_id(), ACCEPT_ACTION.into()));
+        assert_eq!(current.try_recv().unwrap(), ACCEPT_ACTION);
+        assert!(!broker.answer(current.request_id(), CANCEL_ACTION.into()));
+    }
+
+    /// A connection sent a permission request, or a question asked as one,
+    /// as a stand-in was shown none of the call, so only a rejection it
+    /// picks stands and any other pick cancels; a connection sent it whole
+    /// answers as it picked.
+    #[test_case("allow_once", true => json!({"outcome": "cancelled"}) ; "a_stand_in_allowed_once_cancels")]
+    #[test_case("allow_always", true => json!({"outcome": "cancelled"}) ; "a_stand_in_allowed_always_cancels")]
+    #[test_case("answer_0", true => json!({"outcome": "cancelled"}) ; "a_stand_in_question_answered_cancels")]
+    #[test_case("reject_once", true => json!({"outcome": "selected", "optionId": "reject_once"}) ; "a_stand_in_rejected_once_rejects")]
+    #[test_case("reject_always", true => json!({"outcome": "selected", "optionId": "reject_always"}) ; "a_stand_in_rejected_always_rejects")]
+    #[test_case("allow_once", false => json!({"outcome": "selected", "optionId": "allow_once"}) ; "the_request_allowed_allows")]
+    fn a_permission_answer_counts_only_what_its_connection_was_shown(
+        option: &str,
+        replaced: bool,
+    ) -> Value {
+        let raw = selected_permission(ANSWERED_ID, option);
+
+        as_shown(&raw, replaced)[RESULT_FIELD]["outcome"].clone()
+    }
+
+    /// An elicitation whose routing no connection's line limit takes is
+    /// settled as cancelled at once, and nothing waits on it.
+    #[test]
+    fn an_mcp_elicitation_no_connection_can_be_sent_is_cancelled() {
+        let (outbound, frames) = Outbound::connection(ConnectionId::TEST, usize::MAX, SMALL_LINE);
+        outbound.renders(&AskCaps {
+            url: true,
+            ..AskCaps::default()
+        });
+        let pending = PendingState::default();
+        let elicitor = url_elicitor(outbound, Arc::clone(&pending), true);
+        let request = ElicitRequest {
+            mode: ElicitMode::Url {
+                url: format!("{MCP_URL}?{}", "q".repeat(SMALL_LINE)),
+                elicitation_id: Some(MCP_ELICITATION_ID.into()),
+            },
+            ..mcp_form()
+        };
+
+        let response = smol::block_on(settled(
+            "the unsendable elicitation",
+            elicitor.elicit(MCP_SERVER, request),
+        ));
+
+        assert_eq!(response, ElicitResponse::unanswered(ElicitAction::Cancel));
+        assert!(frames.queue.is_empty());
+        assert!(locked(&pending).asks.is_empty());
     }
 
     #[test]
@@ -801,24 +1333,28 @@ mod tests {
         let (response, forwarded) = smol::block_on(smol::future::zip(
             elicitor.elicit(MCP_SERVER, url_request()),
             async {
-                let asked = out_rx.recv_async().await.unwrap().message;
-                let Some(AskKind::McpElicitation(answer)) =
+                let asked = out_rx.recv_async().await.unwrap().message();
+                let Some(AskKind::Elicitation { request_id, reply }) =
                     locked(&pending).asks.remove(&asked["id"].as_i64().unwrap())
                 else {
                     panic!("an MCP elicitation is outstanding");
                 };
-                answer
-                    .send(serde_json::json!({"action": "accept"}))
-                    .unwrap();
+                assert!(
+                    elicitor
+                        .answers
+                        .answer(&request_id, reply.decode(&json!({"action": "accept"})))
+                );
                 asked["params"]["elicitationId"].clone()
             },
         ));
         assert_eq!(response.action, ElicitAction::Accept);
+        let withdrawn = out_rx.try_recv().unwrap().message();
+        assert_eq!(withdrawn["method"], "$/cancel_request");
 
         elicitor.url_completed(OTHER_MCP_SERVER, MCP_ELICITATION_ID);
         assert!(out_rx.is_empty(), "another server's notice is not ours");
         elicitor.url_completed(MCP_SERVER, MCP_ELICITATION_ID);
-        let completed = out_rx.try_recv().unwrap().message;
+        let completed = out_rx.try_recv().unwrap().message();
         assert_eq!(completed["method"], ELICITATION_COMPLETE_METHOD);
         assert_eq!(completed["params"]["elicitationId"], forwarded);
         elicitor.url_completed(MCP_SERVER, MCP_ELICITATION_ID);
@@ -886,13 +1422,13 @@ mod tests {
 
     /// A session context with a vault and an answer channel, and the sender
     /// the client's answers settle on.
-    fn secret_ctx(state: &StateDir) -> (ToolContext, flume::Sender<String>) {
+    fn secret_ctx(state: &StateDir) -> (ToolContext, Arc<AnswerBroker>) {
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.session_id = Some(SessionRef::generate());
         ctx.tool_use_id = Some(MCP_TOOL_CALL.into());
         ctx.secrets = Some(SecretVaults::for_session(state, CaudraId::generate()));
-        let (answers, rx) = flume::unbounded();
-        ctx.user_response_rx = Some(Arc::new(smol::lock::Mutex::new(rx)));
+        let answers = Arc::new(AnswerBroker::default());
+        ctx.answers = Some(Arc::clone(&answers));
         (ctx, answers)
     }
 
@@ -913,12 +1449,19 @@ mod tests {
         let (result, asked) = smol::block_on(smol::future::zip(
             tools[REQUEST_SECRET_TOOL_NAME].call(secret_input(), ctx),
             async {
-                let asked = out_rx.recv_async().await.unwrap().message;
+                let asked = out_rx.recv_async().await.unwrap().message();
                 let answer = json!({
-                    "action": "accept",
-                    "content": {elicitation::SECRET_FIELD: SECRET_CANARY},
+                    RESULT_FIELD: {
+                        "action": "accept",
+                        "content": {elicitation::SECRET_FIELD: SECRET_CANARY},
+                    },
                 });
-                answers.send(answer.to_string()).unwrap();
+                let Some(AskKind::Elicitation { request_id, reply }) =
+                    locked(&pending).asks.remove(&asked["id"].as_i64().unwrap())
+                else {
+                    panic!("the secret is pending");
+                };
+                assert!(answers.answer(&request_id, reply.decode(&answer[RESULT_FIELD])));
                 asked
             },
         ));

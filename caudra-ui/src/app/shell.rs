@@ -1,7 +1,7 @@
+pub(crate) use caudra_agent::session::control::RemoteDirectoryChange;
 use caudra_agent::tools::ToolEffect;
 use std::collections::HashSet;
 use std::process::Command as StdCommand;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -95,13 +95,6 @@ pub(crate) enum ShellEvent {
         result: Box<Result<RemoteDirectoryChange, String>>,
     },
     RemoteControlFinished(Result<String, String>),
-}
-
-pub(crate) struct RemoteDirectoryChange {
-    pub workspace: WorkspaceSession,
-    pub binding: caudra_storage::workspace_binding::StoredWorkspaceBinding,
-    pub context: Arc<caudra_agent::remote_project_context::RemoteProjectContext>,
-    pub display_path: String,
 }
 
 pub(crate) struct RemoteShellTarget {
@@ -993,8 +986,8 @@ fn logical_line_count(text: &str) -> usize {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use caudra_workspace::{

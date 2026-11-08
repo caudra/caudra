@@ -10,16 +10,18 @@ rust-version.workspace = true
 
 [dependencies]
 caudra-skillpack = { workspace = true }
-caudra-script = { workspace = true, features = ["rhai"] }
 include_dir = { workspace = true }
 jiff = { workspace = true }
 regex = { workspace = true }
-rhai = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+smol = { workspace = true }
 thiserror = { workspace = true }
 tla-checker = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-javascript = { workspace = true }
 unicode-normalization = { workspace = true }
+workcell-js-runtime = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]

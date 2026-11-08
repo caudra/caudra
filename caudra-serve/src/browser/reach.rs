@@ -1,0 +1,103 @@
+//! How a session reaches a browser: in process when this server hosts it, and over the socket
+//! of the server its state directory's record names when a terminal does.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use caudra_agent::tools::native::browser::{Answer, BrowserReach};
+use caudra_browser::agent::{AgentCall, AgentReply};
+use caudra_browser::discover::{self, Places};
+use caudra_storage::StateDir;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+
+use super::{Browsers, answer};
+use crate::client::Client;
+use crate::instance::{read_record, record_path};
+
+/// Longer than the longest call: a `wait_for` of a minute on a page still loading.
+const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const STOPPING: &str = "The server is stopping";
+pub(super) const NOT_SERVING: &str = "browser is unavailable: no `caudra serve` is running for this state directory. Start it with `caudra serve`, which runs the browser.";
+const UNREACHABLE: &str = "could not reach `caudra serve`";
+const CALL_LOST: &str = "the browser call ended without an answer";
+
+/// The sessions this server hosts reach its browsers in process, on the server's runtime.
+pub(super) struct InProcess {
+    pub browsers: Arc<Browsers>,
+    pub runtime: Handle,
+}
+
+impl BrowserReach for InProcess {
+    fn call(&self, call: AgentCall) -> Answer {
+        let answering = self.runtime.spawn(answer(Arc::clone(&self.browsers), call));
+        Box::pin(async move {
+            answering
+                .await
+                .unwrap_or_else(|_| AgentReply::Error(STOPPING.to_owned()))
+        })
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        self.browsers.unavailable()
+    }
+}
+
+/// A terminal's sessions reach the browsers of the server `state_dir`'s record names, while one
+/// runs.
+pub(super) struct OverSocket {
+    pub state_dir: StateDir,
+    pub places: Places,
+}
+
+impl BrowserReach for OverSocket {
+    fn call(&self, call: AgentCall) -> Answer {
+        let state_dir = self.state_dir.clone();
+        let (answered, answer) = oneshot::channel();
+        thread::spawn(move || {
+            let _ = answered.send(over_socket(&state_dir, &call));
+        });
+        Box::pin(async move {
+            answer
+                .await
+                .unwrap_or_else(|_| AgentReply::Error(CALL_LOST.to_owned()))
+        })
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        match read_record(&record_path(&self.state_dir)) {
+            Ok(Some(_)) => discover::discover(&self.places)
+                .err()
+                .map(|missing| missing.to_string()),
+            Ok(None) => Some(NOT_SERVING.to_owned()),
+            Err(error) => Some(format!("{UNREACHABLE}: {error}")),
+        }
+    }
+}
+
+fn over_socket(state_dir: &StateDir, call: &AgentCall) -> AgentReply {
+    let record = match read_record(&record_path(state_dir)) {
+        Ok(Some(record)) => record,
+        Ok(None) => return AgentReply::Error(NOT_SERVING.to_owned()),
+        Err(error) => return AgentReply::Error(format!("{UNREACHABLE}: {error}")),
+    };
+    Client::new()
+        .and_then(|client| client.browser(&record, call, AGENT_CALL_TIMEOUT))
+        .unwrap_or_else(|error| AgentReply::Error(format!("{UNREACHABLE}: {error}")))
+}
+
+/// How this process's sessions reach a browser while the server of `state_dir` runs: the
+/// executable `[browser] executable` names, else the one discovery finds, with downloads under
+/// `cache`.
+pub fn over_socket_reach(
+    state_dir: StateDir,
+    executable: Option<PathBuf>,
+    cache: PathBuf,
+) -> Arc<dyn BrowserReach> {
+    Arc::new(OverSocket {
+        state_dir,
+        places: Browsers::places(executable, &cache),
+    })
+}

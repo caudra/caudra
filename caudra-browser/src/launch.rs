@@ -1,0 +1,316 @@
+//! Starts Chromium headless on a profile of its own. On Unix it speaks CDP over a pipe, so the
+//! browser opens no port at all.
+
+use std::fs::{self, File};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use tokio::process::{Child, Command};
+
+use crate::BrowserError;
+use crate::cdp::Cdp;
+use crate::discover::{Flavor, Found};
+use crate::sandbox::{Sandbox, SandboxBlocker};
+
+const NO_SANDBOX: &str = "--no-sandbox";
+const FLAGS: &[&str] = &[
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-component-update",
+    "--disable-features=Translate,MediaRouter,OptimizationHints",
+    "--mute-audio",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--hide-scrollbars",
+    "--window-size=1280,800",
+];
+const FIRST_PAGE: &str = "about:blank";
+
+pub(crate) struct Launched {
+    pub child: Child,
+    pub cdp: Arc<Cdp>,
+}
+
+/// Starts `executable` on `profile`, writing its stderr to `log`, unless `sandbox` refuses.
+pub(crate) async fn launch(
+    executable: &Found,
+    profile: &Path,
+    log: &Path,
+    sandbox: &Sandbox,
+) -> Result<Launched, BrowserError> {
+    let failed = |error: std::io::Error| BrowserError::Launch(error.to_string());
+    let mut command = command(executable, profile, sandbox)?;
+    fs::create_dir_all(profile).map_err(failed)?;
+    command.stderr(File::create(log).map_err(failed)?);
+    transport::start(command, profile).await
+}
+
+fn command(
+    executable: &Found,
+    profile: &Path,
+    sandbox: &Sandbox,
+) -> Result<Command, SandboxBlocker> {
+    let unsandboxed = sandbox.unsandboxed()?;
+    let mut command = Command::new(&executable.path);
+    if executable.flavor == Flavor::Full {
+        command.arg("--headless=new");
+    }
+    if let Some(blocker) = unsandboxed {
+        tracing::warn!(
+            cause = blocker.cause(),
+            executable = %executable.path.display(),
+            "starting the browser without Chromium's sandbox, as [browser] allow_unsandboxed permits"
+        );
+        command.arg(NO_SANDBOX);
+    }
+    command
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(FLAGS)
+        .args(probes::flags())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .kill_on_drop(true);
+    Ok(command)
+}
+
+#[cfg(unix)]
+mod transport {
+    use std::env;
+    use std::io;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::path::Path;
+
+    use tokio::process::Command;
+
+    use super::{FIRST_PAGE, Launched};
+    use crate::BrowserError;
+    use crate::cdp::Cdp;
+
+    /// The descriptors `--remote-debugging-pipe` reads from and writes to.
+    const BROWSER_READS: i32 = 3;
+    const BROWSER_WRITES: i32 = 4;
+    /// Above both pipe descriptors, so moving one never overwrites the other.
+    const SPARE_FLOOR: i32 = 10;
+    const TEMP_DIR_VAR: &str = "TMPDIR";
+    const SHORT_TEMP_DIR: &str = "/tmp";
+    /// Where Chromium binds its singleton socket, under the temporary directory.
+    const SINGLETON_SOCKET: &str = "/org.chromium.Chromium.XXXXXX/SingletonSocket";
+    /// The longest path a Unix socket address holds on macOS; Linux allows 107.
+    const SOCKET_PATH_MAX: usize = 103;
+
+    /// The temporary directory Chromium gets in place of `inherited`, whose singleton socket path
+    /// would be too long to bind: Chromium aborts then. Caudra's scratch directory nests deep
+    /// enough for that on macOS.
+    pub(super) fn short_temp_dir(inherited: &Path) -> Option<&'static str> {
+        (inherited.as_os_str().len() + SINGLETON_SOCKET.len() > SOCKET_PATH_MAX)
+            .then_some(SHORT_TEMP_DIR)
+    }
+
+    pub(super) async fn start(
+        mut command: Command,
+        _profile: &Path,
+    ) -> Result<Launched, BrowserError> {
+        let failed = |error: io::Error| BrowserError::Launch(error.to_string());
+        if let Some(short) = short_temp_dir(&env::temp_dir()) {
+            command.env(TEMP_DIR_VAR, short);
+        }
+        let (browser_reads, we_write) = io::pipe().map_err(failed)?;
+        let (we_read, browser_writes) = io::pipe().map_err(failed)?;
+        let browser_reads = OwnedFd::from(browser_reads);
+        let browser_writes = OwnedFd::from(browser_writes);
+        let (reads, writes) = (browser_reads.as_raw_fd(), browser_writes.as_raw_fd());
+        command.arg("--remote-debugging-pipe").arg(FIRST_PAGE);
+        // SAFETY: between fork and exec this calls only fcntl, dup2 and close, which are
+        // async-signal-safe, and touches no memory the parent shares.
+        unsafe {
+            command.pre_exec(move || {
+                let reads = libc::fcntl(reads, libc::F_DUPFD, SPARE_FLOOR);
+                let writes = libc::fcntl(writes, libc::F_DUPFD, SPARE_FLOOR);
+                if reads < 0
+                    || writes < 0
+                    || libc::dup2(reads, BROWSER_READS) < 0
+                    || libc::dup2(writes, BROWSER_WRITES) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::close(reads);
+                libc::close(writes);
+                Ok(())
+            });
+        }
+        let child = command.spawn().map_err(failed)?;
+        drop((browser_reads, browser_writes));
+        let cdp = Cdp::over_pipe(we_write, we_read);
+        Ok(Launched { child, cdp })
+    }
+}
+
+/// Windows cannot hand a child descriptors 3 and 4, so Chromium listens on a port it picks on
+/// loopback and names it in `DevToolsActivePort`. Any local process can reach that port while the
+/// browser runs.
+#[cfg(windows)]
+mod transport {
+    use std::fs;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use tokio::process::Command;
+    use tokio::time::{self, Instant};
+
+    use super::{FIRST_PAGE, Launched};
+    use crate::BrowserError;
+    use crate::cdp::Cdp;
+
+    const ACTIVE_PORT_FILE: &str = "DevToolsActivePort";
+    const ACTIVE_PORT_WAIT: Duration = Duration::from_secs(10);
+    const ACTIVE_PORT_POLL: Duration = Duration::from_millis(100);
+
+    pub(super) async fn start(
+        mut command: Command,
+        profile: &Path,
+    ) -> Result<Launched, BrowserError> {
+        let active = profile.join(ACTIVE_PORT_FILE);
+        let _ = fs::remove_file(&active);
+        command
+            .args([
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=0",
+            ])
+            .arg(FIRST_PAGE);
+        let child = command
+            .spawn()
+            .map_err(|error| BrowserError::Launch(error.to_string()))?;
+        let deadline = Instant::now() + ACTIVE_PORT_WAIT;
+        let (port, path) = loop {
+            if let Ok(text) = fs::read_to_string(&active)
+                && let Some((port, path)) = text.split_once('\n')
+                && !path.trim().is_empty()
+            {
+                break (port.trim().to_owned(), path.trim().to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err(BrowserError::Launch(format!(
+                    "the browser never wrote {ACTIVE_PORT_FILE}"
+                )));
+            }
+            time::sleep(ACTIVE_PORT_POLL).await;
+        };
+        let cdp = Cdp::over_websocket(&format!("ws://127.0.0.1:{port}{path}")).await?;
+        Ok(Launched { child, cdp })
+    }
+}
+
+/// Flags only some machines need, each decided by a probe of this one.
+mod probes {
+    #[cfg(target_os = "linux")]
+    pub(super) fn flags() -> Option<&'static str> {
+        shm_too_small().then_some("--disable-dev-shm-usage")
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn flags() -> Option<&'static str> {
+        None
+    }
+
+    /// Containers default to a 64 MB `/dev/shm`. Every visible headless window keeps compositor
+    /// buffers there, and Chromium aborts with SIGTRAP when an allocation fails, around the fifth
+    /// window.
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::useless_conversion,
+        reason = "both fields are u32 on 32-bit Linux"
+    )]
+    fn shm_too_small() -> bool {
+        const MIN_SHM_BYTES: u64 = 512 << 20;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: statvfs fills `stat` when it returns 0, and it is read only then.
+        let stat = unsafe {
+            match libc::statvfs(c"/dev/shm".as_ptr(), stat.as_mut_ptr()) {
+                0 => stat.assume_init(),
+                _ => return false,
+            }
+        };
+        u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)) < MIN_SHM_BYTES
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use test_case::test_case;
+
+    use super::{NO_SANDBOX, command};
+    use crate::discover::{Flavor, Found, Source};
+    use crate::sandbox::{Sandbox, SandboxBlocker};
+
+    const EXECUTABLE: &str = "/opt/chrome/chrome";
+    const PROFILE: &str = "/tmp/profile";
+
+    fn args(sandbox: &Sandbox) -> Result<Vec<String>, SandboxBlocker> {
+        let found = Found {
+            path: PathBuf::from(EXECUTABLE),
+            source: Source::Config,
+            flavor: Flavor::Full,
+        };
+        let built = command(&found, Path::new(PROFILE), sandbox)?;
+        Ok(built
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    #[test]
+    fn a_blocked_sandbox_without_opt_in_builds_no_command() {
+        let sandbox = Sandbox {
+            blocker: Some(SandboxBlocker::AppArmor),
+            allow_unsandboxed: false,
+        };
+        assert_eq!(args(&sandbox), Err(SandboxBlocker::AppArmor));
+    }
+
+    #[test_case(Some(SandboxBlocker::Root), true, true ; "blocked_with_opt_in")]
+    #[test_case(None, true, false ; "opt_in_with_a_working_sandbox")]
+    #[test_case(None, false, false ; "a_working_sandbox")]
+    fn no_sandbox_is_passed_only_when_blocked_and_allowed(
+        blocker: Option<SandboxBlocker>,
+        allow_unsandboxed: bool,
+        expected: bool,
+    ) {
+        let sandbox = Sandbox {
+            blocker,
+            allow_unsandboxed,
+        };
+        let args = args(&sandbox).unwrap();
+        assert_eq!(
+            args.iter().any(|arg| arg == NO_SANDBOX),
+            expected,
+            "{args:?}"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod temp_dir_tests {
+    use std::path::Path;
+
+    use test_case::test_case;
+
+    use super::transport::short_temp_dir;
+
+    const SHORT: &str = "/tmp";
+    const SCRATCH: &str = "/tmp/caudra/orca-included-lasting-boa";
+    const NESTED_SCRATCH: &str =
+        "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/caudra/orca-included-lasting-boa";
+
+    #[test_case(SHORT, None ; "the_default_stays")]
+    #[test_case(SCRATCH, None ; "a_scratch_directory_under_tmp_stays")]
+    #[test_case(NESTED_SCRATCH, Some(SHORT) ; "a_scratch_directory_too_deep_for_the_socket_gives_way")]
+    fn chromium_gets_a_temp_dir_its_socket_fits_in(inherited: &str, expected: Option<&str>) {
+        assert_eq!(short_temp_dir(Path::new(inherited)), expected);
+    }
+}

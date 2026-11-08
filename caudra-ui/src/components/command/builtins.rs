@@ -8,6 +8,8 @@ use super::grammar::{Arg, Choice, Node, Source, Subcommand};
 use super::words;
 
 pub(crate) const SEARCH_COMMAND: &str = "/search";
+pub(crate) const ASIDE_NEW: &str = "/new";
+pub(crate) const ASIDE_CATCHUP: &str = "/catchup";
 const LEAF: Node = Node::args(&[]);
 
 pub struct BuiltinCommand {
@@ -316,8 +318,19 @@ const SESSIONS_SUBS: &[Subcommand] = &[
     .main_only(),
 ];
 
-const MODEL_SUBS: &[Subcommand] =
-    &[Subcommand::new(words::NEXT_ARG, "Switch to the next favorite model", LEAF).main_only()];
+const MODEL_SUBS: &[Subcommand] = &[
+    Subcommand::new(words::NEXT_ARG, "Switch to the next favorite model", LEAF).main_only(),
+    Subcommand::new(
+        words::REFRESH_ARG,
+        "Check for a newer signed model list now",
+        LEAF,
+    ),
+    Subcommand::new(
+        words::IMAGES_ARG,
+        "Pick the model image generation runs on",
+        LEAF,
+    ),
+];
 const DECISIONS_SUBS: &[Subcommand] = &[
     Subcommand::new(
         words::MODEL_ARG,
@@ -412,6 +425,16 @@ const REMOTE_SUBS: &[Subcommand] = &[
     ),
 ];
 
+const LINK_SUBS: &[Subcommand] = &[
+    Subcommand::new("status", "Show this TUI's links and policy", LEAF),
+    Subcommand::new("on", "Enable linking for this TUI", LEAF),
+    Subcommand::new("off", "Disconnect this TUI and stop dialing", LEAF),
+    Subcommand::new("private", "Hide this tab from linked hubs", LEAF),
+    Subcommand::new("public", "Share this tab with linked hubs", LEAF),
+    Subcommand::new("pause", "Refuse remote changes until resumed", LEAF),
+    Subcommand::new("resume", "Allow remote changes again", LEAF),
+];
+
 const SANDBOX_SUBS: &[Subcommand] = &[
     Subcommand::new(words::INSTANCES_ARG, "Live sandboxes", LEAF).aliases(&[words::STATUS_ARG]),
     Subcommand::new(words::PROFILES_ARG, "Sandbox profiles", LEAF),
@@ -425,7 +448,25 @@ const SANDBOX_SUBS: &[Subcommand] = &[
     ),
 ];
 
+/// What the `/btw` composer runs. Custom commands join these, since their
+/// text can be sent as a side question.
+pub(crate) const ASIDE_COMMANDS: &[BuiltinCommand] = &[
+    BuiltinCommand::new(
+        ASIDE_NEW,
+        "Forget this side conversation and start a new one",
+        LEAF,
+    ),
+    BuiltinCommand::new(
+        ASIDE_CATCHUP,
+        "Ask for a summary of the conversation /btw reads",
+        Node::args(&[Arg::text("focus", "What to narrow the summary to", None)]),
+    ),
+];
+
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
+    BuiltinCommand::new("/link", "Control this TUI's links, or pair with an invitation", Node::with(LINK_SUBS, &[Arg::text("invitation", "The hub's one-time pairing invitation", None)]))
+        .requires(&[Feature::Serve]),
+    BuiltinCommand::new("/links", "List this machine's paired hubs", LEAF).requires(&[Feature::Serve]),
     BuiltinCommand::new("/compact", COMPACT_DESCRIPTION, LEAF).main_only(),
     BuiltinCommand::new(
         "/continue",
@@ -579,7 +620,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     .main_only(),
     BuiltinCommand::new(
         "/model",
-        "Switch the chat's model (a task's own in a task) or assign job models",
+        "Switch the chat's model (a task's own in a task), assign job models, pick the image model, or check for a newer model list",
         Node::with(MODEL_SUBS, &[]),
     ),
     BuiltinCommand::new(
@@ -634,8 +675,8 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     .main_only(),
     BuiltinCommand::new(
         "/btw",
-        "Ask a side question, with follow-ups (read-only tools, nothing enters history)",
-        Node::args(&[Arg::text("question", "Your side question", None).required()]),
+        "Ask a side question, with follow-ups (read-only tools, nothing enters history). Bare /btw opens the window like F2",
+        Node::args(&[Arg::text("question", "Your side question", None)]),
     ),
     BuiltinCommand::new(
         "/catchup",

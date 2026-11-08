@@ -32,6 +32,7 @@ const PLAN_TITLE: &str = "Plan";
 const MEMORY_TITLE: &str = "Memory";
 const PROMPT_TITLE: &str = "Prompt";
 const PROMPT_KEY_PREFIX: &str = "prompt:";
+const BTW_DRAFT_ID: &str = "btw";
 const PLAN_KEY_PREFIX: &str = "plan:";
 const MEMORY_KEY_PREFIX: &str = "memory:";
 pub(super) const FLASH_NO_PLAN: &str = "No plan file";
@@ -580,6 +581,7 @@ fn prompt_draft_key(target: &PasteEditorTarget) -> DocumentKey {
     let chat = match target {
         PasteEditorTarget::Main => MAIN_TASK_ID,
         PasteEditorTarget::Subagent(id) => id,
+        PasteEditorTarget::Btw => BTW_DRAFT_ID,
     };
     DocumentKey(format!("{PROMPT_KEY_PREFIX}{chat}"))
 }
@@ -623,7 +625,7 @@ mod tests {
         agent_msg, focused_task_composer, press_chord, private_tempdir, rendered, sent_input,
         test_app,
     };
-    use crate::app::{App, KeyFocus, Mode, Msg, PlanState, PlanTrigger};
+    use crate::app::{App, KeyFocus, Mode, Msg, PlanState, PlanTrigger, prefs};
     use crate::components::keybindings::{Bind, key, leader};
     use crate::components::memory_inspector::MemoryAction;
     use crate::components::workbench::styles as workbench_styles;
@@ -1844,6 +1846,7 @@ mod tests {
 
         let _ = remote.app.tick_workbench();
 
+        prefs::flushed().recv().unwrap();
         assert!(
             caudra_storage::workbench::read::<WorkbenchLayout>(&remote.app.storage, &cwd).is_none(),
             "{LAYOUT_STORED}"

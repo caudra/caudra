@@ -1,0 +1,367 @@
+import type { StateCreator } from "zustand/vanilla"
+
+import { nodeOf } from "@/lib/node"
+import { undoToast } from "@/lib/toast"
+import type { SessionGroup } from "@/projects/api"
+import {
+  sessionsApi,
+  type HeldSession,
+  type ListedSession,
+  type SessionMatch,
+  type SessionPage,
+  type SessionPatch,
+} from "@/sessions/api"
+import { pinOrder } from "@/sessions/organization"
+import { renameSession } from "@/sessions/rename"
+import type { AppState } from "@/store"
+import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
+
+/** The words searched for, what matched them once the server answers, and
+ * whether its message index was still catching up. */
+export interface Search {
+  words: string
+  matches: SessionMatch[] | null
+  indexing: boolean
+  error: string | null
+}
+
+export interface SessionsState {
+  archived: ListedSession[] | null
+  archivedCursor: string | null
+  archiveLoading: boolean
+  archiveError: string | null
+  sessionActionBusy: boolean
+  showArchived: (more?: boolean) => Promise<void>
+  changeSession: (row: ListedSession, patch: SessionPatch, label: string) => Promise<void>
+  reorderPin: (id: string, before: string | null) => Promise<void>
+  sessionRenamed: (id: string, title: string) => void
+  /** The project or worktree row the sidebar lists, or every project while
+   * none is picked. */
+  group: SessionGroup | null
+  /** The sessions of `group` listed so far, newest first, once listed. */
+  listed: ListedSession[] | null
+  /** Where the next page of `listed` starts, while there is one. */
+  nextCursor: string | null
+  /** The sessions another process holds open, each with its pid where the
+   * platform names it. */
+  held: Record<string, number | null>
+  listError: string | null
+  search: Search | null
+  pickProject: (group: SessionGroup | null) => void
+  refreshSessions: () => Promise<void>
+  /** Appends the next page of `listed`, in the same row. */
+  showMore: () => Promise<void>
+  searchSessions: (words: string) => Promise<void>
+  clearSearch: () => void
+}
+
+function heldById(sessions: HeldSession[]): Record<string, number | null> {
+  return Object.fromEntries(sessions.map((session) => [session.id, session.pid]))
+}
+
+export function createSessionsSlice(
+  fetch: Fetch,
+  storage: TokenStorage
+): StateCreator<AppState, [], [], SessionsState> {
+  return (set, get) => {
+    /** The session routes of the node the picked row is on. */
+    const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group), group?.instance)
+    const message = (error: unknown) => failureText(error, get().refresh)
+    /** Counts lists and searches asked for, so only the latest one shows. */
+    let listing = 0
+    let searching = 0
+    /** The latest list asked for that has answered, so `listing` differs
+     * while a list is on its way. */
+    let answered = 0
+    /** Counts the lists and pages shown, so a page appends only to the list
+     * it continues. */
+    let revision = 0
+    let archiveRequest = 0
+    let mutation: Promise<unknown> = Promise.resolve()
+    function serialize<T>(run: () => Promise<T>): Promise<T> {
+      const next = mutation
+        .catch(() => undefined)
+        .then(async () => {
+          set({ sessionActionBusy: true })
+          try {
+            return await run()
+          } finally {
+            set({ sessionActionBusy: false })
+          }
+        })
+      mutation = next
+      return next
+    }
+
+    async function apply(row: ListedSession, change: SessionPatch) {
+      const group = get().group
+      if (change.title !== undefined) {
+        const title = await renameSession(
+          { sessionId: row.id, title: change.title },
+          sessionsApi(fetch, storage, nodeOf(row), row.instance).patch,
+          get().sessions[row.id]?.readiness === "ready" ||
+            get().statuses[row.id]?.holder === "server",
+          () => get().canRenameSession(),
+          (params) => get().renameOpenSession(params)
+        )
+        get().sessionRenamed(row.id, title)
+        return
+      }
+      const placement = await sessionsApi(fetch, storage, nodeOf(row), row.instance).patch(row.id, change)
+      const updated = { ...row, ...placement }
+      const { listed, archived, search } = get()
+      const replace = (rows: ListedSession[] | null, belongs: boolean) => {
+        if (rows === null) return null
+        const next = rows.filter((item) => item.id !== row.id)
+        const inGroup =
+          get().group === null ||
+          rows.some((item) => item.id === row.id) ||
+          (get().group === group &&
+            group !== null &&
+            (row.cwd === group.root || row.cwd.startsWith(`${group.root}/`)))
+        if (belongs && inGroup) {
+          const index = rows.findIndex((item) => item.id === row.id)
+          next.splice(index < 0 ? 0 : index, 0, updated)
+        }
+        return next
+      }
+      answered = ++listing
+      showList({
+        listed: replace(listed, placement.archivedAt === null),
+        archived: replace(archived, placement.archivedAt !== null),
+        search: search
+          ? {
+              ...search,
+              matches:
+                search.matches?.flatMap((item) =>
+                  item.id === row.id
+                    ? placement.archivedAt === null
+                      ? [{ ...item, ...placement }]
+                      : []
+                    : [item]
+                ) ?? null,
+            }
+          : null,
+      })
+    }
+    function current(row: ListedSession): ListedSession {
+      return (
+        get().listed?.find((item) => item.id === row.id) ??
+        get().archived?.find((item) => item.id === row.id) ??
+        row
+      )
+    }
+    function inverse(row: ListedSession, change: SessionPatch): SessionPatch {
+      if (change.title !== undefined) return { title: row.title || row.name }
+      if (change.archived !== undefined) return { archived: row.archivedAt != null }
+      return row.pinned
+        ? { pinned: true, ...(row.pinOrder != null ? { pinOrder: row.pinOrder } : {}) }
+        : { pinned: false }
+    }
+
+    function sessionRenamed(id: string, title: string) {
+      const state = get()
+      const update = <T extends { id: string; title: string | null }>(row: T): T =>
+        row.id === id ? { ...row, title } : row
+      set({
+        listed: state.listed?.map(update) ?? null,
+        archived: state.archived?.map(update) ?? null,
+        search: state.search
+          ? { ...state.search, matches: state.search.matches?.map(update) ?? null }
+          : null,
+        ...(Object.hasOwn(state.sessions, id)
+          ? { sessions: { ...state.sessions, [id]: { ...state.sessions[id]!, title } } }
+          : {}),
+      })
+    }
+
+    function showList(fields: Partial<SessionsState>) {
+      revision++
+      set(fields)
+    }
+
+    /** Every session while no row is picked, else those the row groups. */
+    function listPage(
+      group: SessionGroup | null,
+      cursor?: string,
+      archived = false
+    ): Promise<SessionPage> {
+      return group === null
+        ? archived
+          ? get().listSessions(cursor, true)
+          : get().listSessions(cursor)
+        : api(group).grouped(group.sessions, cursor, archived)
+    }
+
+    async function refreshSessions() {
+      const attempt = ++listing
+      const { group } = get()
+      try {
+        const [page, held] = await Promise.all([
+          listPage(group),
+          api(group).held().catch((): HeldSession[] => []),
+        ])
+        if (attempt !== listing) {
+          return
+        }
+        answered = attempt
+        showList({
+          listed: page.sessions,
+          nextCursor: page.nextCursor,
+          held: heldById(held),
+          listError: null,
+        })
+      } catch (error) {
+        if (attempt === listing) {
+          answered = attempt
+          showList({ listError: message(error) })
+        }
+      }
+    }
+
+    /** Asks for nothing while a list is on its way, which starts again from
+     * the newest page. */
+    async function showMore() {
+      const { group, listed, nextCursor } = get()
+      if (listed === null || nextCursor === null || answered !== listing) {
+        return
+      }
+      const continued = revision
+      try {
+        const page = await listPage(group, nextCursor)
+        if (revision === continued) {
+          const shown = new Set(listed.map((session) => session.id))
+          showList({
+            listed: [...listed, ...page.sessions.filter((session) => !shown.has(session.id))],
+            nextCursor: page.nextCursor,
+          })
+        }
+      } catch (error) {
+        if (revision === continued) {
+          showList({ listError: message(error) })
+        }
+      }
+    }
+
+    function clearSearch() {
+      searching++
+      set({ search: null })
+    }
+
+    return {
+      archived: null,
+      archivedCursor: null,
+      archiveLoading: false,
+      archiveError: null,
+      sessionActionBusy: false,
+      sessionRenamed,
+      showArchived: async (more = false) => {
+        const { group, archived, archivedCursor } = get()
+        if (more && archivedCursor === null) return
+        const attempt = ++archiveRequest
+        set({ archiveLoading: true, archiveError: null })
+        try {
+          const page = await listPage(group, more ? archivedCursor! : undefined, true)
+          if (attempt === archiveRequest)
+            set({
+              archived: more
+                ? [
+                    ...(archived ?? []),
+                    ...page.sessions.filter((row) => !archived?.some((old) => old.id === row.id)),
+                  ]
+                : page.sessions,
+              archivedCursor: page.nextCursor,
+            })
+        } catch (error) {
+          if (attempt === archiveRequest) set({ archiveError: message(error) })
+        } finally {
+          if (attempt === archiveRequest) set({ archiveLoading: false })
+        }
+      },
+      changeSession: (row, change, label) =>
+        serialize(async () => {
+          const before = current(row)
+          const undo = inverse(before, change)
+          await apply(before, change)
+          undoToast(label, () => serialize(() => apply(current(before), undo)))
+        }),
+      reorderPin: (id, beforeId) =>
+        serialize(async () => {
+          const rows = (get().listed ?? []).filter((row) => row.pinned).sort(pinOrder)
+          const moved = rows.find((row) => row.id === id)
+          if (!moved || id === beforeId) return
+          const order = rows.filter((row) => row.id !== id)
+          const target =
+            beforeId === null ? order.length : order.findIndex((row) => row.id === beforeId)
+          if (target < 0) return
+          order.splice(target, 0, moved)
+          if (order.every((row, index) => row.id === rows[index]?.id)) return
+          const numbered = rows.every((row) => row.pinOrder != null)
+          const restore = async () => {
+            for (const [index, row] of rows.entries())
+              await apply(current(row), {
+                pinned: true,
+                pinOrder: numbered ? row.pinOrder! : index,
+              })
+          }
+          try {
+            for (const [index, row] of order.entries())
+              await apply(current(row), { pinned: true, pinOrder: index })
+          } catch (error) {
+            await restore()
+            throw error
+          }
+          undoToast("Pinned sessions reordered", () => serialize(restore))
+        }),
+      group: null,
+      listed: null,
+      nextCursor: null,
+      held: {},
+      listError: null,
+      search: null,
+      pickProject: (group) => {
+        archiveRequest++
+        showList({
+          group,
+          listed: null,
+          nextCursor: null,
+          archived: null,
+          archivedCursor: null,
+          archiveLoading: false,
+          archiveError: null,
+        })
+        void refreshSessions()
+        const { search } = get()
+        if (search !== null) {
+          void get().searchSessions(search.words)
+        }
+      },
+      refreshSessions,
+      showMore,
+      searchSessions: async (words) => {
+        const trimmed = words.trim()
+        if (trimmed === "") {
+          return clearSearch()
+        }
+        const attempt = ++searching
+        set({ search: { words: trimmed, matches: null, indexing: false, error: null } })
+        try {
+          // Asks again after each answer the index was still catching up for,
+          // until one is complete or a newer search or a clear replaces it.
+          let indexing = true
+          while (indexing) {
+            const answer = await api().search(trimmed, get().group?.root ?? null)
+            if (attempt !== searching) return
+            indexing = answer.indexing
+            set({ search: { words: trimmed, ...answer, error: null } })
+          }
+        } catch (error) {
+          if (attempt === searching) {
+            set({ search: { words: trimmed, matches: [], indexing: false, error: message(error) } })
+          }
+        }
+      },
+      clearSearch,
+    }
+  }
+}

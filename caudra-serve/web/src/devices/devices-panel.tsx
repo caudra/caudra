@@ -1,0 +1,170 @@
+import { MonitorSmartphoneIcon } from "lucide-react"
+
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet"
+import type { Device, NotSaved } from "@/devices/api"
+import { useApp } from "@/store"
+
+export const DEVICES_DETAIL =
+  "Each browser stays signed in until it goes unused for 30 days, 90 days pass since it signed in, or it is signed out here. Sign in another with a link caudra serve pair prints."
+export const NO_DEVICES = "No browser is signed in."
+export const UNSAVED_SIGN_OUTS: Record<NotSaved, string> = {
+  file_removed:
+    "Caudra couldn't save a sign-out below, so it removed its list of signed-in browsers instead: a restart of the server would sign every browser out. Check that the state directory is writable, then retry.",
+  file_kept:
+    "Caudra couldn't save a sign-out below, so a restart of the server would sign that browser back in. Check that the state directory is writable, then retry.",
+}
+export const NOT_SAVED = "Signed out, not saved"
+export const SIGN_OUT_ALL_DETAIL =
+  "Every browser, this one too, signs in again with a fresh link, and their chats and terminals close here. Sessions keep running on the server."
+const HOUR_MS = 60 * 60 * 1000
+export const RECENT = "in the last hour"
+const TIME_FORMAT: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" }
+
+/** An ISO time, or UTC milliseconds. */
+export function formatTime(time: string | number): string {
+  return new Date(time).toLocaleString(undefined, TIME_FORMAT)
+}
+
+/** The server keeps a device's last use to the hour. */
+export function lastUsed(iso: string, now: number): string {
+  return now - Date.parse(iso) < HOUR_MS ? RECENT : formatTime(iso)
+}
+
+function DeviceRow({ device }: { device: Device }) {
+  const signOut = useApp((state) => state.signOutDevice)
+  return (
+    <li className="flex items-start justify-between gap-3 py-3" data-testid="device-row" data-device-id={device.id}>
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="flex items-center gap-2 font-medium">
+          {device.label}
+          {device.current && (
+            <Badge variant="secondary" data-testid="this-device">
+              This device
+            </Badge>
+          )}
+        </span>
+        <span className="text-xs text-muted-foreground">Signed in {formatTime(device.created_at)}</span>
+        {device.unsaved_sign_out ? (
+          <span className="text-xs text-amber-600 dark:text-amber-400" data-testid="unsaved-sign-out">
+            {NOT_SAVED}
+          </span>
+        ) : (
+          <>
+            <span className="text-xs text-muted-foreground">Last used {lastUsed(device.last_seen, Date.now())}</span>
+            <span className="text-xs text-muted-foreground" data-testid="device-expires">
+              Expires {formatTime(device.expires_at)}
+            </span>
+          </>
+        )}
+      </div>
+      {device.unsaved_sign_out ? (
+        <Button size="sm" variant="outline" onClick={() => void signOut(device.id)} data-testid="retry-sign-out">
+          Retry
+        </Button>
+      ) : (
+        <Button size="sm" variant="outline" onClick={() => void signOut(device.id)} data-testid="sign-out-device">
+          Sign out
+        </Button>
+      )}
+    </li>
+  )
+}
+
+function SignOutAll() {
+  const signOutAll = useApp((state) => state.signOutEveryDevice)
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button variant="destructive" data-testid="sign-out-all">
+          Sign out every device
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Sign out every device?</AlertDialogTitle>
+          <AlertDialogDescription>{SIGN_OUT_ALL_DETAIL}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={() => void signOutAll()} data-testid="confirm-sign-out-all">
+            Sign out all
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
+export function DeviceList() {
+  const devices = useApp((state) => state.devices)
+  const error = useApp((state) => state.devicesError)
+  const notSaved = devices?.find((device) => device.unsaved_sign_out !== null)?.unsaved_sign_out
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4">
+      {notSaved && (
+        <p role="alert" className="text-xs text-amber-600 dark:text-amber-400" data-testid="devices-warning">
+          {UNSAVED_SIGN_OUTS[notSaved]}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="text-xs text-destructive" data-testid="devices-error">
+          {error}
+        </p>
+      )}
+      {devices?.length === 0 && <p className="text-muted-foreground">{NO_DEVICES}</p>}
+      {devices && devices.length > 0 && (
+        <ul className="divide-y">
+          {devices.map((device) => (
+            <DeviceRow key={device.id} device={device} />
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+/** Opens the list of signed-in browsers, read fresh each time it opens. */
+export function DevicesPanel() {
+  const refresh = useApp((state) => state.refreshDevices)
+  return (
+    <Sheet onOpenChange={(open) => open && void refresh()}>
+      <SheetTrigger asChild>
+        <Button variant="ghost" size="sm" className="justify-start" data-testid="open-devices">
+          <MonitorSmartphoneIcon />
+          Devices
+        </Button>
+      </SheetTrigger>
+      <SheetContent>
+        <SheetHeader>
+          <SheetTitle>Devices</SheetTitle>
+          <SheetDescription>{DEVICES_DETAIL}</SheetDescription>
+        </SheetHeader>
+        <DeviceList />
+        <SheetFooter>
+          <SignOutAll />
+        </SheetFooter>
+      </SheetContent>
+    </Sheet>
+  )
+}

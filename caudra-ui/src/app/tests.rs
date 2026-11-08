@@ -1,4 +1,6 @@
-use super::btw::{CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, NOTHING_TO_CATCH_UP};
+use super::btw::{
+    ASKED_FROM_PREFIX, CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, NOTHING_TO_CATCH_UP,
+};
 use super::*;
 use crate::agent::shared_queue::{self, QueueReceiver};
 use crate::agent::tools_preview_source;
@@ -10,7 +12,9 @@ use crate::app::tooltip::ChordTopic;
 use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT};
 use crate::components::audit_log::PanelTab;
 use crate::components::changelog_modal::fixture as changelog_fixture;
-use crate::components::command::{BUILTIN_COMMANDS, CommandPalette, ParsedCommand};
+use crate::components::command::{
+    ASIDE_CATCHUP, ASIDE_COMMANDS, ASIDE_NEW, BUILTIN_COMMANDS, CommandPalette, ParsedCommand,
+};
 use crate::components::context_modal::{
     EXPANDED_TITLE as CONTEXT_EXPANDED_TITLE, TITLE as CONTEXT_TITLE,
 };
@@ -47,10 +51,15 @@ use crate::components::{
     buffer_text, key, test_model,
 };
 use crate::repaint::expect::{OWED, QUIET};
+use crate::sandbox::NETWORK_PENDING;
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
+use crate::test_host::{install_asides, reinstall_asides};
 use crate::test_pattern_discovery_report;
 use arc_swap::ArcSwap;
-use async_lock::Mutex as AsyncMutex;
+use caudra_agent::agent::aside::{
+    AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion,
+};
+use caudra_agent::answers::PendingAnswer;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::commits::repo::CommitSummary;
 use caudra_agent::context::{
@@ -68,6 +77,13 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
+use caudra_agent::session::SessionSnapshot;
+use caudra_agent::session::changes::NO_CHANGE_RECORDS;
+use caudra_agent::session::control::{
+    AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
+    Controller, EMPTY_PROMPT_ERR, QueueControl, RunController, SessionCommand, SessionController,
+    SessionRequest, TaskSwitched, TransitionReceipt,
+};
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
 use caudra_agent::tools::profile_policy::PLAN_REQUIRED;
@@ -86,7 +102,7 @@ use caudra_agent::types::{
 use caudra_agent::{
     BatchProgressEvent, BatchToolEntry, BatchToolStatus, CallStage, CancelMap, CancelToken,
     ConversationControl, DoneReason, EventSender, GoalResult, GoalStatus, GoalVerdict,
-    HistorySnapshot, ImageMediaType, McpConfigErrors, McpPromptInfo, McpServerInfo,
+    GuidanceOrigin, HistorySnapshot, ImageMediaType, McpConfigErrors, McpPromptInfo, McpServerInfo,
     McpServerStatus, McpSnapshot, McpSnapshotReader, SettingsChange, SharedBuf, SubagentActivity,
     SubagentProgress, TaskProvenance, TextOutput, ToolAccounting, ToolDoneEvent, ToolOutput,
     ToolStartEvent, TurnCompleteEvent,
@@ -120,16 +136,16 @@ use caudra_storage::permission_patterns::{
 use caudra_storage::plans::PlanFile;
 use caudra_storage::prompt_stash::{PromptStash, StashEntry};
 use caudra_storage::sessions::{
-    PermissionMode, SESSIONS_DB_FILE, SessionActivity, SessionDatabase, SessionLocation,
-    SessionMeta, StoredActiveGoal, StoredAutomationControls, StoredGoalVerdict, StoredGoalWait,
-    StoredImage, StoredInboundPolicy, StoredMode, StoredPasteRange, StoredPeerControls,
-    StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
-    StoredSubagentOutcome, StoredTokenUsage, UnrecordedCall,
+    PermissionMode, SESSIONS_DB_FILE, SessionActivity, SessionArrangement, SessionDatabase,
+    SessionLocation, SessionMeta, StoredActiveGoal, StoredAutomationControls, StoredGoalVerdict,
+    StoredGoalWait, StoredImage, StoredInboundPolicy, StoredMode, StoredPasteRange,
+    StoredPeerControls, StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt,
+    StoredSubagent, StoredSubagentOutcome, StoredTokenUsage, UnrecordedCall,
 };
 use caudra_storage::state::{self as stored_state, SCOPE_GLOBAL, StateKey};
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_outputs::{ToolOutputError, ToolOutputStore};
-use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
+use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger, UsageSlice};
 use caudra_storage::version::UpdateChannel;
 use caudra_storage::view::ViewMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -480,13 +496,13 @@ fn set_zone(app: &mut App, zone: SelectionZone, area: Rect) {
     app.zones.push(SelectableZone { area, zone });
 }
 
-fn build_app(dir: StateDir, writer: Arc<StorageWriter>) -> App {
+fn build_app(dir: StateDir, writer: Arc<SessionWriter>) -> App {
     build_app_with_lua(dir, writer, LuaCommandReader::empty())
 }
 
 fn build_app_with_lua(
     dir: StateDir,
-    writer: Arc<StorageWriter>,
+    writer: Arc<SessionWriter>,
     lua_commands: LuaCommandReader,
 ) -> App {
     let model = test_model();
@@ -505,7 +521,7 @@ fn build_app_with_lua(
         .unwrap();
     }
     session.set_cwd(workspace.to_string_lossy().into_owned());
-    App::new(
+    *App::new(
         &model,
         session,
         dir,
@@ -538,8 +554,8 @@ fn build_app_with_lua(
     )
 }
 
-fn test_writer(dir: StateDir) -> StorageWriter {
-    StorageWriter::new(dir, flume::unbounded().0)
+fn test_writer(dir: StateDir) -> SessionWriter {
+    SessionWriter::new(dir, flume::unbounded().0)
 }
 
 thread_local! {
@@ -568,8 +584,7 @@ fn test_state_dir() -> StateDir {
 pub(crate) fn test_app() -> App {
     let dir = test_state_dir();
     let mut app = build_app(dir.clone(), Arc::new(test_writer(dir)));
-    let (shared_queue, _rx) = shared_queue::queue();
-    app.queue.set_shared(shared_queue);
+    app.queue.set_shared(shared_queue::unclaimed_queue());
     app
 }
 
@@ -605,7 +620,7 @@ fn app_with_hints() -> (App, HintWriterHandle) {
     (app, writer)
 }
 
-pub(crate) fn tempdir_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
+pub(crate) fn tempdir_app() -> (TempDir, StateDir, Arc<SessionWriter>, App) {
     let tmp = private_tempdir();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let writer = Arc::new(test_writer(dir.clone()));
@@ -722,14 +737,6 @@ pub(crate) fn end_turn(app: &mut App) {
 }
 
 fn subagent_info(parent_id: &str, name: &str) -> SubagentInfo {
-    subagent_info_with_tx(parent_id, name, None)
-}
-
-fn subagent_info_with_tx(
-    parent_id: &str,
-    name: &str,
-    answer_tx: Option<flume::Sender<String>>,
-) -> SubagentInfo {
     SubagentInfo {
         parent_tool_use_id: parent_id.into(),
         task_id: parent_id.into(),
@@ -738,7 +745,6 @@ fn subagent_info_with_tx(
         model: None,
         thinking: None,
         fast: false,
-        answer_tx,
         steer_tx: None,
         control: None,
     }
@@ -1316,34 +1322,58 @@ fn terminal_limits_suppress_background_continuation(reason: DoneReason) {
 }
 
 mod background_runtime {
+    use super::automation_runtime::LinkedAutomations;
+    use super::{AUTH_REQUEST, pending_answer};
+    use std::fs::{self, Permissions};
     use std::io;
+    use std::iter;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use arc_swap::ArcSwap;
     use caudra_agent::background::ShellJobMetadata;
-    use caudra_agent::prompt::profile::PromptProfileCatalog;
+    use caudra_agent::headless::{Duty, PickHold};
+    use caudra_agent::restart::NUDGE_OPEN;
+    use caudra_agent::session::control::{
+        AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
+        ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, QueueControl,
+        QueueRefusal, RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl,
+        TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, WorkflowControl,
+        WorkflowFuture,
+    };
+    use caudra_agent::session::transition::Swap;
+    use caudra_agent::session::{
+        BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange,
+    };
     use caudra_agent::tools::native::task::configure_background;
-    use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
+    use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID};
+    use caudra_agent::workflow::WorkflowHandle;
     use caudra_agent::{
-        AgentConfig, AgentEvent, DoneReason, Envelope, McpConfigErrors, SubagentHistoryStore,
-        SubagentInfo, TaskCard, TaskProvenance,
+        AgentConfig, AgentEvent, DoneReason, Envelope, PromptAdmission, SessionMailbox,
+        SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
     };
     use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
     use caudra_automation::event::StartedBy;
-    use caudra_config::{Feature, FeatureFlags, ModelPolicy};
+    use caudra_automation::request::{AutomationRequest, SessionSignal};
+    use caudra_automation::snapshot::PauseSource;
+    use caudra_config::{AutopilotConfig, Feature, FeatureFlags, ResumeInterrupted};
     use caudra_lua::EventHandle;
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent,
-        RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, Timeouts,
-        project_messages,
+        AgentError, AutopilotMessageKind, CacheKey, ContentBlock, Message, Model, ModelInfo,
+        ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse,
+        ThinkingConfig, ThinkingSupport, TokenUsage, project_messages,
     };
     use caudra_storage::StorageError;
-    use caudra_storage::id::{CaudraId, SessionRef};
-    use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError};
+    use caudra_storage::id::CaudraId;
+    use caudra_storage::now_epoch;
+    use caudra_storage::sessions::{
+        PermissionMode, SessionDatabase, SessionError, StoredActiveGoal, StoredGoalVerdict,
+        StoredGoalWait, StoredMode, StoredOpenRun, StoredQueuedPrompt, StoredTokenUsage,
+    };
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
     };
@@ -1353,16 +1383,21 @@ mod background_runtime {
     use test_case::test_case;
 
     use super::{
-        App, ImageMediaType, ImageSource, Msg, SHELL_TOOL_NAME, Status, subagent_info, test_app,
-        tool_start,
+        App, GOAL_CONDITION, GOAL_KICKS_OFF_ONCE, GOAL_NOT_QUEUED, ImageMediaType, ImageSource,
+        Msg, SHELL_TOOL_NAME, SessionWriter, Status, subagent_info, test_app, tool_start,
     };
     use crate::AppSession;
+    use crate::agent::ModelSlot;
     use crate::agent::shared_queue::QueueItem;
-    use crate::agent::{AgentHandles, ModelSlot, QueuedMessage, reserve_background_transition};
+    use crate::agent::{AgentHandles, QueuedMessage, reserve_background_transition};
     use crate::app::SubmitOutcome;
+    use crate::app::autopilot::{ENDED_ROW, ENGAGED_ROW};
     use crate::app::background_delivery::DeliveryFailure;
+    use crate::app::mode::PlanState;
+    use crate::app::queue::{MODE_DECISION_PENDING, SubmissionEffect};
     use crate::app::tasks::TaskActivity;
     use crate::chat::Chat;
+    use crate::components::goal_panel::{PanelAction, PanelCommand};
     use crate::components::mode_submission::{ModeSubmissionAction, ModeSubmissionChoice};
     use crate::components::status_bar::StatusBarHitTarget;
     use crate::components::{Action, DisplayRole, key};
@@ -1370,6 +1405,7 @@ mod background_runtime {
         Dirty,
         expect::{OWED, QUIET},
     };
+    use crate::test_host::Tab;
 
     const PARENT: &str = "Implement the change and launch the independent audit.";
     const CHILD: &str = "Audit the implementation independently.";
@@ -1401,9 +1437,19 @@ mod background_runtime {
     const FAILED: &str = "failed";
     const RETRY_TASK: &str = "Retry the audit using its existing context.";
     const NEXT_TASK_DRAFT: &str = "Keep this newer guidance.";
+    const ADMISSION_FAILED: &str = "The continued task could not start.";
+    const HELD_CALL: &str = "held-continuation";
+    const ONE_CONTINUATION: &str = "the test admits one continuation";
+    const RESUME_MAX_AGE_HOURS: u64 = 24;
+    const RESUMED_HEADING: &str = "# Resumed after interruption: main turn";
+    const RESUMED_ONCE: &str =
+        "a reopened tab resumes its cut-off turn in one run that reads one reminder naming it";
+    const ONE_REMINDER: &str = "the run after a reopening reads the main chat's reminder once";
+    const HELD_LEAVES_RESUME: &str = "held prompts must not hold back the resume";
 
     struct Request {
         messages: Vec<Message>,
+        options: RequestOptions,
         events: flume::Sender<ProviderEvent>,
         reply: flume::Sender<Result<StreamResponse, AgentError>>,
     }
@@ -1418,7 +1464,7 @@ mod background_runtime {
             _: &'a str,
             _: &'a Value,
             events: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            options: RequestOptions,
             _: Option<&'a CacheKey>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
@@ -1427,6 +1473,7 @@ mod background_runtime {
                 self.0
                     .send_async(Request {
                         messages: messages.to_vec(),
+                        options,
                         events: event_tx,
                         reply,
                     })
@@ -1488,8 +1535,18 @@ mod background_runtime {
         )
     }
 
+    fn live_config() -> AgentConfig {
+        AgentConfig {
+            generate_titles: false,
+            summarize_memory: false,
+            compaction_requirements: false,
+            features: FeatureFlags::NONE.with(Feature::Workflows),
+            ..Default::default()
+        }
+    }
+
     /// An app on a live agent runtime whose provider is the test, answering
-    /// each request it receives.
+    /// each request it receives, and the tab that opened it.
     fn live_app(
         show_reminders: bool,
     ) -> (
@@ -1497,6 +1554,38 @@ mod background_runtime {
         AgentHandles,
         SubagentHistoryStore,
         flume::Receiver<Request>,
+        Tab,
+    ) {
+        live_app_with(show_reminders, |_| {}, |_| {})
+    }
+
+    /// [`live_app`] on a tab `tab` sets up, with `prepare` run on the app before its tab opens.
+    fn live_app_with(
+        show_reminders: bool,
+        tab: impl FnOnce(&mut Tab),
+        prepare: impl FnOnce(&mut App),
+    ) -> (
+        Box<App>,
+        AgentHandles,
+        SubagentHistoryStore,
+        flume::Receiver<Request>,
+        Tab,
+    ) {
+        live_app_configured(show_reminders, live_config(), tab, prepare)
+    }
+
+    /// [`live_app_with`] on a session that runs with `config`.
+    fn live_app_configured(
+        show_reminders: bool,
+        config: AgentConfig,
+        tab: impl FnOnce(&mut Tab),
+        prepare: impl FnOnce(&mut App),
+    ) -> (
+        Box<App>,
+        AgentHandles,
+        SubagentHistoryStore,
+        flume::Receiver<Request>,
+        Tab,
     ) {
         crate::components::register_native_tools();
         let mut app = Box::new(test_app());
@@ -1512,48 +1601,15 @@ mod background_runtime {
         app.storage_writer
             .save_sync(Arc::clone(&app.state.session))
             .unwrap();
+        prepare(&mut app);
         let (requests, received) = flume::unbounded();
-        let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
-            model: app.state.model.clone(),
-            provider: Arc::new(ControlledProvider(requests)),
-            home: None,
-        }));
-        let history = SubagentHistoryStore::default();
-        let handles = AgentHandles::spawn(
-            &slot,
-            Vec::new(),
-            Vec::new(),
-            None,
-            AgentConfig {
-                generate_titles: false,
-                summarize_memory: false,
-                compaction_requirements: false,
-                features: FeatureFlags::NONE.with(Feature::Workflows),
-                ..Default::default()
-            },
-            app.ui_config.tool_output_lines,
-            &app.permissions,
-            Some(SessionRef::from(app.state.session.id)),
-            None,
-            Timeouts::default(),
-            EventHandle::disconnected_for_test(),
-            None,
-            McpConfigErrors::new(Default::default()),
-            Arc::new(ModelPolicy::default()),
-            app.state.goal.clone(),
-            history.clone(),
-            None,
-            Arc::new(PromptProfileCatalog::default()),
-            Some(app.storage.clone()),
-            Arc::clone(&app.change_recorder),
-            None,
-            None,
-            None,
-            None,
-            true,
-        );
-        handles.apply_to_app(&mut app);
-        (app, handles, history, received)
+        let mut live_tab = Tab::new(&app.storage, &app, Arc::new(ControlledProvider(requests)));
+        live_tab.without_background = false;
+        tab(&mut live_tab);
+        let handles = live_tab.open_app(&app, config);
+        handles.attach_app(&mut app);
+        let history = app.subagent_history.clone().unwrap();
+        (app, handles, history, received, live_tab)
     }
 
     struct Fixture {
@@ -1562,6 +1618,7 @@ mod background_runtime {
         history: SubagentHistoryStore,
         requests: flume::Receiver<Request>,
         child: Request,
+        _tab: Tab,
     }
 
     impl Fixture {
@@ -1574,12 +1631,23 @@ mod background_runtime {
         }
 
         async fn after_final_with_options(show_reminders: bool, rearm: bool) -> Self {
-            let (mut app, handles, history, received) = live_app(show_reminders);
+            let (app, handles, history, received, tab) = live_app(show_reminders);
             if rearm {
-                let background = handles.background.as_ref().unwrap();
+                let background = handles.background().unwrap();
                 background.stop().await.unwrap();
                 background.rearm();
             }
+            Self::launched(app, handles, history, received, tab).await
+        }
+
+        /// `app`'s parent turn launched the background child and ended, the child still running.
+        async fn launched(
+            mut app: Box<App>,
+            handles: AgentHandles,
+            history: SubagentHistoryStore,
+            received: flume::Receiver<Request>,
+            tab: Tab,
+        ) -> Self {
             let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
                 text: PARENT.into(),
                 images: Vec::new(),
@@ -1636,13 +1704,11 @@ mod background_runtime {
                 history,
                 requests: received,
                 child: child.expect("child request"),
+                _tab: tab,
             };
             fixture.drain_parent().await;
             assert_eq!(fixture.app.status, Status::Idle);
-            assert_eq!(
-                fixture.handles.background.as_ref().unwrap().active_count(),
-                1
-            );
+            assert_eq!(fixture.handles.background().unwrap().active_count(), 1);
             fixture
         }
 
@@ -1650,14 +1716,15 @@ mod background_runtime {
             assert_eq!(self.app.status, Status::Idle);
             let actions = self.app.execute_command(super::cmd(COMPACT_COMMAND), 0);
             assert!(matches!(actions.as_slice(), [Action::Compact]));
-            self.handles.queue.push(QueueItem::Compact {
-                run_id: self.app.run_id,
-            });
+            self.handles
+                .queue
+                .sender()
+                .push(QueueItem::compact(self.app.run_id));
             self.requests.recv_async().await.unwrap()
         }
 
         async fn fail_child(&mut self) -> TaskCard {
-            let background = self.handles.background.as_ref().unwrap().clone();
+            let background = self.handles.background().unwrap();
             let task = background
                 .list()
                 .into_iter()
@@ -1712,8 +1779,7 @@ mod background_runtime {
         fn envelope(&self, event: AgentEvent) -> Envelope {
             let task = self
                 .handles
-                .background
-                .as_ref()
+                .background()
                 .unwrap()
                 .list()
                 .into_iter()
@@ -1736,23 +1802,17 @@ mod background_runtime {
         }
 
         async fn close(self) {
-            self.handles
-                .background
-                .as_ref()
-                .unwrap()
-                .shutdown()
-                .await
-                .unwrap();
+            self.handles.background().unwrap().shutdown().await.unwrap();
             self.handles.cancel();
         }
     }
 
-    fn enqueue(app: &App, handles: &AgentHandles, actions: Vec<Action>) {
+    fn enqueue<T: Into<Action>>(app: &App, handles: &AgentHandles, actions: Vec<T>) {
         for action in actions {
-            let Action::SendMessage(input) = action else {
+            let Action::SendMessage(input) = action.into() else {
                 panic!("expected parent run");
             };
-            handles.queue.push(QueueItem::Message {
+            handles.queue.sender().push(QueueItem::Message {
                 text: input.message.clone(),
                 image_count: input.images.len(),
                 paste_ranges: Vec::new(),
@@ -1760,6 +1820,8 @@ mod background_runtime {
                 run_id: app.run_id,
                 admission: caudra_agent::PromptAdmission::Queue,
                 displayed: true,
+                prepared: false,
+                controller: None,
             });
         }
     }
@@ -1770,6 +1832,1098 @@ mod background_runtime {
             panic!("background TUI test did not reach its event barrier");
         })
         .await;
+    }
+
+    const SPEND_GOAL: &str = "Ship the audited change.";
+    const SUBAGENT_REPLY: &str = "The audit passed.";
+    const SUBAGENT_USAGE: TokenUsage = TokenUsage {
+        input: 12_000,
+        output: 3_000,
+        cache_creation: 0,
+        cache_read: 0,
+    };
+    const COUNTED_ONCE: &str = "a subagent turn adds its spend once";
+
+    /// A tab on a live runtime, with a goal and an engaged autopilot, counts what a foreground
+    /// subagent's turn spent once in each: the runtime and the app read the same two handles.
+    #[test]
+    fn a_subagent_turn_adds_its_spend_to_the_goal_and_autopilot_once() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                true,
+                |_| {},
+                |app| {
+                    app.restore_autopilot(AutopilotConfig::default());
+                    app.state.goal.set(SPEND_GOAL).unwrap();
+                    app.engage_autopilot(false);
+                },
+            );
+            let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }) else {
+                panic!("parent prompt was not admitted");
+            };
+            enqueue(&app, &handles, actions);
+            requests
+                .recv_async()
+                .await
+                .unwrap()
+                .reply
+                .send(response(
+                    ContentBlock::ToolUse {
+                        id: TASK.into(),
+                        name: "task".into(),
+                        input: json!({"description": TASK, "prompt": CHILD}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                ))
+                .unwrap();
+            let child = requests.recv_async().await.unwrap();
+            child
+                .reply
+                .send(Ok(StreamResponse {
+                    usage: SUBAGENT_USAGE,
+                    ..response(
+                        ContentBlock::Text {
+                            text: SUBAGENT_REPLY.into(),
+                        },
+                        StopReason::EndTurn,
+                    )
+                    .unwrap()
+                }))
+                .unwrap();
+            let cost = loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let turn = match &envelope.event {
+                    AgentEvent::TurnComplete(turn) if envelope.subagent.is_some() => {
+                        Some(turn.cost)
+                    }
+                    _ => None,
+                };
+                app.update(Msg::Agent(Box::new(envelope)));
+                if let Some(cost) = turn {
+                    break cost;
+                }
+            };
+
+            let goal = app.state.goal.snapshot().unwrap();
+            let autopilot = app.state.autopilot.stored().unwrap();
+            assert!(
+                cost.is_some_and(|cost| cost > 0.0),
+                "{COUNTED_ONCE}: {cost:?}"
+            );
+            assert_eq!(
+                (goal.usage, goal.cost, Some(autopilot.cost_usd)),
+                (SUBAGENT_USAGE, cost, cost),
+                "{COUNTED_ONCE}"
+            );
+        }));
+    }
+
+    const SIDE_ANSWER: &str = "Because the cache is local.";
+    const SIDE_USAGE: TokenUsage = TokenUsage {
+        input: 8_000,
+        output: 2_000,
+        cache_creation: 0,
+        cache_read: 0,
+    };
+    const LEDGERED_ONCE: &str = "a side question's spend reaches the usage ledger once";
+    const SIDE_COUNTED_ONCE: &str = "a side question adds its spend to the goal and autopilot once";
+
+    /// A tab on a live runtime whose session `persistence` writes, once it heard what a side
+    /// question it asked while its turn ran spent, and that spend's cost. `prepare` runs on the
+    /// app before its tab opens and `opened` once it did.
+    async fn side_question_spent(
+        persistence: Duty,
+        prepare: impl FnOnce(&mut App),
+        opened: impl FnOnce(&mut App),
+    ) -> (Box<App>, AgentHandles, Option<f64>) {
+        let (mut app, handles, _history, requests, _tab) =
+            live_app_with(false, |tab| tab.persistence = persistence, prepare);
+        opened(&mut app);
+        let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+            text: PARENT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }) else {
+            panic!("parent prompt was not admitted");
+        };
+        enqueue(&app, &handles, actions);
+        let _turn = requests.recv_async().await.unwrap();
+        app.start_btw(super::BTW_QUESTION.into());
+        requests
+            .recv_async()
+            .await
+            .unwrap()
+            .reply
+            .send(Ok(StreamResponse {
+                usage: SIDE_USAGE,
+                ..response(
+                    ContentBlock::Text {
+                        text: SIDE_ANSWER.into(),
+                    },
+                    StopReason::EndTurn,
+                )
+                .unwrap()
+            }))
+            .unwrap();
+        let cost = loop {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            let spent = match &envelope.event {
+                AgentEvent::ModelUsage {
+                    purpose: LedgerPurpose::Btw,
+                    cost,
+                    ..
+                } if envelope.run_id == HOST_EVENT_RUN_ID => Some(*cost),
+                _ => None,
+            };
+            app.update(Msg::Agent(Box::new(envelope)));
+            if let Some(cost) = spent {
+                break cost;
+            }
+        };
+        (app, handles, cost)
+    }
+
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_tui_side_question_is_ledgered_once(persistence: Duty) {
+        smol::block_on(bounded(async {
+            let (app, _handles, _cost) = side_question_spent(persistence, |_| {}, |_| {}).await;
+            app.storage_writer.settle(TIMEOUT).unwrap();
+            SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
+
+            let ledgered = super::btw_ledgered(&app.storage).expect(LEDGERED_ONCE);
+            assert_eq!(
+                (ledgered.turns, ledgered.input),
+                (1, u64::from(SIDE_USAGE.input)),
+                "{LEDGERED_ONCE}"
+            );
+        }));
+    }
+
+    /// A tab's side question adds its spend to the goal and an engaged autopilot once, whoever
+    /// writes the session: the runtime and the app read the same two handles.
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_tui_side_question_adds_its_spend_to_the_goal_and_autopilot_once(persistence: Duty) {
+        smol::block_on(bounded(async {
+            let (app, _handles, cost) = side_question_spent(
+                persistence,
+                |app| app.restore_autopilot(AutopilotConfig::default()),
+                |app| {
+                    app.state.goal.set(SPEND_GOAL).unwrap();
+                    app.state.autopilot.engage(false, None);
+                },
+            )
+            .await;
+
+            let goal = app.state.goal.snapshot().unwrap();
+            let autopilot = app.state.autopilot.stored().unwrap();
+            assert!(
+                cost.is_some_and(|cost| cost > 0.0),
+                "{SIDE_COUNTED_ONCE}: {cost:?}"
+            );
+            assert_eq!(
+                (goal.usage, goal.cost, Some(autopilot.cost_usd)),
+                (SIDE_USAGE, cost, cost),
+                "{SIDE_COUNTED_ONCE}"
+            );
+        }));
+    }
+
+    const PARENT_USAGE: TokenUsage = TokenUsage {
+        input: 20_000,
+        output: 1_000,
+        cache_creation: 0,
+        cache_read: 4_000,
+    };
+    const PARENT_REPLY: &str = "The change is in and the audit passed.";
+    const FOLDED_AS_THE_TAB_FOLDS: &str =
+        "the runtime's record must fold a run's spend, calls and context as the tab folds them";
+
+    /// What a run spent, the calls it finished and the context it left reach the record the
+    /// session's runtime writes as the tab folds them from the same events.
+    #[test]
+    fn a_runtime_record_folds_a_runs_spend_calls_and_context_as_the_tab_does() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) =
+                live_app_with(true, |tab| tab.persistence = Duty::Runtime, |_| {});
+            let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }) else {
+                panic!("parent prompt was not admitted");
+            };
+            enqueue(&app, &handles, actions);
+            let replies = [
+                (
+                    ContentBlock::ToolUse {
+                        id: TASK.into(),
+                        name: "task".into(),
+                        input: json!({"description": TASK, "prompt": CHILD}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                    PARENT_USAGE,
+                ),
+                (
+                    ContentBlock::Text {
+                        text: SUBAGENT_REPLY.into(),
+                    },
+                    StopReason::EndTurn,
+                    SUBAGENT_USAGE,
+                ),
+                (
+                    ContentBlock::Text {
+                        text: PARENT_REPLY.into(),
+                    },
+                    StopReason::EndTurn,
+                    PARENT_USAGE,
+                ),
+            ];
+            for (content, stop, usage) in replies {
+                requests
+                    .recv_async()
+                    .await
+                    .unwrap()
+                    .reply
+                    .send(Ok(StreamResponse {
+                        usage,
+                        ..response(content, stop).unwrap()
+                    }))
+                    .unwrap();
+            }
+            loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let done = envelope.subagent.is_none()
+                    && matches!(envelope.event, AgentEvent::Done { .. });
+                app.update(Msg::Agent(Box::new(envelope)));
+                if done {
+                    break;
+                }
+            }
+            SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
+
+            let stored = AppSession::load(app.state.session.id, &app.storage).unwrap();
+            let folded = &app.state.session;
+            assert!(!folded.tool_usage().is_empty(), "{FOLDED_AS_THE_TAB_FOLDS}");
+            assert_eq!(
+                (
+                    stored.usage_by_model(),
+                    stored.usage_by_purpose(),
+                    stored.tool_usage(),
+                    stored.token_usage,
+                    stored.meta.context_size,
+                ),
+                (
+                    folded.usage_by_model(),
+                    folded.usage_by_purpose(),
+                    folded.tool_usage(),
+                    app.state.token_usage,
+                    app.state.context_size,
+                ),
+                "{FOLDED_AS_THE_TAB_FOLDS}"
+            );
+        }));
+    }
+
+    const KEPT_AS_THE_TAB_KEEPS: &str =
+        "the runtime's record must keep the modes the tab would keep";
+
+    /// A permission mode the tab set between runs reaches the record the runtime writes with its
+    /// next save, beside the mode the tab is in and the one its session runs in, as the tab
+    /// would write them.
+    #[test]
+    fn a_runtime_record_keeps_the_modes_as_the_tab_does() {
+        smol::block_on(bounded(async {
+            let (app, handles, _tab, ()) =
+                ledgered_once::announced_run(Duty::Runtime, Vec::new(), |_| ()).await;
+            app.permissions.set_session_mode(Some(PermissionMode::Ask));
+            let (reply, saved) = ControlReply::channel();
+            handles.forward(SessionCommand::SaveClientState {
+                state: Box::new(app.client_state()),
+                reply,
+            });
+            saved.recv_async().await.unwrap().unwrap();
+
+            let meta = AppSession::load(app.state.session.id, &app.storage)
+                .unwrap()
+                .meta;
+            let execution_mode = if app.execution_agent_mode().is_planning() {
+                StoredMode::Plan
+            } else {
+                StoredMode::Build
+            };
+            assert_eq!(
+                (meta.permission_mode, meta.mode, meta.execution_mode),
+                (
+                    app.permissions.persisted_mode(),
+                    Some(app.state.mode.into()),
+                    Some(execution_mode)
+                ),
+                "{KEPT_AS_THE_TAB_KEEPS}"
+            );
+        }));
+    }
+
+    /// Each ledger keeps one row for what a tab's session did, whoever writes the session: the
+    /// app while the tab writes it, and the runtime once it does, the app then keeping only the
+    /// rows of what it does itself.
+    mod ledgered_once {
+        use std::borrow::Cow;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use caudra_agent::autopilot::{
+            ActionName, AutopilotDecision, DecisionKind, EngagementSpend,
+        };
+        use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
+        use caudra_agent::headless::Duty;
+        use caudra_agent::session::persist::AutopilotWrite;
+        use caudra_agent::tools::registry::{
+            ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult,
+            ToolInvocation,
+        };
+        use caudra_agent::tools::test_support::NamedMock;
+        use caudra_agent::tools::{DescriptionContext, ToolContext, ToolEffect, ToolRegistry};
+        use caudra_agent::types::AutopilotEvent;
+        use caudra_agent::{AgentEvent, ToolOutput};
+        use caudra_config::AutopilotConfig;
+        use caudra_config::decisions::FeatureMode;
+        use caudra_providers::{Billing, ContentBlock, StopReason, StreamResponse, TokenUsage};
+        use caudra_storage::StateDir;
+        use caudra_storage::autopilot::{AutopilotBudget, AutopilotEnd, AutopilotStopper};
+        use caudra_storage::cache_warming::{
+            Boundary, CacheWarmEpisode, CacheWarmLedger, EpisodeKind, EpisodeOutcome,
+        };
+        use caudra_storage::deferred;
+        use caudra_storage::id::CaudraId;
+        use caudra_storage::sessions::SessionDatabase;
+        use caudra_storage::token_calibration::{StoredCalibration, TokenCalibrationStore};
+        use caudra_storage::tool_ledger::ToolLedger;
+        use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
+        use serde_json::{Value, json};
+        use test_case::test_case;
+
+        use super::{
+            AgentHandles, App, Msg, PARENT, QueuedMessage, SessionWriter, SubmitOutcome, TIMEOUT,
+            Tab, bounded, enqueue, live_app_with, response,
+        };
+
+        const ANNOUNCE_TOOL: &str = "announce";
+        const ANNOUNCE_CALL: &str = "announce-call";
+        const ANNOUNCED: &str = "announced";
+        const ANNOUNCED_REPLY: &str = "Announced.";
+        const LEDGER_PROVIDER: &str = "ledger-provider";
+        const LEDGER_MODEL: &str = "ledger-model";
+        const LEDGER_COST: f64 = 0.25;
+        const LEDGER_USAGE: TokenUsage = TokenUsage {
+            input: 1_200,
+            output: 300,
+            cache_creation: 0,
+            cache_read: 0,
+        };
+        const LEDGER_GOAL: &str = "Keep the ledger honest.";
+        const DECISION_SEQ: u32 = 41;
+        const FIRST_ENGAGEMENT: u32 = 1;
+        const DECISION_SUBJECT: &str = "the plan";
+        const DECISION_REASON: &str = "it needs a human";
+        const LEDGERED_ONCE: &str = "a ledger keeps one row for what the session did";
+        const LOGGED_ONCE: &str =
+            "the autopilot log keeps one row for each change, written by whoever saw it";
+
+        /// A tool whose call announces its events on the agent's stream, as the agent's own
+        /// features announce theirs.
+        struct Announces(Vec<AgentEvent>);
+
+        impl Tool for Announces {
+            fn name(&self) -> &str {
+                ANNOUNCE_TOOL
+            }
+
+            fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+                ANNOUNCED.into()
+            }
+
+            fn schema(&self) -> Value {
+                json!({"type": "object"})
+            }
+
+            fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+                Ok(Box::new(Announces(self.0.clone())))
+            }
+        }
+
+        impl ToolInvocation for Announces {
+            fn start_header(&self, _root: &Path) -> HeaderFuture {
+                HeaderFuture::Ready(HeaderResult::plain(ANNOUNCED.into()))
+            }
+
+            fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+                Box::pin(async move {
+                    for event in self.0 {
+                        ctx.event_tx.send(event).unwrap();
+                    }
+                    ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(ANNOUNCED.into())))
+                })
+            }
+        }
+
+        /// A tab whose session `duty` writes, after one run that calls [`Announces`] with
+        /// `events` and ends, the app having read all of it. What `before` makes of the app
+        /// before the run is handed back with it.
+        pub(super) async fn announced_run<T>(
+            duty: Duty,
+            events: Vec<AgentEvent>,
+            before: impl FnOnce(&mut App) -> T,
+        ) -> (Box<App>, AgentHandles, Tab, T) {
+            let (mut app, handles, _history, requests, tab) = live_app_with(
+                true,
+                |tab| {
+                    let registry = ToolRegistry::new();
+                    registry
+                        .register_audited(
+                            Arc::new(Announces(events)),
+                            NamedMock::source(),
+                            ToolEffect::ReadOnly,
+                        )
+                        .unwrap();
+                    tab.registry = Arc::new(registry);
+                    tab.persistence = duty;
+                },
+                |app| app.restore_autopilot(AutopilotConfig::default()),
+            );
+            let made = before(&mut app);
+            let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }) else {
+                panic!("parent prompt was not admitted");
+            };
+            enqueue(&app, &handles, actions);
+            let replies = [
+                (
+                    ContentBlock::ToolUse {
+                        id: ANNOUNCE_CALL.into(),
+                        name: ANNOUNCE_TOOL.into(),
+                        input: json!({}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                ),
+                (
+                    ContentBlock::Text {
+                        text: ANNOUNCED_REPLY.into(),
+                    },
+                    StopReason::EndTurn,
+                ),
+            ];
+            for (content, stop) in replies {
+                requests
+                    .recv_async()
+                    .await
+                    .unwrap()
+                    .reply
+                    .send(Ok(StreamResponse {
+                        usage: LEDGER_USAGE,
+                        ..response(content, stop).unwrap()
+                    }))
+                    .unwrap();
+            }
+            loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let done = envelope.subagent.is_none()
+                    && matches!(envelope.event, AgentEvent::Done { .. });
+                app.update(Msg::Agent(Box::new(envelope)));
+                if done {
+                    break;
+                }
+            }
+            (app, handles, tab, made)
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Ledger {
+            Usage,
+            ToolCalls,
+            CacheWarm,
+            Calibration,
+            EngineDecisions,
+            GoalLog,
+        }
+
+        impl Ledger {
+            fn announced(self) -> Vec<AgentEvent> {
+                match self {
+                    Self::Usage => vec![AgentEvent::ModelUsage {
+                        usage: LEDGER_USAGE,
+                        cost: Some(LEDGER_COST),
+                        billing: Billing::Api,
+                        provider: LEDGER_PROVIDER.into(),
+                        model: LEDGER_MODEL.into(),
+                        purpose: LedgerPurpose::Compaction,
+                        account: None,
+                    }],
+                    Self::CacheWarm => vec![AgentEvent::CacheWarmEpisode(Box::new(episode()))],
+                    Self::Calibration => vec![AgentEvent::TokenCalibration(StoredCalibration {
+                        provider: LEDGER_PROVIDER.into(),
+                        model: LEDGER_MODEL.into(),
+                        ratio: 1.25,
+                        weight: 2.0,
+                        samples: 3,
+                        updated_at: 4,
+                    })],
+                    Self::EngineDecisions => {
+                        vec![AgentEvent::Decision(Box::new(DecisionNote::new(
+                            DecisionFeature::PermissionAdvice,
+                            FeatureMode::Shadow,
+                            NoteOutcome::Shadow,
+                            ANNOUNCED,
+                            Vec::new(),
+                            NoteAnchor::History(0),
+                        )))]
+                    }
+                    Self::ToolCalls | Self::GoalLog => Vec::new(),
+                }
+            }
+
+            fn act(self, app: &mut App) {
+                if let Self::GoalLog = self {
+                    app.state.goal.set(LEDGER_GOAL).unwrap();
+                    app.flush_goal_log();
+                }
+            }
+
+            fn rows(self, dir: &StateDir, session_id: CaudraId) -> usize {
+                match self {
+                    Self::Usage => UsageLedger::open(dir)
+                        .unwrap()
+                        .lifetime()
+                        .unwrap()
+                        .by_purpose
+                        .into_iter()
+                        .find(|slice| slice.label == LedgerPurpose::Compaction.storage_name())
+                        .map_or(0, |slice| usize::try_from(slice.turns).unwrap()),
+                    Self::ToolCalls => ToolLedger::open(dir)
+                        .unwrap()
+                        .lifetime()
+                        .unwrap()
+                        .by_tool
+                        .into_iter()
+                        .find(|slice| slice.tool == ANNOUNCE_TOOL)
+                        .map_or(0, |slice| usize::try_from(slice.calls).unwrap()),
+                    Self::CacheWarm => CacheWarmLedger::open(dir)
+                        .unwrap()
+                        .summary(None)
+                        .unwrap()
+                        .values()
+                        .map(|totals| usize::try_from(totals.episodes).unwrap())
+                        .sum(),
+                    Self::Calibration => TokenCalibrationStore::open(dir)
+                        .unwrap()
+                        .load_all()
+                        .unwrap()
+                        .len(),
+                    Self::EngineDecisions => SessionDatabase::open(dir)
+                        .unwrap()
+                        .load_engine_decisions(session_id)
+                        .unwrap()
+                        .len(),
+                    Self::GoalLog => SessionDatabase::open(dir)
+                        .unwrap()
+                        .load_goals(session_id)
+                        .unwrap()
+                        .len(),
+                }
+            }
+        }
+
+        fn episode() -> CacheWarmEpisode {
+            CacheWarmEpisode {
+                session_id: ANNOUNCED.into(),
+                agent: ANNOUNCED.into(),
+                kind: EpisodeKind::Real,
+                mode: ANNOUNCED.into(),
+                provider: LEDGER_PROVIDER.into(),
+                account: String::new(),
+                model: LEDGER_MODEL.into(),
+                cwd: ANNOUNCED.into(),
+                started_at: 1_000,
+                ended_at: 2_000,
+                gap_ms: Some(1_000),
+                boundary: Some(Boundary::WithinRun),
+                prompt_tokens: 1_000,
+                warms: 1,
+                input_tokens: 0,
+                cache_read: 1_000,
+                cache_creation: 0,
+                warm_cost: LEDGER_COST,
+                subscription: false,
+                outcome: EpisodeOutcome::Saved,
+                next_cache_read: Some(1_000),
+                saved_tokens: 1_000,
+                saved_cost: LEDGER_COST,
+                stop_reason: String::new(),
+            }
+        }
+
+        #[test_case(Ledger::Usage, Duty::Client; "usage_client_writes")]
+        #[test_case(Ledger::Usage, Duty::Runtime; "usage_runtime_writes")]
+        #[test_case(Ledger::ToolCalls, Duty::Client; "tool_calls_client_writes")]
+        #[test_case(Ledger::ToolCalls, Duty::Runtime; "tool_calls_runtime_writes")]
+        #[test_case(Ledger::CacheWarm, Duty::Client; "cache_warm_client_writes")]
+        #[test_case(Ledger::CacheWarm, Duty::Runtime; "cache_warm_runtime_writes")]
+        #[test_case(Ledger::Calibration, Duty::Client; "calibration_client_writes")]
+        #[test_case(Ledger::Calibration, Duty::Runtime; "calibration_runtime_writes")]
+        #[test_case(Ledger::EngineDecisions, Duty::Client; "engine_decisions_client_writes")]
+        #[test_case(Ledger::EngineDecisions, Duty::Runtime; "engine_decisions_runtime_writes")]
+        #[test_case(Ledger::GoalLog, Duty::Client; "goal_log_client_writes")]
+        #[test_case(Ledger::GoalLog, Duty::Runtime; "goal_log_runtime_writes")]
+        fn a_tab_ledgers_what_its_session_did_once(ledger: Ledger, duty: Duty) {
+            smol::block_on(bounded(async {
+                let (mut app, _handles, _tab, ()) =
+                    announced_run(duty, ledger.announced(), |_| ()).await;
+                ledger.act(&mut app);
+                // Flushed rather than settled: until the runtime is the record's only writer, a
+                // runtime tab's own saves of the record conflict with the runtime's, and those
+                // saves are not what this counts.
+                app.storage_writer
+                    .flushed()
+                    .recv_timeout(TIMEOUT)
+                    .unwrap()
+                    .unwrap();
+                SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
+                deferred::flush(&app.storage).unwrap();
+
+                assert_eq!(
+                    ledger.rows(&app.storage, app.state.session.id),
+                    1,
+                    "{LEDGERED_ONCE}: {ledger:?}"
+                );
+            }));
+        }
+
+        /// Who made an autopilot change, and how the app made it on the handle it shares with
+        /// the runtime.
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            /// Announced on the session's stream, which the runtime also records.
+            Decided,
+            /// `/autopilot <goal>`.
+            EngagedWithAGoal,
+            /// Esc Esc, Ctrl-C and the question form's Cancel.
+            StoppedByTheUser,
+            /// Counted by the runtime as it starts a run of autopilot's, which announces the
+            /// end on the session's stream.
+            ContinuationBudgetSpent,
+            /// Spent by a side request only the tab sees (`/extract`).
+            CostBudgetSpent,
+            /// The user's answer to the plan autopilot left to them.
+            PlanAnswered,
+        }
+
+        impl Change {
+            fn announced(self) -> Vec<AgentEvent> {
+                match self {
+                    Self::Decided => vec![AgentEvent::Autopilot(AutopilotEvent::Decided(
+                        Box::new(decision()),
+                    ))],
+                    Self::ContinuationBudgetSpent => {
+                        vec![AgentEvent::Autopilot(AutopilotEvent::Ended {
+                            reason: AutopilotEnd::Budget {
+                                kind: AutopilotBudget::Continuations,
+                            },
+                            engagement: FIRST_ENGAGEMENT,
+                            spend: EngagementSpend::default(),
+                        })]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+
+            /// What the session holds before its run. The runtime engages, so the end it
+            /// announces closes an engagement it logged itself.
+            fn prepare(self, app: &mut App) {
+                if let Self::ContinuationBudgetSpent = self {
+                    app.engage_autopilot_alone();
+                }
+            }
+
+            fn act(self, app: &mut App) {
+                let autopilot = &app.state.autopilot;
+                match self {
+                    Self::Decided | Self::ContinuationBudgetSpent => {}
+                    Self::EngagedWithAGoal => {
+                        app.state.goal.set(LEDGER_GOAL).unwrap();
+                        app.engage_autopilot(true);
+                    }
+                    Self::StoppedByTheUser => {
+                        app.engage_autopilot(false);
+                        app.user_stopped(AutopilotStopper::Interrupt);
+                    }
+                    Self::CostBudgetSpent => {
+                        autopilot.set_limits(AutopilotConfig {
+                            max_cost: Some(LEDGER_COST),
+                            ..AutopilotConfig::default()
+                        });
+                        app.engage_autopilot(false);
+                        app.record_external_spend(
+                            LEDGER_USAGE,
+                            Some(LEDGER_COST),
+                            Billing::Api,
+                            LedgerPurpose::Btw,
+                        );
+                    }
+                    Self::PlanAnswered => {
+                        app.engage_autopilot(false);
+                        app.autopilot_plan_escalation = Some(DECISION_SEQ);
+                        app.answer_plan_escalation(ActionName::Implement);
+                    }
+                }
+            }
+
+            /// Whether `write` logs this change.
+            fn logs(self, write: &AutopilotWrite) -> bool {
+                match self {
+                    Self::Decided => matches!(write, AutopilotWrite::Decision(_)),
+                    Self::EngagedWithAGoal => matches!(write, AutopilotWrite::Engaged(_)),
+                    Self::StoppedByTheUser
+                    | Self::ContinuationBudgetSpent
+                    | Self::CostBudgetSpent => matches!(write, AutopilotWrite::Ended(_)),
+                    Self::PlanAnswered => matches!(write, AutopilotWrite::Settle { .. }),
+                }
+            }
+
+            /// The rows the runtime wrote for this change.
+            fn written(self, dir: &StateDir, session_id: CaudraId) -> usize {
+                let database = SessionDatabase::open(dir).unwrap();
+                let decisions = database.load_autopilot_decisions(session_id).unwrap();
+                let engagements = database.load_autopilot_engagements(session_id).unwrap();
+                match self {
+                    Self::Decided => decisions.len(),
+                    Self::EngagedWithAGoal => engagements.len(),
+                    Self::StoppedByTheUser
+                    | Self::ContinuationBudgetSpent
+                    | Self::CostBudgetSpent => engagements
+                        .iter()
+                        .filter(|engagement| engagement.end.is_some())
+                        .count(),
+                    Self::PlanAnswered => decisions
+                        .iter()
+                        .filter(|decision| decision.outcome.is_some())
+                        .count(),
+                }
+            }
+        }
+
+        fn decision() -> AutopilotDecision {
+            AutopilotDecision {
+                seq: DECISION_SEQ,
+                at_ms: 0,
+                kind: DecisionKind::Plan,
+                action: ActionName::Escalate,
+                subject: DECISION_SUBJECT.into(),
+                reason: DECISION_REASON.into(),
+                agent: None,
+                tool_use_id: None,
+                history_len: 0,
+                model: None,
+                usage: None,
+                cost: None,
+                engagement: None,
+                item: None,
+                payload: None,
+                outcome: None,
+            }
+        }
+
+        /// The tab's writer holds what the tab queues until the change is counted, so what the
+        /// tab queued and what the runtime wrote are told apart.
+        #[test_case(Change::Decided; "announced_on_the_stream")]
+        #[test_case(Change::EngagedWithAGoal; "engaged_with_a_goal")]
+        #[test_case(Change::StoppedByTheUser; "stopped_by_the_user")]
+        #[test_case(Change::ContinuationBudgetSpent; "continuation_budget_spent")]
+        #[test_case(Change::CostBudgetSpent; "cost_budget_spent")]
+        #[test_case(Change::PlanAnswered; "plan_answered")]
+        fn a_runtime_tab_logs_each_autopilot_change_once(change: Change) {
+            smol::block_on(bounded(async {
+                let (mut app, _handles, _tab, _held) =
+                    announced_run(Duty::Runtime, change.announced(), |app| {
+                        change.prepare(app);
+                        app.storage_writer.pause()
+                    })
+                    .await;
+                change.act(&mut app);
+                SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
+
+                let session_id = app.state.session.id;
+                let queued = app
+                    .storage_writer
+                    .unwritten_autopilot(session_id)
+                    .iter()
+                    .filter(|write| change.logs(write))
+                    .count();
+                assert_eq!(
+                    queued + change.written(&app.storage, session_id),
+                    1,
+                    "{LOGGED_ONCE}: {change:?}"
+                );
+            }));
+        }
+    }
+
+    const RUNTIME_GOAL: &str = "Keep the migration green.";
+    const GOAL_LIMIT: u32 = 7;
+    const ANNOUNCED_TO_EVERY_CONTROLLER: &str =
+        "what the tab does to the goal or autopilot is its runtime's to announce";
+    const SHOWN_ONCE: &str = "the tab shows what its runtime announces once";
+    const CHECKED_BY_THE_RUNTIME: &str =
+        "the runtime checks an engagement it holds, so the tab owes it no check of its own";
+    const SAVED_AT_ONCE: &str = "a limit the goal panel sets is saved as it is set";
+    const REFUSED_AS_THE_TAB_REFUSES: &str =
+        "the runtime refuses a goal for as long as the tab refuses submissions";
+
+    fn autopilot_tab(engaged: bool) -> (Box<App>, AgentHandles, Tab) {
+        let (app, handles, _history, _requests, tab) = live_app_with(
+            true,
+            |_| {},
+            |app| {
+                app.restore_autopilot(AutopilotConfig::default());
+                if engaged {
+                    app.engage_autopilot(false);
+                }
+            },
+        );
+        (app, handles, tab)
+    }
+
+    /// Hands `app` what its session sends until `reached` holds of it.
+    async fn mirror_until(app: &mut App, handles: &AgentHandles, reached: impl Fn(&App) -> bool) {
+        while !reached(app) {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            app.update(Msg::Agent(Box::new(envelope)));
+        }
+    }
+
+    /// Waits for the session's runtime to announce what `announced` matches to every
+    /// controller, under the host's run id.
+    async fn host_announces(watcher: &NativeSubscription, announced: impl Fn(&AgentEvent) -> bool) {
+        loop {
+            let envelope = watcher.recv_sequenced_async().await.unwrap().envelope;
+            if envelope.run_id == HOST_EVENT_RUN_ID && announced(&envelope.event) {
+                return;
+            }
+        }
+    }
+
+    fn autopilot_rows(app: &App, row: &str) -> usize {
+        let chat = &app.chats[0];
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .filter(|message| {
+                message.role == DisplayRole::Autopilot && message.text.starts_with(row)
+            })
+            .count()
+    }
+
+    /// What the tab's session runtime answers a goal another controller sets straight to it.
+    const MIRRORED_TITLE: &str = "Named by another controller";
+    const TITLE_MIRRORED: &str = "a tab shows the title its session's runtime announces";
+
+    /// A title the session's runtime takes from any controller reaches the tab, whoever writes
+    /// the session.
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_tab_shows_the_title_its_runtime_announces(duty: Duty) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) =
+                live_app_with(false, |tab| tab.persistence = duty, |_| {});
+            let (reply, _answer) = ControlReply::channel();
+            app.session_runtime
+                .as_ref()
+                .unwrap()
+                .request(
+                    SessionCommand::SetTitle {
+                        title: MIRRORED_TITLE.into(),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let titled = matches!(
+                    &envelope.event,
+                    AgentEvent::SessionState(change)
+                        if matches!(&**change, SessionStateChange::Title { .. })
+                );
+                app.update(Msg::Agent(Box::new(envelope)));
+                if titled {
+                    break;
+                }
+            }
+
+            assert_eq!(app.state.session.title, MIRRORED_TITLE, "{TITLE_MIRRORED}");
+        }));
+    }
+
+    async fn runtime_goal(app: &App) -> GoalAdmission {
+        let (reply, answer) = ControlReply::channel();
+        app.session_runtime
+            .as_ref()
+            .unwrap()
+            .request(
+                SessionCommand::Goal(GoalRequest::Set {
+                    condition: RUNTIME_GOAL.into(),
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        answer.recv_async().await.unwrap().unwrap()
+    }
+
+    #[test_case(false, "/autopilot", ENGAGED_ROW ; "engage")]
+    #[test_case(true, "/autopilot off", ENDED_ROW ; "stop")]
+    fn the_tab_engages_and_stops_autopilot_through_its_runtime(
+        engaged: bool,
+        command: &str,
+        row: &str,
+    ) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _tab) = autopilot_tab(engaged);
+            let watcher = handles.events.subscribe_envelopes();
+
+            app.run_cmdline(command, 0).unwrap();
+
+            host_announces(&watcher, |event| {
+                matches!(
+                    event,
+                    AgentEvent::Autopilot(
+                        AutopilotEvent::Engaged { .. } | AutopilotEvent::Ended { .. }
+                    )
+                )
+            })
+            .await;
+            mirror_until(&mut app, &handles, |app| autopilot_rows(app, row) > 0).await;
+            assert_eq!(
+                app.state.autopilot.is_engaged(),
+                !engaged,
+                "{ANNOUNCED_TO_EVERY_CONTROLLER}"
+            );
+            assert_eq!(autopilot_rows(&app, row), 1, "{SHOWN_ONCE}");
+            assert!(!app.take_autopilot_check(), "{CHECKED_BY_THE_RUNTIME}");
+        }));
+    }
+
+    #[test]
+    fn the_tab_shows_what_another_controller_does_to_autopilot() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _tab) = autopilot_tab(false);
+            for (request, row) in [
+                (AutopilotRequest::Engage { goal: None }, ENGAGED_ROW),
+                (AutopilotRequest::Stop, ENDED_ROW),
+            ] {
+                let (reply, answer) = ControlReply::channel();
+                app.session_runtime
+                    .as_ref()
+                    .unwrap()
+                    .request(SessionCommand::Autopilot { request, reply }.into())
+                    .unwrap();
+                answer.recv_async().await.unwrap().unwrap();
+
+                mirror_until(&mut app, &handles, |app| autopilot_rows(app, row) > 0).await;
+                assert_eq!(autopilot_rows(&app, row), 1, "{SHOWN_ONCE}");
+            }
+            assert!(!app.state.autopilot.is_engaged());
+        }));
+    }
+
+    #[test]
+    fn a_resumed_engagement_is_checked_by_its_runtime_alone() {
+        let (mut app, _handles, _tab) = autopilot_tab(true);
+
+        assert!(app.state.autopilot.is_engaged());
+        assert!(!app.take_autopilot_check(), "{CHECKED_BY_THE_RUNTIME}");
+    }
+
+    #[test]
+    fn a_goal_the_tab_clears_is_announced_to_every_controller() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) = live_app(true);
+            app.state.goal.set(RUNTIME_GOAL).unwrap();
+            let watcher = handles.events.subscribe_envelopes();
+
+            app.run_cmdline("/goal clear", 0).unwrap();
+
+            assert!(app.state.goal.snapshot().is_none());
+            host_announces(&watcher, |event| {
+                matches!(
+                    event,
+                    AgentEvent::SessionState(change)
+                        if matches!(&**change, SessionStateChange::Goal { goal: None })
+                )
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_limit_the_goal_panel_sets_is_saved_at_once() {
+        let (mut app, _handles, _history, _requests, _tab) = live_app(true);
+        app.state.goal.set(RUNTIME_GOAL).unwrap();
+
+        app.on_goal_panel(PanelAction::Command(PanelCommand::Limit(GOAL_LIMIT)));
+
+        app.storage_writer.flushed().recv().unwrap().unwrap();
+        let stored = AppSession::load(app.state.session.id, &app.storage).unwrap();
+        assert_eq!(
+            stored.meta.goal_continuation_limit,
+            Some(GOAL_LIMIT),
+            "{SAVED_AT_ONCE}"
+        );
+    }
+
+    #[test]
+    fn the_runtime_refuses_a_goal_while_the_tab_waits_on_a_plan_choice() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) = live_app(true);
+            in_force_build(&mut app, &handles);
+            app.status = Status::Streaming;
+            app.enter_plan();
+            let outcome = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            });
+            assert!(matches!(outcome, SubmitOutcome::NeedsModeDecision(_)));
+            app.handle_submit_outcome(outcome);
+
+            assert_eq!(
+                runtime_goal(&app).await,
+                GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(
+                    MODE_DECISION_PENDING.into()
+                )),
+                "{REFUSED_AS_THE_TAB_REFUSES}"
+            );
+            assert!(app.state.goal.snapshot().is_none());
+        }));
     }
 
     const ADOPTION_LEFT_PENDING: &str = "the adopted selection must leave nothing to adopt";
@@ -1784,7 +2938,7 @@ mod background_runtime {
     }
 
     async fn adopted(handles: &AgentHandles) {
-        while handles.queue.adoption_pending() {
+        while handles.queue.sender().adoption_pending() {
             futures_lite::future::yield_now().await;
         }
     }
@@ -1792,12 +2946,12 @@ mod background_runtime {
     #[test]
     fn a_settled_toggle_is_adopted_without_a_request() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests) = live_app(true);
+            let (mut app, handles, _history, requests, _tab) = live_app(true);
             in_force_build(&mut app, &handles);
             app.toggle_mode();
             let selection = app.unapplied_selection().expect("the toggle is pending");
 
-            handles.queue.request_adoption(selection);
+            handles.queue.sender().request_adoption(selection);
             adopted(&handles).await;
             app.sync_execution_mode();
 
@@ -1824,11 +2978,12 @@ mod background_runtime {
     #[test]
     fn a_message_queued_behind_an_adoption_runs_in_its_own_mode() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests) = live_app(true);
+            let (mut app, handles, _history, requests, _tab) = live_app(true);
             in_force_build(&mut app, &handles);
             app.toggle_mode();
             handles
                 .queue
+                .sender()
                 .request_adoption(app.unapplied_selection().expect("the toggle is pending"));
             app.toggle_mode();
             let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
@@ -1868,11 +3023,1270 @@ mod background_runtime {
         }
     }
 
+    const STALL_LIMITS: BacklogLimits = BacklogLimits {
+        escalation: 2,
+        ceiling: 4,
+    };
+    const HEALTHY_LOST_EVENTS: &str = "a reader beside the stalled tab must get every event";
+    const NOT_CUT: &str = "a tab stalled past its ceiling must be cut to a resync";
+
+    /// The main chat's rows once a tab on a session its runtime writes sent one prompt and its
+    /// answer came back, read event by event or, `stalled`, reloaded after the session cut the
+    /// tab at its ceiling. A reader beside the tab gets every event either way.
+    async fn one_exchange(stalled: bool) -> Vec<String> {
+        let (mut app, mut handles, _history, requests, _tab) =
+            live_app_with(false, |tab| tab.persistence = Duty::Runtime, |_| {});
+        if stalled {
+            handles.bound(&STALL_LIMITS);
+        }
+        let healthy = handles.events.subscribe_envelopes();
+        let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+            text: PARENT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }) else {
+            panic!("parent prompt was not admitted");
+        };
+        enqueue(&app, &handles, actions);
+        let request = requests.recv_async().await.unwrap();
+        let mut sequence = healthy.snapshot.sequence;
+        let mut read_until = async |reached: fn(&AgentEvent) -> bool| loop {
+            let event = healthy.recv_sequenced_async().await.unwrap();
+            sequence += 1;
+            assert_eq!(event.sequence, sequence, "{HEALTHY_LOST_EVENTS}");
+            if event.envelope.run_id == app.run_id && reached(&event.envelope.event) {
+                break;
+            }
+        };
+        request
+            .events
+            .send(ProviderEvent::TextDelta { text: FINAL.into() })
+            .unwrap();
+        read_until(|event| matches!(event, AgentEvent::TextDelta { .. })).await;
+        request.reply.send(final_response()).unwrap();
+        read_until(|event| matches!(event, AgentEvent::QueueDrained)).await;
+        if stalled {
+            assert!(handles.agent_rx.resynced(), "{NOT_CUT}");
+            let snapshot = handles.resubscribe();
+            assert!(snapshot.sequence >= sequence);
+            app.reload_after_cut(snapshot);
+        } else {
+            drain_main(&mut app, &handles).await;
+        }
+        let chat = &app.chats[0];
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .map(|message| message.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_tab_cut_past_its_ceiling_reloads_the_transcript_it_would_have_read() {
+        smol::block_on(bounded(async {
+            let read = one_exchange(false).await;
+            assert!(read.iter().any(|text| text == FINAL));
+            assert_eq!(one_exchange(true).await, read);
+        }));
+    }
+
+    const MAIL: &str = "A notification that wakes the session.";
+    const WOKEN: &str = "The answer to a run the session started on its own.";
+    const STEER: &str = "Check the migration before answering.";
+    const STEERED_CALL: &str = "steered-call";
+    const MISSING_TOOL: &str = "missing_tool";
+    const REPLACEMENT: &str = "Answer this instead.";
+    const QUEUED_BEHIND: &str = "A prompt queued behind the cancelled run.";
+    const LATE: &str = "An answer the cancelled run sent late.";
+    const AFTER_CANCEL: &str = "The prompt after the cancel.";
+    const RACED: &str = "An answer of the run a boundary opened beside.";
+    const AFTER_BOUNDARY: &str = "The first answer after the boundary.";
+    const HOST_RUN_HIDDEN: &str = "a run the session starts on its own reaches the tab";
+    const HOST_RUN_UNBEGUN: &str =
+        "a run the session starts on its own begins in the tab as a run the tab starts does";
+    const HOST_CLAIM_UNACCEPTED: &str =
+        "a completion a run the session started took in is accepted once the tab saved it";
+    const LATER_COMPLETION_LOST: &str = "a completion that settles during a woken run wakes the session once the tab took in the first";
+    const HELD_PROMPT_BLOCKED_WAKE: &str = "a prompt waiting for the tab to let its turn go runs after the wake that settles what holds it";
+    const UNPROMPTED_COMPLETION_IGNORED: &str =
+        "a completion that settles before anyone prompted the tab wakes its session";
+    const OLDER_SAVE_CLEARED_NEWER: &str =
+        "the tab saving an older revision of a run leaves the newer one owed to the next run";
+    const READ_COMPLETION_KEPT_SETTLING: &str =
+        "a completion the tab read before its session took it in leaves nothing settling";
+    const PLAN_UNREAD: &str = "a run the session starts on its own reads the plan the tab plans in";
+    const SELECTION_UNAPPLIED: &str =
+        "a run the session starts on its own thinks as the tab last selected";
+    const PLAN_TEXT: &str = "Ship the parser behind a feature flag.";
+    const REVISED_PLAN_TEXT: &str = "Ship the parser once the flag has soaked a week.";
+    const PLAN_READ_CALL: &str = "read-the-plan";
+    const PLAN_FILE: &str = "plan.md";
+    /// The plan tool reads only an owner-only plan file.
+    const PLAN_FILE_MODE: u32 = 0o600;
+    const SELECTED_THINKING: ThinkingConfig = ThinkingConfig::Budget(4_096);
+    /// What the session tells its agent of a settled review run.
+    const REVIEW_COMPLETION: &str = "finished with status";
+    const TURN_START: &str = "TurnStart";
+    const SETTLED_AT: i64 = 0;
+    const STEER_MISSED: &str = "a steer reaches the run it steers";
+    const INTERRUPT_UNAWAITED: &str = "an interrupt waits for the end of the run it cancels";
+    const LATE_SHOWN: &str = "what a cancelled run sends late is dropped";
+    const QUEUE_KEPT: &str = "cancelling a prompted run drops what is queued behind it";
+    const RACED_SHOWN: &str =
+        "a run picked as a boundary opens keeps an id below it, and the tab drops what it says";
+    const AFTER_BOUNDARY_HIDDEN: &str = "the run after a boundary shows";
+
+    fn message(text: &str) -> QueuedMessage {
+        QueuedMessage {
+            text: text.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }
+    }
+
+    /// Submits `text` as the composer does: it starts a run on an idle tab, and waits in the
+    /// queue behind a running one.
+    fn submit(app: &mut App, handles: &AgentHandles, text: &str) {
+        match app.submit_prompt(message(text)) {
+            SubmitOutcome::Started(actions) => enqueue(app, handles, actions),
+            SubmitOutcome::Queued(_) => {}
+            _ => panic!("{text} was not admitted"),
+        }
+    }
+
+    fn at_top_level(envelope: &Envelope) -> bool {
+        envelope.subagent.is_none() && envelope.task.is_none() && envelope.workflow.is_none()
+    }
+
+    /// Reads the session's events into `app` until one `reached` returns true for, and returns
+    /// that one's run id.
+    async fn read_until(
+        app: &mut App,
+        handles: &AgentHandles,
+        reached: impl Fn(&Envelope) -> bool,
+    ) -> u64 {
+        loop {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            let run_id = envelope.run_id;
+            let done = reached(&envelope);
+            app.update(Msg::Agent(Box::new(envelope)));
+            if done {
+                return run_id;
+            }
+        }
+    }
+
+    /// Streams `text` as `request`'s answer, and ends the turn on it once the session passed
+    /// it on. Returns the run it streamed in.
+    async fn answer(app: &mut App, handles: &AgentHandles, request: Request, text: &str) -> u64 {
+        // The run before this one has finished, so a finish waiting now is never that run's.
+        let _ = handles.queue.sender().run_finished().try_recv();
+        request
+            .events
+            .send(ProviderEvent::TextDelta { text: text.into() })
+            .unwrap();
+        let run_id = read_until(app, handles, |envelope| {
+            at_top_level(envelope) && matches!(envelope.event, AgentEvent::TextDelta { .. })
+        })
+        .await;
+        request
+            .reply
+            .send(response(
+                ContentBlock::Text { text: text.into() },
+                StopReason::EndTurn,
+            ))
+            .unwrap();
+        run_id
+    }
+
+    /// Reads the session's events into `app` until `run_id` ends, and settles the stop a cancel
+    /// started and lets the session's next turn go, and says whether a run nobody prompted may
+    /// start, as the tab's loop does once it read that far.
+    async fn finish(app: &mut App, handles: &AgentHandles, run_id: u64) {
+        read_until_ended(app, handles, run_id).await;
+        while app.background_delivery.pending() {
+            let reply = app.background_delivery.replies.recv_async().await.unwrap();
+            app.apply_delivery_reply(reply).unwrap();
+        }
+        let_next_turn_go(handles).await;
+        handles.allow_automatic_runs(app);
+    }
+
+    /// Lets the session's next turn go once the queue let go of the run that ended, as the tab's
+    /// loop says it again on `Wake::RunFinished`: the queue refuses it while that run still
+    /// processes.
+    async fn let_next_turn_go(handles: &AgentHandles) {
+        if handles.queue.sender().is_processing() {
+            let _ = handles.queue.sender().run_finished().recv_async().await;
+        }
+        handles.allow_next_turn(true);
+    }
+
+    /// Reads the session's events into `app` until `run_id` ends.
+    async fn read_until_ended(app: &mut App, handles: &AgentHandles, run_id: u64) {
+        read_until(app, handles, |envelope| {
+            at_top_level(envelope)
+                && envelope.run_id == run_id
+                && matches!(
+                    envelope.event,
+                    AgentEvent::Done { .. } | AgentEvent::Error { .. }
+                )
+        })
+        .await;
+    }
+
+    /// Starts the review workflow and fails its one agent, so the run settles owing the session
+    /// its completion. Returns the workflow run's id.
+    async fn settle_review(handles: &AgentHandles, requests: &flume::Receiver<Request>) -> String {
+        let WorkflowResponse::Started(run) = handles
+            .workflow_handle()
+            .unwrap()
+            .request(WorkflowRequest::Start(LaunchRequest {
+                name: REVIEW_WORKFLOW.into(),
+                args: json!({"scope": PARENT}),
+                agent_budget: Some(WORKFLOW_BUDGET),
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!("workflow was not started");
+        };
+        let child = requests.recv_async().await.unwrap();
+        child.reply.send(Err(AgentError::Channel)).unwrap();
+        run.run_id
+    }
+
+    /// Reads the session's events into `app` until the workflow run `run_id` owes its completion.
+    async fn read_until_owed(app: &mut App, handles: &AgentHandles, run_id: &str) {
+        read_until(app, handles, |envelope| {
+            matches!(
+                &envelope.event,
+                AgentEvent::Workflow(event) if matches!(
+                    event.as_ref(),
+                    WorkflowEvent::Snapshot(run) if run.run_id == run_id && run.outbox_pending
+                )
+            )
+        })
+        .await;
+    }
+
+    fn shown(app: &mut App, text: &str) -> bool {
+        let chat = &mut app.chats[0];
+        chat.flush();
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .any(|message| message.text.contains(text))
+    }
+
+    fn mentions(request: &Request, text: &str) -> bool {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| match block {
+                ContentBlock::Text { text: said } => said.contains(text),
+                ContentBlock::ToolResult { content, .. } => content.contains(text),
+                _ => false,
+            })
+    }
+
+    fn reminders(request: &Request) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(
+                |block| matches!(block, ContentBlock::Text { text } if text.contains(NUDGE_OPEN)),
+            )
+            .count()
+    }
+
+    /// A tab reopened on a turn Caudra shutting down cut off, resuming as `configured` says, once
+    /// it took what was cut off as the tab's loop does.
+    fn reopened(
+        configured: ResumeInterrupted,
+        background: bool,
+    ) -> (Box<App>, AgentHandles, flume::Receiver<Request>, Tab) {
+        reopened_holding(configured, background, Vec::new())
+    }
+
+    /// [`reopened`] with `held` restored as the prompts the tab holds back.
+    fn reopened_holding(
+        configured: ResumeInterrupted,
+        background: bool,
+        held: Vec<StoredQueuedPrompt>,
+    ) -> (Box<App>, AgentHandles, flume::Receiver<Request>, Tab) {
+        let config = AgentConfig {
+            resume_interrupted: configured,
+            ..live_config()
+        };
+        let (mut app, handles, _history, requests, tab) = live_app_configured(
+            false,
+            config,
+            |tab| tab.without_background = !background,
+            |app| {
+                let session = app.state.session_mut();
+                session.updated_at = now_epoch();
+                session.meta.open_run = Some(StoredOpenRun {
+                    started_at: 0,
+                    resume_attempts: 0,
+                    shut_down_at: Some(0),
+                });
+                session.meta.queued_messages = held;
+                app.restore_resumed_session();
+                app.storage_writer
+                    .save_sync(Arc::clone(&app.state.session))
+                    .unwrap();
+            },
+        );
+        let (work, dangling) = handles.restored.take().unwrap();
+        app.restore_interruption(work, dangling, configured, RESUME_MAX_AGE_HOURS);
+        handles.allow_automatic_runs(&app);
+        (app, handles, requests, tab)
+    }
+
+    #[test_case(true; "with_background_tasks")]
+    #[test_case(false; "without_background_tasks")]
+    fn a_reopened_tab_resumes_its_cut_off_turn_once_under_auto(background: bool) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, requests, _tab) = reopened(ResumeInterrupted::Auto, background);
+
+            let request = requests.recv_async().await.unwrap();
+            let read = (reminders(&request), mentions(&request, RESUMED_HEADING));
+            let resumed = answer(&mut app, &handles, request, WOKEN).await;
+            let attempts = app
+                .state
+                .session
+                .meta
+                .open_run
+                .as_ref()
+                .map(|run| run.resume_attempts);
+            finish(&mut app, &handles, resumed).await;
+            submit(&mut app, &handles, PARENT);
+            let next = requests.recv_async().await.unwrap();
+
+            assert_eq!(read, (1, true), "{RESUMED_ONCE}");
+            assert_eq!(attempts, Some(1), "{RESUMED_ONCE}");
+            assert!(mentions(&next, PARENT), "{RESUMED_ONCE}");
+            assert_eq!(reminders(&next), read.0, "{RESUMED_ONCE}");
+        }));
+    }
+
+    #[test]
+    fn held_prompts_leave_the_resume_to_the_session() {
+        smol::block_on(bounded(async {
+            let held = StoredQueuedPrompt {
+                text: CHILD.into(),
+                mode: None,
+                images: Vec::new(),
+                paste_ranges: Vec::new(),
+            };
+            let (app, _handles, requests, _tab) =
+                reopened_holding(ResumeInterrupted::Auto, true, vec![held]);
+
+            let request = requests.recv_async().await.unwrap();
+
+            assert_eq!(app.queue.held_prompts().count(), 1, "{HELD_LEAVES_RESUME}");
+            assert!(mentions(&request, RESUMED_HEADING), "{HELD_LEAVES_RESUME}");
+            assert!(!mentions(&request, CHILD), "{HELD_LEAVES_RESUME}");
+        }));
+    }
+
+    #[test]
+    fn under_ask_continue_resumes_the_cut_off_turn_reading_one_reminder() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, requests, _tab) = reopened(ResumeInterrupted::Ask, true);
+
+            let actions = app.continue_run();
+            enqueue(&app, &handles, actions);
+            let request = requests.recv_async().await.unwrap();
+
+            assert_eq!(reminders(&request), 1, "{ONE_REMINDER}");
+            assert!(mentions(&request, RESUMED_HEADING), "{ONE_REMINDER}");
+        }));
+    }
+
+    #[test]
+    fn under_off_the_next_prompt_reads_one_reminder() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, requests, _tab) = reopened(ResumeInterrupted::Off, true);
+
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+
+            assert!(mentions(&request, PARENT), "{ONE_REMINDER}");
+            assert_eq!(reminders(&request), 1, "{ONE_REMINDER}");
+        }));
+    }
+
+    const KICKOFF_MODE_LOST: &str =
+        "a goal set while busy kicks off in the mode and plan the tab selected";
+    const KICKOFF_UNSHOWN: &str = "a goal's kickoff shows as the prompt it stands for, once";
+    const CHECKIN_MISSED: &str = "a goal owed a check-in checks in once in the mode in force";
+    const AUTOPILOT_CHECKIN_MISCOUNTED: &str =
+        "a reopened engagement checks in once, as one autopilot continuation";
+
+    /// Drafts `app`'s plan in an owner-only file under its session's directory.
+    fn draft_plan(app: &mut App) {
+        let path = Path::new(&app.state.session.cwd).join(PLAN_FILE);
+        fs::write(&path, PLAN_TEXT).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(PLAN_FILE_MODE)).unwrap();
+        app.state.plan = PlanState::Drafting(path);
+    }
+
+    fn plan_mode(app: &mut App) {
+        draft_plan(app);
+        app.state.mode = super::Mode::Plan;
+        app.state.applied_mode = super::Mode::Plan;
+    }
+
+    fn user_rows(app: &mut App, text: &str) -> usize {
+        let chat = &mut app.chats[0];
+        chat.flush();
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .filter(|message| message.role == DisplayRole::User && message.text == text)
+            .count()
+    }
+
+    #[test_case(false; "build")]
+    #[test_case(true; "plan")]
+    fn a_goal_set_while_busy_kicks_off_once_in_the_tabs_mode(planning: bool) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) =
+                live_app_with(false, |_| {}, if planning { plan_mode } else { draft_plan });
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            app.run_cmdline(&format!("/goal {GOAL_CONDITION}"), 0)
+                .unwrap();
+            assert!(app.state.goal.kickoff_pending(), "{GOAL_NOT_QUEUED}");
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+
+            let kickoff = requests.recv_async().await.unwrap();
+            let drafted_planning = handles.execution_mode.load().is_planning();
+            let preamble = caudra_agent::goal_kickoff_message(GOAL_CONDITION);
+            let read = (
+                mentions(&kickoff, GOAL_CONDITION),
+                mentions(&kickoff, &preamble),
+            );
+            let kickoff = read_plan(kickoff, &requests).await;
+            let plan_read = mentions(&kickoff, PLAN_TEXT);
+            answer(&mut app, &handles, kickoff, WOKEN).await;
+
+            assert_eq!(drafted_planning, planning, "{KICKOFF_MODE_LOST}");
+            assert!(plan_read, "{KICKOFF_MODE_LOST}");
+            assert_eq!(read, (true, true), "{GOAL_KICKS_OFF_ONCE}");
+            assert!(!app.state.goal.kickoff_pending(), "{GOAL_KICKS_OFF_ONCE}");
+            assert!(!app.goal_checkin_due(), "{GOAL_KICKS_OFF_ONCE}");
+            assert_eq!(user_rows(&mut app, GOAL_CONDITION), 1, "{KICKOFF_UNSHOWN}");
+        }));
+    }
+
+    #[test]
+    fn a_deferred_goal_checks_in_once_the_tabs_work_settles() {
+        smol::block_on(bounded(async {
+            let (app, handles, history, requests, tab) = live_app(false);
+            app.state.goal.set(GOAL_CONDITION).unwrap();
+            let Fixture {
+                mut app,
+                handles,
+                requests,
+                child: _child,
+                _tab,
+                ..
+            } = Fixture::launched(app, handles, history, requests, tab).await;
+            assert!(app.goal_checkin_due(), "{CHECKIN_MISSED}");
+
+            handles.background().unwrap().stop().await.unwrap();
+            let_next_turn_go(&handles).await;
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let checkin = caudra_agent::goal_checkin_message(GOAL_CONDITION);
+            let read = mentions(&request, &checkin);
+            answer(&mut app, &handles, request, WOKEN).await;
+
+            assert!(read, "{CHECKIN_MISSED}");
+            assert!(!app.goal_checkin_due(), "{CHECKIN_MISSED}");
+        }));
+    }
+
+    #[test]
+    fn a_reopened_goal_whose_wait_is_over_checks_in_in_the_tabs_mode() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    plan_mode(app);
+                    app.state.session_mut().meta.active_goal = Some(Box::new(StoredActiveGoal {
+                        goal: 1,
+                        set_at_ms: 0,
+                        condition: GOAL_CONDITION.into(),
+                        evaluations: 1,
+                        elapsed_ms: 0,
+                        usage: StoredTokenUsage::default(),
+                        last_verdict: Some(StoredGoalVerdict::NotMet),
+                        last_reason: None,
+                        wait: Some(StoredGoalWait {
+                            attempt: 1,
+                            until_ms: 0,
+                        }),
+                        kickoff_pending: false,
+                    }));
+                },
+            );
+            assert!(app.goal_checkin_due(), "{CHECKIN_MISSED}");
+
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let planning = handles.execution_mode.load().is_planning();
+            let waited = caudra_agent::goal_wait_message(GOAL_CONDITION);
+            let read = mentions(&request, &waited);
+            answer(&mut app, &handles, request, WOKEN).await;
+
+            assert!(read, "{CHECKIN_MISSED}");
+            assert!(planning, "{CHECKIN_MISSED}");
+            assert!(!app.goal_checkin_due(), "{CHECKIN_MISSED}");
+            assert!(app.state.goal.wait().is_none(), "{CHECKIN_MISSED}");
+        }));
+    }
+
+    #[test]
+    fn a_reopened_engagement_checks_in_once_as_autopilot() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    app.restore_autopilot(AutopilotConfig::default());
+                    app.state.goal.set(GOAL_CONDITION).unwrap();
+                    app.engage_autopilot(true);
+                    app.checkpoint_with(Duration::ZERO);
+                },
+            );
+            let automations = LinkedAutomations::idle(&mut app);
+            app.pause_automations();
+
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let checkin = caudra_agent::goal_checkin_message(GOAL_CONDITION);
+            let read = mentions(&request, &checkin);
+            answer(&mut app, &handles, request, WOKEN).await;
+            let pause = automations.state().session.controls.pause.clone();
+            automations.stop();
+
+            assert!(read, "{AUTOPILOT_CHECKIN_MISCOUNTED}");
+            assert_eq!(
+                app.state.autopilot.stored().unwrap().continuations,
+                1,
+                "{AUTOPILOT_CHECKIN_MISCOUNTED}"
+            );
+            assert_eq!(
+                pause.map(|latch| latch.source),
+                Some(PauseSource::User),
+                "{AUTOPILOT_CHECKIN_MISCOUNTED}"
+            );
+        }));
+    }
+
+    const PLAN_WRITE_CALL: &str = "write-the-plan";
+    const PLAN_READY: &str = "The plan is written. Shall I implement it?";
+    const IMPLEMENT_VERDICT: &str = r#"{"action":"implement","reason":"the plan covers it"}"#;
+    const IMPLEMENTED_AS_HELD: &str = "the plan autopilot chose runs once in build mode, as the tab holds it, and the tab leaves plan mode with it";
+    const REPLAN: &str = "Plan the follow-up.";
+    const REPLAN_IN_BUILD: &str = "a prompt from plan mode after an implement run plans";
+
+    fn shows_plan(app: &mut App, content: &str) -> bool {
+        let chat = &mut app.chats[0];
+        chat.flush();
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .any(|message| message.role == DisplayRole::Assistant && message.text == content)
+    }
+
+    /// The plan the tab holds is what autopilot implements: an edit the user saved after the
+    /// agent wrote it is in the implement run's opening.
+    #[test]
+    fn autopilot_implements_the_plan_as_the_tab_holds_it() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    plan_mode(app);
+                    app.restore_autopilot(AutopilotConfig::default());
+                    app.engage_autopilot(false);
+                },
+            );
+            submit(&mut app, &handles, PARENT);
+            requests
+                .recv_async()
+                .await
+                .unwrap()
+                .reply
+                .send(response(
+                    ContentBlock::ToolUse {
+                        id: PLAN_WRITE_CALL.into(),
+                        name: caudra_agent::tools::native::plan::NAME.into(),
+                        input: json!({"action": "write", "content": PLAN_TEXT}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                ))
+                .unwrap();
+            let request = requests.recv_async().await.unwrap();
+            fs::write(app.state.plan.path().unwrap(), REVISED_PLAN_TEXT).unwrap();
+            let planned = answer(&mut app, &handles, request, PLAN_READY).await;
+            requests
+                .recv_async()
+                .await
+                .unwrap()
+                .reply
+                .send(response(
+                    ContentBlock::Text {
+                        text: IMPLEMENT_VERDICT.into(),
+                    },
+                    StopReason::EndTurn,
+                ))
+                .unwrap();
+            finish(&mut app, &handles, planned).await;
+
+            let implement = requests.recv_async().await.unwrap();
+            let planning = handles.execution_mode.load().is_planning();
+            let openings: Vec<_> = implement
+                .messages
+                .iter()
+                .filter(|message| {
+                    message
+                        .autopilot_event
+                        .as_ref()
+                        .is_some_and(|origin| origin.kind == AutopilotMessageKind::Implement)
+                })
+                .filter_map(Message::first_text_content)
+                .map(str::to_owned)
+                .collect();
+            let implemented = answer(&mut app, &handles, implement, WOKEN).await;
+            finish(&mut app, &handles, implemented).await;
+            let implemented_mode = app.state.mode;
+            let plan_row = shows_plan(&mut app, REVISED_PLAN_TEXT);
+            app.state.mode = super::Mode::Plan;
+            submit(&mut app, &handles, REPLAN);
+            requests.recv_async().await.unwrap();
+            let replanning = handles.execution_mode.load().is_planning();
+
+            let [opening] = &openings[..] else {
+                panic!("{IMPLEMENTED_AS_HELD}: {openings:?}");
+            };
+            assert!(opening.contains(REVISED_PLAN_TEXT), "{IMPLEMENTED_AS_HELD}");
+            assert!(!planning, "{IMPLEMENTED_AS_HELD}");
+            assert_eq!(
+                implemented_mode,
+                super::Mode::Build,
+                "{IMPLEMENTED_AS_HELD}"
+            );
+            assert!(plan_row, "{IMPLEMENTED_AS_HELD}");
+            assert!(replanning, "{REPLAN_IN_BUILD}");
+            assert_eq!(
+                app.state.autopilot.stored().unwrap().continuations,
+                1,
+                "{IMPLEMENTED_AS_HELD}"
+            );
+        }));
+    }
+
+    #[test]
+    fn a_run_the_session_starts_on_its_own_reaches_the_tab() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+
+            SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+            let request = requests.recv_async().await.unwrap();
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+
+            assert!(woken > prompted, "{HOST_RUN_HIDDEN}");
+            assert!(shown(&mut app, WOKEN), "{HOST_RUN_HIDDEN}");
+        }));
+    }
+
+    #[test]
+    fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+            let automations = LinkedAutomations::idle(&mut app);
+            let (lua, probe) = caudra_lua::test_support::probed_event_handle();
+            app.lua_event_handle = lua;
+            app.goal_deferred = true;
+            app.autopilot_checkin_due = true;
+
+            SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+            let request = requests.recv_async().await.unwrap();
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            let begun = (
+                app.status.clone(),
+                app.state.session.meta.open_run.is_some(),
+                app.goal_deferred || app.autopilot_checkin_due,
+            );
+            let turn_started =
+                iter::from_fn(|| probe.try_recv_autocmd()).any(|(event, _)| event == TURN_START);
+            let started_by = app
+                .session_automations()
+                .and_then(|linked| linked.signals(|signals| signals.busy.settle(SETTLED_AT)))
+                .map(|idle| idle.started_by);
+            finish(&mut app, &handles, woken).await;
+            automations.stop();
+
+            assert_eq!(
+                begun,
+                (Status::Streaming, true, false),
+                "{HOST_RUN_UNBEGUN}"
+            );
+            assert!(turn_started, "{HOST_RUN_UNBEGUN}");
+            assert_eq!(started_by, Some(StartedBy::Mailbox), "{HOST_RUN_UNBEGUN}");
+        }));
+    }
+
+    #[test]
+    fn a_completion_a_run_the_session_started_took_in_is_accepted_once_the_tab_saved_it() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            let workflow = handles.workflow_handle().unwrap();
+            settle_review(&handles, &requests).await;
+
+            let request = requests.recv_async().await.unwrap();
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            let claimed = app.workflow.has_claims();
+            read_until_ended(&mut app, &handles, woken).await;
+            // The tab says what it knows each time it read its session's events, and holds the
+            // runs nobody prompted until its save took in what the woken run claimed.
+            handles.allow_automatic_runs(&app);
+            app.flush_background_delivery(true).await.unwrap();
+            handles.allow_automatic_runs(&app);
+
+            assert!(claimed, "{HOST_CLAIM_UNACCEPTED}");
+            assert_eq!(workflow.pending_completions(), 0, "{HOST_CLAIM_UNACCEPTED}");
+            assert!(!app.workflow.has_claims(), "{HOST_CLAIM_UNACCEPTED}");
+        }));
+    }
+
+    #[test]
+    fn a_completion_that_settles_during_a_woken_run_wakes_the_session_once_the_tab_took_in_the_first()
+     {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            let workflow = handles.workflow_handle().unwrap();
+            settle_review(&handles, &requests).await;
+            let first = requests.recv_async().await.unwrap();
+            let later = settle_review(&handles, &requests).await;
+            read_until_owed(&mut app, &handles, &later).await;
+
+            let woken = answer(&mut app, &handles, first, WOKEN).await;
+            read_until_ended(&mut app, &handles, woken).await;
+            handles.allow_automatic_runs(&app);
+            app.flush_background_delivery(true).await.unwrap();
+            handles.allow_automatic_runs(&app);
+            let second = requests.recv_async().await.unwrap();
+            let rewoken = answer(&mut app, &handles, second, WOKEN).await;
+            finish(&mut app, &handles, rewoken).await;
+            app.flush_background_delivery(true).await.unwrap();
+
+            assert!(rewoken > woken, "{LATER_COMPLETION_LOST}");
+            assert_eq!(workflow.pending_completions(), 0, "{LATER_COMPLETION_LOST}");
+            assert!(!app.workflow.has_claims(), "{LATER_COMPLETION_LOST}");
+        }));
+    }
+
+    /// The revision `run_id` owes the session, if it owes one.
+    fn owed_revision(workflow: &WorkflowHandle, run_id: &str) -> Option<u64> {
+        workflow
+            .state()
+            .runs
+            .iter()
+            .find(|run| run.run_id == run_id && run.outbox_pending)
+            .map(|run| run.revision)
+    }
+
+    /// The pause owes the session one revision of the review, and the resume a newer one while
+    /// the run woken by the pause is still going.
+    #[test]
+    fn a_save_of_an_older_revision_leaves_the_newer_one_for_the_next_run() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            let workflow = handles.workflow_handle().unwrap();
+            let WorkflowResponse::Started(run) = workflow
+                .request(WorkflowRequest::Start(LaunchRequest {
+                    name: REVIEW_WORKFLOW.into(),
+                    args: json!({"scope": PARENT}),
+                    agent_budget: Some(WORKFLOW_BUDGET),
+                }))
+                .await
+                .unwrap()
+            else {
+                panic!("workflow was not started");
+            };
+            let run_id = run.run_id;
+            let held = requests.recv_async().await.unwrap();
+            workflow
+                .request(WorkflowRequest::Pause {
+                    run_id: run_id.clone(),
+                })
+                .await
+                .unwrap();
+            drop(held);
+            let first = requests.recv_async().await.unwrap();
+            let older = owed_revision(&workflow, &run_id).unwrap();
+            workflow
+                .request(WorkflowRequest::Resume {
+                    run_id: run_id.clone(),
+                    agent_budget: Some(WORKFLOW_BUDGET),
+                })
+                .await
+                .unwrap();
+            read_until(&mut app, &handles, |envelope| {
+                matches!(
+                    &envelope.event,
+                    AgentEvent::Workflow(event) if matches!(
+                        event.as_ref(),
+                        WorkflowEvent::Snapshot(run)
+                            if run.run_id == run_id && run.outbox_pending && run.revision > older
+                    )
+                )
+            })
+            .await;
+
+            let woken = answer(&mut app, &handles, first, WOKEN).await;
+            read_until_ended(&mut app, &handles, woken).await;
+            handles.allow_automatic_runs(&app);
+            app.flush_background_delivery(true).await.unwrap();
+            let left_owed = owed_revision(&workflow, &run_id);
+            handles.allow_automatic_runs(&app);
+            let second = requests.recv_async().await.unwrap();
+            let took_in = mentions(&second, REVIEW_COMPLETION);
+            let rewoken = answer(&mut app, &handles, second, WOKEN).await;
+            finish(&mut app, &handles, rewoken).await;
+            app.flush_background_delivery(true).await.unwrap();
+
+            assert!(
+                left_owed.is_some_and(|newer| newer > older),
+                "{OLDER_SAVE_CLEARED_NEWER}"
+            );
+            assert!(took_in, "{OLDER_SAVE_CLEARED_NEWER}");
+            assert_eq!(
+                owed_revision(&workflow, &run_id),
+                None,
+                "{OLDER_SAVE_CLEARED_NEWER}"
+            );
+        }));
+    }
+
+    #[test]
+    fn a_prompt_waiting_for_the_tab_to_let_its_turn_go_lets_the_wake_that_settles_it_run_first() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            submit(&mut app, &handles, QUEUED_BEHIND);
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            // The tab keeps the queued turn held while session work settles, as its loop does.
+            read_until_ended(&mut app, &handles, prompted).await;
+            handles.allow_automatic_runs(&app);
+            settle_review(&handles, &requests).await;
+
+            let request = requests.recv_async().await.unwrap();
+            let woke_first = !mentions(&request, QUEUED_BEHIND);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            read_until_ended(&mut app, &handles, woken).await;
+            app.flush_background_delivery(true).await.unwrap();
+            let_next_turn_go(&handles).await;
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let asked = mentions(&request, QUEUED_BEHIND);
+            let answered = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, answered).await;
+
+            assert!(woke_first, "{HELD_PROMPT_BLOCKED_WAKE}");
+            assert!(asked, "{HELD_PROMPT_BLOCKED_WAKE}");
+        }));
+    }
+
+    #[test_case(false; "fresh_tab")]
+    #[test_case(true; "reopened_tab")]
+    fn a_completion_that_settles_before_anyone_prompted_the_tab_wakes_its_session(reopened: bool) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    if reopened {
+                        crate::push_history_message(
+                            app.state.session_mut(),
+                            Message::user(PARENT.into()),
+                        );
+                        app.storage_writer
+                            .save_sync(Arc::clone(&app.state.session))
+                            .unwrap();
+                    }
+                },
+            );
+            handles.allow_automatic_runs(&app);
+            let workflow = handles.workflow_handle().unwrap();
+            settle_review(&handles, &requests).await;
+
+            let request = requests.recv_async().await.unwrap();
+            let took_in = mentions(&request, REVIEW_COMPLETION);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+            app.flush_background_delivery(true).await.unwrap();
+
+            assert!(took_in, "{UNPROMPTED_COMPLETION_IGNORED}");
+            assert!(shown(&mut app, WOKEN), "{UNPROMPTED_COMPLETION_IGNORED}");
+            assert_eq!(
+                workflow.pending_completions(),
+                0,
+                "{UNPROMPTED_COMPLETION_IGNORED}"
+            );
+        }));
+    }
+
+    #[test]
+    fn a_completion_the_tab_read_before_its_session_took_it_in_leaves_nothing_settling() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app(false);
+            submit(&mut app, &handles, PARENT);
+            // The tab holds the runs nobody prompted while its own runs, and says nothing more
+            // until its save read the completion.
+            handles.allow_automatic_runs(&app);
+            let request = requests.recv_async().await.unwrap();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            read_until_ended(&mut app, &handles, prompted).await;
+            let_next_turn_go(&handles).await;
+            let workflow = handles.workflow_handle().unwrap();
+            let review = settle_review(&handles, &requests).await;
+            read_until_owed(&mut app, &handles, &review).await;
+            // The tab's loop saves what it holds on every pass, so it reads the completion first.
+            app.flush_background_delivery(false).await.unwrap();
+            handles.allow_automatic_runs(&app);
+
+            let request = requests.recv_async().await.unwrap();
+            let took_in = mentions(&request, REVIEW_COMPLETION);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+            app.flush_background_delivery(true).await.unwrap();
+
+            assert!(took_in, "{READ_COMPLETION_KEPT_SETTLING}");
+            assert_eq!(
+                workflow.pending_completions(),
+                0,
+                "{READ_COMPLETION_KEPT_SETTLING}"
+            );
+            assert!(!app.has_session_work(), "{READ_COMPLETION_KEPT_SETTLING}");
+        }));
+    }
+
+    /// Reads the session's plan as `request`'s answer, and returns the request that carries
+    /// what the tool read.
+    async fn read_plan(request: Request, requests: &flume::Receiver<Request>) -> Request {
+        request
+            .reply
+            .send(response(
+                ContentBlock::ToolUse {
+                    id: PLAN_READ_CALL.into(),
+                    name: caudra_agent::tools::native::plan::NAME.into(),
+                    input: json!({"action": "read"}),
+                    thought_signature: None,
+                },
+                StopReason::ToolUse,
+            ))
+            .unwrap();
+        requests.recv_async().await.unwrap()
+    }
+
+    #[test]
+    fn prompted_and_automatic_runs_alike_read_the_plan_the_tab_plans_in() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |_| {},
+                |app| {
+                    let path = Path::new(&app.state.session.cwd).join(PLAN_FILE);
+                    fs::write(&path, PLAN_TEXT).unwrap();
+                    fs::set_permissions(&path, Permissions::from_mode(PLAN_FILE_MODE)).unwrap();
+                    app.state.plan = PlanState::Drafting(path);
+                },
+            );
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let request = read_plan(request, &requests).await;
+            let prompted_read = mentions(&request, PLAN_TEXT);
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            // The woken run's transcript holds the first read, so only a fresh read says this.
+            fs::write(app.state.plan.path().unwrap(), REVISED_PLAN_TEXT).unwrap();
+
+            SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+            let request = requests.recv_async().await.unwrap();
+            let request = read_plan(request, &requests).await;
+            let woken_read = mentions(&request, REVISED_PLAN_TEXT);
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+
+            assert!(prompted_read, "{PLAN_UNREAD}");
+            assert!(woken_read, "{PLAN_UNREAD}");
+        }));
+    }
+
+    #[test]
+    fn a_run_the_session_starts_on_its_own_thinks_as_the_tab_last_selected() {
+        smol::block_on(bounded(async {
+            let (mut app, mut handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| {
+                    let slot = tab.model_slot.load_full();
+                    tab.model_slot.store(Arc::new(ModelSlot {
+                        model: Model {
+                            thinking_override: Some(ThinkingSupport::Yes),
+                            ..slot.model.clone()
+                        },
+                        provider: Arc::clone(&slot.provider),
+                        home: None,
+                    }));
+                },
+                |_| {},
+            );
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let prompted_thinking = request.options.thinking.clone();
+            let prompted = answer(&mut app, &handles, request, FINAL).await;
+            finish(&mut app, &handles, prompted).await;
+            let model = handles.model_slot.load().model.clone();
+            handles.commit_selection(&model, &SELECTED_THINKING, false);
+
+            SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+            let request = requests.recv_async().await.unwrap();
+            let woken_thinking = request.options.thinking.clone();
+            let woken = answer(&mut app, &handles, request, WOKEN).await;
+            finish(&mut app, &handles, woken).await;
+
+            assert_eq!(
+                prompted_thinking,
+                ThinkingConfig::Off,
+                "{SELECTION_UNAPPLIED}"
+            );
+            assert_eq!(woken_thinking, SELECTED_THINKING, "{SELECTION_UNAPPLIED}");
+        }));
+    }
+
+    #[test]
+    fn a_steer_reaches_the_run_it_steers() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app(false);
+            submit(&mut app, &handles, PARENT);
+            let steered = app.run_id;
+            let first = requests.recv_async().await.unwrap();
+            assert!(app.queue_with_admission(message(STEER), PromptAdmission::Steer));
+            first
+                .reply
+                .send(response(
+                    ContentBlock::ToolUse {
+                        id: STEERED_CALL.into(),
+                        name: MISSING_TOOL.into(),
+                        input: json!({}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                ))
+                .unwrap();
+            let next = requests.recv_async().await.unwrap();
+            let running = handles.cancels.current();
+            let steer_sent = mentions(&next, STEER);
+            let answered = answer(&mut app, &handles, next, FINAL).await;
+            finish(&mut app, &handles, answered).await;
+
+            assert!(steer_sent, "{STEER_MISSED}");
+            assert_eq!(running, Some(steered), "{STEER_MISSED}");
+            assert_eq!(answered, steered, "{STEER_MISSED}");
+        }));
+    }
+
+    #[test]
+    fn an_interrupt_waits_for_the_end_of_the_run_it_cancels() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app(false);
+            submit(&mut app, &handles, PARENT);
+            let interrupted = app.run_id;
+            let held = requests.recv_async().await.unwrap();
+            let SubmitOutcome::Replacing { effects, .. } =
+                app.submit_prompt_with_admission(message(REPLACEMENT), PromptAdmission::Interrupt)
+            else {
+                panic!("{INTERRUPT_UNAWAITED}");
+            };
+            let awaited = app.cancelling_run;
+            for effect in effects {
+                let SubmissionEffect::CancelRun { run_id } = effect else {
+                    panic!("{INTERRUPT_UNAWAITED}");
+                };
+                handles
+                    .run_command(AgentCommand::Cancel { run_id })
+                    .unwrap();
+            }
+            finish(&mut app, &handles, interrupted).await;
+            let settled = app.cancelling_run;
+            let replacement = requests.recv_async().await.unwrap();
+            let replaced = mentions(&replacement, REPLACEMENT);
+            let answered = answer(&mut app, &handles, replacement, FINAL).await;
+            finish(&mut app, &handles, answered).await;
+            drop(held);
+
+            assert_eq!(awaited, Some(interrupted), "{INTERRUPT_UNAWAITED}");
+            assert_eq!(settled, None, "{INTERRUPT_UNAWAITED}");
+            assert!(replaced, "{INTERRUPT_UNAWAITED}");
+            assert!(answered > interrupted, "{INTERRUPT_UNAWAITED}");
+        }));
+    }
+
+    #[test]
+    fn a_cancelled_run_drops_its_late_answer_and_the_prompts_behind_it() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app(false);
+            submit(&mut app, &handles, PARENT);
+            let cancelled = app.run_id;
+            let held = requests.recv_async().await.unwrap();
+            submit(&mut app, &handles, QUEUED_BEHIND);
+            let actions = app.handle_cancel();
+            held.events
+                .send(ProviderEvent::TextDelta { text: LATE.into() })
+                .unwrap();
+            read_until(&mut app, &handles, |envelope| {
+                envelope.run_id == cancelled
+                    && matches!(envelope.event, AgentEvent::TextDelta { .. })
+            })
+            .await;
+            let late_shown = shown(&mut app, LATE);
+            for action in actions {
+                let Action::CancelAgent { run_id } = action else {
+                    panic!("{QUEUE_KEPT}");
+                };
+                handles
+                    .run_command(AgentCommand::Cancel { run_id })
+                    .unwrap();
+            }
+            finish(&mut app, &handles, cancelled).await;
+            let queue_left = !handles.queue.sender().is_empty();
+            submit(&mut app, &handles, AFTER_CANCEL);
+            let next = requests.recv_async().await.unwrap();
+            let (asked, kept) = (
+                mentions(&next, AFTER_CANCEL),
+                mentions(&next, QUEUED_BEHIND),
+            );
+            let answered = answer(&mut app, &handles, next, FINAL).await;
+            finish(&mut app, &handles, answered).await;
+            drop(held);
+
+            assert!(!late_shown, "{LATE_SHOWN}");
+            assert!(!queue_left, "{QUEUE_KEPT}");
+            assert!(asked, "{QUEUE_KEPT}");
+            assert!(!kept, "{QUEUE_KEPT}");
+        }));
+    }
+
+    /// The tab opens a boundary while its session holds a run it picked, `automatic` a mailbox
+    /// wake or else a prompt queued behind a run, between picking and arming it.
+    #[test_case(false; "claimed_prompt")]
+    #[test_case(true; "automatic_wake")]
+    fn a_boundary_opened_as_a_run_is_picked_comes_after_it(automatic: bool) {
+        smol::block_on(bounded(async {
+            let hold = Arc::new(PickHold::default());
+            let (mut app, mut handles, _history, requests, _tab) =
+                live_app_with(false, |tab| tab.pick_hold = Some(Arc::clone(&hold)), |_| {});
+            let (picked, release) = if automatic {
+                let armed = hold.arm();
+                SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+                armed
+            } else {
+                submit(&mut app, &handles, PARENT);
+                let first = requests.recv_async().await.unwrap();
+                let armed = hold.arm();
+                submit(&mut app, &handles, CHILD);
+                let prompted = answer(&mut app, &handles, first, FINAL).await;
+                finish(&mut app, &handles, prompted).await;
+                armed
+            };
+            picked.recv_async().await.unwrap();
+            // The tab opens the boundary first, then waits for the dispatch lock an automatic
+            // pick holds, so the pick goes on once the boundary is open.
+            let cancels = Arc::clone(&handles.cancels);
+            let before = cancels.boundary();
+            let releasing = thread::spawn(move || {
+                while cancels.boundary() == before {
+                    thread::yield_now();
+                }
+                release.send(()).unwrap();
+            });
+            let receipt = handles.transition(Swap::Profile(None), &mut app).unwrap();
+            releasing.join().unwrap();
+            let request = requests.recv_async().await.unwrap();
+            let raced = answer(&mut app, &handles, request, RACED).await;
+            finish(&mut app, &handles, raced).await;
+            let raced_shown = shown(&mut app, RACED);
+            submit(&mut app, &handles, PARENT);
+            let request = requests.recv_async().await.unwrap();
+            let after = answer(&mut app, &handles, request, AFTER_BOUNDARY).await;
+            finish(&mut app, &handles, after).await;
+
+            assert!(raced < receipt.boundary_run_id, "{RACED_SHOWN}");
+            assert!(!raced_shown, "{RACED_SHOWN}");
+            assert!(after >= receipt.boundary_run_id, "{AFTER_BOUNDARY_HIDDEN}");
+            assert!(shown(&mut app, AFTER_BOUNDARY), "{AFTER_BOUNDARY_HIDDEN}");
+        }));
+    }
+
+    /// A steer typed after a boundary waits under the generation after the run the boundary
+    /// ends, so that run never takes it.
+    #[test]
+    fn a_steer_typed_after_a_boundary_waits_for_the_next_run() {
+        smol::block_on(bounded(async {
+            let (mut app, mut handles, _history, requests, _tab) = live_app(true);
+            submit(&mut app, &handles, PARENT);
+            let _running = requests.recv_async().await.unwrap();
+            let running = handles.queue.generations().current();
+            handles.allow_next_turn(false);
+
+            handles.transition(Swap::Profile(None), &mut app).unwrap();
+            let outcome = app.submit_prompt_with_admission(message(CHILD), PromptAdmission::Steer);
+
+            assert!(matches!(outcome, SubmitOutcome::Queued(Some(_))));
+            assert_eq!(
+                handles.queue.sender().entries(|_, item, _| item.run_id()),
+                [running + 1]
+            );
+        }));
+    }
+
     #[test]
     fn a_deferred_question_docks_and_its_answer_wakes_the_idle_agent() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests) = live_app(true);
-            let background = handles.background.as_ref().unwrap().clone();
+            let (mut app, handles, _history, requests, _tab) = live_app(true);
+            let background = handles.background().unwrap();
             let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
                 text: PARENT.into(),
                 images: Vec::new(),
@@ -1970,7 +4384,7 @@ mod background_runtime {
             let mut fixture = Fixture::after_final_with_options(true, rearmed).await;
             let task = fixture.fail_child().await;
             if archived {
-                let background = fixture.handles.background.as_ref().unwrap().clone();
+                let background = fixture.handles.background().unwrap();
                 let messages = background.claim_messages().unwrap();
                 assert!(!messages.is_empty());
                 fixture.app.shared_history = None;
@@ -2046,8 +4460,7 @@ mod background_runtime {
             assert_eq!(fixture.app.chats[0].message_count(), parent_messages);
             let resumed = fixture
                 .handles
-                .background
-                .as_ref()
+                .background()
                 .unwrap()
                 .resident_status(&task.task_id)
                 .unwrap();
@@ -2113,11 +4526,101 @@ mod background_runtime {
         }));
     }
 
+    /// The tab's runtime, but for a continuation, which it admits at once
+    /// and whose outcome the test hands over.
+    struct HeldContinuation {
+        runtime: Arc<dyn SessionControl>,
+        outcome: Mutex<Option<ContinuationOutcome>>,
+    }
+
+    impl RunControl for HeldContinuation {
+        fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+            self.runtime.run_command(command)
+        }
+    }
+
+    impl TaskControl for HeldContinuation {
+        fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+            self.runtime.task_control(target, operation)
+        }
+    }
+
+    impl WorkflowControl for HeldContinuation {
+        fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+            self.runtime.workflow_control(request)
+        }
+    }
+
+    impl AutomationControl for HeldContinuation {
+        fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+            self.runtime.automation_control(request)
+        }
+
+        fn automation_signal(&self, signal: SessionSignal) {
+            self.runtime.automation_signal(signal);
+        }
+    }
+
+    impl SessionControl for HeldContinuation {
+        fn capabilities(&self) -> ControlCapabilities {
+            self.runtime.capabilities()
+        }
+
+        fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+            let SessionRequest::Command(SessionCommand::GuideTask { task_id, reply, .. }) = request
+            else {
+                return self.runtime.request(request);
+            };
+            let outcome = self.outcome.lock().unwrap().take().expect(ONE_CONTINUATION);
+            reply.send(Ok(TaskGuideReceipt {
+                task_id,
+                state: TaskGuideState::Continuing {
+                    call_id: HELD_CALL.into(),
+                    outcome,
+                },
+            }));
+            Ok(())
+        }
+    }
+
+    #[test_case(Some(ADMISSION_FAILED), ADMISSION_FAILED; "refused_after_admission")]
+    #[test_case(None, crate::app::tasks::CONTINUATION_UNAVAILABLE; "outcome_dropped")]
+    fn a_continuation_that_never_starts_flashes_and_frees_the_composer(
+        refusal: Option<&str>,
+        flashed: &str,
+    ) {
+        smol::block_on(bounded(async {
+            let mut fixture = Fixture::after_final().await;
+            fixture.fail_child().await;
+            let (sender, outcome) = ContinuationOutcome::channel();
+            fixture.app.session_runtime = Some(Arc::new(HeldContinuation {
+                runtime: fixture.app.session_runtime.clone().unwrap(),
+                outcome: Mutex::new(Some(outcome)),
+            }));
+            fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
+            fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
+            let _ = fixture.app.poll_task_continuation();
+            assert!(fixture.app.task_continuation.is_some());
+
+            match refusal {
+                Some(error) => sender.send(Err(error.into())).unwrap(),
+                None => drop(sender),
+            }
+            let _ = fixture.app.poll_task_continuation();
+
+            assert_eq!(fixture.app.status_bar.flash_text(), Some(flashed));
+            assert!(fixture.app.task_continuation.is_none());
+            assert_eq!(fixture.app.subagent_input_box.draft().text, RETRY_TASK);
+            assert!(fixture.requests.is_empty());
+            fixture.close().await;
+        }));
+    }
+
     #[test]
     fn open_main_chat_leaves_a_subagent_chat() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let task_id = fixture.handles.background.as_ref().unwrap().list()[0]
+            let task_id = fixture.handles.background().unwrap().list()[0]
                 .task_id
                 .clone();
             fixture.app.focus_task(&task_id).unwrap();
@@ -2134,7 +4637,7 @@ mod background_runtime {
     fn failed_task_keeps_draft_across_focus_and_rejected_submission(with_image: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let task_id = fixture.handles.background.as_ref().unwrap().list()[0]
+            let task_id = fixture.handles.background().unwrap().list()[0]
                 .task_id
                 .clone();
             fixture.app.focus_task(&task_id).unwrap();
@@ -2163,14 +4666,7 @@ mod background_runtime {
             fixture.app.sync_subagent_input_target();
             assert_eq!(fixture.app.subagent_input_box.draft(), draft);
             if !with_image {
-                fixture
-                    .handles
-                    .background
-                    .as_ref()
-                    .unwrap()
-                    .stop()
-                    .await
-                    .unwrap();
+                fixture.handles.background().unwrap().stop().await.unwrap();
             }
             fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
             fixture.app.flush_task_continuation().await;
@@ -2194,7 +4690,7 @@ mod background_runtime {
     fn settling_background_task_preserves_submission_without_launching() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let task = fixture.handles.background.as_ref().unwrap().list()[0].clone();
+            let task = fixture.handles.background().unwrap().list()[0].clone();
             fixture.app.focus_task(&task.task_id).unwrap();
             fixture.app.sync_subagent_input_target();
             fixture.app.preserve_unconsumed_steers(&task.task_id);
@@ -2221,7 +4717,7 @@ mod background_runtime {
     fn nonfailed_background_task_does_not_keep_a_continuation_composer(cancelled: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let task = background.list()[0].clone();
             fixture.app.focus_task(&task.task_id).unwrap();
             fixture.app.sync_subagent_input_target();
@@ -2253,7 +4749,7 @@ mod background_runtime {
         const LOST_CALL: &str = "lost-shell";
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let task = background.list()[0].clone();
             fixture.app.focus_task(&task.task_id).unwrap();
             fixture.app.update(Msg::Agent(Box::new(Envelope {
@@ -2267,7 +4763,6 @@ mod background_runtime {
                     model: None,
                     thinking: None,
                     fast: false,
-                    answer_tx: None,
                     steer_tx: None,
                     control: None,
                 }),
@@ -2311,7 +4806,7 @@ mod background_runtime {
         const RELAYED_CALL: &str = "relayed-task";
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let _ = fixture.app.reconcile_tasks();
             assert_eq!(fixture.app.reconcile_tasks(), Dirty::NO, "{QUIET}");
             let snapshot = background.snapshot();
@@ -2359,7 +4854,7 @@ mod background_runtime {
     ) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final_with_reminders(show_reminders).await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let workflow = fixture.handles.workflow_handle().unwrap();
             let workflow_child = if with_workflow {
                 let WorkflowResponse::Started(run) = workflow
@@ -2490,7 +4985,7 @@ mod background_runtime {
             assert!(restated, "{ENVIRONMENT_RESTATED}");
             assert_eq!(fixture.app.status, Status::Idle);
             assert!(fixture.requests.is_empty());
-            assert!(fixture.handles.queue.is_empty());
+            assert!(fixture.handles.queue.sender().is_empty());
             assert!(background.has_pending());
             fixture.app.flush_background_delivery(true).await.unwrap();
             let saved =
@@ -2527,6 +5022,7 @@ mod background_runtime {
             let mut fixture = Fixture::after_final().await;
             let request = fixture.compact().await;
             let before = fixture.handles.history.load_full();
+            let cancelled = matches!(error, Some(AgentError::Cancelled));
             request
                 .reply
                 .send(match error {
@@ -2536,18 +5032,23 @@ mod background_runtime {
                 .unwrap();
             loop {
                 let envelope = fixture.handles.agent_rx.recv_async().await.unwrap();
-                let failed = envelope.subagent.is_none()
-                    && matches!(envelope.event, AgentEvent::Error { .. });
-                assert!(!matches!(
-                    envelope.event,
-                    AgentEvent::Injected { .. } | AgentEvent::Done { .. }
-                ));
+                let ended = envelope.subagent.is_none()
+                    && match &envelope.event {
+                        AgentEvent::Error { .. } => true,
+                        AgentEvent::Done { reason, .. } => {
+                            cancelled && *reason == DoneReason::Cancelled
+                        }
+                        _ => false,
+                    };
+                assert!(!matches!(envelope.event, AgentEvent::Injected { .. }));
+                assert!(ended || !matches!(envelope.event, AgentEvent::Done { .. }));
                 fixture.app.update(Msg::Agent(Box::new(envelope)));
                 fixture.app.checkpoint();
-                if failed {
+                if ended {
                     break;
                 }
             }
+            assert!(matches!(fixture.app.status, Status::Error { .. }));
             assert_eq!(fixture.handles.history.load().messages, before.messages);
             assert_eq!(
                 crate::active_session_history(&fixture.app.state.session).unwrap(),
@@ -2562,7 +5063,7 @@ mod background_runtime {
     fn prepared_task_tools_match_session_capability(supported: bool) {
         smol::block_on(bounded(async {
             let fixture = Fixture::after_final().await;
-            assert_eq!(fixture.handles.background.is_some(), supported);
+            assert_eq!(fixture.handles.background().is_some(), supported);
             let prepared = fixture.handles.btw_prompt.load();
             let mut configured = prepared.tools.clone();
             configure_background(&mut configured, supported);
@@ -2594,7 +5095,7 @@ mod background_runtime {
         const GUIDE: &str = "Include the audit finding in the current change.";
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             assert!(fixture.app.waiting_for_background());
             let prompt = |text: &str| QueuedMessage {
                 text: text.into(),
@@ -2617,10 +5118,10 @@ mod background_runtime {
             } else {
                 assert!(matches!(
                     fixture.app.submit_prompt(prompt(NEXT)),
-                    SubmitOutcome::Queued
+                    SubmitOutcome::Queued(_)
                 ));
             }
-            assert_eq!(fixture.handles.queue.len(), 1);
+            assert_eq!(fixture.handles.queue.sender().len(), 1);
             assert!(fixture.requests.is_empty());
             if guide {
                 assert!(matches!(
@@ -2628,7 +5129,7 @@ mod background_runtime {
                         prompt(GUIDE),
                         caudra_agent::PromptAdmission::Steer
                     ),
-                    SubmitOutcome::Queued
+                    SubmitOutcome::Queued(_)
                 ));
                 let request = fixture.requests.recv_async().await.unwrap();
                 assert!(request.messages.iter().any(|message| {
@@ -2639,7 +5140,7 @@ mod background_runtime {
                 request.reply.send(final_response()).unwrap();
                 fixture.drain_response().await;
                 assert_eq!(background.active_count(), 1);
-                assert_eq!(fixture.handles.queue.len(), 1);
+                assert_eq!(fixture.handles.queue.sender().len(), 1);
             }
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
@@ -2663,12 +5164,12 @@ mod background_runtime {
                     .iter()
                     .any(|message| message.first_text_content() == Some(NEXT))
             );
-            assert_eq!(fixture.handles.queue.len(), 1);
+            assert_eq!(fixture.handles.queue.sender().len(), 1);
             request.reply.send(final_response()).unwrap();
             fixture.drain_response().await;
             let _ = fixture.app.reconcile_tasks();
             assert!(!fixture.app.has_session_work());
-            fixture.handles.queue.allow_next_turn(true);
+            fixture.handles.allow_next_turn(true);
             let request = fixture.requests.recv_async().await.unwrap();
             assert_eq!(fixture.handles.execution_mode.load().is_planning(), plan);
             assert!(request.messages.iter().any(|message| {
@@ -2682,12 +5183,61 @@ mod background_runtime {
         }));
     }
 
+    /// A background task that finishes while the session moves on in place,
+    /// its boundary opened, reaches the session once, in a run after the
+    /// boundary.
+    #[test]
+    fn a_background_completion_during_a_transition_is_delivered_once() {
+        smol::block_on(bounded(async {
+            let mut fixture = Fixture::after_final().await;
+            let background = fixture.handles.background().unwrap();
+            let events = fixture.handles.events.subscribe();
+            let history = fixture.handles.history.load().messages.to_vec();
+            let rewrite_generation = fixture.app.state.session.meta.rewrite_generation;
+            let receipt = fixture
+                .handles
+                .restore(history, rewrite_generation, None, &mut fixture.app)
+                .unwrap();
+
+            fixture.child.reply.send(final_response()).unwrap();
+            background.notified().await;
+            let messages = background.claim_messages().unwrap();
+            let actions = fixture
+                .app
+                .start_mailbox_run(messages, StartedBy::Background);
+            enqueue(&fixture.app, &fixture.handles, actions);
+            let request = fixture.requests.recv_async().await.unwrap();
+            request.reply.send(final_response()).unwrap();
+            fixture.drain_parent().await;
+
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.task_event.is_some())
+                    .count(),
+                1
+            );
+            assert!(fixture.requests.is_empty());
+            assert!(!background.has_pending());
+            assert!(background.claim_messages().unwrap().is_empty());
+            loop {
+                if let SessionEvent::Boundary(snapshot) = events.recv_event_async().await.unwrap()
+                    && snapshot.first_run_id == receipt.boundary_run_id
+                {
+                    break;
+                }
+            }
+            fixture.close().await;
+        }));
+    }
+
     #[test_case(false; "report_after_final_while_child_runs")]
     #[test_case(true; "stop_suppresses_postfinal_report")]
     fn real_report_after_final_resumes_only_an_armed_parent(stopped: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture
                 .child
                 .reply
@@ -2740,7 +5290,9 @@ mod background_runtime {
     fn session_event_provenance_is_validated(change: &str, accepted: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let mut envelope = fixture.envelope(AgentEvent::AuthRequired);
+            let mut envelope = fixture.envelope(AgentEvent::AuthRequired {
+                request_id: AUTH_REQUEST.into(),
+            });
             match change {
                 "session" => {
                     Arc::make_mut(envelope.task.as_mut().unwrap()).session_id = CaudraId::generate()
@@ -2769,7 +5321,7 @@ mod background_runtime {
     fn workspace_rollback_releases_pending_reports_without_rearming() {
         smol::block_on(bounded(async {
             let fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             assert!(background.has_pending());
@@ -2792,7 +5344,7 @@ mod background_runtime {
     fn final_idle_save_reconciles_background_claims_outside_projection(saved: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             let messages = background.claim_messages().unwrap();
@@ -2828,7 +5380,7 @@ mod background_runtime {
     fn parked_admission_does_not_block_checkpoints_or_input(latest: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let admission = background.workflow_admission().await.unwrap();
             fixture.app.background_delivery.invalidate();
             let started = fixture.app.background_delivery.jobs_started();
@@ -2869,7 +5421,7 @@ mod background_runtime {
     fn failed_background_save_retries_without_closing_admission(final_save: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             let generation = background.generation();
@@ -2942,7 +5494,7 @@ mod background_runtime {
     fn a_held_writer_does_not_block_background_delivery(final_save: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             fixture.app.background_delivery.invalidate();
@@ -2993,7 +5545,7 @@ mod background_runtime {
     fn stale_final_worker_cannot_release_a_newer_turns_claim() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
             let old_claim = background.claim_messages().unwrap();
@@ -3021,7 +5573,7 @@ mod background_runtime {
     fn stop_during_parked_reconciliation_is_responsive_and_rearm_waits_for_drain() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let admission = background.workflow_admission().await.unwrap();
             fixture.app.background_delivery.invalidate();
             fixture.app.persist_background_delivery(true).unwrap();
@@ -3050,7 +5602,7 @@ mod background_runtime {
     fn workflow_runtime_is_bound_to_the_session_supervisor_before_tools() {
         smol::block_on(bounded(async {
             let fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let workflow = fixture.handles.workflow_handle().unwrap();
             assert!(workflow.bind_background(background).await.is_err());
             fixture.close().await;
@@ -3062,10 +5614,11 @@ mod background_runtime {
     fn interaction_response_rechecks_invocation_liveness(stopped: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
-            let (sender, receiver) = flume::unbounded();
-            let mut envelope = fixture.envelope(AgentEvent::AuthRequired);
-            envelope.subagent.as_mut().unwrap().answer_tx = Some(sender);
+            let background = fixture.handles.background().unwrap();
+            let receiver = pending_answer(&mut fixture.app);
+            let envelope = fixture.envelope(AgentEvent::AuthRequired {
+                request_id: receiver.request_id().to_owned(),
+            });
             fixture.app.update(Msg::Agent(Box::new(envelope)));
             if stopped {
                 background.stop().await.unwrap();
@@ -3085,7 +5638,7 @@ mod background_runtime {
     fn task_picker_mutations_are_async_and_fenced(generation_changed: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             let mut task = background.list().remove(0);
             let id = task.task_id.clone();
             let before = background.status(&id).unwrap().state;
@@ -3117,7 +5670,7 @@ mod background_runtime {
     fn activity_counts_runtime_admission_and_settlement_without_stale_chats(child_view: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let runtime = fixture.handles.background.as_ref().unwrap().clone();
+            let runtime = fixture.handles.background().unwrap();
             let task = runtime.list().remove(0);
             let mut chats = fixture.app.chats.split_off(1);
             assert_eq!(
@@ -3165,7 +5718,7 @@ mod background_runtime {
     fn activity_shell_click_opens_shell_modal_without_switching_chat(child: bool, stale: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let runtime = fixture.handles.background.as_ref().unwrap().clone();
+            let runtime = fixture.handles.background().unwrap();
             let owner = runtime.list().remove(0);
             let scope = if child {
                 fixture.app.focus_task(&owner.task_id).unwrap();
@@ -3272,7 +5825,7 @@ mod background_runtime {
     fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let runtime = fixture.handles.background.as_ref().unwrap().clone();
+            let runtime = fixture.handles.background().unwrap();
             let owner = runtime.list().remove(0);
             let scope = if child {
                 runtime.child_scope(&owner.invocation_id)
@@ -3341,8 +5894,14 @@ mod background_runtime {
                 task_id: card.task_id.clone(),
                 invocation_id: card.invocation_id.clone(),
             });
-            let owner_info =
-                child.then(|| fixture.envelope(AgentEvent::AuthRequired).subagent.unwrap());
+            let owner_info = child.then(|| {
+                fixture
+                    .envelope(AgentEvent::AuthRequired {
+                        request_id: AUTH_REQUEST.into(),
+                    })
+                    .subagent
+                    .unwrap()
+            });
             let envelope = |event| {
                 Msg::Agent(Box::new(Envelope {
                     event,
@@ -3424,7 +5983,7 @@ mod background_runtime {
     fn mode_selection_preserves_owned_children_and_result_delivery() {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let background = fixture.handles.background().unwrap();
             assert!(reserve_background_transition(&background).is_err());
             let task_id = background.list()[0].task_id.clone();
             let generation = background.generation();
@@ -3722,6 +6281,7 @@ fn activity_counts_admission_and_each_chat_response_not_done(deferred: bool) {
 #[test_case(LedgerPurpose::Autopilot; "autopilot")]
 #[test_case(LedgerPurpose::CacheWarm; "cache_warm")]
 #[test_case(LedgerPurpose::Learning; "learning")]
+#[test_case(LedgerPurpose::Image; "image")]
 fn activity_excludes_auxiliary_model_responses(purpose: LedgerPurpose) {
     let mut app = test_app();
     app.run_id = 1;
@@ -3966,10 +6526,12 @@ fn activity_survives_revert_and_model_change_but_new_session_starts_empty() {
     app.restore_display();
 
     app.revert_to(first_reply, RestoreMode::Conversation);
+    app.restored_actions();
     app.state.update_model(&test_model());
     app.checkpoint();
     assert_eq!(app.state.session.meta.activity.as_ref(), Some(&activity));
     app.unrevert();
+    app.restored_actions();
     assert_eq!(app.state.session.meta.activity.as_ref(), Some(&activity));
 
     let forked = app
@@ -4107,6 +6669,7 @@ fn a_toggled_favorite_is_saved_and_reaches_the_picker() {
 
     let actions =
         app.handle_model_picker_action(ModelPickerAction::ToggleFavorite(FIRST_FAVORITE.into()));
+    prefs::flushed().recv().unwrap();
 
     assert!(actions.is_empty());
     assert_eq!(app.model_picker.favorites(), [FIRST_FAVORITE]);
@@ -4121,6 +6684,7 @@ fn a_toggled_favorite_is_saved_and_reaches_the_picker() {
     );
 
     app.handle_model_picker_action(ModelPickerAction::ToggleFavorite(FIRST_FAVORITE.into()));
+    prefs::flushed().recv().unwrap();
     assert!(app.model_picker.favorites().is_empty());
     assert!(caudra_storage::model::read_favorites(&dir).is_empty());
     assert!(
@@ -4137,6 +6701,7 @@ fn a_favorite_the_policy_excludes_is_saved_but_never_offered() {
     for spec in [FIRST_FAVORITE, SECOND_FAVORITE] {
         app.handle_model_picker_action(ModelPickerAction::ToggleFavorite(spec.into()));
     }
+    prefs::flushed().recv().unwrap();
 
     assert_eq!(
         caudra_storage::model::read_favorites(&dir),
@@ -4407,6 +6972,73 @@ fn summarized_draft_checkpoints_and_restores() {
 }
 
 #[test]
+fn a_runtime_keeping_client_state_gets_what_the_record_saves_once_per_change() {
+    const OFFERED: &str = "the runtime must get the client state the record saves, once a change";
+    let (control, requests) = SessionController::channel(ControlCapabilities::all());
+    let mut app = test_app();
+    app.client_state_sink = Some(ClientStateSink::new(Arc::new(control)));
+    let offered = |app: &mut App| {
+        app.checkpoint_with(Duration::ZERO);
+        app.checkpoint_with(Duration::ZERO);
+        requests
+            .try_iter()
+            .map(|request| match request {
+                SessionRequest::Command(SessionCommand::SaveClientState { state, .. }) => *state,
+                _ => panic!("{OFFERED}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    app.update(Msg::Paste("a\nb\nc".into()));
+    let [typed] = offered(&mut app).try_into().expect(OFFERED);
+    let meta = &app.state.session.meta;
+    assert_eq!(
+        (&typed.draft, &typed.draft_pastes),
+        (&meta.input_draft, &meta.input_draft_pastes),
+        "{OFFERED}"
+    );
+    app.input_box.discard();
+    let [cleared] = offered(&mut app).try_into().expect(OFFERED);
+
+    assert_eq!(cleared, ClientState::default(), "{OFFERED}");
+}
+
+#[test]
+fn a_runtime_keeping_client_state_gets_draft_changes_once_per_soft_delay() {
+    const COALESCED: &str = "draft changes within the soft delay must reach the runtime once";
+    const SOFT_DELAY: Duration = Duration::from_secs(3600);
+    let (control, requests) = SessionController::channel(ControlCapabilities::all());
+    let mut app = test_app();
+    app.client_state_sink = Some(ClientStateSink::new(Arc::new(control)));
+    let offered_drafts = |app: &mut App, soft_delay: Duration| {
+        app.checkpoint_with(soft_delay);
+        requests
+            .try_iter()
+            .map(|request| match request {
+                SessionRequest::Command(SessionCommand::SaveClientState { state, .. }) => {
+                    state.draft
+                }
+                _ => panic!("{COALESCED}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    app.update(Msg::Paste("a".into()));
+    let first = offered_drafts(&mut app, SOFT_DELAY);
+    app.update(Msg::Paste("b".into()));
+    let within_delay = offered_drafts(&mut app, SOFT_DELAY);
+    let flushed = offered_drafts(&mut app, Duration::ZERO);
+
+    assert_eq!(first.len(), 1, "{COALESCED}");
+    assert!(within_delay.is_empty(), "{COALESCED}");
+    assert_eq!(
+        flushed,
+        [app.state.session.meta.input_draft.clone()],
+        "{COALESCED}"
+    );
+}
+
+#[test]
 fn shell_paste_expands_before_execution() {
     let mut app = test_app();
     app.update(Msg::Paste("! printf test\na\nb".into()));
@@ -4478,6 +7110,7 @@ fn the_steer_chord_steers_the_active_run() {
             images: Vec::new(),
             paste_ranges: Vec::new(),
             admission: caudra_agent::PromptAdmission::Steer,
+            controller: None,
         }]
     );
     assert!(rendered(&mut app).contains("Guide"));
@@ -4488,9 +7121,9 @@ fn the_steer_chord_steers_the_active_run() {
 fn the_interrupt_chord_replaces_active_run_and_preserves_pending_queue() {
     let mut app = test_app();
     type_and_submit(&mut app, "first");
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
-    receiver.set_active_run(1);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     app.queue_and_notify(queued_msg("still needed"));
     app.input_box.set_input("replace now".into());
 
@@ -4527,6 +7160,37 @@ fn the_interrupt_chord_replaces_active_run_and_preserves_pending_queue() {
     assert_eq!(app.cancelling_run, None);
     assert_eq!(app.status, Status::Streaming);
 }
+
+/// A steer typed while a cancelled run drains waits for the next run, never reaching the
+/// run the cancel stops.
+#[test]
+fn a_steer_typed_after_a_cancel_waits_for_the_next_run() {
+    let mut app = test_app();
+    let (shared, receiver) = shared_queue::queue();
+    let generations = Arc::clone(shared.generations());
+    app.queue.set_shared(shared);
+    receiver.set_active_run(generations.run_started());
+    app.queue
+        .sender()
+        .unwrap()
+        .set_execution_mode(app.agent_mode());
+    app.status = Status::Streaming;
+    app.cancel_main_run();
+
+    assert!(matches!(
+        app.submit_prompt_with_admission(
+            queued_msg(STEER_AFTER_CANCEL),
+            caudra_agent::PromptAdmission::Steer
+        ),
+        SubmitOutcome::Queued(Some(_))
+    ));
+
+    assert!(receiver.claim_steers().is_empty());
+    receiver.clear_active_run();
+    assert_eq!(receiver.claim_idle(generations.current()).len(), 1);
+}
+
+const STEER_AFTER_CANCEL: &str = "and keep the tests";
 
 const ADMISSION_WHILE_TASKS_RUN: &str = "fold in the audit finding";
 
@@ -4612,17 +7276,17 @@ fn the_steer_chord_is_no_chord_when_nothing_runs() {
 #[test]
 fn newest_pending_replacement_wins() {
     let mut app = test_app();
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
     app.status = Status::Streaming;
     app.run_id = 1;
-    receiver.set_active_run(1);
+    receiver.set_active_run(app.queue.generation());
     assert!(matches!(
         app.submit_prompt_with_admission(
             queued_msg("first replacement"),
             caudra_agent::PromptAdmission::Interrupt,
         ),
-        SubmitOutcome::Replacing(_)
+        SubmitOutcome::Replacing { .. }
     ));
 
     let outcome = app.submit_prompt_with_admission(
@@ -4630,7 +7294,9 @@ fn newest_pending_replacement_wins() {
         caudra_agent::PromptAdmission::Interrupt,
     );
 
-    assert!(matches!(outcome, SubmitOutcome::Replacing(ref actions) if actions.is_empty()));
+    assert!(
+        matches!(outcome, SubmitOutcome::Replacing { effects: ref actions, .. } if actions.is_empty())
+    );
     let replacements = app
         .queue
         .pending_prompts()
@@ -4645,17 +7311,17 @@ fn newest_pending_replacement_wins() {
 #[test]
 fn replacement_claimed_before_ui_consumption_is_cancelled_by_newer_replacement() {
     let mut app = test_app();
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
     app.status = Status::Streaming;
     app.run_id = 1;
-    receiver.set_active_run(1);
+    receiver.set_active_run(app.queue.generation());
     assert!(matches!(
         app.submit_prompt_with_admission(
             queued_msg("first replacement"),
             caudra_agent::PromptAdmission::Interrupt,
         ),
-        SubmitOutcome::Replacing(_)
+        SubmitOutcome::Replacing { .. }
     ));
     let claimed = receiver.claim_idle(0);
     assert_eq!(claimed.len(), 1);
@@ -4667,8 +7333,8 @@ fn replacement_claimed_before_ui_consumption_is_cancelled_by_newer_replacement()
 
     assert!(matches!(
         outcome,
-        SubmitOutcome::Replacing(ref actions)
-            if matches!(actions.as_slice(), [Action::CancelAgent { run_id: 2 }])
+        SubmitOutcome::Replacing { effects: ref actions, .. }
+            if matches!(actions.as_slice(), [queue::SubmissionEffect::CancelRun { run_id: 2 }])
     ));
     assert_eq!(app.run_id, 3);
     assert_eq!(app.cancelling_run, Some(2));
@@ -4698,16 +7364,19 @@ fn replacement_without_an_active_run_starts_without_waiting_for_a_terminal_event
     app.status = Status::Streaming;
     app.run_id = 1;
 
-    let SubmitOutcome::Replacing(actions) = app.submit_prompt_with_admission(
+    let SubmitOutcome::Replacing {
+        effects: actions, ..
+    } = app.submit_prompt_with_admission(
         queued_msg("replace queued startup work"),
         caudra_agent::PromptAdmission::Interrupt,
-    ) else {
+    )
+    else {
         panic!("expected replacement");
     };
 
     assert!(matches!(
         actions.as_slice(),
-        [Action::CancelAgent { run_id: 1 }]
+        [queue::SubmissionEffect::CancelRun { run_id: 1 }]
     ));
     assert_eq!(app.cancelling_run, None);
     assert_eq!(app.run_id, 2);
@@ -4729,6 +7398,7 @@ fn queue_item_consumed_pushes_deferred_user_message() {
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
             id: caudra_agent::QueueItemId::new(),
+            message_id: None,
             text: "queued".into(),
             images: Vec::new(),
         },
@@ -4753,6 +7423,7 @@ fn a_queued_prompt_keeps_its_pictures_when_the_agent_picks_it_up() {
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
             id: caudra_agent::QueueItemId::new(),
+            message_id: None,
             text: QUEUED_PROMPT.into(),
             images: vec![image.clone()],
         },
@@ -4770,16 +7441,16 @@ fn a_queued_prompt_keeps_its_pictures_when_the_agent_picks_it_up() {
 #[test]
 fn deleting_replacement_still_resumes_a_late_superseded_error() {
     let mut app = test_app();
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
     app.status = Status::Streaming;
     app.run_id = 1;
-    receiver.set_active_run(1);
+    receiver.set_active_run(app.queue.generation());
     let outcome = app.submit_prompt_with_admission(
         queued_msg("replacement"),
         caudra_agent::PromptAdmission::Interrupt,
     );
-    assert!(matches!(outcome, SubmitOutcome::Replacing(_)));
+    assert!(matches!(outcome, SubmitOutcome::Replacing { .. }));
     let replacement = app
         .queue
         .panel_entries()
@@ -4819,6 +7490,7 @@ fn queue_item_consumed_marks_agent_streaming() {
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
             id: caudra_agent::QueueItemId::new(),
+            message_id: None,
             text: "restored".into(),
             images: Vec::new(),
         },
@@ -4843,7 +7515,10 @@ fn submit_prompt_never_interprets_text(text: &str) {
     let mut app = test_app();
     match app.submit_prompt(queued_msg(text)) {
         SubmitOutcome::Started(actions) => {
-            assert!(matches!(&actions[0], Action::SendMessage(_)))
+            assert!(matches!(
+                &actions[0],
+                queue::SubmissionEffect::SendInput { .. }
+            ))
         }
         _ => panic!("raw prompt must start the agent"),
     }
@@ -4855,12 +7530,12 @@ fn submit_prompt_queues_while_streaming() {
     app.status = Status::Streaming;
     assert!(matches!(
         app.submit_prompt(queued_msg("hi")),
-        SubmitOutcome::Queued
+        SubmitOutcome::Queued(_)
     ));
     assert_eq!(app.queue.len(), 1);
 }
 
-#[test_case(test_app as fn() -> App, "   ", queue::EMPTY_PROMPT_ERR ; "blank_text")]
+#[test_case(test_app as fn() -> App, "   ", EMPTY_PROMPT_ERR ; "blank_text")]
 #[test_case(streaming_app_without_queue, "hi", queue::NO_QUEUE_ERR ; "streaming_without_shared_queue")]
 fn submit_prompt_rejects(mk: fn() -> App, text: &str, expected: &str) {
     let mut app = mk();
@@ -4902,9 +7577,9 @@ fn streaming_app_without_queue() -> App {
 }
 
 fn attach_processing_queue(app: &mut App) -> QueueReceiver {
-    let (sender, receiver) = shared_queue::queue();
-    receiver.set_active_run(app.run_id);
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     receiver
 }
 
@@ -5329,6 +8004,31 @@ fn tab_in_palette_completes_command() {
     app.update(Msg::Key(key(KeyCode::Tab)));
     let val = app.input_box.buffer.value();
     assert!(val.starts_with('/'));
+}
+
+#[test]
+fn palette_tab_cycles_until_enter_keeps_the_row() {
+    let mut app = test_app();
+    type_slash(&mut app);
+    app.update(Msg::Key(key(KeyCode::Char('s'))));
+    let thinking = app.state.thinking.clone();
+    app.update(Msg::Key(key(KeyCode::Tab)));
+    let first = app.input_box.buffer.value();
+    app.update(Msg::Key(key(KeyCode::Tab)));
+    assert_ne!(app.input_box.buffer.value(), first);
+
+    app.update(Msg::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(
+        (app.input_box.buffer.value(), &app.state.thinking),
+        (first.clone(), &thinking)
+    );
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.input_box.buffer.value(), first);
+    assert!(!app.command_palette.is_cycling());
 }
 
 #[test]
@@ -6278,10 +8978,10 @@ fn usage_screen(app: &mut App) -> String {
 /// restart (`startup`) or `/sessions` does.
 fn reopen(
     mut app: App,
-    writer: Arc<StorageWriter>,
+    writer: Arc<SessionWriter>,
     dir: &StateDir,
     startup: bool,
-) -> (Arc<StorageWriter>, App) {
+) -> (Arc<SessionWriter>, App) {
     app.checkpoint_now();
     let id = app.state.session.id;
     drain_writer(app, writer);
@@ -6968,6 +9668,7 @@ fn focused_running_subagent_composer_steers_at_the_child_queue() {
     app.update(subagent_msg_with_info(
         AgentEvent::QueueItemConsumed {
             id: queued[0].id,
+            message_id: None,
             text: STEER.into(),
             images: Vec::new(),
         },
@@ -7146,6 +9847,48 @@ fn a_pick_for_a_stopped_task_waits_for_its_continuation() {
         "{STOPPED_TASK_NOT_RETARGETED}"
     );
     assert_eq!(app.chats[1].model_id.as_deref(), Some(OTHER_MODEL_SPEC));
+}
+
+/// The task's own lease may already have ended when the runtime live-switched it, so only
+/// the runtime's answer tells the two apart.
+#[test_case(false ; "a_live_switch_on_a_task_its_store_holds_stopped")]
+#[test_case(true ; "a_retarget")]
+fn a_remote_task_switch_shows_what_the_runtime_did(retargeted: bool) {
+    let mut app = app_with_subagent();
+    let stopped = caudra_storage::sessions::StoredSubagentTaskSpec::default();
+    app.subagent_history = Some(SubagentHistoryStore::seeded_with_specs(
+        HashMap::from([(TASK_ID.into(), Arc::new(Vec::new()))]),
+        HashMap::from([(TASK_ID.into(), stopped)]),
+    ));
+    let change = SettingsChange::thinking(ThinkingConfig::Off);
+    let spec = caudra_storage::sessions::StoredSubagentTaskSpec {
+        thinking: Some(ThinkingConfig::Off.into()),
+        ..Default::default()
+    };
+    let switched = if retargeted {
+        TaskSwitched::Retargeted(spec.clone())
+    } else {
+        TaskSwitched::Live
+    };
+
+    app.task_switched(TASK_ID, change, &switched);
+
+    let applies = if retargeted {
+        live_switch::NEXT_CONTINUATION
+    } else {
+        live_switch::NEXT_REQUEST
+    };
+    assert!(
+        app.status_bar
+            .flash_text()
+            .is_some_and(|flash| flash.ends_with(applies)),
+        "{:?}",
+        app.status_bar.flash_text()
+    );
+    assert_eq!(
+        app.state.session.subagent_task_specs().get(TASK_ID),
+        retargeted.then_some(&spec)
+    );
 }
 
 #[test]
@@ -7548,7 +10291,134 @@ fn a_typed_hidden_command_names_the_switch_instead_of_prompting() {
     assert!(app.state.session.messages().is_empty());
 }
 
-fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
+#[test_case("/link off", false; "off")]
+#[test_case("/link on", true; "on")]
+fn linking_commands_are_native_actions_behind_serve(command: &str, enabled: bool) {
+    use crate::LinkCommand;
+
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE;
+    assert!(type_and_submit(&mut app, command).is_empty());
+    let expected = FeatureDisabled(Feature::Serve).to_string();
+    assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    let actions = type_and_submit(&mut app, command);
+    assert!(
+        matches!(actions.as_slice(), [Action::Link(LinkCommand::Enabled(actual))] if *actual == enabled)
+    );
+    assert!(app.state.session.messages().is_empty());
+}
+
+const LINKED_HUB_ROW: &str = "connected · 1 client";
+const LINK_WIDTH: u16 = 120;
+
+fn linked_app() -> App {
+    use crate::components::link_modal::tests::status;
+
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    app.set_link_status(Some(status()));
+    app
+}
+
+#[test_case(Some("/link"); "bare_command")]
+#[test_case(Some("/link status"); "status_command")]
+#[test_case(None; "chip_click")]
+fn link_status_opens_a_modal_and_leaves_the_chat_alone(command: Option<&str>) {
+    let mut app = linked_app();
+    let actions = match command {
+        Some(command) => type_and_submit(&mut app, command),
+        None => click_status(&mut app, StatusBarHitTarget::Link),
+    };
+    assert!(actions.is_empty());
+    assert!(app.link_modal.is_open());
+    assert_eq!(app.main_chat().message_count(), 0);
+    assert!(app.state.session.messages().is_empty());
+    assert!(rendered_wide(&mut app, LINK_WIDTH).contains(LINKED_HUB_ROW));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert!(!app.link_modal.is_open());
+}
+
+#[test]
+fn an_open_link_modal_follows_the_status_and_closes_with_linking() {
+    use crate::components::link_modal::{LinkCondition, LinkStatus, PRIVATE_TAB};
+
+    let mut app = linked_app();
+    app.open_link_modal();
+    let mut status = app.status_bar.link().unwrap().clone();
+    status.condition = LinkCondition::Off;
+    app.set_link_status(Some(LinkStatus {
+        private: true,
+        ..status
+    }));
+    let screen = rendered_wide(&mut app, LINK_WIDTH);
+    assert!(screen.contains("ADE · off"), "{screen}");
+    assert!(screen.contains(PRIVATE_TAB), "{screen}");
+    app.set_link_status(None);
+    assert!(!app.link_modal.is_open());
+}
+
+#[test]
+fn link_status_without_linking_flashes_instead_of_opening() {
+    use crate::components::link_modal::LINK_UNAVAILABLE;
+
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    assert!(type_and_submit(&mut app, "/link").is_empty());
+    assert!(!app.link_modal.is_open());
+    assert_eq!(app.status_bar.flash_text(), Some(LINK_UNAVAILABLE));
+}
+
+#[test_case("https://example.invalid/#code=one-time-secret"; "code_fragment")]
+#[test_case("https://example.invalid/#v=1&id=id&secret=one-time-secret&hub=key"; "wire_invitation_fragment")]
+fn pairing_commands_keep_the_invitation_out_of_history_and_chat(invitation: &str) {
+    use crate::LinkCommand;
+
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    let actions = type_and_submit(&mut app, &format!("/link {invitation}"));
+    assert!(
+        matches!(actions.as_slice(), [Action::Link(LinkCommand::Pair(actual))] if actual == invitation)
+    );
+    assert!(app.input_box.history().is_empty());
+    assert_eq!(app.main_chat().message_count(), 0);
+    assert!(app.state.session.messages().is_empty());
+}
+
+#[test_case(false; "question")]
+#[test_case(true; "permission")]
+fn remote_answer_notices_name_the_controller_without_the_answer(permission: bool) {
+    use caudra_agent::types::Answerer;
+
+    const LABEL: &str = "Firefox on Android";
+    const REQUEST: &str = "remote-question";
+    let mut app = test_app();
+    let by = Answerer::Controller {
+        label: LABEL.into(),
+    };
+    let event = if permission {
+        AgentEvent::PermissionRequestResolved {
+            request_id: REQUEST.into(),
+            source_request_id: REQUEST.into(),
+            by: Some(by),
+        }
+    } else {
+        AgentEvent::QuestionResolved {
+            request_id: REQUEST.into(),
+            by,
+        }
+    };
+    app.update(agent_msg(event));
+    let action = if permission {
+        super::REMOTE_PERMISSION_ANSWER
+    } else {
+        super::REMOTE_QUESTION_ANSWER
+    };
+    let expected = format!("{action} in ADE · {LABEL}");
+    assert!(notice_texts(&mut app).contains(&expected));
+}
+
+pub(crate) fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
     let workspace = remote_workspace_session();
     let binding = StoredWorkspaceBinding::new_with_cursor(
         workspace.binding().clone(),
@@ -7611,22 +10481,17 @@ fn slash_noncommand_still_steers_a_task() {
 }
 
 fn with_custom_command(app: &mut App, name: &str, content: &str) {
-    app.command_palette = CommandPalette::new(
-        Arc::from([CustomCommand {
-            name: name.to_string(),
-            description: String::new(),
-            content: content.to_string(),
-            scope: caudra_agent::command::CommandScope::Project,
-            accepts_args: false,
-            argument_hint: None,
-            source: caudra_agent::command::CommandSource::Local(PathBuf::from(
-                "/project/.caudra/commands/custom.md",
-            )),
-        }]),
-        McpSnapshotReader::empty(),
-        LuaCommandReader::empty(),
-        FeatureFlags::all(),
-    );
+    app.set_custom_commands(Arc::from([CustomCommand {
+        name: name.to_string(),
+        description: String::new(),
+        content: content.to_string(),
+        scope: caudra_agent::command::CommandScope::Project,
+        accepts_args: false,
+        argument_hint: None,
+        source: caudra_agent::command::CommandSource::Local(PathBuf::from(
+            "/project/.caudra/commands/custom.md",
+        )),
+    }]));
 }
 
 #[test]
@@ -8118,7 +10983,7 @@ fn cancel_clears_pending_input() {
     app.status = Status::Streaming;
     app.run_id = 1;
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([None]),
+        waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
     };
     cancel_app(&mut app);
     assert_eq!(app.pending_input, PendingInput::None);
@@ -8287,6 +11152,21 @@ fn transcript_scroll_binds_use_the_navigation_keys() {
     for bind in [kb::PAGE_UP, kb::PAGE_DOWN, kb::DOC_TOP, kb::DOC_BOTTOM] {
         assert_eq!(bind.modifiers, KeyModifiers::NONE, "{NAV_KEYS_ARE_BARE}");
     }
+}
+
+const AUTH_REQUEST: &str = "auth-request";
+
+fn pending_answer(app: &mut App) -> PendingAnswer {
+    let broker = app.answers.get_or_insert_with(Default::default);
+    broker.register(
+        &caudra_agent::EventSender::new(flume::unbounded().0, app.run_id),
+        |request_id| AgentEvent::AuthRequired { request_id },
+    )
+}
+
+fn bind_answer(app: &mut App, answer: &PendingAnswer) {
+    app.question_form
+        .redeliver(answer.request_id().to_owned(), QuestionDelivery::Blocking);
 }
 
 const QUESTION_TEXT: &str = "Which one?";
@@ -8471,16 +11351,16 @@ const QUESTION_COMPOSER_DRAFT: &str = "half a thought";
 
 /// The main agent's run waiting on its question, with a note written for it
 /// and the note box closed again.
-fn noted_question_app() -> (App, flume::Receiver<String>) {
+fn noted_question_app() -> (App, PendingAnswer) {
     let mut app = question_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     let _ = rendered(&mut app);
     app.update(Msg::Key(kb::QUESTION_NOTE.to_key_event()));
     app.update(Msg::Paste(QUESTION_NOTE_TEXT.into()));
     app.update(Msg::Key(key(KeyCode::Esc)));
+    bind_answer(&mut app, &answers);
     (app, answers)
 }
 
@@ -8514,7 +11394,7 @@ fn ctrl_c_moves_the_note_to_the_composer(draft: &str) {
         actions.as_slice(),
         [Action::CancelAgent { run_id: 1 }]
     ));
-    assert!(replies.is_empty(), "a cancel sends nothing back");
+    assert!(replies.try_recv().is_err(), "a cancel sends nothing back");
     let expected = match draft.is_empty() {
         true => QUESTION_NOTE_TEXT.to_owned(),
         false => format!("{draft}{NOTE_DRAFT_SEPARATOR}{QUESTION_NOTE_TEXT}"),
@@ -8523,6 +11403,62 @@ fn ctrl_c_moves_the_note_to_the_composer(draft: &str) {
 }
 
 const EXPECT_NO_REPLY: &str = "a withdrawn form has nobody waiting for its answer";
+
+#[test_case(false; "main_agent")]
+#[test_case(true; "subagent")]
+fn a_non_ui_answer_closes_only_its_id_keyed_question(subagent: bool) {
+    use caudra_agent::AnswerBroker;
+    use caudra_agent::types::Answerer;
+
+    const CONTROLLER: &str = "another controller";
+    let mut app = if subagent {
+        app_with_subagent_id(TASK_ID)
+    } else {
+        test_app()
+    };
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    let broker = Arc::new(AnswerBroker::default());
+    app.answers = Some(Arc::clone(&broker));
+    let (tx, events) = flume::unbounded();
+    let sender = caudra_agent::EventSender::new(tx, app.run_id);
+    let question = smol::block_on(broker.ask(
+        &sender,
+        QuestionEvent {
+            questions: vec![AskedQuestion {
+                question: QUESTION_TEXT.into(),
+                ..AskedQuestion::default()
+            }],
+            ..QuestionEvent::default()
+        },
+    ));
+    let mut envelope = events.recv().unwrap();
+    if subagent {
+        envelope.subagent = Some(subagent_info(TASK_ID, RESEARCH_NAME));
+    }
+    app.update(Msg::Agent(Box::new(envelope)));
+    assert!(app.question_form.is_open());
+    app.update(agent_msg(AgentEvent::QuestionResolved {
+        request_id: AUTH_REQUEST.into(),
+        by: Answerer::User,
+    }));
+    assert!(app.question_form.is_open());
+    assert!(broker.answer_as(
+        question.request_id(),
+        QUESTION_DISMISSED_REPLY.into(),
+        Answerer::Controller {
+            label: CONTROLLER.into()
+        }
+    ));
+    app.update(Msg::Agent(Box::new(events.recv().unwrap())));
+    assert!(!app.question_form.is_open());
+    assert!(app.question_subagent.is_none());
+    assert_eq!(
+        smol::block_on(question.recv_async()).unwrap(),
+        QUESTION_DISMISSED_REPLY
+    );
+    assert!(!broker.answer(question.request_id(), QUESTION_DISMISSED_REPLY.into()));
+}
 
 fn server_question(url: Option<&str>) -> AgentEvent {
     AgentEvent::Question(Box::new(QuestionEvent {
@@ -8533,14 +11469,14 @@ fn server_question(url: Option<&str>) -> AgentEvent {
 }
 
 /// The main agent's run, waiting on a server's request for consent.
-fn server_request_app() -> (App, flume::Receiver<String>) {
+fn server_request_app() -> (App, PendingAnswer) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     app.update(agent_msg(server_question(Some(LOOKALIKE_ADDRESS))));
     assert!(app.question_form.is_open());
+    bind_answer(&mut app, &answers);
     (app, answers)
 }
 
@@ -8562,12 +11498,11 @@ const SECRET_VARIABLE: &str = "CLOUDFLARE_API_TOKEN";
 const SECRET_LEAKED: &str = "the secret must reach only the answer channel";
 
 /// The main agent's run, waiting on its `request_secret` card.
-fn secret_request_app() -> (App, flume::Receiver<String>) {
+fn secret_request_app() -> (App, PendingAnswer) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     app.update(agent_msg(AgentEvent::Question(Box::new(QuestionEvent {
         questions: vec![AskedQuestion {
             question: QUESTION_TEXT.into(),
@@ -8582,6 +11517,7 @@ fn secret_request_app() -> (App, flume::Receiver<String>) {
         ..QuestionEvent::default()
     }))));
     assert!(app.question_form.is_open());
+    bind_answer(&mut app, &answers);
     (app, answers)
 }
 
@@ -8612,7 +11548,9 @@ fn a_secret_reaches_only_the_answer_channel() {
 fn a_withdrawn_request_closes_its_form_without_a_reply() {
     let (mut app, answers) = server_request_app();
 
-    app.update(agent_msg(AgentEvent::QuestionClosed));
+    app.update(agent_msg(AgentEvent::QuestionClosed {
+        request_id: answers.request_id().to_owned(),
+    }));
 
     assert!(!app.question_form.is_open());
     assert_eq!(
@@ -8626,7 +11564,13 @@ fn a_withdrawn_request_closes_its_form_without_a_reply() {
 fn a_subagent_cannot_withdraw_the_main_agents_form() {
     let (mut app, answers) = server_request_app();
 
-    app.update(subagent_msg(AgentEvent::QuestionClosed, TASK_ID, None));
+    app.update(subagent_msg(
+        AgentEvent::QuestionClosed {
+            request_id: TASK_ID.into(),
+        },
+        TASK_ID,
+        None,
+    ));
 
     assert!(app.question_form.is_open());
     assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
@@ -8638,10 +11582,18 @@ fn a_subagent_withdraws_only_its_own_form() {
     app.update(subagent_msg(server_question(None), TASK_ID, None));
     assert_eq!(app.question_subagent.as_deref(), Some(TASK_ID));
 
-    app.update(agent_msg(AgentEvent::QuestionClosed));
+    app.update(agent_msg(AgentEvent::QuestionClosed {
+        request_id: TASK_ID.into(),
+    }));
     assert!(app.question_form.is_open(), "the main agent asked nothing");
 
-    app.update(subagent_msg(AgentEvent::QuestionClosed, TASK_ID, None));
+    app.update(subagent_msg(
+        AgentEvent::QuestionClosed {
+            request_id: String::new(),
+        },
+        TASK_ID,
+        None,
+    ));
     assert!(!app.question_form.is_open());
     assert_eq!(app.question_subagent, None);
 }
@@ -9106,6 +12058,44 @@ fn an_mcp_prompt_wins_over_a_builtin_command_of_the_same_name() {
     assert!(sent_input(&actions).prompt.is_some());
 }
 
+#[test]
+fn queued_events_keep_their_generation_after_the_compaction_is_saved() {
+    const COMPACTED: u64 = 1;
+    let (_temp, _, _, mut app) = tempdir_app();
+    let (tx, rx) = flume::unbounded();
+    let sender = EventSender::new(tx, app.run_id);
+    sender
+        .send(AgentEvent::TextDelta {
+            text: KEPT_REPLY.into(),
+        })
+        .unwrap();
+    sender
+        .send(AgentEvent::CompactionDone {
+            rewrite_generation: COMPACTED,
+        })
+        .unwrap();
+    sender
+        .send(AgentEvent::TextDelta {
+            text: EARLIER_REPLY.into(),
+        })
+        .unwrap();
+    let snapshot = HistorySnapshot {
+        rewrite_generation: COMPACTED,
+        ..HistorySnapshot::new(crate::history_items(&[Message::user(KEPT_PROMPT.into())]))
+    };
+    app.state
+        .session_mut()
+        .merge_history(&snapshot, snapshot.messages.to_vec());
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(snapshot)));
+    app.state.session_mut().save(&app.storage).unwrap();
+
+    let epochs: Vec<_> = rx
+        .try_iter()
+        .map(|event| app.produced_in(&event.event))
+        .collect();
+    assert_eq!(epochs, [0, COMPACTED, COMPACTED]);
+}
+
 /// A compaction draws its summary below the turns it keeps, and the history
 /// re-adds those turns below the summary with fresh ids. Turns the summary
 /// replaced keep the sources they had.
@@ -9135,7 +12125,9 @@ fn rows_with_history_stay_bound_across_a_compaction() {
     app.update(agent_msg(AgentEvent::TextDelta {
         text: COMPACTION_SUMMARY.into(),
     }));
-    app.update(agent_msg(AgentEvent::CompactionDone));
+    app.update(agent_msg(AgentEvent::CompactionDone {
+        rewrite_generation: 1,
+    }));
     let mut compacted = crate::history_items(&[
         Message::synthetic(caudra_agent::COMPACTION_ANCHOR.into()),
         Message {
@@ -9905,13 +12897,14 @@ fn open_changelog(app: &mut App, args: &str) {
 fn the_changelog_command_shows_what_is_new_since_the_last_release_and_settles_it() {
     let (_tmp, dir, _writer, mut app) = tempdir_app();
     changelog::on_start(&dir, changelog_fixture::MIDDLE, false).unwrap();
-    changelog::on_start(&dir, update::CURRENT, false).unwrap();
+    app.prefs.start_changelog(false).unwrap();
 
     open_changelog(&mut app, "");
 
     let screen = rendered(&mut app);
     let title = format!("{SINCE_CHANGELOG_TITLE}{}", changelog_fixture::MIDDLE);
     assert!(screen.contains(&title), "{screen}");
+    prefs::flushed().recv().unwrap();
     assert!(
         !changelog::read(&dir).unwrap().pending,
         "{CHANGELOG_UNSETTLED}"
@@ -10139,6 +13132,21 @@ fn a_click_on_docs_in_the_help_footer_opens_the_docs() {
     assert!(app.docs_modal.is_open(), "{DOCS_UNOPENED}");
     assert!(!app.help_modal.is_open(), "{HELP_KEPT_KEYS}");
     assert!(app.selection_state.is_none(), "{PRESS_SWEPT}");
+}
+
+/// A session counts the main chat's first snapshot after its tab opens, and no
+/// event follows it.
+#[test]
+fn a_first_context_snapshot_landing_after_attach_owes_one_frame() {
+    let mut app = app_without_splash();
+    let store = ContextStore::new();
+    app.context_store = Some(store.clone());
+    app.main_context_pending = true;
+    let snapshot = current_context_snapshot(&app);
+
+    assert_owes_one_frame(&mut app, || {
+        store.publisher(ContextKey::Main).publish(snapshot);
+    });
 }
 
 #[test]
@@ -11595,6 +14603,20 @@ fn attached_at_startup() -> App {
     app
 }
 
+/// The refusal the tab hands its session runtime refuses a goal while the saved-network gate
+/// holds the session's sandbox, as the tab refuses a submission then.
+#[test_case(0, None ; "open")]
+#[test_case(1, Some(NETWORK_PENDING) ; "pending")]
+fn a_sandbox_network_gate_refuses_what_the_runtime_admits(pending: usize, refused: Option<&str>) {
+    let app = sandboxed_app(true);
+    let refusal = app.submission_refusal();
+
+    app.sandbox_live.network_gate.lock().unwrap().pending = pending;
+
+    assert_eq!(refusal(), refused);
+    assert_eq!(app.sandbox_network_dispatch_blocker(), refused);
+}
+
 fn footer_sandbox(app: &App) -> Option<&str> {
     attached_sandbox_instance(&app.state.session, &app.sandbox_live)
 }
@@ -12045,9 +15067,9 @@ fn clicking_streaming_admission_submits_with_selected_delivery(
 fn clicking_replace_admission_cancels_active_run() {
     let mut app = test_app();
     type_and_submit(&mut app, "first");
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
-    receiver.set_active_run(app.run_id);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     app.input_box.set_input("replace by mouse".into());
 
     let actions = click_admission(&mut app, caudra_agent::PromptAdmission::Interrupt);
@@ -12330,8 +15352,13 @@ fn clicking_task_delivery_opens_chat_named_by_typed_origin(restored: bool) {
     if restored {
         let history =
             crate::history_items(&[Message::task_observation(DELIVERY_TEXT.into(), origin)]);
-        let (display, _) =
-            crate::chat::history_to_display(&history, &HashMap::new(), &Default::default(), false);
+        let (display, _) = crate::chat::history_to_display(
+            &history,
+            &HashMap::new(),
+            &Default::default(),
+            false,
+            Path::new(crate::chat::TEST_ROOT),
+        );
         app.chats[0].load_messages(display);
     } else {
         app.chats[0].handle_event(
@@ -12785,8 +15812,8 @@ fn queue_boundary_clamps() {
 #[test]
 fn shift_arrows_reorder_main_lane_and_preserve_selection_and_delivery_order() {
     let mut app = test_app();
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
     app.status = Status::Streaming;
     app.run_id = 1;
     assert!(app.queue_with_admission(
@@ -13031,11 +16058,13 @@ fn consumed_batch_renders_separate_grouped_user_bubbles() {
         items: vec![
             caudra_agent::QueueConsumedItem {
                 id: caudra_agent::QueueItemId::new(),
+                message_id: None,
                 text: "first".into(),
                 images: Vec::new(),
             },
             caudra_agent::QueueConsumedItem {
                 id: caudra_agent::QueueItemId::new(),
+                message_id: None,
                 text: "second".into(),
                 images: Vec::new(),
             },
@@ -13139,9 +16168,9 @@ fn menu_moves_a_prompt_between_lanes(
 fn menu_replace_takes_the_prompt_out_of_the_queue_and_cancels_the_run() {
     let mut app = test_app();
     type_and_submit(&mut app, "first");
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
-    receiver.set_active_run(1);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     app.queue_and_notify(queued_msg(REPLACEMENT_PROMPT));
     click_queue_action(&mut app, QueueAction::Select);
 
@@ -13189,9 +16218,9 @@ fn rejected_menu_replace_returns_the_prompt_to_its_lane() {
 fn r_replaces_the_focused_queue_item() {
     let mut app = test_app();
     type_and_submit(&mut app, "first");
-    let (sender, receiver) = shared_queue::queue();
-    app.queue.set_shared(sender);
-    receiver.set_active_run(1);
+    let (shared, receiver) = shared_queue::queue();
+    app.queue.set_shared(shared);
+    receiver.set_active_run(app.queue.generation());
     app.queue_and_notify(queued_msg(REPLACEMENT_PROMPT));
     app.queue.set_focus_at(0);
 
@@ -13414,6 +16443,7 @@ fn a_consumed_task_replacement_marks_the_cancelled_turn_before_its_prompt() {
     app.update(subagent_msg_with_info(
         AgentEvent::QueueItemConsumed {
             id,
+            message_id: None,
             text: TASK_REPLACEMENT.into(),
             images: Vec::new(),
         },
@@ -13451,6 +16481,7 @@ fn agent_guides(
         text: AGENT_GUIDANCE.into(),
         interrupt,
         superseded: queued.superseded,
+        origin: GuidanceOrigin::Agent,
     }));
     queued.id
 }
@@ -13471,6 +16502,7 @@ fn agent_guidance_waits_in_the_task_queue_until_consumed() {
     app.update(subagent_msg_with_info(
         AgentEvent::QueueItemConsumed {
             id,
+            message_id: None,
             text: AGENT_GUIDANCE.into(),
             images: Vec::new(),
         },
@@ -13507,6 +16539,7 @@ fn guidance_the_task_already_read_is_not_listed() {
         text: AGENT_GUIDANCE.into(),
         interrupt: false,
         superseded: None,
+        origin: GuidanceOrigin::Agent,
     }));
     assert!(app.active_queue_entries().is_empty());
 }
@@ -13742,8 +16775,8 @@ fn stale_events_ignored_after_run_id_increment() {
     app.run_id = 1;
     let receiver = attach_processing_queue(&mut app);
 
+    let cancelled_run = app.run_id;
     cancel_app(&mut app);
-    let current_run = app.run_id;
     receiver.clear_active_run();
     smol::block_on(app.flush_background_delivery(false)).unwrap();
     app.update(agent_msg_with_run_id(
@@ -13762,7 +16795,7 @@ fn stale_events_ignored_after_run_id_increment() {
         AgentEvent::TextDelta {
             text: "stale text".into(),
         },
-        current_run,
+        cancelled_run,
     ));
     assert_eq!(app.chats[0].last_message_text(), "new prompt");
 
@@ -14320,7 +17353,7 @@ fn checkpoint_persists_observations_without_using_them_as_title() {
     assert_eq!(app.state.session.title, initial_title);
 }
 
-fn drain_writer(app: App, writer: Arc<StorageWriter>) {
+fn drain_writer(app: App, writer: Arc<SessionWriter>) {
     drop(app);
     Arc::try_unwrap(writer)
         .ok()
@@ -14429,13 +17462,11 @@ fn peer_controls_survive_conversation_rewind() {
         ],
     );
     app.checkpoint_now();
-    assert!(
-        !app.rewind_to(RewindEntry {
-            turn_index: 1,
-            prompt_preview: PEER_CONTROL_PROMPT.into(),
-        })
-        .is_empty()
-    );
+    app.rewind_to(RewindEntry {
+        turn_index: 1,
+        prompt_preview: PEER_CONTROL_PROMPT.into(),
+    });
+    assert!(!app.restored_actions().is_empty());
     app.checkpoint_now();
     assert_eq!(
         app.state.session.meta.peer_controls,
@@ -14621,6 +17652,7 @@ fn restore_resumed_session_holds_complete_queued_prompts_and_round_trips() {
                 images: vec![ImageSource::new(ImageMediaType::Png, Arc::from("aW1hZ2U="))],
                 paste_ranges: std::iter::once(0..2).collect(),
                 admission: caudra_agent::PromptAdmission::Steer,
+                controller: None,
             },
             shared_queue::PendingPrompt {
                 mode: Some(StoredMode::Plan),
@@ -14628,6 +17660,7 @@ fn restore_resumed_session_holds_complete_queued_prompts_and_round_trips() {
                 images: Vec::new(),
                 paste_ranges: Vec::new(),
                 admission: caudra_agent::PromptAdmission::Queue,
+                controller: None,
             },
         ]
     );
@@ -14675,7 +17708,8 @@ fn every_restore_from_the_stored_session_holds_queued_prompts(restore: StoredRes
             app.restore_resumed_session();
         }
         StoredRestore::Rewind => {
-            assert!(!app.rewind_to(rewind_to_second_turn()).is_empty());
+            app.rewind_to(rewind_to_second_turn());
+            assert!(!app.restored_actions().is_empty());
             app.state.session_mut().meta.queued_messages = queued;
             app.flush_restored_queue();
         }
@@ -14795,7 +17829,7 @@ fn editing_a_held_prompt_keeps_it_held() {
 
 #[test_case("/goal" ; "goal")]
 #[test_case("/autopilot" ; "autopilot")]
-fn a_goal_set_while_busy_kicks_off_after_the_turn_without_queueing(command: &str) {
+fn a_goal_set_while_busy_owes_its_kickoff_after_the_turn_without_queueing(command: &str) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
@@ -14827,30 +17861,8 @@ fn a_goal_set_while_busy_kicks_off_after_the_turn_without_queueing(command: &str
     );
 
     end_turn(&mut app);
-    assert!(app.goal_checkin_due());
-    let actions = app.start_goal_checkin();
-
-    let inputs: Vec<_> = actions
-        .iter()
-        .filter_map(|action| match action {
-            Action::SendMessage(input) => Some(input),
-            _ => None,
-        })
-        .collect();
-    let [input] = inputs.as_slice() else {
-        panic!("{GOAL_KICKS_OFF_ONCE}: {} runs", inputs.len());
-    };
-    let kickoff = caudra_agent::goal_kickoff_message(GOAL_CONDITION);
-    assert_eq!(input.message, GOAL_CONDITION, "{GOAL_KICKS_OFF_ONCE}");
-    assert!(
-        input
-            .preamble
-            .iter()
-            .any(|message| message.first_text_content() == Some(kickoff.as_str())),
-        "{GOAL_KICKS_OFF_ONCE}"
-    );
-    assert!(!app.state.goal.kickoff_pending(), "{GOAL_KICKS_OFF_ONCE}");
-    assert!(!app.goal_checkin_due(), "{GOAL_KICKS_OFF_ONCE}");
+    assert!(app.state.goal.kickoff_pending(), "{GOAL_NOT_QUEUED}");
+    assert!(app.goal_checkin_due(), "{GOAL_NOT_QUEUED}");
 }
 
 #[test]
@@ -15104,7 +18116,7 @@ fn a_session_holding_only_permission_grants_still_restores() {
 
 /// A tab the way the event loop spawns a fresh one: durable, but owed no row
 /// until it holds something.
-fn pending_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
+fn pending_app() -> (TempDir, StateDir, Arc<SessionWriter>, App) {
     let (tmp, dir, writer, mut app) = tempdir_app();
     app.conversation_permissions = ConversationPermissions::Pending;
     (tmp, dir, writer, app)
@@ -15153,7 +18165,9 @@ fn a_failed_publication_rejects_the_run() {
 
     let actions = app.submit_prompt(queued_msg(FIRST_TURN_PROMPT));
 
-    assert!(matches!(actions, SubmitOutcome::Started(rejected) if rejected.is_empty()));
+    assert!(
+        matches!(actions, SubmitOutcome::RunRefused(error) if error.starts_with(queue::PERMISSION_PUBLISH_ERR))
+    );
     assert!(!app.conversation_permissions.is_published());
     assert!(
         app.status_bar
@@ -15559,12 +18573,12 @@ fn repair_accounting_persists_once_without_changing_context(subagent: bool, stal
         output: GOAL_OUTPUT,
         ..Default::default()
     };
+    app.state
+        .goal
+        .record_external_usage(usage, Some(GOAL_COST), Billing::Api);
     let chat_idx = if subagent {
         app.resolve_or_create_chat(&subagent_info(TASK_ID, RESEARCH_NAME))
     } else {
-        app.state
-            .goal
-            .record_external_usage(usage, Some(GOAL_COST), Billing::Api);
         0
     };
     app.state.context_size = TITLE_CONTEXT_SIZE;
@@ -15626,8 +18640,14 @@ fn repair_accounting_persists_once_without_changing_context(subagent: bool, stal
     assert_eq!(rows[0].cost, GOAL_COST);
 }
 
-#[test]
-fn decision_spend_counts_for_the_session_without_a_second_ledger_row() {
+/// Decisions, memory summaries and the learner write their own ledger rows,
+/// so the event they also send counts for the session and nothing more.
+#[test_case(LedgerPurpose::Decision; "decision")]
+#[test_case(LedgerPurpose::Memory; "memory")]
+#[test_case(LedgerPurpose::Learning; "learning")]
+fn spend_ledgered_at_source_counts_for_the_session_without_a_second_ledger_row(
+    purpose: LedgerPurpose,
+) {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     let usage = TokenUsage {
         input: GOAL_INPUT,
@@ -15639,7 +18659,7 @@ fn decision_spend_counts_for_the_session_without_a_second_ledger_row() {
         billing: Billing::Api,
         provider: OTHER_PROVIDER.into(),
         model: LEDGER_MODEL.into(),
-        purpose: LedgerPurpose::Decision,
+        purpose,
         account: None,
     }));
     assert_eq!(app.state.cost, Some(GOAL_COST));
@@ -15765,14 +18785,8 @@ fn an_unusable_title_still_records_what_it_cost() {
     assert_eq!(rows[0].cost, GOAL_COST, "{TITLE_SPEND_IS_RECORDED}");
 }
 
-#[test_case("anthropic", "claude-haiku", "anthropic/claude-haiku" ; "own_provider_is_still_named")]
-#[test_case("openrouter", "vendor/model", "openrouter/vendor/model" ; "a_nested_model_id_gains_one_prefix")]
-fn the_session_usage_key_always_names_its_provider(provider: &str, model: &str, expected: &str) {
-    assert_eq!(session_usage_model(provider, model), expected);
-}
-
 #[test]
-fn deferred_goal_builds_an_automatic_checkin() {
+fn a_deferred_goal_owes_its_checkin() {
     let mut app = test_app();
     app.state.goal.set("background result reviewed").unwrap();
     app.status = Status::Streaming;
@@ -15784,29 +18798,13 @@ fn deferred_goal_builds_an_automatic_checkin() {
     app.update(done_event());
 
     assert!(app.goal_checkin_due());
-    let actions = app.start_goal_checkin();
-    let input = actions
-        .iter()
-        .find_map(|action| match action {
-            Action::SendMessage(input) => Some(input),
-            _ => None,
-        })
-        .expect("check-in should start a run");
-    assert!(input.message.is_empty());
-    assert!(input.preamble.iter().any(|message| {
-        message
-            .first_text_content()
-            .is_some_and(|text| text.contains("Goal check-in"))
-    }));
-    assert!(!app.goal_checkin_due());
 }
 
 /// A wait is saved with the goal on wall-clock time, so a session resumed
-/// before it is over keeps waiting, and one resumed after checks in at once.
+/// before it is over keeps waiting, and one resumed after owes its check-in at once.
 #[test_case(u64::MAX, false ; "resumed_before_the_wait_is_over")]
 #[test_case(0, true ; "resumed_after_the_wait_is_over")]
-fn a_resumed_waiting_goal_checks_in_once_its_wait_is_over(until_ms: u64, due: bool) {
-    const WAIT_OVER: &str = "the wait is over";
+fn a_resumed_waiting_goal_owes_its_checkin_once_its_wait_is_over(until_ms: u64, due: bool) {
     const WAIT_SURVIVES: &str = "a goal's wait must survive a resume";
     let mut app = test_app();
     app.state.session_mut().meta.active_goal = Some(Box::new(StoredActiveGoal {
@@ -15836,24 +18834,6 @@ fn a_resumed_waiting_goal_checks_in_once_its_wait_is_over(until_ms: u64, due: bo
 
     assert_eq!(resumed.goal_waits(), !due, "{WAIT_SURVIVES}");
     assert_eq!(resumed.goal_checkin_due(), due, "{WAIT_SURVIVES}");
-    if !due {
-        return;
-    }
-    let actions = resumed.start_goal_checkin();
-    let input = actions
-        .iter()
-        .find_map(|action| match action {
-            Action::SendMessage(input) => Some(input),
-            _ => None,
-        })
-        .expect("the wait's end should start a run");
-    assert!(input.preamble.iter().any(|message| {
-        message
-            .first_text_content()
-            .is_some_and(|text| text.contains(WAIT_OVER))
-    }));
-    assert!(!resumed.goal_checkin_due());
-    assert!(resumed.state.goal.wait().is_none());
 }
 
 #[test]
@@ -16110,7 +19090,7 @@ fn cd_command_behavior() {
     assert!(flash.starts_with("cd: "), "error flash={flash:?}");
 }
 
-pub(super) fn remote_workspace_session() -> caudra_workspace::WorkspaceSession {
+pub(crate) fn remote_workspace_session() -> caudra_workspace::WorkspaceSession {
     let authority = caudra_workspace::AuthorityIdentity::new(
         caudra_workspace::SourceTrustAnchor::new("test-source").unwrap(),
         "authority",
@@ -16144,7 +19124,7 @@ pub(super) fn remote_workspace_session() -> caudra_workspace::WorkspaceSession {
     caudra_workspace::WorkspaceSession::new(handle, binding, cursor).unwrap()
 }
 
-struct EmptyRemoteAssets;
+pub(crate) struct EmptyRemoteAssets;
 
 #[derive(Default)]
 struct TestRemoteControl(std::sync::Mutex<Vec<caudra_workspace::WorkspaceControlCommand>>);
@@ -16230,7 +19210,6 @@ impl WorkspaceAssetService for EmptyRemoteAssets {
 
 #[test]
 fn remote_cd_persistence_failure_preserves_live_state() {
-    const SAVE_FAILED: &str = "cd: session persistence failed; directory was not changed";
     let mut app = test_app();
     let original = remote_workspace_session();
     let workspace = WorkspaceSession::new(
@@ -16287,15 +19266,24 @@ fn remote_cd_persistence_failure_preserves_live_state() {
         candidate_cursor,
     )
     .unwrap();
-    let error = app
-        .install_remote_working_directory(super::shell::RemoteDirectoryChange {
+    let receipt = TransitionReceipt {
+        boundary_run_id: app.run_id,
+        rewrite_generation: 0,
+    };
+    app.save_remote_working_directory(
+        Box::new(super::shell::RemoteDirectoryChange {
             workspace,
             binding,
             context: Arc::clone(&old_context),
             display_path: "nested".into(),
-        })
-        .unwrap_err();
-    assert_eq!(error, SAVE_FAILED);
+        }),
+        receipt,
+    )
+    .unwrap();
+    let landed = app.step.as_ref().unwrap().wait();
+    let error = app.land_step(landed).unwrap_err();
+    assert_eq!(error.to_string(), super::step::REMOTE_CD_UNSAVED);
+    assert!(!app.stepping());
     assert!(Arc::ptr_eq(&app.state.session, &old_session));
     assert!(Arc::ptr_eq(
         app.remote_project_context.as_ref().unwrap(),
@@ -16447,6 +19435,7 @@ fn cd_lifecycle_guard_is_deferred_to_the_multi_session_event_loop() {
 
     let mut reverted = build_rewind_app();
     reverted.rewind_to(rewind_to_second_turn());
+    reverted.restored_actions();
     let reverted_cwd = reverted.state.session.cwd.clone();
     let actions = reverted.execute_command(
         ParsedCommand {
@@ -16941,7 +19930,8 @@ fn rewind_to_middle_stages_head_move_and_populates_input() {
     let mut app = build_rewind_app();
     let old_run_id = app.run_id;
     let original_head = crate::session_history_head(&app.state.session);
-    let actions = app.rewind_to(rewind_to_second_turn());
+    app.rewind_to(rewind_to_second_turn());
+    let actions = app.restored_actions();
 
     assert_eq!(app.state.session.messages().len(), 6);
     assert_eq!(
@@ -16983,6 +19973,7 @@ fn rewind_recomputes_context_size(measured: u32, floor: u32) {
     let mut app = build_rewind_app();
     app.state.context_size = measured;
     app.rewind_to(rewind_to_second_turn());
+    app.restored_actions();
 
     let size = app.state.context_size;
     assert!(
@@ -17003,7 +19994,8 @@ fn rewind_to_first_turn_selects_empty_root_without_deleting_state() {
         turn_index: 0,
         prompt_preview: "1: first".into(),
     };
-    let actions = app.rewind_to(entry);
+    app.rewind_to(entry);
+    let actions = app.restored_actions();
 
     assert_eq!(app.state.session.messages().len(), 6);
     assert!(
@@ -17037,6 +20029,7 @@ fn reverting_the_first_turn_takes_its_reminders_with_it() {
     app.state.session_mut().replace_messages(items);
 
     app.revert_to(first_user, RestoreMode::Conversation);
+    app.restored_actions();
 
     assert!(
         crate::active_session_history(&app.state.session)
@@ -17065,6 +20058,7 @@ fn reverting_a_turn_keeps_the_arrivals_that_preceded_it() {
     app.state.session_mut().replace_messages(items);
 
     app.revert_to(prompt, RestoreMode::Conversation);
+    app.restored_actions();
 
     let active = crate::active_session_history(&app.state.session).unwrap();
     let texts: Vec<_> = active
@@ -17084,8 +20078,10 @@ fn unrevert_restores_exact_original_head_and_clears_the_rewound_draft() {
     let original_head = crate::session_history_head(&app.state.session);
     let expected = crate::active_session_history(&app.state.session).unwrap();
     app.rewind_to(rewind_to_second_turn());
+    app.restored_actions();
 
-    let actions = app.unrevert();
+    app.unrevert();
+    let actions = app.restored_actions();
 
     assert_eq!(
         crate::session_history_head(&app.state.session),
@@ -17154,6 +20150,7 @@ fn user_revert_restores_display_text_and_images_as_draft() {
     app.state.session_mut().replace_messages(items);
 
     app.revert_to(user_id, RestoreMode::Conversation);
+    app.restored_actions();
     let submission = app.input_box.submit().unwrap();
 
     assert_eq!(submission.text, "typed prompt");
@@ -17198,6 +20195,7 @@ fn tool_revert_uses_last_atomic_completed_item(completed: bool) {
     app.state.session_mut().replace_messages(items);
 
     app.revert_to(call_id, RestoreMode::Conversation);
+    app.restored_actions();
 
     assert_eq!(
         crate::session_history_head(&app.state.session),
@@ -17255,6 +20253,7 @@ fn fork_and_revert_through_parallel_result_include_the_whole_result_group() {
     );
 
     app.revert_to(first_result, RestoreMode::Conversation);
+    app.restored_actions();
     assert_eq!(
         crate::session_history_head(&app.state.session),
         Some(last_result)
@@ -17354,6 +20353,7 @@ fn fork_at_unfinished_tool_is_inclusive_and_does_not_continue_automatically() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
 
+    let actions = finish_fork_request(&mut app, actions);
     assert!(matches!(actions.as_slice(), [Action::ForkSession(_)]));
     assert!(
         !actions
@@ -17408,12 +20408,26 @@ fn ending_on_tool_result() -> Vec<Message> {
 }
 
 fn forked_by_command(app: &mut App) -> ForkedSession {
-    let mut actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    let actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    let mut actions = finish_fork_request(app, actions);
     assert_eq!(actions.len(), 1, "{:?}", app.status_bar.flash_text());
     let Action::ForkSession(forked) = actions.remove(0) else {
         panic!("/fork must fork");
     };
     *forked
+}
+
+fn finish_fork_request(app: &mut App, actions: Vec<Action>) -> Vec<Action> {
+    let [Action::RequestFork(item_id)] = actions.as_slice() else {
+        panic!("expected fork request");
+    };
+    match app.control_fork(*item_id, None) {
+        Ok(forked) => vec![Action::ForkSession(Box::new(forked))],
+        Err(error) => {
+            app.flash(error);
+            Vec::new()
+        }
+    }
 }
 
 #[test_case(ending_on_reply ; "assistant_text")]
@@ -17458,6 +20472,7 @@ fn fork_command_with_nothing_to_fork_says_so(status: Status) {
     app.status = status;
 
     let actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    let actions = finish_fork_request(&mut app, actions);
 
     assert!(actions.is_empty());
     assert_eq!(
@@ -17477,6 +20492,7 @@ fn fork_command_follows_a_pending_revert() {
     ]);
     app.state.session_mut().replace_messages(items.clone());
     app.revert_to(items[2].id, RestoreMode::Conversation);
+    app.restored_actions();
     assert!(app.state.session.meta.pending_revert.is_some());
 
     let forked = forked_by_command(&mut app);
@@ -17494,6 +20510,7 @@ fn fork_command_waits_for_a_cancellation() {
     app.cancelling_run = Some(1);
 
     let actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    let actions = finish_fork_request(&mut app, actions);
 
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(REVERT_BUSY_MSG));
@@ -18886,12 +21903,13 @@ fn a_files_revert_without_change_records_says_why() {
     let mut app = build_rewind_app();
     let target = app.state.session.messages()[0].id;
 
-    let actions = app.revert_to(target, RestoreMode::Files);
+    app.revert_to(target, RestoreMode::Files);
+    let actions = app.restored_actions();
 
     assert!(actions.is_empty(), "{EXPLAINED_MSG}");
     assert_eq!(
         app.status_bar.flash_text(),
-        Some(file_revert::NO_CHANGE_RECORDS),
+        Some(NO_CHANGE_RECORDS),
         "{EXPLAINED_MSG}"
     );
 }
@@ -18905,7 +21923,8 @@ fn a_both_revert_without_change_records_still_rewinds_the_conversation() {
     let mut app = build_rewind_app();
     let target = app.state.session.messages()[0].id;
 
-    let actions = app.revert_to(target, RestoreMode::Both);
+    app.revert_to(target, RestoreMode::Both);
+    let actions = app.restored_actions();
 
     assert!(
         matches!(actions.as_slice(), [Action::LoadSession(_)]),
@@ -18913,7 +21932,7 @@ fn a_both_revert_without_change_records_still_rewinds_the_conversation() {
     );
     assert_eq!(
         app.status_bar.flash_text(),
-        Some(file_revert::NO_CHANGE_RECORDS),
+        Some(NO_CHANGE_RECORDS),
         "{DOWNGRADED_MSG}"
     );
 }
@@ -18925,7 +21944,8 @@ fn revert_is_rejected_while_streaming() {
     let head = crate::session_history_head(&app.state.session);
     app.status = Status::Streaming;
 
-    let actions = app.revert_at(source, RestoreMode::Conversation);
+    app.revert_at(source, RestoreMode::Conversation);
+    let actions = app.restored_actions();
 
     assert!(actions.is_empty());
     assert_eq!(crate::session_history_head(&app.state.session), head);
@@ -18942,11 +21962,8 @@ fn revert_and_unrevert_are_rejected_while_cancellation_is_pending() {
     let _reverting_receiver = attach_processing_queue(&mut reverting);
     reverting.handle_cancel();
 
-    assert!(
-        reverting
-            .revert_to(second_user, RestoreMode::Conversation)
-            .is_empty()
-    );
+    reverting.revert_to(second_user, RestoreMode::Conversation);
+    assert!(reverting.restored_actions().is_empty());
     assert_eq!(
         crate::session_history_head(&reverting.state.session),
         original_head
@@ -18954,13 +21971,15 @@ fn revert_and_unrevert_are_rejected_while_cancellation_is_pending() {
 
     let mut unreverting = build_rewind_app();
     unreverting.revert_to(second_user, RestoreMode::Conversation);
+    unreverting.restored_actions();
     let reverted_head = crate::session_history_head(&unreverting.state.session);
     unreverting.status = Status::Streaming;
     unreverting.run_id = 1;
     let _unreverting_receiver = attach_processing_queue(&mut unreverting);
     unreverting.handle_cancel();
 
-    assert!(unreverting.unrevert().is_empty());
+    unreverting.unrevert();
+    assert!(unreverting.restored_actions().is_empty());
     assert_eq!(
         crate::session_history_head(&unreverting.state.session),
         reverted_head
@@ -19099,8 +22118,8 @@ fn retry_preserves_partial_output_only_after_injected_settlement(
 #[test]
 fn clicking_the_retry_countdown_nudges_the_chat_on_screen() {
     let mut app = app_with_retrying_subagent();
-    let (cmd_tx, cmd_rx) = flume::unbounded();
-    app.cmd_tx = Some(cmd_tx);
+    let (control, cmd_rx) = RunController::channel();
+    app.run_control = Some(Arc::new(control));
     let control = caudra_agent::ConversationControl::default();
     app.subagent_controls
         .insert(TASK_ID.into(), control.clone());
@@ -19375,14 +22394,15 @@ fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (tx, rx) = flume::unbounded();
-    app.answer_tx = Some(tx);
+    let rx = pending_answer(&mut app);
 
-    app.update(agent_msg(AgentEvent::AuthRequired));
+    app.update(agent_msg(AgentEvent::AuthRequired {
+        request_id: rx.request_id().to_owned(),
+    }));
     assert_eq!(
         app.pending_input,
         PendingInput::AuthRetry {
-            waiters: HashSet::from([None])
+            waiters: HashMap::from([(None, rx.request_id().to_owned())])
         }
     );
 
@@ -19392,20 +22412,32 @@ fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
     assert_eq!(rx.try_recv().unwrap(), "");
 }
 
-fn app_with_subagent_tx(id: &str) -> (App, flume::Receiver<String>, flume::Receiver<String>) {
-    let (sub_tx, sub_rx) = flume::unbounded();
-    let (main_tx, main_rx) = flume::unbounded();
-    let mut app = test_app();
+#[test]
+fn a_reauth_answer_from_another_controller_clears_the_retry_prompt() {
+    let mut app = streaming_app();
+    let broker = Arc::new(AnswerBroker::default());
+    app.answers = Some(Arc::clone(&broker));
+    let (tx, events) = flume::unbounded();
+    let pending = broker.register(
+        &caudra_agent::EventSender::new(tx, app.run_id),
+        |request_id| AgentEvent::AuthRequired { request_id },
+    );
+    app.update(Msg::Agent(Box::new(events.recv().unwrap())));
+    assert!(matches!(app.pending_input, PendingInput::AuthRetry { .. }));
+
+    assert!(broker.answer(pending.request_id(), String::new()));
+    app.update(Msg::Agent(Box::new(events.recv().unwrap())));
+
+    assert_eq!(app.pending_input, PendingInput::None);
+    assert_eq!(pending.try_recv().unwrap(), "");
+}
+
+fn app_with_subagent_tx(id: &str) -> (App, PendingAnswer, PendingAnswer) {
+    let mut app = app_with_subagent_id(id);
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.answer_tx = Some(main_tx);
-    app.update(Msg::Agent(Box::new(Envelope {
-        task: None,
-        event: AgentEvent::TextDelta { text: "x".into() },
-        subagent: Some(subagent_info_with_tx(id, "research", Some(sub_tx))),
-        run_id: 1,
-        workflow: None,
-    })));
+    let sub_rx = pending_answer(&mut app);
+    let main_rx = pending_answer(&mut app);
     (app, sub_rx, main_rx)
 }
 
@@ -19413,7 +22445,9 @@ fn app_with_subagent_tx(id: &str) -> (App, flume::Receiver<String>, flume::Recei
 fn auth_required_in_subagent_shows_in_both_chats() {
     let mut app = app_with_subagent_id("sub1");
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: AUTH_REQUEST.into(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19423,7 +22457,7 @@ fn auth_required_in_subagent_shows_in_both_chats() {
     assert_eq!(
         app.pending_input,
         PendingInput::AuthRetry {
-            waiters: HashSet::from([Some("sub1".into())])
+            waiters: HashMap::from([(Some("sub1".into()), AUTH_REQUEST.into())])
         }
     );
 }
@@ -19432,7 +22466,9 @@ fn auth_required_in_subagent_shows_in_both_chats() {
 fn auth_retry_in_subagent_routes_to_subagent_channel() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19447,9 +22483,13 @@ fn auth_retry_in_subagent_routes_to_subagent_channel() {
 #[test]
 fn auth_retry_wakes_every_waiting_agent() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
-    app.update(agent_msg(AgentEvent::AuthRequired));
+    app.update(agent_msg(AgentEvent::AuthRequired {
+        request_id: main_rx.request_id().to_owned(),
+    }));
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19463,10 +22503,14 @@ fn auth_retry_wakes_every_waiting_agent() {
 
 #[test]
 fn auth_restored_clears_only_the_matching_waiter() {
-    let (mut app, _sub_rx, _main_rx) = app_with_subagent_tx("sub1");
-    app.update(agent_msg(AgentEvent::AuthRequired));
+    let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
+    app.update(agent_msg(AgentEvent::AuthRequired {
+        request_id: main_rx.request_id().to_owned(),
+    }));
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19480,7 +22524,7 @@ fn auth_restored_clears_only_the_matching_waiter() {
     assert_eq!(
         app.pending_input,
         PendingInput::AuthRetry {
-            waiters: HashSet::from([None])
+            waiters: HashMap::from([(None, main_rx.request_id().to_owned())])
         }
     );
     app.update(agent_msg(AgentEvent::AuthRestored));
@@ -19491,7 +22535,9 @@ fn auth_restored_clears_only_the_matching_waiter() {
 fn cancel_clears_subagent_auth_retry() {
     let (mut app, sub_rx, _main_rx) = app_with_subagent_tx("sub1");
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19505,9 +22551,13 @@ fn cancel_clears_subagent_auth_retry() {
 #[test]
 fn cancelling_one_auth_waiter_does_not_retry_it_as_the_main_agent() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
-    app.update(agent_msg(AgentEvent::AuthRequired));
+    app.update(agent_msg(AgentEvent::AuthRequired {
+        request_id: main_rx.request_id().to_owned(),
+    }));
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19522,7 +22572,7 @@ fn cancelling_one_auth_waiter_does_not_retry_it_as_the_main_agent() {
     assert_eq!(
         app.pending_input,
         PendingInput::AuthRetry {
-            waiters: HashSet::from([None])
+            waiters: HashMap::from([(None, main_rx.request_id().to_owned())])
         }
     );
     app.active_chat = 0;
@@ -19539,7 +22589,9 @@ fn stale_auth_required_after_cancel_is_dropped() {
     let count_before = app.chats[0].message_count();
     app.update(Msg::Agent(Box::new(Envelope {
         task: None,
-        event: AgentEvent::AuthRequired,
+        event: AgentEvent::AuthRequired {
+            request_id: AUTH_REQUEST.into(),
+        },
         subagent: None,
         run_id: 1,
         workflow: None,
@@ -19549,15 +22601,14 @@ fn stale_auth_required_after_cancel_is_dropped() {
 }
 
 #[test]
-fn send_to_agent_unknown_subagent_falls_back_to_main() {
-    let (main_tx, main_rx) = flume::unbounded();
+fn an_auth_answer_uses_its_id_without_subagent_sender_metadata() {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.answer_tx = Some(main_tx);
+    let main_rx = pending_answer(&mut app);
 
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([Some("nonexistent".into())]),
+        waiters: HashMap::from([(Some("nonexistent".into()), main_rx.request_id().to_owned())]),
     };
     app.update(Msg::Key(key(KeyCode::Enter)));
 
@@ -20551,8 +23602,8 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
 }
 
 #[test]
-fn btw_empty_flashes_error() {
-    let mut app = test_app();
+fn btw_without_a_question_opens_the_empty_window() {
+    let mut app = btw_ready_app();
     let actions = app.execute_command(
         ParsedCommand {
             name: "/btw".into(),
@@ -20561,10 +23612,8 @@ fn btw_empty_flashes_error() {
         0,
     );
     assert!(actions.is_empty());
-    assert_eq!(
-        app.status_bar.flash_text().unwrap(),
-        "Usage: /btw <question>"
-    );
+    assert!(app.btw.is_open());
+    assert!(btw_questions(&app).is_empty());
 }
 
 #[test]
@@ -20588,7 +23637,8 @@ fn btw_usage_settles_into_the_session_ledger() {
     app.state.goal.set("ship it").unwrap();
     app.chats[0].context_size = 1000;
 
-    EventSender::new(app.btw.sender().clone(), 0).try_send(AgentEvent::ModelUsage {
+    let (session, published) = flume::unbounded();
+    EventSender::new(session, HOST_EVENT_RUN_ID).try_send(AgentEvent::ModelUsage {
         usage: TokenUsage {
             input: 100,
             output: 40,
@@ -20602,6 +23652,9 @@ fn btw_usage_settles_into_the_session_ledger() {
         purpose: LedgerPurpose::Btw,
         account: None,
     });
+    for envelope in published.try_iter() {
+        app.update(Msg::Agent(Box::new(envelope)));
+    }
     let _ = app.tick();
 
     assert_eq!(app.state.token_usage.input, 100);
@@ -20648,6 +23701,64 @@ fn a_btw_answer_is_billed_once() {
     assert_eq!(app.state.cost, billed.cost);
 }
 
+fn btw_ledgered(dir: &StateDir) -> Option<UsageSlice> {
+    UsageLedger::open(dir)
+        .unwrap()
+        .lifetime()
+        .unwrap()
+        .by_purpose
+        .into_iter()
+        .find(|slice| slice.label == LedgerPurpose::Btw.storage_name())
+}
+
+/// A side answer's spend reaches the ledger once, from the session's
+/// writer, and a client's follow-up asked as the answer lands never waits on
+/// that write, even when it is stopped at once.
+#[test_case(false, false; "main_asked_here")]
+#[test_case(true, false; "main_asked_remotely")]
+#[test_case(false, true; "task_asked_here")]
+#[test_case(true, true; "task_asked_remotely")]
+fn a_btw_answer_is_ledgered_once_and_its_follow_up_never_waits_on_it(remote: bool, task: bool) {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    let (provider, script) = gated_provider();
+    ready_for_btw(&mut app, Arc::clone(&provider));
+    let _live = task
+        .then(|| task_btw_source_over(&mut app, TaskSource::Live, Some(provider)))
+        .flatten();
+    let task_id = task.then(|| TASK_ID.to_owned());
+    let held = writer.pause();
+    let asked = aside_asked_by(
+        &mut app,
+        task_id.clone(),
+        AsidePrompt::Question(BTW_QUESTION.into()),
+        remote.then(remote_controller),
+    );
+    assert!(
+        matches!(asked, AsideAdmission::Started { .. }),
+        "{BTW_NOT_SENT}"
+    );
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_reply();
+
+    let AsideAdmission::Started { run_id, .. } = aside_asked_by(
+        &mut app,
+        task_id,
+        AsidePrompt::Question(BTW_FOLLOW_UP.into()),
+        Some(remote_controller()),
+    ) else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert!(stop_controlled_aside(&mut app, run_id));
+    let unwritten = btw_ledgered(&dir);
+    drop(held);
+    drain_writer(app, writer);
+
+    assert_eq!(unwritten, None);
+    let ledgered = btw_ledgered(&dir).unwrap();
+    assert_eq!(ledgered.turns, 1);
+    assert_eq!(ledgered.input, u64::from(QUESTION_BTW_INPUT_TOKENS));
+}
+
 #[test]
 fn btw_modal_key_routing_and_animation() {
     let mut app = btw_ready_app();
@@ -20674,8 +23785,11 @@ fn btw_modal_key_routing_and_animation() {
     assert!(actions.is_empty());
     let _ = app.tick();
     assert!(!app.btw.is_open());
-    assert!(!app.btw.is_running(), "{BTW_RUN_LEFT}");
-    assert_eq!(app.btw.cadence(), Cadence::IDLE);
+    assert!(app.btw.is_running(), "{BTW_RUN_KEPT}");
+    assert_eq!(
+        app.btw.cadence(),
+        Cadence::polling(super::btw::BACKGROUND_POLL)
+    );
 }
 
 /// A held `Backspace` keeps deleting in the follow-up, as it does in the
@@ -20857,11 +23971,14 @@ impl Tool for BtwRead {
 }
 
 impl ToolInvocation for BtwRead {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(MOCK_TOOL_OUTPUT.into()))
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(std::future::ready(Some(PermissionScopes::single(
             self.0.into(),
         ))))
@@ -20906,6 +24023,12 @@ fn btw_host_over(ctx: ToolContext, scope: &'static str) -> Arc<WorkflowHostConte
 
 fn btw_app_over(provider: Arc<dyn Provider>) -> App {
     let mut app = test_app();
+    ready_for_btw(&mut app, provider);
+    app
+}
+
+/// Gives `app` a conversation a side question answers over with `provider`.
+fn ready_for_btw(app: &mut App, provider: Arc<dyn Provider>) {
     app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
         crate::history_items(&[
             Message::user("pick a database".into()),
@@ -20920,8 +24043,9 @@ fn btw_app_over(provider: Arc<dyn Provider>) -> App {
         opts: RequestOptions::default(),
         profile: None,
     })));
-    app.task_host = Some(btw_host());
-    app
+    let host = btw_host();
+    app.task_host = Some(Arc::clone(&host));
+    install_asides(app, host);
 }
 
 /// A session a side question can be asked in, whose provider never answers.
@@ -20932,6 +24056,323 @@ pub(crate) fn btw_ready_app() -> App {
 fn btw_scripted_app() -> (App, BtwScript) {
     let (provider, script) = gated_provider();
     (btw_app_over(provider), script)
+}
+
+/// Gives `app` the prompt and tools `ready` asks side questions with, and a runtime of its own
+/// that answers them over `app`'s conversation, as the tab's runtime would.
+fn btw_ready_like(app: &mut App, ready: App) {
+    app.btw_prompt = ready.btw_prompt;
+    let host = ready.task_host.unwrap();
+    app.task_host = Some(Arc::clone(&host));
+    install_asides(app, host);
+}
+
+/// Makes the `file_read` a side question calls ask `app`'s permissions first, in the runtime
+/// that calls it.
+fn asking_btw_host(app: &mut App) {
+    let host = btw_asking_host(Arc::clone(&app.permissions));
+    app.task_host = Some(Arc::clone(&host));
+    install_asides(app, host);
+}
+
+/// Takes the session's request prefix away from `app` and from the runtime that answers its side
+/// questions, as before the session's first request.
+fn unready_btw_prompt(app: &mut App) {
+    app.btw_prompt = None;
+    app.btw.harness.as_ref().unwrap().bind(None);
+}
+
+fn controlled_aside(app: &mut App, task_id: Option<String>, prompt: AsidePrompt) -> AsideAdmission {
+    aside_asked_by(app, task_id, prompt, None)
+}
+
+fn aside_asked_by(
+    app: &mut App,
+    task_id: Option<String>,
+    prompt: AsidePrompt,
+    controller: Option<Controller>,
+) -> AsideAdmission {
+    let (reply, response) = ControlReply::channel();
+    ask_tab_runtime(
+        app,
+        AsideRequest::Start {
+            task_id,
+            prompt,
+            controller,
+            reply,
+        },
+    );
+    response.try_recv().unwrap().unwrap()
+}
+
+/// Sends `request` to the tab's runtime as a client of the session does, then hands the app
+/// what the runtime published, as the event loop would.
+fn ask_tab_runtime(app: &mut App, request: AsideRequest) {
+    let runtime = app.session_runtime.clone().unwrap();
+    runtime
+        .request(SessionCommand::Aside(request).into())
+        .unwrap();
+    app.deliver_btw_harness();
+}
+
+/// What a client attached to the session's stream reads off it, where the runtime publishes
+/// side questions.
+fn attach_aside_client(app: &App) -> flume::Receiver<Envelope> {
+    app.btw.harness.as_ref().unwrap().attach()
+}
+
+fn published_asides(received: &flume::Receiver<Envelope>) -> Vec<AsideEvent> {
+    received
+        .try_iter()
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::Aside(event) => Some(*event),
+            _ => None,
+        })
+        .collect()
+}
+
+fn remote_controller() -> Controller {
+    Controller {
+        id: CaudraId::generate(),
+        label: REMOTE_ASKER.into(),
+    }
+}
+
+fn stop_controlled_aside(app: &mut App, run_id: u64) -> bool {
+    let (reply, response) = ControlReply::channel();
+    ask_tab_runtime(app, AsideRequest::Stop { run_id, reply });
+    response.try_recv().unwrap().unwrap()
+}
+
+#[test_case(false; "main_while_task_focused")]
+#[test_case(true; "task_while_main_focused")]
+fn aside_control_targets_the_conversation_without_changing_focus(task: bool) {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
+    app.active_chat = usize::from(!task);
+    app.sync_subagent_input_target();
+    let AsideAdmission::Started { run_id, .. } = controlled_aside(
+        &mut app,
+        task.then(|| TASK_ID.into()),
+        AsidePrompt::Question(BTW_QUESTION.into()),
+    ) else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert_eq!(app.active_chat, usize::from(!task));
+    assert_eq!(
+        app.btw
+            .thread()
+            .unwrap()
+            .base_texts()
+            .contains(&TASK_BTW_REQUEST.to_owned()),
+        task
+    );
+    assert!(stop_controlled_aside(&mut app, run_id));
+}
+
+#[test]
+fn a_remote_aside_streams_to_every_client_under_its_asker() {
+    let (mut app, script) = btw_scripted_app();
+    let received = attach_aside_client(&app);
+    let controller = remote_controller();
+    let AsideAdmission::Started { run_id, .. } = aside_asked_by(
+        &mut app,
+        None,
+        AsidePrompt::Question(BTW_QUESTION.into()),
+        Some(controller.clone()),
+    ) else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert!(btw_window_notices(&app).contains(&format!("{ASKED_FROM_PREFIX}{REMOTE_ASKER}")));
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+
+    let published = published_asides(&received);
+    let thread_id = app.btw.thread().unwrap().id;
+    assert!(published.iter().all(|event| event.aside_id == run_id
+        && event.thread_id == thread_id
+        && event.task_id.is_none()
+        && event.controller.as_ref() == Some(&controller)));
+    let changes: Vec<_> = published.into_iter().map(|event| event.change).collect();
+    assert_eq!(
+        changes.first(),
+        Some(&AsideChange::Started {
+            question: BTW_QUESTION.into()
+        })
+    );
+    assert!(changes.contains(&AsideChange::Update {
+        delta: AsideDelta::Text {
+            text: BTW_ANSWER.into()
+        }
+    }));
+    let Some(AsideChange::Ended { end }) = changes.last() else {
+        panic!("{BTW_NOT_ENDED}")
+    };
+    assert_eq!(end.outcome, AsideOutcome::Answered);
+    assert_eq!(end.answer.as_deref(), Some(BTW_ANSWER));
+}
+
+#[test]
+fn a_stopped_task_aside_tells_clients_it_was_cancelled() {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
+    let received = attach_aside_client(&app);
+    let AsideAdmission::Started { run_id, .. } = controlled_aside(
+        &mut app,
+        Some(TASK_ID.into()),
+        AsidePrompt::Question(BTW_QUESTION.into()),
+    ) else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert!(stop_controlled_aside(&mut app, run_id));
+
+    let published = published_asides(&received);
+    assert!(published.iter().all(|event| event.aside_id == run_id
+        && event.task_id.as_deref() == Some(TASK_ID)
+        && event.controller.is_none()));
+    assert_eq!(
+        published.last().map(|event| &event.change),
+        Some(&AsideChange::Ended {
+            end: AsideEnd::cancelled()
+        })
+    );
+}
+
+fn started_by(published: &[AsideEvent]) -> Vec<Option<String>> {
+    published
+        .iter()
+        .filter(|event| matches!(event.change, AsideChange::Started { .. }))
+        .map(|event| event.controller.as_ref().map(|asker| asker.label.clone()))
+        .collect()
+}
+
+/// Two sides ask one conversation at once: the first one in runs, the other
+/// is refused, and clients hear of the run that started only.
+#[test_case(true; "screen_first")]
+#[test_case(false; "remote_first")]
+fn asking_at_once_runs_only_the_first_question(screen_first: bool) {
+    let mut app = btw_ready_app();
+    let received = attach_aside_client(&app);
+    let remote_ask = |app: &mut App| {
+        aside_asked_by(
+            app,
+            None,
+            AsidePrompt::Question(BTW_FOLLOW_UP.into()),
+            Some(remote_controller()),
+        )
+    };
+    if screen_first {
+        app.start_btw(BTW_QUESTION.into());
+        assert!(matches!(remote_ask(&mut app), AsideAdmission::Busy));
+        assert_eq!(btw_input(&app), "");
+    } else {
+        assert!(matches!(
+            remote_ask(&mut app),
+            AsideAdmission::Started { .. }
+        ));
+        app.start_btw(BTW_QUESTION.into());
+    }
+    let first = (!screen_first).then(|| REMOTE_ASKER.to_owned());
+    assert_eq!(started_by(&published_asides(&received)), [first]);
+    assert!(app.btw.is_running());
+}
+
+/// Two remote sides follow up on one answered thread at once: the second is
+/// refused, and the follow-up that runs stays in the first thread.
+#[test]
+fn following_up_at_once_runs_only_the_first_follow_up() {
+    let (mut app, script) = btw_scripted_app();
+    let received = attach_aside_client(&app);
+    app.start_btw(BTW_QUESTION.into());
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+    let thread_id = app.btw.thread().unwrap().id;
+    let follow_up = |app: &mut App, label: &str| {
+        aside_asked_by(
+            app,
+            None,
+            AsidePrompt::Question(BTW_FOLLOW_UP.into()),
+            Some(Controller {
+                id: CaudraId::generate(),
+                label: label.into(),
+            }),
+        )
+    };
+    assert!(matches!(
+        follow_up(&mut app, REMOTE_ASKER),
+        AsideAdmission::Started { .. }
+    ));
+    assert!(matches!(
+        follow_up(&mut app, OTHER_REMOTE_ASKER),
+        AsideAdmission::Busy
+    ));
+    assert_eq!(btw_input(&app), "");
+    let published = published_asides(&received);
+    assert_eq!(
+        started_by(&published),
+        [None, Some(REMOTE_ASKER.to_owned())]
+    );
+    assert!(published.iter().all(|event| event.thread_id == thread_id));
+}
+
+/// One side stops the run the other asked: whoever asked, every client
+/// hears it ended cancelled under its asker, and the asker's completion
+/// says so.
+#[test_case(true; "screen_stops_a_remote_question")]
+#[test_case(false; "remote_stops_a_screen_question")]
+fn a_stop_from_the_other_side_ends_the_run_for_everyone(remote_asks: bool) {
+    let mut app = btw_ready_app();
+    let received = attach_aside_client(&app);
+    if remote_asks {
+        let AsideAdmission::Started { completion, .. } = aside_asked_by(
+            &mut app,
+            None,
+            AsidePrompt::Question(BTW_QUESTION.into()),
+            Some(remote_controller()),
+        ) else {
+            panic!("{BTW_NOT_SENT}")
+        };
+        app.stop_btw_run();
+        assert_eq!(completion.try_recv().unwrap().1, Ok(DoneReason::Cancelled));
+    } else {
+        app.start_btw(BTW_QUESTION.into());
+        let run_id = published_asides(&received)[0].aside_id;
+        assert!(stop_controlled_aside(&mut app, run_id));
+    }
+    let published = published_asides(&received);
+    let ended = published.last().unwrap();
+    assert_eq!(
+        ended.change,
+        AsideChange::Ended {
+            end: AsideEnd::cancelled()
+        }
+    );
+    assert_eq!(
+        ended.controller.as_ref().map(|asker| asker.label.as_str()),
+        remote_asks.then_some(REMOTE_ASKER)
+    );
+    assert!(!app.btw.is_running());
+}
+
+#[test]
+fn a_clarification_reaches_clients_marked_as_one() {
+    let (mut app, _answers) = question_btw_app();
+    let received = attach_aside_client(&app);
+    question_btw_streaming(&mut app);
+    let published = published_asides(&received);
+    assert!(published.iter().all(|event| event.clarifying));
+    assert_eq!(started_by(&published), [None]);
+}
+
+fn btw_window_notices(app: &App) -> Vec<String> {
+    app.btw.window().map_or_else(Vec::new, |window| {
+        let chat = window.chat();
+        (0..chat.message_count())
+            .filter_map(|i| chat.message_at(i))
+            .filter(|m| m.role == DisplayRole::Notice)
+            .map(|m| m.text.clone())
+            .collect()
+    })
 }
 
 /// The questions the `/btw` window shows, oldest first.
@@ -21115,6 +24556,7 @@ fn advance_main_history(app: &mut App, new_epoch: bool) {
         HistorySnapshot {
             epoch: current.epoch,
             messages: Arc::new(messages),
+            rewrite_generation: current.rewrite_generation,
         }
     };
     history.store(Arc::new(next));
@@ -21175,7 +24617,7 @@ fn a_btw_thread_catches_up_with_a_conversation_that_moved_on(new_epoch: bool) {
 fn a_btw_question_that_cannot_catch_up_stays_in_the_composer() {
     let (mut app, _script) = btw_answered_and_closed();
     advance_main_history(&mut app, false);
-    app.btw_prompt = None;
+    unready_btw_prompt(&mut app);
 
     app.start_btw(BTW_SECOND_QUESTION.into());
 
@@ -21232,7 +24674,7 @@ fn interrupting_a_btw_answer_unqueues_the_question_behind_it() {
 }
 
 #[test]
-fn closing_mid_answer_keeps_the_thread_without_the_stopped_question() {
+fn reopening_mid_answer_shows_the_question_still_running() {
     let mut app = btw_ready_app();
     app.start_btw(BTW_QUESTION.into());
     app.update(Msg::Key(key(KeyCode::Esc)));
@@ -21241,22 +24683,19 @@ fn closing_mid_answer_keeps_the_thread_without_the_stopped_question() {
     press_ask_btw(&mut app);
 
     assert_eq!(btw_questions(&app), [BTW_QUESTION], "{BTW_THREAD_KEPT}");
-    let thread = app.btw.thread().unwrap();
-    assert_eq!(thread.exchange_count(), 0);
-    assert!(thread.pending().is_none());
+    assert!(app.btw.is_running(), "{BTW_RUN_KEPT}");
+    assert!(app.btw.window().is_some_and(SideTranscript::is_running));
+    assert_eq!(app.btw.thread().unwrap().pending(), Some(BTW_QUESTION));
 }
 
-/// Closing the window or interrupting the answer drops the request the
-/// provider was answering, rather than leaving it to run unseen.
-#[test_case(key(KeyCode::Esc), false ; "escape_closes")]
-#[test_case(kb::QUIT.to_key_event(), true ; "ctrl_c_interrupts")]
-fn leaving_a_btw_answer_stops_its_run(pressed: KeyEvent, stays_open: bool) {
+#[test]
+fn interrupting_a_btw_answer_stops_its_run() {
     let (held, requests) = flume::unbounded();
     let mut app = btw_app_over(Arc::new(HeldProvider(held)));
     app.start_btw(BTW_QUESTION.into());
     let request = requests.recv_timeout(BTW_RUN_DEADLINE).expect(BTW_NOT_SENT);
 
-    app.update(Msg::Key(pressed));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
     let _ = app.tick();
 
     assert!(!app.btw.is_running(), "{BTW_RUN_LEFT}");
@@ -21265,7 +24704,76 @@ fn leaving_a_btw_answer_stops_its_run(pressed: KeyEvent, stays_open: bool) {
         Err(flume::RecvTimeoutError::Disconnected),
         "{BTW_RUN_LEFT}"
     );
-    assert_eq!(app.btw.is_open(), stays_open);
+    assert!(app.btw.is_open());
+}
+
+#[test]
+fn closing_a_btw_answer_leaves_its_request_running() {
+    let (held, requests) = flume::unbounded();
+    let mut app = btw_app_over(Arc::new(HeldProvider(held)));
+    app.start_btw(BTW_QUESTION.into());
+    let request = requests.recv_timeout(BTW_RUN_DEADLINE).expect(BTW_NOT_SENT);
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    assert!(!app.btw.is_open());
+    assert!(app.btw.is_running(), "{BTW_RUN_KEPT}");
+    assert_eq!(
+        request.try_recv(),
+        Err(flume::TryRecvError::Empty),
+        "{BTW_RUN_KEPT}"
+    );
+}
+
+#[test_case(true, super::btw::BACKGROUND_ANSWERED ; "answered")]
+#[test_case(false, super::btw::BACKGROUND_FAILED ; "failed")]
+fn a_closed_btw_settles_into_its_thread_and_says_so(answers: bool, flash: &str) {
+    let (mut app, script) = btw_scripted_app();
+    app.start_btw(BTW_QUESTION.into());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    match answers {
+        true => script.responses.send(btw_reply(BTW_ANSWER)).unwrap(),
+        false => drop(script),
+    }
+    app.await_btw_run();
+
+    assert!(!app.btw.is_open() && !app.btw.is_running());
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(super::btw::background_flash(flash).as_str())
+    );
+    press_ask_btw(&mut app);
+    let thread = app.btw.thread().unwrap();
+    assert_eq!(thread.exchange_count(), usize::from(answers));
+    assert!(thread.pending().is_none());
+    assert_eq!(
+        app.btw
+            .window()
+            .and_then(SideTranscript::text)
+            .is_some_and(|text| text == BTW_ANSWER),
+        answers
+    );
+}
+
+#[test]
+fn asking_again_while_a_closed_btw_still_answers_keeps_the_question_unsent() {
+    let mut app = btw_ready_app();
+    app.start_btw(BTW_QUESTION.into());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    app.start_btw(BTW_FOLLOW_UP.into());
+
+    assert!(app.btw.is_open() && app.btw.is_running(), "{BTW_RUN_KEPT}");
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(super::btw::STILL_ANSWERING)
+    );
+    assert_eq!(btw_input(&app), BTW_FOLLOW_UP);
+    assert_eq!(app.btw.thread().unwrap().pending(), Some(BTW_QUESTION));
 }
 
 #[test]
@@ -21281,6 +24789,34 @@ fn ctrl_l_forgets_the_btw_thread_and_leaves_an_empty_ask() {
     let _ = app.tick();
     press_ask_btw(&mut app);
     assert!(btw_questions(&app).is_empty());
+}
+
+/// A revert forgets the side thread in the session's runtime as in the pane, so the next
+/// question starts a thread of its own in both.
+#[test]
+fn after_a_revert_the_next_btw_starts_a_fresh_thread() {
+    let mut app = build_rewind_app();
+    let (provider, script) = gated_provider();
+    ready_for_btw(&mut app, provider);
+    app.start_btw(BTW_QUESTION.into());
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+    app.close_btw();
+    let harness = Arc::clone(app.btw.harness.as_ref().unwrap());
+    let (kept, _) = harness.thread(None, false).unwrap();
+
+    app.rewind_to(rewind_to_second_turn());
+    app.restored_actions();
+    assert!(
+        harness.thread(None, false).is_none(),
+        "{BTW_REVERT_FORGETS}"
+    );
+    app.start_btw(BTW_FOLLOW_UP.into());
+
+    assert_eq!(btw_questions(&app), [BTW_FOLLOW_UP], "{BTW_REVERT_FORGETS}");
+    assert_eq!(app.btw.thread().unwrap().exchange_count(), 0);
+    let (fresh, _) = harness.thread(None, false).unwrap();
+    assert_ne!(fresh, kept, "{BTW_REVERT_FORGETS}");
 }
 
 #[test_case(true ; "new_session")]
@@ -21370,6 +24906,7 @@ fn catchup_on_an_empty_conversation_flashes_instead_of_asking() {
     app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
         crate::history_items(&[]),
     ))));
+    reinstall_asides(&mut app);
 
     app.start_catchup("");
 
@@ -21404,12 +24941,22 @@ fn task_btw_source(
     source: TaskSource,
     prefixed: bool,
 ) -> Option<caudra_agent::context::LiveHistory> {
+    let provider: Arc<dyn Provider> = Arc::new(PendingProvider);
+    task_btw_source_over(app, source, prefixed.then_some(provider))
+}
+
+/// [`task_btw_source`], whose prefix, if any, sends to `provider`.
+fn task_btw_source_over(
+    app: &mut App,
+    source: TaskSource,
+    provider: Option<Arc<dyn Provider>>,
+) -> Option<caudra_agent::context::LiveHistory> {
     let store = ContextStore::new();
     let publisher = store.publisher(ContextKey::task(TASK_ID));
     app.context_store = Some(store);
-    if prefixed {
+    if let Some(provider) = provider {
         publisher.publish_prefix(RequestPrefix {
-            provider: Arc::new(PendingProvider),
+            provider,
             model: caudra_providers::Model::from_spec(TASK_BTW_MODEL).unwrap(),
             system: TASK_BTW_SYSTEM.into(),
             tools: serde_json::json!([]),
@@ -21417,7 +24964,7 @@ fn task_btw_source(
             cache_key: Some(CacheKey::task(None, TASK_ID)),
         });
     }
-    match source {
+    let live = match source {
         TaskSource::Live => Some(publisher.track_history(Arc::new(ArcSwap::from_pointee(
             HistorySnapshot::new(crate::history_items(&task_transcript())),
         )))),
@@ -21429,16 +24976,63 @@ fn task_btw_source(
             None
         }
         TaskSource::Missing => None,
-    }
+    };
+    reinstall_asides(app);
+    live
+}
+
+const TASK_REPLY_IN_GAP: &str = "The cache keys on the request prefix.";
+const TASK_REPLY_AFTER_RELOAD: &str = "Checked the eviction path too.";
+const TASK_CHAT_STALE: &str = "a reload must rebuild an open task's chat from its live transcript";
+
+/// A task's chat holds only what the tab read when the session cut the tab, while the
+/// task's live transcript went on. The reload rebuilds the chat from that transcript, and
+/// the task's next events still land in it.
+#[test]
+fn a_reload_rebuilds_an_open_task_chat_that_keeps_taking_its_events() {
+    let mut app = app_with_subagent_id(TASK_ID);
+    let store = ContextStore::new();
+    app.context_store = Some(store.clone());
+    let transcript = [
+        Message::user(TASK_BTW_REQUEST.into()),
+        assistant_message(TASK_REPLY_IN_GAP),
+    ];
+    let _live = store
+        .publisher(ContextKey::task(TASK_ID))
+        .track_history(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+            crate::history_items(&transcript),
+        ))));
+
+    app.reload_after_cut(&SessionSnapshot::default());
+    let chat = &app.chats[1];
+    let texts: Vec<_> = (0..chat.message_count())
+        .filter_map(|index| chat.message_at(index))
+        .map(|message| message.text.clone())
+        .collect();
+    assert_eq!(
+        texts,
+        [TASK_BTW_REQUEST, TASK_REPLY_IN_GAP],
+        "{TASK_CHAT_STALE}"
+    );
+
+    app.update(subagent_msg(
+        AgentEvent::TextDelta {
+            text: TASK_REPLY_AFTER_RELOAD.into(),
+        },
+        TASK_ID,
+        Some(RESEARCH_NAME),
+    ));
+    app.chats[1].flush();
+    assert_eq!(app.chats[1].message_count(), texts.len() + 1);
+    assert_eq!(app.chats[1].last_message_text(), TASK_REPLY_AFTER_RELOAD);
 }
 
 /// A task chat focused over a main session `/btw` could already ask about.
 fn focused_task_btw_app() -> App {
     let (mut app, _steer_tx) = focused_task_composer();
-    let ready = btw_ready_app();
-    app.shared_history = ready.shared_history;
-    app.btw_prompt = ready.btw_prompt;
-    app.task_host = ready.task_host;
+    let mut ready = btw_ready_app();
+    app.shared_history = ready.shared_history.take();
+    btw_ready_like(&mut app, ready);
     app
 }
 
@@ -21459,6 +25053,355 @@ fn chat_notices(app: &App, index: usize) -> Vec<String> {
         .filter(|m| m.role == DisplayRole::Notice)
         .map(|m| m.text.clone())
         .collect()
+}
+
+const BTW_CUSTOM_NAME: &str = "audit";
+const BTW_CUSTOM_TEXT: &str = "check the retry path";
+const BTW_SESSION_COMMAND: &str = "/model";
+const BTW_PATH_QUESTION: &str = "/etc/hosts is read when?";
+const BTW_LONG_PASTE_FIRST_LINE: &str = "fn first() {}";
+const BTW_LONG_PASTE: &str = "fn first() {}\nfn second() {}\nfn third() {}";
+const BTW_COMPOSER_GONE: &str = "the /btw composer must still take text";
+const BTW_CHIP_LOST: &str = "a refused draft must come back with its folded paste";
+const BTW_REACHED_MAIN: &str = "what /btw was given must stay out of the main composer";
+const BTW_PASTE_NOT_OPENED: &str = "the folded paste must open in the paste editor";
+const BTW_IMAGE_LEFT_BEHIND: &str = "the picture attached in /btw must go out with the question";
+
+fn type_into_btw(app: &mut App, line: &str) {
+    for c in line.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+}
+
+#[test]
+fn a_slash_in_btw_offers_only_what_runs_there() {
+    let mut app = btw_ready_app();
+    with_custom_command(&mut app, BTW_CUSTOM_NAME, BTW_CUSTOM_TEXT);
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, "/");
+
+    assert!(app.btw_palette.is_active());
+    let mut offered: Vec<String> = app
+        .btw_palette
+        .rows(false)
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    offered.sort();
+    let mut expected: Vec<String> = ASIDE_COMMANDS
+        .iter()
+        .map(|command| command.name.to_owned())
+        .chain([format!("/project:{BTW_CUSTOM_NAME}")])
+        .collect();
+    expected.sort();
+    assert_eq!(offered, expected);
+    let mut terminal = Terminal::new(TestBackend::new(TEST_AREA.width, TEST_AREA.height)).unwrap();
+    terminal.draw(|frame| app.view(frame)).unwrap();
+    assert!(
+        buffer_text(terminal.backend().buffer()).contains(&format!("/project:{BTW_CUSTOM_NAME}")),
+        "the palette draws over the /btw composer"
+    );
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert!(app.btw.is_open() && !app.btw_palette.is_active());
+    assert_eq!(btw_input(&app), "/");
+}
+
+#[test]
+fn slash_new_in_btw_starts_a_new_side_conversation() {
+    let (mut app, _script) = btw_awaiting_follow_up();
+    while !btw_input(&app).is_empty() {
+        app.update(Msg::Key(key(KeyCode::Backspace)));
+    }
+
+    type_into_btw(&mut app, ASIDE_NEW);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_open());
+    assert!(app.btw.thread().is_none() && btw_questions(&app).is_empty());
+    assert_eq!(btw_input(&app), "");
+}
+
+#[test]
+fn slash_catchup_in_btw_asks_for_a_summary_in_the_thread() {
+    let (mut app, _script) = btw_awaiting_follow_up();
+    while !btw_input(&app).is_empty() {
+        app.update(Msg::Key(key(KeyCode::Backspace)));
+    }
+
+    type_into_btw(&mut app, ASIDE_CATCHUP);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_running());
+    assert_eq!(
+        btw_questions(&app),
+        [BTW_QUESTION, super::btw::CATCHUP_HEADER]
+    );
+    assert_eq!(
+        app.btw.thread().unwrap().exchange_count(),
+        1,
+        "{BTW_THREAD_KEPT}"
+    );
+}
+
+#[test]
+fn a_custom_command_in_btw_asks_its_text_under_the_line_typed() {
+    let mut app = btw_ready_app();
+    with_custom_command(&mut app, BTW_CUSTOM_NAME, BTW_CUSTOM_TEXT);
+    press_ask_btw(&mut app);
+    let line = format!("/project:{BTW_CUSTOM_NAME}");
+
+    type_into_btw(&mut app, &line);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_running());
+    assert_eq!(btw_questions(&app), [line]);
+    assert_eq!(app.btw.thread().unwrap().pending(), Some(BTW_CUSTOM_TEXT));
+}
+
+#[test]
+fn a_session_command_in_btw_says_it_does_not_run_there() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, BTW_SESSION_COMMAND);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(!app.btw.is_running());
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(format!("{BTW_SESSION_COMMAND}{}", super::btw::NOT_IN_BTW).as_str())
+    );
+    assert_eq!(btw_input(&app), BTW_SESSION_COMMAND);
+}
+
+#[test]
+fn a_refused_btw_command_keeps_its_folded_paste() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, &format!("{BTW_SESSION_COMMAND} "));
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(!app.btw.is_running());
+    let composer = app.btw.composer().expect(BTW_COMPOSER_GONE);
+    assert!(composer.has_pastes(), "{BTW_CHIP_LOST}");
+    assert_eq!(
+        composer.expanded_text().trim_end(),
+        format!("{BTW_SESSION_COMMAND} {BTW_LONG_PASTE}")
+    );
+}
+
+#[test]
+fn an_at_in_btw_completes_into_its_own_composer() {
+    let dir = TempDir::new().expect("a temporary directory");
+    std::fs::write(dir.path().join("target.rs"), "body\n").expect("a file");
+    let mut app = btw_ready_app();
+    change_directory(&mut app, dir.path());
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, "see @targ");
+    app.mention_popup.settle();
+    assert!(app.mention_popup.is_open(), "{MENTION_POPUP_CLOSED}");
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(btw_input(&app), "see @target.rs");
+    assert!(!app.mention_popup.is_open(), "{MENTION_POPUP_LINGERED}");
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+    assert_eq!(app.btw.composer().unwrap().mentions().len(), 1);
+}
+
+#[test]
+fn a_hash_in_btw_completes_into_its_own_composer() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, "landed in #a1b2");
+    app.commit_reload = CommitReload::Idle;
+    app.set_commit_index(commit_index());
+    app.sync_btw_dropdowns();
+    app.commit_popup.settle();
+    assert!(app.commit_popup.is_open(), "{COMMIT_POPUP_CLOSED}");
+    app.update(Msg::Key(key(KeyCode::Tab)));
+
+    assert_eq!(btw_input(&app), format!("landed in #{COMMIT_SHORT_ID}"));
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+    assert_eq!(app.btw.composer().unwrap().commits().len(), 1);
+}
+
+#[test]
+fn the_paste_editor_saves_back_into_btw() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    for code in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
+        app.update(Msg::Key(key(code)));
+    }
+    assert!(app.paste_editor.is_open(), "{BTW_PASTE_NOT_OPENED}");
+
+    app.update(Msg::Key(key(KeyCode::Home)));
+    app.update(Msg::Key(key(KeyCode::Char('!'))));
+    app.update(Msg::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+
+    assert!(!app.paste_editor.is_open());
+    assert_eq!(btw_input(&app).trim_end(), format!("!{BTW_LONG_PASTE}"));
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+}
+
+#[test]
+fn a_click_over_the_btw_paste_editor_stays_with_the_editor() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    for code in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
+        app.update(Msg::Key(key(code)));
+    }
+    let (row, column) = screen_hit(&mut app, BTW_LONG_PASTE_FIRST_LINE);
+
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+    ));
+
+    assert!(app.paste_editor.is_open(), "{BTW_PASTE_NOT_OPENED}");
+    assert!(app.btw.is_open());
+}
+
+#[test]
+fn a_picture_pasted_into_btw_goes_out_with_the_question() {
+    let (mut app, script) = btw_scripted_app();
+    press_ask_btw(&mut app);
+    let dir = private_tempdir();
+    let path = dir.path().join(PASTED_IMAGE_FILE);
+    fs::write(&path, crate::inline_image::tests::png_bytes(4, 4)).unwrap();
+
+    app.update(Msg::Paste(path.display().to_string()));
+    app.settle_btw_images();
+    assert!(app.image_paste_rx.is_empty(), "{BTW_REACHED_MAIN}");
+    assert!(
+        app.input_box.pending_images().is_empty(),
+        "{BTW_REACHED_MAIN}"
+    );
+    type_into_btw(&mut app, BTW_QUESTION);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    let request = script
+        .requests
+        .recv_timeout(BTW_RUN_DEADLINE)
+        .expect(BTW_NOT_SENT);
+    assert!(
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Image { .. })),
+        "{BTW_IMAGE_LEFT_BEHIND}"
+    );
+}
+
+#[test]
+fn a_slash_line_naming_no_command_is_asked_as_written() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, BTW_PATH_QUESTION);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_running());
+    assert_eq!(app.btw.thread().unwrap().pending(), Some(BTW_PATH_QUESTION));
+}
+
+/// The header row under the window's intro, which says where it forks.
+fn btw_fork_row(app: &App) -> String {
+    let header = app
+        .btw
+        .window()
+        .map(SideTranscript::header)
+        .unwrap_or_default();
+    assert_eq!(
+        header.first().map(String::as_str),
+        Some(super::btw::HEADER_INTRO)
+    );
+    header.get(1).cloned().unwrap_or_default()
+}
+
+#[test]
+fn the_btw_header_follows_the_thread_from_fork_to_moved_on() {
+    use super::btw::{FORKED_PREFIX, MAIN_SOURCE, MOVED_ON_SUFFIX, PENDING_PREFIX, PENDING_SUFFIX};
+    let (mut app, script) = btw_scripted_app();
+
+    press_ask_btw(&mut app);
+    assert!(
+        btw_fork_row(&app).starts_with(&format!("{PENDING_PREFIX}{MAIN_SOURCE}{PENDING_SUFFIX}")),
+        "{}",
+        btw_fork_row(&app)
+    );
+
+    app.update(Msg::Paste(BTW_QUESTION.into()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(btw_fork_row(&app).starts_with(&format!("{FORKED_PREFIX}{MAIN_SOURCE}")));
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+
+    advance_main_history(&mut app, false);
+    let _ = app.tick();
+    assert!(
+        btw_fork_row(&app).ends_with(&format!("{MAIN_SOURCE}{MOVED_ON_SUFFIX}")),
+        "{}",
+        btw_fork_row(&app)
+    );
+}
+
+#[test]
+fn a_task_btw_header_names_the_task() {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
+
+    ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
+
+    let task = format!(
+        "{}{}{}",
+        super::btw::FORKED_PREFIX,
+        super::btw::TASK_SOURCE_PREFIX,
+        app.chats[1].name
+    );
+    assert!(
+        btw_fork_row(&app).starts_with(&task),
+        "{}",
+        btw_fork_row(&app)
+    );
+}
+
+#[test]
+fn a_btw_asked_in_another_chat_stops_the_closed_one() {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
+    ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    app.active_chat = 0;
+    app.sync_subagent_input_target();
+    app.start_btw(BTW_FOLLOW_UP.into());
+    assert!(app.btw.is_running());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+    app.active_chat = 1;
+    app.sync_subagent_input_target();
+    press_ask_btw(&mut app);
+
+    let thread = app.btw.thread().unwrap();
+    assert!(
+        thread.pending().is_none(),
+        "only one side question runs at a time"
+    );
+    assert_eq!(thread.exchange_count(), 0);
 }
 
 #[test_case(TaskSource::Live, true ; "open_task_continues_its_own_prefix")]
@@ -21523,6 +25466,9 @@ fn catchup_in_a_task_chat_summarizes_that_task() {
 }
 
 const BTW_QUESTION: &str = "why sqlite?";
+const REMOTE_ASKER: &str = "ACP 7";
+const OTHER_REMOTE_ASKER: &str = "ACP 8";
+const BTW_NOT_ENDED: &str = "a published side question must end";
 const BTW_ANSWER: &str = "it ships in the binary";
 const BTW_FOLLOW_UP: &str = "and postgres?";
 const BTW_SECOND_QUESTION: &str = "and duckdb?";
@@ -21534,7 +25480,9 @@ const BTW_READ_SCOPE: &str = "/tmp/btw.rs";
 const BTW_RUN_DEADLINE: Duration = Duration::from_secs(30);
 const BTW_NOT_SENT: &str = "the side question never reached the provider";
 const BTW_RUN_LEFT: &str = "leaving /btw must stop the run it was showing";
+const BTW_RUN_KEPT: &str = "closing /btw must leave its answer running";
 const BTW_TOOL_TURNS_KEPT: &str = "a follow-up must carry the tool turns of the answer before it";
+const BTW_REVERT_FORGETS: &str = "a revert must forget the side thread in the runtime and the pane";
 
 /// A btw whose first answer has landed, with the follow-up typed but not yet
 /// sent.
@@ -21590,7 +25538,7 @@ const BTW_APPROVAL_NOT_ASKED: &str = "the read must wait on the prompt";
 /// request the prompt shows for it.
 fn btw_awaiting_approval() -> (App, BtwScript, String) {
     let (mut app, script) = btw_scripted_app();
-    app.task_host = Some(btw_asking_host(Arc::clone(&app.permissions)));
+    asking_btw_host(&mut app);
     app.start_btw(BTW_QUESTION.into());
     script.responses.send(btw_file_read()).unwrap();
     app.await_btw_approval();
@@ -21675,6 +25623,27 @@ fn the_btw_run_goes_on_after_its_approval_is_answered(answer: PermissionAnswer, 
     let (content, is_error) = btw_read_result(&requests).expect("the read reached the model");
     assert_eq!(is_error, refused);
     assert_eq!(content == MOCK_TOOL_OUTPUT, !refused, "{content}");
+}
+
+#[test]
+fn the_line_under_a_btw_answer_counts_every_request_it_made() {
+    let (mut app, script, request_id) = btw_awaiting_approval();
+    app.apply_permission_decision(PermissionDecision {
+        request_id,
+        answer: PermissionAnswer::AllowOnce,
+    });
+    app.finish_permission_jobs();
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+
+    let chat = app.btw.window().unwrap().chat();
+    let summary = (0..chat.message_count())
+        .filter_map(|i| chat.message_at(i))
+        .rfind(|message| message.role == DisplayRole::Notice)
+        .map(|message| message.text.clone())
+        .unwrap_or_default();
+    let requests = crate::components::counted(2, crate::components::side_transcript::REQUEST_NOUN);
+    assert!(summary.contains(&requests), "{summary}");
 }
 
 #[test_case(App::close_btw ; "close")]
@@ -21778,13 +25747,13 @@ fn a_btw_is_answered_while_the_main_turn_runs() {
     assert_eq!(app.run_id, 1, "{EXPECT_RUN_LEFT_ALONE}");
 }
 
-fn question_btw_over(mut app: App) -> (App, flume::Receiver<String>) {
+fn question_btw_over(mut app: App) -> (App, PendingAnswer) {
     app.status = Status::Streaming;
     app.run_id = 1;
     app.input_box.set_input(QUESTION_BTW_MAIN_DRAFT.into());
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     open_question(&mut app);
+    bind_answer(&mut app, &answers);
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Enter)));
     app.update(Msg::Paste(QUESTION_ANSWER.into()));
@@ -21792,11 +25761,11 @@ fn question_btw_over(mut app: App) -> (App, flume::Receiver<String>) {
     (app, answers)
 }
 
-fn question_btw_app() -> (App, flume::Receiver<String>) {
+fn question_btw_app() -> (App, PendingAnswer) {
     question_btw_over(btw_ready_app())
 }
 
-fn question_btw_scripted() -> (App, flume::Receiver<String>, BtwScript) {
+fn question_btw_scripted() -> (App, PendingAnswer, BtwScript) {
     let (app, script) = btw_scripted_app();
     let (app, answers) = question_btw_over(app);
     (app, answers, script)
@@ -21813,7 +25782,7 @@ fn rendered_question(app: &mut App) -> String {
 
 fn question_btw_streaming(app: &mut App) {
     app.open_question_btw();
-    app.continue_btw(BTW_QUESTION.into());
+    app.continue_btw(BTW_QUESTION.into(), AsideQuestion::text(BTW_QUESTION));
     assert!(app.btw.is_clarifying());
     assert!(app.btw.is_running());
 }
@@ -21852,7 +25821,8 @@ fn question_btw_first_composer_owns_keys_and_paste_without_answering(workbench: 
     assert!(app.update(Msg::Key(kb::ASK_BTW.to_key_event())).is_empty());
     assert_eq!(btw_input(&app), BTW_QUESTION);
     assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
-    let pending = app.btw.thread().unwrap().pending().unwrap();
+    let thread = app.btw.thread().unwrap();
+    let pending = thread.pending().unwrap();
     assert!(pending.contains(&app.question_form.clarification_context()));
     assert!(pending.ends_with(BTW_QUESTION));
     assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
@@ -21994,7 +25964,7 @@ fn question_btw_is_discarded_when_the_form_finishes(code: KeyCode) {
             [Action::CancelAgent { run_id: 1 }]
         )),
     }
-    assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
+    assert!(answers.try_recv().is_err());
 }
 
 #[test_case(false; "visible_clarification")]
@@ -22072,7 +26042,7 @@ fn question_btw_reads_the_asking_tasks_conversation(task: bool) {
 #[test]
 fn question_btw_missing_initialization_preserves_the_form() {
     let (mut app, answers) = question_btw_app();
-    app.btw_prompt = None;
+    unready_btw_prompt(&mut app);
     let before = rendered_question(&mut app);
     assert!(app.update(Msg::Key(kb::ASK_BTW.to_key_event())).is_empty());
 
@@ -22234,9 +26204,9 @@ fn a_sweep_over_a_question_option_copies_it_and_answers_nothing(workbench: bool)
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     open_question(&mut app);
+    bind_answer(&mut app, &answers);
     if workbench {
         app.execute_command(cmd("/workbench"), 0);
         assert!(app.workbench.is_open());
@@ -22987,10 +26957,7 @@ fn a_press_leaves_the_plan_form_standing() {
     assert!(app.plan_form.is_visible(), "{FORM_STANDING}");
 }
 
-/// It holds edits nothing else has a copy of, so a stray press must not be able
-/// to throw them away.
-#[test]
-fn a_press_leaves_the_paste_editor_standing() {
+fn app_with_paste_editor_open() -> App {
     let mut app = test_app();
     app.update(Msg::Paste("a\nb\nc".into()));
     app.update(Msg::Key(key(KeyCode::Left)));
@@ -22998,15 +26965,41 @@ fn a_press_leaves_the_paste_editor_standing() {
     app.update(Msg::Key(key(KeyCode::Enter)));
     let _ = rendered(&mut app);
     assert!(app.paste_editor.is_open());
+    app
+}
 
+fn press_outside_modal(app: &mut App) {
     let (column, row) = OUTSIDE_MODAL;
     app.update(mouse_event(
         MouseEventKind::Down(MouseButton::Left),
         column,
         row,
     ));
+}
 
-    assert!(app.paste_editor.is_open(), "{FORM_STANDING}");
+#[test]
+fn a_press_outside_an_unedited_paste_editor_closes_it() {
+    let mut app = app_with_paste_editor_open();
+
+    press_outside_modal(&mut app);
+
+    assert!(!app.paste_editor.is_open(), "{LEFT_STANDING}");
+}
+
+/// It holds edits nothing else has a copy of, so a stray press asks before
+/// throwing them away.
+#[test]
+fn a_press_outside_an_edited_paste_editor_asks_before_discarding() {
+    let mut app = app_with_paste_editor_open();
+    app.update(Msg::Key(key(KeyCode::Char('!'))));
+
+    press_outside_modal(&mut app);
+    let _ = rendered(&mut app);
+    assert!(app.paste_editor.is_open());
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(!app.paste_editor.is_open());
+    assert_eq!(app.input_box.buffer.expanded_text(), "a\nb\nc ");
 }
 
 #[test]
@@ -23988,9 +27981,7 @@ const LAST_PLAN_OPTION: usize = 2;
 /// A ready plan with the form up, and a /btw that can be asked over it.
 pub(crate) fn btw_plan_app() -> App {
     let mut app = plan_app();
-    let ready = btw_ready_app();
-    app.btw_prompt = ready.btw_prompt;
-    app.task_host = ready.task_host;
+    btw_ready_like(&mut app, btw_ready_app());
     app
 }
 
@@ -24848,7 +28839,7 @@ fn restore_plan_binding(previous: Option<Binding>, storage: &StateDir) {
 #[test]
 fn toggling_modes_asks_for_the_model_that_mode_remembers() {
     let mut app = test_app();
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Build, OTHER_MODEL_SPEC);
+    app.prefs.select_model(StoredMode::Build, OTHER_MODEL_SPEC);
 
     let actions = tab(&mut app);
 
@@ -24875,8 +28866,8 @@ fn a_mode_with_no_remembered_model_asks_for_nothing() {
 fn toggling_back_before_sending_asks_for_the_first_model_again() {
     let mut app = test_app();
     let plan_model = app.state.model.clone();
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Plan, &plan_model.spec());
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Build, OTHER_MODEL_SPEC);
+    app.prefs.select_model(StoredMode::Plan, &plan_model.spec());
+    app.prefs.select_model(StoredMode::Build, OTHER_MODEL_SPEC);
 
     tab(&mut app);
     app.select_model(&other_model());
@@ -24899,8 +28890,8 @@ fn a_bound_plan_job_leaves_the_selection_alone(from: Mode) {
     let mut app = test_app();
     app.state.mode = from;
     app.state.applied_mode = from;
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Build, OTHER_MODEL_SPEC);
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Plan, PLAN_CONTEXT_SPEC);
+    app.prefs.select_model(StoredMode::Build, OTHER_MODEL_SPEC);
+    app.prefs.select_model(StoredMode::Plan, PLAN_CONTEXT_SPEC);
     let previous = model_registry::binding(ModelPurpose::Plan);
     model_registry::set_binding_and_persist(
         ModelPurpose::Plan,
@@ -24920,7 +28911,7 @@ fn a_bound_plan_job_leaves_the_selection_alone(from: Mode) {
 #[test]
 fn a_disallowed_remembered_model_is_not_asked_for() {
     let mut app = test_app();
-    caudra_storage::model::persist_model(&app.storage, StoredMode::Build, OTHER_MODEL_SPEC);
+    app.prefs.select_model(StoredMode::Build, OTHER_MODEL_SPEC);
     let raw: caudra_config::RawConfig = serde_json::from_value(serde_json::json!({
         "provider": {"allowed_models": [app.state.model.spec()]}
     }))
@@ -24980,6 +28971,7 @@ fn a_pick_is_remembered_against_the_mode_on_screen() {
     tab(&mut app);
 
     app.select_model(&other_model());
+    prefs::flushed().recv().unwrap();
 
     assert_eq!(
         caudra_storage::model::read_model(&app.storage, StoredMode::Build).as_deref(),
@@ -24996,6 +28988,7 @@ fn reconciling_to_the_shared_slot_records_nothing() {
     let mut app = test_app();
 
     app.update_model(&other_model());
+    prefs::flushed().recv().unwrap();
 
     assert_eq!(
         caudra_storage::model::read_model(&app.storage, StoredMode::Plan),
@@ -25044,6 +29037,7 @@ fn a_chosen_reasoning_effort_reaches_the_next_session() {
     );
 
     app.set_thinking("high").unwrap();
+    prefs::flushed().recv().unwrap();
     assert_eq!(
         caudra_storage::thinking::read(&dir, &spec),
         Some(StoredThinking::Effort {
@@ -25053,6 +29047,7 @@ fn a_chosen_reasoning_effort_reaches_the_next_session() {
     );
 
     app.update(Msg::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)));
+    prefs::flushed().recv().unwrap();
     assert_eq!(
         caudra_storage::thinking::read(&dir, &spec),
         Some(app.state.thinking.clone().into()),
@@ -25065,13 +29060,14 @@ fn a_chosen_reasoning_effort_reaches_the_next_session() {
 /// depth onto another.
 #[test]
 fn switching_models_restores_the_level_chosen_for_that_model() {
-    let (_tmp, dir, _writer, mut app) = tempdir_app();
+    let (_tmp, _dir, _writer, mut app) = tempdir_app();
     let first = app.state.model.clone();
     let second = Model {
         id: "other-model".into(),
         ..first.clone()
     };
-    caudra_storage::thinking::persist(&dir, &second.spec(), &StoredThinking::Off);
+    app.prefs
+        .remember_thinking(&second.spec(), StoredThinking::Off);
 
     app.set_thinking("high").unwrap();
     app.update_model(&second);
@@ -25098,10 +29094,9 @@ fn openai_setup_selects_model_and_restores_thinking(
     let (_tmp, dir, _writer, mut app) = tempdir_app();
     let model = Model::from_spec(OPENAI_SETUP_MODEL).unwrap();
     if let Some(remembered) = remembered {
-        caudra_storage::thinking::persist(
-            &dir,
+        app.prefs.remember_thinking(
             OPENAI_SETUP_MODEL,
-            &StoredThinking::parse_setting(remembered).unwrap(),
+            StoredThinking::parse_setting(remembered).unwrap(),
         );
     }
     if let Some(explicit) = explicit {
@@ -25138,6 +29133,7 @@ fn openai_setup_selects_model_and_restores_thinking(
         Mode::Plan,
     );
     assert_eq!(restored.thinking, expected);
+    prefs::flushed().recv().unwrap();
     assert_eq!(
         caudra_storage::thinking::read(&dir, OPENAI_SETUP_MODEL),
         Some(StoredThinking::parse_setting(remembered.unwrap_or(SETUP_MEDIUM_EFFORT)).unwrap()),
@@ -25175,6 +29171,7 @@ fn unfinished_openai_setup_does_not_seed_thinking(oauth: bool) {
     };
 
     let actions = app.handle_login_picker_action(action);
+    prefs::flushed().recv().unwrap();
 
     assert!(
         !actions
@@ -26582,6 +30579,7 @@ fn open_repeat_test_session_picker(app: &mut App) {
             activity: None,
             focused: true,
             checkout: None,
+            arrangement: SessionArrangement::default(),
         }],
         0,
     );
@@ -26699,9 +30697,9 @@ fn docs_query_preserves_edit_repeats_without_repeating_docs_actions(kind: KeyEve
 #[test_case(KeyEventKind::Repeat; "repeat")]
 fn custom_question_answer_preserves_edit_repeats_without_repeating_decisions(kind: KeyEventKind) {
     let mut app = streaming_app();
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     open_question(&mut app);
+    bind_answer(&mut app, &answers);
     app.update(Msg::Key(key(KeyCode::Down)));
     assert!(dispatch_reported_key(&mut app, key(KeyCode::Enter), KeyEventKind::Repeat).is_empty());
     assert!(!app.question_form.text_input_active());
@@ -27065,10 +31063,9 @@ fn permission_decision_answers_manager_request_id_directly() {
     let manager = Arc::clone(&app.permissions);
     let (event_tx, event_rx) = flume::unbounded();
     let event_sender = caudra_agent::EventSender::new(event_tx, 1);
-    let (legacy_tx, legacy_rx) = flume::unbounded();
     let (_cancel_trigger, cancel) = caudra_agent::CancelToken::new();
     let task = smol::spawn(async move {
-        let legacy_rx = async_lock::Mutex::new(legacy_rx);
+        let legacy_rx = caudra_agent::AnswerBroker::default();
         manager
             .enforce(
                 &ToolKey::native("bash"),
@@ -27099,7 +31096,6 @@ fn permission_decision_answers_manager_request_id_directly() {
     )));
     assert_eq!(app.permissions.pending_count(), 0);
     assert!(app.permission_prompt.request_id().is_none());
-    drop(legacy_tx);
 }
 
 #[test_case(false; "current_request")]
@@ -27399,14 +31395,21 @@ fn esc_in_main_chat_with_active_subagent_no_cancel() {
 }
 
 #[test]
-fn cancel_subagent_removes_answer_sender() {
-    let (mut app, _sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
-    assert!(!app.subagent_answers.is_empty());
+fn cancel_subagent_removes_its_auth_waiter() {
+    let (mut app, sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
+    app.update(subagent_msg(
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
+        TASK_ID,
+        None,
+    ));
+    assert!(matches!(app.pending_input, PendingInput::AuthRetry { .. }));
     app.run_builtin(BuiltinAction::NextChat);
     assert_eq!(app.active_chat, 1);
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(!app.subagent_answers.contains_key(TASK_ID));
+    assert_eq!(app.pending_input, PendingInput::None);
 }
 
 #[test]
@@ -27555,7 +31558,7 @@ fn automation_notice_text_is_cut_like_a_response_preview() {
 fn attention_prioritizes_permission_and_normalizes_tool() {
     let mut app = test_app();
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([None]),
+        waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
     };
     app.state.mode = Mode::Plan;
     app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
@@ -27622,7 +31625,7 @@ fn pane_status_permission_outranks_auth_and_streaming(tool: ToolKey) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([None]),
+        waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
     };
     app.permission_prompt.open(
         PREVIEW_PERMISSION_ID.into(),
@@ -27844,10 +31847,9 @@ fn pane_status_permission_persistence_is_automatic(closed: bool) {
     let manager = Arc::clone(&app.permissions);
     let (event_tx, event_rx) = flume::unbounded();
     let event_sender = EventSender::new(event_tx, app.run_id);
-    let (_response_tx, response_rx) = flume::unbounded();
     let (_cancel_trigger, cancel) = CancelToken::new();
     let task = smol::spawn(async move {
-        let responses = AsyncMutex::new(response_rx);
+        let responses = caudra_agent::AnswerBroker::default();
         manager
             .enforce(
                 &ToolKey::native(SHELL_TOOL_NAME),
@@ -27956,7 +31958,7 @@ fn pane_status_network_reconciliation(permission: bool, expected: PaneState) {
 fn attention_classifies_auth_and_ready_plan() {
     let mut app = test_app();
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([None]),
+        waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
     };
     assert_eq!(app.attention(), Some(Notification::AuthenticationRequired));
 
@@ -28210,6 +32212,7 @@ fn restored_unfinished_batch_checkpoint_keeps_pending_unrevert_until_real_work()
     assert!(caudra_agent::History::restored(forked.session.messages().to_vec()).is_ok());
 
     app.revert_to(first_call, RestoreMode::Conversation);
+    app.restored_actions();
     assert!(app.state.session.meta.pending_revert.is_some());
     assert_eq!(
         crate::session_history_head(&app.state.session),
@@ -28255,6 +32258,7 @@ fn checkpoint_after_rewind_persists_head_and_inactive_tail() {
         prompt_preview: "2: second".into(),
     };
     app.rewind_to(entry);
+    app.restored_actions();
     assert!(app.shared_history.is_none(), "mirror handle is dropped");
     app.checkpoint();
 
@@ -28282,6 +32286,7 @@ fn branched_checkpoint_and_restart_retain_the_abandoned_tail() {
         turn_index: 1,
         prompt_preview: "2: abandoned".into(),
     });
+    app.restored_actions();
 
     let mut branch = crate::active_session_history(&app.state.session).unwrap();
     let parent_id = branch.last().map(|item| item.id);
@@ -28474,6 +32479,42 @@ fn shutdown_writes_a_draft_that_is_still_waiting() {
     drain_writer(app, writer);
     let saved = AppSession::load(id, &dir).unwrap();
     assert_eq!(saved.meta.input_draft.as_deref(), Some(TYPED_DRAFT));
+}
+
+/// A crash takes the screen without exit's settle: storage holds the last
+/// acknowledged save and nothing queued behind it, and the writer the process
+/// shares still lands the queued save when it outlives the screen.
+#[test]
+fn a_screen_dropped_without_settling_reopens_at_its_last_acknowledged_save() {
+    let tmp = private_tempdir();
+    let dir = StateDir::from_path(tmp.path().to_path_buf());
+    let writer = SessionWriter::shared(&dir);
+    let mut app = build_app(dir.clone(), Arc::clone(&writer));
+    let id = app.state.session.id;
+    writer.save_sync(Arc::clone(&app.state.session)).unwrap();
+    let pause = writer.pause();
+    type_draft_leaving_last_key_waiting(&mut app);
+    app.checkpoint_now();
+
+    drop(app);
+
+    assert!(
+        AppSession::load(id, &dir)
+            .unwrap()
+            .meta
+            .input_draft
+            .is_none()
+    );
+    drop(pause);
+    writer.settle(WRITER_DRAIN_TIMEOUT).unwrap();
+    assert_eq!(
+        AppSession::load(id, &dir)
+            .unwrap()
+            .meta
+            .input_draft
+            .as_deref(),
+        Some(TYPED_DRAFT)
+    );
 }
 
 #[test]
@@ -29373,8 +33414,7 @@ fn the_pan_chord_reaches_an_open_modal() {
 /// single global file, so these tests need their own.
 fn stash_app() -> (TempDir, App) {
     let (tmp, _dir, _writer, mut app) = tempdir_app();
-    let (shared_queue, _rx) = shared_queue::queue();
-    app.queue.set_shared(shared_queue);
+    app.queue.set_shared(shared_queue::unclaimed_queue());
     (tmp, app)
 }
 
@@ -29839,21 +33879,24 @@ fn the_workbench_reports_its_own_keybind_contexts() {
 
 /// The session's side of its automation runtime, against a real runtime of the session.
 pub(crate) mod automation_runtime {
-    use std::collections::HashSet;
+    use super::AUTH_REQUEST;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use caudra_agent::AgentEvent;
     use caudra_agent::automation::handle::AutomationHandle;
-    use caudra_agent::automation::manager::{
-        AutomationRuntime, GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT, RuntimeDeps,
-    };
-    use caudra_agent::automation::testing::{AutomationFixture, until};
+    use caudra_agent::automation::manager::RuntimeDeps;
+    use caudra_agent::automation::store::AutomationStore;
+    use caudra_agent::automation::testing::{AutomationFixture, BootHold};
+    use caudra_agent::session::persist::WriterPause;
+    use caudra_agent::session::{PlanEntry, SaveResponder, SessionRuntimes};
     use caudra_automation::event::{InputKind, SessionStatus};
-    use caudra_automation::request::{AutomationError, AutomationRequest, GoalClaim, OutboxClaim};
+    use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_automation::snapshot::{
-        AutomationEvent, AutomationState, ErrorView, FiringStatus, FiringSummary, PauseSource,
-        SettleBlocker,
+        ArmOrigin, AutomationEvent, AutomationState, ErrorView, FiringStatus, FiringSummary,
+        PauseSource, SettleBlocker,
     };
     use caudra_config::ToolKey;
     use caudra_providers::AutomationEventOrigin;
@@ -29871,9 +33914,8 @@ pub(crate) mod automation_runtime {
         ARMED_PREFIX, ARMS_ONCE_SAVED, AutomationLink, DISARMED_PREFIX, FAILED_AT_LINE,
         INSPECTOR_HINT, InputWait,
     };
-    use crate::app::{Mode, PlanState, REVERT_BUSY_MSG};
-    use crate::components::Action;
-    use crate::components::automation_inspector::AutomationAction;
+    use crate::app::{AUTOMATION_NOTICE_PREFIX, Mode, PlanState};
+    use crate::components::automation_inspector::{AutomationAction, EMPTY_CATALOG, LOADING};
     use crate::components::command::words::{ARM_ARG, DISARM_ARG};
     use crate::components::status_bar::{AutomationChip, StatusBarHitTarget};
 
@@ -29892,15 +33934,9 @@ pub(crate) mod automation_runtime {
     const FIRING_SHOWN: &str = "the inspector must open on the trace of the delivery clicked";
     /// Wide enough that the trace heading shows the whole firing id.
     const INSPECTOR_WIDTH: u16 = 160;
-    const NOTHING_CLAIMED: &str = "a turn that is not admitted must leave its item in the outbox";
-    const STOPPING_IS_NO_FAILURE: &str =
-        "a runtime that stopped keeps its items, which is no failure to show";
-    const ARMED_TRIGGER: &str = r#"triggers: [#{ kind: "armed" }]"#;
+    const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
     const STORED_ARMED: &str = "nightly";
-    const GOAL: &str = "the tests pass";
-    const OTHER_GOAL: &str = "the build is green";
-    const CONTINUATION_LIMIT: u32 = 3;
-    const FIRE_ID: &str = "fire-1";
+    const NOTICE: &str = "another goal is active";
     const PLAN_FILE: &str = "plan.md";
     const TOOL: &str = "bash";
     const PERMISSION_ID: &str = "permission";
@@ -29909,16 +33945,29 @@ pub(crate) mod automation_runtime {
     const RUN_ID: u64 = 1;
     const STATUS_SINCE: i64 = 0;
     const COURIER_QUEUED: &str = "the courier must queue its message as it is armed";
-    const TURN_STARTS: &str = "the delivery's turn must start whatever became of its goal";
     const CONTROLS_SAVED: &str = "a session its runtime serves must save the runtime's controls";
     const OPENING_ANSWERED: &str =
         "the opening must ask for other sessions' automations and the script it opens on";
+    const EVENT_WAIT: Duration = Duration::from_secs(30);
+    const BOOT_HELD: &str = "the runtime's boot must reach the hold";
+    const BOOTING_SHOWN: &str = "an inspector opened during the boot must say it is loading";
+    const BOOTED_LISTED: &str = "the inspector must list the scripts once the runtime booted";
+    const FIRING_LIMIT: usize = 16;
+    const SAVE_ASKED: &str = "an arming in an unsaved session must ask for a save";
+    const SAVED_FIRST: &str = "an arming must wait until the save it asked for is on disk";
+    const SAVED_ELSEWHERE: &str =
+        "a save for the session the tab left must never reach the runtime of the one it joined";
+    const NOTHING_AFTER_EXIT: &str =
+        "a save that lands after the exit stopped the runtime must arm nothing and fire nothing";
 
     /// A runtime of an app's session in the app's state directory, with a fixture's scripts and
     /// clock, linked the way `AgentHandles::start_automations` links it.
     pub(crate) struct LinkedAutomations {
         handle: AutomationHandle,
-        runtime: AutomationRuntime,
+        work: SessionRuntimes,
+        /// Every event from the start, beside the app's own: the handle's feed is the one the
+        /// session serves, so a second reader of it would take events from the session.
+        events: flume::Receiver<AutomationEvent>,
         _fixture: AutomationFixture,
     }
 
@@ -29936,19 +33985,24 @@ pub(crate) mod automation_runtime {
         }
 
         fn spawn(app: &mut App, fixture: AutomationFixture, launch: &[&str]) -> Self {
-            let runtime = smol::block_on(AutomationRuntime::spawn(RuntimeDeps {
+            let work = SessionRuntimes::new(
+                app.state.session.id,
+                PlanEntry::Keep,
+                SaveResponder::Subscribers,
+            );
+            let events = work.subscribe();
+            let automations = smol::block_on(work.start_automations(RuntimeDeps {
                 state_dir: app.storage.clone(),
+                facts: app.automation_facts(false, None, STATUS_SINCE),
                 ..fixture.deps(app.state.session.id, launch)
             }))
             .unwrap();
-            let handle = runtime.handle();
-            app.automation = AutomationLink::new(
-                handle.clone(),
-                app.automation_facts(false, None, STATUS_SINCE),
-            );
+            let handle = automations.handle().clone();
+            app.automation = AutomationLink::new(automations);
             Self {
                 handle,
-                runtime,
+                work,
+                events,
                 _fixture: fixture,
             }
         }
@@ -29960,12 +34014,18 @@ pub(crate) mod automation_runtime {
         /// Armed from the command line with a courier whose `next` message already waits.
         pub(crate) fn courier(app: &mut App) -> Self {
             let linked = Self::new(app, courier_fixture(), &[COURIER]);
-            smol::block_on(until(&linked.handle, |state| {
-                state
-                    .recent
-                    .iter()
-                    .any(|firing| !firing.status.is_pending())
-            }));
+            while !linked
+                .handle
+                .state()
+                .recent
+                .iter()
+                .any(|firing| !firing.status.is_pending())
+            {
+                linked
+                    .events
+                    .recv_timeout(EVENT_WAIT)
+                    .expect(COURIER_QUEUED);
+            }
             assert_eq!(linked.handle.state().outbox.len(), 1, "{COURIER_QUEUED}");
             linked
         }
@@ -29981,7 +34041,7 @@ pub(crate) mod automation_runtime {
         }
 
         pub(crate) fn stop(self) {
-            smol::block_on(self.runtime.shutdown());
+            smol::block_on(self.work.shutdown(|| ())).unwrap();
         }
     }
 
@@ -29992,7 +34052,7 @@ pub(crate) mod automation_runtime {
             &fixture.user_scripts(),
             COURIER,
             ARMED_TRIGGER,
-            &format!(r#"message("{COURIER_MESSAGE}");"#),
+            &format!(r#"await message("{COURIER_MESSAGE}");"#),
         );
         fixture
     }
@@ -30078,7 +34138,7 @@ pub(crate) mod automation_runtime {
 
     fn auth_retry(app: &mut App) {
         app.pending_input = PendingInput::AuthRetry {
-            waiters: HashSet::from([None]),
+            waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
         };
     }
 
@@ -30091,29 +34151,6 @@ pub(crate) mod automation_runtime {
     fn ready_plan_during_a_run(app: &mut App) {
         ready_plan(app);
         start_a_run(app);
-    }
-
-    fn goal_claim(replace: bool) -> OutboxClaim {
-        OutboxClaim {
-            automation: COURIER.into(),
-            fire_id: FIRE_ID.into(),
-            seq: 0,
-            text: COURIER_MESSAGE.into(),
-            attach: None,
-            done_reason: None,
-            goal: Some(GoalClaim {
-                condition: GOAL.into(),
-                continuation_limit: Some(CONTINUATION_LIMIT),
-                replace,
-            }),
-        }
-    }
-
-    fn goal_condition(app: &App) -> Option<String> {
-        app.state
-            .goal
-            .snapshot()
-            .map(|goal| goal.condition.to_string())
     }
 
     #[test_case(press_esc_twice_during_a_run, Some(PauseSource::User) ; "esc_esc_during_a_run")]
@@ -30216,49 +34253,20 @@ pub(crate) mod automation_runtime {
         linked.stop();
     }
 
+    /// A goal delivery the runtime refused reaches the tab as a notice, which flashes.
     #[test]
-    fn a_goal_delivery_sets_its_goal_before_its_turn() {
+    fn a_notice_flashes_with_the_automation_that_sent_it() {
         let mut app = test_app();
 
-        let actions = app.start_automation_run(goal_claim(false));
+        let _ = app.handle_automation_event(AutomationEvent::Notice {
+            automation: COURIER.into(),
+            fire_id: None,
+            text: NOTICE.into(),
+        });
 
-        assert_eq!(goal_condition(&app).as_deref(), Some(GOAL));
-        assert_eq!(app.state.goal.continuation_limit(), CONTINUATION_LIMIT);
-        assert!(
-            matches!(&actions[..], [Action::SendMessage(_)]),
-            "{TURN_STARTS}"
-        );
-    }
-
-    #[test_case(false, false, OTHER_GOAL, Some(GOAL_ACTIVE) ; "keeps_it")]
-    #[test_case(true, false, GOAL, None ; "replaces_it_when_asked")]
-    #[test_case(true, true, OTHER_GOAL, Some(GOAL_OWNED_BY_AUTOPILOT) ; "keeps_one_autopilot_owns_even_when_asked")]
-    fn an_active_goal_stays_unless_the_delivery_replaces_it(
-        replace: bool,
-        autopilot_owns_goal: bool,
-        expected: &str,
-        refusal: Option<&str>,
-    ) {
-        let mut app = test_app();
-        app.state.goal.set(OTHER_GOAL).unwrap();
-        app.engage_autopilot(autopilot_owns_goal);
-
-        let actions = app.start_automation_run(goal_claim(replace));
-
-        assert_eq!(goal_condition(&app).as_deref(), Some(expected));
-        let flashed = app
-            .status_bar
-            .flash_text()
-            .filter(|flash| flash.contains(COURIER))
-            .and_then(|flash| {
-                [GOAL_ACTIVE, GOAL_OWNED_BY_AUTOPILOT]
-                    .into_iter()
-                    .find(|refusal| flash.ends_with(refusal))
-            });
-        assert_eq!(flashed, refusal);
-        assert!(
-            matches!(&actions[..], [Action::SendMessage(_)]),
-            "{TURN_STARTS}"
+        assert_eq!(
+            app.status_bar.flash_text(),
+            Some(format!("{AUTOMATION_NOTICE_PREFIX} {COURIER}: {NOTICE}").as_str())
         );
     }
 
@@ -30343,6 +34351,109 @@ pub(crate) mod automation_runtime {
         linked.stop();
     }
 
+    fn arm_courier() -> AutomationRequest {
+        AutomationRequest::Arm {
+            name: COURIER.into(),
+            args: None,
+            origin: ArmOrigin::Manual,
+        }
+    }
+
+    /// Arms the courier in a session with no record yet and hands the app the save the runtime
+    /// asks for, with the writer held so the save is still on its way.
+    fn save_pending(
+        app: &mut App,
+        linked: &LinkedAutomations,
+    ) -> (WriterPause, flume::Receiver<AutomationEvent>) {
+        let events = linked.work.subscribe();
+        let pause = app.storage_writer.pause();
+        smol::block_on(linked.handle.request(arm_courier())).unwrap();
+        while !matches!(
+            events.recv_timeout(EVENT_WAIT).expect(SAVE_ASKED),
+            AutomationEvent::SaveSession
+        ) {}
+        let _ = app.handle_automation_event(AutomationEvent::SaveSession);
+        (pause, events)
+    }
+
+    /// Lets the held writer go, and lands the save once it is on disk.
+    fn land_save(app: &mut App, pause: WriterPause) {
+        drop(pause);
+        app.storage_writer.flushed().recv().unwrap().unwrap();
+        let _ = app.poll_automations();
+    }
+
+    /// A `Saved` the runtime heard before the record was on disk would leave the arming waiting
+    /// and asking for a save again.
+    #[test]
+    fn an_arming_waits_until_the_save_it_asked_for_is_on_disk() {
+        let mut app = test_app();
+        let linked = LinkedAutomations::unsaved(&mut app);
+        let (pause, events) = save_pending(&mut app, &linked);
+
+        let _ = app.poll_automations();
+        let held = linked
+            .state()
+            .find(COURIER)
+            .and_then(|courier| courier.armed);
+        land_save(&mut app, pause);
+        let asked_again = loop {
+            match events.recv_timeout(EVENT_WAIT).expect(SAVED_FIRST) {
+                AutomationEvent::SaveSession => break true,
+                AutomationEvent::Automation(courier)
+                    if courier.name == COURIER && courier.armed.is_some() =>
+                {
+                    break false;
+                }
+                _ => {}
+            }
+        };
+
+        assert_eq!((held, asked_again), (None, false), "{SAVED_FIRST}");
+        linked.stop();
+    }
+
+    /// The tab moved to another session, whose arming waits on a save of its own, before the
+    /// first session's save landed.
+    #[test]
+    fn a_save_that_lands_after_a_session_switch_never_reaches_the_new_runtime() {
+        let mut app = test_app();
+        let left = LinkedAutomations::unsaved(&mut app);
+        let (pause, _) = save_pending(&mut app, &left);
+        app.state.session_mut().id = CaudraId::generate();
+        let joined = LinkedAutomations::unsaved(&mut app);
+        smol::block_on(joined.handle.request(arm_courier())).unwrap();
+        left.stop();
+
+        land_save(&mut app, pause);
+
+        let courier = joined.state().find(COURIER).cloned();
+        assert!(
+            courier.is_some_and(|courier| courier.armed.is_none()),
+            "{SAVED_ELSEWHERE}"
+        );
+        joined.stop();
+    }
+
+    #[test]
+    fn an_exit_while_a_save_is_pending_writes_no_arming_after_shutdown() {
+        let mut app = test_app();
+        let linked = LinkedAutomations::unsaved(&mut app);
+        let (pause, _) = save_pending(&mut app, &linked);
+        linked.stop();
+
+        land_save(&mut app, pause);
+
+        let store = AutomationStore::spawn(app.storage.clone(), app.state.session.id).unwrap();
+        let binding = smol::block_on(store.load_binding(COURIER.into())).unwrap();
+        let firings = smol::block_on(store.load_firings(Some(COURIER.into()), FIRING_LIMIT));
+        smol::block_on(store.shutdown());
+        assert!(
+            binding.is_none() && firings.unwrap().is_empty(),
+            "{NOTHING_AFTER_EXIT}"
+        );
+    }
+
     #[test]
     fn an_answer_for_a_session_the_tab_has_left_is_dropped() {
         let mut app = test_app();
@@ -30416,6 +34527,28 @@ pub(crate) mod automation_runtime {
     }
 
     #[test]
+    fn an_inspector_opened_during_the_boot_lists_the_scripts_once_booted() {
+        let mut app = test_app();
+        let hold = BootHold::of(app.state.session.id);
+        let linked = LinkedAutomations::new(&mut app, courier_fixture(), &[]);
+        assert!(hold.entered(EVENT_WAIT), "{BOOT_HELD}");
+
+        automations_command(&mut app, "");
+        let booting = rendered_wide(&mut app, INSPECTOR_WIDTH);
+        drop(hold);
+        smol::block_on(linked.handle.booted());
+        let _ = app.poll_automations();
+        let booted = rendered_wide(&mut app, INSPECTOR_WIDTH);
+
+        assert!(
+            booting.contains(LOADING) && !booting.contains(EMPTY_CATALOG),
+            "{BOOTING_SHOWN}"
+        );
+        assert!(booted.contains(COURIER), "{BOOTED_LISTED}");
+        linked.stop();
+    }
+
+    #[test]
     fn the_chip_counts_what_is_armed_and_a_click_on_it_opens_the_inspector() {
         let mut app = test_app();
         let linked = LinkedAutomations::courier(&mut app);
@@ -30458,48 +34591,6 @@ pub(crate) mod automation_runtime {
         );
         linked.stop();
     }
-
-    #[test]
-    fn a_delivery_claims_its_item_once_its_turn_is_admitted() {
-        let mut app = test_app();
-        let linked = LinkedAutomations::courier(&mut app);
-
-        let actions = app.deliver_automation_item();
-
-        assert!(
-            matches!(actions.as_deref(), Some([Action::SendMessage(_)])),
-            "{TURN_STARTS}"
-        );
-        assert!(linked.state().outbox.is_empty());
-        linked.stop();
-    }
-
-    #[test]
-    fn a_turn_that_is_not_admitted_claims_nothing() {
-        let mut app = test_app();
-        let linked = LinkedAutomations::courier(&mut app);
-        app.cancelling_run = Some(RUN_ID);
-
-        assert!(app.deliver_automation_item().is_none());
-
-        assert_eq!(app.status_bar.flash_text(), Some(REVERT_BUSY_MSG));
-        assert_eq!(linked.state().outbox.len(), 1, "{NOTHING_CLAIMED}");
-        linked.stop();
-    }
-
-    #[test]
-    fn a_stopped_runtime_keeps_its_items_without_a_flash() {
-        let mut app = test_app();
-        LinkedAutomations::courier(&mut app).stop();
-
-        assert!(app.deliver_automation_item().is_none());
-
-        assert_eq!(
-            app.status_bar.flash_text(),
-            None,
-            "{STOPPING_IS_NO_FAILURE}"
-        );
-    }
 }
 
 /// The App's side of autopilot.
@@ -30508,24 +34599,26 @@ mod autopilot {
     use std::slice;
     use std::sync::Arc;
 
+    use arc_swap::ArcSwapOption;
+
     use caudra_agent::autopilot::{
         ActionName, AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome,
         EngagementSpend, StoodDown,
     };
+    use caudra_agent::headless::ClientImplement;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
+    use caudra_agent::session::control::RunController;
     use caudra_agent::types::{Answerer, AutopilotEvent};
-    use caudra_agent::{AgentEvent, AgentMode, DoneReason, GoalVerdict};
-    use caudra_automation::event::{AutopilotView, InputKind, SessionStatus};
+    use caudra_agent::{AgentEvent, DoneReason, GoalVerdict};
+    use caudra_automation::event::{AutopilotView, InputKind, SessionStatus, StartedBy};
     use caudra_automation::snapshot::PauseSource;
     use caudra_config::{AutopilotConfig, ToolKey};
-    use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Billing, Message, TokenUsage};
+    use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message, TokenUsage};
     use caudra_storage::autopilot::{
-        AutopilotBudget, AutopilotEnd, AutopilotStopper, StoredAutopilotDecision,
-        StoredAutopilotEngagement,
+        AutopilotEnd, AutopilotStopper, StoredAutopilotDecision, StoredAutopilotEngagement,
     };
     use caudra_storage::goal_log::GoalEvaluationOutcome;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::usage_ledger::LedgerPurpose;
     use crossterm::event::{KeyCode, KeyEvent};
     use test_case::test_case;
 
@@ -30535,10 +34628,10 @@ mod autopilot {
     };
     use super::goal_log::{EVALUATION as GOAL_EVALUATION, check as goal_check};
     use super::{
-        App, BlockKind, Msg, Notification, PaneState, PaneStatus, PlanState, Status, agent_msg,
-        btw_ready_app, build_app, cancel_app, click_status, done_event, drain_writer, key,
-        open_question, plan_app, queued_msg, rendered, rendered_wide, sent_input, subagent_msg,
-        tempdir_app, test_app, test_model, test_writer,
+        App, BlockKind, HANDOFF_PLAN_CONTENT, Msg, Notification, PaneState, PaneStatus, PlanState,
+        Status, agent_msg, btw_ready_app, btw_ready_like, build_app, cancel_app, click_status,
+        done_event, drain_writer, key, open_question, plan_app, queued_msg, rendered,
+        rendered_wide, tempdir_app, test_app, test_model, test_writer,
     };
     use crate::AppSession;
     use crate::app::Mode;
@@ -30555,8 +34648,8 @@ mod autopilot {
     use crate::components::goal_panel::not_met_row;
     use crate::components::keybindings::key as kb;
     use crate::components::status_bar::StatusBarHitTarget;
-    use crate::components::{Action, DisplayMessage, DisplayRole, Overlay};
-    use crate::storage_writer::AutopilotWrite;
+    use crate::components::{DisplayMessage, DisplayRole, Overlay};
+    use caudra_agent::session::persist::AutopilotWrite;
 
     const AUTOPILOT: &str = "/autopilot";
     const AUTOPILOT_LOG: &str = "/autopilot log";
@@ -30571,19 +34664,12 @@ mod autopilot {
     const GOAL: &str = "the tests pass";
     const HAND_SET_GOAL: &str = "/goal the build is green";
     const GOAL_CLEAR: &str = "/goal clear";
-    const SUBAGENT_TASK: &str = "task-1";
-    const SUBAGENT_NAME: &str = "research";
-    const PROVIDER: &str = "anthropic";
-    const MODEL: &str = "claude-haiku-4-5";
-    const SPEND: f64 = 0.25;
-    const COST_LIMIT: f64 = 0.1;
     const SEQ: u32 = 0;
     const AUTOPILOT_ENGAGEMENT: u32 = 1;
     /// The run `agent_msg` sends under.
     const RUN_ID: u64 = 1;
     const DECISION_SUBJECT: &str = "bash";
     const DECISION_REASON: &str = "the tests need running";
-    const NOTHING_SPENT: f64 = 0.0;
     const SHARED_HANDLE: &str = "the agents must read the session's own handle";
     const STOP_IS_KEPT: &str = "only the user's stops end autopilot";
     const PANEL_OPENS: &str = "an engaged session's bare /autopilot opens the panel";
@@ -30611,6 +34697,8 @@ mod autopilot {
     const NOT_HUMAN_INPUT: &str =
         "what autopilot does in the user's place must leave the automation pause latch alone";
     const TURN_STARTED: &str = "autopilot's turn must start";
+    const IMPLEMENT_UNDECIDED: &str =
+        "the app must hand the session what it made of the plan the run chose, once the run ends";
     const NOTHING_DONE: &str = "0 continuations";
     const SPENT_CONTINUATIONS: u32 = 12;
     const SPENT_COST: f64 = 0.42;
@@ -30692,18 +34780,6 @@ mod autopilot {
         }
     }
 
-    fn model_usage(cost: f64, purpose: LedgerPurpose) -> AgentEvent {
-        AgentEvent::ModelUsage {
-            usage: TokenUsage::default(),
-            cost: Some(cost),
-            billing: Billing::Api,
-            provider: PROVIDER.into(),
-            model: MODEL.into(),
-            purpose,
-            account: None,
-        }
-    }
-
     fn cancelled_run(app: &mut App) {
         start_a_run(app);
         app.update(agent_msg(AgentEvent::Done {
@@ -30713,11 +34789,27 @@ mod autopilot {
         }));
     }
 
-    fn implements(actions: &[Action]) -> bool {
-        actions.iter().any(|action| {
-            matches!(action, Action::SendMessage(input)
-                if input.preamble.iter().any(|message| message.autopilot_event.is_some()))
-        })
+    fn has_plan_row(app: &mut App, content: &str) -> bool {
+        let chat = &mut app.chats[0];
+        chat.flush();
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .any(|message| message.role == DisplayRole::Assistant && message.text == content)
+    }
+
+    /// `app` hands the session what it makes of a plan autopilot chose to implement.
+    fn handing_implement(app: &mut App) -> Arc<ArcSwapOption<ClientImplement>> {
+        let handoff = Arc::<ArcSwapOption<ClientImplement>>::default();
+        app.implement_handoff = Some(Arc::clone(&handoff));
+        handoff
+    }
+
+    /// The opening `app` handed the session for run `chosen_by`, `None` when it left the plan
+    /// to the user.
+    fn handed_opening(handoff: &ArcSwapOption<ClientImplement>, chosen_by: u64) -> Option<Message> {
+        let decided = handoff.load_full().expect(IMPLEMENT_UNDECIDED);
+        assert_eq!(decided.chosen_by, chosen_by, "{IMPLEMENT_UNDECIDED}");
+        decided.opening.clone()
     }
 
     #[test]
@@ -30871,48 +34963,6 @@ mod autopilot {
         assert_eq!(last_end(&app), expected);
     }
 
-    #[test_case(true, LedgerPurpose::Chat, SPEND ; "a_subagent")]
-    #[test_case(true, LedgerPurpose::Autopilot, NOTHING_SPENT ; "the_delegate")]
-    #[test_case(false, LedgerPurpose::Chat, NOTHING_SPENT ; "the_main_agent")]
-    fn autopilot_counts_spend_outside_the_main_agent_and_its_delegate(
-        subagent: bool,
-        purpose: LedgerPurpose,
-        counted: f64,
-    ) {
-        let mut app = engaged_app();
-        let event = model_usage(SPEND, purpose);
-
-        app.update(if subagent {
-            subagent_msg(event, SUBAGENT_TASK, Some(SUBAGENT_NAME))
-        } else {
-            agent_msg(event)
-        });
-
-        assert_eq!(app.state.autopilot.stored().unwrap().cost_usd, counted);
-    }
-
-    #[test]
-    fn subagent_spend_past_the_cost_limit_ends_autopilot() {
-        let mut app = engaged_app();
-        app.state.autopilot.set_limits(AutopilotConfig {
-            max_cost: Some(COST_LIMIT),
-            ..AutopilotConfig::default()
-        });
-
-        app.update(subagent_msg(
-            model_usage(SPEND, LedgerPurpose::Chat),
-            SUBAGENT_TASK,
-            Some(SUBAGENT_NAME),
-        ));
-
-        assert_eq!(
-            last_end(&app),
-            Some(AutopilotEnd::Budget {
-                kind: AutopilotBudget::Cost
-            })
-        );
-    }
-
     /// The decision's row lands after the session's, and a reload restores
     /// both.
     #[test]
@@ -30951,9 +35001,6 @@ mod autopilot {
         assert_eq!(decision_rows(&restored, SEQ), [row]);
         assert!(restored.state.autopilot.owns_goal());
         assert_eq!(restored.state.autopilot.recent_decisions(), vec![decision]);
-        assert!(!restored.start_goal_checkin().is_empty());
-        assert_eq!(restored.state.autopilot.stored().unwrap().continuations, 1);
-        assert!(!restored.goal_checkin_due());
     }
 
     fn engage_and_stop(app: &mut App) {
@@ -31017,34 +35064,40 @@ mod autopilot {
         command(app, AUTOPILOT_OFF);
     }
 
-    /// The implement turn is autopilot's, so its text is an observation and
-    /// the turn counts as one of its continuations.
+    /// The implement turn is autopilot's, so its text is an observation. The app hands it to
+    /// the session once the run that chose it is done, and leaves plan mode as it starts.
     #[test]
-    fn autopilot_implements_the_plan_it_chose_once_the_run_ends() {
+    fn autopilot_hands_the_plan_it_chose_to_the_session_once_the_run_ends() {
         let mut app = plan_app();
         enable(&mut app);
         app.engage_autopilot(false);
+        let handoff = handing_implement(&mut app);
+        let chosen_by = app.run_id;
 
         app.update(agent_msg(AgentEvent::Autopilot(
             AutopilotEvent::ImplementPlan { seq: SEQ },
         )));
         let actions = app.update(done_event());
+        let opening = handed_opening(&handoff, chosen_by).expect(IMPLEMENT_UNDECIDED);
+        let planning_until_it_starts = app.state.mode;
+        app.begin_session_run(chosen_by + 1, StartedBy::Autopilot);
 
-        let input = sent_input(&actions);
-        assert!(input.message.is_empty());
-        assert_eq!(input.mode, AgentMode::Build);
+        assert!(actions.is_empty(), "{IMPLEMENT_UNDECIDED}");
         assert_eq!(
-            input
-                .preamble
-                .last()
-                .and_then(|message| message.autopilot_event.clone()),
+            opening.autopilot_event,
             Some(AutopilotOrigin {
                 seq: SEQ,
                 kind: AutopilotMessageKind::Implement,
             })
         );
+        assert!(
+            opening
+                .user_text()
+                .is_some_and(|text| text.contains(HANDOFF_PLAN_CONTENT))
+        );
+        assert_eq!(planning_until_it_starts, Mode::Plan);
         assert_eq!(app.state.mode, Mode::Build);
-        assert_eq!(app.state.autopilot.stored().unwrap().continuations, 1);
+        assert!(has_plan_row(&mut app, HANDOFF_PLAN_CONTENT));
     }
 
     /// A stop, or input the user queued while the run went on, leaves the
@@ -31055,14 +35108,16 @@ mod autopilot {
         let mut app = plan_app();
         enable(&mut app);
         app.engage_autopilot(false);
+        let handoff = handing_implement(&mut app);
+        let chosen_by = app.run_id;
         app.update(agent_msg(AgentEvent::Autopilot(
             AutopilotEvent::ImplementPlan { seq: SEQ },
         )));
 
         before_the_end(&mut app);
-        let actions = app.update(done_event());
+        app.update(done_event());
 
-        assert!(!implements(&actions));
+        assert!(handed_opening(&handoff, chosen_by).is_none());
         assert!(app.state.plan.is_ready());
         assert_eq!(
             app.status_bar.flash_text() == Some(PLAN_LEFT_TO_YOU),
@@ -31157,8 +35212,8 @@ mod autopilot {
     #[test]
     fn a_retry_drops_the_streamed_text_and_waits_in_the_retry_chip() {
         let mut app = running_app();
-        let (cmd_tx, cmd_rx) = flume::unbounded();
-        app.cmd_tx = Some(cmd_tx);
+        let (control, cmd_rx) = RunController::channel();
+        app.run_control = Some(Arc::new(control));
         app.update(agent_msg(AgentEvent::TextDelta {
             text: PARTIAL_TEXT.into(),
         }));
@@ -31511,9 +35566,7 @@ mod autopilot {
     #[test_case(kb::ASK_BTW.to_key_event(), true ; "f2")]
     fn the_first_key_takes_the_question_form_from_autopilot(pressed: KeyEvent, asks_btw: bool) {
         let mut app = running_app();
-        let ready = btw_ready_app();
-        app.btw_prompt = ready.btw_prompt;
-        app.task_host = ready.task_host;
+        btw_ready_like(&mut app, btw_ready_app());
         deciding_question(&mut app);
         let _ = rendered(&mut app);
 
@@ -31988,22 +36041,20 @@ mod autopilot {
     }
 
     fn autopilot_implements_the_plan(app: &mut App) {
+        let handoff = handing_implement(app);
+        let chosen_by = app.run_id;
         autopilot_event(app, AutopilotEvent::ImplementPlan { seq: SEQ });
-        let actions = app.update(done_event());
-        assert!(implements(&actions), "{TURN_STARTED}");
-    }
-
-    fn autopilot_checks_in_on_resume(app: &mut App) {
         app.update(done_event());
-        app.state.goal.set(GOAL).unwrap();
-        app.autopilot_checkin_due = true;
-        assert!(!app.start_goal_checkin().is_empty(), "{TURN_STARTED}");
+        assert!(
+            handed_opening(&handoff, chosen_by).is_some(),
+            "{TURN_STARTED}"
+        );
+        app.begin_session_run(chosen_by + 1, StartedBy::Autopilot);
     }
 
     #[test_case(the_delegate_answers_a_permission ; "a_permission_answer")]
     #[test_case(the_delegate_answers_a_question ; "a_question_answer")]
     #[test_case(autopilot_implements_the_plan ; "the_implement_turn")]
-    #[test_case(autopilot_checks_in_on_resume ; "the_resume_check_in")]
     fn what_autopilot_does_for_the_user_is_no_human_input(act: fn(&mut App)) {
         let mut app = plan_app();
         enable(&mut app);
@@ -32575,7 +36626,6 @@ mod theme_colours {
         open_system_prompt_modal, open_tools_modal, open_usage_modal, press_chord, queued_msg,
         test_app,
     };
-    use crate::components::accounts_modal;
     use crate::components::docs_link::BADGE;
     use crate::components::learn_inspector::LearnAction;
     use crate::components::messages::ASSISTANT_LABEL;
@@ -32583,6 +36633,7 @@ mod theme_colours {
     use crate::components::sandbox_manager::SandboxView;
     use crate::components::worktree_picker::{WorktreeOverview, WorktreeView};
     use crate::components::{Overlay, key};
+    use crate::components::{accounts_modal, link_modal};
     use crate::theme::{self, Theme};
 
     const WIDTH: u16 = 160;
@@ -32767,6 +36818,14 @@ mod theme_colours {
             name: "skills_modal",
             open: |app, _| open_skills_modal(app),
             shown: |app| app.skills_modal.is_open(),
+        },
+        Surface {
+            name: "link_modal",
+            open: |app, _| {
+                app.set_link_status(Some(link_modal::tests::status()));
+                app.open_link_modal();
+            },
+            shown: |app| app.link_modal.is_open(),
         },
         Surface {
             name: "storage_modal",
@@ -33271,6 +37330,7 @@ mod theme_colours {
 /// Questions the main agent asked without waiting, sharing the one docked
 /// form with the questions an agent waits on.
 mod deferred_questions {
+    use super::{PendingAnswer, pending_answer};
     use caudra_agent::AgentEvent;
     use caudra_agent::types::{
         AskedQuestion, QUESTION_DEFERRED_REPLY, QuestionDelivery, QuestionEvent, QuestionOption,
@@ -33329,12 +37389,11 @@ mod deferred_questions {
     }
 
     /// The main agent's run, with its answers on the returned channel.
-    fn streaming() -> (App, flume::Receiver<String>) {
+    fn streaming() -> (App, PendingAnswer) {
         let mut app = test_app();
         app.status = Status::Streaming;
         app.run_id = 1;
-        let (answer_tx, answers) = flume::unbounded();
-        app.answer_tx = Some(answer_tx);
+        let answers = pending_answer(&mut app);
         (app, answers)
     }
 
@@ -33344,11 +37403,10 @@ mod deferred_questions {
             .filter(|_| app.question_form.is_open())
     }
 
-    fn ask_blocking(app: &mut App, delivery: QuestionDelivery) {
-        app.update(agent_msg(AgentEvent::Question(Box::new(asked(
-            BLOCKING_CALL,
-            delivery,
-        )))));
+    fn ask_blocking(app: &mut App, answer: &PendingAnswer, delivery: QuestionDelivery) {
+        let mut event = asked(BLOCKING_CALL, delivery);
+        event.request_id = answer.request_id().to_owned();
+        app.update(agent_msg(AgentEvent::Question(Box::new(event))));
     }
 
     #[test]
@@ -33378,7 +37436,10 @@ mod deferred_questions {
 
         assert!(actions.is_empty(), "{RUN_LEFT_ALONE}");
         assert_eq!(app.status, Status::Streaming, "{RUN_LEFT_ALONE}");
-        assert!(answers.is_empty(), "nothing waits on a deferred form");
+        assert!(
+            answers.try_recv().is_err(),
+            "nothing waits on a deferred form"
+        );
         assert!(!app.question_form.is_open());
         assert_eq!(app.waiting_question_count(), 2);
         assert!(rendered(&mut app).contains(TWO_WAITING));
@@ -33440,7 +37501,7 @@ mod deferred_questions {
         let (mut app, answers) = streaming();
         defer(&mut app, FIRST);
 
-        ask_blocking(&mut app, QuestionDelivery::Blocking);
+        ask_blocking(&mut app, &answers, QuestionDelivery::Blocking);
         assert_eq!(app.question_form.call_id(), Some(BLOCKING_CALL));
         assert!(app.awaiting_input());
 
@@ -33452,11 +37513,11 @@ mod deferred_questions {
 
     #[test]
     fn a_blocking_ask_waits_behind_a_deferred_form_the_user_started() {
-        let (mut app, _answers) = streaming();
+        let (mut app, answers) = streaming();
         defer(&mut app, FIRST);
         app.update(Msg::Key(key(KeyCode::Down)));
 
-        ask_blocking(&mut app, QuestionDelivery::Blocking);
+        ask_blocking(&mut app, &answers, QuestionDelivery::Blocking);
 
         assert_eq!(docked(&app), Some(FIRST), "{HELD}");
         assert!(app.awaiting_input(), "the held ask still waits on the user");
@@ -33468,7 +37529,7 @@ mod deferred_questions {
     #[test]
     fn f4_on_an_ask_the_agent_waits_on_answers_later_and_keeps_the_form() {
         let (mut app, answers) = streaming();
-        ask_blocking(&mut app, QuestionDelivery::Deferrable);
+        ask_blocking(&mut app, &answers, QuestionDelivery::Deferrable);
 
         app.update(Msg::Key(kb::QUESTION_LATER.to_key_event()));
 
@@ -33487,7 +37548,7 @@ mod deferred_questions {
     #[test]
     fn the_note_stays_with_a_question_put_off_and_put_aside() {
         let (mut app, answers) = streaming();
-        ask_blocking(&mut app, QuestionDelivery::Deferrable);
+        ask_blocking(&mut app, &answers, QuestionDelivery::Deferrable);
         app.update(Msg::Key(kb::QUESTION_NOTE.to_key_event()));
         app.update(Msg::Paste(NOTE.into()));
         app.update(Msg::Key(key(KeyCode::Esc)));
@@ -33504,7 +37565,7 @@ mod deferred_questions {
 
         app.update(Msg::Key(key(KeyCode::Esc)));
         assert!(!app.question_form.is_open(), "Esc only puts it aside");
-        assert!(answers.is_empty(), "{RUN_LEFT_ALONE}");
+        assert!(answers.try_recv().is_err(), "{RUN_LEFT_ALONE}");
         assert!(app.reopen_question(Some(FIRST)));
         assert_eq!(app.question_form.note_text(), NOTE);
     }
@@ -33566,7 +37627,7 @@ mod deferred_questions {
 
         assert_eq!(app.status_bar.flash_text(), Some(QUESTION_CLOSED_MSG));
         assert!(
-            answers.is_empty(),
+            answers.try_recv().is_err(),
             "a deferred answer never goes to the run"
         );
         assert_eq!(docked(&app), Some(SECOND));

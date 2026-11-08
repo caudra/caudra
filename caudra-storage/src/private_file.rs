@@ -174,12 +174,19 @@ mod unix {
     use rustix::fs::{self, AtFlags, Mode, OFlags};
     use rustix::io::Errno;
     use rustix::process::geteuid;
+    #[cfg(test)]
+    use std::cell::{Cell, RefCell};
     use std::ffi::{OsStr, OsString};
     use std::fs::{File, Metadata};
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
+    use std::time::{Duration, Instant};
 
+    /// How long after a load starts an open may still try the name again when
+    /// it finds the file a writer replaced there. Past it, only a file replaced
+    /// at every open is left, and the load refuses it.
+    pub(super) const REPLACED_SETTLE: Duration = Duration::from_millis(100);
     const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
     const DIRECTORY_MODE: Mode = FILE_MODE.union(Mode::XUSR);
     const OTHER_ACCESS: u32 = 0o077;
@@ -193,6 +200,26 @@ mod unix {
     const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
+
+    #[cfg(test)]
+    thread_local! {
+        /// Runs between each open of a file and its check, where a writer
+        /// replacing the file lands when it races a read.
+        pub(super) static AFTER_OPEN: RefCell<Option<Box<dyn FnMut()>>> =
+            const { RefCell::new(None) };
+        /// How far this thread's clock runs ahead of the real one, as it would
+        /// for a reader that stalled that long.
+        pub(super) static STALLED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        /// How many times this thread read a file's directory to wait out a rename.
+        pub(super) static DIRECTORY_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn now() -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + STALLED.get();
+        now
+    }
 
     /// `path` is the validated parent directory, kept so a refusal can name the
     /// file it is about instead of leaving the caller to walk the tree by hand.
@@ -297,17 +324,47 @@ mod unix {
         }
 
         fn open_file(&self, name: &OsStr, flags: OFlags) -> Result<Option<File>, PrivateFileError> {
-            let file = match fs::openat(&self.file, name, flags | FILE_FLAGS, FILE_MODE) {
-                Ok(file) => File::from(file),
-                Err(Errno::NOENT) => return Ok(None),
-                Err(error) => return Err(syscall(error)),
-            };
-            validate_file(
-                &self.path.join(name),
-                &file.metadata()?,
-                self.public_read && name == self.name,
-            )?;
-            Ok(Some(file))
+            let settled_by = now() + REPLACED_SETTLE;
+            loop {
+                let opened_at = now();
+                let file = match fs::openat(&self.file, name, flags | FILE_FLAGS, FILE_MODE) {
+                    Ok(file) => File::from(file),
+                    Err(Errno::NOENT) => return Ok(None),
+                    Err(error) => return Err(syscall(error)),
+                };
+                #[cfg(test)]
+                AFTER_OPEN.with_borrow_mut(|replace| replace.as_mut().map(|replace| replace()));
+                let metadata = file.metadata()?;
+                if metadata.nlink() == 0 && opened_at < settled_by {
+                    self.await_rename()?;
+                    continue;
+                }
+                validate_file(
+                    &self.path.join(name),
+                    &metadata,
+                    self.public_read && name == self.name,
+                )?;
+                return Ok(Some(file));
+            }
+        }
+
+        /// Waits for the rename that left an open holding the replaced file to
+        /// finish. On Linux a rename holds its directory's inode lock until the
+        /// new file is under the name, and reading the directory takes that
+        /// lock shared, so the next open finds the new file. Overlay
+        /// filesystems serve the replaced file for as long as the rename runs,
+        /// which a busy machine can stretch past [`REPLACED_SETTLE`]. Elsewhere
+        /// the read is one directory entry, and the deadline still bounds the
+        /// wait.
+        fn await_rename(&self) -> Result<(), PrivateFileError> {
+            #[cfg(test)]
+            DIRECTORY_READS.set(DIRECTORY_READS.get() + 1);
+            fs::Dir::read_from(&self.file)
+                .map_err(syscall)?
+                .read()
+                .transpose()
+                .map_err(syscall)?;
+            Ok(())
         }
 
         pub(super) fn read(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, PrivateFileError> {
@@ -503,6 +560,91 @@ mod tests {
             file.compare_exchange(&second, None).unwrap(),
             FileRevision::Missing
         );
+    }
+
+    /// Publishes [`UPDATED`] over `path` as a writer's `replaced`th rename.
+    fn replace(path: &Path, replaced: usize) {
+        let next = path.with_extension(replaced.to_string());
+        fs::write(&next, UPDATED).unwrap();
+        fs::set_permissions(&next, Permissions::from_mode(OWNER_MODE)).unwrap();
+        fs::rename(&next, path).unwrap();
+    }
+
+    /// Has a writer publish [`UPDATED`] over `path` right after each of the
+    /// next `times` opens of a file, before the open checks it.
+    fn replace_after_open(path: &Path, times: usize) {
+        let path = path.to_path_buf();
+        let mut replaced = 0;
+        unix::AFTER_OPEN.set(Some(Box::new(move || {
+            if replaced == times {
+                return;
+            }
+            replaced += 1;
+            replace(&path, replaced);
+        })));
+    }
+
+    fn private_file_holding_original() -> (TempDir, PrivateFile) {
+        let temp = tempdir().unwrap();
+        let file = PrivateFile::new(temp.path().join(FILE_NAME), LIMIT).unwrap();
+        file.compare_exchange(&FileRevision::Missing, Some(ORIGINAL))
+            .unwrap();
+        (temp, file)
+    }
+
+    #[test]
+    fn a_load_racing_a_writer_that_replaced_the_file_reads_the_new_contents() {
+        let (_temp, file) = private_file_holding_original();
+        replace_after_open(file.path(), 1);
+
+        assert_eq!(file.load().unwrap().data.as_deref(), Some(UPDATED));
+    }
+
+    /// The writer replaces the file right after the first open, and the
+    /// reader stalls past the settle window before it checks what it opened.
+    #[test]
+    fn a_load_that_stalls_after_opening_a_replaced_file_reads_the_new_contents() {
+        let (_temp, file) = private_file_holding_original();
+        let path = file.path().to_path_buf();
+        let mut stalled = false;
+        unix::AFTER_OPEN.set(Some(Box::new(move || {
+            if !stalled {
+                stalled = true;
+                replace(&path, 1);
+                unix::STALLED.set(unix::REPLACED_SETTLE);
+            }
+        })));
+
+        assert_eq!(file.load().unwrap().data.as_deref(), Some(UPDATED));
+    }
+
+    /// A rename still in flight keeps the name on the replaced file until it
+    /// finishes, modelled as the file replaced at every open until the reader
+    /// reads its directory.
+    #[test]
+    fn a_load_waits_out_a_rename_that_keeps_serving_the_replaced_file() {
+        let (_temp, file) = private_file_holding_original();
+        let path = file.path().to_path_buf();
+        let mut replaced = 0;
+        let mut replaced_after_reads = None;
+        unix::AFTER_OPEN.set(Some(Box::new(move || {
+            let reads = unix::DIRECTORY_READS.get();
+            if replaced_after_reads.is_none_or(|before| before == reads) {
+                replaced += 1;
+                replace(&path, replaced);
+                replaced_after_reads = Some(reads);
+            }
+        })));
+
+        assert_eq!(file.load().unwrap().data.as_deref(), Some(UPDATED));
+    }
+
+    #[test]
+    fn a_load_whose_file_is_replaced_at_every_open_fails_rather_than_reading_nothing() {
+        let (_temp, file) = private_file_holding_original();
+        replace_after_open(file.path(), usize::MAX);
+
+        assert_eq!(file.load().err(), Some(PrivateFileError::NotRegular));
     }
 
     #[test]

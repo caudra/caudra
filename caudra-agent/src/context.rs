@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use arc_swap::ArcSwapOption;
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::calibration;
 use caudra_providers::provider::Provider;
@@ -54,6 +55,10 @@ pub struct RequestPrefix {
     pub opts: RequestOptions,
     pub cache_key: Option<CacheKey>,
 }
+
+/// Where a headless host keeps the main conversation's [`RequestPrefix`],
+/// empty until the session's first request in this process.
+pub type MainPrefix = Arc<ArcSwapOption<RequestPrefix>>;
 
 type Keyed<T> = Arc<RwLock<HashMap<ContextKey, T>>>;
 
@@ -112,6 +117,14 @@ impl ContextPublisher {
 
     pub fn publish(&self, snapshot: ContextSnapshot) {
         write(&self.store.snapshots).insert(self.key.clone(), Arc::new(snapshot));
+    }
+
+    /// Publishes `snapshot` only while nothing describes this key yet, so a
+    /// snapshot counted off the caller's thread never replaces a newer one.
+    pub fn publish_if_absent(&self, snapshot: ContextSnapshot) {
+        write(&self.store.snapshots)
+            .entry(self.key.clone())
+            .or_insert_with(|| Arc::new(snapshot));
     }
 
     pub fn publish_prefix(&self, prefix: RequestPrefix) {
@@ -292,6 +305,23 @@ pub struct ContextMemoryInventory {
 }
 
 impl ContextMemoryInventory {
+    /// The notes of the project memory `cwd` works in, as they stand on disk.
+    pub fn at(cwd: &Path) -> Self {
+        memory::inventory(cwd).map_or_else(Self::default, |found| Self {
+            directory: Some(found.directory),
+            files: found
+                .notes
+                .into_iter()
+                .map(|note| ContextMemoryFile {
+                    name: note.name,
+                    on_load_tokens: note.on_load_tokens,
+                })
+                .collect(),
+            unreadable_files: found.unreadable_files,
+            ..Self::default()
+        })
+    }
+
     pub fn on_load_tokens(&self) -> u32 {
         self.files
             .iter()
@@ -508,6 +538,29 @@ impl ContextInventory {
         builtins: Option<&BuiltinToolsInput<'_>>,
         mcp: Option<&McpSession>,
     ) -> Self {
+        Self {
+            memory: ContextMemoryInventory::at(cwd),
+            ..Self::configured(
+                registry,
+                profiles,
+                task_profiles,
+                active_profile,
+                builtins,
+                mcp,
+            )
+        }
+    }
+
+    /// [`Self::collect`] without the project's memory, the one part read
+    /// from disk.
+    pub fn configured(
+        registry: &ToolRegistry,
+        profiles: &PromptProfileCatalog,
+        task_profiles: &TaskProfileBindings,
+        active_profile: Option<&str>,
+        builtins: Option<&BuiltinToolsInput<'_>>,
+        mcp: Option<&McpSession>,
+    ) -> Self {
         let available = task_profiles
             .available()
             .map(|profile| profile.name().to_owned())
@@ -533,21 +586,6 @@ impl ContextInventory {
             task_unavailable_reason: disabled.get(profile.name()).cloned(),
         }));
 
-        let memory = memory::inventory(cwd).map_or_else(ContextMemoryInventory::default, |found| {
-            ContextMemoryInventory {
-                directory: Some(found.directory),
-                files: found
-                    .notes
-                    .into_iter()
-                    .map(|note| ContextMemoryFile {
-                        name: note.name,
-                        on_load_tokens: note.on_load_tokens,
-                    })
-                    .collect(),
-                unreadable_files: found.unreadable_files,
-                ..ContextMemoryInventory::default()
-            }
-        });
         let skills = skill::inventory(registry)
             .into_iter()
             .map(|entry| ContextSkill {
@@ -566,7 +604,7 @@ impl ContextInventory {
                 profiles: profile_entries,
                 request_tokens: 0,
             },
-            memory,
+            memory: ContextMemoryInventory::default(),
             skills: ContextSkillInventory {
                 skills,
                 ..ContextSkillInventory::default()
@@ -1430,7 +1468,7 @@ mod tests {
             definition(TASK_TOOL_NAME, "Profiles: builtin and review"),
             definition(MEMORY_TOOL_NAME, "Read memory on demand"),
             definition(SKILL_TOOL_NAME, "Skills: deploy"),
-            definition(CODE_TOOL_NAME, "Run Python that calls MCP servers")
+            definition(CODE_TOOL_NAME, "Run JavaScript that calls MCP servers")
         ]);
         let inventory = ContextInventory {
             memory: ContextMemoryInventory {

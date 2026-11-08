@@ -5,7 +5,7 @@ description: "Every built-in tool and its parameters."
 
 Caudra ships with 29 built-in tools in this reference. Availability depends on the selected workspace backend.
 
-First-party file, web, shell, index, Python, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation. Release builds pin an exact Workcell revision.
+First-party file, web, shell, index, code, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation. Release builds pin an exact Workcell revision.
 
 Remote Workcell selection replaces the first-party execution backend. Startup requires the complete compatible catalog and workspace capabilities, even when a tool is disabled for the model. A missing or incompatible remote tool never falls back to local execution. Direct Workcell connections are experimental and require `experimental.remote_workcell = true` and a server compatible with Caudra's pinned Workcell contracts. A matching version label alone does not establish compatibility. See [Remote Workspaces](/docs/remote-workspaces/).
 
@@ -42,6 +42,8 @@ Every tool the model can call is declared in the request upfront. These built-in
 
 | Tool | Module call |
 |------|-------------|
+| `browser` | `await browser.<action>(...)` |
+| `html_render` | `await render.html(html, { title })` |
 | `image_generate` | `await image.generate(prompt, out)` |
 | `execution_environment` | `await host.environment()` |
 | `workflow` | `await workflow.<action>(...)` |
@@ -214,20 +216,20 @@ Commands start from a cleared environment. [Shell host configuration](/docs/cli/
 
 ### `code` {#code}
 
-Run Python in an isolated interpreter: compute, reshape data, and reach what the session connects it to.
+Run JavaScript or TypeScript in an isolated runtime: compute, reshape data, and reach what the session connects it to.
 
-Offered in every session, with or without [MCP servers](/docs/mcp/#code-mode). [Code](/docs/code/) covers snippets, [history search](/docs/code/#search-past-conversations), and the decision helpers. Snippets run on this machine in the bundled Monty worker, even when the session uses a remote Workcell. Variables persist between runs of the same agent, in memory only.
+Offered in every session, with or without [MCP servers](/docs/mcp/#code-mode). [Code](/docs/code/) covers snippets, [history search](/docs/code/#search-past-conversations), and the decision helpers. Snippets are JavaScript or TypeScript and run on this machine in a WebAssembly runtime built into Caudra, even when the session uses a remote Workcell. Variables last for one run, and `store()` keeps JSON values for later runs in the same conversation.
 
-A snippet has no file system, network, environment variables, or subprocesses, and runs under time, memory, and recursion limits. Host clocks, unseeded randomness, and sleep are refused. A snippet that calls nothing outside the interpreter has nothing to ask about, so it runs without a prompt.
+A snippet has no file system, network, environment variables, timers, or subprocesses, and runs under time and memory limits. Caudra type-checks it first, and a snippet that fails the check never runs. A snippet that calls nothing outside the runtime has nothing to ask about, so it runs without a prompt.
 
-Release builds include the Monty worker. `WORKCELL_MCP_CODE_WORKER` can override it with an operator-supplied worker binary.
+Caudra records each call a snippet makes, and what `Date.now()` and `Math.random()` return. When Caudra stops during a run, the next load of its session resumes the run from that record instead of repeating the calls it finished, and the result arrives as a report.
 
 Enabled servers and their tools reach the model in a `# MCP servers` reminder, so a server connecting or changing its tools never changes the tool definitions. Each server call a snippet makes goes through [permissions](/docs/permissions/#mcp-tool-calls) on its own, and reading a resource asks first.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `code` | string | yes | Python to run, not JavaScript. Top-level `await` works |
-| `reset` | boolean | no | Drop the variables earlier runs kept before running |
+| `code` | string | yes | JavaScript or TypeScript to run as the body of an async function. `return` gives the result |
+| `reset` | boolean | no | Clear the values `store()` kept before running |
 | `timeoutSec` | integer | no | Wall-clock deadline in seconds for the whole run, waits and calls included: 1 to 3600, default 120 |
 
 ### `question` {#question}

@@ -2,6 +2,8 @@
 //! the side, so a reply larger than a pipe buffer cannot stall the child until
 //! the deadline passes.
 
+mod apart;
+
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -11,6 +13,10 @@ use thiserror::Error;
 use tracing::warn;
 use wait_timeout::ChildExt;
 
+pub use apart::{GroupHandle, MAX_IN_FLIGHT, OUTPUT_LIMIT, ProcessGroups, STDERR_TAIL, run_apart};
+#[cfg(any(test, feature = "test-support"))]
+pub use apart::{KillsIgnored, stderr_tail_of};
+
 #[derive(Debug, Error)]
 pub enum ProcessError {
     #[error("could not start: {0}")]
@@ -19,22 +25,49 @@ pub enum ProcessError {
     Timeout(Duration),
     #[error("waiting failed: {0}")]
     Wait(#[source] io::Error),
+    #[error("not started: its process groups were stopped")]
+    Stopped,
+    #[error("started, then stopped: it could not be put in a job of its own: {0}")]
+    Unconfined(#[source] io::Error),
+    #[error(
+        "not started: {} commands run apart are still starting, running or left behind",
+        MAX_IN_FLIGHT
+    )]
+    Busy,
 }
 
 pub struct Finished {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Whether [`run_apart`] dropped standard output past [`OUTPUT_LIMIT`].
+    pub stdout_truncated: bool,
+    /// The same for standard error.
+    pub stderr_truncated: bool,
+    /// The last [`STDERR_TAIL`] bytes standard error wrote, past
+    /// [`OUTPUT_LIMIT`] too, where a command says why it failed.
+    pub stderr_tail: Vec<u8>,
+    /// Whether [`run_apart`] stopped reading output that a process the
+    /// command left running still held open once the command had exited:
+    /// what the command wrote itself was read whole, but not what that
+    /// process wrote later.
+    pub output_held_open: bool,
 }
 
 /// Runs `command` with stdin closed, stopping it at `timeout`.
 pub fn run(command: &mut Command, timeout: Duration) -> Result<Finished, ProcessError> {
-    let mut child = command
+    let child = piped(command).spawn().map_err(ProcessError::Spawn)?;
+    finish(child, timeout)
+}
+
+fn piped(command: &mut Command) -> &mut Command {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(ProcessError::Spawn)?;
+}
+
+fn finish(mut child: Child, timeout: Duration) -> Result<Finished, ProcessError> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (status, stdout, stderr) = thread::scope(|scope| {
@@ -50,7 +83,11 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Finished, Process
     Ok(Finished {
         status: status?,
         stdout,
+        stderr_tail: stderr[stderr.len().saturating_sub(STDERR_TAIL)..].to_vec(),
         stderr,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        output_held_open: false,
     })
 }
 

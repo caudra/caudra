@@ -303,7 +303,7 @@ fn reranked(
     };
     let note = (judgement.kept.is_empty() && !judgement.omitted.is_empty()).then(|| {
         format!(
-            "All {} were judged unrelated to the query. Rephrase it, or pass rerank=False for keyword order.",
+            "All {} were judged unrelated to the query. Rephrase it, or pass `{{ rerank: false }}` for keyword order.",
             counted(pool.len(), KEYWORD_MATCH_ONE, KEYWORD_MATCH_MANY)
         )
     });
@@ -563,7 +563,7 @@ mod tests {
 
         assert!(results.hits.is_empty());
         assert_eq!(results.judged_unrelated(), 3);
-        assert!(results.note.unwrap().contains("rerank=False"));
+        assert!(results.note.unwrap().contains("{ rerank: false }"));
     }
 
     #[test]

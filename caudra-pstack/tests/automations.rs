@@ -3,11 +3,10 @@
 
 use caudra_automation::{
     args::resolve,
-    engine::{FiringEnd, FiringLimits},
+    engine::{FiringEnd, Program},
     event::{Event, EventDetail, SessionStatus, SessionView, WorkView},
-    host::{HttpResponse, request_hash},
-    meta::{AutomationMeta, parse_meta},
-    replay::{Answer, DryRun, JournalEntry, JournalResult, dry_run},
+    host::{ActionKind, HttpResponse},
+    replay::{Answer, DryRun, JournalEntry, dry_run, journal_digest_of},
     untrusted::{UNTRUSTED_TAG, Untrusted},
     validate::validate,
 };
@@ -17,14 +16,15 @@ use test_case::test_case;
 const BENNY_TRIAGE: &str = "benny-triage";
 const BENNY_REPRODUCE: &str = "benny-reproduce";
 const PSTACK_WATCH_PR: &str = "pstack-watch-pr";
-const TRIAGE_SOURCE: &str = include_str!("../automations/benny-triage.rhai");
-const REPRODUCE_SOURCE: &str = include_str!("../automations/benny-reproduce.rhai");
-const WATCH_PR_SOURCE: &str = include_str!("../automations/pstack-watch-pr.rhai");
+const TRIAGE_SOURCE: &str = include_str!("../automations/benny-triage.ts");
+const REPRODUCE_SOURCE: &str = include_str!("../automations/benny-reproduce.ts");
+const WATCH_PR_SOURCE: &str = include_str!("../automations/pstack-watch-pr.ts");
 
 const AT: i64 = 1_790_000_000;
 const AT_TEXT: &str = "1790000000";
 const LOOKBACK_OLDEST: &str = "1789913600";
 const MS_PER_SECOND: i64 = 1000;
+const SEED: u64 = 7;
 const FIRE_ID: &str = "fire-1";
 const SESSION_ID: &str = "session-1";
 const TITLE: &str = "Benny";
@@ -108,7 +108,7 @@ const OTHER_PULL_URL: &str = "https://api.github.com/repos/acme/app/pulls/43";
 const OTHER_REVIEWS_URL: &str = "https://api.github.com/repos/acme/app/pulls/43/reviews";
 const OTHER_RECORDED_FIRST: &str = "recorded the first state of acme/app#43";
 
-const MUST_PARSE: &str = "the script's header parses";
+const MUST_CHECK: &str = "the script type-checks";
 const MUST_RESOLVE: &str = "the args resolve";
 const UNJOURNALED: &str = "an http request the journal does not hold";
 
@@ -116,8 +116,7 @@ type Fired = (FiringEnd, Vec<Value>);
 
 /// One script armed in one session, firing on schedule events replayed from a journal.
 struct Armed {
-    source: &'static str,
-    meta: AutomationMeta,
+    program: Program,
     args: Map<String, Value>,
     /// The committed state, as tagged JSON.
     state: Value,
@@ -125,11 +124,10 @@ struct Armed {
 
 impl Armed {
     fn new(source: &'static str, args: Value) -> Self {
-        let meta = parse_meta(source).expect(MUST_PARSE);
-        let args = resolve(&meta.args, &args).expect(MUST_RESOLVE);
+        let program = smol::block_on(Program::check(source)).expect(MUST_CHECK);
+        let args = resolve(&program.meta().args, &args).expect(MUST_RESOLVE);
         Self {
-            source,
-            meta,
+            program,
             args,
             state: json!({}),
         }
@@ -138,7 +136,7 @@ impl Armed {
     /// Arms the script again with other args. The binding's state carries over, as it does in a
     /// session.
     fn rearm(&mut self, args: Value) {
-        self.args = resolve(&self.meta.args, &args).expect(MUST_RESOLVE);
+        self.args = resolve(&self.program.meta().args, &args).expect(MUST_RESOLVE);
     }
 
     /// Replays a schedule firing whose `http` requests the journal answers, keeps the state it
@@ -147,17 +145,16 @@ impl Armed {
         let journal = journal
             .iter()
             .map(|(request, response)| JournalEntry {
-                request_hash: request_hash(request),
-                result: JournalResult::Response(response.clone()),
+                request: journal_digest_of(ActionKind::Http, request),
+                result: Ok(response.clone()),
             })
             .collect::<Vec<_>>();
         let report = dry_run(DryRun {
-            source: self.source,
-            meta: &self.meta,
+            program: &self.program,
             event: &scheduled(),
             state: &self.state,
             args: &self.args,
-            limits: &FiringLimits::default(),
+            seed: SEED,
             now_ms: AT * MS_PER_SECOND,
             journal: &journal,
             admission: Ok(()),
@@ -388,8 +385,8 @@ fn poll_requests_at(pull_url: &str, reviews_url: &str) -> Vec<Value> {
 #[test_case(BENNY_REPRODUCE, REPRODUCE_SOURCE; "benny_reproduce")]
 #[test_case(PSTACK_WATCH_PR, WATCH_PR_SOURCE; "pstack_watch_pr")]
 fn every_script_validates_under_its_own_name(name: &str, source: &str) {
-    let report =
-        validate(source, AT * MS_PER_SECOND).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let report = smol::block_on(validate(source, AT * MS_PER_SECOND))
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
     assert_eq!(report.meta.name, name);
 }
 

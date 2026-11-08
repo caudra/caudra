@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::{AgentInput, CancelTrigger, ExtractedCommand, InterruptSource};
 
 static NEXT_QUEUE_ITEM_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_QUEUE_REVISION: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QueueItemId(u64);
 
 impl QueueItemId {
@@ -24,6 +25,12 @@ impl Default for QueueItemId {
     }
 }
 
+impl fmt::Display for QueueItemId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 struct Item<T> {
     id: QueueItemId,
     value: T,
@@ -33,6 +40,31 @@ struct Item<T> {
 struct State<T> {
     items: VecDeque<Item<T>>,
     delivery: QueueDelivery,
+    revision: QueueRevision,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueueRevision(Arc<AtomicU64>);
+
+impl Default for QueueRevision {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU64::new(
+            NEXT_QUEUE_REVISION.fetch_add(1, Ordering::Relaxed),
+        )))
+    }
+}
+
+impl QueueRevision {
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn advance(&self) {
+        self.0.fetch_max(
+            NEXT_QUEUE_REVISION.fetch_add(1, Ordering::Relaxed),
+            Ordering::AcqRel,
+        );
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +115,7 @@ pub fn editable_queue<T>() -> (EditableQueue<T>, EditableQueueReceiver<T>) {
     let state = Arc::new(Mutex::new(State {
         items: VecDeque::new(),
         delivery: QueueDelivery::Separate,
+        revision: QueueRevision::default(),
     }));
     (
         EditableQueue {
@@ -95,6 +128,12 @@ pub fn editable_queue<T>() -> (EditableQueue<T>, EditableQueueReceiver<T>) {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn update_unlisted<T>(state: &Mutex<State<T>>, mut update: impl FnMut(&mut T)) {
+    for item in &mut lock(state).items {
+        update(&mut item.value);
+    }
 }
 
 fn compatible_neighbor<T, K: Eq>(
@@ -113,13 +152,20 @@ fn compatible_neighbor<T, K: Eq>(
 }
 
 impl<T> EditableQueue<T> {
+    pub fn revision(&self) -> QueueRevision {
+        lock(&self.state).revision.clone()
+    }
+
     pub fn push(&self, value: T) -> QueueItemId {
         let id = QueueItemId::new();
-        lock(&self.state).items.push_back(Item {
+        let mut state = lock(&self.state);
+        state.items.push_back(Item {
             id,
             value,
             editing: false,
         });
+        state.revision.advance();
+        drop(state);
         self.notify();
         id
     }
@@ -134,6 +180,9 @@ impl<T> EditableQueue<T> {
 
     pub fn clear(&self) {
         let mut state = lock(&self.state);
+        if !state.items.is_empty() || state.delivery != QueueDelivery::Separate {
+            state.revision.advance();
+        }
         state.items.clear();
         state.delivery = QueueDelivery::Separate;
         drop(state);
@@ -152,6 +201,7 @@ impl<T> EditableQueue<T> {
         let mut state = lock(&self.state);
         let index = state.items.iter().position(|item| item.id == id)?;
         let value = state.items.remove(index).map(|item| item.value);
+        state.revision.advance();
         if !state.items.iter().any(|item| keeps_delivery(&item.value)) {
             state.delivery = QueueDelivery::Separate;
         }
@@ -173,9 +223,42 @@ impl<T> EditableQueue<T> {
             return false;
         };
         update(&mut item.value);
+        state.revision.advance();
         if !state.items.iter().any(|item| keeps_delivery(&item.value)) {
             state.delivery = QueueDelivery::Separate;
         }
+        drop(state);
+        self.notify();
+        true
+    }
+
+    /// Changes every item, those being edited too, in a way no listing
+    /// shows, so the revision stays.
+    pub fn update_unlisted(&self, update: impl FnMut(&mut T)) {
+        update_unlisted(&self.state, update);
+    }
+
+    pub fn update(&self, id: QueueItemId, update: impl FnOnce(&mut T)) -> bool {
+        self.update_with_delivery_guard(id, update, |_| true)
+    }
+
+    /// Moves the item to `index`, or to the back past the end. `false` when
+    /// it is gone or being edited.
+    pub fn move_to(&self, id: QueueItemId, index: usize) -> bool {
+        let mut state = lock(&self.state);
+        let Some(from) = state
+            .items
+            .iter()
+            .position(|item| item.id == id && !item.editing)
+        else {
+            return false;
+        };
+        let Some(item) = state.items.remove(from) else {
+            return false;
+        };
+        let to = index.min(state.items.len());
+        state.items.insert(to, item);
+        state.revision.advance();
         drop(state);
         self.notify();
         true
@@ -193,6 +276,7 @@ impl<T> EditableQueue<T> {
         }
         let snapshot = snapshot(&item.value)?;
         item.editing = true;
+        state.revision.advance();
         Some(snapshot)
     }
 
@@ -207,6 +291,7 @@ impl<T> EditableQueue<T> {
         };
         update(&mut item.value);
         item.editing = false;
+        state.revision.advance();
         drop(state);
         self.notify();
         true
@@ -242,16 +327,19 @@ impl<T> EditableQueue<T> {
     pub fn retain_mut_and_push(
         &self,
         value: T,
-        mut retain: impl FnMut(&mut T) -> bool,
+        mut retain: impl FnMut(QueueItemId, &mut T) -> bool,
     ) -> QueueItemId {
         let id = QueueItemId::new();
         let mut state = lock(&self.state);
-        state.items.retain_mut(|item| retain(&mut item.value));
+        state
+            .items
+            .retain_mut(|item| retain(item.id, &mut item.value));
         state.items.push_back(Item {
             id,
             value,
             editing: false,
         });
+        state.revision.advance();
         drop(state);
         self.notify();
         id
@@ -261,8 +349,16 @@ impl<T> EditableQueue<T> {
         self.notify();
     }
 
+    /// Whether the receiver is gone, so nothing will ever claim an item.
+    pub fn is_closed(&self) -> bool {
+        self.notify_tx.is_disconnected()
+    }
+
     pub fn drain(&self) -> Vec<(QueueItemId, T)> {
         let mut state = lock(&self.state);
+        if !state.items.is_empty() || state.delivery != QueueDelivery::Separate {
+            state.revision.advance();
+        }
         state.delivery = QueueDelivery::Separate;
         state
             .items
@@ -276,7 +372,11 @@ impl<T> EditableQueue<T> {
     }
 
     pub fn set_delivery(&self, delivery: QueueDelivery) {
-        lock(&self.state).delivery = delivery;
+        let mut state = lock(&self.state);
+        if state.delivery != delivery {
+            state.delivery = delivery;
+            state.revision.advance();
+        }
     }
 
     pub fn toggle_delivery(&self) -> QueueDelivery {
@@ -285,6 +385,7 @@ impl<T> EditableQueue<T> {
             QueueDelivery::Separate => QueueDelivery::TogetherNextTurn,
             QueueDelivery::TogetherNextTurn => QueueDelivery::Separate,
         };
+        state.revision.advance();
         state.delivery
     }
 
@@ -320,6 +421,7 @@ impl<T> EditableQueue<T> {
             return false;
         }
         state.items.swap(index, neighbor);
+        state.revision.advance();
         true
     }
 }
@@ -327,6 +429,11 @@ impl<T> EditableQueue<T> {
 impl<T> EditableQueueReceiver<T> {
     pub fn pop(&self) -> Option<(QueueItemId, T)> {
         self.claim(|_| false).pop()
+    }
+
+    /// [`EditableQueue::update_unlisted`] from the claiming side.
+    pub fn update_unlisted(&self, update: impl FnMut(&mut T)) {
+        update_unlisted(&self.state, update);
     }
 
     pub fn claim(&self, eligible: impl Fn(&T) -> bool) -> Vec<(QueueItemId, T)> {
@@ -346,6 +453,7 @@ impl<T> EditableQueueReceiver<T> {
             return Vec::new();
         }
         if state.delivery == QueueDelivery::Separate || !eligible(&front.value) {
+            state.revision.advance();
             return state
                 .items
                 .pop_front()
@@ -369,6 +477,7 @@ impl<T> EditableQueueReceiver<T> {
         {
             state.delivery = QueueDelivery::Separate;
         }
+        state.revision.advance();
         state
             .items
             .drain(..count)
@@ -384,6 +493,7 @@ impl<T> EditableQueueReceiver<T> {
         if state.items[index].editing {
             return Vec::new();
         }
+        state.revision.advance();
         let claimed = state
             .items
             .remove(index)
@@ -404,6 +514,7 @@ impl<T> EditableQueueReceiver<T> {
         {
             return Vec::new();
         }
+        state.revision.advance();
         state
             .items
             .pop_front()
@@ -433,6 +544,7 @@ impl<T> EditableQueueReceiver<T> {
         if indices.is_empty() || indices.iter().any(|index| state.items[*index].editing) {
             return Vec::new();
         }
+        state.revision.advance();
         let mut claimed = indices
             .into_iter()
             .rev()
@@ -554,6 +666,7 @@ impl SteeringQueue {
             value: (PromptAdmission::Interrupt, input),
             editing: false,
         });
+        state.revision.advance();
         drop(state);
         self.queue.wake();
         self.stop_turn();
@@ -570,6 +683,7 @@ impl SteeringQueue {
             .position(|item| item.id == id && !item.editing && is_guidance(&item.value))?;
         state.items[index].value.0 = PromptAdmission::Interrupt;
         let superseded = drop_replacement(&mut state.items, id);
+        state.revision.advance();
         drop(state);
         self.queue.wake();
         self.stop_turn();
@@ -776,6 +890,32 @@ mod tests {
         assert_eq!(receiver.pop(), Some((first, "edited")));
     }
 
+    #[test_case(0, &["third", "first", "second"]; "to_the_front")]
+    #[test_case(1, &["first", "third", "second"]; "between")]
+    #[test_case(9, &["first", "second", "third"]; "past_the_end")]
+    fn move_to_puts_the_item_at_the_index(index: usize, order: &[&str]) {
+        let (queue, _receiver) = editable_queue();
+        queue.push("first");
+        queue.push("second");
+        let third = queue.push("third");
+
+        assert!(queue.move_to(third, index));
+
+        assert_eq!(queue.entries(|_, text, _| *text), order);
+    }
+
+    #[test]
+    fn an_item_being_edited_does_not_move() {
+        let (queue, _receiver) = editable_queue();
+        queue.push("first");
+        let second = queue.push("second");
+        queue.begin_edit(second, |_| Some(()));
+
+        assert!(!queue.move_to(second, 0));
+
+        assert_eq!(queue.entries(|_, text, _| *text), ["first", "second"]);
+    }
+
     #[test]
     fn stale_id_does_not_remove_next_item() {
         let (queue, receiver) = editable_queue();
@@ -962,6 +1102,7 @@ mod tests {
             mode: crate::AgentMode::Build,
             plan: None,
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),
@@ -969,6 +1110,7 @@ mod tests {
             fast: false,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
@@ -986,7 +1128,7 @@ mod tests {
                 .into_iter()
                 .map(|queued| queued.input.message)
                 .collect(),
-            Some(ExtractedCommand::Compact(_)) => panic!("steering never compacts"),
+            Some(ExtractedCommand::Compact { .. }) => panic!("steering never compacts"),
         }
     }
 

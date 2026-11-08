@@ -6,12 +6,12 @@
 //! through here. The task path resolves its prompt and tools from a profile;
 //! both paths use the Subagent model purpose unless explicitly overridden.
 
-use std::env;
+use crate::AnswerBroker;
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use async_lock::Mutex as AsyncMutex;
 use caudra_config::decisions::FeatureMode;
 use caudra_config::{CODE_TOOL_NAME, ModelPolicy, ProfileToolPolicy};
 use caudra_decision::{Answer, DecisionResponse, ScoreAnswer};
@@ -542,8 +542,7 @@ pub struct Subagent {
     sub_event_tx: EventSender,
     child_cancel: crate::cancel::CancelToken,
     interrupt_source: Arc<SteeringQueueReceiver>,
-    answer_rx: Arc<AsyncMutex<flume::Receiver<String>>>,
-    answer_tx: Option<flume::Sender<String>>,
+    answer_rx: Arc<AnswerBroker>,
     steer_tx: Option<SteeringQueue>,
     /// The user's picks of model and level, and the wake for a backoff.
     control: ConversationControl,
@@ -658,12 +657,14 @@ impl TurnSettings {
             mode: self.mode.clone(),
             plan: self.plan.clone(),
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),
             thinking: self.thinking.clone(),
             fast: self.fast,
             prompt: None,
+            message_id: None,
         }
     }
 }
@@ -682,6 +683,30 @@ pub struct PromptResult {
 pub struct PromptFailure {
     pub error: String,
     pub partial: Option<String>,
+}
+
+/// Tells the parent how a run of the subagent ended once it is dropped,
+/// cancelled unless the run said otherwise, so a run dropped midway, such
+/// as an early call of an attempt thrown away, is not shown working forever.
+struct Ending {
+    events: EventSender,
+    end: SubagentEnd,
+}
+
+impl Ending {
+    fn cancelled(events: EventSender) -> Self {
+        Self {
+            events,
+            end: SubagentEnd::Cancelled { partial: None },
+        }
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let end = mem::replace(&mut self.end, SubagentEnd::Cancelled { partial: None });
+        let _ = self.events.send(AgentEvent::SubagentFinished { end });
+    }
 }
 
 impl Subagent {
@@ -856,11 +881,11 @@ impl Subagent {
                 model: Some(self.model_spec()),
                 thinking: self.effective_thinking(),
                 fast: self.fast,
-                answer_tx: self.answer_tx.take(),
                 steer_tx: self.steer_tx.take(),
                 control: Some(self.control.clone()),
             });
         }
+        let ending = Ending::cancelled(self.sub_event_tx.clone());
 
         let mut input = AgentInput {
             resume,
@@ -883,6 +908,7 @@ impl Subagent {
             self.stop_jobs().await;
             let _ = self.sub_event_tx.send(AgentEvent::QueueItemConsumed {
                 id,
+                message_id: None,
                 text: replacement.message.clone(),
                 images: replacement.images.clone(),
             });
@@ -893,7 +919,7 @@ impl Subagent {
                 ..self.turn_settings().input(replacement.message)
             };
         };
-        self.finish_prompt(result, text)
+        self.finish_prompt(result, text, ending)
     }
 
     /// Stops the background work this task started, leaving it free to start
@@ -932,7 +958,7 @@ impl Subagent {
                 memory_store: self.memory_store.clone(),
             },
         )
-        .with_user_response_rx(Arc::clone(&self.answer_rx))
+        .with_answers(Arc::clone(&self.answer_rx))
         .with_interrupt_source(interrupt_source)
         .with_cancel(cancel)
         .with_mcp(self.mcp.clone())
@@ -987,6 +1013,7 @@ impl Subagent {
         &self,
         result: Result<DoneReason, AgentError>,
         text: String,
+        mut ending: Ending,
     ) -> Result<PromptResult, PromptFailure> {
         // A normal runtime exit can still leave the task unfinished. Only a
         // completed response may enter task-report validation or correction.
@@ -998,7 +1025,7 @@ impl Subagent {
             Ok(_) => None,
         };
         let partial = (!text.is_empty()).then(|| text.clone());
-        let end = match &cut_short {
+        ending.end = match &cut_short {
             None => SubagentEnd::Completed {
                 output: text.clone(),
             },
@@ -1010,7 +1037,7 @@ impl Subagent {
                 partial: partial.clone(),
             },
         };
-        let _ = self.sub_event_tx.send(AgentEvent::SubagentFinished { end });
+        drop(ending);
         if let Some(error) = cut_short {
             return Err(PromptFailure { error, partial });
         }
@@ -1598,7 +1625,7 @@ pub(crate) fn reserve_task_identity_with_retry(
         .or_else(|| jobs.map(JobScope::state_dir))
         .zip(session)
         .map(|(dir, session)| {
-            SessionDatabase::open_runtime(dir, retry)
+            SessionDatabase::runtime(dir, retry)
                 .map(|database| (database, session))
                 .map_err(|error| format!("{IDENTITY_CONNECTION_ERROR}: {error}"))
         })
@@ -1984,7 +2011,11 @@ fn build(
     let (sub_tx, sub_rx) = flume::unbounded::<Envelope>();
     let sub_event_tx = ctx.event_tx.rebind(sub_tx);
     let parent_tx = ctx.event_tx.clone();
-    let (answer_tx, answer_rx) = flume::unbounded::<String>();
+    let answer_rx = Arc::new(
+        ctx.answers
+            .as_ref()
+            .map_or_else(AnswerBroker::default, |answers| answers.fork()),
+    );
     let (steer_tx, steer_rx) = steering_queue();
     let subagent_info: Arc<OnceLock<SubagentInfo>> = Arc::new(OnceLock::new());
     let (usage_tx, usage_rx) = flume::unbounded();
@@ -2085,8 +2116,7 @@ fn build(
         sub_event_tx,
         child_cancel,
         interrupt_source: Arc::new(steer_rx),
-        answer_rx: Arc::new(AsyncMutex::new(answer_rx)),
-        answer_tx: Some(answer_tx),
+        answer_rx,
         steer_tx: Some(steer_tx),
         control: ConversationControl::default(),
         parent_cancels: Arc::clone(&ctx.subagent_cancels),
@@ -2119,7 +2149,7 @@ fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<Memor
     if !recalls {
         return None;
     }
-    memory::open_store(ctx, env::current_dir().ok().as_deref())
+    memory::open_store(ctx, &ctx.permissions.project_cwd())
         .inspect_err(|error| warn!(%error, "subagent memory recall unavailable"))
         .ok()
 }
@@ -2139,6 +2169,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use crate::AgentError;
+    use crate::code::CODE_LANGUAGE;
     use caudra_config::decisions::DecisionsConfig;
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest};
     use caudra_providers::provider::{BoxFuture, Provider};
@@ -3241,7 +3272,7 @@ mod tests {
                 HostExtras {
                     mcp: None,
                     loaded_instructions: LoadedInstructions::default(),
-                    user_response_rx: None,
+                    answers: None,
                 },
                 model,
                 Arc::new(|| AgentMode::Build),
@@ -3408,7 +3439,6 @@ mod tests {
             model: None,
             thinking: None,
             fast: false,
-            answer_tx: None,
             steer_tx: None,
             control: None,
         })
@@ -3958,8 +3988,8 @@ mod tests {
         );
     }
 
-    const SNIPPET: &str = "rows = history.search('flaky')\nrows";
-    const SNIPPET_SUMMARY: &str = "rows = history.search('flaky') · 2 lines";
+    const SNIPPET: &str = "const rows = await history.search('flaky');\nreturn rows;";
+    const SNIPPET_SUMMARY: &str = "const rows = await history.search('flaky'); · 2 lines";
     const HOST_CALL: &str = "history.search";
     const ONE_CALL: &str = "1 call";
 
@@ -3969,7 +3999,7 @@ mod tests {
         };
         start.summary = "2 lines".to_owned();
         start.input = Some(ToolInput::Code {
-            language: "python".to_owned(),
+            language: CODE_LANGUAGE.to_owned(),
             code: code.to_owned(),
         });
         AgentEvent::ToolStart(start)
@@ -4013,7 +4043,7 @@ mod tests {
     }
 
     fn written(index: usize) -> String {
-        format!("{HOST_CALL}(query=\"q{index}\")")
+        format!("{HOST_CALL}({{\"query\":\"q{index}\"}})")
     }
 
     /// The reported bug: a subagent's `code` row read `code 1 line` whatever it did. Before any

@@ -26,7 +26,7 @@ fn executor(mode: AgentMode) -> Servers {
 #[ignore = "needs Docker: make test-mcp-servers"]
 fn execute_runs_typescript_in_the_executor_sandbox() {
     let servers = executor(AgentMode::Build);
-    let output = servers.run("await executor.execute(code='return 6 * 7')");
+    let output = servers.run("return await executor.execute({code: 'return 6 * 7'})");
     assert!(completed(&output).contains(ANSWER), "{output:?}");
     assert_eq!(output.calls[0].tool, EXECUTE);
     assert_eq!(output.calls[0].status, CodeCallStatus::Success);
@@ -37,10 +37,9 @@ fn execute_runs_typescript_in_the_executor_sandbox() {
 fn plan_mode_reads_skills_and_refuses_execute() {
     let servers = executor(AgentMode::Plan(PathBuf::from(PLAN_FILE)));
     let output = servers.run(
-        "await executor.skills()\n\
-         try:\n    await executor.execute(code='return 1')\n    refused = ''\n\
-         except PermissionError as error:\n    refused = str(error)\n\
-         refused",
+        "await executor.skills();\n\
+         try {\n  await executor.execute({code: 'return 1'});\n  return '';\n\
+         } catch (error) {\n  return error.name === 'PermissionError' ? error.message : '';\n}",
     );
     assert!(completed(&output).contains(PLAN_REFUSAL), "{output:?}");
     let statuses: Vec<_> = output

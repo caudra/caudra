@@ -10,7 +10,7 @@ mod action;
 mod chrome;
 mod editor;
 mod explorer;
-mod fs;
+use caudra_files::fs;
 mod image_viewport;
 pub mod keys;
 mod menu;
@@ -58,7 +58,7 @@ use editor::buffer::Cursor;
 use editor::text_field::{EditCommand, FieldKind, TextCommand, TextField, TextKey, decode};
 use explorer::{Explorer, ExplorerSection};
 use fs::ops;
-use fs::tree::Tree;
+use fs::tree::{GitMark, Tree};
 use fs::watch::{HostWatch, Watch};
 use keys::ListEnd;
 use menu::{Action as MenuAction, Menu, Target};
@@ -67,7 +67,9 @@ use scm::backend::{
     CommitFilesResult, DiffResult as RemoteDiffResult, Driver as ScmDriver,
     Error as ScmBackendError, Event as ScmEvent,
 };
+use scm::diff::DiffSides;
 use scm::repo::Commit;
+use scm::syntax_diffs::SyntaxDiffs;
 use scm::{MIN_SECTION_ROWS, Scm, Section};
 use scroll::{Scrollbar, ScrollbarMouse};
 use search::Search;
@@ -93,6 +95,7 @@ const SECTION_HEADER_ROWS: u16 = 1;
 const SECTION_STEP: i16 = 1;
 const STAGED: &str = "index";
 const WORKING: &str = "worktree";
+const CONFLICT: &str = "conflict";
 const SAVE_LABEL: &str = "Save";
 const DISCARD_LABEL: &str = "Don't Save";
 const REVERT_LABEL: &str = "Discard";
@@ -550,6 +553,7 @@ pub struct Workbench {
     editor: Editor,
     palette: QuickOpen,
     scm: Scm,
+    syntax_diffs: SyntaxDiffs,
     search: Search,
     remote_backend: Option<BackendDriver>,
     remote_scm: Option<ScmDriver>,
@@ -644,6 +648,7 @@ impl Workbench {
             editor: Editor::default(),
             palette: QuickOpen::default(),
             scm: Scm::default(),
+            syntax_diffs: SyntaxDiffs::default(),
             search: Search::default(),
             remote_backend: None,
             remote_scm: None,
@@ -1146,6 +1151,12 @@ impl Workbench {
         self.transfer.connection_active() || self.backend_busy()
     }
 
+    /// Whether a diff on screen still waits for its syntax rows. Apart from
+    /// [`Self::is_busy`] because nothing has to wait for them.
+    pub fn is_diffing(&self) -> bool {
+        self.syntax_diffs.is_pending()
+    }
+
     pub fn backend_busy(&self) -> bool {
         !self.remote_pending.is_empty()
             || !self.pending_save.is_empty()
@@ -1202,8 +1213,9 @@ impl Workbench {
         let host_watched = self.absorb_host_changes();
         let searched = self.search.tick();
         let scrolled = self.edge_scroll();
+        let diffed = self.land_syntax_diffs();
         (
-            remote || remote_scm || watched || host_watched || searched || scrolled,
+            remote || remote_scm || watched || host_watched || searched || scrolled || diffed,
             self.flash.take(),
         )
     }
@@ -2871,7 +2883,10 @@ impl Workbench {
             return;
         }
         match clicks {
-            1 => tab.buffer.set_cursor(cursor, false),
+            1 => {
+                tab.buffer.set_cursor(cursor, false);
+                tab.open_fold(cursor.line);
+            }
             2 => tab.buffer.select_word_at(cursor),
             _ => tab.buffer.select_line_at(cursor.line),
         }
@@ -3972,24 +3987,21 @@ impl Workbench {
             self.open_remote_change_diff();
             return;
         }
-        let diff = match self.scm.selected_diff() {
-            Ok(Some(diff)) => diff,
+        let (change, sides) = match self.scm.selected_sides() {
+            Ok(Some(selected)) => selected,
             Ok(None) => return,
             Err(error) => {
                 self.flash = Some(error.to_string());
                 return;
             }
         };
-        let (change, rendered) = diff;
-        let side = if change.staged { STAGED } else { WORKING };
+        let side = match (&sides, change.staged) {
+            (DiffSides::Conflict(_), _) => CONFLICT,
+            (DiffSides::Change { .. }, true) => STAGED,
+            (DiffSides::Change { .. }, false) => WORKING,
+        };
         let title = format!("{} \u{2194} {side}", self.relative(&change.path).display());
-        self.drag = Drag::None;
-        self.editor.push(Tab::synthetic(
-            &change.path,
-            title,
-            rendered.rows,
-            self.theme_generation,
-        ));
+        self.push_diff_tab(&change.path, &change.relative, title, sides);
         self.focus = Focus::Editor;
         // A diff names a real file, so the explorer has somewhere to go even
         // though the pane it was opened from is the one already in place.
@@ -4062,7 +4074,7 @@ impl Workbench {
             self.open_remote_commit_diff();
             return;
         }
-        let opened = match self.scm.selected_commit_file_diff() {
+        let (commit, file, old, new) = match self.scm.selected_commit_file_sides() {
             Ok(Some(opened)) => opened,
             Ok(None) => return,
             Err(error) => {
@@ -4073,17 +4085,42 @@ impl Workbench {
         let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
             return;
         };
-        let (commit, file, rendered) = opened;
         let title = format!("{} \u{2194} {}", file.relative, commit.id);
         let path = workdir.join(&commit.id).join(&file.relative);
-        self.drag = Drag::None;
-        self.editor.push(Tab::synthetic(
-            &path,
-            title,
-            rendered.rows,
-            self.theme_generation,
-        ));
+        self.push_diff_tab(&path, &file.relative, title, DiffSides::Change { old, new });
         self.focus = Focus::Editor;
+    }
+
+    /// Opens a change on the line engine's rows, which are ready at once, and
+    /// queues the syntax rows [`Self::land_syntax_diffs`] swaps in.
+    fn push_diff_tab(&mut self, tab: &Path, file: &str, title: String, sides: DiffSides) {
+        let rendered = sides.line_unified(file);
+        let shown = rendered.titled(title.clone());
+        let token = self.syntax_diffs.send(file, title, sides);
+        self.drag = Drag::None;
+        self.editor.push(
+            Tab::synthetic(tab, shown, rendered.rows, self.theme_generation).awaiting_diff(token),
+        );
+    }
+
+    /// Hands each landed syntax diff to the tab still waiting for it, in the
+    /// editor or the transfer panel. A tab that was closed or now shows
+    /// something else waits for none, and the rows are dropped.
+    fn land_syntax_diffs(&mut self) -> bool {
+        let mut changed = false;
+        for landed in self.syntax_diffs.landed() {
+            if let Some(tab) = self
+                .editor
+                .tabs_mut()
+                .iter_mut()
+                .chain(self.transfer.diff_tab_mut())
+                .find(|tab| tab.awaits_diff(landed.token))
+            {
+                tab.land_diff(landed.title, landed.rows);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn run_remote_mutation(&mut self, mutation: ScmMutation) {
@@ -4108,11 +4145,7 @@ impl Workbench {
         let Ok(path) = WorkspacePath::new(change.relative) else {
             return;
         };
-        let (target, old, new) = if change.staged {
-            (ScmDiffTarget::Staged, ScmSide::Head, ScmSide::Index)
-        } else {
-            (ScmDiffTarget::Unstaged, ScmSide::Index, ScmSide::Worktree)
-        };
+        let (target, old, new) = remote_change_sides(change.staged, change.mark);
         if let Some(driver) = &mut self.remote_scm {
             driver.diff(&repository, path, target, old, new);
         }
@@ -4298,6 +4331,10 @@ impl Workbench {
             } else if !view.scroll_key(key, rows) {
                 self.flash = Some(RENDERED_READ_ONLY.to_owned());
             }
+            return WorkbenchAction::Consumed;
+        }
+        if keys::ACCEPT.matches(key) && tab.open_fold(tab.buffer.cursor().line) {
+            self.follow_cursor();
             return WorkbenchAction::Consumed;
         }
         let before = tab.revision();
@@ -4780,6 +4817,17 @@ fn opaque_path_component(value: &str) -> String {
     encoded
 }
 
+/// What a workspace change is diffed as, and the two sides read to colour it.
+/// A conflicted path has no index entry of its own to read, so what is on disk
+/// is read against `HEAD`, our side of the merge.
+fn remote_change_sides(staged: bool, mark: GitMark) -> (ScmDiffTarget, ScmSide, ScmSide) {
+    match (staged, mark) {
+        (true, _) => (ScmDiffTarget::Staged, ScmSide::Head, ScmSide::Index),
+        (false, GitMark::Conflicted) => (ScmDiffTarget::Unstaged, ScmSide::Head, ScmSide::Worktree),
+        (false, _) => (ScmDiffTarget::Unstaged, ScmSide::Index, ScmSide::Worktree),
+    }
+}
+
 fn layout(area: Rect, sidebar_width: u16, collapsed: bool) -> PaneRects {
     use ratatui::layout::{Constraint, Layout};
 
@@ -4878,11 +4926,11 @@ mod tests {
         Layout, LocalSourceError, MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS,
         MIN_SIDEBAR_WIDTH, MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, PaintedMarkdown,
         RENDERED_READ_ONLY, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section, SectionRect,
-        SidebarView, Tab, TabLabel, Target, Toggle, Workbench, WorkbenchAction, WorkbenchPath,
-        WorkbenchStyles, keys, layout, layout_sections, scm,
+        SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench, WorkbenchAction,
+        WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections, remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
-    use crate::editor::{VisualRow, buffer::Buffer, render};
+    use crate::editor::{DiffKind, VisualRow, buffer::Buffer, render};
     use crate::fs::backend::tests::{
         RemoteControl, SCOPED_CONTENTS, SCOPED_FILE, SCOPED_ROOT, SHADOW_CONTENTS, SHADOW_FILE,
         scoped_widget_fixture,
@@ -4891,7 +4939,7 @@ mod tests {
     use crate::fs::tree::GitMark;
     use crate::menu::Item as MenuItem;
     use crate::scm::backend::{DiffResult, Snapshot};
-    use crate::scm::repo::Commit;
+    use crate::scm::repo::{Commit, Repo};
     use crate::scroll::SCROLLBAR_THUMB;
     use crate::search;
     use crate::view::{
@@ -4903,7 +4951,8 @@ mod tests {
     use crate::{ResourceEntry, SearchMatch, SearchResult};
     use caudra_workspace::{
         ResourceId, ResourceKind, ScmChangeKind, ScmCommit, ScmDiffTarget, ScmRepository,
-        ScmRepositoryRevisions, ScmRevision, ScmStatusEntry, WorkspaceError, WorkspacePath,
+        ScmRepositoryRevisions, ScmRevision, ScmSide, ScmStatusEntry, WorkspaceError,
+        WorkspacePath,
     };
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -5108,6 +5157,21 @@ mod tests {
     /// What [`repository`] commits, and so what a discard has to bring back.
     const INDEXED_TEXT: &str = "one\ntwo\nthree\n";
     const REWRITTEN_TEXT: &str = "ruined\n";
+    const SHAPE_FILE: &str = "shape.rs";
+    const SCOPED_TEXT: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
+    /// The row only the syntax engine draws: the definition the hunk sits in.
+    const SCOPE_ROW: &str = "fn area(&self) -> u32 {";
+    const LINE_ROWS_FIRST: &str = "a diff tab opens on the line engine's rows";
+    const SYNTAX_ROWS_LANDED: &str = "a diff tab takes its syntax rows once they land";
+    const STALE_ROWS_DROPPED: &str = "syntax rows for a tab that moved on are dropped";
+    const OURS_TEXT: &str = "one\nours\nthree\n";
+    const THEIRS_TEXT: &str = "one\ntheirs\nthree\n";
+    const MARKED_TEXT: &str = "one\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\nthree\n";
+    const MARKER: &str = "<<<<<<<";
+    const NOT_A_CONFLICT_VIEW: &str =
+        "a conflicted change opens on each side against the base, collisions marked";
+    const WRONG_REMOTE_SIDES: &str =
+        "a workspace change reads the sides it has, which for a conflict is HEAD and the disk";
     /// What [`nested_repository`] commits.
     const NESTED_TEXT: &str = "one\n";
     /// Longer than what was committed: a rewrite of the same length within the
@@ -5406,6 +5470,50 @@ mod tests {
         let mut workbench = Workbench::new(WorkbenchStyles::default());
         workbench.open(Path::new("/tmp/project"));
         workbench
+    }
+
+    const REFLOW_PATH: &str = "reflow.rs";
+    const REFLOW_BEFORE: &str = "fn f() {\n    g(1, 2, 3, 4)\n}\n";
+    const REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n";
+    const FOLD_OPENS: &str =
+        "Enter on a folded diff row opens it in place, the caret on its first line";
+
+    #[test]
+    fn enter_opens_a_folded_diff_row_in_place() {
+        let mut workbench = workbench();
+        let rows = scm::diff::unified(REFLOW_PATH, REFLOW_BEFORE, REFLOW_AFTER).rows;
+        let at = rows
+            .iter()
+            .position(|row| row.kind == DiffKind::Folded)
+            .expect(FOLD_OPENS);
+        let first = rows[at].folded.first().map(|row| (row.before, row.after));
+        let opened = rows.len() + rows[at].folded.len() - 1;
+        workbench.editor.push(Tab::synthetic(
+            Path::new(REFLOW_PATH),
+            REFLOW_PATH.to_owned(),
+            rows,
+            workbench.theme_generation,
+        ));
+        workbench.focus = Focus::Editor;
+        let tab = workbench.editor.active_mut().expect(FOLD_OPENS);
+        tab.buffer.set_cursor(Cursor::new(at, 0), false);
+
+        workbench.handle_key(key(KeyCode::Enter));
+
+        let tab = workbench.editor.active().expect(FOLD_OPENS);
+        let rows = tab.diff_rows().expect(FOLD_OPENS);
+        assert_eq!(rows.len(), opened, "{FOLD_OPENS}");
+        assert_eq!(tab.buffer.line_count(), opened, "{FOLD_OPENS}");
+        assert!(
+            rows.iter().all(|row| row.kind != DiffKind::Folded),
+            "{FOLD_OPENS}"
+        );
+        assert_eq!(tab.buffer.cursor().line, at, "{FOLD_OPENS}");
+        assert_eq!(
+            Some((rows[at].before, rows[at].after)),
+            first,
+            "{FOLD_OPENS}"
+        );
     }
 
     /// A root holding `a.txt` and `sub/b.txt`. Directories sort first, so the
@@ -7607,6 +7715,123 @@ mod tests {
         workbench.scm.refresh();
         draw(workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT);
         path
+    }
+
+    /// A repository whose only unstaged change is an edit inside a Rust
+    /// function, with its syntax diffs run only when the test says.
+    fn scoped_change() -> (TempDir, Workbench) {
+        let (dir, mut workbench) = repository();
+        workbench.syntax_diffs = SyntaxDiffs::manual();
+        let path = dir.path().join(SHAPE_FILE);
+        fs::write(&path, SCOPED_TEXT).expect("a file");
+        workbench.scm.stage_path("a.txt").expect("staging");
+        workbench.scm.stage_path(SHAPE_FILE).expect("staging");
+        fs::write(&path, SCOPED_TEXT.replace("a + b", "a + b + 1")).expect("an edit");
+        workbench.scm.refresh();
+        workbench.scm.select(Section::Unstaged, Some(0));
+        (dir, workbench)
+    }
+
+    fn shows_scope(workbench: &Workbench) -> bool {
+        workbench
+            .editor
+            .active()
+            .and_then(Tab::diff_rows)
+            .is_some_and(|rows| rows.iter().any(|row| row.text.contains(SCOPE_ROW)))
+    }
+
+    #[test]
+    fn a_diff_tab_opens_on_line_rows_and_takes_its_syntax_rows_when_they_land() {
+        let (_dir, mut workbench) = scoped_change();
+
+        workbench.open_diff();
+        assert!(!shows_scope(&workbench), "{LINE_ROWS_FIRST}");
+        assert!(workbench.is_diffing(), "{LINE_ROWS_FIRST}");
+
+        workbench.syntax_diffs.finish_next();
+        workbench.tick();
+        assert!(shows_scope(&workbench), "{SYNTAX_ROWS_LANDED}");
+        assert!(!workbench.is_diffing(), "{SYNTAX_ROWS_LANDED}");
+    }
+
+    #[test_case(true ; "closed")]
+    #[test_case(false ; "reopened")]
+    fn syntax_rows_for_a_tab_that_moved_on_are_dropped(closed: bool) {
+        let (_dir, mut workbench) = scoped_change();
+        workbench.open_diff();
+        match closed {
+            true => drop(workbench.editor.close_active()),
+            false => workbench.open_diff(),
+        }
+
+        workbench.syntax_diffs.finish_next();
+
+        assert!(!workbench.land_syntax_diffs(), "{STALE_ROWS_DROPPED}");
+        assert!(!shows_scope(&workbench), "{STALE_ROWS_DROPPED}");
+        if !closed {
+            workbench.syntax_diffs.finish_next();
+            assert!(workbench.land_syntax_diffs(), "{SYNTAX_ROWS_LANDED}");
+            assert!(shows_scope(&workbench), "{SYNTAX_ROWS_LANDED}");
+        }
+    }
+
+    /// The active tab shows both sides against the base, with the edit to the
+    /// line both sides rewrote marked as a collision.
+    fn shows_conflict(workbench: &Workbench) -> bool {
+        let Some(rows) = workbench.editor.active().and_then(Tab::diff_rows) else {
+            return false;
+        };
+        let has = |text: &str| rows.iter().any(|row| row.text.contains(text));
+        has(&format!(
+            "{} {}",
+            scm::conflict::THEIRS,
+            scm::conflict::AGAINST_BASE
+        )) && has(scm::conflict::CONFLICTS_WITH_THEIRS)
+            && !has(MARKER)
+    }
+
+    #[test]
+    fn a_conflicted_change_opens_on_its_merge_stages() {
+        let (dir, mut workbench) = repository();
+        workbench.syntax_diffs = SyntaxDiffs::manual();
+        workbench.scm.stage_path("a.txt").expect("staging");
+        commit_all(&mut workbench);
+        Repo::discover(dir.path())
+            .expect("a repository")
+            .record_conflict(
+                "a.txt",
+                [Some(INDEXED_TEXT), Some(OURS_TEXT), Some(THEIRS_TEXT)],
+            )
+            .expect("a conflict");
+        fs::write(dir.path().join("a.txt"), MARKED_TEXT).expect("markers");
+        workbench.scm.refresh();
+        workbench.scm.select(Section::Unstaged, Some(0));
+        assert_eq!(
+            selected_change(&workbench).map(|(_, _, mark)| mark),
+            Some(GitMark::Conflicted),
+            "{NOT_A_CONFLICT_VIEW}"
+        );
+
+        workbench.open_diff();
+        assert!(shows_conflict(&workbench), "{LINE_ROWS_FIRST}");
+
+        workbench.syntax_diffs.finish_next();
+        workbench.tick();
+        assert!(shows_conflict(&workbench), "{SYNTAX_ROWS_LANDED}");
+        assert!(!workbench.is_diffing(), "{SYNTAX_ROWS_LANDED}");
+    }
+
+    #[test_case(true, GitMark::Conflicted, ScmSide::Head, ScmSide::Index ; "staged")]
+    #[test_case(false, GitMark::Modified, ScmSide::Index, ScmSide::Worktree ; "unstaged")]
+    #[test_case(false, GitMark::Conflicted, ScmSide::Head, ScmSide::Worktree ; "conflicted")]
+    fn a_workspace_change_reads_the_sides_it_has(
+        staged: bool,
+        mark: GitMark,
+        old: ScmSide,
+        new: ScmSide,
+    ) {
+        let (_, read_old, read_new) = remote_change_sides(staged, mark);
+        assert_eq!((read_old, read_new), (old, new), "{WRONG_REMOTE_SIDES}");
     }
 
     #[test]

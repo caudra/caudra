@@ -6,32 +6,34 @@ CARGO ?= cargo
 PYTHON ?= python3
 ARGS ?=
 LUA_SOURCES := caudra-lua/lua caudra-lua/example caudra-lua/tests/lua
+WEB_DIR := caudra-serve/web
+BUN := bun --no-env-file
+WEB_UI ?= 1
+WEB_UI_FEATURES := $(if $(filter 1,$(WEB_UI)),--features caudra-serve/web-ui)
 
 include scripts/cargo-cache.mk
 
-ifeq ($(OS),Windows_NT)
-MONTY_WORKER_NAME := monty.exe
-else
-MONTY_WORKER_NAME := monty
-endif
+export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
+export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
+JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-export WORKCELL_BUNDLED_MONTY_WORKER := $(CURDIR)/target/code-worker/bin/$(MONTY_WORKER_NAME)
-
-.PHONY: help code-worker incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari ci
+.PHONY: help hooks js-guest incremental-sweep install install-fast build check run test test-all test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
 		'Caudra development targets:' \
-		'  make build          Build Caudra with the pinned worker' \
+		'  make build          Build Caudra' \
 		'  make run            Run Caudra (Cargo flags via ARGS)' \
-		'  make install        Install Caudra with the pinned worker' \
+		'  make install        Install Caudra' \
 		'  make install-fast   Install using the release-fast profile' \
-		'  make code-worker    Prepare the worker without building Caudra' \
+		'  make hooks          Install the repository git hooks for every worktree' \
+		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
 		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 10G)' \
 		'  make check          Type-check workspace tests' \
 		'  make lint           Run workspace Clippy with warnings denied' \
 		'  make lint-fix       Apply Clippy fixes' \
-		'  make test           Run workspace tests with nextest' \
+		'  make test           Build every test, then run those of changed crates and their dependents' \
+		'  make test-all       Run every workspace test with nextest' \
 		'  make test-mcp-servers  Run the MCP server tests against pinned servers in Docker' \
 		'  make fmt            Format Rust, Lua, and Python' \
 		'  make fmt-check      Check Rust, Lua, and Python formatting' \
@@ -51,52 +53,67 @@ help:
 		'  make workcell-doc-test  Run Workcell doctests' \
 		'  make machete        Check unused dependencies' \
 		'  make hakari         Check the workspace-hack is current' \
+		'  make web            Build and test the web UI that Make builds embed (needs bun)' \
+		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
 		'  make ci             Run local application CI checks' \
 		'Cargo flags: make build ARGS="--release"' \
 		'Program arguments: make run ARGS="-- auth login"' \
+		'Test base: make test diffs against TEST_BASE, else the upstream branch, else main' \
+		'Web UI: Make builds embed it with bun, or from CAUDRA_WEB_UI_DIST; opt out with WEB_UI=0' \
 		'Compiler cache: Cargo runs through sccache when installed; opt out with SCCACHE='
 
-code-worker:
-	$(PYTHON) scripts/build-code-worker.py
+hooks:
+	git config core.hooksPath "$$(dirname "$$(git rev-parse --path-format=absolute --git-common-dir)")/scripts/githooks"
+
+js-guest:
+	$(PYTHON) scripts/build-js-guest.py
 
 incremental-sweep:
 	$(PYTHON) scripts/sweep-incremental.py
 
-install: code-worker incremental-sweep
-	$(CARGO) install --locked --path . --force
+install: js-guest incremental-sweep
+	$(CARGO) install --locked --path . --force $(WEB_UI_FEATURES)
 
-install-fast: code-worker incremental-sweep
-	$(CARGO) install --locked --path . --force --profile release-fast
+install-fast: js-guest incremental-sweep
+	$(CARGO) install --locked --path . --force --profile release-fast $(WEB_UI_FEATURES)
 
-build: code-worker incremental-sweep
-	$(CARGO) build $(ARGS)
+build: js-guest incremental-sweep
+	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS)
 
-check: code-worker incremental-sweep
-	$(CARGO) check --workspace --tests $(ARGS)
+check: js-guest incremental-sweep
+	$(CARGO) check --workspace --tests $(WEB_UI_FEATURES) $(ARGS)
 
-run: code-worker incremental-sweep
-	$(CARGO) run --package caudra $(ARGS)
+run: js-guest incremental-sweep
+	$(CARGO) run --package caudra $(WEB_UI_FEATURES) $(ARGS)
 
-test: code-worker incremental-sweep
-	WORKCELL_REQUIRE_CODE_WORKER=1 $(CARGO) nextest run --workspace $(ARGS)
+test: export CARGO := $(CARGO)
+test: js-guest incremental-sweep
+	$(CARGO) nextest run --workspace --no-run $(WEB_UI_FEATURES) $(ARGS)
+	$(PYTHON) scripts/changed-tests.py $(WEB_UI_FEATURES) $(ARGS)
+
+test-all: js-guest incremental-sweep
+	$(CARGO) nextest run --workspace $(WEB_UI_FEATURES) $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
-test-mcp-servers: code-worker incremental-sweep
-	WORKCELL_REQUIRE_CODE_WORKER=1 $(PYTHON) scripts/mcp-servers.py test $(ARGS)
+test-mcp-servers: js-guest incremental-sweep
+	$(PYTHON) scripts/mcp-servers.py test $(ARGS)
 
-lint: code-worker incremental-sweep
-	$(CARGO) clippy --all --tests -- -D warnings
+lint: js-guest incremental-sweep
+	$(PYTHON) scripts/build-js-guest.py --lint
+	$(CARGO) clippy --all --tests $(WEB_UI_FEATURES) -- -D warnings
 
-lint-fix: code-worker incremental-sweep
-	$(CARGO) clippy --all --tests --fix
+lint-fix: js-guest incremental-sweep
+	$(CARGO) clippy --all --tests --fix $(WEB_UI_FEATURES)
 
 fmt-check:
 	$(CARGO) fmt --all -- --check
+	$(CARGO) fmt --manifest-path $(JS_GUEST_MANIFEST) -- --check
 	stylua --check $(LUA_SOURCES)
 	ruff format --check scripts/
 
 fmt:
 	$(CARGO) fmt --all
+	$(CARGO) fmt --manifest-path $(JS_GUEST_MANIFEST)
 	stylua $(LUA_SOURCES)
 	ruff format scripts/
 
@@ -109,11 +126,14 @@ distribution-tests:
 	$(PYTHON) scripts/test-sweep-incremental.py
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
-	$(PYTHON) scripts/test-build-code-worker.py
+	$(PYTHON) scripts/test-changed-tests.py
+	$(PYTHON) scripts/test-build-js-guest.py
 	$(PYTHON) scripts/test-build-attribution.py
 	$(PYTHON) scripts/test-install.py
 	$(PYTHON) scripts/test-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
+	$(PYTHON) scripts/test-web-ui-stamp.py
+	$(PYTHON) scripts/test-githooks.py
 
 formats-lint:
 	$(PYTHON) scripts/persisted-formats.py lint
@@ -121,10 +141,10 @@ formats-lint:
 formats-check:
 	$(PYTHON) scripts/persisted-formats.py check
 
-gen-docs: code-worker incremental-sweep
+gen-docs: js-guest incremental-sweep
 	$(CARGO) run -p caudra-docgen
 
-gen-docs-check: code-worker incremental-sweep
+gen-docs-check: js-guest incremental-sweep
 	$(CARGO) run -p caudra-docgen -- --check
 
 sync-pstack:
@@ -136,19 +156,19 @@ sync-mattpocock:
 sync-emil:
 	$(PYTHON) scripts/sync-skillpack.py emil $(ARGS)
 
-workcell-build: code-worker incremental-sweep
+workcell-build: js-guest incremental-sweep
 	$(CARGO) build $(if $(filter --locked,$(ARGS)),,--locked) --package workcell-mcp $(ARGS)
 
-workcell-run: code-worker incremental-sweep
+workcell-run: js-guest incremental-sweep
 	$(CARGO) run --locked --package workcell-mcp -- $(ARGS)
 
-workcell-release: code-worker incremental-sweep
+workcell-release: js-guest incremental-sweep
 	$(CARGO) build --locked --release --package workcell-mcp
 
-workcell-check-native: code-worker incremental-sweep
+workcell-check-native: js-guest incremental-sweep
 	$(MAKE) -C workcell check-native
 
-workcell-doc-test: code-worker incremental-sweep
+workcell-doc-test: js-guest incremental-sweep
 	$(CARGO) test --locked --doc --package 'workcell*'
 
 machete:
@@ -158,4 +178,14 @@ hakari:
 	$(CARGO) hakari generate --diff
 	$(CARGO) hakari manage-deps --dry-run
 
-ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test workcell-doc-test gen-docs-check machete hakari
+web:
+	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run typecheck && $(BUN) run test && $(BUN) run build
+
+web-dev:
+	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run dev
+
+.PHONY: web-e2e
+web-e2e:
+	cd $(WEB_DIR) && $(BUN) run build && $(BUN) e2e/run.ts
+
+ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari

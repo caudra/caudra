@@ -23,6 +23,16 @@ Caudra releases ownership on normal exit, process termination, or a crash. A
 running process that has stopped responding still owns its session. Forking an
 active session remains available because the child receives a new ID.
 
+On Linux and macOS, with the experimental
+[web server](/docs/serve/#take-over-a-session) on, a browser signed in to it
+can take over a session that a TUI holds. The TUI saves the session and closes
+its tab with a notice, and the server opens it at once, so `caudra --session <id>`
+then reports the session in use. When no browser opens the session within a
+minute, the server closes it again, and the TUI can open it. Unsaved workbench
+edits, and a sandbox transfer or workspace change under way, keep the session in
+the TUI, also when they start while the TUI saves the session. Other programs
+that hold a session, such as `caudra acp`, cannot be asked to let go of it.
+
 A session is recorded once it holds something worth keeping, such as a prompt, a
 typed draft, or a queued message. Starting Caudra and quitting leaves no session
 behind, so the picker and `caudra --continue` skip it.
@@ -195,7 +205,7 @@ A new session is named from its first prompt right away, trimmed to 100 characte
 
 While the turn runs, the Title job asks its resolved model for a better name and replaces the trimmed text in place. Title follows Fast when unbound. That request is detached from the turn: it never delays a reply, and a failure or timeout leaves the trimmed title standing. It happens once per session, on the first prompt only.
 
-A title you set yourself is never overwritten. Renaming through the session picker, the Lua API, or a fork marks the title as yours, and a generated name arriving afterwards is dropped.
+A title you set yourself is never overwritten. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
 
 Choose its assignment from the Title row in `/model`, described in [Providers](/docs/providers/#model-jobs). Set `agent.generate_titles = false` to keep the trimmed prompt and skip the request.
 
@@ -204,6 +214,10 @@ Choose its assignment from the Title row in `/model`, described in [Providers](/
 Caudra sets the terminal window title to the title of the focused session. It updates the window title when the session gets a new title or you switch to another session. Most terminals, and [Orca](/docs/worktrees/#orca-integration), show the window title on the tab until you name the tab yourself. A session without a title yet leaves the previous window title in place. On exit, a terminal with a title stack gets back the title it had before Caudra started. Once a plugin sets the window title with `caudra.ui.set_window_title`, Caudra stops setting it for the rest of the run.
 
 [Herdr](/docs/worktrees/#herdr-integration) labels a tab with its number rather than with the window title of the program in it, so Caudra leaves the window title alone there. Inside a Herdr pane, Caudra renames the tab to the session title while the tab still shows its number. When the session title changes, Caudra renames the tab again if it still shows the title Caudra gave it. A name you gave the tab stays. Herdr cannot give a tab its number back, so the tab keeps the last title after Caudra exits. A later Caudra in that tab treats a tab named after its own session as its own, as after Herdr restores the pane.
+
+## Pinned and archived sessions
+
+The session picker lists pinned sessions right after the current one, in their pin order, and marks them `pinned` before their age, such as `pinned · 1h`. Archived sessions stay in the picker, marked `archived`. Pin a session with [`caudra storage pin <ID>`](/docs/cli/#caudra-storage), which places it after the other pinned sessions. The experimental [web server](/docs/serve/#pin-archive-and-rename) pins, orders, archives, and renames sessions too, and its sidebar leaves archived sessions out. The TUI reads the same `caudra.db`, so what a browser changes shows the next time the picker opens. A pinned session is always kept by [retention](#retention).
 
 ## Message actions
 
@@ -369,7 +383,7 @@ File revert undoes the file changes that this session's tool calls made after th
 
 The chosen message sets the boundary as in a [conversation revert](#conversation-revert). A user prompt reverts the changes of its own turn too, and any other item keeps the changes made up to it. A message that compaction rewrote counts from its original. Caudra refuses a file revert at a rewritten message whose original it cannot find.
 
-The first **Revert files** or **Revert both** only previews. It counts the files the revert would create, replace, and delete, and the later calls that ran without a record and keep their changes. Repeat the same action to run it. Any other revert or an unrevert drops the preview.
+The first **Revert files** or **Revert both** only previews. It counts the files the revert would create, replace, and delete, and the later calls that ran without a record and keep their changes. Repeat the same action to run it. Any other revert, an unrevert, or a new turn drops the preview. After a new turn, the repeated action is refused, and the next one previews again.
 
 Before writing anything, the revert checks every path it would touch. A path is a conflict when the file changed since it was recorded (`changed`), when another change landed between two of the records (`interleaved`), or when a record could not store it (`unrecorded`). One conflict aborts the whole revert, conversation half included, and the notice lists the conflicts by kind and path. **Revert conversation** still works.
 

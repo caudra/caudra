@@ -1,0 +1,11 @@
+{
+  "id": 3,
+  "prompt": [
+    {
+      "type": "text",
+      "text": "then rename qux"
+    }
+  ],
+  "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+  "expectedRevision": 17
+}

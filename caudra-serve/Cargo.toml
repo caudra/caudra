@@ -1,0 +1,66 @@
+[package]
+name = "caudra-serve"
+description = "The per-user Caudra web server behind `caudra serve`."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+web-ui = ["dep:include_dir"]
+
+[dependencies]
+caudra-agent = { workspace = true }
+caudra-browser = { workspace = true }
+caudra-config = { workspace = true }
+caudra-diff = { workspace = true }
+caudra-files = { workspace = true }
+caudra-link = { workspace = true }
+caudra-storage = { workspace = true }
+caudra-terminal-host = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+futures-lite = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
+getrandom = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
+if-addrs = { workspace = true }
+include_dir = { workspace = true, optional = true }
+jiff = { workspace = true, features = ["serde"] }
+piper = { workspace = true }
+portable-pty = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+socket2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "signal"] }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true, features = ["compat"] }
+tracing = { workspace = true }
+url = { workspace = true }
+workspace-hack.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+rustix = { workspace = true, features = ["fs", "net", "std", "system"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[build-dependencies]
+sha2 = { workspace = true }
+
+[dev-dependencies]
+caudra-agent = { workspace = true, features = ["test-support"] }
+caudra-storage = { workspace = true, features = ["test-support"] }
+caudra-terminal-host = { workspace = true, features = ["test-support"] }
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+test-case = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { workspace = true, features = ["connect"] }
+tracing-subscriber = { workspace = true }

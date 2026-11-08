@@ -1,22 +1,26 @@
-//! The `code` tool's runtime: Python a snippet runs in an isolated interpreter, and the host
+//! The `code` tool's runtime: JavaScript a snippet runs in an isolated runtime, and the host
 //! modules it reaches beyond the language.
 //!
-//! Everything here is protocol-neutral about the script language: the gateway answers name lookups
-//! and calls, and the runner is whatever executes the snippet. A [`module::HostModule`] describes
+//! The gateway answers the snippet's calls and the runner executes the snippet. A [`module::HostModule`] describes
 //! the calls it offers; only the gateway authorizes, records and runs them.
 
 pub mod args;
 pub mod decide;
+pub mod declarations;
 pub mod gateway;
 pub mod history;
 pub mod hosted;
+pub mod js;
 pub mod module;
 pub mod names;
 pub mod output;
 pub mod pstack;
+pub mod render;
 pub mod repeats;
+pub mod resume;
 pub mod runner;
 pub mod tool_module;
+pub mod types;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,6 +31,9 @@ use self::module::ModuleDoc;
 use self::runner::{ReplSlot, SharedRepl};
 use crate::tools::CODE_TOOL_NAME;
 
+/// The language a `code` card highlights a snippet as: TypeScript, which plain JavaScript also is.
+pub const CODE_LANGUAGE: &str = "typescript";
+
 /// Every host module, in the order the `code` tool's description and `help()` list them. The
 /// list is the same for every session; what a session can reach shows in `help()`.
 pub static MODULE_DOCS: &[&ModuleDoc] = &[
@@ -34,9 +41,11 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &crate::mcp::code::module::DOC,
     &decide::DOC,
     &tool_module::IMAGE_DOC,
+    &tool_module::RENDER_DOC,
     &tool_module::HOST_DOC,
     &tool_module::WORKFLOW_DOC,
     &tool_module::AUTOMATION_DOC,
+    &tool_module::BROWSER_DOC,
 ];
 
 /// One agent's `code` state, so a subagent's variables never mix with its parent's. A module that
@@ -48,23 +57,42 @@ pub struct CodeSession {
     /// The read-first calls, as `image.generate`, whose reference this agent has been shown since
     /// its context last lost it.
     references: Arc<Mutex<HashSet<String>>>,
+    /// The ids of the `code` calls in this agent's conversation, oldest first.
+    calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl CodeSession {
     /// `history` says whether the conversation ran `code` before: if it did, the variables those
     /// runs kept died with the agent that ran them, and the next run says so.
     pub fn new(history: &[Message]) -> Self {
-        let ran_before = history.iter().flat_map(|message| &message.content).any(
-            |block| matches!(block, ContentBlock::ToolUse { name, .. } if name == CODE_TOOL_NAME),
-        );
+        let calls: Vec<String> = history
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, name, .. } if name == CODE_TOOL_NAME => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect();
         Self {
-            repl: ReplSlot::shared(ran_before),
+            repl: ReplSlot::shared(!calls.is_empty()),
             references: Arc::default(),
+            calls: Arc::new(Mutex::new(calls)),
         }
     }
 
     pub fn repl(&self) -> &SharedRepl {
         &self.repl
+    }
+
+    /// Adds the `code` call `id` to the conversation and returns every one in it.
+    pub fn conversation_with(&self, id: &str) -> Vec<String> {
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        if !calls.iter().any(|call| call == id) {
+            calls.push(id.to_owned());
+        }
+        calls.clone()
     }
 
     pub fn has_read(&self, call: &str) -> bool {

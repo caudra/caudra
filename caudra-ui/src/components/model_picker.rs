@@ -8,8 +8,10 @@ use ratatui::layout::{Position, Rect};
 use caudra_agent::pstack::roles::{Kind, Seat};
 use caudra_config::ModelPolicy;
 use caudra_config::decisions::{DecisionEndpoint, DecisionKeySource};
+use caudra_config::images::ImageSpec;
 use caudra_grab::grab_scope;
 use caudra_providers::dynamic;
+use caudra_providers::images::{ImageChoice, price_summary};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::ProviderKind;
 use caudra_providers::{Model, ModelPurpose};
@@ -54,6 +56,15 @@ const DECISION_ADD_DETAIL: &str = "opens /login";
 const DECISION_INVALID: &str = "invalid";
 const DECISION_KEY_PREFIX: &str = "key: ";
 const DECISION_SPEC_PREFIX: &str = "@decision:";
+const IMAGES_ROW: &str = "Images";
+const IMAGES_TITLE: &str = " Models · Images ";
+const IMAGES_SECTION: &str = "Image model";
+const IMAGES_DEFAULT_ROW: &str = "Default";
+const IMAGES_DEFAULT_SUFFIX: &str = "default";
+const IMAGES_PICKED_SUFFIX: &str = "picked";
+const IMAGES_DEFAULT_DETAIL: &str = "[images] model, else the first backend with a credential";
+const IMAGE_NO_CREDENTIAL: &str = "no credential: ";
+const IMAGE_SPEC_PREFIX: &str = "@image:";
 const PSTACK_TITLE_PREFIX: &str = " pstack › ";
 const PSTACK_SEAT: &str = " seat ";
 const PSTACK_NEW_SEAT: &str = " new seat";
@@ -102,7 +113,8 @@ fn task_title(task_name: &str) -> String {
     format!("{TASK_TITLE_PREFIX}{task_name} ")
 }
 
-fn decisions_footer_line() -> Vec<Hint> {
+/// The Decisions and Images pages: one choice, then back.
+fn use_footer_line() -> Vec<Hint> {
     vec![Hint::bind(key::ENTER, "use"), Hint::bind(key::ESC, "back")]
 }
 
@@ -128,6 +140,8 @@ pub enum ModelPickerAction {
     /// The endpoint to screen with, `None` for off.
     SelectDecision(Option<String>),
     AddDecisionEndpoint,
+    /// The image model to run, `None` for the default.
+    SelectImage(Option<ImageSpec>),
     /// A pstack kind's seat, `seat: None` for a new one.
     AssignPstack {
         kind: Kind,
@@ -150,6 +164,8 @@ pub struct DecisionChoice {
 }
 
 type DecisionSource = Box<dyn Fn() -> Vec<DecisionChoice>>;
+type ImageSource = Box<dyn Fn() -> Vec<ImageChoice>>;
+type ImagePickSource = Box<dyn Fn() -> Option<ImageSpec>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DecisionRow {
@@ -158,6 +174,14 @@ enum DecisionRow {
     Off,
     Endpoint(String),
     Add,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImageRow {
+    /// The Home row that opens the Images page.
+    Menu,
+    Default,
+    Model(ImageSpec),
 }
 
 struct ModelEntry {
@@ -171,6 +195,7 @@ struct ModelEntry {
     binds: Option<Binding>,
     job: Option<ModelPurpose>,
     decision: Option<DecisionRow>,
+    image: Option<ImageRow>,
     selected: bool,
     free: bool,
     mark: Option<&'static str>,
@@ -196,6 +221,9 @@ impl ModelEntry {
     fn identity(&self) -> RowIdentity {
         if let Some(row) = &self.decision {
             return RowIdentity::Decision(row.clone());
+        }
+        if let Some(row) = &self.image {
+            return RowIdentity::Image(row.clone());
         }
         if let Some(purpose) = self.job {
             return RowIdentity::Job(purpose);
@@ -267,6 +295,7 @@ enum PickerPage {
         seat: Option<usize>,
     },
     Decisions,
+    Images,
     /// Plain models for one task, which the picker's `task_id` names.
     Task,
 }
@@ -275,6 +304,7 @@ enum PickerPage {
 enum RowIdentity {
     Job(ModelPurpose),
     Decision(DecisionRow),
+    Image(ImageRow),
     Binding(Option<ModelPurpose>),
     /// A row in Favorites or Recent, told apart by section because a model can
     /// sit in either.
@@ -289,7 +319,7 @@ impl RowIdentity {
     fn model_spec(&self) -> Option<&str> {
         match self {
             Self::Shortlisted { spec, .. } | Self::ExactModel(spec) => Some(spec),
-            Self::Job(_) | Self::Decision(_) | Self::Binding(_) => None,
+            Self::Job(_) | Self::Decision(_) | Self::Image(_) | Self::Binding(_) => None,
         }
     }
 }
@@ -318,6 +348,10 @@ pub struct ModelPicker {
     active_decision: Option<DecisionEndpoint>,
     decision_choices: Vec<DecisionChoice>,
     decision_source: DecisionSource,
+    image_picked: Option<ImageSpec>,
+    image_choices: Vec<ImageChoice>,
+    image_source: ImageSource,
+    image_pick_source: ImagePickSource,
 }
 
 impl ModelPicker {
@@ -343,6 +377,10 @@ impl ModelPicker {
             active_decision: None,
             decision_choices: Vec::new(),
             decision_source: Box::new(Vec::new),
+            image_picked: None,
+            image_choices: Vec::new(),
+            image_source: Box::new(Vec::new),
+            image_pick_source: Box::new(|| None),
         }
     }
 
@@ -353,6 +391,26 @@ impl ModelPicker {
     ) -> Self {
         self.decision_source = Box::new(source);
         self
+    }
+
+    /// Where the Images page reads its models when it opens, and where every
+    /// open reads the model picked there.
+    pub fn with_image_source(
+        mut self,
+        choices: impl Fn() -> Vec<ImageChoice> + 'static,
+        picked: impl Fn() -> Option<ImageSpec> + 'static,
+    ) -> Self {
+        self.image_source = Box::new(choices);
+        self.image_pick_source = Box::new(picked);
+        self
+    }
+
+    /// The model just picked, so the open page shows it at once.
+    pub fn set_image_pick(&mut self, spec: Option<ImageSpec>) {
+        self.image_picked = spec;
+        if self.picker.is_open() {
+            self.rebuild();
+        }
     }
 
     pub fn set_recents(&mut self, recents: Vec<String>) {
@@ -384,6 +442,7 @@ impl ModelPicker {
         self.current_model = Some(current_model.clone());
         self.model_policy = Some(model_policy.clone());
         self.active_decision = active_decision;
+        self.image_picked = (self.image_pick_source)();
         self.task_id = None;
         self.anchor = None;
         self.needs_rebuild = false;
@@ -455,6 +514,16 @@ impl ModelPicker {
         self.open_decisions_page();
     }
 
+    pub fn open_images(
+        &mut self,
+        current_model: &Model,
+        model_policy: &ModelPolicy,
+        active_decision: Option<DecisionEndpoint>,
+    ) {
+        self.open(current_model, model_policy, active_decision);
+        self.open_images_page();
+    }
+
     fn open_home_page(&mut self) {
         self.page = PickerPage::Home;
         self.binding = None;
@@ -481,10 +550,23 @@ impl ModelPicker {
         self.binding = None;
         self.anchor = None;
         self.decision_choices = (self.decision_source)();
-        self.picker.set_footer_builder(decisions_footer_line);
+        self.picker.set_footer_builder(use_footer_line);
         self.sync_empty_text();
         let entries = self.load_entries();
         self.picker.open(entries, DECISIONS_TITLE);
+        self.preselect_page();
+        self.capture_anchor();
+    }
+
+    fn open_images_page(&mut self) {
+        self.page = PickerPage::Images;
+        self.binding = None;
+        self.anchor = None;
+        self.image_choices = (self.image_source)();
+        self.picker.set_footer_builder(use_footer_line);
+        self.sync_empty_text();
+        let entries = self.load_entries();
+        self.picker.open(entries, IMAGES_TITLE);
         self.preselect_page();
         self.capture_anchor();
     }
@@ -539,7 +621,8 @@ impl ModelPicker {
     }
 
     fn sync_empty_text(&mut self) {
-        let models_listed = self.available.get().is_some() || self.page == PickerPage::Decisions;
+        let models_listed = self.available.get().is_some()
+            || matches!(self.page, PickerPage::Decisions | PickerPage::Images);
         self.picker.set_empty_text(if models_listed {
             NO_MATCHES
         } else {
@@ -560,6 +643,7 @@ impl ModelPicker {
             PickerPage::Pstack { .. } => vec![inherit_entry()],
             PickerPage::Task => Vec::new(),
             PickerPage::Decisions => return self.decision_entries(),
+            PickerPage::Images => return self.image_entries(),
         };
         for entry in &mut entries {
             self.mark_selection(entry, &current_spec);
@@ -658,8 +742,29 @@ impl ModelPicker {
         ModelPurpose::ALL
             .into_iter()
             .map(|purpose| job_entry(purpose, current_model, model_policy))
-            .chain([decisions_menu_entry(self.active_decision.as_ref())])
+            .chain([
+                decisions_menu_entry(self.active_decision.as_ref()),
+                images_menu_entry(self.image_picked.as_ref()),
+            ])
             .collect()
+    }
+
+    /// Default, then every model of every backend, signed-in backends first.
+    /// The picked model, or Default when none is, is the selected row.
+    fn image_entries(&self) -> Vec<ModelEntry> {
+        let default = image_entry(
+            ImageRow::Default,
+            IMAGES_DEFAULT_ROW,
+            IMAGES_SECTION,
+            None,
+            IMAGES_DEFAULT_DETAIL.into(),
+            self.image_picked.is_none(),
+        );
+        let models = self.image_choices.iter().map(|choice| {
+            let selected = self.image_picked.as_ref() == Some(&choice.spec);
+            image_choice_entry(choice, selected)
+        });
+        std::iter::once(default).chain(models).collect()
     }
 
     /// Off, every configured endpoint in name order, then the row that adds
@@ -700,7 +805,7 @@ impl ModelPicker {
                 Some(model) => entry.spec == *model,
                 None => seat.is_some() && entry.spec == INHERIT_SPEC,
             },
-            PickerPage::Decisions => false,
+            PickerPage::Decisions | PickerPage::Images => false,
         };
     }
 
@@ -728,7 +833,7 @@ impl ModelPicker {
                         .select_item_by(|entry| entry.job == Some(ModelPurpose::Chat));
                 }
             }
-            PickerPage::Job(_) | PickerPage::Decisions => {
+            PickerPage::Job(_) | PickerPage::Decisions | PickerPage::Images => {
                 if let Some(spec) = self.bound_spec().map(str::to_owned) {
                     self.preselect_spec(&spec);
                 } else {
@@ -853,6 +958,7 @@ impl ModelPicker {
         if key.code == KeyCode::Esc && self.page != PickerPage::Home {
             match self.page {
                 PickerPage::Job(purpose) => self.return_home(|entry| entry.job == Some(purpose)),
+                PickerPage::Images => self.return_home(|entry| entry.image == Some(ImageRow::Menu)),
                 _ => self.return_home(|entry| entry.decision == Some(DecisionRow::Menu)),
             }
             return ModelPickerAction::Consumed;
@@ -898,8 +1004,18 @@ impl ModelPicker {
                 DecisionRow::Endpoint(name) => ModelPickerAction::SelectDecision(Some(name)),
                 DecisionRow::Add => ModelPickerAction::AddDecisionEndpoint,
             },
+            PickerAction::Select(ModelEntry {
+                image: Some(row), ..
+            }) => match row {
+                ImageRow::Menu => {
+                    self.open_images_page();
+                    ModelPickerAction::Consumed
+                }
+                ImageRow::Default => ModelPickerAction::SelectImage(None),
+                ImageRow::Model(spec) => ModelPickerAction::SelectImage(Some(spec)),
+            },
             PickerAction::Select(entry) => match self.page {
-                PickerPage::Decisions => ModelPickerAction::Consumed,
+                PickerPage::Decisions | PickerPage::Images => ModelPickerAction::Consumed,
                 PickerPage::Task => match self.task_id.take() {
                     Some(task_id) => ModelPickerAction::SelectForTask {
                         task_id,
@@ -995,6 +1111,7 @@ fn job_entry_with_binding(
         binds: binding,
         job: Some(purpose),
         decision: None,
+        image: None,
         selected: false,
         free: false,
         mark: None,
@@ -1034,6 +1151,7 @@ fn binding_row(id: &str, detail: &str, binds: Option<Binding>) -> ModelEntry {
         binds,
         job: None,
         decision: None,
+        image: None,
         selected: false,
         free: false,
         mark: None,
@@ -1054,6 +1172,7 @@ fn inherit_entry() -> ModelEntry {
         binds: None,
         job: None,
         decision: None,
+        image: None,
         selected: false,
         free: false,
         mark: None,
@@ -1079,6 +1198,7 @@ fn saved_binding_entry(spec: &str) -> ModelEntry {
         binds: Some(Binding::Exact(spec.to_string())),
         job: None,
         decision: None,
+        image: None,
         selected: true,
         free: false,
         mark: None,
@@ -1154,6 +1274,84 @@ fn decision_entry(
         binds: None,
         job: None,
         decision: Some(row),
+        image: None,
+        selected,
+        free: false,
+        mark: None,
+    }
+    .with_search_text()
+}
+
+/// The Jobs row that opens the Images page: the picked model, or default.
+fn images_menu_entry(picked: Option<&ImageSpec>) -> ModelEntry {
+    let (suffix, detail) = match picked {
+        Some(spec) => (IMAGES_PICKED_SUFFIX, spec.to_string()),
+        None => (IMAGES_DEFAULT_SUFFIX, IMAGES_DEFAULT_DETAIL.to_owned()),
+    };
+    image_entry(
+        ImageRow::Menu,
+        IMAGES_ROW,
+        JOBS_SECTION,
+        Some(suffix.into()),
+        detail,
+        false,
+    )
+}
+
+/// A model under its backend, priced from the model file. A backend without
+/// a credential still lists, with what to do about it.
+fn image_choice_entry(choice: &ImageChoice, selected: bool) -> ModelEntry {
+    let label = choice
+        .entry
+        .as_ref()
+        .map_or(choice.spec.model.as_str(), |entry| {
+            entry.display_name.as_str()
+        });
+    let price = choice
+        .entry
+        .as_ref()
+        .and_then(|entry| price_summary(&entry.pricing));
+    let detail = match &choice.login_hint {
+        Some(hint) => format!(
+            "{}{DETAIL_SEPARATOR}{IMAGE_NO_CREDENTIAL}{hint}",
+            choice.spec
+        ),
+        None => choice.spec.to_string(),
+    };
+    image_entry(
+        ImageRow::Model(choice.spec.clone()),
+        label,
+        &choice.backend_display,
+        price,
+        detail,
+        selected,
+    )
+}
+
+fn image_entry(
+    row: ImageRow,
+    label: &str,
+    section: &str,
+    suffix: Option<String>,
+    detail: String,
+    selected: bool,
+) -> ModelEntry {
+    let key = match &row {
+        ImageRow::Model(spec) => spec.to_string(),
+        ImageRow::Menu | ImageRow::Default => label.to_owned(),
+    };
+    ModelEntry {
+        spec: format!("{IMAGE_SPEC_PREFIX}{key}"),
+        id: label.into(),
+        provider_display: section.into(),
+        suffix,
+        detail,
+        search_text: String::new(),
+        claimed_by: Vec::new(),
+        binds: None,
+        job: None,
+        decision: None,
+        image: Some(row),
         selected,
         free: false,
         mark: None,
@@ -1249,6 +1447,7 @@ fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
             binds: Some(Binding::Exact(spec.to_string())),
             job: None,
             decision: None,
+            image: None,
             selected: false,
             free,
             mark: None,
@@ -1266,8 +1465,21 @@ mod tests {
     use caudra_config::decisions::DecisionProtocol;
     use caudra_providers::ModelInfo;
     use caudra_providers::ModelPricing;
+    use caudra_providers::images::{ImageModel, ImagePricing};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use test_case::test_case;
+
+    const IMAGE_BACKEND: &str = "bfl";
+    const IMAGE_BACKEND_DISPLAY: &str = "Black Forest Labs";
+    const PRICED_IMAGE_ID: &str = "flux-2-pro";
+    const PRICED_IMAGE: &str = "bfl/flux-2-pro";
+    const PRICED_IMAGE_LABEL: &str = "FLUX-2-PRO";
+    const PRICED_IMAGE_PRICE: &str = "$0.03/MP";
+    const SIGNED_OUT_IMAGE_ID: &str = "seedream-4";
+    const SIGNED_OUT_IMAGE: &str = "fal/seedream-4";
+    const SIGNED_OUT_DISPLAY: &str = "fal.ai";
+    const IMAGE_LOGIN_HINT: &str = "run `caudra auth login --image fal`, or set FAL_KEY";
+    const UNEXPECTED_IMAGE_ACTION: &str = "enter on an image row picks a model";
 
     const SAME_SIZED_LIST: &str = "a republished list of the same length is still a new list";
     const SWAPPED_SPEC: &str = "zai/glm-5";
@@ -2415,6 +2627,192 @@ mod tests {
             selected_decision(&p),
             Some(DecisionRow::Endpoint(SECOND_ENDPOINT.into()))
         );
+    }
+
+    fn image_spec(spec: &str) -> ImageSpec {
+        spec.parse().unwrap()
+    }
+
+    fn image_choices() -> Vec<ImageChoice> {
+        let model = |id: &str, pricing: ImagePricing| ImageModel {
+            backend: IMAGE_BACKEND.into(),
+            id: id.into(),
+            display_name: id.to_uppercase(),
+            default: false,
+            pricing,
+            max_references: 0,
+            qualities: Vec::new(),
+            seed: false,
+            note: None,
+            source: String::new(),
+        };
+        vec![
+            ImageChoice {
+                spec: image_spec(PRICED_IMAGE),
+                backend_display: IMAGE_BACKEND_DISPLAY.into(),
+                entry: Some(model(
+                    PRICED_IMAGE_ID,
+                    ImagePricing::PerMegapixel {
+                        first: 0.03,
+                        extra: 0.015,
+                        input: 0.0,
+                    },
+                )),
+                login_hint: None,
+            },
+            ImageChoice {
+                spec: image_spec(SIGNED_OUT_IMAGE),
+                backend_display: SIGNED_OUT_DISPLAY.into(),
+                entry: None,
+                login_hint: Some(IMAGE_LOGIN_HINT.into()),
+            },
+        ]
+    }
+
+    fn images_picker(picked: Option<&'static str>) -> ModelPicker {
+        ModelPicker::new(test_models())
+            .with_image_source(image_choices, move || picked.map(image_spec))
+    }
+
+    fn image_rows(picker: &ModelPicker) -> Vec<ImageRow> {
+        picker
+            .load_entries()
+            .into_iter()
+            .filter_map(|entry| entry.image)
+            .collect()
+    }
+
+    fn selected_image(picker: &ModelPicker) -> Option<ImageRow> {
+        picker
+            .picker
+            .selected_item()
+            .and_then(|entry| entry.image.clone())
+    }
+
+    fn select_image(picker: &mut ModelPicker, row: ImageRow) {
+        let selected = picker.track_anchor(|p| {
+            p.picker
+                .select_item_by(|entry| entry.image == Some(row.clone()))
+        });
+        assert!(selected);
+    }
+
+    fn open_images(picker: &mut ModelPicker) {
+        picker.open_images(&current_model(SONNET_SPEC), &ModelPolicy::default(), None);
+    }
+
+    #[test_case(None, IMAGES_DEFAULT_SUFFIX, IMAGES_DEFAULT_DETAIL; "default")]
+    #[test_case(Some(PRICED_IMAGE), IMAGES_PICKED_SUFFIX, PRICED_IMAGE; "picked")]
+    fn home_lists_the_images_row_after_decisions(
+        picked: Option<&'static str>,
+        suffix: &str,
+        detail: &str,
+    ) {
+        let mut p = images_picker(picked);
+        open_picker(&mut p, SONNET_SPEC);
+
+        let entries = p.load_entries();
+        let index = entries
+            .iter()
+            .position(|entry| entry.image == Some(ImageRow::Menu))
+            .unwrap();
+        let row = &entries[index];
+        assert_eq!(index, ModelPurpose::ALL.len() + 1);
+        assert_eq!(row.section(), Some(JOBS_SECTION));
+        assert_eq!(row.label(), IMAGES_ROW);
+        assert_eq!(row.suffix(), Some(suffix));
+        assert_eq!(row.detail, detail);
+    }
+
+    #[test]
+    fn the_images_row_opens_its_page_and_escape_returns_to_it() {
+        let mut p = images_picker(None);
+        open_picker(&mut p, SONNET_SPEC);
+        select_image(&mut p, ImageRow::Menu);
+
+        assert!(matches!(
+            p.handle_key(key(KeyCode::Enter)),
+            ModelPickerAction::Consumed
+        ));
+        assert_eq!(p.page, PickerPage::Images);
+        assert!(render(&mut p).contains(SIGNED_OUT_DISPLAY));
+
+        assert!(matches!(
+            p.handle_key(key(KeyCode::Esc)),
+            ModelPickerAction::Consumed
+        ));
+        assert_eq!(p.page, PickerPage::Home);
+        assert_eq!(selected_image(&p), Some(ImageRow::Menu));
+    }
+
+    #[test_case(None, ImageRow::Default; "default")]
+    #[test_case(Some(SIGNED_OUT_IMAGE), ImageRow::Model(image_spec(SIGNED_OUT_IMAGE)); "picked")]
+    fn the_images_page_lists_default_then_every_model(
+        picked: Option<&'static str>,
+        preselected: ImageRow,
+    ) {
+        let mut p = images_picker(picked);
+        open_images(&mut p);
+
+        assert_eq!(
+            image_rows(&p),
+            [
+                ImageRow::Default,
+                ImageRow::Model(image_spec(PRICED_IMAGE)),
+                ImageRow::Model(image_spec(SIGNED_OUT_IMAGE)),
+            ]
+        );
+        assert_eq!(selected_image(&p), Some(preselected));
+    }
+
+    #[test_case(PRICED_IMAGE, PRICED_IMAGE_LABEL, Some(PRICED_IMAGE_PRICE), PRICED_IMAGE; "priced")]
+    #[test_case(SIGNED_OUT_IMAGE, SIGNED_OUT_IMAGE_ID, None, IMAGE_LOGIN_HINT; "signed_out")]
+    fn image_rows_show_price_and_credential(
+        spec: &str,
+        label: &str,
+        suffix: Option<&str>,
+        detail: &str,
+    ) {
+        let mut p = images_picker(None);
+        open_images(&mut p);
+
+        let row = p
+            .load_entries()
+            .into_iter()
+            .find(|entry| entry.image == Some(ImageRow::Model(image_spec(spec))))
+            .unwrap();
+        assert_eq!(row.label(), label);
+        assert_eq!(row.suffix(), suffix);
+        assert!(row.detail.contains(detail), "{}", row.detail);
+    }
+
+    #[test_case(ImageRow::Default, None; "default")]
+    #[test_case(ImageRow::Model(image_spec(PRICED_IMAGE)), Some(PRICED_IMAGE); "model")]
+    fn enter_on_an_image_row_names_the_model(row: ImageRow, expected: Option<&str>) {
+        let mut p = images_picker(None);
+        open_images(&mut p);
+        select_image(&mut p, row);
+
+        let ModelPickerAction::SelectImage(spec) = p.handle_key(key(KeyCode::Enter)) else {
+            panic!("{UNEXPECTED_IMAGE_ACTION}");
+        };
+        assert_eq!(spec.map(|spec| spec.to_string()).as_deref(), expected);
+    }
+
+    #[test]
+    fn a_new_pick_moves_the_selected_mark() {
+        let mut p = images_picker(None);
+        open_images(&mut p);
+
+        p.set_image_pick(Some(image_spec(PRICED_IMAGE)));
+
+        let marked: Vec<_> = p
+            .load_entries()
+            .into_iter()
+            .filter(|entry| entry.selected)
+            .filter_map(|entry| entry.image)
+            .collect();
+        assert_eq!(marked, [ImageRow::Model(image_spec(PRICED_IMAGE))]);
     }
 
     fn discovered(id: &str, pricing: ModelPricing) -> ModelInfo {

@@ -255,7 +255,7 @@ impl CallScope {
             message,
             url,
             action: response.action,
-            by: response.by,
+            by: response.by.clone(),
             answers: std::mem::take(&mut response.answers),
         });
         Some(response)

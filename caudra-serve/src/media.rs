@@ -1,0 +1,1219 @@
+use std::fs::File;
+use std::future::{self, Future};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{self, post};
+use axum::{Extension, Json, Router};
+use caudra_browser::render::FRAME_CSP;
+use caudra_storage::media::{MediaHash, MediaStore};
+use caudra_storage::sessions::SessionDatabase;
+use futures_util::StreamExt;
+use http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
+};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+use crate::auth::{
+    Auth, PLAYBACK_TICKET_LIFETIME, Principal, require_admitted_origin, require_principal,
+};
+use crate::link::spawn_blocking;
+use crate::node::NodeState;
+
+#[cfg(test)]
+pub(crate) const PREFIX: &str = "/media/";
+pub(crate) const PATH: &str = "/media/{sha256}";
+pub(crate) const FRAME_PATH: &str = "/media/{sha256}/frame";
+pub(crate) const FRAME_TICKET_PATH: &str = "/media/{sha256}/frame-ticket";
+pub(crate) const SVG_FRAME_PATH: &str = "/media/{sha256}/svg-frame";
+pub(crate) const SVG_FRAME_TICKET_PATH: &str = "/media/{sha256}/svg-frame-ticket";
+pub(crate) const PLAY_PATH: &str = "/media/{sha256}/play";
+pub(crate) const PLAY_TICKET_PATH: &str = "/media/{sha256}/play-ticket";
+const HASH_SEGMENT: &str = "{sha256}";
+pub(crate) const CSP: &str = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'";
+pub(crate) const SVG_FRAME_CSP: &str =
+    "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
+pub(crate) const PLAYBACK_CACHE: &str = "private, no-store";
+const BYTE_RANGES: &str = "bytes";
+const PLAYABLE_TYPES: [&str; 2] = ["audio/", "video/"];
+pub(crate) const NOT_PLAYABLE: &str =
+    "Only audio and video play in the browser. Download this file instead.";
+pub(crate) const NOT_SVG: &str = "Only an SVG image opens in an SVG frame.";
+const SNIFF_BYTES: usize = 4096;
+const HTML_KIND: Kind = ("text/html; charset=utf-8", "html");
+pub(crate) const SVG_KIND: Kind = ("image/svg+xml", "svg");
+pub(crate) const PDF_KIND: Kind = ("application/pdf", "pdf");
+
+/// The media routes, for a page this server served: the ones that mint
+/// tickets with a credential, and the ones a ticket opens. Every reply runs
+/// sandboxed, refusals included, unless it set a policy of its own.
+pub(crate) fn routes() -> Router<Arc<NodeState>> {
+    let credentialed = Router::new()
+        .route(PATH, routing::get(get))
+        .route(FRAME_TICKET_PATH, post(frame_ticket))
+        .route(SVG_FRAME_TICKET_PATH, post(svg_frame_ticket))
+        .route(PLAY_TICKET_PATH, post(play_ticket))
+        .route_layer(middleware::from_fn(require_principal));
+    Router::new()
+        .route(FRAME_PATH, routing::get(frame))
+        .route(SVG_FRAME_PATH, routing::get(svg_frame))
+        .route(PLAY_PATH, routing::get(play))
+        .merge(credentialed)
+        .route_layer(middleware::from_fn(require_admitted_origin))
+        .layer(middleware::map_response(sandboxed))
+}
+
+async fn sandboxed(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry(CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(CSP));
+    response
+}
+
+/// A sniffed content type and the file extension that goes with it.
+pub(crate) type Kind = (&'static str, &'static str);
+
+/// What a request for a stored hash gets, and which kind of reference to it
+/// lets the request through.
+#[derive(Clone, Copy)]
+enum Delivery {
+    Download,
+    Play,
+    Html,
+    Svg,
+}
+
+impl Delivery {
+    /// Where the node under `prefix` serves `hash` this way.
+    fn path(self, prefix: &str, hash: &MediaHash) -> String {
+        let route = match self {
+            Self::Download => PATH,
+            Self::Play => PLAY_PATH,
+            Self::Html => FRAME_PATH,
+            Self::Svg => SVG_FRAME_PATH,
+        };
+        format!("{prefix}{}", route.replace(HASH_SEGMENT, &hash.to_string()))
+    }
+
+    fn admit(self, kind: Kind) -> Result<(), Refusal> {
+        match self {
+            Self::Download => Ok(()),
+            Self::Play if playable(kind) => Ok(()),
+            Self::Play => Err(Refusal::NotPlayable),
+            Self::Html if kind == HTML_KIND => Ok(()),
+            Self::Html => Err(Refusal::Status(StatusCode::NOT_FOUND)),
+            Self::Svg if kind == SVG_KIND => Ok(()),
+            Self::Svg => Err(Refusal::NotSvg),
+        }
+    }
+}
+
+/// Why a media request gets no bytes. When the bytes exist but the route
+/// does not serve their kind, the reply says so.
+pub(crate) enum Refusal {
+    Status(StatusCode),
+    NotPlayable,
+    NotSvg,
+}
+
+impl From<StatusCode> for Refusal {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::NotPlayable => (StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_PLAYABLE).into_response(),
+            Self::NotSvg => (StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_SVG).into_response(),
+        }
+    }
+}
+
+struct MediaFile {
+    file: File,
+    size: u64,
+    kind: Kind,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FrameTicketReply {
+    url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlayTicketReply {
+    url: String,
+    expires_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TicketQuery {
+    ticket: Option<String>,
+}
+
+impl TicketQuery {
+    pub(crate) fn ticket(&self) -> &str {
+        self.ticket.as_deref().unwrap_or_default()
+    }
+}
+
+pub(crate) async fn frame_ticket(
+    State(state): State<Arc<NodeState>>,
+    Path(hash): Path<String>,
+    Extension(holder): Extension<Principal>,
+) -> Result<Json<FrameTicketReply>, Refusal> {
+    let scope = published(&state, &hash, Delivery::Html).await?;
+    Ok(Json(frame_ticket_reply(&state.auth, scope, holder)?))
+}
+
+pub(crate) async fn svg_frame_ticket(
+    State(state): State<Arc<NodeState>>,
+    Path(hash): Path<String>,
+    Extension(holder): Extension<Principal>,
+) -> Result<Json<FrameTicketReply>, Refusal> {
+    let scope = published(&state, &hash, Delivery::Svg).await?;
+    Ok(Json(frame_ticket_reply(&state.auth, scope, holder)?))
+}
+
+/// Where `delivery` serves `hash`, once a session refers to it in a form
+/// that route serves.
+async fn published(
+    state: &Arc<NodeState>,
+    hash: &str,
+    delivery: Delivery,
+) -> Result<String, Refusal> {
+    let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+    let scope = delivery.path(&state.prefix, &hash);
+    open(Arc::clone(state), hash, delivery).await?;
+    Ok(scope)
+}
+
+/// A single-use ticket for the frame document at `scope`.
+pub(crate) fn frame_ticket_reply(
+    auth: &Auth,
+    scope: String,
+    holder: Principal,
+) -> Result<FrameTicketReply, StatusCode> {
+    let ticket = auth
+        .mint_workbench_ticket(scope.clone(), holder, Instant::now())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(FrameTicketReply {
+        url: ticketed(&scope, ticket.expose()),
+    })
+}
+
+pub(crate) async fn frame(
+    State(state): State<Arc<NodeState>>,
+    Path(hash): Path<String>,
+    Query(query): Query<TicketQuery>,
+) -> Result<Response, Refusal> {
+    let (body, size) = framed(state, &hash, &query, Delivery::Html).await?;
+    Ok(document(body, size, HTML_KIND, FRAME_CSP)?)
+}
+
+pub(crate) async fn svg_frame(
+    State(state): State<Arc<NodeState>>,
+    Path(hash): Path<String>,
+    Query(query): Query<TicketQuery>,
+) -> Result<Response, Refusal> {
+    let (body, size) = framed(state, &hash, &query, Delivery::Svg).await?;
+    Ok(svg_document(body, size)?)
+}
+
+/// The bytes a fresh single-use ticket opens as a frame document.
+async fn framed(
+    state: Arc<NodeState>,
+    hash: &str,
+    query: &TicketQuery,
+    delivery: Delivery,
+) -> Result<(Body, u64), Refusal> {
+    let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+    state
+        .auth
+        .redeem_workbench_ticket(
+            query.ticket(),
+            &delivery.path(&state.prefix, &hash),
+            Instant::now(),
+        )
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let MediaFile { file, size, .. } = open(state, hash, delivery).await?;
+    let body = Body::from_stream(ReaderStream::new(
+        tokio::fs::File::from_std(file).take(size),
+    ));
+    Ok((body, size))
+}
+
+pub(crate) fn svg_document(body: Body, size: u64) -> Result<Response, StatusCode> {
+    document(body, size, SVG_KIND, SVG_FRAME_CSP)
+}
+
+fn document(body: Body, size: u64, kind: Kind, csp: &'static str) -> Result<Response, StatusCode> {
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind.0));
+    headers.insert(CONTENT_LENGTH, header(&size.to_string())?);
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
+    Ok(response)
+}
+
+pub(crate) async fn play_ticket(
+    State(state): State<Arc<NodeState>>,
+    Path(hash): Path<String>,
+    Extension(holder): Extension<Principal>,
+) -> Result<Json<PlayTicketReply>, Refusal> {
+    let scope = published(&state, &hash, Delivery::Play).await?;
+    Ok(Json(play_ticket_reply(&state.auth, scope, holder)?))
+}
+
+/// A ticket for every request a media element sends for `scope` until it
+/// expires, and when that is.
+pub(crate) fn play_ticket_reply(
+    auth: &Auth,
+    scope: String,
+    holder: Principal,
+) -> Result<PlayTicketReply, StatusCode> {
+    let expires_at = Timestamp::now()
+        .checked_add(PLAYBACK_TICKET_LIFETIME)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let ticket = auth
+        .mint_playback_ticket(scope.clone(), holder, Instant::now())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(PlayTicketReply {
+        url: ticketed(&scope, ticket.expose()),
+        expires_at,
+    })
+}
+
+/// Audio or video for a media element that sends a playback ticket, in the
+/// range it asks for. The reply ends when the ticket's device signs out.
+pub(crate) async fn play(
+    State(state): State<Arc<NodeState>>,
+    Path(hash): Path<String>,
+    Query(query): Query<TicketQuery>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+    let closed = state
+        .auth
+        .admit_playback_ticket(
+            query.ticket(),
+            &Delivery::Play.path(&state.prefix, &hash),
+            Instant::now(),
+        )
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let MediaFile { file, size, kind } = open(state, hash, Delivery::Play).await?;
+    let response = ranged(file, size, None, &headers, closed.cancelled_owned()).await?;
+    Ok(playback(response, kind))
+}
+
+/// What every playback reply carries, for a stored hash or a project file:
+/// no copy kept, the sniffed type, and the media sandbox.
+pub(crate) fn playback(mut response: Response, kind: Kind) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (CACHE_CONTROL, PLAYBACK_CACHE),
+        (CONTENT_TYPE, kind.0),
+        (ACCEPT_RANGES, BYTE_RANGES),
+        (CONTENT_SECURITY_POLICY, CSP),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+pub(crate) fn playable(kind: Kind) -> bool {
+    PLAYABLE_TYPES
+        .iter()
+        .any(|prefix| kind.0.starts_with(prefix))
+}
+
+fn ticketed(scope: &str, ticket: &str) -> String {
+    let separator = if scope.contains('?') { '&' } else { '?' };
+    format!("{scope}{separator}ticket={ticket}")
+}
+
+pub(crate) async fn get(
+    State(state): State<Arc<NodeState>>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+    let etag = format!("\"{hash}\"");
+    let MediaFile { file, size, kind } = open(state, hash, Delivery::Download).await?;
+
+    let not_modified = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|tag| tag.trim().trim_start_matches("W/") == etag || tag.trim() == "*")
+        });
+    let mut response = if not_modified {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ranged(file, size, Some(&etag), &headers, future::pending()).await?
+    };
+    let headers = response.headers_mut();
+    headers.insert(ETAG, header(&etag)?);
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static(BYTE_RANGES));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(kind.0));
+    headers.insert(
+        CONTENT_DISPOSITION,
+        header(&format!("inline; filename=\"media.{}\"", kind.1))?,
+    );
+    Ok(response)
+}
+
+/// The `size` bytes of `file`, or the one range `headers` asks for while
+/// `etag` still names them, until `until` cuts the reply short.
+pub(crate) async fn ranged(
+    file: File,
+    size: u64,
+    etag: Option<&str>,
+    headers: &HeaderMap,
+    until: impl Future<Output = ()> + Send + 'static,
+) -> Result<Response, StatusCode> {
+    let selected = headers
+        .get(RANGE)
+        .filter(|_| {
+            headers
+                .get(IF_RANGE)
+                .is_none_or(|value| etag.is_some_and(|etag| value == etag))
+        })
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| byte_range(value, size))
+        });
+    let partial = selected.is_some();
+    let Some(range) = selected.unwrap_or(Some(0..size)) else {
+        return Ok((
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(CONTENT_RANGE, format!("bytes */{size}"))],
+        )
+            .into_response());
+    };
+    let length = range.end - range.start;
+    let mut file = tokio::fs::File::from_std(file);
+    file.seek(SeekFrom::Start(range.start))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut response =
+        Body::from_stream(ReaderStream::new(file.take(length)).take_until(until)).into_response();
+    if partial {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            CONTENT_RANGE,
+            header(&format!("bytes {}-{}/{size}", range.start, range.end - 1))?,
+        );
+    }
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, header(&length.to_string())?);
+    Ok(response)
+}
+
+async fn open(
+    state: Arc<NodeState>,
+    hash: MediaHash,
+    delivery: Delivery,
+) -> Result<MediaFile, Refusal> {
+    spawn_blocking(move || -> Result<MediaFile, Refusal> {
+        let database =
+            SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
+        let visible = state
+            .host
+            .session_visibility()
+            .snapshot(&state.state_dir)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let referenced = match delivery {
+            Delivery::Html => {
+                database.references_html_render_where(&hash, |id| visible.contains(id))
+            }
+            Delivery::Download | Delivery::Play | Delivery::Svg => {
+                database.references_media_where(&hash, |id| visible.contains(id))
+            }
+        };
+        if !referenced.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+            return Err(StatusCode::NOT_FOUND.into());
+        }
+        let mut file =
+            File::open(MediaStore::new(&state.state_dir).path(&hash)).map_err(|error| {
+                if error.kind() == ErrorKind::NotFound {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            })?;
+        let size = file
+            .metadata()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .len();
+        let kind = sniff(&mut file).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        delivery.admit(kind)?;
+        Ok(MediaFile { file, size, kind })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+/// The kind of `file` from its first bytes, leaving it at its start.
+pub(crate) fn sniff(file: &mut File) -> io::Result<Kind> {
+    let mut prefix = [0; SNIFF_BYTES];
+    let count = file.read(&mut prefix)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(content_type(&prefix[..count]))
+}
+
+fn header(value: &str) -> Result<HeaderValue, StatusCode> {
+    HeaderValue::from_str(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn byte_range(value: &str, size: u64) -> Option<Range<u64>> {
+    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if size == 0
+        || !start
+            .bytes()
+            .chain(end.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    if start.is_empty() {
+        let count: u64 = end.parse().ok()?;
+        return (count > 0).then_some(size.saturating_sub(count)..size);
+    }
+    let start: u64 = start.parse().ok()?;
+    let end = if end.is_empty() {
+        size
+    } else {
+        end.parse::<u64>().ok()?.saturating_add(1).min(size)
+    };
+    (start < end && start < size).then_some(start..end)
+}
+
+pub(crate) fn content_type(bytes: &[u8]) -> Kind {
+    let bytes = &bytes[..bytes.len().min(SNIFF_BYTES)];
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return ("image/png", "png");
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return ("image/jpeg", "jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return ("image/gif", "gif");
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return ("image/webp", "webp");
+    }
+    if bytes.get(4..8) == Some(b"ftyp") && matches!(bytes.get(8..12), Some(b"avif" | b"avis")) {
+        return ("image/avif", "avif");
+    }
+    if bytes.starts_with(b"BM") && bytes.get(6..10) == Some(&[0; 4]) {
+        return ("image/bmp", "bmp");
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return PDF_KIND;
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        return ("audio/wav", "wav");
+    }
+    if bytes.starts_with(b"OggS") {
+        return ("audio/ogg", "ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return ("audio/flac", "flac");
+    }
+    if bytes.starts_with(b"ID3") || bytes.starts_with(b"\xff\xfb") {
+        return ("audio/mpeg", "mp3");
+    }
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return ("video/mp4", "mp4");
+    }
+    if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
+        return ("video/webm", "webm");
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let text = text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .to_ascii_lowercase();
+    if text.starts_with("<svg") || text.starts_with("<?xml") && text.contains("<svg") {
+        return SVG_KIND;
+    }
+    if text.starts_with("<!doctype html") || text.starts_with("<html") {
+        return HTML_KIND;
+    }
+    if !bytes.contains(&0) && str::from_utf8(bytes).is_ok() {
+        return ("text/plain; charset=utf-8", "txt");
+    }
+    ("application/octet-stream", "bin")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use caudra_agent::code::output::{CodeCall, CodeOutput, HostedResult};
+    use caudra_agent::tools::native::html_render;
+    use caudra_agent::{StoredSession, ToolOutput};
+    use caudra_storage::id::CaudraId;
+    use caudra_storage::media::{MediaHash, MediaStore};
+    use caudra_storage::sessions::{SessionDatabase, SessionLease};
+    use http::header::{
+        ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+        CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, REFERRER_POLICY,
+        X_CONTENT_TYPE_OPTIONS,
+    };
+    use http::{Method, StatusCode};
+    use jiff::Timestamp;
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::{
+        BYTE_RANGES, CSP, Delivery, FRAME_CSP, FrameTicketReply, NOT_PLAYABLE, NOT_SVG,
+        PLAYBACK_CACHE, PREFIX, PlayTicketReply, SVG_FRAME_CSP, SVG_KIND, ticketed,
+    };
+    use crate::auth::{PLAYBACK_TICKET_LIFETIME, Principal, TICKET_LIFETIME};
+    use crate::devices::DEVICES_PATH;
+    use crate::node::SELF_PREFIX;
+    use crate::routes::{NO_REFERRER, NO_SNIFF};
+    use crate::test_server::TestServer;
+    use crate::workbench::{self, file_scope};
+
+    const HTML: &str = "<!doctype html><h1>Preview</h1>";
+    const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
+    const VIDEO: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom";
+    const AUDIO: &[u8] = b"OggS\0\x02\0\0\0\0\0\0\0\0";
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    const VIDEO_TYPE: &str = "video/mp4";
+    const AUDIO_TYPE: &str = "audio/ogg";
+    const FRAME_TICKET: &str = "frame-ticket";
+    const SVG_FRAME_TICKET: &str = "svg-frame-ticket";
+    const PLAY_TICKET: &str = "play-ticket";
+    const MODEL: &str = "test/model";
+    const CALL: &str = "media-call";
+    const SAVED_PATH: &str = "saved.bin";
+    const FIXTURE_BYTES: &[u8] = b"hello";
+    const FIXTURE_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const FIXTURE_WORKTREE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    const FIXTURE_VIDEO: &str = "recordings/run 1.mp4";
+    const FIXTURE_SVG: &str = "docs/diagram.svg";
+    const FIXTURE_EXPIRY: i64 = 1_800_000_000;
+    const FRAME_FIXTURE: &str = "web/src/media/frame-ticket.json";
+    const PLAY_FIXTURE: &str = "web/src/media/play-ticket.json";
+    const SVG_FRAME_FIXTURE: &str = "web/src/media/svg-frame-ticket.json";
+
+    enum Change {
+        AnotherHash,
+        OwnSignOut,
+        EverySignOut,
+        AnotherSignOut,
+    }
+
+    fn seeded(server: &TestServer, bytes: &[u8]) -> String {
+        seeded_with(server, bytes, |output| output)
+    }
+
+    fn seeded_with(
+        server: &TestServer,
+        bytes: &[u8],
+        wrap: impl FnOnce(ToolOutput) -> ToolOutput,
+    ) -> String {
+        let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
+        let path = html_render::url(&media);
+        save(
+            server,
+            wrap(ToolOutput::HtmlRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+            }),
+        );
+        path
+    }
+
+    /// Media a session saved as a file, which any viewer may show but no
+    /// HTML frame runs.
+    fn saved(server: &TestServer, bytes: &[u8]) -> String {
+        let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
+        let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+        save(
+            server,
+            ToolOutput::SavedImage {
+                path: SAVED_PATH.into(),
+                text: String::new(),
+                media: Some(media),
+                generated: None,
+            },
+        );
+        path
+    }
+
+    fn save(server: &TestServer, output: ToolOutput) -> CaudraId {
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        session.insert_tool_output(CALL.into(), output);
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+        session.id
+    }
+
+    fn ticket_reply(server: &TestServer, path: &str, minting: &str, token: &str) -> Value {
+        let reply = server.send(Method::POST, &format!("{path}/{minting}"), |request| {
+            request.bearer_auth(token)
+        });
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    fn ticket(server: &TestServer, path: &str, minting: &str, token: &str) -> String {
+        ticket_reply(server, path, minting, token)["url"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test_case(false, StatusCode::UNAUTHORIZED; "no_token")]
+    #[test_case(true, StatusCode::OK; "device_token")]
+    fn media_requires_authentication(authenticated: bool, status: StatusCode) {
+        let server = TestServer::start();
+        let path = seeded(&server, HTML.as_bytes());
+        let token = server.device_token();
+        let reply = server.send(Method::GET, &path, |request| {
+            if authenticated {
+                request.bearer_auth(token)
+            } else {
+                request
+            }
+        });
+        assert_eq!(reply.status, status);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], CSP);
+        assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
+    }
+
+    #[test_case("invalid"; "invalid_hash")]
+    #[test_case("missing"; "unknown_hash")]
+    #[test_case("unreferenced"; "unreferenced_hash")]
+    fn media_rejects_unavailable_hashes(kind: &str) {
+        let server = TestServer::start();
+        seeded(&server, HTML.as_bytes());
+        let hash = match kind {
+            "invalid" => "invalid".into(),
+            "unreferenced" => MediaStore::new(&server.state_dir)
+                .put(SVG.as_bytes())
+                .unwrap()
+                .sha256
+                .to_string(),
+            _ => MediaHash::of(SVG.as_bytes()).to_string(),
+        };
+        let reply = server.send(
+            Method::GET,
+            &format!("{SELF_PREFIX}{PREFIX}{hash}"),
+            |request| request.bearer_auth(server.device_token()),
+        );
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], CSP);
+        assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
+    }
+
+    #[test_case(HTML.as_bytes(), FRAME_TICKET, false; "html_frame")]
+    #[test_case(SVG.as_bytes(), SVG_FRAME_TICKET, false; "svg_frame")]
+    #[test_case(VIDEO, PLAY_TICKET, false; "video_playback")]
+    #[test_case(HTML.as_bytes(), FRAME_TICKET, true; "private_html_frame")]
+    #[test_case(SVG.as_bytes(), SVG_FRAME_TICKET, true; "private_svg_frame")]
+    #[test_case(VIDEO, PLAY_TICKET, true; "private_video_playback")]
+    fn restricted_media_withdraws_downloads_and_tickets(
+        bytes: &[u8],
+        minting: &str,
+        private: bool,
+    ) {
+        let (server, host) = if private {
+            (TestServer::start(), None)
+        } else {
+            let (server, host) = TestServer::start_restricted();
+            (server, Some(host))
+        };
+        let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
+        let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+        let id = save(
+            &server,
+            ToolOutput::HtmlRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+            },
+        );
+        if let Some(host) = &host {
+            host.show_only([id]);
+        }
+        let token = server.device_token();
+        let url = ticket(&server, &path, minting, &token);
+        assert_eq!(
+            server
+                .send(Method::GET, &path, |request| request.bearer_auth(&token))
+                .status,
+            StatusCode::OK
+        );
+
+        let _lease =
+            private.then(|| SessionLease::acquire_private(&server.state_dir, id, true).unwrap());
+        if let Some(host) = &host {
+            host.show_only([]);
+        }
+        for path in [
+            path.clone(),
+            format!("{SELF_PREFIX}{PREFIX}{}", MediaHash::of(FIXTURE_BYTES)),
+        ] {
+            assert_eq!(
+                server
+                    .send(Method::GET, &path, |request| request.bearer_auth(&token))
+                    .status,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                server
+                    .send(Method::POST, &format!("{path}/{minting}"), |request| {
+                        request.bearer_auth(&token)
+                    })
+                    .status,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            server.send(Method::GET, &url, |request| request).status,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test_case(HTML, "text/html; charset=utf-8"; "html")]
+    #[test_case(SVG, "image/svg+xml"; "svg")]
+    fn media_is_sniffed_and_sandboxed(body: &str, mime: &str) {
+        let server = TestServer::start();
+        let path = seeded(&server, body.as_bytes());
+        let token = server.device_token();
+        let reply = server.send(Method::GET, &path, |request| request.bearer_auth(&token));
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, body);
+        assert_eq!(reply.headers[CONTENT_TYPE], mime);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], CSP);
+        assert!(
+            reply.headers[CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .starts_with("inline; filename=\"media.")
+        );
+        let cached = server.send(Method::GET, &path, |request| {
+            request
+                .bearer_auth(&token)
+                .header(IF_NONE_MATCH, &reply.headers[ETAG])
+        });
+        assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
+        assert!(cached.body.is_empty());
+        assert_eq!(cached.headers[CONTENT_SECURITY_POLICY], CSP);
+        assert_eq!(cached.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
+    }
+
+    #[test_case("bytes=0-3", StatusCode::PARTIAL_CONTENT, "<!do"; "closed")]
+    #[test_case("bytes=-5", StatusCode::PARTIAL_CONTENT, "</h1>"; "suffix")]
+    #[test_case("bytes=999-", StatusCode::RANGE_NOT_SATISFIABLE, ""; "past_end")]
+    #[test_case("bytes=0-1,3-4", StatusCode::RANGE_NOT_SATISFIABLE, ""; "multipart_refused")]
+    fn media_byte_ranges(range: &str, status: StatusCode, body: &str) {
+        let server = TestServer::start();
+        let path = seeded(&server, HTML.as_bytes());
+        let reply = server.send(Method::GET, &path, |request| {
+            request
+                .bearer_auth(server.device_token())
+                .header(RANGE, range)
+        });
+        assert_eq!(reply.status, status);
+        assert_eq!(reply.body, body);
+        assert!(reply.headers.contains_key(CONTENT_RANGE));
+        assert_eq!(reply.headers[ACCEPT_RANGES], BYTE_RANGES);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], CSP);
+    }
+
+    #[test_case(false; "direct_output")]
+    #[test_case(true; "hosted_code_output")]
+    fn frame_ticket_opens_one_sandboxed_document(hosted: bool) {
+        let server = TestServer::start();
+        let path = seeded_with(&server, HTML.as_bytes(), |output| {
+            if hosted {
+                ToolOutput::Code(CodeOutput {
+                    calls: vec![CodeCall {
+                        hosted: Some(Box::new(HostedResult {
+                            output: Some(output),
+                            ..HostedResult::default()
+                        })),
+                        ..CodeCall::default()
+                    }],
+                    ..CodeOutput::default()
+                })
+            } else {
+                output
+            }
+        });
+        let refused = server.send(Method::POST, &format!("{path}/{FRAME_TICKET}"), |request| {
+            request
+        });
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        let url = ticket(&server, &path, FRAME_TICKET, &server.device_token());
+        let reply = server.send_without_origin(Method::GET, &url, |request| request);
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, HTML);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], FRAME_CSP);
+        assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
+        assert_eq!(reply.headers[CONTENT_TYPE], "text/html; charset=utf-8");
+        let reused = server.send(Method::GET, &url, |request| request);
+        assert_eq!(reused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reused.headers[CONTENT_SECURITY_POLICY], CSP);
+    }
+
+    #[test_case(Duration::ZERO, StatusCode::OK; "fresh")]
+    #[test_case(TICKET_LIFETIME, StatusCode::UNAUTHORIZED; "expired")]
+    fn frame_ticket_lifetime_is_thirty_seconds(age: Duration, expected: StatusCode) {
+        let server = TestServer::start();
+        let path = format!("{}/frame", seeded(&server, HTML.as_bytes()));
+        let ticket = server
+            .server
+            .auth
+            .mint_workbench_ticket(path.clone(), Principal::Cli, Instant::now() - age)
+            .unwrap();
+        let reply = server.send(
+            Method::GET,
+            &format!("{path}?ticket={}", ticket.expose()),
+            |request| request,
+        );
+        assert_eq!(reply.status, expected);
+    }
+
+    #[test_case("frame", ""; "frame_missing")]
+    #[test_case("frame", "?ticket=invalid"; "frame_invalid")]
+    #[test_case("svg-frame", ""; "svg_frame_missing")]
+    #[test_case("svg-frame", "?ticket=invalid"; "svg_frame_invalid")]
+    #[test_case("play", ""; "play_missing")]
+    #[test_case("play", "?ticket=invalid"; "play_invalid")]
+    fn ticketed_routes_reject_bad_tickets(route: &str, query: &str) {
+        let server = TestServer::start();
+        let path = seeded(&server, HTML.as_bytes());
+        let reply = server.send(Method::GET, &format!("{path}/{route}{query}"), |request| {
+            request
+        });
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test_case(false; "another_page")]
+    #[test_case(true; "signed_out")]
+    fn frame_tickets_are_scoped_and_revocable(revoke: bool) {
+        let server = TestServer::start();
+        let path = seeded(&server, HTML.as_bytes());
+        let token = server.device_token();
+        let mut url = ticket(&server, &path, FRAME_TICKET, &token);
+        if revoke {
+            server.sign_out(&server.device_id(&token));
+        } else {
+            let other = MediaHash::of(SVG.as_bytes());
+            url = url.replacen(&path, &format!("{SELF_PREFIX}{PREFIX}{other}"), 1);
+        }
+        assert_eq!(
+            server.send(Method::GET, &url, |request| request).status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test_case(false; "unreferenced")]
+    #[test_case(true; "saved_image_is_not_a_render")]
+    fn frame_tickets_only_publish_html_render_outputs(referenced: bool) {
+        let server = TestServer::start();
+        let path = if referenced {
+            saved(&server, HTML.as_bytes())
+        } else {
+            let media = MediaStore::new(&server.state_dir)
+                .put(HTML.as_bytes())
+                .unwrap();
+            format!("{SELF_PREFIX}{PREFIX}{}", media.sha256)
+        };
+        let reply = server.send(Method::POST, &format!("{path}/{FRAME_TICKET}"), |request| {
+            request.bearer_auth(server.device_token())
+        });
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn svg_frame_ticket_opens_one_styled_document() {
+        let server = TestServer::start();
+        let path = saved(&server, STYLED_SVG.as_bytes());
+        let refused = server.send(
+            Method::POST,
+            &format!("{path}/{SVG_FRAME_TICKET}"),
+            |request| request,
+        );
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        let url = ticket(&server, &path, SVG_FRAME_TICKET, &server.device_token());
+        let reply = server.send_without_origin(Method::GET, &url, |request| request);
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, STYLED_SVG);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], SVG_FRAME_CSP);
+        assert_eq!(reply.headers[CONTENT_TYPE], SVG_KIND.0);
+        assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
+        assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
+        let spent = server.send(Method::GET, &url, |request| request);
+        assert_eq!(spent.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(spent.headers[CONTENT_SECURITY_POLICY], CSP);
+    }
+
+    #[test_case(HTML.as_bytes(); "html")]
+    #[test_case(VIDEO; "video")]
+    fn svg_frames_open_only_svg(bytes: &[u8]) {
+        let server = TestServer::start();
+        let path = seeded(&server, bytes);
+        let reply = server.send(
+            Method::POST,
+            &format!("{path}/{SVG_FRAME_TICKET}"),
+            |request| request.bearer_auth(server.device_token()),
+        );
+        assert_eq!(reply.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(reply.body, NOT_SVG);
+    }
+
+    #[test]
+    fn svg_is_never_an_html_frame() {
+        let server = TestServer::start();
+        let path = seeded(&server, SVG.as_bytes());
+        let reply = server.send(Method::POST, &format!("{path}/{FRAME_TICKET}"), |request| {
+            request.bearer_auth(server.device_token())
+        });
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test_case(HTML.as_bytes(), FRAME_TICKET, "/frame?", "/svg-frame?"; "html_frame_ticket_opens_no_svg_frame")]
+    #[test_case(SVG.as_bytes(), SVG_FRAME_TICKET, "/svg-frame?", "/play?"; "svg_frame_ticket_plays_nothing")]
+    #[test_case(VIDEO, PLAY_TICKET, "/play?", "/svg-frame?"; "play_ticket_opens_no_frame")]
+    fn tickets_never_stand_in_for_each_other(
+        bytes: &[u8],
+        minting: &str,
+        issued: &str,
+        presented: &str,
+    ) {
+        let server = TestServer::start();
+        let path = seeded(&server, bytes);
+        let url = ticket(&server, &path, minting, &server.device_token());
+        let reply = server.send(
+            Method::GET,
+            &url.replacen(issued, presented, 1),
+            |request| request,
+        );
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn play_ticket_says_when_it_expires() {
+        let server = TestServer::start();
+        let path = saved(&server, VIDEO);
+        let refused = server.send(Method::POST, &format!("{path}/{PLAY_TICKET}"), |request| {
+            request
+        });
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        let earliest = Timestamp::now()
+            .checked_add(PLAYBACK_TICKET_LIFETIME)
+            .unwrap();
+        let reply = ticket_reply(&server, &path, PLAY_TICKET, &server.device_token());
+        let latest = Timestamp::now()
+            .checked_add(PLAYBACK_TICKET_LIFETIME)
+            .unwrap();
+        let expires_at: Timestamp = reply["expiresAt"].as_str().unwrap().parse().unwrap();
+        assert!(
+            reply["url"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{path}/play?ticket="))
+        );
+        assert!((earliest..=latest).contains(&expires_at), "{expires_at}");
+    }
+
+    #[test_case(Duration::ZERO, StatusCode::OK; "fresh")]
+    #[test_case(PLAYBACK_TICKET_LIFETIME, StatusCode::UNAUTHORIZED; "expired")]
+    fn play_ticket_works_until_it_expires(age: Duration, expected: StatusCode) {
+        let server = TestServer::start();
+        let path = format!("{}/play", saved(&server, VIDEO));
+        let ticket = server
+            .server
+            .auth
+            .mint_playback_ticket(path.clone(), Principal::Cli, Instant::now() - age)
+            .unwrap();
+        let reply = server.send_without_origin(
+            Method::GET,
+            &format!("{path}?ticket={}", ticket.expose()),
+            |request| request,
+        );
+        assert_eq!(reply.status, expected);
+    }
+
+    #[test_case(VIDEO, VIDEO_TYPE; "video")]
+    #[test_case(AUDIO, AUDIO_TYPE; "audio")]
+    fn play_ticket_serves_every_seek_and_head(bytes: &[u8], mime: &str) {
+        let server = TestServer::start();
+        let path = saved(&server, bytes);
+        let url = ticket(&server, &path, PLAY_TICKET, &server.device_token());
+        let whole = bytes.len().to_string();
+        let tail = &bytes[bytes.len() - 4..];
+        for (method, range, status, body, length) in [
+            (Method::HEAD, None, StatusCode::OK, &[][..], whole.as_str()),
+            (
+                Method::GET,
+                Some("bytes=0-3"),
+                StatusCode::PARTIAL_CONTENT,
+                &bytes[..4],
+                "4",
+            ),
+            (
+                Method::GET,
+                Some("bytes=-4"),
+                StatusCode::PARTIAL_CONTENT,
+                tail,
+                "4",
+            ),
+            (Method::GET, None, StatusCode::OK, bytes, whole.as_str()),
+        ] {
+            let reply = server.send_without_origin(method.clone(), &url, |request| match range {
+                Some(range) => request.header(RANGE, range),
+                None => request,
+            });
+            assert_eq!(reply.status, status, "{method} {range:?}");
+            assert_eq!(reply.body.as_bytes(), body, "{method} {range:?}");
+            assert_eq!(reply.headers[CONTENT_LENGTH], length, "{method} {range:?}");
+            assert_eq!(reply.headers[CONTENT_TYPE], mime);
+            assert_eq!(reply.headers[CACHE_CONTROL], PLAYBACK_CACHE);
+            assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
+            assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], CSP);
+            assert_eq!(reply.headers[ACCEPT_RANGES], BYTE_RANGES);
+        }
+    }
+
+    #[test_case(Change::AnotherHash, StatusCode::UNAUTHORIZED; "another_hash")]
+    #[test_case(Change::OwnSignOut, StatusCode::UNAUTHORIZED; "its_device_signed_out")]
+    #[test_case(Change::EverySignOut, StatusCode::UNAUTHORIZED; "every_device_signed_out")]
+    #[test_case(Change::AnotherSignOut, StatusCode::OK; "another_device_signed_out")]
+    fn play_tickets_are_scoped_to_one_hash_and_device(change: Change, status: StatusCode) {
+        let server = TestServer::start();
+        let path = saved(&server, VIDEO);
+        let other_path = saved(&server, AUDIO);
+        let token = server.device_token();
+        let other_token = server.device_token();
+        let mut url = ticket(&server, &path, PLAY_TICKET, &token);
+        match change {
+            Change::AnotherHash => url = url.replacen(&path, &other_path, 1),
+            Change::OwnSignOut => server.sign_out(&server.device_id(&token)),
+            Change::AnotherSignOut => server.sign_out(&server.device_id(&other_token)),
+            Change::EverySignOut => {
+                let reply = server.send(Method::DELETE, DEVICES_PATH, |request| {
+                    request.bearer_auth(&other_token)
+                });
+                assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+            }
+        }
+        assert_eq!(
+            server
+                .send_without_origin(Method::GET, &url, |request| request)
+                .status,
+            status
+        );
+    }
+
+    #[test_case(HTML.as_bytes(); "html")]
+    #[test_case(SVG.as_bytes(); "svg")]
+    #[test_case(PNG; "image")]
+    fn play_refuses_what_is_not_audio_or_video(bytes: &[u8]) {
+        let server = TestServer::start();
+        let path = saved(&server, bytes);
+        let minted = server.send(Method::POST, &format!("{path}/{PLAY_TICKET}"), |request| {
+            request.bearer_auth(server.device_token())
+        });
+        assert_eq!(minted.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(minted.body, NOT_PLAYABLE);
+        let ticket = server
+            .server
+            .auth
+            .mint_playback_ticket(format!("{path}/play"), Principal::Cli, Instant::now())
+            .unwrap();
+        let played = server.send(
+            Method::GET,
+            &format!("{path}/play?ticket={}", ticket.expose()),
+            |request| request,
+        );
+        assert_eq!(played.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(played.body, NOT_PLAYABLE);
+    }
+
+    fn fixture_replies(fixture: &str) -> Value {
+        let hash = MediaHash::of(FIXTURE_BYTES);
+        let expires_at = Timestamp::from_second(FIXTURE_EXPIRY).unwrap();
+        let play = |scope: String| PlayTicketReply {
+            url: ticketed(&scope, FIXTURE_TICKET),
+            expires_at,
+        };
+        let frame = |scope: String| FrameTicketReply {
+            url: ticketed(&scope, FIXTURE_TICKET),
+        };
+        match fixture {
+            FRAME_FIXTURE => json!(frame(Delivery::Html.path(SELF_PREFIX, &hash))),
+            PLAY_FIXTURE => json!([
+                play(Delivery::Play.path(SELF_PREFIX, &hash)),
+                play(file_scope(
+                    SELF_PREFIX,
+                    workbench::PLAY_PATH,
+                    FIXTURE_WORKTREE,
+                    FIXTURE_VIDEO,
+                    true
+                )),
+            ]),
+            _ => json!([
+                frame(Delivery::Svg.path(SELF_PREFIX, &hash)),
+                frame(file_scope(
+                    SELF_PREFIX,
+                    workbench::SVG_FRAME_PATH,
+                    FIXTURE_WORKTREE,
+                    FIXTURE_SVG,
+                    false
+                )),
+            ]),
+        }
+    }
+
+    #[test_case(FRAME_FIXTURE; "frame_ticket")]
+    #[test_case(PLAY_FIXTURE; "play_ticket")]
+    #[test_case(SVG_FRAME_FIXTURE; "svg_frame_ticket")]
+    fn ticket_wire_fixtures(fixture: &str) {
+        let rendered = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&fixture_replies(fixture)).unwrap()
+        );
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
+        if std::env::var_os("UPDATE_MEDIA_FIXTURES").is_some() {
+            fs::write(&path, &rendered).unwrap();
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), rendered);
+    }
+}

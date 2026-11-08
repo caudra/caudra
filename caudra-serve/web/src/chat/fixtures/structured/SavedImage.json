@@ -1,0 +1,8 @@
+{
+  "output": {
+    "SavedImage": {
+      "path": "/project/image.png",
+      "text": "Generated image"
+    }
+  }
+}

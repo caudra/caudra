@@ -10,6 +10,38 @@
 # Exempt consts carry the reason they cannot break a rollback within a minor.
 
 [[tracked]]
+name = "link-node-key"
+path = "caudra-link/src/identity.rs"
+const = "IDENTITY_VERSION"
+kind = "record"
+
+[[tracked]]
+name = "link-hubs"
+path = "caudra-link/src/trust.rs"
+const = "HUBS_VERSION"
+kind = "record"
+
+[[tracked]]
+name = "serve-nodes"
+path = "caudra-serve/src/link/registry.rs"
+const = "NODES_VERSION"
+kind = "record"
+
+[[tracked]]
+name = "link-wire"
+path = "caudra-link/src/lib.rs"
+const = "WIRE_VERSION"
+# v3 requires Hello.pid; process IDs are display information, not identity.
+kind = "protocol"
+
+[[tracked]]
+name = "native-protocol"
+path = "caudra-agent/src/native/frame.rs"
+const = "NATIVE_PROTOCOL_VERSION"
+# Exact match only: a peer on another version is refused, unknown optional events are skipped.
+kind = "protocol"
+
+[[tracked]]
 name = "session-database"
 path = "caudra-storage/src/sessions/database.rs"
 const = "SCHEMA_VERSION"
@@ -226,6 +258,45 @@ path = "caudra-agent/src/peers.rs"
 const = "PROTOCOL_VERSION"
 kind = "protocol"
 
+[[tracked]]
+name = "session-lease-owner"
+path = "caudra-storage/src/sessions/lease.rs"
+const = "LEASE_OWNER_VERSION"
+kind = "record"
+
+[[tracked]]
+name = "browser-stream-protocol"
+path = "caudra-browser/src/wire.rs"
+const = "STREAM_PROTOCOL_VERSION"
+kind = "protocol"
+
+[[tracked]]
+name = "browser-frame-format"
+path = "caudra-browser/src/wire.rs"
+const = "FRAME_FORMAT_VERSION"
+kind = "protocol"
+
+[[tracked]]
+name = "browser-agent-protocol"
+path = "caudra-browser/src/agent.rs"
+const = "AGENT_PROTOCOL_VERSION"
+kind = "protocol"
+
+[[exempt]]
+path = "caudra-browser/src/render.rs"
+const = "THEME_VERSION"
+reason = "Version of the theme message posted to a page being screenshotted, the web UI frame's own message, never persisted or sent to another Caudra"
+
+[[exempt]]
+path = "caudra-serve/src/take_over.rs"
+const = "PROTOCOL_VERSION"
+reason = "ACP protocol version the server's own client announces, set by the ACP spec"
+
+[[exempt]]
+path = "src/cmd/serve.rs"
+const = "VERSION_MISMATCH"
+reason = "Process exit code"
+
 [[exempt]]
 path = "caudra-config/src/config_version.rs"
 const = "FIRST_VERSION"
@@ -243,6 +314,16 @@ reason = "Limit on generated image file name suffixes"
 
 [[exempt]]
 path = "caudra-acp/src/e2e.rs"
+const = "PROTOCOL_VERSION"
+reason = "Test harness, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_PID_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "src/cmd/node/e2e.rs"
 const = "PROTOCOL_VERSION"
 reason = "Test harness, compiled only under cfg(test)"
 

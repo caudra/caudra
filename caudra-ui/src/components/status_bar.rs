@@ -11,9 +11,9 @@ use super::{RetryInfo, Status, escape_terminal_controls, format_elapsed, hover_s
 
 use crate::animation::spinner_frame;
 use crate::config_problems::ConfigProblem;
-use crate::theme;
+use crate::{LinkStatus, theme};
 
-use caudra_providers::accounts::AccountTier;
+use caudra_providers::accounts::{AccountTier, WindowKind};
 use caudra_providers::{NOT_BILLED_MARK, format_tokens};
 use caudra_storage::sessions::PermissionMode;
 use ratatui::Frame;
@@ -49,6 +49,8 @@ const BACKGROUND_WAITING_LABEL: &str = "waiting for background work";
 /// The spinner's own style already says what it waits on, so a crowded row
 /// keeps the verb alone.
 const BACKGROUND_WAITING_SHORT_LABEL: &str = "waiting";
+const LAGGING_LABEL: &str = "tab is behind its session";
+const LAGGING_SHORT_LABEL: &str = "behind";
 /// Marks where a message was cut. The whole text is in its tooltip.
 const ELLIPSIS: &str = "\u{2026}";
 /// Columns a cut message keeps at least, past which it folds into the
@@ -151,7 +153,8 @@ const TIP_DECISIONS_OFFLINE: &str = "\nUnreachable on the last attempt";
 const TIP_ACCOUNT: &str = "Requests go to account ";
 const TIP_ACCOUNT_AUTO: &str = "\nAuto moves them when it runs low";
 const TIP_ACCOUNT_PINNED: &str = "\nPinned: they stay on it";
-const TIP_ACCOUNT_LEFT: &str = "% left in its tightest window";
+const TIP_ACCOUNT_LEFT: &str = "% left in ";
+const TIP_TIGHTEST_WINDOW: &str = "its tightest window";
 const TIP_CONFIG_PROBLEMS: &str = "Config failed to load";
 const TIP_TRUST_REVIEW: &str = "Project config is waiting for your trust";
 const TIP_QUESTIONS: &str = "unanswered questions";
@@ -173,6 +176,7 @@ const CLICK_DETAILS: &str = "Click for details";
 const CLICK_ACCOUNT: &str = "Click to choose another account";
 const CLICK_TRUST_REVIEW: &str = "Click to review it";
 const CLICK_AUTOMATIONS: &str = "Click to open automations";
+const CLICK_LINK: &str = "Click for link status. /link pause refuses remote changes.";
 const CLICK_AUTOPILOT: &str = "Click to open autopilot";
 const CLICK_QUESTIONS: &str = "Click to answer the oldest";
 const CLICK_OVERFLOW: &str = "Click to open the first";
@@ -302,6 +306,12 @@ fn spend(billed: Option<f64>, subscription: Option<f64>) -> Option<SpendFigure> 
     Some(SpendFigure { full, short })
 }
 
+/// The larger of what was billed and what a subscription covered, marked as
+/// the status bar marks it when it is narrow.
+pub(crate) fn short_spend(billed: Option<f64>, subscription: Option<f64>) -> Option<String> {
+    spend(billed, subscription).map(|figure| figure.short)
+}
+
 fn compact_price(value: f64) -> String {
     let fixed = format!("{value:.3}");
     if value > 0.0 && fixed == "0.000" {
@@ -350,6 +360,7 @@ pub enum StatusBarHitTarget {
     ConfigProblems,
     TrustReview,
     Automations,
+    Link,
     Autopilot,
     Questions,
     /// A message cut to fit, which the pointer reads whole.
@@ -393,6 +404,7 @@ impl StatusBarHitTarget {
             | Self::ConfigProblems
             | Self::TrustReview
             | Self::Questions
+            | Self::Link
             | Self::Message(_)
             | Self::Overflow
             | Self::Model
@@ -466,6 +478,8 @@ pub struct AccountChip<'a> {
     pub name: &'a str,
     pub auto: bool,
     pub left_percent: Option<u8>,
+    /// The window `left_percent` was read from.
+    pub window: Option<&'a WindowKind>,
     pub tier: AccountTier,
 }
 
@@ -508,6 +522,8 @@ pub struct StatusBarContext<'a> {
     pub pending_trust: PendingTrust,
     pub restoring: bool,
     pub background_waiting: bool,
+    /// The tab reads the session's events too slowly, and reloads should it fall further behind.
+    pub lagging: bool,
     pub goal: Option<&'a GoalSnapshot>,
     /// `None` unless autopilot is engaged.
     pub autopilot: Option<&'a AutopilotChip>,
@@ -930,9 +946,9 @@ impl Fit {
     /// the chip that warns. An account without a reading has no shorter form.
     fn account_label(self, ctx: &StatusBarContext<'_>) -> Option<String> {
         let chip = ctx.account.as_ref()?;
-        match (self.account, chip.left_percent) {
+        match (self.account, account_share(chip)) {
             (AccountSlot::Hidden, _) => None,
-            (AccountSlot::Share, Some(left)) => Some(format!("[{left}%]")),
+            (AccountSlot::Share, Some(share)) => Some(format!("[{share}]")),
             (AccountSlot::Named | AccountSlot::Share, _) => Some(account_label(chip)),
         }
     }
@@ -1052,6 +1068,7 @@ pub struct StatusBar {
     cwd: Option<String>,
     marquee: Marquee,
     automations: AutomationChip,
+    link: Option<LinkStatus>,
     /// The hovered control's tooltip as of the last frame, built from the
     /// context that drew it so the box and the chip never disagree.
     hover_tip: Option<(StatusBarHitTarget, Rect, String)>,
@@ -1149,6 +1166,7 @@ impl StatusBar {
             cwd: (!remote).then(|| cwd.to_owned()),
             marquee: Marquee::default(),
             automations: AutomationChip::default(),
+            link: None,
             hover_tip: None,
             folded: Vec::new(),
         }
@@ -1177,6 +1195,14 @@ impl StatusBar {
         let changed = self.automations != chip;
         self.automations = chip;
         Dirty::from(changed)
+    }
+
+    pub fn set_link(&mut self, status: Option<LinkStatus>) {
+        self.link = status;
+    }
+
+    pub fn link(&self) -> Option<&LinkStatus> {
+        self.link.as_ref()
     }
 
     pub fn flash(&mut self, msg: String) {
@@ -1326,6 +1352,7 @@ impl StatusBar {
         push_autopilot(&mut left, ctx, area.width);
         push_activity(&mut left, ctx);
         push_automations(&mut left, ctx, &self.automations);
+        push_link(&mut left, ctx, self.link.as_ref());
         let pair = model_pair(ctx);
         let floor = floor_fit(None).width(ctx, &SpendText::new(&ctx.stats), pair.as_deref(), None);
         let messages = self.messages(ctx, right_budget(area.width, &left).saturating_sub(floor));
@@ -1387,6 +1414,7 @@ impl StatusBar {
         push_autopilot(&mut activity, ctx, area.width);
         push_activity(&mut activity, ctx);
         push_automations(&mut activity, ctx, &self.automations);
+        push_link(&mut activity, ctx, self.link.as_ref());
         let spend = SpendText::new(&ctx.stats);
         let width = usize::from(area.width);
         let messages = if with_messages {
@@ -1456,6 +1484,7 @@ impl StatusBar {
     /// one.
     fn chip_tip(&self, target: StatusBarHitTarget, ctx: &StatusBarContext<'_>) -> Option<String> {
         let body = match target {
+            StatusBarHitTarget::Link => self.link.as_ref()?.summary(),
             StatusBarHitTarget::Message(MessageKind::Error) => match ctx.status {
                 Status::Error { message, .. } => message.clone(),
                 _ => return None,
@@ -1764,6 +1793,19 @@ fn push_automations(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, chip: &Au
         StatusBarHitTarget::Automations,
         [Span::styled(label, style)],
     );
+}
+
+fn push_link(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, status: Option<&LinkStatus>) {
+    if let Some(status) = status {
+        strip.chip(
+            ctx,
+            StatusBarHitTarget::Link,
+            [Span::styled(
+                format!("[{}]", status.label()),
+                control_style(ctx, StatusBarHitTarget::Link),
+            )],
+        );
+    }
 }
 
 fn push_workflows(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, fit: Fit) {
@@ -2135,7 +2177,9 @@ fn chip_body(
             ctx.waiting_questions,
             leader::UNANSWERED_QUESTION.label
         ),
-        StatusBarHitTarget::Message(_) | StatusBarHitTarget::Overflow => return None,
+        StatusBarHitTarget::Message(_)
+        | StatusBarHitTarget::Overflow
+        | StatusBarHitTarget::Link => return None,
     })
 }
 
@@ -2157,6 +2201,7 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::Account => CLICK_ACCOUNT,
         StatusBarHitTarget::TrustReview => CLICK_TRUST_REVIEW,
         StatusBarHitTarget::Automations => CLICK_AUTOMATIONS,
+        StatusBarHitTarget::Link => CLICK_LINK,
         StatusBarHitTarget::Autopilot => CLICK_AUTOPILOT,
         StatusBarHitTarget::Questions => CLICK_QUESTIONS,
         StatusBarHitTarget::Overflow => CLICK_OVERFLOW,
@@ -2215,16 +2260,30 @@ fn account_style(ctx: &StatusBarContext<'_>, chip: &AccountChip<'_>) -> Style {
 
 fn account_label(chip: &AccountChip<'_>) -> String {
     let mode = if chip.auto { ACCOUNT_AUTO_PREFIX } else { "" };
-    match chip.left_percent {
-        Some(left) => format!("[{mode}{} {left}%]", chip.name),
+    match account_share(chip) {
+        Some(share) => format!("[{mode}{} {share}]", chip.name),
         None => format!("[{mode}{}]", chip.name),
     }
+}
+
+/// What is left and the window it is left in, as `41% wk`.
+fn account_share(chip: &AccountChip<'_>) -> Option<String> {
+    let left = chip.left_percent?;
+    Some(match chip.window {
+        Some(window) => format!("{left}% {}", window.short_label()),
+        None => format!("{left}%"),
+    })
 }
 
 fn account_tip(chip: &AccountChip<'_>) -> String {
     let mut tip = format!("{TIP_ACCOUNT}{}", chip.name);
     if let Some(left) = chip.left_percent {
-        tip.push_str(&format!(", {left}{TIP_ACCOUNT_LEFT}"));
+        let window = chip
+            .window
+            .map_or(TIP_TIGHTEST_WINDOW.to_owned(), |window| {
+                format!("the {} window", window.label())
+            });
+        tip.push_str(&format!(", {left}{TIP_ACCOUNT_LEFT}{window}"));
     }
     tip.push_str(match chip.auto {
         true => TIP_ACCOUNT_AUTO,
@@ -2411,6 +2470,14 @@ fn notices<'a>(ctx: &StatusBarContext<'a>, flash: Option<String>, now: Instant) 
             BACKGROUND_WAITING_LABEL,
             theme::current().status_notice,
             Give::Short(BACKGROUND_WAITING_SHORT_LABEL),
+        ));
+    }
+    if ctx.lagging {
+        notices.push(Notice::new(
+            None,
+            LAGGING_LABEL,
+            theme::current().tool_warning,
+            Give::Short(LAGGING_SHORT_LABEL),
         ));
     }
     if !ctx.auto_scroll {
@@ -2888,12 +2955,18 @@ mod tests {
 
     use super::*;
     use crate::repaint::expect::QUIET;
+    use crate::{HubPhase, LinkCondition, LinkedHub};
     use caudra_storage::thinking::EFFORT_LEVELS;
     use tempfile::TempDir;
     use test_case::test_case;
 
     const FLASH_TTL: Duration = Duration::from_secs(3600);
     const FLASH_MSG: &str = "Copied";
+    const LINK_LABEL: &str = "ADE · 2 clients";
+    const LINK_DETAIL: &str = "work: connected, 2 clients";
+    const LINK_HUB: &str = "work";
+    const LINK_CLIENTS: usize = 2;
+    const LINK_CAP: &str = "ask";
     const DEFAULT_FLASH_TTL: Duration = Duration::from_millis(DEFAULT_FLASH_DURATION_MS);
     const SHORT_FLASH_TTL: Duration = Duration::from_secs(3);
     const BEFORE_SHORT_FLASH: Duration = Duration::from_secs(2);
@@ -3137,6 +3210,7 @@ mod tests {
         active_tasks: usize,
         active_shells: usize,
         background_waiting: bool,
+        lagging: bool,
         retry_info: Option<&'a RetryInfo>,
         workflows: Option<WorkflowChip>,
         automations: AutomationChip,
@@ -3172,6 +3246,7 @@ mod tests {
                 active_tasks: 0,
                 active_shells: 0,
                 background_waiting: false,
+                lagging: false,
                 retry_info: None,
                 workflows: None,
                 automations: AutomationChip::default(),
@@ -3222,6 +3297,7 @@ mod tests {
                 pending_trust: self.pending_trust,
                 restoring: false,
                 background_waiting: self.background_waiting,
+                lagging: self.lagging,
                 goal: self.goal,
                 autopilot: self.autopilot,
                 active_tasks: self.active_tasks,
@@ -3334,6 +3410,50 @@ mod tests {
         draw_bar(&mut bar, &fixture.into_ctx(), width, rows)
     }
 
+    #[test_case(SINGLE_ROW; "one_row")]
+    #[test_case(SPLIT_ROWS; "split_rows")]
+    #[test_case(THREE_ROWS; "three_rows")]
+    fn linked_tui_indicator_has_a_status_hit_and_live_details(rows: u16) {
+        let fixture = Fixture::default();
+        let width = fixture.width;
+        let ctx = fixture.into_ctx();
+        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        bar.set_link(Some(LinkStatus {
+            condition: LinkCondition::Connected,
+            hubs: vec![LinkedHub {
+                label: LINK_HUB.into(),
+                phase: HubPhase::Connected,
+                clients: LINK_CLIENTS,
+            }],
+            roots: Vec::new(),
+            services: Vec::new(),
+            permission_cap: LINK_CAP.into(),
+            allow_new_sessions: false,
+            private: false,
+        }));
+        let drawn = draw_bar(&mut bar, &ctx, width, rows);
+        assert!(drawn.rows.iter().any(|row| row.contains(LINK_LABEL)));
+        assert!(
+            drawn
+                .hits
+                .iter()
+                .any(|hit| hit.target == StatusBarHitTarget::Link)
+        );
+        assert!(
+            bar.chip_tip(StatusBarHitTarget::Link, &ctx)
+                .unwrap()
+                .contains(LINK_DETAIL)
+        );
+        bar.set_link(None);
+        let drawn = draw_bar(&mut bar, &ctx, width, rows);
+        assert!(
+            !drawn
+                .hits
+                .iter()
+                .any(|hit| hit.target == StatusBarHitTarget::Link)
+        );
+    }
+
     fn render(global_cost: Option<f64>, show_global: bool, yolo: bool) -> String {
         render_at(Fixture {
             global_cost,
@@ -3398,6 +3518,7 @@ mod tests {
             pending_trust: PendingTrust::default(),
             restoring: false,
             background_waiting: false,
+            lagging: false,
             goal: None,
             autopilot: None,
             active_tasks: 0,
@@ -4113,6 +4234,28 @@ mod tests {
                 .row(rows - 1)
                 .contains(BACKGROUND_WAITING_LABEL.trim())
         );
+    }
+
+    #[test_case(BAR_WIDTH, LAGGING_LABEL; "roomy")]
+    #[test_case(WAITING_BAR_WIDTH, LAGGING_SHORT_LABEL; "crowded")]
+    fn a_tab_behind_its_session_says_so(width: u16, label: &str) {
+        let behind = render_fixture(
+            Fixture {
+                width,
+                lagging: true,
+                ..Default::default()
+            },
+            THREE_ROWS,
+        );
+        let caught_up = render_fixture(
+            Fixture {
+                width,
+                ..Default::default()
+            },
+            THREE_ROWS,
+        );
+        assert!(behind.row(MESSAGES_ROW).contains(label));
+        assert!(!caught_up.row(MESSAGES_ROW).contains(LAGGING_SHORT_LABEL));
     }
 
     /// The cwd and the model carry no padding of their own, so wherever the
@@ -6047,30 +6190,48 @@ mod tests {
     }
 
     const ACCOUNT_NAME: &str = "personal";
+    const WEEKLY_TIP: &str = "41% left in the weekly window";
+    static FIVE_HOUR: WindowKind = WindowKind::FiveHour;
+    static WEEKLY: WindowKind = WindowKind::Weekly;
+
+    const OPUS_SCOPE: &str = "opus";
+
+    fn opus_week() -> &'static WindowKind {
+        Box::leak(Box::new(WindowKind::WeeklyScoped(OPUS_SCOPE.into())))
+    }
 
     fn account_chip(
         auto: bool,
         left_percent: Option<u8>,
+        window: Option<&'static WindowKind>,
         tier: AccountTier,
     ) -> AccountChip<'static> {
         AccountChip {
             name: ACCOUNT_NAME,
             auto,
             left_percent,
+            window,
             tier,
         }
     }
 
-    #[test_case(true, Some(41), "[auto\u{b7}personal 41%]" ; "auto_with_a_reading")]
-    #[test_case(false, Some(41), "[personal 41%]" ; "pinned")]
-    #[test_case(true, None, "[auto\u{b7}personal]" ; "no_reading_yet")]
+    #[test_case(true, Some(41), Some(&WEEKLY), "[auto\u{b7}personal 41% wk]" ; "auto_with_a_weekly_reading")]
+    #[test_case(false, Some(12), Some(&FIVE_HOUR), "[personal 12% 5h]" ; "pinned_with_a_five_hour_reading")]
+    #[test_case(true, Some(41), Some(opus_week()), "[auto\u{b7}personal 41% wk]" ; "a_model_scoped_week_reads_wk")]
+    #[test_case(true, None, None, "[auto\u{b7}personal]" ; "no_reading_yet")]
     fn the_account_chip_names_the_account_and_what_is_left(
         auto: bool,
         left_percent: Option<u8>,
+        window: Option<&'static WindowKind>,
         expected: &str,
     ) {
         let (text, hits, _) = render_at(Fixture {
-            account: Some(account_chip(auto, left_percent, AccountTier::Healthy)),
+            account: Some(account_chip(
+                auto,
+                left_percent,
+                window,
+                AccountTier::Healthy,
+            )),
             ..Default::default()
         });
 
@@ -6085,7 +6246,7 @@ mod tests {
     #[test_case(AccountTier::Spent ; "spent")]
     fn an_account_running_out_is_not_drawn_as_a_plain_control(tier: AccountTier) {
         let drawn = render_rows(Fixture {
-            account: Some(account_chip(true, Some(3), tier)),
+            account: Some(account_chip(true, Some(3), Some(&FIVE_HOUR), tier)),
             ..Default::default()
         });
         let hit = drawn.hit(StatusBarHitTarget::Account);
@@ -6108,12 +6269,18 @@ mod tests {
         let tip = tip_for(
             StatusBarHitTarget::Account,
             Fixture {
-                account: Some(account_chip(auto, Some(41), AccountTier::Healthy)),
+                account: Some(account_chip(
+                    auto,
+                    Some(41),
+                    Some(&WEEKLY),
+                    AccountTier::Healthy,
+                )),
                 ..Default::default()
             },
         );
 
         assert!(tip.contains(ACCOUNT_NAME), "{TIP_MISSING}: {tip}");
+        assert!(tip.contains(WEEKLY_TIP), "{TIP_MISSING}: {tip}");
         assert!(tip.contains(meaning), "{TIP_MISSING}: {tip}");
         assert!(tip.ends_with(CLICK_ACCOUNT), "{TIP_MISSING}: {tip}");
     }
@@ -6159,10 +6326,10 @@ mod tests {
     const QUESTIONS_CHIP: &str = "[? 2]";
     const FOLDED_CHIP: &str = "[+2]";
     const ACCOUNT_LEFT: u8 = 41;
-    const FULL_ACCOUNT_CHIP: &str = "[auto\u{b7}personal 41%]";
-    const SHORT_ACCOUNT_CHIP: &str = "[41%]";
-    /// The live row fits the context share, the price and `[41%]`, not the
-    /// account's name.
+    const FULL_ACCOUNT_CHIP: &str = "[auto\u{b7}personal 41% wk]";
+    const SHORT_ACCOUNT_CHIP: &str = "[41% wk]";
+    /// The live row fits the context share, the price and `[41% wk]`, not
+    /// the account's name.
     const SHORT_ACCOUNT_WIDTH: u16 = 25;
     /// The live row fits the context share and the price alone.
     const NO_ACCOUNT_WIDTH: u16 = 12;
@@ -6395,7 +6562,12 @@ mod tests {
     fn the_account_gives_way_before_the_price(width: u16, expected: Option<&str>) {
         let drawn = render_rows(Fixture {
             width,
-            account: Some(account_chip(true, Some(ACCOUNT_LEFT), AccountTier::Healthy)),
+            account: Some(account_chip(
+                true,
+                Some(ACCOUNT_LEFT),
+                Some(&WEEKLY),
+                AccountTier::Healthy,
+            )),
             ..Default::default()
         });
         let row = drawn.row(LIVE_ROW);

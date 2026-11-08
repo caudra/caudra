@@ -1,11 +1,14 @@
 //! Async agent loop with tools.
 
 pub mod agent;
+pub mod answers;
+pub use answers::AnswerBroker;
 pub mod background;
 mod background_reminder;
 pub use background_reminder::BackgroundReminderContext;
 pub use caudra_terminal_host::bounded_process;
 pub mod cancel;
+pub mod card;
 pub mod child_guard;
 pub mod code;
 pub mod nudge;
@@ -33,6 +36,7 @@ pub use mcp::{
 pub mod commits;
 pub use commits::CommitRef;
 pub mod mentions;
+pub mod native;
 pub use mentions::Mention;
 pub(crate) mod sigil;
 pub(crate) mod task_set;
@@ -63,14 +67,20 @@ pub mod pstack;
 pub mod remote_project_context;
 pub mod restart;
 pub mod scratch;
+pub mod script_journal;
 pub mod secrets;
+pub mod session;
 pub mod session_fork;
 pub mod shell_environment;
 pub mod shell_eta;
 pub mod skill_pack;
 mod stored_session;
+#[cfg(any(test, feature = "test-support"))]
+pub use stored_session::testing as resume_testing;
 mod subagent_history;
 pub mod template;
+#[cfg(any(test, feature = "test-support"))]
+mod test_gate;
 mod tool_output;
 pub mod tracked;
 pub use tracked::Tracked;
@@ -84,9 +94,9 @@ pub mod workspace_transfer;
 pub mod worktree;
 pub use stored_session::{
     StoredSession, latest_stored_session, load_stored_session, load_stored_session_observed,
-    open_stored_session, open_stored_session_with_cursor, open_stored_session_with_cursor_observed,
-    recover_session_activity, resolve_resume_workspace, resume_workspace_session,
-    workspace_logical_cwd,
+    load_stored_session_with_cursor, open_stored_session, open_stored_session_with_cursor,
+    open_stored_session_with_cursor_observed, recover_session_activity, resolve_resume_workspace,
+    resume_workspace_session, workspace_logical_cwd,
 };
 pub use subagent_history::{
     SubagentHistoryError, SubagentHistoryLease, SubagentHistoryRecord, SubagentHistorySnapshot,
@@ -98,6 +108,7 @@ pub use subagent_history::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use caudra_storage::id::CaudraId;
 use tools::native::plan::PlanTarget;
 
 pub use caudra_providers::AgentError;
@@ -106,20 +117,21 @@ pub use caudra_providers::{
 };
 pub use caudra_providers::{EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, ThinkingConfig};
 pub use editable_queue::{
-    EditableQueue, EditableQueueReceiver, PromptAdmission, QueueDelivery, QueueItemId, Replacement,
-    SteeringQueue, SteeringQueueEntry, SteeringQueueReceiver, editable_queue, steering_queue,
+    EditableQueue, EditableQueueReceiver, PromptAdmission, QueueDelivery, QueueItemId,
+    QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry, SteeringQueueReceiver,
+    editable_queue, steering_queue,
 };
 pub use types::{
     ActivityChild, AgentEvent, BatchProgressEvent, BatchToolEntry, BatchToolStatus, BufferSnapshot,
     CallStage, Delegation, DoneReason, ENVIRONMENT_COMMANDS_LABEL, ENVIRONMENT_MISSING_LABEL,
     ENVIRONMENT_NO_VERSION, Envelope, EnvironmentCommand, EnvironmentFact, EventSender,
-    GrepFileEntry, GrepLine, GrepMatchGroup, INDEX_TRUNCATED, IndexDirectoryEntry,
-    IndexDirectoryEntryKind, IndexLine, IndexLineSemantic, IndexOutput, IndexSourceRange,
-    InstructionBlock, LuaToolProvenance, MEMORY_DIRECTORY_LABEL, MEMORY_REFERENCE_LABEL,
-    MEMORY_REVISION_LABEL, MEMORY_TAG_SEPARATOR, MemoryHit, MemoryLine, MemoryNote,
-    MemoryNoteEntry, MemoryOrigin, MemoryOutput, MemoryTagGroup, NO_FILES_FOUND, PatchedFile,
-    PeerOutput, QueueConsumedItem, SearchCap, SharedBuf, ShellFilterInfo, ShellOutput, SkillOutput,
-    SnapshotLine, SnapshotSpan, SourceCodeGraphRow, SourceCodeGraphSource, SpanStyle,
+    GrepFileEntry, GrepLine, GrepMatchGroup, GuidanceOrigin, IMAGE_NOT_VISIBLE_NOTE,
+    INDEX_TRUNCATED, IndexDirectoryEntry, IndexDirectoryEntryKind, IndexLine, IndexLineSemantic,
+    IndexOutput, IndexSourceRange, InstructionBlock, LuaToolProvenance, MEMORY_DIRECTORY_LABEL,
+    MEMORY_REFERENCE_LABEL, MEMORY_REVISION_LABEL, MEMORY_TAG_SEPARATOR, MemoryHit, MemoryLine,
+    MemoryNote, MemoryNoteEntry, MemoryOrigin, MemoryOutput, MemoryTagGroup, NO_FILES_FOUND,
+    PatchedFile, PeerOutput, QueueConsumedItem, SearchCap, SharedBuf, ShellFilterInfo, ShellOutput,
+    SkillOutput, SnapshotLine, SnapshotSpan, SourceCodeGraphRow, SourceCodeGraphSource, SpanStyle,
     SubagentActivity, SubagentEnd, SubagentInfo, SubagentProgress, TaskCard, TaskOutput,
     TaskProvenance, TextOutput, ToolAccounting, ToolDoneEvent, ToolInput, ToolOutput,
     ToolOutputLimits, ToolStartEvent, TurnCompleteEvent,
@@ -188,7 +200,11 @@ impl AgentMode {
 pub enum ExtractedCommand {
     Interrupt(Box<AgentInput>, u64, QueueItemId),
     InterruptBatch(Vec<QueuedInterrupt>),
-    Compact(u64),
+    Compact {
+        run_id: u64,
+        id: QueueItemId,
+        message_id: Option<CaudraId>,
+    },
 }
 
 pub struct QueuedInterrupt {
@@ -211,13 +227,19 @@ pub struct McpPromptRef {
     pub arguments: HashMap<String, String>,
 }
 
+#[derive(Clone)]
 pub struct AgentInput {
     pub message: String,
+    /// The id `message` is stored under, for a caller that shows it before
+    /// the agent takes it. Without one the agent picks it.
+    pub message_id: Option<CaudraId>,
     pub mode: AgentMode,
     /// The session's plan, which outlives planning. A planning `mode` names
     /// its own target, and that one wins while planning.
     pub plan: Option<PlanTarget>,
     pub images: Vec<ImageSource>,
+    /// PDFs the user attached, which the model reads before `message`.
+    pub documents: Vec<DocumentSource>,
     /// Files the caller asked to have inlined, declared rather than parsed out
     /// of `message`: `@` is too common in prose for a scan to be safe here, and
     /// the composer already knows which of them resolved to a real path.
@@ -237,6 +259,27 @@ pub struct AgentInput {
 }
 
 impl AgentInput {
+    /// Replaces user-authored content without changing admission identity or run settings.
+    pub fn replace_content(&mut self, input: Self) {
+        self.message = input.message;
+        self.images = input.images;
+        self.documents = input.documents;
+        self.mentions = input.mentions;
+        self.commits = input.commits;
+        self.preamble = input.preamble;
+        self.prompt = input.prompt;
+    }
+
+    /// Whether the caller gave nothing to send: no text, image, document,
+    /// preamble or prompt.
+    pub fn is_blank(&self) -> bool {
+        self.message.trim().is_empty()
+            && self.images.is_empty()
+            && self.documents.is_empty()
+            && self.preamble.is_empty()
+            && self.prompt.is_none()
+    }
+
     /// Whether the run this input starts has a session plan to work on.
     pub fn has_session_plan(&self) -> bool {
         self.mode.has_session_plan(self.plan.as_ref())

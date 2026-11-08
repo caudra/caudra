@@ -5,6 +5,7 @@ on:
     branches: ["main", "release/**"]
     paths:
       - "scripts/**/*.py"
+      - "scripts/githooks/**"
       - "Makefile"
       - "scripts/attribution-policy.json"
       - "LICENSE"
@@ -15,9 +16,7 @@ on:
       - ".github/workflows/release.yml"
       - ".github/workflows/rust.yml"
       - ".github/workflows/nix.yml"
-      - ".github/workflows/worker-cache.yml"
-      - ".github/actions/code-worker/**"
-      - ".github/actions/musl-worker/**"
+      - ".github/actions/js-guest/**"
       - "install.sh"
       - "install.ps1"
       - "flake.nix"
@@ -26,6 +25,7 @@ on:
     branches: ["main", "release/**"]
     paths:
       - "scripts/**/*.py"
+      - "scripts/githooks/**"
       - "Makefile"
       - "scripts/attribution-policy.json"
       - "LICENSE"
@@ -36,9 +36,7 @@ on:
       - ".github/workflows/release.yml"
       - ".github/workflows/rust.yml"
       - ".github/workflows/nix.yml"
-      - ".github/workflows/worker-cache.yml"
-      - ".github/actions/code-worker/**"
-      - ".github/actions/musl-worker/**"
+      - ".github/actions/js-guest/**"
       - "install.sh"
       - "install.ps1"
       - "flake.nix"

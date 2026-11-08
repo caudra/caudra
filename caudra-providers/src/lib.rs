@@ -4,11 +4,13 @@ mod cassette;
 pub mod decision_pricing;
 pub(crate) mod error;
 pub mod history;
+pub mod images;
 pub mod manifest;
 pub mod model;
 pub mod model_data;
 pub mod model_lookup;
 pub mod model_registry;
+pub mod pdf;
 pub mod pricing;
 pub mod provider;
 pub(crate) mod providers;
@@ -43,7 +45,6 @@ pub use providers::catalog::{catalog_provider, catalog_providers, model_ids, mod
 pub use providers::copilot::auth as copilot_auth;
 pub use providers::dynamic;
 pub use providers::openai::auth as openai_auth;
-pub use providers::openai::images as openai_images;
 pub use providers::xai::auth as xai_auth;
 pub use tokens::{
     TokenScale, estimate_tokens, estimate_tokens_cached, format_hit_rate, format_tokens_u64,
@@ -51,14 +52,15 @@ pub use tokens::{
 };
 pub use types::{
     AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, ContentBlock,
-    DOCUMENT_OMITTED_PREFIX, DOCUMENT_TOKENS_PER_PAGE, DocumentSource, EFFORT_LEVELS,
-    EMPTY_RESPONSE_MARKER, IMAGE_OMITTED_NOTE, INVALID_TOOL_JSON_KEY, ImageMediaType, ImageSource,
-    InvalidToolInput, MAX_TOOL_INPUT_BYTES, MIN_THINKING_BUDGET, Message, MessageKind,
-    PDF_DATA_URL_PREFIX, PDF_MEDIA_TYPE, PEER_AUTOMATION_SENDER, PEER_SCRIPT_SENDER,
-    PEER_SESSION_SENDER, PeerAssignment, PeerAudience, PeerMessageOrigin, ProviderEvent,
-    ProviderUsage, ReasoningOption, ReasoningOptions, ReasoningSource, ReasoningTransport,
-    RequestOptions, ResolvedThinking, ResponsesReasoning, Role, StandingReminderKind, SteeringKind,
-    SteeringOrigin, StopReason, StreamResponse, THINKING_USAGE, TaskEventOrigin, ThinkingConfig,
-    ToolNameAliases, UsageLimit, WorkflowEventOrigin, adapt_attachments_for_model,
-    invalid_tool_input, tag_safe_literal, with_inline_images,
+    DOCUMENT_OMITTED_PREFIX, DOCUMENT_TOKENS_PER_PAGE, DOCUMENT_UNAVAILABLE_PREFIX,
+    DOCUMENT_UNREADABLE_PREFIX, DocumentSource, EFFORT_LEVELS, EMPTY_RESPONSE_MARKER,
+    IMAGE_OMITTED_NOTE, INVALID_TOOL_JSON_KEY, ImageMediaType, ImageSource, InvalidToolInput,
+    MAX_TOOL_INPUT_BYTES, MIN_THINKING_BUDGET, Message, MessageKind, PDF_DATA_URL_PREFIX,
+    PDF_MEDIA_TYPE, PEER_AUTOMATION_SENDER, PEER_SCRIPT_SENDER, PEER_SESSION_SENDER,
+    PeerAssignment, PeerAudience, PeerMessageOrigin, ProviderEvent, ProviderUsage, ReasoningOption,
+    ReasoningOptions, ReasoningSource, ReasoningTransport, RequestOptions, ResolvedThinking,
+    ResponsesReasoning, Role, StandingReminderKind, SteeringKind, SteeringOrigin, StopReason,
+    StreamResponse, THINKING_USAGE, TaskEventOrigin, ThinkingConfig, ToolNameAliases, UsageLimit,
+    WorkflowEventOrigin, adapt_attachments_for_model, invalid_tool_input, tag_safe_literal,
+    with_inline_images,
 };

@@ -1,0 +1,10 @@
+=== before
+CFLAGS := -[-O2-] -Wall
+
+build: main.c
+	cc $(CFLAGS) -o app main.c
+=== after
+CFLAGS := -{+O3+} -Wall
+
+build: main.c
+	cc $(CFLAGS) -o app main.c

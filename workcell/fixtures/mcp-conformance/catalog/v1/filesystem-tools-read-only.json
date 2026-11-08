@@ -108,6 +108,15 @@
                 "truncated": {
                   "type": "boolean"
                 },
+                "limitClampedTo": {
+                  "description": "The line cap that replaced a larger requested `limit`.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint",
+                  "minimum": 0
+                },
                 "kind": {
                   "type": "string",
                   "const": "file"

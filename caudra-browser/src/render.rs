@@ -1,0 +1,387 @@
+//! `render.screenshot`: a page drawn in a throwaway tab of the project's browser, under the sandbox
+//! and policy the web UI's frame serves a `render.html` page with. The tab lives in a browser
+//! context of its own, which the tab list never shows, and goes when the capture is done.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time;
+
+use crate::BrowserError;
+use crate::cdp::{Cdp, Event};
+use crate::tabs::Browser;
+
+/// The policy a `render.html` page runs under, here and in the web UI's frame: scripts in an
+/// opaque origin, HTTPS scripts, styles and images, and no fetch, WebSocket, form or frame.
+pub const FRAME_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src https: 'unsafe-inline'; style-src https: 'unsafe-inline'; img-src https: data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+pub const MIN_SIDE: u32 = 100;
+pub const MAX_SIDE: u32 = 2048;
+pub const MAX_FULL_PAGE_HEIGHT: u32 = 4096;
+pub const DEFAULT_WIDTH: u32 = 800;
+pub const DEFAULT_HEIGHT: u32 = 600;
+pub const SIZE_REFUSED: &str = "width and height must be whole pixels from 100 to 2048";
+/// How long the page has to fire its load event before it is captured as far as it got.
+const LOAD_DEADLINE: Duration = Duration::from_secs(10);
+/// How long scripts that draw after the load event, or on the theme message, get before the
+/// capture.
+const SETTLE: Duration = Duration::from_millis(500);
+const CALL_DEADLINE: Duration = Duration::from_secs(15);
+/// Never resolved: the tab's Fetch handler answers it with the page before any lookup.
+const PAGE_URL: &str = "https://render.caudra.invalid/";
+const BLANK: &str = "about:blank";
+const HTML_TYPE: &str = "text/html; charset=utf-8";
+const HTTP_OK: u16 = 200;
+const BLOCKED: &str = "BlockedByClient";
+const THEME_MESSAGE: &str = "caudra:theme";
+const THEME_VERSION: u32 = 1;
+const THEME_COLORS: [&str; 9] = [
+    "background",
+    "foreground",
+    "muted",
+    "muted-foreground",
+    "primary",
+    "primary-foreground",
+    "border",
+    "accent",
+    "accent-foreground",
+];
+/// The web UI's values for [`THEME_COLORS`] (`caudra-serve/web/src/index.css`).
+const LIGHT_COLORS: [&str; 9] = [
+    "oklch(1 0 0)",
+    "oklch(0.145 0 0)",
+    "oklch(0.97 0 0)",
+    "oklch(0.52 0 0)",
+    "oklch(0.205 0 0)",
+    "oklch(0.985 0 0)",
+    "oklch(0.922 0 0)",
+    "oklch(0.97 0 0)",
+    "oklch(0.205 0 0)",
+];
+const DARK_COLORS: [&str; 9] = [
+    "oklch(0.145 0 0)",
+    "oklch(0.985 0 0)",
+    "oklch(0.269 0 0)",
+    "oklch(0.708 0 0)",
+    "oklch(0.922 0 0)",
+    "oklch(0.205 0 0)",
+    "oklch(1 0 0 / 10%)",
+    "oklch(0.269 0 0)",
+    "oklch(0.985 0 0)",
+];
+/// `background` of each theme in sRGB, behind a page that paints none.
+const LIGHT_BACKGROUND: u8 = 255;
+const DARK_BACKGROUND: u8 = 10;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// What the web UI posts a frame when it loads and when the theme changes.
+    fn message(self) -> Value {
+        let values = match self {
+            Self::Light => LIGHT_COLORS,
+            Self::Dark => DARK_COLORS,
+        };
+        let colors: Map<String, Value> = THEME_COLORS
+            .iter()
+            .zip(values)
+            .map(|(name, value)| ((*name).to_owned(), json!(value)))
+            .collect();
+        json!({ "type": THEME_MESSAGE, "version": THEME_VERSION, "theme": self.name(), "colors": colors })
+    }
+
+    fn background(self) -> u8 {
+        match self {
+            Self::Light => LIGHT_BACKGROUND,
+            Self::Dark => DARK_BACKGROUND,
+        }
+    }
+}
+
+/// The viewport a page is drawn in, and how much of it the capture takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// The whole page, up to [`MAX_FULL_PAGE_HEIGHT`], rather than the viewport.
+    pub full_page: bool,
+    pub theme: Theme,
+}
+
+impl Frame {
+    pub fn new(
+        width: Option<u32>,
+        height: Option<u32>,
+        full_page: bool,
+        theme: Theme,
+    ) -> Result<Self, String> {
+        let frame = Self {
+            width: width.unwrap_or(DEFAULT_WIDTH),
+            height: height.unwrap_or(DEFAULT_HEIGHT),
+            full_page,
+            theme,
+        };
+        frame.checked()
+    }
+
+    fn checked(self) -> Result<Self, String> {
+        let side = MIN_SIDE..=MAX_SIDE;
+        match side.contains(&self.width) && side.contains(&self.height) {
+            true => Ok(self),
+            false => Err(SIZE_REFUSED.to_owned()),
+        }
+    }
+}
+
+/// A throwaway browser context and what listens to its tab, gone however the capture ends.
+struct Throwaway<'a> {
+    browser: &'a Browser,
+    context: String,
+    session: Option<String>,
+}
+
+impl Drop for Throwaway<'_> {
+    fn drop(&mut self) {
+        let cdp = &self.browser.cdp;
+        if let Some(session) = &self.session {
+            cdp.unsubscribe(session);
+        }
+        cdp.notify(
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": self.context }),
+            None,
+        );
+        self.browser.show_context(&self.context);
+    }
+}
+
+/// A PNG of `page` drawn in `frame`, as `{ png, width, height }` with the PNG in base64.
+pub async fn screenshot(
+    browser: &Browser,
+    page: &str,
+    frame: Frame,
+) -> Result<Value, BrowserError> {
+    let frame = frame.checked().map_err(BrowserError::Refused)?;
+    let cdp = &browser.cdp;
+    let created = cdp
+        .call("Target.createBrowserContext", json!({}), None)
+        .await?;
+    let mut throwaway = Throwaway {
+        browser,
+        context: created["browserContextId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        session: None,
+    };
+    browser.hide_context(&throwaway.context);
+    let target = cdp
+        .call(
+            "Target.createTarget",
+            json!({ "url": BLANK, "browserContextId": throwaway.context, "newWindow": true }),
+            None,
+        )
+        .await?;
+    let attached = cdp
+        .call(
+            "Target.attachToTarget",
+            json!({ "targetId": target["targetId"], "flatten": true }),
+            None,
+        )
+        .await?;
+    let session = attached["sessionId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let events = cdp.subscribe(&session);
+    throwaway.session = Some(session.clone());
+    let (loaded, load) = oneshot::channel();
+    tokio::spawn(serve_page(
+        Arc::clone(cdp),
+        session.clone(),
+        STANDARD.encode(page),
+        events,
+        loaded,
+    ));
+    let background = frame.theme.background();
+    let session = Some(session.as_str());
+    for (method, params) in [
+        ("Page.enable", json!({})),
+        (
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }] }),
+        ),
+        (
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": frame.width, "height": frame.height, "deviceScaleFactor": 1, "mobile": false }),
+        ),
+        (
+            "Emulation.setEmulatedMedia",
+            json!({ "features": [{ "name": "prefers-color-scheme", "value": frame.theme.name() }] }),
+        ),
+        (
+            "Emulation.setDefaultBackgroundColorOverride",
+            json!({ "color": { "r": background, "g": background, "b": background, "a": 1 } }),
+        ),
+    ] {
+        cdp.call(method, params, session).await?;
+    }
+    let navigated = cdp
+        .call_within(
+            "Page.navigate",
+            json!({ "url": PAGE_URL }),
+            session,
+            CALL_DEADLINE,
+        )
+        .await?;
+    if let Some(error) = navigated["errorText"]
+        .as_str()
+        .filter(|error| !error.is_empty())
+    {
+        return Err(BrowserError::Refused(format!(
+            "the page did not load: {error}"
+        )));
+    }
+    let _ = time::timeout(LOAD_DEADLINE, load).await;
+    let post_theme = format!("postMessage({}, '*')", frame.theme.message());
+    cdp.call_within(
+        "Runtime.evaluate",
+        json!({ "expression": post_theme }),
+        session,
+        CALL_DEADLINE,
+    )
+    .await?;
+    time::sleep(SETTLE).await;
+    let height = match frame.full_page {
+        true => full_height(cdp, session).await?,
+        false => frame.height,
+    };
+    let shot = cdp
+        .call_within(
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "clip": { "x": 0, "y": 0, "width": frame.width, "height": height, "scale": 1 },
+                "captureBeyondViewport": frame.full_page,
+            }),
+            session,
+            CALL_DEADLINE,
+        )
+        .await?;
+    Ok(json!({ "png": shot["data"], "width": frame.width, "height": height }))
+}
+
+/// The page's own height, at least 1 and at most [`MAX_FULL_PAGE_HEIGHT`].
+async fn full_height(cdp: &Cdp, session: Option<&str>) -> Result<u32, BrowserError> {
+    let metrics = cdp
+        .call_within("Page.getLayoutMetrics", json!({}), session, CALL_DEADLINE)
+        .await?;
+    let height = metrics["cssContentSize"]["height"]
+        .as_f64()
+        .unwrap_or_default()
+        .ceil();
+    Ok((height as u32).clamp(1, MAX_FULL_PAGE_HEIGHT))
+}
+
+/// Answers the tab's document requests: [`PAGE_URL`] with `page` and the frame's policy, any other
+/// navigation with a refusal. Dismisses dialogs, which would hold the capture, and says when the
+/// page loaded. Ends when the tab's events stop.
+async fn serve_page(
+    cdp: Arc<Cdp>,
+    session: String,
+    page: String,
+    mut events: mpsc::UnboundedReceiver<Event>,
+    loaded: oneshot::Sender<()>,
+) {
+    let session = Some(session.as_str());
+    let mut loaded = Some(loaded);
+    while let Some(event) = events.recv().await {
+        let params = &event["params"];
+        match event["method"].as_str().unwrap_or_default() {
+            "Fetch.requestPaused" if params["request"]["url"] == PAGE_URL => cdp.notify(
+                "Fetch.fulfillRequest",
+                json!({
+                    "requestId": params["requestId"],
+                    "responseCode": HTTP_OK,
+                    "responseHeaders": [
+                        { "name": "Content-Type", "value": HTML_TYPE },
+                        { "name": "Content-Security-Policy", "value": FRAME_CSP },
+                    ],
+                    "body": page,
+                }),
+                session,
+            ),
+            "Fetch.requestPaused" => cdp.notify(
+                "Fetch.failRequest",
+                json!({ "requestId": params["requestId"], "errorReason": BLOCKED }),
+                session,
+            ),
+            "Page.javascriptDialogOpening" => cdp.notify(
+                "Page.handleJavaScriptDialog",
+                json!({ "accept": false }),
+                session,
+            ),
+            "Page.loadEventFired" => {
+                if let Some(loaded) = loaded.take() {
+                    let _ = loaded.send(());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case(None, None, Ok((DEFAULT_WIDTH, DEFAULT_HEIGHT)) ; "defaults")]
+    #[test_case(Some(MIN_SIDE), Some(MAX_SIDE), Ok((MIN_SIDE, MAX_SIDE)) ; "at_the_bounds")]
+    #[test_case(Some(MIN_SIDE - 1), None, Err(SIZE_REFUSED) ; "too_narrow")]
+    #[test_case(None, Some(MAX_SIDE + 1), Err(SIZE_REFUSED) ; "too_tall")]
+    fn a_frame_stays_in_bounds(
+        width: Option<u32>,
+        height: Option<u32>,
+        expected: Result<(u32, u32), &str>,
+    ) {
+        let frame = Frame::new(width, height, false, Theme::Light);
+        assert_eq!(
+            frame.map(|frame| (frame.width, frame.height)),
+            expected.map_err(str::to_owned)
+        );
+    }
+
+    #[test_case(Theme::Light, LIGHT_COLORS[0] ; "light")]
+    #[test_case(Theme::Dark, DARK_COLORS[0] ; "dark")]
+    fn the_theme_message_is_the_web_uis(theme: Theme, background: &str) {
+        let message = theme.message();
+        assert_eq!(message["type"], THEME_MESSAGE);
+        assert_eq!(message["version"], THEME_VERSION);
+        assert_eq!(message["theme"], theme.name());
+        assert_eq!(message["colors"]["background"], background);
+        assert_eq!(
+            message["colors"].as_object().map(Map::len),
+            Some(THEME_COLORS.len())
+        );
+    }
+}

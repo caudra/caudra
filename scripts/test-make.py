@@ -15,7 +15,7 @@ COMPILING_TARGETS = (
     "build",
     "check",
     "run",
-    "test",
+    "test-all",
     "lint",
     "lint-fix",
     "install",
@@ -28,6 +28,7 @@ COMPILING_TARGETS = (
     "workcell-doc-test",
     "workcell-check-native",
 )
+LINT_TARGETS = ("lint",)
 CACHE_VARIABLES = (
     "RUSTC_WRAPPER",
     "SCCACHE_CACHE_SIZE",
@@ -50,26 +51,34 @@ SCCACHE_DEFAULTS = {
 UNCACHED = dict.fromkeys(SCCACHE_DEFAULTS)
 SCCACHE_RAN = "sccache-ran"
 SWEEP = "sweep"
-PROBE = f"""import json, os, sys, tempfile
+WEB_UI = ["--features", "caudra-serve/web-ui"]
+NEXTEST_RUN = ["nextest", "run", "--workspace"]
+FULL_SUITE = "running the full suite"
+PROBE = f"""import json, os, subprocess, sys, tempfile
 from pathlib import Path
 kind, *args = sys.argv[1:]
-worker = Path(os.environ['WORKCELL_BUNDLED_MONTY_WORKER'])
-is_worker = kind == 'python' and args == ['scripts/build-code-worker.py']
+guest = os.environ.get('WORKCELL_JS_GUEST_WASM')
+is_guest = kind == 'python' and args == ['scripts/build-js-guest.py']
+is_guest_lint = kind == 'python' and args == ['scripts/build-js-guest.py', '--lint']
 is_sweep = kind == 'python' and args == ['scripts/sweep-incremental.py']
 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
         dir=os.environ['TEST_RECORDS'], suffix='.json', delete=False) as record:
-    json.dump({{'kind': 'worker' if is_worker else 'sweep' if is_sweep else kind,
-        'args': args, 'worker': str(worker),
-        'required': os.environ.get('WORKCELL_REQUIRE_CODE_WORKER'),
+    json.dump({{'kind': 'guest' if is_guest
+        else 'guest-lint' if is_guest_lint else 'sweep' if is_sweep else kind,
+        'args': args, 'guest': guest,
         'env': {{name: os.environ.get(name) for name in {CACHE_VARIABLES!r}}}}}, record)
-if is_worker:
-    if os.environ.get('TEST_FAIL_WORKER'):
+if is_guest:
+    if os.environ.get('TEST_FAIL_GUEST'):
         sys.exit(7)
-    worker.parent.mkdir(parents=True, exist_ok=True)
-    worker.write_text('fixture worker')
+    Path(guest).parent.mkdir(parents=True, exist_ok=True)
+    Path(guest).write_text('fixture guest')
+elif kind == 'python' and args[:1] == ['scripts/changed-tests.py']:
+    sys.exit(subprocess.run([sys.executable, *args]).returncode)
+elif kind == 'cargo' and args[0] == 'metadata':
+    sys.stdout.write(Path(os.environ['TEST_METADATA']).read_text())
 elif kind == 'cargo' and args[0] not in ('machete', 'fmt'):
-    if not worker.is_file():
-        sys.exit('Cargo ran before the worker was ready')
+    if guest and not Path(guest).is_file():
+        sys.exit('Cargo ran before the JS guest was ready')
 """
 
 
@@ -81,12 +90,16 @@ class MakeTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         shutil.copyfile(ROOT / "Makefile", self.root / "Makefile")
         (self.root / "scripts").mkdir()
-        shutil.copyfile(
-            ROOT / "scripts/cargo-cache.mk", self.root / "scripts/cargo-cache.mk"
-        )
+        for script in ("cargo-cache.mk", "changed-tests.py"):
+            shutil.copyfile(ROOT / "scripts" / script, self.root / "scripts" / script)
         self.probe = self.root / "probe.py"
         self.probe.write_text(PROBE)
         self.env: dict[str, str] = dict(os.environ)
+        self.env |= {
+            "GIT_CEILING_DIRECTORIES": str(self.root.parent),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
         for key in (
             "MAKEFLAGS",
             "MFLAGS",
@@ -94,6 +107,7 @@ class MakeTests(unittest.TestCase):
             "MAKEOVERRIDES",
             "ARGS",
             "SCCACHE",
+            "TEST_BASE",
             *CACHE_VARIABLES,
             *WRAPPER_VARIABLES,
         ):
@@ -155,8 +169,9 @@ class MakeTests(unittest.TestCase):
             self.addCleanup(harness.doCleanups)
             harness.setUp()
             for arguments, expected in (
-                ((), ["build"]),
-                (("ARGS=--release",), ["build", "--release"]),
+                ((), ["build", *WEB_UI]),
+                (("ARGS=--release",), ["build", *WEB_UI, "--release"]),
+                (("WEB_UI=0",), ["build"]),
             ):
                 with self.subTest(arguments=arguments):
                     result = harness.run_make("build", *arguments)
@@ -164,7 +179,7 @@ class MakeTests(unittest.TestCase):
                     [cargo] = [r for r in harness.records() if r["kind"] == "cargo"]
                     self.assertEqual(cargo["args"], expected)
 
-    def test_all_compiling_targets_prepare_worker_even_with_named_files(self):
+    def test_all_compiling_targets_prepare_guest_even_with_named_files(self):
         for target in COMPILING_TARGETS:
             with self.subTest(target=target):
                 if (self.root / "target").exists():
@@ -173,19 +188,18 @@ class MakeTests(unittest.TestCase):
                 result = self.run_make(target)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 records = self.records()
-                self.assertCountEqual([r["kind"] for r in records], ["worker", "cargo"])
-                expected = "monty.exe" if os.name == "nt" else "monty"
+                lint = ["guest-lint"] if target in LINT_TARGETS else []
+                self.assertCountEqual(
+                    [r["kind"] for r in records], ["guest", "cargo", *lint]
+                )
                 for record in records:
                     self.assertEqual(
-                        Path(record["worker"]),
-                        self.root / "target/code-worker/bin" / expected,
+                        Path(record["guest"]),
+                        self.root / "target/js-guest/js-guest.wasm",
                     )
-                if target == "test":
-                    [cargo] = [r for r in records if r["kind"] == "cargo"]
-                    self.assertEqual(cargo["required"], "1")
 
     def test_compiling_targets_sweep_incremental_caches_once(self):
-        result = self.run_make("-j4", "build", "check", "test", "workcell-build")
+        result = self.run_make("-j4", "build", "check", "test-all", "workcell-build")
         self.assertEqual(result.returncode, 0, result.stderr)
         sweeps = [r for r in self.all_records() if r["kind"] == SWEEP]
         self.assertEqual(len(sweeps), 1)
@@ -193,20 +207,78 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(SWEEP, [r["kind"] for r in self.all_records()])
 
-    def test_parallel_targets_share_one_completed_worker_preparation(self):
-        result = self.run_make("-j4", "build", "check", "test", "workcell-build")
+    def test_parallel_targets_share_one_completed_guest_preparation(self):
+        result = self.run_make("-j4", "build", "check", "test-all", "workcell-build")
         self.assertEqual(result.returncode, 0, result.stderr)
         records = self.records()
         self.assertCountEqual(
-            [r["kind"] for r in records], ["worker", "cargo", "cargo", "cargo", "cargo"]
+            [r["kind"] for r in records],
+            ["guest", "cargo", "cargo", "cargo", "cargo"],
         )
         self.assertCountEqual(
             [r["args"] for r in records if r["kind"] == "cargo"],
             [
-                ["build"],
-                ["check", "--workspace", "--tests"],
-                ["nextest", "run", "--workspace"],
+                ["build", *WEB_UI],
+                ["check", "--workspace", "--tests", *WEB_UI],
+                ["nextest", "run", "--workspace", *WEB_UI],
                 ["build", "--locked", "--package", "workcell-mcp"],
+            ],
+        )
+
+    def cargo_args(self):
+        return [r["args"] for r in self.records() if r["kind"] == "cargo"]
+
+    def test_test_without_git_builds_every_test_then_runs_the_full_suite(self):
+        result = self.run_make("test", "ARGS=--no-fail-fast")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(FULL_SUITE, result.stderr)
+        self.assertCountEqual(
+            self.cargo_args(),
+            [
+                [*NEXTEST_RUN, "--no-run", *WEB_UI, "--no-fail-fast"],
+                [*NEXTEST_RUN, *WEB_UI, "--no-fail-fast"],
+            ],
+        )
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_test_runs_the_changed_crate_and_its_reverse_dependencies(self):
+        metadata = self.root / "metadata.json"
+        metadata.write_text(
+            json.dumps(
+                {
+                    "packages": [
+                        {
+                            "name": "caudra",
+                            "manifest_path": str(self.root / "Cargo.toml"),
+                        },
+                        {
+                            "name": "leaf",
+                            "manifest_path": str(self.root / "leaf/Cargo.toml"),
+                        },
+                    ]
+                }
+            )
+        )
+        (self.root / ".gitignore").write_text("records */\ntarget/\n")
+        for args in (["init", "--quiet"], ["add", "--all"], ["commit", "-qm", "base"]):
+            subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                cwd=self.root,
+                check=True,
+                capture_output=True,
+            )
+        (self.root / "leaf/src").mkdir(parents=True)
+        (self.root / "leaf/src/lib.rs").touch()
+        self.env |= {"TEST_BASE": "HEAD", "TEST_METADATA": str(metadata)}
+        result = self.run_make("test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(FULL_SUITE, result.stderr)
+        self.assertCountEqual(
+            self.cargo_args(),
+            [
+                [*NEXTEST_RUN, "--no-run", *WEB_UI],
+                ["metadata", "--no-deps", "--format-version", "1"],
+                [*NEXTEST_RUN, "-E", "rdeps(leaf)", *WEB_UI],
             ],
         )
 
@@ -215,7 +287,7 @@ class MakeTests(unittest.TestCase):
         (self.root / "probes.mk").write_text(
             f".PHONY: {' '.join(targets)}\n"
             + "".join(
-                f"{target}: code-worker\n\t$(CARGO) {target} '$(ARGS)'\n"
+                f"{target}: js-guest\n\t$(CARGO) {target} '$(ARGS)'\n"
                 for target in targets
             )
         )
@@ -234,7 +306,8 @@ class MakeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 records = self.records()
                 self.assertCountEqual(
-                    [r["kind"] for r in records], ["worker"] + ["cargo"] * len(targets)
+                    [r["kind"] for r in records],
+                    ["guest"] + ["cargo"] * len(targets),
                 )
                 self.assertCountEqual(
                     [r["args"] for r in records if r["kind"] == "cargo"],
@@ -250,23 +323,22 @@ class MakeTests(unittest.TestCase):
                 with self.assertRaises(json.JSONDecodeError):
                     self.records()
 
-    def test_worker_failure_stops_cargo(self):
-        self.env["TEST_FAIL_WORKER"] = "1"
+    def test_guest_failure_stops_cargo(self):
+        self.env["TEST_FAIL_GUEST"] = "1"
         result = self.run_make("-j4", "build", "check", "test")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual([r["kind"] for r in self.records()], ["worker"])
+        self.assertNotIn("cargo", [r["kind"] for r in self.records()])
 
-    def test_mcp_server_tests_require_the_worker_and_forward_arguments(self):
+    def test_mcp_server_tests_require_the_guest_and_forward_arguments(self):
         result = self.run_make("test-mcp-servers", "ARGS=-E 'test(everything)'")
         self.assertEqual(result.returncode, 0, result.stderr)
         records = self.records()
-        self.assertCountEqual([r["kind"] for r in records], ["worker", "python"])
+        self.assertCountEqual([r["kind"] for r in records], ["guest", "python"])
         [script] = [r for r in records if r["kind"] == "python"]
         self.assertEqual(
             script["args"],
             ["scripts/mcp-servers.py", "test", "-E", "test(everything)"],
         )
-        self.assertEqual(script["required"], "1")
 
     def test_run_preserves_cargo_separator_and_quoted_arguments(self):
         result = self.run_make("run", "ARGS=-- auth login --label 'two words'")
@@ -278,6 +350,7 @@ class MakeTests(unittest.TestCase):
                 "run",
                 "--package",
                 "caudra",
+                *WEB_UI,
                 "--",
                 "auth",
                 "login",
@@ -305,19 +378,13 @@ class MakeTests(unittest.TestCase):
         records = self.records()
         self.assertCountEqual(
             [record["kind"] for record in records],
-            ["worker", "cargo", "cargo", "cargo"],
+            ["guest", "cargo", "cargo", "cargo"],
         )
         for record in records:
             if record["kind"] == "cargo":
                 self.assertEqual(record["args"].count("--locked"), 1)
 
-    def test_windows_worker_suffix_is_exported(self):
-        result = self.run_make("OS=Windows_NT", "build")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        [cargo] = [r for r in self.records() if r["kind"] == "cargo"]
-        self.assertEqual(Path(cargo["worker"]).name, "monty.exe")
-
-    def test_dependency_audit_does_not_build_worker(self):
+    def test_dependency_audit_does_not_build_guest(self):
         result = self.run_make("machete")
         self.assertEqual(result.returncode, 0, result.stderr)
         [cargo] = self.records()
@@ -333,12 +400,10 @@ class MakeTests(unittest.TestCase):
             for record in self.records()
         ]
 
-    def test_installed_sccache_wraps_worker_and_cargo_without_running_it(self):
+    def test_installed_sccache_wraps_guest_and_cargo_without_running_it(self):
         self.env["PATH"] = self.path_with_sccache
         self.assertEqual(self.cache_environments(), [])
-        self.assertEqual(
-            self.cache_environments("build"), [SCCACHE_DEFAULTS, SCCACHE_DEFAULTS]
-        )
+        self.assertEqual(self.cache_environments("build"), [SCCACHE_DEFAULTS] * 2)
 
     def test_missing_sccache_leaves_cargo_unwrapped(self):
         names = ("sccache", "sccache.exe")
@@ -349,7 +414,7 @@ class MakeTests(unittest.TestCase):
         )
         if not shutil.which("bash", path=self.env["PATH"]):
             self.skipTest("sccache shares a directory with bash")
-        self.assertEqual(self.cache_environments("build"), [UNCACHED, UNCACHED])
+        self.assertEqual(self.cache_environments("build"), [UNCACHED] * 2)
 
     def test_sccache_selection_and_settings_can_be_overridden(self):
         self.env["PATH"] = self.path_with_sccache
@@ -394,11 +459,11 @@ class MakeTests(unittest.TestCase):
 
     def test_workcell_leaves_target_to_cargo_unless_overridden(self):
         shutil.copyfile(ROOT / "workcell/Makefile", self.root / "workcell/Makefile")
-        worker = self.root / "worker"
-        worker.touch()
+        guest = self.root / "guest.wasm"
+        guest.touch()
         self.env |= {
             "PATH": self.path_with_sccache,
-            "WORKCELL_BUNDLED_MONTY_WORKER": str(worker),
+            "WORKCELL_JS_GUEST_WASM": str(guest),
         }
         for arguments, target in (
             ([], None),
@@ -407,7 +472,7 @@ class MakeTests(unittest.TestCase):
             with self.subTest(target=target):
                 result = self.run_make("-C", "workcell", "build", *arguments)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                [cargo] = self.records()
+                [cargo] = [r for r in self.records() if r["kind"] == "cargo"]
                 self.assertEqual(cargo["args"][0], "build")
                 self.assertEqual(
                     cargo["env"], SCCACHE_DEFAULTS | {"CARGO_TARGET_DIR": target}

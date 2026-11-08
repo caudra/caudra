@@ -1,6 +1,8 @@
 use std::fmt::Display;
+use std::path::Path;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, ErrorCode, SessionId};
+use caudra_agent::session::control::ControlError;
 use caudra_providers::UserFailure;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -10,9 +12,28 @@ pub(crate) const PROMPT_ACTIVE: &str = "session already has an active prompt";
 pub(crate) const STEER_COMPACT: &str = "a running turn cannot be steered with /compact";
 pub(crate) const REQUEST_CANCELLED: &str = "request cancelled";
 pub(crate) const UNKNOWN_SESSION: &str = "unknown session";
+pub(crate) const NOT_SERVED: &str = "session is not served by this process";
+pub(crate) const NOT_SERVED_KIND: &str = "not_served";
+pub(crate) const PAUSED: &str = "Remote control is paused in this process";
+pub(crate) const PAUSED_KIND: &str = "paused";
+pub(crate) const POLICY_DENIED_KIND: &str = "policy_denied";
 pub(crate) const SESSION_ENDED: &str = "session ended";
 pub(crate) const SHUTTING_DOWN: &str = "the ACP server is shutting down";
+pub(crate) const START_FAILED: &str = "session start failed unexpectedly";
 pub(crate) const LINE_TOO_LONG: &str = "message exceeds the stdin line limit";
+pub(crate) const STILL_REPLAYING: &str =
+    "this connection is still receiving an earlier replay; try again once it has read it";
+pub(crate) const REPLAY_CHANGED: &str = "the conversation changed beyond the replay buffer; load the session again once its current turn is saved";
+pub(crate) const BUSY_STARTING: &str =
+    "the server is busy starting other sessions; try again once one of them has started";
+pub(crate) const SOURCE_SETTLING: &str =
+    "the session to fork is still starting or closing; fork it again once it has";
+pub(crate) const BEING_REMOVED: &str =
+    "is being removed, so no session starts in it; open the session in another checkout";
+pub(crate) const STILL_STOPPING: &str =
+    "is still stopping since it closed; open it again once it has stopped";
+/// A request refused for now, which changed nothing and may be sent again.
+pub(crate) const TRY_AGAIN_ERROR_CODE: i32 = -32003;
 pub(crate) const AUTH_REQUIRED_DETAILS: &str =
     "The provider rejected its credentials. Run `caudra auth login`, then send the prompt again.";
 /// Where a failure's human text lives in `data`, beside `message`.
@@ -62,7 +83,7 @@ pub(crate) fn invalid_params(e: &(impl Display + ?Sized)) -> AcpError {
 }
 
 /// Invalid params whose `message` says what was wrong, for a target the
-/// client named that the session does not have.
+/// client named that the session does not have, or a value it may not set.
 pub(crate) fn invalid_target(text: &str) -> AcpError {
     described(
         ErrorCode::InvalidParams,
@@ -79,6 +100,22 @@ pub(crate) fn invalid_request(message: &str) -> AcpError {
     AcpError::new(ErrorCode::InvalidRequest.into(), message)
 }
 
+pub(crate) fn control_paused() -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        PAUSED,
+        json!({ DATA_DETAILS: PAUSED, DATA_KIND: PAUSED_KIND }),
+    )
+}
+
+pub(crate) fn policy_denied(message: &str) -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        message,
+        json!({ DATA_DETAILS: message, DATA_KIND: POLICY_DENIED_KIND }),
+    )
+}
+
 pub(crate) fn unknown_session(id: &SessionId) -> AcpError {
     AcpError::new(
         ErrorCode::ResourceNotFound.into(),
@@ -86,8 +123,87 @@ pub(crate) fn unknown_session(id: &SessionId) -> AcpError {
     )
 }
 
+pub(crate) fn not_served() -> AcpError {
+    described(
+        ErrorCode::ResourceNotFound,
+        NOT_SERVED,
+        json!({ DATA_DETAILS: NOT_SERVED, DATA_KIND: NOT_SERVED_KIND }),
+    )
+}
+
+/// A load or resume refused for now, which the client may send again once
+/// it has read the replays it asked for before.
+pub(crate) fn still_replaying() -> AcpError {
+    try_again(STILL_REPLAYING)
+}
+
+pub(crate) fn replay_changed() -> AcpError {
+    try_again(REPLAY_CHANGED)
+}
+
+/// A start refused for now, which the client may send again once one of
+/// the starts ahead of it has settled.
+pub(crate) fn busy_starting() -> AcpError {
+    try_again(BUSY_STARTING)
+}
+
+/// A fork of a session that is still starting or closing, which the client may ask for again
+/// once it has.
+pub(crate) fn source_settling() -> AcpError {
+    try_again(SOURCE_SETTLING)
+}
+
+/// A start inside the worktree at `root`, which the host's owner is
+/// removing.
+pub(crate) fn being_removed(root: &Path) -> AcpError {
+    let text = format!("{} {BEING_REMOVED}", root.display());
+    described(
+        ErrorCode::InvalidRequest,
+        &text,
+        json!({ DATA_DETAILS: text }),
+    )
+}
+
+/// A session the server closed whose stop outlasted its time, so it runs
+/// on until it has stopped, and nothing opens it meanwhile.
+pub(crate) fn still_stopping(id: &SessionId) -> AcpError {
+    let text = format!("session {id} {STILL_STOPPING}");
+    described(
+        ErrorCode::InvalidRequest,
+        &text,
+        json!({ DATA_DETAILS: text }),
+    )
+}
+
+fn try_again(text: &str) -> AcpError {
+    described(
+        ErrorCode::Other(TRY_AGAIN_ERROR_CODE),
+        text,
+        json!({ DATA_DETAILS: text }),
+    )
+}
+
 pub(crate) fn session_ended() -> AcpError {
     AcpError::new(ErrorCode::InternalError.into(), SESSION_ENDED)
+}
+
+pub(crate) fn control_error(error: ControlError) -> AcpError {
+    match error {
+        ControlError::Title(error) => crate::rename::refusal(&error),
+        ControlError::Guide(error) => crate::tasks::refusal(error),
+        ControlError::Rewind(error) => crate::rewind::refusal(&error),
+        ControlError::Closed => session_ended(),
+        ControlError::Unsupported(_)
+        | ControlError::Reentrant
+        | ControlError::Busy { .. }
+        | ControlError::BeingRemoved
+        | ControlError::StaleTask
+        | ControlError::QueueEditing { .. }
+        | ControlError::StaleQueue { .. } => invalid_request(&error.to_string()),
+        ControlError::Failed(_) | ControlError::Workflow(_) | ControlError::Automation(_) => {
+            internal(&error)
+        }
+    }
 }
 
 pub(crate) fn params(raw: &Value) -> &Value {

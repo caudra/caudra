@@ -1037,16 +1037,23 @@ impl Decisions {
         let provider = self
             .endpoint()
             .map_or(UNKNOWN_USAGE_PROVIDER, |endpoint| endpoint.name.as_str());
-        let spent: Vec<_> = billed
-            .iter()
-            .map(|billed| {
-                let usage = token_usage(&billed.usage);
-                let cost = self.endpoint().and_then(|endpoint| {
-                    decision_cost(&endpoint.protocol, &[&billed.model, model], &usage)
-                });
-                (usage, cost)
-            })
-            .collect();
+        let service = self.clone();
+        let requested = model.to_owned();
+        // Pricing reads the model catalog, and its first reader builds it,
+        // which on the executor would stall every call polled beside this one.
+        let spent: Vec<_> = smol::unblock(move || {
+            billed
+                .iter()
+                .map(|billed| {
+                    let usage = token_usage(&billed.usage);
+                    let cost = service.endpoint().and_then(|endpoint| {
+                        decision_cost(&endpoint.protocol, &[&billed.model, &requested], &usage)
+                    });
+                    (usage, cost)
+                })
+                .collect()
+        })
+        .await;
         let turns: Vec<_> = spent
             .iter()
             .map(|(usage, cost)| TurnUsage {
@@ -1211,8 +1218,8 @@ mod tests {
     };
     use caudra_decision::wire::MAX_REQUEST_BYTES;
     use caudra_decision::{
-        Answer, Billed, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse,
-        NoulAnswer, QuestionSet, Usage,
+        Answer, Billed, Deadlines, DecisionEngine, DecisionError, DecisionRequest,
+        DecisionResponse, NoulAnswer, QuestionSet, Usage,
     };
     use caudra_providers::TokenUsage;
     use caudra_storage::decision_log::{
@@ -1228,15 +1235,15 @@ mod tests {
 
     use crate::permissions::PermissionManager;
 
-    use super::admission::MAX_SCREENING_CALLS;
-    use super::spend::MAX_LINGERING_CALLS;
+    use super::admission::{self, MAX_SCREENING_CALLS};
+    use super::spend::{DECISION_LINGER, MAX_LINGERING_CALLS, MeteredCall};
     use super::state::MAX_STATE_BYTES;
     use super::{
         DecisionContext, DecisionFeature, Decisions, DecisionsError, ENDPOINT_META, ENGINE_HTTP,
         ENGINE_INVALID, ENGINE_REFUSED, ENGINE_TIMED_OUT, ENGINE_UNREACHABLE, PROTOCOL_META,
         PendingPhase, PermissionAction, PermissionPurpose, REQUEST_REJECTED, STATE_REJECTED,
-        Screening, ScreeningVerdict, Spent, UNKNOWN_USAGE_PROVIDER, Withholding, questions,
-        record_meta, stats_thresholds,
+        Screening, ScreeningVerdict, Spent, UNKNOWN_USAGE_PROVIDER, Withholding, ledger_cwd,
+        questions, record_meta, stats_thresholds,
     };
 
     const SECRET: &str = "never-store-this-credential";
@@ -2460,13 +2467,29 @@ mod tests {
     #[test_case(Abandoned::CallerDropped; "caller_dropped")]
     fn an_abandoned_call_reads_on_and_books_its_reply(abandoned: Abandoned) {
         smol::block_on(async {
-            let gate = gated(match abandoned {
-                Abandoned::TimedOut => TEST_TIMEOUT_MS,
-                Abandoned::CallerDropped => TEST_NORMAL_TIMEOUT_MS,
-            });
+            let gate = gated(TEST_NORMAL_TIMEOUT_MS);
             match abandoned {
                 Abandoned::TimedOut => {
-                    assert_eq!(screen(&gate.service).await, Err(DecisionError::Timeout));
+                    // A request first polled past its answer deadline is never sent, so the
+                    // caller's deadline passes here only once the engine holds the request.
+                    let answer = Instant::now() + Duration::from_millis(TEST_NORMAL_TIMEOUT_MS);
+                    let mut call = MeteredCall::start(
+                        &gate.service,
+                        gate.service.0.engine.clone().unwrap(),
+                        DecisionRequest {
+                            model: PRICED_MODEL.into(),
+                            state: json!({COMMAND_KEY: "pwd"}),
+                            questions: Decisions::permission_questions()
+                                .unwrap()
+                                .questions()
+                                .clone(),
+                        },
+                        Deadlines::new(answer, answer + DECISION_LINGER),
+                        ledger_cwd(&DecisionContext::default()),
+                        admission::hold(None).0,
+                    );
+                    gate.entered.recv_async().await.unwrap();
+                    assert!(call.reply(Instant::now()).await.is_none());
                 }
                 Abandoned::CallerDropped => {
                     future::race(
@@ -2517,13 +2540,21 @@ mod tests {
     #[test]
     fn past_the_lingering_cap_an_abandoned_call_is_cancelled() {
         smol::block_on(async {
-            let gate = gated(TEST_TIMEOUT_MS);
+            let gate = gated(TEST_NORMAL_TIMEOUT_MS);
             gate.service
                 .0
                 .limits
                 .lingering
                 .store(MAX_LINGERING_CALLS, Ordering::Release);
-            assert_eq!(screen(&gate.service).await, Err(DecisionError::Timeout));
+            future::race(
+                async {
+                    screen(&gate.service).await.ok();
+                },
+                async {
+                    gate.entered.recv_async().await.unwrap();
+                },
+            )
+            .await;
             gate.dropped.recv_async().await.unwrap();
             assert!(gate.service.take_spend().is_empty());
         });

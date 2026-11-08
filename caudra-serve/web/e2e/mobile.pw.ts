@@ -1,0 +1,220 @@
+import { test, expect, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
+import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE } from "./model"
+
+const exec = promisify(execFile)
+const PHONES = ["phone", "phone-small"]
+const KEYBOARD_HEIGHT_RATIO = 0.55
+const MIN_TOUCH_TARGET = 44
+const LANDSCAPE_TABLET_HEIGHT = 768
+
+type CspWindow = Window & { violations: string[] }
+
+async function signIn(page: Page, cwd: string) {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(cwd)
+  await page.getByTestId("new-session").click()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+}
+
+const noPageScroll = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.body.scrollWidth <= innerWidth)
+
+test("phone and tablet layouts keep every flow on screen and reachable by touch", async ({ page, context }, info) => {
+  test.setTimeout(120_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const phone = PHONES.includes(info.project.name)
+  const phoneLayout = page.viewportSize()!.width < PHONE_LAYOUT_PX
+  const touch = info.project.use.hasTouch === true
+  const shot = (name: string) => page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-mobile-${name}.png`), animations: "disabled" })
+  const root = join(runtime.project, `mobile-${info.project.name}`)
+  const git = (...args: string[]) => exec("git", args, { cwd: root, env: runtime.env })
+  await mkdir(root, { recursive: true })
+  await writeFile(join(root, "wide.ts"), `${MOBILE_WIDE_LINE}\n`)
+  await writeFile(join(root, "README.md"), "# Phone fixture\n")
+  await git("init", "-b", "mobile-test")
+  await git("-c", "user.name=Mobile test", "-c", "user.email=mobile@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "test: empty")
+  await git("add", ".")
+  await git("-c", "user.name=Mobile test", "-c", "user.email=mobile@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "test: wide fixture")
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await page.addInitScript(() => {
+    (window as unknown as CspWindow).violations = []
+    document.addEventListener("securitypolicyviolation", (event) => (window as unknown as CspWindow).violations.push(`${event.violatedDirective} ${event.blockedURI}`))
+  })
+  await signIn(page, root)
+  const image = await page.evaluate(() => {
+    const canvas = document.createElement("canvas")
+    canvas.width = 640
+    canvas.height = 360
+    const context = canvas.getContext("2d")!
+    context.fillStyle = "#184f46"
+    context.fillRect(0, 0, 640, 360)
+    context.fillStyle = "#eef4ee"
+    context.font = "bold 36px sans-serif"
+    context.fillText("Phone fixture", 40, 65)
+    return canvas.toDataURL("image/png").split(",")[1]
+  })
+  await writeFile(join(root, "mobile-fixture.png"), Buffer.from(image, "base64"))
+  await page.getByTestId("prompt").fill(MOBILE_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByTestId("message-list").getByText(MOBILE_REPLY_START)).toBeVisible({ timeout: 45_000 })
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  for (const group of await page.getByTestId("work-group").all()) {
+    const trigger = group.getByRole("button").first()
+    if ((await trigger.getAttribute("aria-expanded")) === "false") await trigger.click()
+  }
+  await expect(page.getByTestId("pierre-diff").first()).toBeVisible()
+  expect.soft(await noPageScroll(page), "no page-level horizontal scroll").toBe(true)
+  const code = page.getByTestId("code-block").filter({ hasText: "wideLine" }).last().locator("pre")
+  await code.scrollIntoViewIfNeeded()
+  expect.soft(await code.evaluate((element) => element.scrollWidth > element.clientWidth && element.getBoundingClientRect().right <= innerWidth)).toBe(true)
+  const table = page.locator("table").last()
+  await table.scrollIntoViewIfNeeded()
+  expect.soft(await table.evaluate((element) => element.parentElement!.getBoundingClientRect().right <= innerWidth)).toBe(true)
+  if (phone) expect.soft(await table.evaluate((element) => element.parentElement!.scrollWidth > element.parentElement!.clientWidth)).toBe(true)
+  await shot("timeline")
+  const diff = page.getByTestId("pierre-diff").first()
+  await diff.scrollIntoViewIfNeeded()
+  await expect.soft(diff.getByRole("button", { name: "Split", exact: true })).toHaveCount(phone ? 0 : 1)
+  await shot("diff")
+  const openImage = page.getByRole("button", { name: /^Open image/ }).first()
+  await openImage.scrollIntoViewIfNeeded()
+  await openImage.click()
+  const dialog = page.getByRole("dialog").filter({ has: page.getByTestId("image-stage") })
+  await expect(dialog.getByRole("button", { name: "Download", exact: true })).toBeEnabled()
+  const box = (await page.getByTestId("image-stage").boundingBox())!
+  const session = await context.newCDPSession(page)
+  const points = (distance: number) => [
+    { x: box.x + box.width / 2 - distance, y: box.y + box.height / 2, id: 1 },
+    { x: box.x + box.width / 2 + distance, y: box.y + box.height / 2, id: 2 },
+  ]
+  await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(40) })
+  await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(80) })
+  await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+  await expect.soft(dialog).toContainText("200%")
+  await shot("lightbox")
+  await session.detach()
+  await page.keyboard.press("Escape")
+  await expect.soft(openImage).toBeFocused()
+
+  const viewport = page.viewportSize()!
+  await page.setViewportSize({ width: viewport.width, height: Math.round(viewport.height * KEYBOARD_HEIGHT_RATIO) })
+  await page.getByTestId("prompt").focus()
+  await page.getByTestId("prompt").fill("Typing with the keyboard open")
+  const send = (await page.getByTestId("send").boundingBox())!
+  expect.soft(send.y + send.height).toBeLessThanOrEqual(viewport.height * KEYBOARD_HEIGHT_RATIO)
+  if (phoneLayout) await expect.soft(page.getByRole("button", { name: "Rename session" })).toBeHidden()
+  await shot("keyboard")
+  await page.getByTestId("prompt").fill("")
+  await page.setViewportSize(viewport)
+
+  await page.goto(`${new URL(page.url()).pathname}?panel=files`)
+  const tabs = page.getByRole("navigation", { name: phoneLayout ? "Workspace" : "Right panel", exact: true })
+  const tree = page.getByRole("tree", { name: "Worktree files" })
+  await expect(tree).toBeVisible()
+  await shot("files")
+  if (!touch) {
+    await expect(tree.locator('[tabindex="0"]')).toHaveCount(1)
+    await tree.locator('[tabindex="0"]').focus()
+    const items = tree.getByRole("treeitem")
+    await expect(items.first()).toBeFocused()
+    await page.keyboard.press("End")
+    await expect(items.last()).toBeFocused()
+    await page.keyboard.press("Home")
+    await expect(items.first()).toBeFocused()
+    await page.keyboard.press("ArrowDown")
+    await expect(items.nth(1)).toBeFocused()
+    await expect(tree.locator('[tabindex="0"]')).toHaveCount(1)
+    await expect(tree.getByRole("button", { name: /^Actions for / }).first()).toHaveAttribute("tabindex", "-1")
+  }
+  if (phoneLayout) {
+    const swipe = async () => {
+      const cdp = await context.newCDPSession(page)
+      for (const [type, x] of [["touchStart", 4], ["touchMove", 120], ["touchEnd", 220]] as const)
+        await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y: 400, id: 1 }] })
+      await cdp.detach()
+    }
+    await swipe()
+    await expect(page).toHaveURL(/panel=chat/)
+    await swipe()
+    await expect(page.getByRole("dialog", { name: "Sidebar" })).toBeVisible()
+    await page.keyboard.press("Escape")
+    await tabs.getByRole("button", { name: "Files", exact: true }).click()
+  }
+  await tabs.getByRole("button", { name: "Changes", exact: true }).click()
+  await page.getByRole("button", { name: /wide\.ts/ }).first().click()
+  await expect(page.getByLabel("Diff for wide.ts")).toBeVisible()
+  await expect.soft(page.getByTestId("workbench-changes").getByRole("button", { name: "Split", exact: true })).toHaveCount(phone ? 0 : 1)
+  expect.soft(await noPageScroll(page)).toBe(true)
+  await shot("changes")
+  await tabs.getByRole("button", { name: "Browser", exact: true }).click()
+  await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
+  await shot("browser")
+
+  const sent: Buffer[] = []
+  page.on("websocket", (socket) => {
+    if (socket.url().includes("/api/n/self/terminals/")) socket.on("framesent", ({ payload }) => { if (typeof payload !== "string") sent.push(payload) })
+  })
+  await tabs.getByRole("button", { name: "Terminal", exact: true }).click()
+  await page.getByTestId("new-terminal").click()
+  await expect(page.getByTestId("terminal-screen").filter({ visible: true })).toBeVisible()
+  const keys = page.getByRole("group", { name: "Terminal keys" }).filter({ visible: true })
+  await shot("terminal")
+  if (touch) {
+    await expect(page.locator(".xterm-helper-textarea").filter({ visible: true })).toBeFocused()
+    await keys.getByRole("button", { name: "Escape" }).click()
+    await keys.getByRole("button", { name: "Control" }).click()
+    await expect(keys.getByRole("button", { name: "Control" })).toHaveAttribute("aria-pressed", "true")
+    await page.keyboard.type("c")
+    await expect(keys.getByRole("button", { name: "Control" })).toHaveAttribute("aria-pressed", "false")
+    await keys.getByRole("button", { name: "Tab" }).click()
+    await keys.getByRole("button", { name: "Up arrow" }).click()
+    await expect.poll(() => Buffer.concat(sent).toString("latin1")).toMatch(/\x1b[\s\S]*\x03[\s\S]*\t[\s\S]*\x1b[[O]A/)
+  } else await expect(keys).toHaveCount(0)
+
+  if (touch) for (const target of await page.locator("button:visible").all()) {
+    const size = await target.boundingBox()
+    if (size) expect.soft(Math.min(size.width, size.height), await target.evaluate((element) => element.outerHTML.slice(0, 160))).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET)
+  }
+  expect.soft(await noPageScroll(page)).toBe(true)
+  await page.getByTestId("close-terminal").filter({ visible: true }).click()
+  expect(await page.evaluate(() => (window as unknown as CspWindow).violations)).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test("the phone layout ends at 1024 px", async ({ page }, info) => {
+  test.skip(info.project.name !== "tablet", "one landscape tablet run covers the boundary")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const shot = (name: string) => page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `breakpoint-${name}.png`), animations: "disabled" })
+  const bottomBar = page.getByRole("navigation", { name: "Workspace", exact: true })
+  const openPanel = page.getByRole("button", { name: "Open right panel", exact: true })
+  await page.setViewportSize({ width: PHONE_LAYOUT_PX - 1, height: LANDSCAPE_TABLET_HEIGHT })
+  await signIn(page, runtime.project)
+  await expect(bottomBar).toBeVisible()
+  await expect(openPanel).toBeHidden()
+  const panel = page.getByRole("region", { name: "Workspace panel" })
+  await bottomBar.getByRole("button", { name: "Files", exact: true }).click()
+  await expect(panel.getByRole("heading", { name: "Files", exact: true })).toBeVisible()
+  expect((await panel.boundingBox())!.width).toBe(PHONE_LAYOUT_PX - 1)
+  await expect(panel.getByText("Loading workbench…")).toHaveCount(0)
+  expect.soft(await noPageScroll(page)).toBe(true)
+  await shot(`${PHONE_LAYOUT_PX - 1}-files`)
+  await bottomBar.getByRole("button", { name: "Chat", exact: true }).click()
+
+  await page.setViewportSize({ width: PHONE_LAYOUT_PX, height: LANDSCAPE_TABLET_HEIGHT })
+  await expect(bottomBar).toHaveCount(0)
+  await openPanel.click()
+  await expect(page.getByRole("navigation", { name: "Right panel", exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat-panel")).toBeVisible()
+  expect.soft(await noPageScroll(page)).toBe(true)
+  await shot(`${PHONE_LAYOUT_PX}-files`)
+})

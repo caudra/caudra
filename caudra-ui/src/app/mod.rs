@@ -21,14 +21,17 @@ mod grab;
 #[cfg(test)]
 mod grammar_agreement;
 mod image_paste;
+mod images;
 mod learning;
 mod live_switch;
 mod memory;
 pub(crate) mod mode;
+mod model_list;
 mod mouse;
 pub(crate) mod permission_editor;
+pub(crate) mod prefs;
 pub(crate) mod questions;
-mod queue;
+pub(crate) mod queue;
 pub(crate) mod restart;
 mod sandbox;
 mod search;
@@ -38,6 +41,7 @@ mod settings;
 pub(crate) mod shell;
 mod shells;
 mod stash;
+pub(crate) mod step;
 mod task_history;
 pub(crate) mod tasks;
 #[cfg(test)]
@@ -48,6 +52,19 @@ pub(crate) mod view;
 mod workbench;
 pub(crate) mod workflow;
 
+use caudra_agent::AnswerBroker;
+use caudra_agent::agent::change_recording::RecorderSlot;
+use caudra_agent::session::changes::{ChangeStores, RecordIndex, SessionChanges};
+use caudra_agent::session::choice;
+#[cfg(test)]
+pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORTED_MSG;
+pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
+use caudra_agent::session::peer_steward::PeerHold;
+use caudra_agent::session::persist::{
+    SessionWriter, Spend, WarmingWrite, file_tool_call, tool_calls,
+};
+use caudra_agent::session::scheduler;
+use caudra_agent::session::{SessionSelection, SessionStateChange};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
@@ -65,7 +82,9 @@ use crate::agent::SharedMode;
 use crate::agent::ToolsPreviewSource;
 use crate::app::decisions::decision_choices;
 use crate::app::env::ShellEnvLink;
+use crate::app::prefs::Prefs;
 use crate::app::settings::SettingsLink;
+use crate::app::step::Step;
 use crate::app::tasks::TaskOutcome;
 use crate::app::workbench::{MountScope, StoredDocument};
 use crate::chat::Chat;
@@ -79,8 +98,9 @@ use crate::components::changelog_modal::{
     self, ChangelogAction, ChangelogModal, View as ChangelogView,
 };
 use crate::components::command::words::{
-    ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES, LIST_ARG, LOG_ARG,
-    MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, POP_ARG, PROJECT_ARG, SUGGESTED_ARG,
+    ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES, IMAGES_ARG,
+    LIST_ARG, LOG_ARG, MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, POP_ARG, PROJECT_ARG,
+    REFRESH_ARG, SUGGESTED_ARG,
 };
 use crate::components::command::{
     CommandAction, CommandPalette, ParsedCommand, SEARCH_COMMAND, disabled_feature,
@@ -105,6 +125,7 @@ use crate::components::input::{
 use crate::components::keybindings::{self, KeybindContext, key, leader};
 use crate::components::learn_inspector::LearnInspector;
 use crate::components::learn_transcript::LearnTranscripts;
+use crate::components::link_modal::{LINK_UNAVAILABLE, LinkModal};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::logs_modal::{LogsAction, LogsModal};
 use crate::components::lua_float::FloatManager;
@@ -163,34 +184,44 @@ use crate::components::{
 use crate::config_problems::ConfigProblems;
 use crate::image;
 use crate::inline_image::{self, ImageRef};
-use crate::input_document::InputDraft;
+use crate::input_document::{InputDraft, PasteId};
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::sandbox::{SandboxWorkers, StoreReply};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
-use crate::{AppSession, PatternDiscoveryMode, PatternDiscoveryOutcome, PatternSuggestionLoader};
+use crate::{
+    AppSession, LinkCommand, LinkStatus, PatternDiscoveryMode, PatternDiscoveryOutcome,
+    PatternSuggestionLoader,
+};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::{ActionName, DecisionKind};
 use caudra_agent::background::{BackgroundTasks, ShellSnapshot};
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
+use caudra_agent::headless::{ClientImplement, InteractiveRun};
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::session::control::{
+    ControlError, ControlReply, GoalRequest, RunControl, SessionCommand, SessionControl,
+};
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
 use caudra_agent::types::{
-    AutopilotEvent, BACKGROUND_EVENT_RUN_ID, QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY,
-    QuestionDelivery, WorkflowProvenance,
+    Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID, QUESTION_ACCEPTED_REPLY,
+    QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
-    AgentEvent, AgentInput, AgentMode, CommitRef, Envelope, GoalVerdict, ImageSource,
-    McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId, SharedHistory,
-    SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput, project_for_inspection,
+    AgentEvent, AgentInput, AgentMode, CommitRef, Envelope, GoalVerdict, GuidanceOrigin,
+    ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId,
+    SharedHistory, SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput,
+    project_for_inspection,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
+use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
     Feature, FeatureDisabled, FeatureFlags, ModelPolicy, PermissionsConfig, SkillPacks,
@@ -202,8 +233,10 @@ use caudra_lua::{
 };
 use caudra_providers::accounts::{AccountStatus, RoutedAccount};
 use caudra_providers::calibration;
+use caudra_providers::images::choices as image_choices;
+use caudra_providers::model_data::RefreshOutcome;
 use caudra_providers::model_registry::{self, Binding};
-use caudra_providers::provider::{adjust_model_for_inspection, seed_setup_thinking};
+use caudra_providers::provider::{adjust_model_for_inspection, setup_thinking};
 use caudra_providers::{
     Billing, CacheKey, ContentBlock, Message, Model, ModelPurpose, RequestOptions,
     ResolvedThinking, ThinkingConfig, TokenUsage, add_cost, project_messages,
@@ -215,35 +248,37 @@ use caudra_storage::cache_warming::{CacheWarmLedger, WarmingSummary};
 use caudra_storage::id::SessionRef;
 use caudra_storage::input_history::InputHistory;
 use caudra_storage::media::MediaStore;
-use caudra_storage::model::persist_model;
-use caudra_storage::tool_ledger::{ToolCall, ToolLedger, ToolStats};
-use caudra_storage::usage_ledger::{LedgerPurpose, LifetimeUsage, TurnUsage, UsageLedger};
+use caudra_storage::tool_ledger::{ToolLedger, ToolStats};
+use caudra_storage::usage_ledger::{LedgerPurpose, LifetimeUsage, UsageLedger};
 use caudra_storage::view::ViewMode;
 use caudra_terminal_host::status::{BlockKind, PaneMetadata, PaneState, PaneStatus};
-use caudra_workspace::WorkspaceChangeService;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use flume::{Receiver, TryRecvError};
 use serde_json::Value;
 use smol::Task;
 
-use crate::storage_writer::{StorageWriter, WarmingWrite};
 use crate::update::{self, Available, UpdateFlow, UpdateNotice};
 use ratatui::layout::{Position, Rect};
 
 pub(crate) use crate::agent::QueuedMessage;
 pub use crate::components::RestoreMode;
-use mode::PLAN_COPY_FAILED;
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
+use mode::{PLAN_COPY_FAILED, PlanSnapshot};
 use mouse::Autoscroll;
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 pub(crate) use permission_editor::ConversationPermissions;
 pub(crate) use queue::{MODE_DECISION_ERR, MessageQueue, SubmitOutcome};
+pub(crate) use session::{
+    ClientStateSink, PreparedSessionReset, REVERT_BUSY_MSG, ResetReservation,
+    reachable_subagent_ids, session_has_content, source_target_id,
+};
 use session::{MergedHistory, Sent};
-pub(crate) use session::{REVERT_BUSY_MSG, reachable_subagent_ids, session_has_content};
 use session_state::SessionState;
 
 const CANCEL_MSG: &str = "Cancelled.";
+const REMOTE_QUESTION_ANSWER: &str = "Question answered";
+const REMOTE_PERMISSION_ANSWER: &str = "Permission answered";
 /// Columns a diagram travels per pan keystroke or wheel notch.
 const PAN_STEP: i32 = 4;
 /// Bypasses the per-run staleness filter because re-bake replies
@@ -264,7 +299,7 @@ const SKILLS_USAGE: &str = "Usage: /skills";
 const DECISIONS_USAGE: &str = "Usage: /decisions [model|next]";
 const STASH_USAGE: &str = "Usage: /stash [pop|list]";
 const UPDATE_USAGE: &str = "Usage: /update [dismiss]";
-const MODEL_USAGE: &str = "Usage: /model [next]";
+const MODEL_USAGE: &str = "Usage: /model [next|refresh|images]";
 const SESSIONS_USAGE: &str = "Usage: /sessions [move|migrate [directory]]";
 const PERMISSIONS_USAGE: &str = "Usage: /permissions [discover]";
 const AUTH_EXPIRED_MSG: &str = "Authentication failed. Run `caudra auth login` in another terminal; Caudra will resume automatically, or press Enter to retry now.";
@@ -274,9 +309,6 @@ const WORKFLOW_REQUESTER_PREFIX: &str = "workflow";
 const COPY_FAILED: &str = "Copy failed: ";
 const HISTORY_UNREADABLE: &str = "Failed to read session history: ";
 const UNRECORDED_MSG: &str = "A call ran without file revert";
-const FAST_UNSUPPORTED_MSG: &str = "Fast mode needs a model that sells a fast tier (API only)";
-const THINKING_UNSUPPORTED_MSG: &str = "Thinking requires a model that supports it";
-const FAVORITE_SAVE_ERR: &str = "Could not save favorite models";
 const MODEL_SWITCH_PREFIX: &str = "Model: ";
 const FAST_ON_MSG: &str = "Fast mode: on";
 const FAST_OFF_MSG: &str = "Fast mode: off";
@@ -442,7 +474,7 @@ pub(super) enum PendingInput {
     #[default]
     None,
     AuthRetry {
-        waiters: HashSet<Option<String>>,
+        waiters: HashMap<Option<String>, String>,
     },
 }
 
@@ -527,6 +559,8 @@ pub struct App {
     subagent_input_task: Option<String>,
     subagent_drafts: HashMap<String, InputState>,
     pub(super) command_palette: CommandPalette,
+    /// The slash palette of the `/btw` composer.
+    pub(super) btw_palette: CommandPalette,
     pub(crate) no_commands: bool,
     pub(super) command_modal: CommandModal,
     pub(super) theme_picker: ThemePicker,
@@ -537,6 +571,7 @@ pub struct App {
     /// Filled once a `/accounts` refresh has asked every subscription for
     /// its quota, with the failures to show.
     accounts_refresh: Arc<ArcSwapOption<Vec<String>>>,
+    last_footer_quota: Option<Instant>,
     /// What `/usage` lists per account, read when it opens and after each
     /// quota fetch.
     pub(super) usage_accounts: Vec<AccountStatus>,
@@ -554,6 +589,8 @@ pub struct App {
     pub(super) mode_submission: ModeSubmission,
     pub(super) update_prompt: UpdatePrompt,
     pending_plan_submission: Option<queue::PendingPlanSubmission>,
+    /// Whether [`Self::pending_plan_submission`] waits on a choice, read off the UI thread.
+    plan_choice_pending: Arc<AtomicBool>,
     pub(super) review: ReviewModal,
     pub(super) help_modal: HelpModal,
     pub(super) which_key: WhichKey,
@@ -568,6 +605,7 @@ pub struct App {
     pub(super) tools_modal: ToolsModal,
     pub(super) decisions_modal: DecisionsModal,
     pub(super) skills_modal: SkillsModal,
+    pub(super) link_modal: LinkModal,
     pub(super) storage_modal: StorageModal,
     pub(super) system_prompt_modal: SystemPromptModal,
     pub(super) projection_modal: ProjectionModal,
@@ -624,6 +662,8 @@ pub struct App {
     task_picker_inputs: Option<tasks::PickerInputs>,
     pub(super) shell_modal: ShellModal,
     pub(crate) peer_manager: PeerManager,
+    /// What the tab tells the session's runtime of whether its peer may take messages and work.
+    pub(crate) peer_hold: PeerHold,
     pub(super) workflow_inspector: WorkflowInspector,
     /// The run a transcript was opened from, so reopening the inspector
     /// returns to it rather than to whichever run is newest.
@@ -655,7 +695,7 @@ pub struct App {
     /// The banner's text as last drawn, which opens the update prompt.
     pub(super) update_text: Option<Rect>,
     /// The picker's other half comes from a disk query, which no publisher
-    /// covers; see [`StorageWriter::generation`].
+    /// covers; see [`SessionWriter::generation`].
     stored_session_generation: u64,
     question_subagent: Option<String>,
     pub(super) stash_picker: StashPicker,
@@ -703,14 +743,15 @@ pub struct App {
     pub(crate) exit_on_done: bool,
     pub(crate) background: Option<BackgroundTasks>,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
+    /// The tab's session runtime, which continues a stopped task for it.
+    pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
     task_continuation: Option<tasks::TaskContinuation>,
-    /// Work Caudra stopping cut off, until it is resumed or a new turn
+    /// Work Caudra stopping cut off that `/continue` resumes, until it is resumed or a new turn
     /// supersedes it.
     interrupted: Option<caudra_agent::restart::Interruption>,
-    /// Resume [`Self::interrupted`] once the session settles.
-    resume_due: bool,
-    /// The reminder a reopened main chat reads with its next run.
-    resume_preamble: Option<caudra_providers::Message>,
+    /// Where the session holds the reminder a reopened main chat reads with its next run, which
+    /// a resume the app runs replaces with its own.
+    pub(crate) session_reminder: Option<RestoredInterruption>,
     /// The foreground shell tracker's last snapshot, polled every tick for the
     /// footer chip and the `/shells` modal.
     shell_snapshot: Watch<ShellSnapshot>,
@@ -729,11 +770,24 @@ pub struct App {
     task_queue_viewport: usize,
     recoverable_queue: Vec<crate::agent::shared_queue::PendingPrompt>,
     recoverable_queue_together: bool,
-    pub answer_tx: Option<flume::Sender<String>>,
-    pub(crate) cmd_tx: Option<flume::Sender<super::AgentCommand>>,
+    pub answers: Option<Arc<AnswerBroker>>,
+    pub(crate) run_control: Option<Arc<dyn RunControl>>,
+    /// The runs the session starts, each there before the events it sends.
+    pub(crate) run_starts: Option<Receiver<InteractiveRun>>,
+    /// The run of the session the app last heard start.
+    pub(crate) last_run_start: Option<u64>,
     pub(super) pending_input: PendingInput,
     pub(crate) run_id: u64,
+    /// A cancel or a boundary issued [`Self::run_id`] for the next run and no run took it yet,
+    /// so the next run the app starts takes it as it is.
+    run_id_issued: bool,
+    /// The last run the app heard from at the session's top level, and whether it is a
+    /// compaction between runs.
+    heard_run: Option<(u64, bool)>,
     pub(crate) cancelling_run: Option<u64>,
+    /// A removal of the worktree this session works in waits for it to
+    /// leave, so no run may start.
+    pub(crate) being_removed: bool,
     replacement_item: Option<QueueItemId>,
     /// A goal set with "stop work" waits for the stopped run to end before
     /// its first run may start.
@@ -744,8 +798,12 @@ pub struct App {
     /// An engagement started or resumed is owed a check of what it runs without.
     autopilot_check_due: bool,
     /// The implement handoff autopilot chose, with the run that chose it. It
-    /// starts once that run is done, and any other run's end drops it.
+    /// is decided once that run is done, and any other run's end drops it.
     autopilot_implement: Option<(u64, u32)>,
+    /// Where the session reads what the app made of the plan a run chose to implement.
+    pub(crate) implement_handoff: Option<Arc<ArcSwapOption<ClientImplement>>>,
+    /// The plan the session implements next, shown as its run starts.
+    implementing: Option<PlanSnapshot>,
     /// Decisions autopilot announced and has not made yet, by seq. A
     /// permission card carries its own state, so none is kept here.
     autopilot_deciding: Vec<(u32, DecisionKind)>,
@@ -769,33 +827,58 @@ pub struct App {
     pub(super) last_exit: Option<Instant>,
 
     pub(crate) storage: StateDir,
+    pub(crate) prefs: Arc<Prefs>,
     pub(crate) workspace_session: Option<caudra_workspace::WorkspaceSession>,
     pub(crate) remote_project_context:
         Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
     pub(crate) local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
     /// Set by the event loop after construction, like `live_sessions`.
-    pub(crate) change_factory: Option<crate::ChangeServiceFactory>,
-    /// The local store's handle for this session's directory. A remote
-    /// session binds one per use instead.
-    pub(crate) local_changes: Option<Arc<dyn WorkspaceChangeService>>,
+    pub(crate) change_stores: ChangeStores,
+    /// What the session records through, and the file revert it holds
+    /// previewed.
+    pub(crate) changes: SessionChanges,
     /// Shared with this session's agents, which read it when a run starts.
-    pub(crate) change_recorder: file_revert::RecorderSlot,
+    pub(crate) change_recorder: RecorderSlot,
     /// The session's records as last read, or why there are none to revert.
-    pub(crate) record_index: Option<Result<file_revert::RecordIndex, String>>,
-    pub(crate) record_index_refresh: Option<Task<Result<file_revert::RecordIndex, String>>>,
-    revert_confirmation: Option<file_revert::RevertConfirmation>,
+    pub(crate) record_index: Option<Result<RecordIndex, String>>,
+    pub(crate) record_index_refresh: Option<Task<Result<RecordIndex, String>>>,
     /// Set by the event loop after construction, like `live_sessions`.
     pub(crate) snapshots_config: SnapshotsConfig,
+    /// Set by the event loop after construction, like `snapshots_config`.
+    pub(crate) models_config: ModelsConfig,
+    model_list_refresh: Option<Task<Result<RefreshOutcome, String>>>,
     pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
+    /// What the session's runtime announced its next prompted run starts with.
+    pub(crate) session_selection: SessionSelection,
     pub(crate) storage_slot: Arc<ArcSwapOption<StorageFetchState>>,
     decisions_slot: Arc<ArcSwapOption<DecisionsFetchState>>,
     pub(crate) shared_history: Option<SharedHistory>,
+    /// The tab reads its session's events slower than the session sends them.
+    pub(crate) lagging_events: bool,
+    /// What answers each question and permission prompt the session raised and the tab holds,
+    /// replayed when a reload finds the session no longer waits on it.
+    session_asks: HashMap<String, Envelope>,
+    /// The rewrite generation the agent produces its events in: the one it
+    /// was spawned in, until a compaction it reports carries it on. Never
+    /// read off the mirror, which can run ahead of the events still queued.
+    pub(crate) agent_rewrite_generation: u64,
+    /// Cancels advance the run without replacing the agent. Its barriers
+    /// remain valid until a replacement starts at a later run.
+    pub(crate) agent_first_run_id: u64,
     pub(crate) btw_prompt: Option<crate::agent::SharedBtwPrompt>,
+    /// Whether the session's runtime writes the session, and so ledgers what its events spent
+    /// and did and counts the side and title spend toward the goal and autopilot. The tab still
+    /// ledgers what it does itself, such as `/extract` and the autopilot changes it makes.
+    /// RT5-10 deletes this along with [`Duty::Client`](caudra_agent::headless::Duty::Client).
+    pub(crate) runtime_records_events: bool,
     /// Every finished task's transcript, which a `/btw` over a task reads once
     /// the task is no longer open.
     pub(crate) subagent_history: Option<SubagentHistoryStore>,
     pub(super) btw: btw::Btw,
     pub(crate) context_store: Option<ContextStore>,
+    /// Whether the tab attached before its session counted the main chat's
+    /// first snapshot, which lands with nothing else to announce it.
+    pub(crate) main_context_pending: bool,
     pub(crate) effective_model_slot: Option<Arc<ArcSwap<ModelSlot>>>,
     /// The main run's picks and backoff wake, while an agent loop serves it.
     pub(crate) main_control: Option<caudra_agent::ConversationControl>,
@@ -805,8 +888,11 @@ pub struct App {
     exhausted_task: Option<String>,
     pub(crate) execution_mode: Option<SharedMode>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
-    storage_writer: Arc<StorageWriter>,
+    storage_writer: Arc<SessionWriter>,
     last_sent: Option<Sent>,
+    /// Where the composer's state goes besides the record this app writes, while the session's
+    /// runtime keeps it there too.
+    pub(crate) client_state_sink: Option<ClientStateSink>,
     merged_history: Option<MergedHistory>,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
@@ -818,6 +904,7 @@ pub struct App {
     pub(crate) permission_authority_factory: Option<crate::PermissionAuthorityFactory>,
     pattern_suggestion_loader: Option<PatternSuggestionLoader>,
     pending_pattern_suggestions: Option<PendingPatternSuggestions>,
+    pub(crate) step: Option<Step>,
     pattern_discovery_context: Option<(PathBuf, u64, Weak<PermissionManager>)>,
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: EventHandle,
@@ -826,7 +913,6 @@ pub struct App {
     hints: Watch<HintSnapshot>,
     pub(crate) restore_event_tx: Option<caudra_agent::EventSender>,
     pub(super) restoring: Arc<AtomicBool>,
-    subagent_answers: HashMap<String, flume::Sender<String>>,
     subagent_steers: HashMap<String, SteeringQueue>,
     pending_subagent_steers: HashMap<String, VecDeque<PendingSteer>>,
     /// Each running task's waiting replacement, the task chat's
@@ -871,7 +957,7 @@ impl App {
         lua_command_reader: LuaCommandReader,
         keymap_reader: KeymapReader,
         hint_reader: HintReader,
-        storage_writer: Arc<StorageWriter>,
+        storage_writer: Arc<SessionWriter>,
         ui_config: UiConfig,
         input_history_size: usize,
         max_log_files: u32,
@@ -884,7 +970,7 @@ impl App {
         prompt_profiles: Arc<PromptProfileCatalog>,
         workspace_session: Option<caudra_workspace::WorkspaceSession>,
         features: FeatureFlags,
-    ) -> Self {
+    ) -> Box<Self> {
         scrollbar::set_enabled(ui_config.scrollbar);
         inline_image::set_media_store(MediaStore::new(&storage));
         let state = SessionState::from_session(
@@ -894,7 +980,8 @@ impl App {
             &model_policy,
             ui_config.default_mode.into(),
         );
-        let view = caudra_storage::view::read(&storage).unwrap_or_default();
+        let prefs = Prefs::shared(&storage);
+        let view = prefs.view();
         let flash = ui_config.flash_duration();
         let status_bar = StatusBar::new(flash, &state.session.cwd, workspace_session.is_some());
         let mut input_box = InputBox::new(
@@ -905,7 +992,7 @@ impl App {
         let mut mention_popup = MentionPopup::new();
         mention_popup.set_mcp_reader(mcp_reader.clone());
         let subagent_input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
-        let mut app = Self {
+        let mut app = Box::new(Self {
             chats: vec![Chat::new(
                 "Main".into(),
                 Path::new(&state.session.cwd),
@@ -918,6 +1005,7 @@ impl App {
             subagent_input_box,
             subagent_input_task: None,
             subagent_drafts: HashMap::new(),
+            btw_palette: CommandPalette::aside(Arc::clone(&custom_commands), features),
             command_palette: CommandPalette::new(
                 custom_commands,
                 mcp_reader.clone(),
@@ -927,17 +1015,29 @@ impl App {
             .with_lua_handle(lua_event_handle.clone()),
             no_commands: false,
             command_modal: CommandModal::new(),
-            theme_picker: ThemePicker::new(),
+            theme_picker: ThemePicker::new(Arc::clone(&prefs)),
             thinking_picker: ThinkingPicker::new(),
             accounts_modal: AccountsModal::new(),
             routed_account: None,
             accounts_refresh: Arc::new(ArcSwapOption::empty()),
+            last_footer_quota: None,
             usage_accounts: Vec::new(),
             prompt_profile_picker: PromptProfilePicker::new(Arc::clone(&prompt_profiles)),
-            model_picker: ModelPicker::new(available_models).with_decision_source({
-                let storage = storage.clone();
-                move || decision_choices(&ProvidersConfig::load(), &storage)
-            }),
+            model_picker: ModelPicker::new(available_models)
+                .with_decision_source({
+                    let storage = storage.clone();
+                    move || decision_choices(&ProvidersConfig::load(), &storage)
+                })
+                .with_image_source(
+                    {
+                        let storage = storage.clone();
+                        move || image_choices(&storage, &ProvidersConfig::load())
+                    },
+                    {
+                        let prefs = Arc::clone(&prefs);
+                        move || images::picked_image_model(&prefs)
+                    },
+                ),
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             env_modal: EnvModal::new(),
@@ -950,6 +1050,7 @@ impl App {
             mode_submission: ModeSubmission::new(),
             update_prompt: UpdatePrompt::new(),
             pending_plan_submission: None,
+            plan_choice_pending: Arc::default(),
             review: ReviewModal::new(),
             help_modal: HelpModal::new(),
             which_key: WhichKey::new(ui_config.which_key_delay()),
@@ -963,6 +1064,7 @@ impl App {
             tools_modal: ToolsModal::new(),
             decisions_modal: DecisionsModal::new(),
             skills_modal: SkillsModal::new(),
+            link_modal: LinkModal::new(),
             storage_modal: StorageModal::new(),
             system_prompt_modal: SystemPromptModal::default(),
             projection_modal: ProjectionModal::default(),
@@ -1007,6 +1109,7 @@ impl App {
             task_picker_inputs: None,
             shell_modal: ShellModal::new(),
             peer_manager: PeerManager::new(),
+            peer_hold: PeerHold::default(),
             workflow_inspector: WorkflowInspector::new(),
             workflow_return: None,
             workflow_catalog_picker: WorkflowCatalogPicker::new(),
@@ -1063,10 +1166,10 @@ impl App {
             exit_on_done: false,
             background: None,
             task_host: None,
+            session_runtime: None,
             task_continuation: None,
             interrupted: None,
-            resume_due: false,
-            resume_preamble: None,
+            session_reminder: None,
             shell_snapshot: Watch::default(),
             task_interactions: tasks::TaskInteractions::default(),
             task_controls: tasks::TaskControls::default(),
@@ -1080,17 +1183,24 @@ impl App {
             task_queue_viewport: 0,
             recoverable_queue: Vec::new(),
             recoverable_queue_together: false,
-            answer_tx: None,
-            cmd_tx: None,
+            answers: None,
+            run_control: None,
+            run_starts: None,
+            last_run_start: None,
             pending_input: PendingInput::None,
             run_id: 0,
+            run_id_issued: false,
+            heard_run: None,
             cancelling_run: None,
+            being_removed: false,
             replacement_item: None,
             goal_replaces_run: false,
             goal_deferred: false,
             autopilot_checkin_due: false,
             autopilot_check_due: false,
             autopilot_implement: None,
+            implement_handoff: None,
+            implementing: None,
             autopilot_deciding: Vec::new(),
             goal_verdict_seq: None,
             autopilot_plan_escalation: None,
@@ -1103,25 +1213,34 @@ impl App {
             clipboard: ClipboardState::new(),
             last_esc: None,
             last_exit: None,
+            prefs,
             storage,
             workspace_session: workspace_session.clone(),
             remote_project_context: None,
             local_documents: None,
-            change_factory: None,
-            local_changes: None,
-            change_recorder: file_revert::RecorderSlot::default(),
+            change_stores: ChangeStores::default(),
+            changes: SessionChanges::default(),
+            change_recorder: RecorderSlot::default(),
             record_index: None,
             record_index_refresh: None,
-            revert_confirmation: None,
             snapshots_config: SnapshotsConfig::default(),
+            models_config: ModelsConfig::default(),
+            model_list_refresh: None,
             usage_slot: Arc::new(ArcSwapOption::empty()),
+            session_selection: SessionSelection::default(),
             storage_slot: Arc::new(ArcSwapOption::empty()),
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
+            lagging_events: false,
+            session_asks: HashMap::new(),
+            agent_rewrite_generation: 0,
+            agent_first_run_id: 0,
             btw_prompt: None,
+            runtime_records_events: false,
             subagent_history: None,
             btw: btw::Btw::default(),
             context_store: None,
+            main_context_pending: false,
             effective_model_slot: None,
             main_control: None,
             subagent_controls: HashMap::new(),
@@ -1130,6 +1249,7 @@ impl App {
             image_paste_rx: vec![],
             storage_writer,
             last_sent: None,
+            client_state_sink: None,
             merged_history: None,
             shell: shell::ShellState::default(),
             ui_config,
@@ -1139,6 +1259,7 @@ impl App {
             permission_authority_factory: None,
             pattern_suggestion_loader: None,
             pending_pattern_suggestions: None,
+            step: None,
             pattern_discovery_context: None,
             model_policy: Arc::clone(&model_policy),
             lua_event_handle,
@@ -1147,7 +1268,6 @@ impl App {
             hint_reader,
             restore_event_tx: None,
             restoring: Arc::new(AtomicBool::new(false)),
-            subagent_answers: HashMap::new(),
             subagent_steers: HashMap::new(),
             pending_subagent_steers: HashMap::new(),
             subagent_replacements: HashMap::new(),
@@ -1155,10 +1275,10 @@ impl App {
             parent_task_ids: HashMap::new(),
             pending_delegations: HashSet::new(),
             view,
-        };
-        let recents = app.allowed_models(caudra_storage::model::read_recents(&app.storage));
+        });
+        let recents = app.allowed_models(app.prefs.recents());
         app.model_picker.set_recents(recents);
-        let favorites = app.allowed_models(caudra_storage::model::read_favorites(&app.storage));
+        let favorites = app.allowed_models(app.prefs.favorites());
         app.model_picker.set_favorites(favorites);
         app.chats[0].context_window = app.state.model.context_window;
         app.sync_composer_cwd();
@@ -1323,7 +1443,7 @@ impl App {
         self.active_chat == 0
     }
 
-    fn active_subagent_id(&self) -> Option<&str> {
+    pub(crate) fn active_subagent_id(&self) -> Option<&str> {
         self.chats
             .get(self.active_chat)?
             .task_id()
@@ -1474,6 +1594,9 @@ impl App {
     pub(super) fn set_commit_index(&mut self, index: CommitIndex) {
         self.input_box.set_commit_index(index.clone());
         self.subagent_input_box.set_commit_index(index.clone());
+        for composer in self.btw.composers_mut() {
+            composer.set_commit_index(index.clone());
+        }
         for chat in &mut self.chats {
             chat.set_commit_index(index.clone());
         }
@@ -1559,8 +1682,28 @@ impl App {
     /// `@` popup can never be left open over text that moved on without it.
     fn sync_dropdowns(&mut self, palette_text: &str) {
         self.sync_command_palette(palette_text);
+        self.sync_mention_popups();
+    }
+
+    /// The composer that takes the keys: an open `/btw`'s over the chat's.
+    fn focused_input_box(&self) -> &InputBox {
+        self.btw
+            .composer()
+            .unwrap_or_else(|| self.active_input_box())
+    }
+
+    fn focused_input_box_mut(&mut self) -> &mut InputBox {
+        let chat = match self.is_main_chat() {
+            true => &mut self.input_box,
+            false => &mut self.subagent_input_box,
+        };
+        self.btw.composer_or(chat)
+    }
+
+    /// The `@` and `#` popups follow the caret of whichever composer has it.
+    fn sync_mention_popups(&mut self) {
         let cwd = self.state.session.cwd.clone();
-        let input = self.active_input_box();
+        let input = self.focused_input_box();
         let (text, cursor) = (input.buffer.display_text(), input.buffer.cursor_offset());
         let index = input.commit_index().clone();
         self.mention_popup
@@ -1578,10 +1721,15 @@ impl App {
     /// palette is resynced but the popup is not: it has already decided whether
     /// to stay open for a directory the reader is still drilling into.
     fn complete_mention(&mut self, range: std::ops::Range<usize>, path: &str) {
-        let input = self.active_input_box_mut();
-        input.buffer.replace_range(range, path);
-        let text = self.active_input_box().palette_text();
-        self.sync_command_palette(&text);
+        self.focused_input_box_mut()
+            .buffer
+            .replace_range(range, path);
+        if self.btw.text_input_active() {
+            self.sync_btw_palette();
+        } else {
+            let text = self.active_input_box().palette_text();
+            self.sync_command_palette(&text);
+        }
     }
 
     /// `None` means the popup did not want the event, so the composer still
@@ -1660,7 +1808,7 @@ impl App {
         // previous model was on; a level is only meaningful against the ladder
         // that declared it. Without a choice of its own the current level
         // carries over and is snapped per request, as before.
-        if let Some(stored) = caudra_storage::thinking::read(&self.storage, &model.spec()) {
+        if let Some(stored) = self.prefs.thinking(&model.spec()) {
             self.state.thinking = stored.into();
         }
         self.state.update_model(model);
@@ -1672,11 +1820,8 @@ impl App {
     /// pending the mode on screen is the one the pick is meant for.
     pub(crate) fn select_model(&mut self, model: &Model) {
         self.update_model(model);
-        persist_model(
-            &self.storage,
-            self.state.mode.into(),
-            &self.state.session.model,
-        );
+        self.prefs
+            .select_model(self.state.mode.into(), &self.state.session.model);
         // A pick made with nothing pending is the model the next turn runs on,
         // so it becomes the baseline the status bar measures a later toggle
         // against. Leaving it stale would draw the transition from a model that
@@ -1693,7 +1838,12 @@ impl App {
             .state
             .thinking_explicit
             .then(|| self.state.thinking.clone());
-        seed_setup_thinking(&self.storage, &model.spec());
+        let spec = model.spec();
+        if let Some(seed) = setup_thinking(&spec)
+            && self.prefs.thinking(&spec).is_none()
+        {
+            self.prefs.remember_thinking(&spec, seed);
+        }
         self.select_model(model);
         if let Some(thinking) = thinking.filter(|_| model.supports_thinking()) {
             self.state.thinking = thinking;
@@ -1711,21 +1861,14 @@ impl App {
         }
         self.state.thinking = thinking;
         self.state.thinking_explicit = true;
-        caudra_storage::thinking::persist(
-            &self.storage,
-            &self.state.model.spec(),
-            &self.state.thinking.clone().into(),
-        );
+        self.prefs
+            .remember_thinking(&self.state.model.spec(), self.state.thinking.clone().into());
     }
 
     /// Takes the spelling both `/thinking` and `caudra.model.set` accept; a
     /// blank {input} toggles.
     pub(crate) fn set_thinking(&mut self, input: &str) -> Result<ThinkingConfig, String> {
-        if !self.state.model.supports_thinking() {
-            return Err(THINKING_UNSUPPORTED_MSG.into());
-        }
-        let parsed =
-            ThinkingConfig::parse(input.trim(), &self.state.thinking).map_err(str::to_owned)?;
+        let parsed = choice::parse_thinking(&self.state.model, &self.state.thinking, input)?;
         self.apply_thinking(parsed);
         Ok(self.state.thinking.clone())
     }
@@ -1766,9 +1909,7 @@ impl App {
     }
 
     pub(crate) fn set_fast(&mut self, fast: bool) -> Result<(), String> {
-        if fast && !self.state.model.supports_fast() {
-            return Err(FAST_UNSUPPORTED_MSG.into());
-        }
+        choice::check_fast(&self.state.model, fast)?;
         if self.state.fast != fast {
             self.prefix_changed();
         }
@@ -1779,8 +1920,8 @@ impl App {
     /// Tells the agent its last request's cache will not be read again, so
     /// warming it would be spent for nothing.
     fn prefix_changed(&self) {
-        if let Some(cmd_tx) = &self.cmd_tx {
-            let _ = cmd_tx.try_send(super::AgentCommand::PrefixChanged);
+        if let Some(control) = &self.run_control {
+            let _ = control.run_command(super::AgentCommand::PrefixChanged);
         }
     }
 
@@ -1798,8 +1939,17 @@ impl App {
         })
     }
 
+    /// Follows what the session's runtime put in force. A quota measured on another model's
+    /// provider no longer answers for the session.
+    pub(crate) fn mirror_selection(&mut self, selection: &SessionSelection) {
+        if selection.model != self.session_selection.model {
+            self.usage_slot.store(None);
+        }
+        self.session_selection.clone_from(selection);
+    }
+
     pub(crate) fn record_recent_model(&mut self, spec: &str) {
-        let recents = self.allowed_models(caudra_storage::model::push_recent(&self.storage, spec));
+        let recents = self.allowed_models(self.prefs.push_recent(spec));
         self.model_picker.set_recents(recents);
     }
 
@@ -1810,14 +1960,18 @@ impl App {
             .collect()
     }
 
-    fn toggle_favorite_model(&mut self, spec: &str) {
-        match model_registry::toggle_favorite_and_persist(spec, &self.storage) {
-            Ok(favorites) => {
-                let favorites = self.allowed_models(favorites);
-                self.model_picker.set_favorites(favorites);
-            }
-            Err(error) => self.flash(format!("{FAVORITE_SAVE_ERR}: {error}")),
-        }
+    pub(crate) fn toggle_favorite_model(&mut self, spec: &str) {
+        let favorites = self.allowed_models(self.prefs.toggle_favorite(spec));
+        self.model_picker.set_favorites(favorites);
+    }
+
+    /// A preference write that did not stick, told once it failed.
+    fn poll_prefs(&mut self) -> Dirty {
+        let Some(failure) = self.prefs.take_failure() else {
+            return Dirty::NO;
+        };
+        self.flash(failure);
+        Dirty::YES
     }
 
     /// The favorite after the running model, wrapping, or the first when the
@@ -1841,6 +1995,28 @@ impl App {
         self.status_bar.flash(msg);
     }
 
+    pub(crate) fn set_link_status(&mut self, status: Option<LinkStatus>) {
+        if status.is_none() {
+            self.link_modal.close();
+        }
+        self.status_bar.set_link(status);
+    }
+
+    pub(crate) fn open_link_modal(&mut self) {
+        if self.status_bar.link().is_some() {
+            self.link_modal.open();
+        } else {
+            self.flash(LINK_UNAVAILABLE.into());
+        }
+    }
+
+    pub(crate) fn controller_notice(&mut self, action: &str, label: &str) {
+        self.main_chat().push(DisplayMessage::new(
+            DisplayRole::Notice,
+            format!("{action} in ADE · {label}"),
+        ));
+    }
+
     pub(crate) fn fire_session_autocmd(&self, event: &str, mut data: serde_json::Value) {
         if let Some(map) = data.as_object_mut() {
             map.insert(
@@ -1848,7 +2024,17 @@ impl App {
                 serde_json::Value::String(self.state.session.id.to_string()),
             );
         }
-        self.lua_event_handle.fire_autocmd(event, data);
+        self.lua_event_handle
+            .fire_session_autocmd(event, data, self.local_directory());
+    }
+
+    /// The session's directory on this machine: what its command palette completes paths in
+    /// and its Lua hooks, commands and keymaps resolve against. `None` for a remote workspace,
+    /// whose paths mean nothing here.
+    pub(crate) fn local_directory(&self) -> Option<PathBuf> {
+        self.workspace_session
+            .is_none()
+            .then(|| self.permissions.project_cwd())
     }
 
     pub fn tick_error_expiry(&mut self) -> Dirty {
@@ -1953,8 +2139,8 @@ impl App {
                 if self.extract.is_open() {
                     return vec![];
                 }
-                if self.btw.is_open() {
-                    self.btw.handle_text(&text, true);
+                if self.btw.is_open() && !self.paste_editor.is_open() {
+                    self.paste_into_btw(&text);
                     return vec![];
                 }
                 if self.session_relocation_picker.is_open()
@@ -2110,37 +2296,15 @@ impl App {
             QuestionFormAction::Secret(reply) => reply.encode(),
             QuestionFormAction::Submit(answers) => self.question_form.reply(Some(answers)),
         };
-        let subagent = self.question_subagent.take();
+        let request_id = self.question_form.request_id().to_owned();
         self.close_blocking_question();
-        self.send_to_agent(subagent.as_deref(), reply);
+        self.send_answer(&request_id, reply);
         Vec::new()
     }
 
-    /// Closes the form an agent withdrew, and only if it is the one on screen:
-    /// a later question from someone else must stay up for its own answer.
-    /// Nothing is sent back, since nothing waits for this form any more.
-    fn close_withdrawn_question(&mut self, envelope: &Envelope) {
-        let subagent = envelope.subagent.as_ref().map(|s| s.task_id.as_str());
-        let same_asker = self.question_subagent.as_deref() == subagent
-            && self.task_interactions.question.as_deref() == envelope.task.as_deref();
-        if !self.has_blocking_question() || !same_asker {
-            return;
-        }
-        self.close_blocking_question();
-    }
-
-    fn send_answer(&self, answer: String) {
-        if let Some(tx) = &self.answer_tx {
-            let _ = tx.try_send(answer);
-        }
-    }
-
-    fn send_to_agent(&self, subagent_id: Option<&str>, answer: String) {
-        let routed = subagent_id.and_then(|id| self.subagent_answers.get(id));
-        if let Some(tx) = routed {
-            let _ = tx.try_send(answer);
-        } else if !subagent_id.is_some_and(|id| self.session_owns_task(id)) {
-            self.send_answer(answer);
+    fn send_answer(&self, request_id: &str, answer: String) {
+        if let Some(answers) = &self.answers {
+            answers.answer(request_id, answer);
         }
     }
 
@@ -2210,6 +2374,7 @@ impl App {
         self.tools_modal.close();
         self.decisions_modal.close();
         self.skills_modal.close();
+        self.link_modal.close();
         self.storage_modal.close();
         self.learn_inspector.close();
         self.learn_transcripts.close();
@@ -2293,6 +2458,10 @@ impl App {
         }
         if self.skills_modal.is_open() {
             self.skills_modal.scroll(delta);
+            return None;
+        }
+        if self.link_modal.is_open() {
+            self.link_modal.scroll(delta);
             return None;
         }
         if self.storage_modal.is_open() {
@@ -2666,11 +2835,7 @@ impl App {
                 PasteEditorAction::Copy(text) => self.copy_to_clipboard(&text),
                 PasteEditorAction::Cancel => self.paste_editor.close(),
                 PasteEditorAction::Save { target, id, text } => {
-                    if self.active_input_target() == Some(target)
-                        && self.active_input_box_mut().update_paste(id, &text)
-                    {
-                        self.resync_dropdowns();
-                    }
+                    self.save_paste(target, id, &text);
                     self.paste_editor.close();
                 }
             }
@@ -2749,6 +2914,12 @@ impl App {
             return Some(vec![]);
         }
 
+        if self.link_modal.is_open() {
+            guard_repeat!(false);
+            self.link_modal.handle_key(key);
+            return Some(vec![]);
+        }
+
         if self.storage_modal.is_open() {
             guard_repeat!(false);
             self.storage_modal.handle_key(key);
@@ -2808,7 +2979,14 @@ impl App {
         }
 
         if self.btw.is_open() {
-            keyboard_text!(btw, self.btw.text_input_active());
+            if self.btw.text_input_active()
+                && let Some(text) = generated
+            {
+                if !text.is_empty() {
+                    self.handle_btw_text(text, false);
+                }
+                return Some(vec![]);
+            }
             guard_repeat!(self.btw.text_input_active());
             self.handle_btw_key(key);
             return Some(vec![]);
@@ -3249,6 +3427,10 @@ impl App {
                 vec![]
             }
             ModelPickerAction::SelectDecision(name) => vec![Action::SetDecisionEndpoint(name)],
+            ModelPickerAction::SelectImage(spec) => {
+                self.select_image_model(spec);
+                vec![]
+            }
             ModelPickerAction::AddDecisionEndpoint => {
                 self.model_picker.close();
                 self.login_picker.open_decisions(self.storage.clone());
@@ -3394,8 +3576,7 @@ impl App {
         };
         match kind {
             MessageActionKind::Fork => {
-                let forked = self.fork_at(source);
-                self.fork_actions(forked)
+                vec![Action::RequestFork(Some(session::source_target_id(source)))]
             }
             MessageActionKind::RevertBoth => vec![Action::RevertSession {
                 source,
@@ -3811,7 +3992,7 @@ impl App {
                 for chat in &mut self.chats {
                     chat.set_view(self.view);
                 }
-                caudra_storage::view::persist(&self.storage, self.view);
+                self.prefs.select_view(self.view);
                 self.flash(
                     match self.view {
                         ViewMode::Auto => AUTO_VIEW_MSG,
@@ -3859,8 +4040,7 @@ impl App {
             self.workbench_layout = Some(WorkbenchLayout::default());
             return;
         }
-        let layout: WorkbenchLayout =
-            caudra_storage::workbench::read(&self.storage, &cwd).unwrap_or_default();
+        let layout = self.prefs.workbench_layout(&cwd);
         self.workbench.restore(layout.clone());
         self.workbench_layout = Some(layout);
     }
@@ -4031,7 +4211,7 @@ impl App {
         // so the navigation keys go back with it.
         self.key_focus = KeyFocus::Composer;
 
-        if key::THINKING.matches(key) || is_shift_tab(key) {
+        if key::THINKING.matches(key) || (is_shift_tab(key) && !self.command_palette.is_cycling()) {
             self.cycle_reasoning_effort();
             return vec![];
         }
@@ -4402,6 +4582,16 @@ impl App {
         sub: Submission,
         admission: PromptAdmission,
     ) -> Vec<Action> {
+        let _ = self.admit_task_prompt(task_id, sub, admission);
+        Vec::new()
+    }
+
+    fn admit_task_prompt(
+        &mut self,
+        task_id: &str,
+        sub: Submission,
+        admission: PromptAdmission,
+    ) -> Result<(), String> {
         let continuing = self
             .task_continuation
             .as_ref()
@@ -4412,11 +4602,12 @@ impl App {
                 self.subagent_input_box
                     .set_state(InputState::new(sub.draft, sub.images));
                 self.flash(TASK_NOT_RUNNING.into());
-                return vec![];
+                return Err(TASK_NOT_RUNNING.into());
             }
             _ => {
-                self.start_task_continuation(task_id, sub);
-                return vec![];
+                return self
+                    .start_task_continuation(task_id, sub)
+                    .map_err(str::to_owned);
             }
         };
         let Submission {
@@ -4431,6 +4622,7 @@ impl App {
             mode: AgentMode::Build,
             plan: self.state.plan.target(),
             images,
+            documents: Vec::new(),
             mentions,
             commits,
             preamble: Vec::new(),
@@ -4438,6 +4630,7 @@ impl App {
             fast: self.state.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         };
         let pending = self
             .pending_subagent_steers
@@ -4451,7 +4644,7 @@ impl App {
                 draft,
                 from_agent: false,
             });
-            return vec![];
+            return Ok(());
         }
         let replacement = tx.replace(input);
         pending.push_back(PendingSteer {
@@ -4461,11 +4654,12 @@ impl App {
             from_agent: false,
         });
         self.adopt_task_replacement(task_id, replacement.id, replacement.superseded);
-        vec![]
+        Ok(())
     }
 
-    /// Lists guidance the agent queued on a running task beside the user's
-    /// own, unless the task already read it.
+    /// Lists guidance queued on a running task, the agent's or a user's from
+    /// another client, beside what this tab sent, unless the task already
+    /// read it.
     fn task_guidance_queued(
         &mut self,
         task_id: &str,
@@ -4473,6 +4667,7 @@ impl App {
         text: String,
         interrupt: bool,
         superseded: Option<QueueItemId>,
+        origin: GuidanceOrigin,
     ) {
         if self
             .subagent_steers
@@ -4492,7 +4687,7 @@ impl App {
                 id,
                 text,
                 draft,
-                from_agent: true,
+                from_agent: origin == GuidanceOrigin::Agent,
             });
         if interrupt {
             self.adopt_task_replacement(task_id, id, superseded);
@@ -4686,10 +4881,8 @@ impl App {
                 return;
             }
         };
-        let since = caudra_storage::changelog::read(&self.storage)
-            .filter(|mark| mark.seen == update::CURRENT)
-            .and_then(|mark| mark.since);
-        caudra_storage::changelog::acknowledge(&self.storage);
+        let since = self.prefs.changelog_since();
+        self.prefs.acknowledge_changelog();
         self.changelog_modal.open(view, since);
     }
 
@@ -4840,7 +5033,9 @@ impl App {
             if entry.leader == leader
                 && entry.key == key.code
                 && entry.modifiers == key.modifiers
-                && self.lua_event_handle.run_keybind_callback(entry.id)
+                && self
+                    .lua_event_handle
+                    .run_keybind_callback(entry.id, self.local_directory())
             {
                 return true;
             }
@@ -4997,7 +5192,7 @@ impl App {
     ) -> Vec<Action> {
         match std::mem::take(&mut self.pending_input) {
             PendingInput::AuthRetry { waiters } => {
-                for subagent_id in waiters {
+                for (subagent_id, request_id) in waiters {
                     if subagent_id
                         .as_ref()
                         .and_then(|id| self.task_interactions.auth.get(id))
@@ -5005,7 +5200,7 @@ impl App {
                     {
                         continue;
                     }
-                    self.send_to_agent(subagent_id.as_deref(), String::new());
+                    self.send_answer(&request_id, String::new());
                 }
                 self.task_interactions.auth.clear();
                 return vec![];
@@ -5046,8 +5241,10 @@ impl App {
         let outcome = self.submit_prompt_with_admission(sub.into(), admission);
         let preserve_draft = matches!(
             outcome,
-            SubmitOutcome::NeedsModeDecision(_) | SubmitOutcome::Rejected(_)
-        ) || matches!(&outcome, SubmitOutcome::Started(actions) if actions.is_empty());
+            SubmitOutcome::NeedsModeDecision(_)
+                | SubmitOutcome::Rejected(_)
+                | SubmitOutcome::RunRefused(_)
+        );
         let actions = self.handle_submit_outcome(outcome);
         if preserve_draft {
             self.input_box.set_state(InputState::new(draft, images));
@@ -5079,11 +5276,12 @@ impl App {
         self.cancel_queue_edit();
         let cancelled_run = self.run_id;
         self.run_id += 1;
+        self.run_id_issued = true;
+        self.queue.move_past_running();
         self.cancelling_run = await_terminal.then_some(cancelled_run);
         self.close_all_overlays();
         self.pending_input = PendingInput::None;
         self.finish_subagents(TaskOutcome::Killed, CANCELLED_TEXT);
-        self.subagent_answers.clear();
         self.question_subagent = None;
         self.preserve_all_unconsumed_steers();
         self.subagent_steers.clear();
@@ -5105,6 +5303,7 @@ impl App {
             self.replacement_item = None;
             if !await_terminal {
                 self.status = Status::Idle;
+                self.settle_open_run();
             }
         }
         self.recoverable_queue.clear();
@@ -5136,7 +5335,6 @@ impl App {
         self.chats[index].mark_finished(TaskOutcome::Killed, CANCELLED_TEXT);
         self.sync_subagents();
         self.sync_todo_panel();
-        self.subagent_answers.remove(&task_id);
         self.clear_auth_waiter(Some(&task_id));
         self.preserve_unconsumed_steers(&task_id);
         // The tool the form was parked on is gone, so the form goes with it.
@@ -5152,7 +5350,7 @@ impl App {
     fn clear_auth_waiter(&mut self, subagent_id: Option<&str>) {
         let empty = match &mut self.pending_input {
             PendingInput::AuthRetry { waiters } => {
-                waiters.retain(|waiter| waiter.as_deref() != subagent_id);
+                waiters.retain(|waiter, _| waiter.as_deref() != subagent_id);
                 waiters.is_empty()
             }
             PendingInput::None => false,
@@ -5163,6 +5361,8 @@ impl App {
     }
 
     fn handle_agent_event(&mut self, mut envelope: Envelope) -> Vec<Action> {
+        self.follow_runs(&mut envelope);
+        self.note_session_ask(&envelope);
         let session_owned = self
             .background
             .as_ref()
@@ -5221,10 +5421,47 @@ impl App {
             }
             other => envelope.event = other,
         }
-        if let AgentEvent::QuestionClosed = envelope.event
-            && let Some(origin) = &envelope.task
-            && self.close_deferred_question(&origin.task_id)
+        match &envelope.event {
+            AgentEvent::SessionState(change) => match &**change {
+                SessionStateChange::Selection(selection) => self.mirror_selection(selection),
+                SessionStateChange::Title { title } if self.state.session.title != *title => {
+                    self.state.session_mut().set_title(title.clone());
+                }
+                _ => {}
+            },
+            AgentEvent::QuestionResolved {
+                by: Answerer::Controller { label },
+                ..
+            } => {
+                self.controller_notice(REMOTE_QUESTION_ANSWER, label);
+            }
+            AgentEvent::PermissionRequestResolved {
+                request_id,
+                source_request_id,
+                by: Some(Answerer::Controller { label }),
+            } if request_id == source_request_id => {
+                self.controller_notice(REMOTE_PERMISSION_ANSWER, label);
+            }
+            _ => {}
+        }
+        if let AgentEvent::QuestionClosed { request_id }
+        | AgentEvent::QuestionResolved { request_id, .. } = &envelope.event
         {
+            self.resolve_question(request_id);
+            if let PendingInput::AuthRetry { waiters } = &mut self.pending_input {
+                waiters.retain(|task, id| {
+                    if id != request_id {
+                        return true;
+                    }
+                    if let Some(task) = task {
+                        self.task_interactions.auth.remove(task);
+                    }
+                    false
+                });
+                if waiters.is_empty() {
+                    self.pending_input = PendingInput::None;
+                }
+            }
             return Vec::new();
         }
         if let Some(origin) = &envelope.task {
@@ -5238,7 +5475,7 @@ impl App {
                 AgentEvent::Question(_) => {
                     self.task_interactions.question = Some(Arc::clone(origin))
                 }
-                AgentEvent::AuthRequired => {
+                AgentEvent::AuthRequired { .. } => {
                     self.task_interactions
                         .auth
                         .insert(origin.task_id.clone(), Arc::clone(origin));
@@ -5248,15 +5485,19 @@ impl App {
         } else if matches!(envelope.event, AgentEvent::Question(_)) {
             self.task_interactions.question = None;
         }
-        if matches!(envelope.event, AgentEvent::QuestionClosed) {
-            self.close_withdrawn_question(&envelope);
-            return Vec::new();
-        }
         // Sent under their own run id, ahead of the stale-run filter: a run
         // outlives the turn that launched it and reports through every one
         // after it.
         if let AgentEvent::Workflow(event) = envelope.event {
             self.on_workflow_event(*event);
+            return vec![];
+        }
+        if let AgentEvent::Aside(event) = envelope.event {
+            self.on_aside_event(*event);
+            return vec![];
+        }
+        if let AgentEvent::AsideStep(step) = envelope.event {
+            self.on_aside_step(step);
             return vec![];
         }
         // A workflow agent reports under the workflow's run id like the run
@@ -5294,7 +5535,7 @@ impl App {
                     self.permission_prompt.resolve_pending(&request_id);
                     return vec![];
                 }
-                AgentEvent::AuthRequired => {
+                AgentEvent::AuthRequired { .. } => {
                     self.flash(WORKFLOW_AUTH_REQUIRED.into());
                     return vec![];
                 }
@@ -5302,7 +5543,8 @@ impl App {
             }
         }
         // Hoisted like the workflow events above: a workflow agent's prompt is
-        // decided under the workflow's run id.
+        // decided under the workflow's run id, and what the session's runtime
+        // does to autopilot outside any run is announced under the host's.
         if let AgentEvent::Autopilot(event) = envelope.event {
             if let AutopilotEvent::Deciding {
                 seq,
@@ -5313,7 +5555,11 @@ impl App {
             {
                 self.note_question_decision(*seq, &origin.task_id);
             }
-            if session_owned || envelope.workflow.is_some() || envelope.run_id == self.run_id {
+            if session_owned
+                || envelope.workflow.is_some()
+                || envelope.run_id == self.run_id
+                || envelope.run_id == HOST_EVENT_RUN_ID
+            {
                 self.on_autopilot_event(event, envelope.run_id);
             }
             return vec![];
@@ -5356,16 +5602,18 @@ impl App {
         {
             self.state.token_usage += usage;
             self.add_session_spend(cost, billing);
-            self.record_model_usage(
-                &provider,
-                None,
-                &model,
-                LedgerPurpose::Title,
+            self.record_model_usage(Spend {
+                provider: &provider,
+                account: None,
+                model: &model,
+                purpose: LedgerPurpose::Title,
                 usage,
                 cost,
                 billing,
-            );
-            self.record_external_spend(usage, cost, billing, LedgerPurpose::Title);
+            });
+            if !self.runtime_records_events {
+                self.record_external_spend(usage, cost, billing, LedgerPurpose::Title);
+            }
             if let Some(title) = title {
                 self.state.session_mut().set_title_if_auto(title);
             }
@@ -5405,7 +5653,6 @@ impl App {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             });
@@ -5449,7 +5696,6 @@ impl App {
             {
                 return vec![];
             }
-            self.subagent_answers.remove(task_id);
             self.preserve_unconsumed_steers(task_id);
             let items = crate::history_items(messages);
             if parent_tool_use_id == task_id {
@@ -5491,7 +5737,6 @@ impl App {
                             model: Some(model.clone()),
                             thinking: None,
                             fast: false,
-                            answer_tx: None,
                             steer_tx: None,
                             control: None,
                         })
@@ -5544,6 +5789,7 @@ impl App {
                     | AgentEvent::TokenCalibration(_)
                     | AgentEvent::Learned(_)
                     | AgentEvent::LearnerActivity(_)
+                    | AgentEvent::TaskGuidanceQueued { .. }
             )
         {
             if envelope.task.is_none()
@@ -5579,6 +5825,9 @@ impl App {
                     } else {
                         Status::Idle
                     };
+                if self.status == Status::Idle {
+                    self.settle_open_run();
+                }
                 self.refresh_record_index();
                 if cancelled_error {
                     self.queue.resume();
@@ -5640,28 +5889,14 @@ impl App {
             }
         }
 
-        if envelope.subagent.is_none() {
-            let site = match &envelope.event {
-                AgentEvent::Done {
-                    reason: caudra_agent::DoneReason::MaxTurns,
-                    ..
-                } => Some(tasks::WAKES_SUPPRESSED_RUN_MAX_TURNS),
-                AgentEvent::Done {
-                    reason: caudra_agent::DoneReason::MaxTokens,
-                    ..
-                } => Some(tasks::WAKES_SUPPRESSED_RUN_MAX_TOKENS),
-                AgentEvent::Done {
-                    reason: caudra_agent::DoneReason::Cancelled,
-                    ..
-                } => Some(tasks::WAKES_SUPPRESSED_RUN_CANCELLED),
-                AgentEvent::Error { .. } => Some(tasks::WAKES_SUPPRESSED_RUN_ERROR),
-                _ => None,
-            };
-            if let Some(site) = site
-                && !self.shutting_down()
-            {
-                self.suppress_background_wakes(site);
-            }
+        if envelope.subagent.is_none()
+            && let Some(site) = scheduler::suppression_after(&envelope.event)
+            && !self.shutting_down()
+        {
+            self.suppress_background_wakes(site);
+        }
+        if envelope.subagent.is_none() && envelope.task.is_none() {
+            self.observe_halted_claim(&envelope.event);
         }
 
         match &envelope.event {
@@ -5801,18 +6036,15 @@ impl App {
             if main_agent && matches!(tc.purpose, LedgerPurpose::Chat) {
                 self.automation_turn_complete(&tc.message);
             }
-            if subagent_id.is_some() {
-                self.record_external_spend(tc.usage, tc.cost, tc.billing, tc.purpose);
-            }
-            self.record_model_usage(
-                &tc.provider,
-                tc.account.as_deref(),
-                &tc.model,
-                tc.purpose,
-                tc.usage,
-                tc.cost,
-                tc.billing,
-            );
+            self.record_model_usage(Spend {
+                provider: &tc.provider,
+                account: tc.account.as_deref(),
+                model: &tc.model,
+                purpose: tc.purpose,
+                usage: tc.usage,
+                cost: tc.cost,
+                billing: tc.billing,
+            });
             let ctx_size = tc.context_size.unwrap_or_else(|| tc.usage.context_tokens());
             self.chats[chat_idx].context_size = ctx_size;
             if matches!(tc.purpose, LedgerPurpose::Chat) {
@@ -5864,32 +6096,40 @@ impl App {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
-                if subagent_id.is_some() {
-                    self.record_external_spend(usage, cost, billing, purpose);
-                }
-                self.record_model_usage(
-                    &provider,
-                    account.as_deref(),
-                    &model,
+                let spend = Spend {
+                    provider: &provider,
+                    account: account.as_deref(),
+                    model: &model,
                     purpose,
                     usage,
                     cost,
                     billing,
-                );
+                };
+                self.record_model_usage(spend);
+                let side = purpose == LedgerPurpose::Btw && envelope.run_id == HOST_EVENT_RUN_ID;
+                if side && !self.runtime_records_events {
+                    self.record_external_spend(usage, cost, billing, purpose);
+                }
                 return vec![];
             }
             AgentEvent::CacheWarmEpisode(episode) => {
-                self.storage_writer
-                    .record_cache_warm(WarmingWrite::Episode(episode));
+                if !self.runtime_records_events {
+                    self.storage_writer
+                        .record_cache_warm(WarmingWrite::Episode(episode));
+                }
                 return vec![];
             }
             AgentEvent::CacheHitSamples(samples) => {
-                self.storage_writer
-                    .record_cache_warm(WarmingWrite::Samples(samples));
+                if !self.runtime_records_events {
+                    self.storage_writer
+                        .record_cache_warm(WarmingWrite::Samples(samples));
+                }
                 return vec![];
             }
             AgentEvent::TokenCalibration(calibration) => {
-                self.storage_writer.record_calibration(calibration);
+                if !self.runtime_records_events {
+                    self.storage_writer.record_calibration(calibration);
+                }
                 return vec![];
             }
             AgentEvent::Learned(notice) => {
@@ -6072,8 +6312,9 @@ impl App {
                 text,
                 interrupt,
                 superseded,
+                origin,
             } => {
-                self.task_guidance_queued(&task_id, id, text, interrupt, superseded);
+                self.task_guidance_queued(&task_id, id, text, interrupt, superseded, origin);
                 return vec![];
             }
             event => event,
@@ -6166,22 +6407,22 @@ impl App {
             PermissionRouting::Other(result) => result,
         };
 
-        // A subagent's question routes back through that subagent's own
-        // answer channel, so the form remembers which chat asked.
         if let ChatEventResult::Question(event) = result {
             self.receive_question(*event, subagent_id);
             return vec![];
         }
 
-        if let ChatEventResult::AuthRequired = result {
+        if let ChatEventResult::AuthRequired { request_id } = result {
             let inserted = match &mut self.pending_input {
                 PendingInput::None => {
                     self.pending_input = PendingInput::AuthRetry {
-                        waiters: HashSet::from([subagent_id.clone()]),
+                        waiters: HashMap::from([(subagent_id.clone(), request_id)]),
                     };
                     true
                 }
-                PendingInput::AuthRetry { waiters } => waiters.insert(subagent_id.clone()),
+                PendingInput::AuthRetry { waiters } => {
+                    waiters.insert(subagent_id.clone(), request_id).is_none()
+                }
             };
             if !inserted {
                 return vec![];
@@ -6250,7 +6491,7 @@ impl App {
                         self.exit_request = ExitRequest::Error;
                     }
                 }
-                ChatEventResult::AuthRequired
+                ChatEventResult::AuthRequired { .. }
                 | ChatEventResult::PlanWritten(_)
                 | ChatEventResult::AuthRestored
                 | ChatEventResult::Question(_)
@@ -6273,7 +6514,7 @@ impl App {
             && let Some((chosen_by, seq)) = self.autopilot_implement.take()
             && chosen_by == run_id
         {
-            return self.implement_for_autopilot(seq);
+            self.implement_for_autopilot(chosen_by, seq);
         }
         vec![]
     }
@@ -6315,9 +6556,6 @@ impl App {
             .parent_task_ids
             .insert(parent_tool_use_id.clone(), task_id.clone())
             .is_none();
-        if let Some(ref tx) = subagent.answer_tx {
-            self.subagent_answers.insert(task_id.clone(), tx.clone());
-        }
         if let Some(ref tx) = subagent.steer_tx {
             self.subagent_steers.insert(task_id.clone(), tx.clone());
         }
@@ -6328,7 +6566,11 @@ impl App {
         if first_parent_event {
             self.chats[0].update_tool_summary(parent_tool_use_id, &subagent.name);
             if let Some(model) = &subagent.model {
-                self.chats[0].set_tool_model(parent_tool_use_id, model);
+                self.chats[0].set_tool_model(
+                    parent_tool_use_id,
+                    model,
+                    subagent.thinking.as_deref(),
+                );
             }
         }
 
@@ -6371,11 +6613,17 @@ impl App {
             // model, so the first report of it is adopted here.
             let chat = &mut self.chats[idx];
             if let Some(model) = &subagent.model {
+                let changed =
+                    chat.model_id.as_ref() != Some(model) || chat.thinking != subagent.thinking;
                 chat.thinking.clone_from(&subagent.thinking);
                 chat.fast = subagent.fast;
-                if chat.model_id.as_ref() != Some(model) {
+                if changed {
                     chat.model_id = Some(model.clone());
-                    self.chats[0].set_tool_model(parent_tool_use_id, model);
+                    self.chats[0].set_tool_model(
+                        parent_tool_use_id,
+                        model,
+                        subagent.thinking.as_deref(),
+                    );
                 }
             }
             return idx;
@@ -6489,6 +6737,15 @@ impl App {
             return vec![];
         }
         match cmd.name.as_str() {
+            "/link" => match LinkCommand::parse(&cmd.args) {
+                Ok(Some(command)) => vec![Action::Link(command)],
+                Ok(None) => {
+                    self.open_link_modal();
+                    Vec::new()
+                }
+                Err(usage) => self.flash_usage(usage),
+            },
+            "/links" => vec![Action::Link(LinkCommand::List)],
             "/compact" => {
                 if self.status == Status::Streaming {
                     self.queue_compact();
@@ -6546,7 +6803,7 @@ impl App {
             "/btw" => {
                 let question = cmd.args.trim().to_string();
                 if question.is_empty() {
-                    self.flash("Usage: /btw <question>".into());
+                    self.open_btw_prompt();
                     vec![]
                 } else {
                     vec![Action::Btw(question)]
@@ -6618,6 +6875,11 @@ impl App {
             "/model" => match subcommand(&cmd.args) {
                 (word, _) if word.is_empty() => self.open_model_picker_here(),
                 (word, "") if word == NEXT_ARG => self.cycle_favorite_model(),
+                (word, "") if word == REFRESH_ARG => {
+                    self.refresh_model_list();
+                    vec![]
+                }
+                (word, "") if word == IMAGES_ARG => self.open_image_model_picker(),
                 _ => self.flash_usage(MODEL_USAGE),
             },
             "/accounts" => {
@@ -6746,6 +7008,7 @@ impl App {
             Arc::clone(&lua_cmd.name),
             args,
             depth,
+            self.local_directory(),
         );
     }
 
@@ -6780,14 +7043,67 @@ impl App {
     }
 
     fn clear_goal(&mut self) -> Vec<Action> {
-        self.state.autopilot.drop_goal_ownership();
-        let message = self.state.goal.clear().map_or_else(
+        if let Err(error) = self.clear_goal_state() {
+            self.flash(error.to_string());
+        }
+        vec![]
+    }
+
+    /// Clears the goal through the session's runtime, which tells every controller, and logs
+    /// what it cleared, as the app writes the session's log.
+    pub(crate) fn clear_goal_state(&mut self) -> Result<Option<String>, ControlError> {
+        let cleared =
+            match self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Clear { reply })) {
+                Some(cleared) => cleared?,
+                None => {
+                    self.state.autopilot.drop_goal_ownership();
+                    self.state
+                        .goal
+                        .clear()
+                        .map(|goal| goal.condition.to_string())
+                }
+            };
+        let message = cleared.as_ref().map_or_else(
             || "No goal set".to_string(),
-            |goal| format!("Goal cleared: {}", goal.condition),
+            |condition| format!("Goal cleared: {condition}"),
         );
         self.flush_goal_log();
         self.flash(message);
-        vec![]
+        Ok(cleared)
+    }
+
+    /// Sets the goal's continuation limit through the session's runtime, which answers `reply`,
+    /// and saves it at once, as the app writes the session.
+    pub(crate) fn set_goal_continuation_limit(&mut self, limit: u32, reply: ControlReply<()>) {
+        match &self.session_runtime {
+            Some(runtime) => {
+                let request =
+                    SessionCommand::Goal(GoalRequest::SetContinuationLimit { limit, reply });
+                if let Err(error) = runtime.request(request.into()) {
+                    self.flash(error.to_string());
+                }
+            }
+            None => {
+                self.state.goal.set_continuation_limit(limit);
+                reply.send(Ok(()));
+            }
+        }
+        self.checkpoint_now();
+    }
+
+    /// What the session's runtime answers `request` with, which it does before this returns.
+    /// `None` while no runtime runs the session, leaving the request to the app.
+    pub(super) fn ask_runtime<T>(
+        &self,
+        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
+    ) -> Option<Result<T, ControlError>> {
+        let runtime = self.session_runtime.as_ref()?;
+        let (reply, answer) = ControlReply::channel();
+        Some(
+            runtime
+                .request(request(reply).into())
+                .and_then(|()| answer.try_recv().unwrap_or(Err(ControlError::Closed))),
+        )
     }
 
     fn execute_mcp_prompt(&mut self, name: &str, args: &str) -> Vec<Action> {
@@ -6948,8 +7264,13 @@ impl App {
         commands: Arc<[caudra_agent::command::CustomCommand]>,
     ) {
         if self.workspace_session.is_none() {
-            self.command_palette.set_custom_commands(commands);
+            self.set_custom_commands(commands);
         }
+    }
+
+    fn set_custom_commands(&mut self, commands: Arc<[caudra_agent::command::CustomCommand]>) {
+        self.btw_palette.set_custom_commands(Arc::clone(&commands));
+        self.command_palette.set_custom_commands(commands);
     }
 
     /// `builtin_skills.packs()` as saved now. A remote tab reads its commands from its own
@@ -6962,9 +7283,9 @@ impl App {
         if !self.no_commands
             && let Some(context) = &self.remote_project_context
         {
-            self.command_palette.set_custom_commands(Arc::from(
-                caudra_agent::command::discover_remote_commands(context, &self.skill_packs),
-            ));
+            let commands =
+                caudra_agent::command::discover_remote_commands(context, &self.skill_packs);
+            self.set_custom_commands(Arc::from(commands));
         }
     }
 
@@ -6977,30 +7298,42 @@ impl App {
     pub(crate) fn adopt_mcp_reader(&mut self, reader: McpSnapshotReader) {
         self.mcp_picker.set_reader(reader.clone());
         self.input_box.set_mcp_reader(reader.clone());
+        for composer in self.btw.composers_mut() {
+            composer.set_mcp_reader(reader.clone());
+        }
         self.mention_popup.set_mcp_reader(reader.clone());
         self.command_palette.set_mcp_reader(reader);
     }
 
-    pub(crate) fn install_remote_working_directory(
-        &mut self,
-        change: shell::RemoteDirectoryChange,
-    ) -> Result<(), String> {
+    /// The session as it stands at `change`, refused before anything is saved or installed.
+    pub(crate) fn remote_working_directory_candidate(
+        &self,
+        change: &shell::RemoteDirectoryChange,
+    ) -> Result<Arc<AppSession>, String> {
         caudra_workspace::WorkspacePath::new(&change.display_path)
             .map_err(|error| error.to_string())?;
+        if let Some(asset) = change.context.permissions() {
+            asset
+                .source
+                .trust_key()
+                .map_err(|error| error.to_string())?;
+        }
         let mut candidate = self.state.session.as_ref().clone();
         candidate
             .replace_workspace_cursor(change.binding.clone())
             .map_err(|_| "cd: session workspace identity changed".to_owned())?;
         candidate.set_cwd(change.display_path.clone());
-        let candidate = Arc::new(candidate);
+        Ok(Arc::new(candidate))
+    }
+
+    /// Moves the tab to `change` once `candidate`, the session saved there, is on disk.
+    pub(crate) fn install_remote_working_directory(
+        &mut self,
+        change: shell::RemoteDirectoryChange,
+        candidate: Arc<AppSession>,
+    ) -> Result<(), String> {
         self.permissions
-            .replace_remote_permission_asset_after(change.context.permissions(), || {
-                self.storage_writer
-                    .save_sync(Arc::clone(&candidate))
-                    .map_err(|_| {
-                        "cd: session persistence failed; directory was not changed".to_owned()
-                    })
-            })
+            .replace_remote_permission_asset_after(change.context.permissions(), || Ok(()))
             .map_err(|error| error.to_string())?;
         self.release_revert_confirmation();
         self.file_picker.close();
@@ -7008,15 +7341,14 @@ impl App {
         self.commit_popup.close();
         self.state.session = candidate;
         self.sync_transcript_cwd();
-        self.command_palette
-            .set_custom_commands(if self.no_commands {
-                Arc::from([])
-            } else {
-                Arc::from(caudra_agent::command::discover_remote_commands(
-                    &change.context,
-                    &self.skill_packs,
-                ))
-            });
+        self.set_custom_commands(if self.no_commands {
+            Arc::from([])
+        } else {
+            Arc::from(caudra_agent::command::discover_remote_commands(
+                &change.context,
+                &self.skill_packs,
+            ))
+        });
         self.workspace_session = Some(change.workspace);
         self.bind_change_recorder();
         self.refresh_record_index();
@@ -7051,9 +7383,15 @@ impl App {
         if self.workspace_session.is_some() {
             self.input_box.set_remote_cwd();
             self.subagent_input_box.set_remote_cwd();
+            for composer in self.btw.composers_mut() {
+                composer.set_remote_cwd();
+            }
             return;
         }
         let cwd = PathBuf::from(&self.state.session.cwd);
+        for composer in self.btw.composers_mut() {
+            composer.set_cwd(cwd.clone());
+        }
         self.input_box.set_cwd(cwd.clone());
         self.subagent_input_box.set_cwd(cwd);
     }
@@ -7076,7 +7414,7 @@ impl App {
         inline_image::set_local_root(local.then(|| Path::new(&self.state.session.cwd)));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 55] {
+    fn overlays(&self) -> [&dyn Overlay; 56] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7088,6 +7426,7 @@ impl App {
             &self.tools_modal,
             &self.decisions_modal,
             &self.skills_modal,
+            &self.link_modal,
             &self.storage_modal,
             &self.learn_inspector,
             &self.learn_transcripts,
@@ -7136,7 +7475,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 55] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 56] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7148,6 +7487,7 @@ impl App {
             &mut self.tools_modal,
             &mut self.decisions_modal,
             &mut self.skills_modal,
+            &mut self.link_modal,
             &mut self.storage_modal,
             &mut self.learn_inspector,
             &mut self.learn_transcripts,
@@ -7214,6 +7554,32 @@ impl App {
     /// What keeps this session from closing or changing, read the way its
     /// notifications do.
     pub(crate) fn lifecycle_blocker(&self) -> Option<Cow<'static, str>> {
+        if let Some(blocker) = self.standing_blocker() {
+            return Some(blocker);
+        }
+        if let Some(attention) = self.attention() {
+            return Some(Cow::Owned(attention.message()));
+        }
+        [
+            (self.question_form_waits(), QUESTION_BLOCKER),
+            (self.login_picker.is_open(), LOGIN_BLOCKER),
+            (
+                self.mcp_picker.is_open() && self.mcp_picker.has_awaiting_trust(),
+                MCP_TRUST_BLOCKER,
+            ),
+            (
+                self.permissions_picker.is_open()
+                    && self.permissions.needs_project_permission_config_trust(),
+                PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(blocked, message)| blocked.then_some(Cow::Borrowed(message)))
+    }
+
+    /// What of [`Self::lifecycle_blocker`] no answer from the user and no
+    /// cancelled turn ends: work this session must finish first.
+    pub(crate) fn standing_blocker(&self) -> Option<Cow<'static, str>> {
         if self.sandbox_network_reconciliation_pending() {
             return Some(Cow::Borrowed(
                 "Wait for saved-network reconciliation to finish before closing this session; its results must be retained",
@@ -7237,24 +7603,7 @@ impl App {
                 "Waiting for durable permission acknowledgment",
             ));
         }
-        if let Some(attention) = self.attention() {
-            return Some(Cow::Owned(attention.message()));
-        }
-        [
-            (self.question_form_waits(), QUESTION_BLOCKER),
-            (self.login_picker.is_open(), LOGIN_BLOCKER),
-            (
-                self.mcp_picker.is_open() && self.mcp_picker.has_awaiting_trust(),
-                MCP_TRUST_BLOCKER,
-            ),
-            (
-                self.permissions_picker.is_open()
-                    && self.permissions.needs_project_permission_config_trust(),
-                PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER,
-            ),
-        ]
-        .into_iter()
-        .find_map(|(blocked, message)| blocked.then_some(Cow::Borrowed(message)))
+        None
     }
 
     /// What the pane shows for this session. The user acting is the only way
@@ -7371,11 +7720,21 @@ impl App {
     }
 
     pub(crate) fn goal_checkin_due(&self) -> bool {
-        (self.goal_deferred
-            || self.autopilot_checkin_due
-            || self.state.goal.wait_over()
-            || self.state.goal.kickoff_pending())
-            && self.state.goal.snapshot().is_some()
+        scheduler::checkin_owed(
+            &self.state.goal,
+            self.goal_deferred,
+            self.autopilot_checkin_due,
+        )
+    }
+
+    /// The mode the goal's next run drafts in: its kickoff in the mode selected, as the prompt it
+    /// stands for would, and a check-in in the mode in force.
+    pub(crate) fn goal_run_mode(&self) -> AgentMode {
+        if self.state.goal.kickoff_pending() {
+            self.agent_mode()
+        } else {
+            self.execution_agent_mode()
+        }
     }
 
     /// The goal waits on an outside change, and its check-in is still to come.
@@ -7421,7 +7780,7 @@ impl App {
 
     pub fn close_all_overlays(&mut self) {
         self.shelve_deferred_question();
-        self.pending_plan_submission = None;
+        self.hold_plan_submission(None);
         self.suspend_permission_editor();
         self.close_extract();
         self.close_btw();
@@ -7515,6 +7874,7 @@ impl App {
             | self.autopilot_panel.poll()
             | self.goal_panel.poll()
             | self.poll_goal_log()
+            | self.poll_main_context()
             | self.poll_context_snapshot()
             | self.poll_tools_snapshot()
             | self.logs_modal.poll()
@@ -7537,8 +7897,11 @@ impl App {
             | self.poll_shells()
             | self.tick_workbench()
             | self.poll_commit_index()
+            | self.poll_prefs()
             | self.thinking_picker.tick()
             | self.poll_accounts_refresh()
+            | self.poll_footer_quota()
+            | self.poll_model_list_refresh()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
     }
 
@@ -7553,6 +7916,18 @@ impl App {
 
     fn refresh_mcp_picker(&mut self) -> Dirty {
         self.mcp_picker.refresh()
+    }
+
+    fn poll_main_context(&mut self) -> Dirty {
+        if !self.main_context_pending {
+            return Dirty::NO;
+        }
+        let landed = self
+            .context_store
+            .as_ref()
+            .is_some_and(|store| store.latest(&ContextKey::Main).is_some());
+        self.main_context_pending = !landed;
+        Dirty::from(landed)
     }
 
     fn poll_context_snapshot(&mut self) -> Dirty {
@@ -7693,7 +8068,7 @@ impl App {
             return;
         }
         let cwd = PathBuf::from(&self.state.session.cwd);
-        caudra_storage::workbench::persist(&self.storage, &cwd, &layout);
+        self.prefs.store_workbench_layout(cwd, layout.clone());
         self.workbench_layout = Some(layout);
     }
 
@@ -7800,83 +8175,14 @@ impl App {
     /// ledger keeps the project's history: a forgotten session must not take
     /// what it did with it.
     ///
-    /// A call with no accounting never reached the dispatch site that fills it
-    /// in — a synthetic cancellation, say — and recording a zero for it would
-    /// invent activity.
-    ///
-    /// Each server call an `code` snippet made counts as a call of its own,
-    /// under its `server.tool` name. The model never reads those results
-    /// directly, so they cost the context window nothing.
-    ///
-    /// Each child a batch ran counts as a call of its own too. The batch's
-    /// tokens are what the model read of the whole answer, the children's
-    /// sections included, so each child takes its own share out of them and
-    /// the batch keeps the remainder: the rows still add up to what the
-    /// context window was charged.
+    /// The rows are what [`tool_calls`] makes of it, as headless records them.
     fn record_tool_call(&mut self, done: &caudra_agent::ToolDoneEvent) {
-        let (Some(outcome), Some(source)) = (done.accounting.outcome, &done.accounting.source)
-        else {
-            return;
-        };
-        let mut tokens = done.accounting.model_tokens;
-        if let ToolOutput::Batch { entries, .. } = &done.output {
-            for entry in entries {
-                let accounting = &entry.accounting;
-                let (Some(outcome), Some(source)) = (accounting.outcome, &accounting.source) else {
-                    continue;
-                };
-                let child_tokens = accounting.model_tokens.min(tokens);
-                tokens -= child_tokens;
-                self.record_tool_usage(ToolCall {
-                    tool: entry.tool.clone(),
-                    source: source.to_string(),
-                    cwd: self.state.session.cwd.clone(),
-                    outcome,
-                    duration_ms: accounting.duration_ms,
-                    tokens: child_tokens,
-                });
-                if let Some(output) = &entry.output {
-                    self.record_code_calls(output);
-                }
+        for call in tool_calls(done, &self.state.session.cwd) {
+            file_tool_call(self.state.session_mut(), &call);
+            if !self.runtime_records_events {
+                self.storage_writer.record_tool_call(call);
             }
         }
-        self.record_tool_usage(ToolCall {
-            tool: done.tool.to_string(),
-            source: source.to_string(),
-            cwd: self.state.session.cwd.clone(),
-            outcome,
-            duration_ms: done.accounting.duration_ms,
-            tokens,
-        });
-        self.record_code_calls(&done.output);
-    }
-
-    fn record_code_calls(&mut self, output: &ToolOutput) {
-        let ToolOutput::Code(run) = output else {
-            return;
-        };
-        for call in &run.calls {
-            let (tool, source) = call.ledger_name();
-            self.record_tool_usage(ToolCall {
-                tool,
-                source,
-                cwd: self.state.session.cwd.clone(),
-                outcome: call.ledger_outcome(),
-                duration_ms: call.duration_ms,
-                tokens: 0,
-            });
-        }
-    }
-
-    fn record_tool_usage(&mut self, call: ToolCall) {
-        self.state.session_mut().add_tool_usage(
-            &call.tool,
-            &call.source,
-            call.outcome,
-            call.duration_ms,
-            call.tokens,
-        );
-        self.storage_writer.record_tool_call(call);
     }
 
     /// The one place a turn's spend is recorded. The session keeps its own
@@ -7888,43 +8194,27 @@ impl App {
     /// provider, and billing them to the conversation's provider would make
     /// `--group-by provider` describe a session that never happened. `account`
     /// is the provider account that served the turn, when routing named one.
-    #[allow(clippy::too_many_arguments)]
-    fn record_model_usage(
-        &mut self,
-        provider: &str,
-        account: Option<&str>,
-        model: &str,
-        purpose: LedgerPurpose,
-        usage: TokenUsage,
-        cost: Option<f64>,
-        billing: Billing,
-    ) {
-        let key = session_usage_model(provider, model);
-        self.state
-            .session_mut()
-            .add_model_usage(&key, purpose, usage.billed(cost, billing));
-        if purpose.ledgered_at_source() {
-            return;
+    /// The ledger row is the one headless records, and a runtime that writes the session
+    /// records it itself.
+    fn record_model_usage(&mut self, spend: Spend<'_>) {
+        self.fold_model_usage(&spend);
+        if !self.runtime_records_events {
+            self.ledger_usage(&spend);
         }
-        self.storage_writer.record_usage(TurnUsage {
-            provider: provider.to_owned(),
-            account: account.unwrap_or_default().to_owned(),
-            model: model.to_owned(),
-            cwd: self.state.session.cwd.clone(),
-            purpose,
-            input: usage.input,
-            output: usage.output,
-            cache_creation: usage.cache_creation,
-            cache_read: usage.cache_read,
-            cost,
-            subscription: billing.is_subscription(),
-        });
     }
 
-    /// The evaluator reports a fully qualified spec because it may have been
-    /// served by a provider this session never chose. A resolution that failed
-    /// before reaching a model reports no spec and no spend, and recording
-    /// zeroes would invent a row for a request that never happened.
+    fn ledger_usage(&self, spend: &Spend<'_>) {
+        if let Some(turn) = spend.ledger_row(&self.state.session.cwd) {
+            self.storage_writer.record_usage(turn);
+        }
+    }
+
+    /// Files `spend` in the session's per-model usage, without a ledger row.
+    fn fold_model_usage(&mut self, spend: &Spend<'_>) {
+        spend.file_in(self.state.session_mut());
+    }
+
+    /// A goal check's spend, as [`Spend::goal`] reads it.
     fn record_goal_usage(
         &mut self,
         spec: &str,
@@ -7932,22 +8222,10 @@ impl App {
         cost: Option<f64>,
         billing: Billing,
     ) {
-        if usage.context_tokens() == 0 && cost.is_none() {
-            return;
+        let chat_provider = self.state.model.provider.to_string();
+        if let Some(spend) = Spend::goal(spec, usage, cost, billing, &chat_provider) {
+            self.record_model_usage(spend);
         }
-        let (provider, model) = match spec.split_once('/') {
-            Some((provider, model)) => (provider.to_owned(), model.to_owned()),
-            None => (self.state.model.provider.to_string(), spec.to_owned()),
-        };
-        self.record_model_usage(
-            &provider,
-            None,
-            &model,
-            LedgerPurpose::Goal,
-            usage,
-            cost,
-            billing,
-        );
     }
 
     /// The session's running spend, filed under whoever pays for it. Every
@@ -7959,10 +8237,11 @@ impl App {
         }
     }
 
-    /// A side request (`/btw`, `/extract`) spends real tokens outside any
-    /// turn, so it settles into the same ledger as compaction and the goal
-    /// evaluator. It deliberately leaves `context_size` alone: the request
-    /// never enters history.
+    /// A side request the tab makes itself (`/extract`) spends real tokens
+    /// outside any turn, so it settles into the same ledger as compaction and
+    /// the goal evaluator. Its runtime never sees it, so the tab ledgers it
+    /// whoever writes the session. It deliberately leaves `context_size`
+    /// alone: the request never enters history.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn settle_side_spend(
         &mut self,
@@ -7977,7 +8256,17 @@ impl App {
         self.state.token_usage += usage;
         self.add_session_spend(cost, billing);
         add_chat_spend(self.main_chat(), cost, billing);
-        self.record_model_usage(provider, account, model, purpose, usage, cost, billing);
+        let spend = Spend {
+            provider,
+            account,
+            model,
+            purpose,
+            usage,
+            cost,
+            billing,
+        };
+        self.fold_model_usage(&spend);
+        self.ledger_usage(&spend);
         self.record_external_spend(usage, cost, billing, purpose);
     }
 
@@ -8095,7 +8384,7 @@ impl App {
         if self.float_mgr.handle_paste(text) {
             return;
         }
-        if self.btw.handle_text(text, true) {
+        if !self.paste_editor.is_open() && self.handle_btw_text(text, true) {
             return;
         }
         if self.logs_modal.is_open() {
@@ -8187,7 +8476,7 @@ impl App {
         Vec::new()
     }
 
-    pub(super) fn open_paste_editor(&mut self, id: crate::input_document::PasteId) {
+    pub(super) fn open_paste_editor(&mut self, id: PasteId) {
         let Some(text) = self.active_input_box().paste_text(id).map(str::to_owned) else {
             return;
         };
@@ -8195,6 +8484,20 @@ impl App {
             return;
         };
         self.paste_editor.open(target, id, text);
+    }
+
+    /// An edited paste lands only in the composer it was opened from, so it
+    /// never writes over another chat's prompt.
+    fn save_paste(&mut self, target: PasteEditorTarget, id: PasteId, text: &str) {
+        if target == PasteEditorTarget::Btw {
+            if self.btw.text_input_active() && self.focused_input_box_mut().update_paste(id, text) {
+                self.sync_btw_dropdowns();
+            }
+        } else if self.active_input_target() == Some(target)
+            && self.active_input_box_mut().update_paste(id, text)
+        {
+            self.resync_dropdowns();
+        }
     }
 
     fn active_input_target(&self) -> Option<PasteEditorTarget> {
@@ -8207,7 +8510,7 @@ impl App {
     }
 
     /// What a prompt draft opens on, with every folded paste spelled out.
-    fn active_input_text(&self) -> String {
+    pub(crate) fn active_input_text(&self) -> String {
         self.active_input_box().expanded_text()
     }
 
@@ -8347,15 +8650,6 @@ impl App {
         self.main_chat().show_user_message(handoff.header);
         actions
     }
-}
-
-/// The key `/usage` groups a session's spend under: always the full spec, so a
-/// row names whoever served it even after the conversation moves to another
-/// provider, and two providers serving the same model id stay apart. The modal
-/// is what drops the prefix when it matches the session's own provider, so the
-/// common case still reads as the model alone.
-fn session_usage_model(provider: &str, model: &str) -> String {
-    format!("{provider}/{model}")
 }
 
 pub(crate) fn no_favorites_msg() -> String {

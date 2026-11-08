@@ -20,6 +20,7 @@ use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::tools::native::skill;
 use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::worktree::Backend;
@@ -28,6 +29,7 @@ use caudra_config::sandbox::SandboxName;
 use caudra_config::{Config, Feature, SkillPacks, StorageConfig};
 use caudra_lua::PluginHost;
 use caudra_providers::model::Model;
+use caudra_sandbox::InstanceRecord;
 use caudra_storage::history_search::HistoryScope;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::sweep::{SweepPolicy, sweep_if_due};
@@ -41,9 +43,9 @@ use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateClass, StateDir, hold_instance};
 use caudra_terminal_host::reporter::Reporter;
 use caudra_ui::{
-    AppSession, ChangeServiceFactory, ExitSummary, PatternDiscoveryMode, PatternDiscoveryOutcome,
-    PatternDiscoveryReport, PatternSuggestionLoader, PermissionAuthorityBinding, RunOutcome,
-    SessionRelocationHandoff, SessionTab,
+    AppSession, ExitSummary, PatternDiscoveryMode, PatternDiscoveryOutcome, PatternDiscoveryReport,
+    PatternSuggestionLoader, PermissionAuthorityBinding, RunOutcome, SessionRelocationHandoff,
+    SessionTab,
 };
 use caudra_workcell::editor_adapter::{
     PermissionEditorContext, PermissionEditorRuntime, permission_authority_provider,
@@ -64,6 +66,8 @@ use crate::release_notes;
 use crate::setup;
 use crate::startup::project_notices;
 use crate::update::{self, Updated};
+
+mod linked;
 
 const LOGIN_PLACEHOLDER_PROVIDER: &str = "anthropic";
 const LOGIN_PLACEHOLDER_UNAVAILABLE: &str = "built-in login placeholder provider is not registered";
@@ -596,7 +600,9 @@ fn index_history(storage: &StateDir) -> Result<usize, SessionError> {
 }
 
 /// One generation of the app: everything torn down and rebuilt on `/reload`.
-/// Dropping it joins the Lua thread via `PluginHost::drop`.
+/// Dropping it joins the Lua thread via `PluginHost::drop`. `build_stack`
+/// boxes it, so `run` holds a pointer rather than a copy per move of its
+/// 10 KiB, which together nearly filled a 1 MiB (Windows) main thread.
 struct Stack {
     plugin_host: PluginHost,
     config: Config,
@@ -693,7 +699,7 @@ fn build_stack(
     storage: &StateDir,
     fallback: Option<StackFallback>,
     remote: bool,
-) -> Result<(Stack, Vec<String>)> {
+) -> Result<(Box<Stack>, Vec<String>)> {
     let mut warnings = Vec::new();
 
     let plugin_host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
@@ -737,6 +743,7 @@ fn build_stack(
     super::configure_native_tools(&config);
     if !cli.print {
         caudra_providers::model_data::start_refresh(&config.models);
+        caudra_providers::accounts::start_account_refresh();
     }
     super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd);
     skill::refresh(ToolRegistry::global());
@@ -767,7 +774,7 @@ fn build_stack(
     };
 
     Ok((
-        Stack {
+        Box::new(Stack {
             plugin_host,
             config,
             commands,
@@ -776,7 +783,7 @@ fn build_stack(
             prompt_profiles,
             default_prompt_profile,
             lua_layers,
-        },
+        }),
         warnings,
     ))
 }
@@ -799,6 +806,7 @@ fn resolve_session(
         return Ok(SessionTab {
             session,
             lease,
+            link_private: false,
             cursor: Some(cursor),
         });
     }
@@ -815,6 +823,7 @@ fn resolve_session(
             return Ok(SessionTab {
                 session,
                 lease,
+                link_private: false,
                 cursor: Some(cursor),
             });
         }
@@ -826,6 +835,7 @@ fn resolve_session(
     Ok(SessionTab {
         session,
         lease,
+        link_private: false,
         cursor: None,
     })
 }
@@ -844,6 +854,7 @@ fn fresh_tab(model_spec: &str, cwd: &Path, storage: &StateDir) -> Result<Session
     Ok(SessionTab {
         session,
         lease,
+        link_private: false,
         cursor: None,
     })
 }
@@ -1143,6 +1154,7 @@ fn relocate_stopped_sessions(
             retained.push(SessionTab {
                 session,
                 lease: tab.lease,
+                link_private: tab.link_private,
                 cursor: None,
             });
         } else if !installed_cwd {
@@ -1166,6 +1178,73 @@ fn relocate_stopped_sessions(
 fn restore_warning(warnings: &mut Vec<String>, message: String) {
     tracing::warn!(warning = %message, "workspace tab not restored");
     warnings.push(message);
+}
+
+trait BoundRuntime {
+    fn stored_binding(&self) -> Option<&StoredWorkspaceBinding>;
+}
+
+impl BoundRuntime for super::workcell_runtime::WorkcellRuntime {
+    fn stored_binding(&self) -> Option<&StoredWorkspaceBinding> {
+        Self::stored_binding(self)
+    }
+}
+
+/// Stops the attached runtime, sends the control, and, for a control that
+/// keeps the sandbox attached, reconnects and reopens the same tabs. Every
+/// tab's lease is held from start to end, so no other process can take a tab
+/// meanwhile and a private one is never listed or served. `None` when the
+/// control ends the attachment.
+fn control_attached_sandbox<R: BoundRuntime>(
+    name: &str,
+    action: &str,
+    stopped: Vec<SessionTab>,
+    storage: &StateDir,
+    release_runtime: impl FnOnce(Vec<SessionTab>) -> Result<()>,
+    control: impl FnOnce(Vec<Arc<SessionLease>>) -> Result<InstanceRecord>,
+    reconnect: Option<impl FnOnce(&InstanceRecord) -> Result<R>>,
+) -> Result<Option<(R, Vec<SessionTab>)>> {
+    let held: Vec<(Arc<SessionLease>, bool)> = stopped
+        .iter()
+        .map(|tab| (Arc::clone(&tab.lease), tab.link_private))
+        .collect();
+    sandbox_phase(name, "stopping attached runtime (no control sent)", || {
+        release_runtime(stopped)
+    })?;
+    let record = sandbox_phase(name, &format!("{action} control"), || {
+        control(held.iter().map(|(lease, _)| Arc::clone(lease)).collect())
+    })?;
+    let Some(reconnect) = reconnect else {
+        return Ok(None);
+    };
+    let runtime = sandbox_phase(name, "reconnecting Workcell and verifying identity", || {
+        reconnect(&record)
+    })?;
+    let restored = sandbox_phase(
+        name,
+        "restoring saved conversations and validating bindings",
+        || restore_sandbox_tabs(held, storage, runtime.stored_binding()),
+    )?;
+    Ok(Some((runtime, restored)))
+}
+
+fn restore_sandbox_tabs(
+    held: Vec<(Arc<SessionLease>, bool)>,
+    storage: &StateDir,
+    binding: Option<&StoredWorkspaceBinding>,
+) -> Result<Vec<SessionTab>> {
+    held.into_iter()
+        .map(|(lease, link_private)| {
+            let session = setup::load_session(lease.id(), storage)?;
+            StoredWorkspaceBinding::validate_resume_identity(session.workspace_binding(), binding)?;
+            Ok(SessionTab {
+                session,
+                lease,
+                link_private,
+                cursor: None,
+            })
+        })
+        .collect()
 }
 
 fn restore_workspace_tabs(
@@ -1224,6 +1303,7 @@ fn restore_workspace_tabs(
                 SessionTab {
                     session,
                     lease,
+                    link_private: false,
                     cursor: Some(cursor),
                 },
                 database,
@@ -1379,6 +1459,7 @@ fn resolve_remote_sessions(
             session,
             lease,
             cursor: Some(cursor),
+            link_private: false,
         }
     } else {
         let session = AppSession::new_with_workspace(model, cwd, binding.clone());
@@ -1388,6 +1469,7 @@ fn resolve_remote_sessions(
             session,
             lease,
             cursor: None,
+            link_private: false,
         }
     };
     Ok(ResolvedSessions {
@@ -1438,6 +1520,7 @@ fn after_runtime_release<T, U>(
 }
 
 pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
+    caudra_providers::tokens::warm_up();
     let permission_mode_override = cli.permission_mode_override();
     // Every phase up to `init_logging` runs without a subscriber, so its cost is
     // invisible unless it is measured here and reported once the sink exists.
@@ -1526,7 +1609,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     setup::init_telemetry(&stack.config.telemetry);
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
-    setup::report_startup(setup::MODE_TUI, &stack.model, &cwd);
+    setup::report_startup(setup::MODE_TUI, Some(&stack.model), &cwd);
     if !workcell_runtime.is_remote() {
         super::adopt_checkout_state(&storage, &cwd);
         moved_back.extend(super::reconcile_worktrees(&storage, &cwd));
@@ -1558,6 +1641,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             decisions_config: stack.config.decisions,
             seed_permission_mode: Some(seed_permission_mode),
             snapshots: stack.config.storage.snapshots,
+            change_stores: workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
             prompt_slots,
             prompt_profiles: stack.prompt_profiles,
@@ -1615,6 +1699,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             stack.config.decisions,
             Some(seed_permission_mode),
             stack.config.storage.snapshots,
+            workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
             stack.plugin_host.event_handle(),
             fast,
@@ -1696,10 +1781,16 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let mut committed_relocation: Option<String> = None;
     let sandboxes = cli.startup.features.enabled(Feature::Sandboxes);
     let messaging_flags = cli.requests_messaging();
-    let peer_host = if workcell_runtime.is_remote() {
+    let peer_host = if workcell_runtime.is_remote() && sandbox_name.is_none() {
         None
     } else {
-        match PeerHost::start(cli.startup.features, &stack.config.agent.messaging) {
+        // A sandboxed TUI runs here, so it lists its sessions, but takes no messages.
+        let features = if workcell_runtime.is_remote() {
+            cli.startup.features.without(Feature::CrossSessionMessaging)
+        } else {
+            cli.startup.features
+        };
+        match PeerHost::start_listed(features, &stack.config.agent.messaging) {
             Ok(host) => host.map(Arc::new),
             Err(error) if messaging_flags => {
                 return Err(eyre!("{MESSAGING_UNAVAILABLE}: {error}"));
@@ -1713,6 +1804,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     if messaging_flags {
         let host = peer_host
             .as_deref()
+            .filter(|host| host.messaging())
             .ok_or_else(|| eyre!(LAUNCH_NEEDS_LOCAL_MESSAGING))?;
         let session = &mut tabs[focused].session;
         if let Some(name) = &cli.name {
@@ -1724,6 +1816,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let mut joined_groups = !cli.groups.is_empty();
     let mut launch_automations = std::mem::take(&mut cli.automations);
     let mut launch_autopilot = std::mem::take(&mut cli.autopilot);
+    let mut link_state = linked::LinkState::default();
 
     loop {
         if let Some(host) = workcell_runtime.local_host() {
@@ -1828,21 +1921,31 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 })
             })
         };
-        let change_factory: Option<ChangeServiceFactory> =
-            workcell_runtime.local_host().is_some().then(|| {
-                let runtime = Arc::clone(&workcell_runtime);
-                let state = storage.clone();
-                let factory: ChangeServiceFactory = Arc::new(move |cwd: &Path| {
-                    runtime
-                        .local_host()
-                        .map(|host| host.change_service(cwd, &state))
-                });
-                factory
-            });
+        let change_stores = workcell_runtime.change_stores(&storage, &ChangeStores::default());
         let host_workspaces = terminal_host.as_ref().and_then(|host| host.workspaces());
         let worktrees = Backend::select(&stack.config.worktrees, host_workspaces.clone());
+        let linked::Embedded {
+            host,
+            models_listed,
+            process: linked_process,
+            tabs: linked_tabs,
+        } = linked::start(
+            &stack.config,
+            &model,
+            &storage,
+            &cli.link,
+            &link_state,
+            &mut warnings,
+        );
+        let opener: caudra_ui::TabOpener = {
+            let host = Arc::clone(&host);
+            Arc::new(move |open, tab| host.open_native(open, tab))
+        };
         let outcome = caudra_ui::run(
             caudra_ui::EventLoopParams {
+                linked: linked_tabs,
+                opener,
+                models_listed,
                 model,
                 needs_login: stack.needs_login,
                 commands: std::mem::take(&mut stack.commands),
@@ -1865,7 +1968,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 autopilot: stack.config.autopilot.clone(),
                 ui_config: stack.config.ui.clone(),
                 snapshots: stack.config.storage.snapshots,
-                change_factory,
+                models: stack.config.models.clone(),
+                change_stores,
                 allow_workspace_recovery: committed_relocation.is_none(),
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_files: stack.config.storage.max_log_files,
@@ -1912,12 +2016,22 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 worktrees: worktrees.clone(),
                 host_workspaces,
                 workspace_session: workcell_runtime.workspace_session().cloned(),
+                remote_platform: workcell_runtime
+                    .is_remote()
+                    .then(|| workcell_runtime.display().platform.clone()),
                 websearch: workcell_runtime.local_host().map(|host| host.websearch()),
                 remote_project_context: workcell_runtime.remote_project_context().cloned(),
                 local_documents: workcell_runtime.local_documents().cloned(),
             },
             initial_prompt.take(),
         );
+        if let Some(process) = linked_process {
+            link_state = linked::LinkState::of(&process);
+            if let Err(error) = process.disconnect() {
+                tracing::warn!(%error, "TUI links did not disconnect cleanly");
+            }
+        }
+        drop(host);
         drop(pattern_suggestions);
         let outcome = outcome.wrap_err_with(|| match &committed_relocation {
             Some(committed) => format!(
@@ -1933,14 +2047,16 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 control,
             } => {
                 cli.startup.features.require(Feature::Sandboxes)?;
-                let reconnect = control.reconnects();
+                let reconnects = control.reconnects();
                 let name = control.name.clone();
                 let action = control.action_label();
-                let session_ids: Vec<_> = stopped.iter().map(|tab| tab.session.id).collect();
-                sandbox_phase(
+                let registry = ToolRegistry::default();
+                let reconnected = control_attached_sandbox(
                     name.as_str(),
-                    "stopping attached runtime (no control sent)",
-                    || {
+                    action,
+                    stopped,
+                    &storage,
+                    |stopped| {
                         stack
                             .plugin_host
                             .shutdown_checked()
@@ -1951,21 +2067,12 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                         ToolRegistry::global().install_stopped_runtime(&ToolRegistry::default());
                         after_runtime_release(workcell_runtime, || Ok(()))
                     },
-                )?;
-                let record = sandbox_phase(name.as_str(), &format!("{action} control"), || {
-                    control.execute(&storage).map_err(|error| eyre!(error))
-                })?;
-                if !reconnect {
-                    eprintln!(
-                        "Sandbox '{name}': {action} completed. Active TUI ended; conversations saved and detached. Inspect the sandbox and explicitly resume/attach when ready. No local fallback."
-                    );
-                    return Ok(ExitCode::SUCCESS.into());
-                }
-                let registry = ToolRegistry::default();
-                let runtime = sandbox_phase(
-                    name.as_str(),
-                    "reconnecting Workcell and verifying identity",
-                    || {
+                    |held| {
+                        control
+                            .execute(&storage, held)
+                            .map_err(|error| eyre!(error))
+                    },
+                    reconnects.then_some(|record: &InstanceRecord| {
                         Ok(
                             super::workcell_runtime::WorkcellRuntime::initialize_sandbox_reviewed(
                                 &name,
@@ -1977,30 +2084,14 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                                 cli.startup.features,
                             )?,
                         )
-                    },
+                    }),
                 )?;
-                let restored = sandbox_phase(
-                    name.as_str(),
-                    "restoring saved conversations and validating bindings",
-                    || {
-                        session_ids
-                            .into_iter()
-                            .map(|id| {
-                                let lease = Arc::new(SessionLease::acquire(&storage, id)?);
-                                let session = setup::load_session(id, &storage)?;
-                                StoredWorkspaceBinding::validate_resume_identity(
-                                    session.workspace_binding(),
-                                    runtime.stored_binding(),
-                                )?;
-                                Ok(SessionTab {
-                                    session,
-                                    lease,
-                                    cursor: None,
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()
-                    },
-                )?;
+                let Some((runtime, restored)) = reconnected else {
+                    eprintln!(
+                        "Sandbox '{name}': {action} completed. Active TUI ended; conversations saved and detached. Inspect the sandbox and explicitly resume/attach when ready. No local fallback."
+                    );
+                    return Ok(ExitCode::SUCCESS.into());
+                };
                 ToolRegistry::global().install_stopped_runtime(&registry);
                 workcell_runtime = Arc::new(runtime);
                 sandbox_name = Some(name.clone());
@@ -2334,20 +2425,29 @@ mod tests {
         CandidateEvidence, InvocationOutcome, ObservationProvenance, SupportCount,
     };
     use caudra_config::RawConfig;
+    use caudra_config::sandbox::LeaseSeconds;
     use caudra_providers::{HistoryItem, HistoryItemKind};
+    use caudra_sandbox::Controller;
+    use caudra_sandbox::test_support::{
+        Server, create_bound, name as sandbox_name, restartable, setup_in,
+    };
+    use caudra_serve::SessionVisibility;
     use caudra_storage::permission_patterns::{
         ArgumentRole, PATTERN_SCHEMA_VERSION, PatternContext, PatternDefinition, PatternToken,
         SlotCombinations,
     };
-    use caudra_storage::sessions::{LedgerEntry, PermissionMode, StoredTokenUsage};
+    use caudra_storage::sessions::{
+        LedgerEntry, PermissionMode, StoredTokenUsage, private_sessions,
+    };
     use caudra_storage::state::write_workspace_tabs;
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose};
     use caudra_workcell::{PatternObligationCount, PatternOmissionReason};
     use color_eyre::eyre::eyre;
     use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::slice;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use test_case::test_case;
 
@@ -2370,6 +2470,12 @@ mod tests {
     const SANDBOX_TEST_NAME: &str = "saved-dev";
     const SANDBOX_TEST_PHASE: &str = "reconnecting Workcell and verifying identity";
     const SANDBOX_TEST_FAILURE: &str = "injected sandbox failure";
+    const RESTART_ACTION: &str = "Restart";
+    const RESTART_LEASE: LeaseSeconds = LeaseSeconds::new(300);
+    const PAUSE_ROUTE: &str = "/pause";
+    #[cfg(unix)]
+    const PRIVATE_DIR_MODE: u32 = 0o700;
+    const RESUME_ROUTE: &str = "/resume";
     const RELOCATION_COMMITTED: &str = "Relocation committed";
     const RELOCATION_USAGE_MIGRATED: &str = "Historical project usage migrated: 2 spend bucket(s) and 0 tool bucket(s) moved (1 and 0 merged into existing destination buckets)";
     const RELOCATION_TEST_USAGE: StoredTokenUsage = StoredTokenUsage {
@@ -2974,6 +3080,7 @@ mod tests {
         SessionTab {
             session,
             lease,
+            link_private: false,
             cursor: None,
         }
     }
@@ -3904,6 +4011,148 @@ mod tests {
                 .meta
                 .input_draft,
             local.meta.input_draft
+        );
+    }
+
+    #[test_case(true; "private_before_adoption")]
+    #[test_case(false; "public_stays_public")]
+    fn sandbox_restart_restores_process_only_tab_privacy(private: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().join("state"));
+        let local = StoredWorkspaceBinding::local_from_cwd(TEST_CWD);
+        let binding: StoredWorkspaceBinding = serde_json::from_str(
+            &serde_json::to_string(&local)
+                .unwrap()
+                .replace("caudra:local:v1", "https://sandbox.test"),
+        )
+        .unwrap();
+        let binding = binding.with_sandbox_record(CaudraId::generate()).unwrap();
+        let mut session = AppSession::new_with_workspace(TEST_MODEL, ".", binding.clone());
+        session.save(&storage).unwrap();
+        let id = session.id;
+        let stopped = SessionTab {
+            session,
+            lease: Arc::new(SessionLease::acquire_private(&storage, id, private).unwrap()),
+            link_private: private,
+            cursor: None,
+        };
+        let held = vec![(Arc::clone(&stopped.lease), stopped.link_private)];
+        drop(stopped);
+
+        let restored = restore_sandbox_tabs(held, &storage, Some(&binding)).unwrap();
+
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].session.id, id);
+        assert_eq!(restored[0].session.workspace_binding(), Some(&binding));
+        assert_eq!(restored[0].link_private, private);
+        assert_eq!(restored[0].lease.is_private(), private);
+        assert!(SessionLease::acquire(&storage, id).is_err());
+        drop(restored);
+        let reopened = resolve_remote_sessions(
+            false,
+            Some(&id.to_string()),
+            TEST_MODEL,
+            ".",
+            &storage,
+            &binding,
+        )
+        .unwrap();
+        assert!(!reopened.tabs[0].link_private);
+    }
+
+    struct ReconnectedRuntime(StoredWorkspaceBinding);
+
+    impl BoundRuntime for ReconnectedRuntime {
+        fn stored_binding(&self) -> Option<&StoredWorkspaceBinding> {
+            Some(&self.0)
+        }
+    }
+
+    fn assert_private(storage: &StateDir, id: CaudraId) {
+        assert!(private_sessions(storage).unwrap().contains(&id));
+        assert!(
+            !SessionVisibility::All
+                .snapshot(storage)
+                .unwrap()
+                .contains(id)
+        );
+    }
+
+    /// The real sequence against a fake lifecycle daemon, with only the
+    /// Workcell reconnect stubbed: the private tab stays hidden while the
+    /// runtime stops, during the pause and the resume, while Workcell
+    /// reconnects, and once the tab is reopened.
+    #[test]
+    fn a_private_tab_is_never_listed_while_its_sandbox_restarts() {
+        let watched = Arc::new(Mutex::new(None::<(StateDir, CaudraId)>));
+        let during_control = Arc::clone(&watched);
+        let controls = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::clone(&controls);
+        let server = Server::new(move |method, path, _, headers| {
+            if path.ends_with(PAUSE_ROUTE) || path.ends_with(RESUME_ROUTE) {
+                let (storage, id) = during_control.lock().unwrap().clone().unwrap();
+                assert_private(&storage, id);
+                sent.fetch_add(1, Ordering::SeqCst);
+            }
+            restartable(method, path, headers)
+        });
+        let mut private = tempfile::Builder::new();
+        #[cfg(unix)]
+        private.permissions(fs::Permissions::from_mode(PRIVATE_DIR_MODE));
+        let temp = private.tempdir().unwrap();
+        let (controller, saved) = setup_in(temp.path(), &server);
+        let record = create_bound(&controller, &saved);
+        let binding = record.workcell_binding.clone().unwrap();
+        let storage = controller.store().state().clone();
+        let mut session = AppSession::new_with_workspace(TEST_MODEL, ".", binding.clone());
+        session.save(&storage).unwrap();
+        let id = session.id;
+        *watched.lock().unwrap() = Some((storage.clone(), id));
+        let tab = SessionTab {
+            session,
+            lease: Arc::new(SessionLease::acquire_private(&storage, id, true).unwrap()),
+            link_private: true,
+            cursor: None,
+        };
+        assert_private(&storage, id);
+
+        let (_, restored) = control_attached_sandbox(
+            SANDBOX_TEST_NAME,
+            RESTART_ACTION,
+            vec![tab],
+            &storage,
+            |stopped| {
+                drop(stopped);
+                assert_private(&storage, id);
+                Ok(())
+            },
+            |held| {
+                smol::block_on(Controller::new(&storage)?.holding(held).restart_at(
+                    &sandbox_name(),
+                    &record.revision()?,
+                    RESTART_LEASE,
+                ))
+                .map_err(|failure| eyre!(failure))
+            },
+            Some(|_: &InstanceRecord| {
+                assert_private(&storage, id);
+                Ok(ReconnectedRuntime(binding.clone()))
+            }),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(controls.load(Ordering::SeqCst), 2);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].session.id, id);
+        assert!(restored[0].link_private);
+        assert_private(&storage, id);
+        drop(restored);
+        assert!(
+            SessionVisibility::All
+                .snapshot(&storage)
+                .unwrap()
+                .contains(id)
         );
     }
 

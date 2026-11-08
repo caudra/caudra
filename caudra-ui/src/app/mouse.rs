@@ -213,6 +213,15 @@ impl App {
         {
             return actions;
         }
+        if self.paste_editor.is_open() {
+            self.clear_control_hovers();
+            match self.paste_editor.handle_mouse(&event) {
+                PasteEditorAction::Copy(text) => self.copy_to_clipboard(&text),
+                PasteEditorAction::Cancel => self.paste_editor.close(),
+                _ => {}
+            }
+            return Vec::new();
+        }
         if self.extract.is_open() && !self.permission_prompt_holds_input() {
             self.clear_control_hovers();
             if self.handle_extract_mouse(event) {
@@ -244,13 +253,6 @@ impl App {
             }
             let action = self.workbench.handle_mouse(event);
             return self.handle_workbench_action(action);
-        }
-        if self.paste_editor.is_open() {
-            self.clear_control_hovers();
-            if let PasteEditorAction::Copy(text) = self.paste_editor.handle_mouse(&event) {
-                self.copy_to_clipboard(&text);
-            }
-            return Vec::new();
         }
         if self.logs_modal.is_open() && !self.permission_prompt_holds_input() {
             self.clear_control_hovers();
@@ -291,6 +293,11 @@ impl App {
         if self.skills_modal.is_open() && !self.permission_prompt_holds_input() {
             self.clear_control_hovers();
             self.skills_modal.handle_mouse(event);
+            return Vec::new();
+        }
+        if self.link_modal.is_open() && !self.permission_prompt_holds_input() {
+            self.clear_control_hovers();
+            self.link_modal.handle_mouse(event);
             return Vec::new();
         }
         if self.storage_modal.is_open() && !self.permission_prompt_holds_input() {
@@ -1115,6 +1122,10 @@ impl App {
             self.accounts_modal.scroll(delta);
             return;
         }
+        if self.paste_editor.is_open() && !self.permission_prompt_holds_input() {
+            self.paste_editor.scroll(delta);
+            return;
+        }
         // The wheel is aggregated into `Msg::Scroll` before `handle_mouse` ever
         // runs, so the workbench has to be offered it here as well or its panes
         // never see a wheel at all. Its rows count downwards.
@@ -1129,10 +1140,6 @@ impl App {
                 return;
             }
             self.workbench.scroll(column, row, -delta as isize);
-            return;
-        }
-        if self.paste_editor.is_open() {
-            self.paste_editor.scroll(delta);
             return;
         }
         if self.image_viewer.is_open() {
@@ -1451,6 +1458,11 @@ impl App {
                 self.open_automation_inspector(None);
                 Vec::new()
             }
+            StatusBarHitTarget::Link => {
+                self.clear_control_hovers();
+                self.open_link_modal();
+                Vec::new()
+            }
             StatusBarHitTarget::Sandbox => {
                 self.clear_control_hovers();
                 self.open_sandbox("");
@@ -1554,8 +1566,8 @@ impl App {
     /// they are answered, and the transcript behind them stays live, so they
     /// own no outside to press.
     fn dismiss_at(&mut self, pos: Position) -> Option<Vec<Action>> {
-        // Both take the mouse ahead of everything else, and the paste editor
-        // holds edits that no stray press should throw away.
+        // Both take the mouse ahead of everything else. The paste editor
+        // answers a press outside itself, asking first when it holds edits.
         if self.paste_editor.is_open() || self.permission_prompt_holds_input() {
             return None;
         }
@@ -1609,6 +1621,7 @@ impl App {
         dismiss!(self.tools_modal);
         dismiss!(self.decisions_modal);
         dismiss!(self.skills_modal);
+        dismiss!(self.link_modal);
         dismiss!(self.storage_modal);
         dismiss!(self.learn_transcripts);
         dismiss!(self.learn_inspector);

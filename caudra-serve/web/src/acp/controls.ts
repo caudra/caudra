@@ -1,0 +1,418 @@
+/**
+ * The native session controls a shared session offers: which ones it lists
+ * in `_meta.caudra.features`, the requests that drive them, and the shapes
+ * the owner answers with. Anything malformed reads as absent.
+ */
+import type { ContentBlock } from "@agentclientprotocol/sdk"
+import { z } from "zod"
+
+import { promptSchema } from "@/acp/composer"
+
+export const WORKFLOW_FEATURE = "workflow"
+export const AUTOMATION_FEATURE = "automation"
+export const GOAL_FEATURE = "goal"
+export const AUTOPILOT_FEATURE = "autopilot"
+export const REVERT_FEATURE = "session/revert"
+export const UNREVERT_FEATURE = "session/unrevert"
+export const LIVE_SWITCH_FEATURE = "session/liveSwitch"
+export const RETRY_NOW_FEATURE = "session/retryNow"
+export const COMPACT_FEATURE = "session/compact"
+export const CANCEL_FEATURE = "session/cancel"
+export const QUEUE_LANES_FEATURE = "queue/lanes"
+export const BTW_TASKS_FEATURE = "btw/tasks"
+export const BTW_NEW_THREAD_FEATURE = "btw/newThread"
+
+export const WORKFLOW_CONTROL = "_caudra/workflow/control"
+export const AUTOMATION_CONTROL = "_caudra/automation/control"
+export const GOAL_CONTROL = "_caudra/goal/control"
+export const AUTOPILOT_CONTROL = "_caudra/autopilot/control"
+export const SESSION_REVERT = "_caudra/session/revert"
+export const SESSION_UNREVERT = "_caudra/session/unrevert"
+export const LIVE_SWITCH = "_caudra/session/liveSwitch"
+export const RETRY_NOW = "_caudra/session/retryNow"
+export const SESSION_CANCEL = "_caudra/session/cancel"
+export const SESSION_BOUNDARY = "_caudra/session/boundary"
+export const SESSION_FORKED = "_caudra/session/forked"
+export const QUEUE_LIST = "_caudra/queue/list"
+export const QUEUE_CHANGED = "_caudra/queue/changed"
+export const NATIVE_QUESTION = "_caudra/question"
+export const QUESTION_RESOLVED = "_caudra/question/resolved"
+export const PERMISSION_RESOLVED = "_caudra/permission/resolved"
+export const COMPACT_PROMPT = "/compact"
+
+export const QUEUE_STALE_TEXT = "The queue changed before your edit arrived. It now shows the latest, so try again."
+export const QUEUE_EDITING_TEXT = "That prompt is open in the TUI editor, so it was left as it was."
+export const QUEUE_UNCHANGED_TEXT = "That change did not apply. The queue shows its current state."
+export const CANCEL_STALE_TEXT = "That run had already ended, so nothing was stopped."
+export const CANCEL_IDLE_TEXT = "Nothing was running, so nothing was stopped."
+export const CANCEL_NOT_ISSUED_TEXT = "No run has that id yet, so nothing was stopped."
+export const TUI_CONTROLLER = "TUI"
+export const QUESTION_DISMISSED_REPLY = "dismissed"
+export const QUESTION_DECLINED_REPLY = "declined"
+export const QUESTION_ACCEPTED_REPLY = "accepted"
+const SECRET_REPLY_KEY = "request_secret"
+
+type Json = Record<string, unknown>
+
+const count = z.number().int().nonnegative()
+
+function caudraOf(meta: unknown): Json | null {
+  const outer = typeof meta === "object" && meta !== null ? (meta as Json).caudra : null
+  return typeof outer === "object" && outer !== null && !Array.isArray(outer) ? (outer as Json) : null
+}
+
+/** The controls a session's new, load, resume, or fork response lists, or
+ * null from a server that lists none per session. */
+export function sessionFeatureList(meta: unknown): string[] | null {
+  const parsed = z.array(z.string()).safeParse(caudraOf(meta)?.features)
+  return parsed.success ? parsed.data : null
+}
+
+/** The run an update or response names in `_meta.caudra.runId`. */
+export function runIdOf(meta: unknown): number | null {
+  const parsed = count.safeParse(caudraOf(meta)?.runId)
+  return parsed.success ? parsed.data : null
+}
+
+const controllerSchema = z.object({ id: z.string(), label: z.string() })
+export type Controller = z.infer<typeof controllerSchema>
+
+/** The other controller that sent a prompt, from `_meta.caudra.controller`. */
+export function controllerOf(meta: unknown): Controller | null {
+  const parsed = controllerSchema.safeParse(caudraOf(meta)?.controller)
+  return parsed.success ? parsed.data : null
+}
+
+export const QUEUE_LANES = ["submitted", "queue", "steer", "interrupt", "held", "compact"] as const
+export const ADMISSIONS = ["queue", "steer", "interrupt"] as const
+export const DELIVERIES = ["separate", "batch"] as const
+export type QueueLane = (typeof QUEUE_LANES)[number]
+export type Admission = (typeof ADMISSIONS)[number]
+export type QueueDelivery = (typeof DELIVERIES)[number]
+/** How a prompt sent while a turn runs waits in the owner's queue. */
+export type QueuedDelivery = Exclude<Admission, "steer">
+
+const ownerQueueItemSchema = z.object({
+  id: count,
+  messageId: z.string().nullable(),
+  lane: z.enum(QUEUE_LANES),
+  controller: controllerSchema.nullable(),
+  summary: z.string(),
+  editing: z.boolean(),
+})
+export const ownerQueueSchema = z.object({
+  revision: count,
+  delivery: z.enum(DELIVERIES),
+  items: z.array(ownerQueueItemSchema),
+})
+export const ownerQueueChangedSchema = ownerQueueSchema.extend({ sessionId: z.string() })
+export type OwnerQueue = z.infer<typeof ownerQueueSchema>
+export type OwnerQueueItem = z.infer<typeof ownerQueueItemSchema>
+
+const queueOutcomeSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("applied") }),
+  z.object({ status: z.literal("notApplied"), reason: z.literal("beingEdited").optional(), id: count.optional() }),
+  z.object({ status: z.literal("stale"), expectedRevision: count, actualRevision: count }),
+])
+export const queueMutationSchema = z.object({ outcome: queueOutcomeSchema, queue: ownerQueueSchema })
+export type QueueOutcome = z.infer<typeof queueOutcomeSchema>
+export type QueueMutation = z.infer<typeof queueMutationSchema>
+
+export type OwnerQueueChange =
+  | { kind: "edit"; id: number; prompt: ContentBlock[] }
+  | { kind: "remove"; id: number }
+  | { kind: "move"; id: number; up: boolean }
+  | { kind: "admission"; id: number; admission: Admission }
+  | { kind: "delivery"; delivery: QueueDelivery }
+
+/** The one line a mutation the owner did not apply shows, or null once it applied. */
+export function queueOutcomeText(outcome: QueueOutcome): string | null {
+  switch (outcome.status) {
+    case "applied":
+      return null
+    case "stale":
+      return QUEUE_STALE_TEXT
+    case "notApplied":
+      return outcome.reason === "beingEdited" ? QUEUE_EDITING_TEXT : QUEUE_UNCHANGED_TEXT
+  }
+}
+
+/** Who queued an entry: the owner itself when no controller is named. */
+export function controllerLabel(controller: Controller | null): string {
+  return controller?.label ?? TUI_CONTROLLER
+}
+
+const cancelSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("cancelled"), runId: count }),
+  z.object({ status: z.literal("stale"), currentRunId: count.nullable() }),
+  z.object({ status: z.literal("notIssued") }),
+  z.object({ status: z.literal("idle") }),
+])
+export type CancelOutcome = z.infer<typeof cancelSchema>
+
+/** What a fenced cancel answered in `_meta.caudra.cancel`. */
+export function cancelOutcome(result: unknown): CancelOutcome | null {
+  const parsed = cancelSchema.safeParse(caudraOf(typeof result === "object" && result !== null ? (result as Json)._meta : null)?.cancel)
+  return parsed.success ? parsed.data : null
+}
+
+/** The quiet line a cancel that stopped nothing shows. */
+export function cancelText(outcome: CancelOutcome): string | null {
+  switch (outcome.status) {
+    case "cancelled":
+      return null
+    case "stale":
+      return CANCEL_STALE_TEXT
+    case "notIssued":
+      return CANCEL_NOT_ISSUED_TEXT
+    case "idle":
+      return CANCEL_IDLE_TEXT
+  }
+}
+
+export const boundarySchema = z.object({
+  sessionId: z.string(),
+  sequence: count.optional(),
+  epoch: count.optional(),
+  historyRevision: count.optional(),
+  runId: count.nullable().optional(),
+  cwd: z.string().optional(),
+})
+export type Boundary = z.infer<typeof boundarySchema>
+
+const forkOfferSchema = z.object({
+  draft: promptSchema.nullable(),
+  warning: z.string().nullable(),
+  loadRequired: z.boolean(),
+})
+export type ForkOffer = z.infer<typeof forkOfferSchema>
+
+/** What a native fork hands its child: the draft, a warning, and that it loads first. */
+export function forkOffer(meta: unknown): ForkOffer | null {
+  const parsed = forkOfferSchema.safeParse(caudraOf(meta)?.fork)
+  return parsed.success ? parsed.data : null
+}
+
+const answerKindSchema = z.discriminatedUnion("kind", [
+  z.looseObject({ kind: z.literal("text"), min_length: count.optional(), max_length: count.optional() }),
+  z.looseObject({ kind: z.literal("number"), integer: z.boolean().default(false), minimum: z.number().optional(), maximum: z.number().optional() }),
+  z.looseObject({ kind: z.literal("boolean") }),
+  z.looseObject({ kind: z.literal("secret"), name: z.string(), placeholder: z.string().optional(), replaces: z.boolean().optional() }),
+])
+const askedQuestionSchema = z.looseObject({
+  question: z.string(),
+  header: z.string(),
+  options: z.array(z.looseObject({ label: z.string(), description: z.string() })),
+  multiple: z.boolean().default(false),
+  answer: answerKindSchema.optional(),
+  optional: z.boolean().default(false),
+  default: z.array(z.string()).default([]),
+})
+const questionSourceSchema = z.looseObject({
+  source: z.string(),
+  server: z.string(),
+  message: z.string(),
+  url: z.string().optional(),
+})
+export const nativeQuestionSchema = z.object({
+  sessionId: z.string(),
+  question: z.looseObject({
+    request_id: z.string().default(""),
+    questions: z.array(askedQuestionSchema),
+    source: questionSourceSchema.optional(),
+  }),
+  subagentId: z.string().nullable().optional(),
+  _meta: z.unknown().optional(),
+})
+export type AskedQuestion = z.infer<typeof askedQuestionSchema>
+export type QuestionSource = z.infer<typeof questionSourceSchema>
+export type NativeAnswer = { reply: string }
+
+const answererSchema = z.union([
+  z.enum(["user", "autopilot"]),
+  z.object({ controller: z.object({ label: z.string() }) }),
+])
+export type Answerer = z.infer<typeof answererSchema>
+export const questionResolvedSchema = z.object({
+  sessionId: z.string(),
+  requestId: z.string(),
+  status: z.enum(["answered", "closed"]),
+  by: answererSchema.nullable(),
+})
+export const permissionResolvedSchema = z.object({
+  sessionId: z.string(),
+  requestId: z.string(),
+  by: answererSchema.nullable(),
+})
+export type QuestionResolved = z.infer<typeof questionResolvedSchema>
+
+/** Who answered, in words: never what they answered. */
+export function answeredText(by: Answerer | null, what: "question" | "permission"): string {
+  const subject = what === "question" ? "Question" : "Permission request"
+  if (by === null) return `${subject} closed without an answer.`
+  if (by === "user") return `${subject} answered in the ${TUI_CONTROLLER}.`
+  if (by === "autopilot") return `${subject} answered by autopilot.`
+  return `${subject} answered from ${by.controller.label}.`
+}
+
+/** The reply to a question form: one label list per question, or the dismissal. */
+export function questionReply(answers: string[][] | null): NativeAnswer {
+  return { reply: answers === null ? QUESTION_DISMISSED_REPLY : JSON.stringify(answers) }
+}
+
+/** The reply to a masked field: its value for the vault, or the decline. */
+export function secretReply(value: string | null, everySession: boolean): NativeAnswer {
+  return {
+    reply: value === null ? QUESTION_DECLINED_REPLY : JSON.stringify({ [SECRET_REPLY_KEY]: everySession ? "all_sessions" : "session", value }),
+  }
+}
+
+export const controlResultSchema = z.looseObject({ kind: z.string(), detail: z.unknown().optional() })
+export type ControlResult = z.infer<typeof controlResultSchema>
+
+const goalAdmissionSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("started"), runId: count }),
+  z.object({ status: z.literal("pending") }),
+  z.object({ status: z.literal("refused"), reason: z.string(), detail: z.string().nullable() }),
+])
+export const goalSetSchema = goalAdmissionSchema
+export const goalClearedSchema = z.object({ cleared: z.string().nullable() })
+export const autopilotReceiptSchema = z.object({ engaged: z.boolean(), goal: goalAdmissionSchema.nullable() })
+export const restoreOutcomeSchema = z.object({ status: z.enum(["applied", "rewound", "preview", "unchanged", "refused"]) })
+export type GoalAdmission = z.infer<typeof goalAdmissionSchema>
+export type RestoreStatus = z.infer<typeof restoreOutcomeSchema>["status"]
+
+const GOAL_REFUSALS: Record<string, string> = {
+  planChoice: "a plan choice is waiting",
+  closed: "the queue is closed",
+  held: "prompts are held",
+  busy: "the session is busy",
+}
+
+/** What a goal admission says, in one line. */
+export function goalText(admission: GoalAdmission): string {
+  switch (admission.status) {
+    case "started":
+      return "Goal set. A run started on it."
+    case "pending":
+      return "Goal set. It runs once the current turn ends."
+    case "refused":
+      return `Goal refused: ${admission.detail ?? GOAL_REFUSALS[admission.reason] ?? admission.reason}.`
+  }
+}
+
+const RESTORE_TEXT: Record<RestoreStatus, string> = {
+  applied: "Reverted.",
+  rewound: "Reverted the conversation.",
+  preview: "The TUI shows a preview of the revert. Nothing changed yet.",
+  unchanged: "Nothing to revert.",
+  refused: "The session refused the revert.",
+}
+
+export function restoreText(status: RestoreStatus): string {
+  return RESTORE_TEXT[status]
+}
+
+const workflowRunSchema = z.looseObject({
+  run_id: z.string(),
+  display_name: z.string(),
+  status: z.string(),
+  revision: count,
+  outbox_pending: z.boolean().default(false),
+  pause_message: z.string().optional(),
+  error: z.string().optional(),
+})
+const workflowEntrySchema = z.looseObject({ name: z.string(), description: z.string(), trusted: z.boolean() })
+export type WorkflowRun = z.infer<typeof workflowRunSchema>
+export type WorkflowEntry = z.infer<typeof workflowEntrySchema>
+
+/** The runs a workflow answer lists or names: `runs`, `run`, or `started`. */
+export function workflowRuns(result: ControlResult): WorkflowRun[] {
+  if (result.kind === "runs") return z.array(workflowRunSchema).catch([]).parse(result.detail)
+  if (result.kind === "run" || result.kind === "started") {
+    const parsed = workflowRunSchema.safeParse(result.detail)
+    return parsed.success ? [parsed.data] : []
+  }
+  return []
+}
+
+export function workflowCatalog(result: ControlResult): WorkflowEntry[] {
+  if (result.kind !== "catalog") return []
+  const parsed = z.looseObject({ entries: z.array(workflowEntrySchema) }).safeParse(result.detail)
+  return parsed.success ? parsed.data.entries : []
+}
+
+const automationSchema = z.looseObject({
+  name: z.string(),
+  description: z.string(),
+  armed: z.unknown().nullable(),
+  status: z.unknown(),
+})
+export type AutomationEntry = z.infer<typeof automationSchema>
+
+export function automationList(result: ControlResult): AutomationEntry[] {
+  if (result.kind === "automations") return z.array(automationSchema).catch([]).parse(result.detail)
+  if (result.kind === "automation") {
+    const parsed = automationSchema.safeParse(result.detail)
+    return parsed.success ? [parsed.data] : []
+  }
+  return []
+}
+
+/** A workflow run's state that needs acknowledging: it settled and its
+ * launcher has not been told. */
+export function awaitsAck(run: WorkflowRun): boolean {
+  return run.outbox_pending && ["completed", "cancelled", "failed"].includes(run.status)
+}
+
+/** What the session's runtime reported last, from `_caudra/event`. */
+export interface RuntimeState {
+  workflows: Record<string, WorkflowRun>
+  goal: string | null
+  autopilot: boolean | null
+  retry: { attempt: number; delayMs: number; message: string } | null
+  settings: { model: string; thinking: string | null } | null
+}
+
+export const NO_RUNTIME: RuntimeState = { workflows: {}, goal: null, autopilot: null, retry: null, settings: null }
+
+const runtimeEventSchema = z.discriminatedUnion("type", [
+  workflowRunSchema.extend({ type: z.literal("workflow"), kind: z.literal("snapshot") }),
+  z.looseObject({ type: z.literal("autopilot"), event: z.string() }),
+  z.looseObject({ type: z.literal("retry"), attempt: count, message: z.string(), delay_ms: count }),
+  z.looseObject({ type: z.literal("settings_changed"), model: z.string(), thinking: z.string().optional() }),
+  z.looseObject({ type: z.literal("goal_evaluating") }),
+  z.looseObject({ type: z.literal("goal_finished") }),
+  z.looseObject({ type: z.literal("goal_waiting"), delay_ms: count }),
+  z.looseObject({ type: z.literal("goal_stalled") }),
+  z.looseObject({ type: z.literal("goal_cleared_after_error"), message: z.string() }),
+])
+
+const GOAL_STATES: Record<string, string> = {
+  goal_evaluating: "Checking the goal",
+  goal_finished: "Goal finished",
+  goal_waiting: "Waiting before checking the goal again",
+  goal_stalled: "Goal stalled",
+  goal_cleared_after_error: "Goal cleared after an error",
+}
+const AUTOPILOT_OFF = new Set(["ended"])
+
+/** `state` with one `_caudra/event` runtime event applied, or `state`
+ * itself for an event the controls do not show. */
+export function applyRuntimeEvent(state: RuntimeState, event: unknown): RuntimeState {
+  const parsed = runtimeEventSchema.safeParse(event)
+  if (!parsed.success) return state
+  const value = parsed.data
+  switch (value.type) {
+    case "workflow":
+      return { ...state, workflows: { ...state.workflows, [value.run_id]: value } }
+    case "autopilot":
+      return { ...state, autopilot: !AUTOPILOT_OFF.has(value.event) }
+    case "retry":
+      return { ...state, retry: { attempt: value.attempt, delayMs: value.delay_ms, message: value.message } }
+    case "settings_changed":
+      return { ...state, settings: { model: value.model, thinking: value.thinking ?? null } }
+    default:
+      return { ...state, goal: GOAL_STATES[value.type] ?? state.goal }
+  }
+}

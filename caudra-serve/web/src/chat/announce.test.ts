@@ -1,0 +1,41 @@
+import { expect, test } from "bun:test"
+
+import { NEEDS_ANSWER, TURN_FINISHED, turnAnnouncement } from "@/chat/announce"
+import { emptySession } from "@/chat/reducer"
+import type { ChatSession } from "@/chat/types"
+
+const REPLY = "The fixture says hello."
+const RUNNING = { promptId: "prompt-1" }
+const ASK = {} as ChatSession["asks"][number]
+const idle = emptySession("session-1", "/project")
+const replied: ChatSession = {
+  ...idle,
+  items: [
+    { type: "message", key: "user-1", role: "user", text: "Read the fixture." },
+    { type: "message", key: "agent-1", role: "agent", text: REPLY },
+    { type: "message", key: "thought-1", role: "thought", text: "Thinking after the reply." }
+  ]
+}
+
+test.each<[string, ChatSession, boolean, number, string | null]>([
+  ["streaming says nothing", { ...replied, turn: RUNNING }, true, 0, null],
+  ["a turn that ends reads the reply", replied, true, 0, `${TURN_FINISHED} ${REPLY}`],
+  ["a turn that ends without a reply says it finished", idle, true, 0, TURN_FINISHED],
+  ["an idle session that changes says nothing", replied, false, 0, null],
+  [
+    "a new question asks for an answer",
+    { ...idle, turn: RUNNING, asks: [ASK] },
+    true,
+    0,
+    NEEDS_ANSWER
+  ],
+  [
+    "a question already announced says nothing",
+    { ...idle, turn: RUNNING, asks: [ASK] },
+    true,
+    1,
+    null
+  ]
+])("%s", (_, session, wasRunning, hadAsks, said) => {
+  expect(turnAnnouncement(session, wasRunning, hadAsks)).toBe(said)
+})

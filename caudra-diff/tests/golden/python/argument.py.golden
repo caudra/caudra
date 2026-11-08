@@ -1,0 +1,10 @@
+=== before
+def describe(numbers):
+    total = [-sum-](numbers)
+    largest = max(numbers, default=0)
+    return f"{total} (max {largest})"
+=== after
+def describe(numbers):
+    total = {+len+}(numbers)
+    largest = max(numbers, default=0)
+    return f"{total} (max {largest})"

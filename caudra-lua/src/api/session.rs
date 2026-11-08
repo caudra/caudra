@@ -9,6 +9,7 @@ use mlua::{Lua, Result as LuaResult, Table, Value};
 
 use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::pair::{Pair, err_pair};
+use crate::runtime::working_dir;
 
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
 const SESSION_REQUIRED_ERR: &str = "session is required";
@@ -25,7 +26,7 @@ async fn roundtrip(
     .await
 }
 
-/// Lists sessions stored for the current project. Answered from a
+/// Lists sessions stored for the project in `caudra.uv.cwd()`. Answered from a
 /// background scan, so a slow disk never blocks the UI.
 ///
 /// @return (table|nil, string|nil) Array of `{id, title, updated_at}`, or nil and an error.
@@ -33,7 +34,8 @@ async fn roundtrip(
 /// local stored, err = caudra.session.list()
 #[lua_fn]
 async fn list(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult<Pair<Value>> {
-    roundtrip(lua, tx, SessionRequest::List).await
+    let cwd = working_dir(&lua)?;
+    roundtrip(lua, tx, SessionRequest::List { cwd }).await
 }
 
 /// Lists the sessions currently running in this UI. Status is "working",
@@ -89,7 +91,7 @@ async fn delete(
     roundtrip(lua, tx, SessionRequest::Delete { id }).await
 }
 
-/// Starts a new session in the current project.
+/// Starts a new session in `caudra.uv.cwd()`.
 ///
 /// @param opts table? Optional fields: prompt (string) first user message
 ///   to submit right away; focus (boolean) switch the UI to the new session.
@@ -106,7 +108,8 @@ async fn new(
         Some(opts) => (opts.get("prompt")?, opts.get("focus").unwrap_or(false)),
         None => (None, false),
     };
-    roundtrip(lua, tx, SessionRequest::New { prompt, focus }).await
+    let cwd = working_dir(&lua)?;
+    roundtrip(lua, tx, SessionRequest::New { prompt, focus, cwd }).await
 }
 
 /// Sends {text} as a regular user prompt to a live session. The text is

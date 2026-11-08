@@ -276,7 +276,7 @@ mod tests {
     const NOT_CACHED: &str = "a window already worked out must be answered from the band";
     const WRONG_BAND: &str = "the band does not cover what the walk was asked for";
     const NOT_BOUNDED: &str = "a jump must not walk further than the lookback allows";
-    const RHAI_PATH: &str = "automation.rhai";
+    const RHAI_PATH: &str = "checkout.rhai";
     const RHAI_LINE: &str = "let value = \"é\";";
 
     fn source(count: usize) -> Vec<String> {

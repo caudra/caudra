@@ -1,0 +1,21 @@
+{
+  "prompt": [
+    {
+      "type": "text",
+      "text": "rename foo to bar"
+    },
+    {
+      "type": "image",
+      "data": "aGVsbG8=",
+      "mimeType": "image/png"
+    },
+    {
+      "type": "resource",
+      "resource": {
+        "blob": "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvUGFnZSA+PgplbmRvYmoK",
+        "mimeType": "application/pdf",
+        "uri": "attachment:0c1d/Q3%20report.pdf"
+      }
+    }
+  ]
+}

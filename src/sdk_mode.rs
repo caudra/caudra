@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::autopilot::{
@@ -24,6 +25,7 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::decisions::DecisionNote;
 use caudra_agent::headless::{
     self, AutomationParams, AutopilotParams, InteractiveHandle, InteractiveParams, InteractiveRun,
+    TabRuntime,
 };
 use caudra_agent::mcp;
 use caudra_agent::permissions::{
@@ -31,7 +33,13 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
-use caudra_agent::session_fork::{ForkTarget, fork_stored_session};
+use caudra_agent::session::NativeSubscription;
+use caudra_agent::session::changes::ChangeStores;
+use caudra_agent::session::choice::PlanPlace;
+use caudra_agent::session::control::WorkflowControl;
+use caudra_agent::session::session_queue::SessionQueue;
+use caudra_agent::session_fork::{ForkStart, ForkTarget, fork_stored_session};
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{
     AutopilotEvent, BACKGROUND_EVENT_RUN_ID, TaskProvenance, WorkflowProvenance,
@@ -78,7 +86,6 @@ use caudra_workspace::WorkspaceSession;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
-use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -88,6 +95,7 @@ use crate::cli::Cli;
 
 pub(crate) const AUTO_PERMISSION_MODE: &str = "auto";
 const WORKFLOW_SYSTEM_SUBTYPE: &str = "workflow";
+const MODEL_VALUE_EXPECTED: &str = "model must be a model id or null";
 const TASK_CONTROLS: &[&str] = &["task_list", "task_status", "task_cancel", "task_promote"];
 const STALE_TASK_INVOCATION: &str = "Task invocation is no longer current";
 /// The `type` of an image source that names a file in Caudra's media store.
@@ -305,10 +313,10 @@ impl PermissionMode {
         }
     }
 
-    fn agent_mode(self, cwd: &Path) -> AgentMode {
+    fn stored_mode(self) -> StoredMode {
         match self {
-            Self::Plan => AgentMode::Plan(cwd.join("plan.md")),
-            _ => AgentMode::Build,
+            Self::Plan => StoredMode::Plan,
+            _ => StoredMode::Build,
         }
     }
 }
@@ -1481,16 +1489,6 @@ impl SdkWriter {
         }
     }
 
-    /// Emits the automation events as they arrive, and returns only when one
-    /// cannot go out: once their channel closes, the agent events alone end
-    /// the pump.
-    async fn emit_automations<T>(&self, automation_rx: &Receiver<AutomationEvent>) -> Result<T> {
-        while let Ok(event) = automation_rx.recv_async().await {
-            self.emit_automation(event)?;
-        }
-        future::pending().await
-    }
-
     fn emit_direct_command_result(
         &self,
         output: caudra_agent::headless::RemoteCommandOutput,
@@ -1521,6 +1519,7 @@ pub struct SdkParams {
     pub decisions_config: DecisionsConfig,
     pub seed_permission_mode: Option<StoredPermissionMode>,
     pub snapshots: SnapshotsConfig,
+    pub change_stores: ChangeStores,
     pub timeouts: Timeouts,
     pub prompt_slots: ResolvedSlots,
     pub prompt_profiles: Arc<PromptProfileCatalog>,
@@ -1541,46 +1540,20 @@ pub struct SdkParams {
 struct Shared {
     model: Model,
     permission_mode: PermissionMode,
+    /// What the session's prompts run in, as the session selected it.
+    mode: AgentMode,
     pending: HashMap<String, String>,
     task_permissions: HashMap<String, (BackgroundTasks, Envelope)>,
     resolved_permission_requests: HashSet<String>,
-    workspace_session: Option<WorkspaceSession>,
-    local_documents: Option<Arc<LocalDocumentStore>>,
-    session_id: SessionRef,
-    remote_plan: Option<PlanRef>,
 }
 
 impl Shared {
-    fn agent_mode(&mut self, cwd: &Path) -> AgentMode {
-        self.agent_mode_for(self.permission_mode, cwd)
-    }
-
     /// Plan mode gives way to default, as implementing a plan leaves it.
     fn leave_plan(&mut self) {
         if self.permission_mode == PermissionMode::Plan {
             self.permission_mode = PermissionMode::Default;
+            self.mode = AgentMode::Build;
         }
-    }
-
-    fn agent_mode_for(&mut self, permission_mode: PermissionMode, cwd: &Path) -> AgentMode {
-        if permission_mode != PermissionMode::Plan || self.workspace_session.is_none() {
-            return permission_mode.agent_mode(cwd);
-        }
-        if self.remote_plan.is_none()
-            && let (Some(workspace), Some(store)) = (&self.workspace_session, &self.local_documents)
-        {
-            self.remote_plan = store
-                .create_plan(
-                    workspace.binding().project().key(),
-                    self.session_id.as_str(),
-                )
-                .map_err(|error| warn!(%error, "remote plan could not be created"))
-                .ok();
-        }
-        self.remote_plan
-            .clone()
-            .map(AgentMode::RemotePlan)
-            .unwrap_or(AgentMode::ReadOnly)
     }
 }
 
@@ -1596,7 +1569,7 @@ struct PromptContext<'a> {
 
 impl PromptContext<'_> {
     fn input(&self, prompt: String, images: Vec<ImageSource>) -> AgentInput {
-        let mode = self.shared.lock().unwrap().agent_mode(self.cwd);
+        let mode = self.shared.lock().unwrap().mode.clone();
         let mentions = if self.remote {
             caudra_agent::mentions::scan_remote(&prompt)
                 .into_iter()
@@ -1617,6 +1590,7 @@ impl PromptContext<'_> {
             mode,
             plan: None,
             images,
+            documents: Vec::new(),
             mentions,
             commits,
             preamble: Vec::new(),
@@ -1624,6 +1598,7 @@ impl PromptContext<'_> {
             fast: self.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 }
@@ -1637,6 +1612,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         decisions_config,
         seed_permission_mode,
         snapshots,
+        change_stores,
         timeouts,
         prompt_slots,
         prompt_profiles,
@@ -1782,38 +1758,39 @@ pub fn run(params: SdkParams) -> Result<()> {
         pending: HashMap::new(),
         task_permissions: HashMap::new(),
         resolved_permission_requests: HashSet::new(),
-        workspace_session: workspace_session.clone(),
-        local_documents: local_documents.clone(),
-        session_id: session_id.clone(),
-        remote_plan: restored_plan,
+        mode: AgentMode::Build,
     }));
     // Workflow agents start under whatever mode the client last set, which
     // may be long after the prompt that launched their run.
     let workflow_mode = Arc::new({
         let shared = Arc::clone(&shared);
-        let cwd = cwd.clone();
-        move || shared.lock().unwrap().agent_mode(&cwd)
+        move || shared.lock().unwrap().mode.clone()
     });
-    let handle = smol::block_on(headless::spawn_persistent_interactive(InteractiveParams {
+    let plan_documents = local_documents.clone();
+    let mut handle = smol::block_on(headless::spawn_persistent_interactive(InteractiveParams {
         model,
         config: config.clone(),
         permissions_config,
         decisions_config,
         snapshots,
+        change_stores,
         timeouts,
         prompt_slots: Arc::new(prompt_slots),
         thinking: thinking.clone(),
+        fast,
         system_prompt_profile,
         system_prompt_profile_name,
         prompt_profiles,
         excluded_tools: vec![QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME],
         registry: Arc::clone(ToolRegistry::global_arc()),
         mcp_handle,
+        mcp_start: None,
         initial_wd: cwd.clone(),
         session_id,
         session_lease,
         expected_write_version,
         initial_history,
+        prepared_session: None,
         seed_permission_mode,
         structured_permission_rules,
         session_permission_mode,
@@ -1835,6 +1812,8 @@ pub fn run(params: SdkParams) -> Result<()> {
                 clock: Arc::new(SystemClock::new()),
                 http: automation_http_client(),
                 user_config_dir: None,
+                frontend: Frontend::Sdk,
+                armings: Vec::new(),
             }),
         autopilot: Some(AutopilotParams {
             limits: autopilot,
@@ -1853,14 +1832,41 @@ pub fn run(params: SdkParams) -> Result<()> {
             .then(|| std::env::current_dir().ok())
             .flatten(),
         local_documents,
+        peer_host: remote_environment
+            .is_none()
+            .then(|| headless::messaging_host(config.features, &config.messaging))
+            .flatten(),
+        tab: TabRuntime {
+            task_host: true,
+            ..TabRuntime::default()
+        },
     }))
     .map_err(|error| eyre!(error))?;
-    if let Some(workspace) = handle.remote_workspace_session() {
-        shared.lock().unwrap().workspace_session = Some(workspace);
-    }
     let permission_mode =
         effective_permission_mode(requested_permission_mode, handle.permissions.mode());
-    shared.lock().unwrap().permission_mode = permission_mode;
+    let mode = if permission_mode == PermissionMode::Plan {
+        let workspace = handle.remote_workspace_session();
+        let plan = match restored_plan {
+            Some(reference) => Some(PlanTarget::Remote(reference)),
+            None if workspace.is_none() => restored_legacy_plan.map(PlanTarget::Local),
+            None => None,
+        };
+        PlanPlace {
+            cwd: &cwd,
+            state_dir: &handle.state_dir,
+            remote: workspace.as_ref().zip(plan_documents.as_deref()),
+            session_id: handle.session_id.as_str(),
+        }
+        .mode(StoredMode::Plan, plan.as_ref())
+        .map_err(|error| eyre!(error))?
+    } else {
+        AgentMode::Build
+    };
+    {
+        let mut shared = shared.lock().unwrap();
+        shared.permission_mode = permission_mode;
+        shared.mode = mode;
+    }
 
     let (out_tx, out_rx) = flume::unbounded::<String>();
     let writer_thread = std::thread::spawn(move || {
@@ -1897,8 +1903,8 @@ pub fn run(params: SdkParams) -> Result<()> {
                 "slash_commands": [],
                 "output_style": "default",
             }),
-            handle.workflow.is_some(),
-            handle.automations.is_some(),
+            handle.workflow().is_some(),
+            handle.automations.current().is_some(),
             handle.autopilot.as_ref(),
             &config,
             handle.background.is_some(),
@@ -1921,7 +1927,10 @@ pub fn run(params: SdkParams) -> Result<()> {
         auxiliary_usage: TokenUsage::default(),
         request_counter: 0,
     }
-    .spawn(handle.event_rx.clone(), handle.automation_events.clone());
+    .spawn(mem::replace(
+        &mut handle.event_rx,
+        NativeSubscription::closed(),
+    ));
 
     let prompts = PromptContext {
         shared: &shared,
@@ -1981,8 +1990,6 @@ pub fn run(params: SdkParams) -> Result<()> {
                     {
                         match smol::block_on(handle.change_remote_directory(path)) {
                             Ok(cwd) => {
-                                shared.lock().unwrap().workspace_session =
-                                    handle.remote_workspace_session();
                                 writer.emit_system("cwd", serde_json::json!({ "cwd": cwd }))?
                             }
                             Err(error) => writer
@@ -2012,7 +2019,7 @@ pub fn run(params: SdkParams) -> Result<()> {
                         writer.emit_direct_command_result(output, started.elapsed().as_millis())?;
                         continue;
                     }
-                    if handle.input_tx.send(prompts.input(prompt, images)).is_err() {
+                    if handle.queue.prompt(prompts.input(prompt, images)).is_err() {
                         break;
                     }
                 }
@@ -2022,14 +2029,7 @@ pub fn run(params: SdkParams) -> Result<()> {
                     else {
                         continue;
                     };
-                    handle_control_request(
-                        &cr,
-                        &writer,
-                        &handle,
-                        &prompts,
-                        &startup_model,
-                        &model_policy,
-                    )?;
+                    handle_control_request(&cr, &writer, &handle, &prompts, &startup_model)?;
                 }
                 "control_response" => {
                     let Some(cr) =
@@ -2060,12 +2060,12 @@ pub fn run(params: SdkParams) -> Result<()> {
         Ok(())
     })();
     let InteractiveHandle {
-        input_tx,
+        open,
         cancel_tx,
         task,
         ..
     } = handle;
-    drop(input_tx);
+    drop(open);
     let _ = cancel_tx.try_send(());
     smol::block_on(async {
         task.await;
@@ -2180,6 +2180,7 @@ fn resolve_session(
                     cwd,
                     workspace_binding,
                     permission_mode: None,
+                    start: ForkStart::default(),
                 },
             )?;
             return Ok(ResolvedSession {
@@ -2408,7 +2409,6 @@ fn handle_control_request(
     handle: &InteractiveHandle,
     prompts: &PromptContext,
     startup_model: &Model,
-    model_policy: &ModelPolicy,
 ) -> Result<()> {
     let ok = Some(Value::Object(Default::default()));
     match cr.request.subtype.as_str() {
@@ -2437,14 +2437,14 @@ fn handle_control_request(
                 Some(mode) => {
                     let execution_mode =
                         mode.preserve_plan(prompts.shared.lock().unwrap().permission_mode);
-                    let agent_mode = prompts
-                        .shared
-                        .lock()
-                        .unwrap()
-                        .agent_mode_for(execution_mode, &handle.permissions.project_cwd());
-                    match smol::block_on(handle.set_mode(agent_mode, mode.storage_mode())) {
-                        Ok(()) => {
-                            prompts.shared.lock().unwrap().permission_mode = execution_mode;
+                    let selecting =
+                        handle.select_mode(execution_mode.stored_mode(), Some(mode.storage_mode()));
+                    match smol::block_on(selecting) {
+                        Ok(agent_mode) => {
+                            let mut shared = prompts.shared.lock().unwrap();
+                            shared.permission_mode = execution_mode;
+                            shared.mode = agent_mode;
+                            drop(shared);
                             writer.emit_control_response(&cr.request_id, ok, None)
                         }
                         Err(error) => {
@@ -2462,33 +2462,27 @@ fn handle_control_request(
                 ),
             }
         }
-        "set_model" => {
-            match resolve_set_model(cr.request.extra.get("model"), startup_model, model_policy) {
-                Some(model) => match smol::block_on(handle.set_model(model)) {
-                    Ok(model) => {
-                        prompts.shared.lock().unwrap().model = model;
-                        writer.emit_control_response(&cr.request_id, ok, None)
-                    }
-                    Err(error) => writer.emit_control_response(
-                        &cr.request_id,
-                        None,
-                        Some(error.user_message()),
-                    ),
-                },
-                None => writer.emit_control_response(
-                    &cr.request_id,
-                    None,
-                    Some("invalid or disallowed model".into()),
-                ),
-            }
-        }
+        "set_model" => match requested_model_spec(cr.request.extra.get("model"), startup_model) {
+            Some(spec) => match smol::block_on(handle.select_model(&spec)) {
+                Ok(selected) => {
+                    prompts.shared.lock().unwrap().model = selected.model;
+                    writer.emit_control_response(&cr.request_id, ok, None)
+                }
+                Err(error) => writer.emit_control_response(&cr.request_id, None, Some(error)),
+            },
+            None => writer.emit_control_response(
+                &cr.request_id,
+                None,
+                Some(MODEL_VALUE_EXPECTED.into()),
+            ),
+        },
         GOAL_SET => {
             let answer = goal_set(
                 &cr.request.extra,
                 &handle.goal,
                 handle.autopilot.as_ref(),
                 prompts,
-                &handle.input_tx,
+                &handle.queue,
             );
             handle.write_goal_log();
             writer.emit_answer(&cr.request_id, answer)
@@ -2517,7 +2511,7 @@ fn handle_control_request(
                     writer,
                     &cr.request_id,
                     request,
-                    handle.automations.as_ref(),
+                    handle.automations.current().as_ref(),
                 );
             }
             match workflow_request(other, &cr.request.extra) {
@@ -2606,7 +2600,7 @@ fn goal_set(
     goal: &GoalHandle,
     autopilot: Option<&AutopilotHandle>,
     prompts: &PromptContext,
-    input_tx: &Sender<AgentInput>,
+    queue: &SessionQueue,
 ) -> Result<Value, String> {
     let request =
         GoalSetRequest::deserialize(extra).map_err(|error| format!("{GOAL_SET}: {error}"))?;
@@ -2620,7 +2614,7 @@ fn goal_set(
         goal.set_continuation_limit(limit);
     }
     if request.kickoff.unwrap_or(true) {
-        send_goal_kickoff(&active.condition, prompts, input_tx)?;
+        send_goal_kickoff(&active.condition, prompts, queue)?;
     }
     goal_status(goal)
 }
@@ -2629,13 +2623,16 @@ fn goal_set(
 fn send_goal_kickoff(
     condition: &str,
     prompts: &PromptContext,
-    input_tx: &Sender<AgentInput>,
+    queue: &SessionQueue,
 ) -> Result<(), String> {
     let mut input = prompts.input(condition.to_owned(), Vec::new());
     input
         .preamble
         .push(Message::synthetic(goal_kickoff_message(condition)));
-    input_tx.send(input).map_err(|_| SESSION_CLOSED.to_owned())
+    queue
+        .prompt(input)
+        .map(drop)
+        .map_err(|_| SESSION_CLOSED.to_owned())
 }
 
 /// The session's autopilot, refused for a session started without one.
@@ -2668,7 +2665,7 @@ fn autopilot_start(
         .map_err(|error| error.to_string())?;
     handle.engage_autopilot(true);
     if request.kickoff.unwrap_or(true) {
-        send_goal_kickoff(&active.condition, prompts, &handle.input_tx)?;
+        send_goal_kickoff(&active.condition, prompts, &handle.queue)?;
     }
     autopilot_status(autopilot)
 }
@@ -2717,13 +2714,18 @@ fn answer_autopilot_log(
     };
     let state_dir = handle.state_dir.clone();
     let session_id = handle.session_id.id();
+    let written = handle.written();
     forward_control(
         writer,
         request_id,
-        smol::unblock(move || {
-            autopilot_log(&state_dir, session_id, &request)
-                .map_err(|error| format!("{AUTOPILOT_LOG}: {error}"))
-        }),
+        async move {
+            written.await;
+            smol::unblock(move || {
+                autopilot_log(&state_dir, session_id, &request)
+                    .map_err(|error| format!("{AUTOPILOT_LOG}: {error}"))
+            })
+            .await
+        },
         control_reply,
     );
     Ok(())
@@ -2816,13 +2818,18 @@ fn answer_goal_log(
     };
     let state_dir = handle.state_dir.clone();
     let session_id = handle.session_id.id();
+    let written = handle.written();
     forward_control(
         writer,
         request_id,
-        smol::unblock(move || {
-            goal_log(&state_dir, session_id, &request)
-                .map_err(|error| format!("{GOAL_LOG}: {error}"))
-        }),
+        async move {
+            written.await;
+            smol::unblock(move || {
+                goal_log(&state_dir, session_id, &request)
+                    .map_err(|error| format!("{GOAL_LOG}: {error}"))
+            })
+            .await
+        },
         control_reply,
     );
     Ok(())
@@ -3151,27 +3158,12 @@ fn workflow_control_response(
     }
 }
 
-fn resolve_set_model(
-    model_val: Option<&Value>,
-    startup_model: &Model,
-    model_policy: &ModelPolicy,
-) -> Option<Model> {
+/// The spec a `set_model` request names: the startup model for `null`, and a
+/// bare Claude id under its provider.
+fn requested_model_spec(model_val: Option<&Value>, startup_model: &Model) -> Option<String> {
     match model_val? {
-        Value::Null => Some(startup_model.clone()),
-        Value::String(model_str) => {
-            let spec = resolve_model_spec(model_str);
-            if !model_policy.allows(&spec) {
-                warn!(model = %spec, "ignoring model disallowed by policy");
-                return None;
-            }
-            match Model::from_spec(&spec) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    warn!(model = %model_str, error = %e, "ignoring invalid model");
-                    None
-                }
-            }
-        }
+        Value::Null => Some(startup_model.spec()),
+        Value::String(model_str) => Some(resolve_model_spec(model_str)),
         _ => None,
     }
 }
@@ -3345,31 +3337,15 @@ struct EventPump {
 }
 
 impl EventPump {
-    /// Agent events and automation events go out from this one task, in the
-    /// order they arrive. The agent events end it once the session ends,
-    /// after what the automations sent before then; the automation events
-    /// closing first, as they start out without a runtime, only stops their
-    /// reading.
-    fn spawn(
-        mut self,
-        event_rx: Receiver<Envelope>,
-        automation_rx: Receiver<AutomationEvent>,
-    ) -> smol::Task<()> {
+    /// The session's events go out from this one task, in the order they were published,
+    /// until the session ends.
+    fn spawn(mut self, event_rx: NativeSubscription) -> smol::Task<()> {
         smol::spawn(async move {
             let pumped: Result<()> = async {
-                loop {
-                    let next = future::or(
-                        async { Ok(event_rx.recv_async().await.ok()) },
-                        self.writer.emit_automations(&automation_rx),
-                    )
-                    .await?;
-                    let Some(envelope) = next else {
-                        return automation_rx
-                            .try_iter()
-                            .try_for_each(|event| self.writer.emit_automation(event));
-                    };
+                while let Ok(envelope) = event_rx.recv_async().await {
                     self.handle(envelope)?;
                 }
+                Ok(())
             }
             .await;
             if let Err(error) = pumped {
@@ -3462,6 +3438,9 @@ impl EventPump {
     }
 
     fn handle(&mut self, envelope: Envelope) -> Result<()> {
+        if let AgentEvent::Automation(event) = &envelope.event {
+            return self.writer.emit_automation((**event).clone());
+        }
         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
             && !self
                 .background
@@ -3551,20 +3530,29 @@ impl EventPump {
             | AgentEvent::BatchProgress(_)
             | AgentEvent::CodeProgress(_)
             | AgentEvent::Question(_)
-            | AgentEvent::QuestionClosed
+            | AgentEvent::QuestionClosed { .. }
+            | AgentEvent::QuestionResolved { .. }
             | AgentEvent::MessageStarted { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
+            | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::QueueItemConsumed { .. }
             | AgentEvent::QueueBatchConsumed { .. }
+            | AgentEvent::QueueItemRemoved { .. }
+            | AgentEvent::QueueCompactStarted { .. }
+            | AgentEvent::QueueCompactFinished { .. }
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::QueueDrained
             | AgentEvent::Compacting
-            | AgentEvent::CompactionDone
+            | AgentEvent::CompactionDone { .. }
             | AgentEvent::MemoryChanged
             | AgentEvent::SessionTitle { .. }
-            | AgentEvent::AuthRequired
+            | AgentEvent::AuthRequired { .. }
             | AgentEvent::SettingsChanged { .. }
+            | AgentEvent::SessionState(_)
+            | AgentEvent::Automation(_)
             | AgentEvent::AuthRestored
+            | AgentEvent::Aside(_)
+            | AgentEvent::AsideStep(_)
             | AgentEvent::SubagentProgress { .. }
             | AgentEvent::SubagentFinished { .. }
             | AgentEvent::SubagentHistory { .. }
@@ -3912,7 +3900,7 @@ fn map_tool_names_in_content(content: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caudra_agent::automation::catalog::{Frontend, UNAVAILABLE_IN_SDK};
+    use caudra_agent::automation::catalog::UNAVAILABLE_IN_SDK;
     use caudra_agent::automation::frontend::set_claimed_goal;
     use caudra_agent::automation::manager::{AutomationRuntime, PAUSED_BY_SDK, RuntimeDeps};
     use caudra_agent::automation::testing::{AutomationFixture, FakeWorkflows};
@@ -3920,15 +3908,19 @@ mod tests {
     use caudra_agent::autopilot::ActionName;
     use caudra_agent::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use caudra_agent::permissions::PermissionRequest;
+    use caudra_agent::session::SessionEvents;
+    use caudra_agent::session::control::QueueItem;
+    use caudra_agent::session::queue::{QueueReceiver, queue};
     use caudra_agent::tools::PermissionScopes;
-    use caudra_agent::types::{Answerer, WORKFLOW_EVENT_RUN_ID};
+    use caudra_agent::types::{Answerer, HOST_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID};
     use caudra_config::decisions::FeatureMode;
     use caudra_storage::autopilot::AutopilotBudget;
+    use std::iter;
     use std::time::Duration;
 
     use caudra_agent::{
-        DEFAULT_GOAL_CONTINUATION_LIMIT, GoalError, MAX_GOAL_CHARS, SubagentInfo, TaskCard,
-        ToolOutput,
+        AnswerBroker, DEFAULT_GOAL_CONTINUATION_LIMIT, GoalError, MAX_GOAL_CHARS, SubagentInfo,
+        TaskCard, ToolOutput,
     };
     use caudra_automation::event::{ArmedReason, Event, EventDetail};
     use caudra_automation::host::ActionKind;
@@ -4205,6 +4197,8 @@ mod tests {
             run_id: RUN,
             started: Instant::now(),
             automatic: false,
+            started_by: None,
+            closes_interruption: false,
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
             automation_events: Vec::new(),
@@ -4250,10 +4244,7 @@ mod tests {
             pending,
             task_permissions: HashMap::new(),
             resolved_permission_requests: HashSet::new(),
-            workspace_session: None,
-            local_documents: None,
-            session_id: SessionRef::generate(),
-            remote_plan: None,
+            mode: AgentMode::Build,
         }))
     }
 
@@ -4268,15 +4259,14 @@ mod tests {
         let request_id = request_id.to_owned();
         let scopes = PermissionScopes::single(scope.to_owned());
         let task = smol::spawn(async move {
-            let (_legacy_tx, legacy_rx) = flume::unbounded();
-            let legacy_rx = smol::lock::Mutex::new(legacy_rx);
+            let answers = AnswerBroker::default();
             manager
                 .enforce(
                     &caudra_config::ToolKey::native("shell"),
                     &scopes,
                     &input,
                     &event_tx,
-                    Some(&legacy_rx),
+                    Some(&answers),
                     &request_id,
                     &caudra_agent::CancelToken::none(),
                     None,
@@ -4395,6 +4385,8 @@ mod tests {
             run_id: RUN,
             started: Instant::now(),
             automatic,
+            started_by: None,
+            closes_interruption: false,
             task_event_ids: vec![EVENT.into()],
             workflow_events: vec![WorkflowEventOrigin {
                 run_id: WORKFLOW_RUN.into(),
@@ -4515,7 +4507,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -5615,34 +5606,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_set_model_null_returns_startup() {
+    fn set_model_null_names_the_startup_model() {
         let startup = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
-        let result = resolve_set_model(
-            Some(&Value::Null),
-            &startup,
-            &caudra_config::ModelPolicy::default(),
-        )
-        .unwrap();
-        assert_eq!(result.id, startup.id);
-    }
 
-    #[test]
-    fn resolve_set_model_rejects_disallowed_exact_spec() {
-        let startup = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
-        let raw: caudra_config::RawConfig = serde_json::from_value(serde_json::json!({
-            "provider": {"allowed_models": [startup.spec()]}
-        }))
-        .unwrap();
-        let policy = raw.into_config(false).unwrap().provider.model_policy;
+        let spec = requested_model_spec(Some(&Value::Null), &startup);
 
-        assert!(
-            resolve_set_model(
-                Some(&Value::String("openai/gpt-5".into())),
-                &startup,
-                &policy
-            )
-            .is_none()
-        );
+        assert_eq!(spec, Some(startup.spec()));
     }
 
     #[test]
@@ -5760,7 +5729,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -5797,7 +5765,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -5839,7 +5806,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -6235,6 +6201,23 @@ mod tests {
         assert_eq!(pump.cost, spend);
     }
 
+    fn kickoff_queue() -> (SessionQueue, QueueReceiver) {
+        let (sender, receiver) = queue();
+        (
+            SessionQueue::new(sender, Arc::default(), Arc::new(|| None)),
+            receiver,
+        )
+    }
+
+    fn queued_inputs(receiver: &QueueReceiver) -> Vec<AgentInput> {
+        iter::from_fn(|| receiver.claim_idle(0).pop())
+            .filter_map(|(_, item)| match item {
+                QueueItem::Message { input, .. } => Some(*input),
+                QueueItem::Compact { .. } => None,
+            })
+            .collect()
+    }
+
     fn goal_prompts(shared: &Mutex<Shared>) -> PromptContext<'_> {
         PromptContext {
             shared,
@@ -6254,16 +6237,16 @@ mod tests {
         let shared = shared_with_pending(HashMap::new());
         let goal = GoalHandle::default();
         goal.set(OTHER_GOAL_CONDITION).unwrap();
-        let (input_tx, input_rx) = flume::unbounded();
+        let (queue, receiver) = kickoff_queue();
 
-        let reply = goal_set(&request, &goal, None, &goal_prompts(&shared), &input_tx).unwrap();
+        let reply = goal_set(&request, &goal, None, &goal_prompts(&shared), &queue).unwrap();
 
         assert_eq!(goal.active_condition().as_deref(), Some(GOAL_CONDITION));
         assert_eq!(reply["status"], GOAL_ACTIVE);
         assert_eq!(reply["condition"], GOAL_CONDITION);
         assert_eq!(reply["evaluations"], 0);
         assert_eq!(reply["continuation_limit"], GOAL_LIMIT);
-        let queued: Vec<_> = input_rx.try_iter().collect();
+        let queued = queued_inputs(&receiver);
         assert_eq!(queued.len(), usize::from(kickoff));
         if let Some(input) = queued.first() {
             let kickoff = goal_kickoff_message(GOAL_CONDITION);
@@ -6286,14 +6269,14 @@ mod tests {
         let shared = shared_with_pending(HashMap::new());
         let goal = GoalHandle::default();
         goal.set(OTHER_GOAL_CONDITION).unwrap();
-        let (input_tx, input_rx) = flume::unbounded();
+        let (queue, receiver) = kickoff_queue();
 
         let refusal = goal_set(
             &serde_json::json!({"condition": condition}),
             &goal,
             None,
             &goal_prompts(&shared),
-            &input_tx,
+            &queue,
         )
         .unwrap_err();
 
@@ -6302,7 +6285,7 @@ mod tests {
             goal.active_condition().as_deref(),
             Some(OTHER_GOAL_CONDITION)
         );
-        assert!(input_rx.is_empty());
+        assert!(queued_inputs(&receiver).is_empty());
     }
 
     #[test]
@@ -6363,7 +6346,7 @@ mod tests {
     const TRIGGER_INDEX: u32 = 1;
     const FIRING_REPEATS: u64 = 2;
     const FIRING_ATTEMPTS: u64 = 1;
-    const FIRING_OPERATIONS: u64 = 4;
+    const FIRING_POLLS: u64 = 4;
     const FIRING_ACTIONS: u64 = 1;
     const FIRED_AT_MS: i64 = 1_790_000_000_000;
     const STATE_REVISION: u64 = 3;
@@ -6376,7 +6359,10 @@ mod tests {
     const AUTOMATION_PROMPT: &str = "check CI";
     const CONTROL_ID: &str = "req_automation";
     const INTERRUPT: &str = "interrupt";
-    const ARMED_TRIGGER: &str = r#"triggers: [#{ kind: "armed" }]"#;
+    const SET_PERMISSION_MODE: &str = "set_permission_mode";
+    const BYPASS_PERMISSIONS: &str = "bypassPermissions";
+    const RUNNING_RUN: u64 = 1;
+    const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
     const WIRE_IDS: [&str; 2] = ["session_id", "uuid"];
     const PUMP_ROUNDS: usize = 3;
     const UNATTENDED_TURNS: u32 = 2;
@@ -6543,9 +6529,9 @@ mod tests {
             state_dir.clone(),
             lease,
             permission_manager(),
-            flume::unbounded().0,
+            Arc::default(),
         );
-        session.automations = automations;
+        session.automations = automations.into();
         session
     }
 
@@ -6565,7 +6551,6 @@ mod tests {
             session,
             &goal_prompts(&shared),
             &model,
-            &ModelPolicy::default(),
         )
         .unwrap();
     }
@@ -6603,6 +6588,38 @@ mod tests {
             reply["response"]["response"],
             serde_json::json!({"automation_error": {"kind": "unavailable"}})
         );
+    }
+
+    /// A permission mode change answers at once and never cancels the running
+    /// turn, which finishes in its mode. Idle, the change applies before the answer.
+    #[test_case(true; "mid_run")]
+    #[test_case(false; "idle")]
+    fn set_permission_mode_never_cancels_the_running_turn(running: bool) {
+        let state = TempDir::new().unwrap();
+        let session = control_session(
+            &StateDir::from_path(state.path().to_path_buf()),
+            SessionRef::generate().id(),
+            None,
+        );
+        let run = running.then(|| session.cancels.arm(RUNNING_RUN));
+        let before = session.permissions.mode();
+        let (writer, out_rx) = sdk_writer();
+
+        send_control(
+            &writer,
+            &session,
+            SET_PERMISSION_MODE,
+            serde_json::json!({"mode": BYPASS_PERMISSIONS}),
+        );
+
+        assert_eq!(next_message(&out_rx)["response"]["subtype"], "success");
+        assert!(run.is_none_or(|run| !run.token().is_cancelled()));
+        let expected = if running {
+            before
+        } else {
+            StoredPermissionMode::Yolo
+        };
+        assert_eq!(session.permissions.mode(), expected);
     }
 
     #[test_case(true => (true, serde_json::json!([
@@ -6658,7 +6675,7 @@ mod tests {
                 }),
                 repeats: FIRING_REPEATS,
                 attempts: FIRING_ATTEMPTS,
-                operations: FIRING_OPERATIONS,
+                polls: FIRING_POLLS,
                 state_outcome: Some(StateOutcome::Conflict),
                 queued_at: FIRED_AT_MS,
                 deferred_until: Some(FIRED_AT_MS),
@@ -6729,7 +6746,7 @@ mod tests {
             },
             "repeats": FIRING_REPEATS,
             "attempts": FIRING_ATTEMPTS,
-            "operations": FIRING_OPERATIONS,
+            "polls": FIRING_POLLS,
             "state_outcome": "conflict",
             "queued_at": FIRED_AT_MS,
             "deferred_until": FIRED_AT_MS,
@@ -6836,6 +6853,8 @@ mod tests {
                 run_id: RUN,
                 started: Instant::now(),
                 automatic: true,
+                started_by: None,
+                closes_interruption: false,
                 task_event_ids: Vec::new(),
                 workflow_events: Vec::new(),
                 automation_events: vec![claim.clone()],
@@ -6849,7 +6868,6 @@ mod tests {
             model: None,
             thinking: None,
             fast: false,
-            answer_tx: None,
             steer_tx: None,
             control: None,
         };
@@ -6903,34 +6921,42 @@ mod tests {
         }
     }
 
-    fn notice(text: &str) -> AutomationEvent {
-        AutomationEvent::Notice {
+    fn notice(text: &str) -> Envelope {
+        automation_envelope(AutomationEvent::Notice {
             automation: AUTOMATION_NAME.into(),
             fire_id: Some(FIRE_ID.into()),
             text: text.into(),
+        })
+    }
+
+    /// `event` as the session publishes it to every subscriber.
+    fn automation_envelope(event: AutomationEvent) -> Envelope {
+        Envelope {
+            event: AgentEvent::Automation(Box::new(event)),
+            subagent: None,
+            run_id: HOST_EVENT_RUN_ID,
+            task: None,
+            workflow: None,
         }
     }
 
-    /// One task writes both streams, so each message goes out as it arrives. The automation
-    /// events closing, as they do without a runtime, never stops the agent events; the agent
-    /// events ending stops the pump while the automation events stay open.
+    /// One task writes the session's agent and automation events, so each message goes out as
+    /// it arrives, until the session's events end.
     #[test_case(true; "with_automations")]
     #[test_case(false; "without_automations")]
     fn the_pump_writes_both_streams_until_the_agent_events_end(automations: bool) {
         smol::block_on(async {
             let (pump, out_rx, _) =
                 permission_event_pump(permission_manager(), PermissionMode::Default);
-            let (event_tx, event_rx) = flume::unbounded();
-            let (automation_tx, automation_rx) = flume::unbounded();
-            let automation_tx = automations.then_some(automation_tx);
-            let pump = pump.spawn(event_rx, automation_rx);
+            let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
+            let pump = pump.spawn(event_rx);
 
             let mut subtypes = Vec::new();
             for _ in 0..PUMP_ROUNDS {
                 event_tx.send(goal_envelope()).unwrap();
                 subtypes.push(next_line(&out_rx).await["subtype"].clone());
-                if let Some(automation_tx) = &automation_tx {
-                    automation_tx.send(notice(NOTICE_TEXT)).unwrap();
+                if automations {
+                    event_tx.send(notice(NOTICE_TEXT)).unwrap();
                     subtypes.push(next_line(&out_rx).await["subtype"].clone());
                 }
             }
@@ -6943,7 +6969,6 @@ mod tests {
                 &[GOAL_SYSTEM_SUBTYPE]
             };
             assert_eq!(subtypes, round.repeat(PUMP_ROUNDS));
-            drop(automation_tx);
         });
     }
 
@@ -6952,21 +6977,19 @@ mod tests {
         smol::block_on(async {
             let (pump, out_rx, _) =
                 permission_event_pump(permission_manager(), PermissionMode::Default);
-            let (event_tx, event_rx) = flume::unbounded::<Envelope>();
-            let (automation_tx, automation_rx) = flume::unbounded();
+            let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
             for text in [NOTICE_TEXT, AUTOMATION_PROMPT] {
-                automation_tx.send(notice(text)).unwrap();
+                event_tx.send(notice(text)).unwrap();
             }
             drop(event_tx);
 
-            pump.spawn(event_rx, automation_rx).await;
+            pump.spawn(event_rx).await;
 
             let texts: Vec<Value> = out_rx
                 .try_iter()
                 .map(|line| serde_json::from_str::<Value>(&line).unwrap()["text"].clone())
                 .collect();
             assert_eq!(texts, [NOTICE_TEXT, AUTOMATION_PROMPT]);
-            drop(automation_tx);
         });
     }
 
@@ -7025,7 +7048,7 @@ mod tests {
             &fixture.user_scripts(),
             AUTOMATION_NAME,
             ARMED_TRIGGER,
-            &format!(r#"message("{AUTOMATION_PROMPT}"); notify("{NOTICE_TEXT}");"#),
+            &format!(r#"await message("{AUTOMATION_PROMPT}"); await notify("{NOTICE_TEXT}");"#),
         );
         let runtime = smol::block_on(sdk_runtime(&fixture));
         let automations = runtime.handle();
@@ -7037,8 +7060,19 @@ mod tests {
         let (pump, out_rx, _) =
             permission_event_pump(permission_manager(), PermissionMode::Default);
         let writer = pump.writer.clone();
-        let (event_tx, event_rx) = flume::unbounded();
-        let pump = pump.spawn(event_rx, automations.events());
+        let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
+        let pump = pump.spawn(event_rx);
+        let relay = smol::spawn({
+            let events = automations.events();
+            let session = event_tx.downgrade();
+            async move {
+                while let Ok(event) = events.recv_async().await
+                    && let Some(session) = session.upgrade()
+                {
+                    let _ = session.send(automation_envelope(event));
+                }
+            }
+        });
 
         send_control(&writer, &session, AUTOMATION_ARM, serde_json::json!({}));
         let refusal = next_message(&out_rx);
@@ -7067,6 +7101,7 @@ mod tests {
         send_control(&writer, &session, INTERRUPT, serde_json::json!({}));
         smol::block_on(automations.request(AutomationRequest::List)).unwrap();
         let pause = automations.state().session.controls.pause.clone();
+        smol::block_on(relay.cancel());
         drop(event_tx);
         smol::block_on(pump);
         smol::block_on(runtime.shutdown());
@@ -7169,7 +7204,7 @@ mod tests {
             &fixture.user_scripts(),
             AUTOMATION_NAME,
             ARMED_TRIGGER,
-            &format!(r#"notify("{NOTICE_TEXT}");"#),
+            &format!(r#"await notify("{NOTICE_TEXT}");"#),
         );
         let wired = WiredRuntime::spawn(&fixture, sdk_deps(&fixture));
         let events = wired.runtime.handle().events();
@@ -7202,7 +7237,7 @@ mod tests {
             &fixture.user_scripts(),
             AUTOMATION_NAME,
             &format!(r#"{ARMED_TRIGGER}, workflows: ["{WORKFLOW_NAME}"]"#),
-            &format!(r#"start_workflow("{WORKFLOW_NAME}", #{{}});"#),
+            &format!(r#"await start_workflow("{WORKFLOW_NAME}", {{}});"#),
         );
         let (workflows, starts, _settles) = FakeWorkflows::new();
         let wired = WiredRuntime::spawn(
@@ -7251,7 +7286,7 @@ mod tests {
             &fixture.user_scripts(),
             AUTOMATION_NAME,
             ARMED_TRIGGER,
-            &format!(r#"notify("{NOTICE_TEXT}");"#),
+            &format!(r#"await notify("{NOTICE_TEXT}");"#),
         );
         let counted = StoredAutomationControls {
             unattended: StoredUnattendedTurns {
@@ -7677,8 +7712,7 @@ mod tests {
     ) {
         let state = TempDir::new().unwrap();
         let mut session = autopilot_session(&state, Some(AutopilotHandle::default()));
-        let (input_tx, input_rx) = flume::unbounded();
-        session.input_tx = input_tx;
+        let receiver = session.take_queue();
         let (writer, out_rx) = sdk_writer();
 
         send_control(&writer, &session, AUTOPILOT_START, request);
@@ -7690,7 +7724,7 @@ mod tests {
         assert_eq!(status["engaged"], true);
         assert_eq!(status["owns_goal"], owns_goal);
         assert_eq!(session.goal.active_condition().as_deref(), goal);
-        assert_eq!(input_rx.try_iter().count(), kickoffs);
+        assert_eq!(queued_inputs(&receiver).len(), kickoffs);
     }
 
     #[test]
@@ -8086,7 +8120,7 @@ mod tests {
         let goal = GoalHandle::default();
         goal.set(OTHER_GOAL_CONDITION).unwrap();
         let autopilot = engaged_autopilot(true);
-        let (input_tx, _input_rx) = flume::unbounded();
+        let (queue, _receiver) = kickoff_queue();
 
         if replaced {
             goal_set(
@@ -8094,7 +8128,7 @@ mod tests {
                 &goal,
                 Some(&autopilot),
                 &goal_prompts(&shared),
-                &input_tx,
+                &queue,
             )
         } else {
             goal_clear(&goal, Some(&autopilot))

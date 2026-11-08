@@ -1,19 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::iter;
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_providers::{
-    HistoryItem, HistoryItemKind, HistoryProjectionError, active_history_items,
-    resolve_history_head,
+    DocumentSource, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, UserOrigin,
+    active_history_items, resolve_history_head,
 };
-use caudra_storage::id::SessionRef;
-use caudra_storage::sessions::{PermissionMode, SessionError, StoredSubagentTaskSpec};
+use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::local_documents::LocalDocumentStore;
+use caudra_storage::plans::{PlanFile, create_plan_file};
+use caudra_storage::sessions::{
+    PermissionMode, SessionError, SessionMeta, StoredImage, StoredMode, StoredPlanTarget,
+    StoredSubagentTaskSpec,
+};
 use caudra_storage::tool_outputs::ToolOutputId;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
+use caudra_workspace::{LocalDocumentRef, WorkspaceSession};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::session::control::{ForkDraft, ForkPlace};
+use crate::tools::native::plan::PlanTarget;
 use crate::{
     History, StoredSession, active_task_history_versions_with_outputs, recover_session_activity,
 };
@@ -21,6 +30,10 @@ use crate::{
 const TASK_METADATA_OPEN: &str = "<task_metadata>";
 const TASK_METADATA_CLOSE: &str = "</task_metadata>";
 const TASK_ID_PREFIX: &str = "task_id: ";
+const FORK_NUMBER_OPEN: &str = " (fork #";
+const FORK_NUMBER_CLOSE: &str = ")";
+pub const PLAN_STORE_UNAVAILABLE: &str = "The plan document store is unavailable";
+pub const PLAN_COPY_FAILED: &str = "Could not copy the plan to the new session";
 
 #[derive(Debug, Error)]
 pub enum SessionForkError {
@@ -35,11 +48,15 @@ pub enum SessionForkError {
     },
     #[error("resolve the history to fork: {0}")]
     History(Box<HistoryProjectionError>),
+    #[error("{0} is no prompt in the conversation to fork")]
+    UnknownPrompt(CaudraId),
     #[error("save fork session {target}: {source}")]
     Save {
         target: SessionRef,
         source: Box<SessionError>,
     },
+    #[error("number the fork: {0}")]
+    Number(Box<SessionError>),
 }
 
 impl From<HistoryProjectionError> for SessionForkError {
@@ -56,6 +73,250 @@ pub struct ForkTarget<'a> {
     /// Conversation approval rules never carry over; the mode does only when
     /// the caller passes one.
     pub permission_mode: Option<PermissionMode>,
+    pub start: ForkStart,
+}
+
+/// What a fork starts with that its source's record may not hold yet: what the
+/// running source selected, its own copy of the source's plan, and the prompt
+/// it hands back to edit.
+#[derive(Default)]
+pub struct ForkStart {
+    pub mode: Option<StoredMode>,
+    /// Kept from the source's record when `None`.
+    pub system_prompt_profile: Option<String>,
+    pub plan: Option<ForkedPlan>,
+    pub draft: Option<ForkDraft>,
+}
+
+pub struct ForkedPlan {
+    pub target: PlanTarget,
+    /// Whether the source's plan was ready to implement.
+    pub written: bool,
+}
+
+/// Copies `source`'s `plan` into a document of its own for the fork `owner`, so
+/// the fork revises a plan of its own, ready to implement if the source's was.
+/// A remote plan's documents live in `documents`, beside the workspace they
+/// belong to.
+pub fn copy_plan(
+    storage: &StateDir,
+    source: &StoredSession,
+    owner: CaudraId,
+    plan: ForkedPlan,
+    documents: Option<(Arc<LocalDocumentStore>, WorkspaceSession)>,
+) -> Result<ForkedPlan, String> {
+    let cwd = Path::new(&source.cwd);
+    let target = match plan.target {
+        PlanTarget::Local(path) => {
+            let content = PlanFile::new(cwd.join(path))
+                .and_then(|plan| plan.read())
+                .map_err(|error| error.to_string())?;
+            PlanTarget::Local(
+                create_plan_file(storage, cwd, &content).map_err(|error| error.to_string())?,
+            )
+        }
+        PlanTarget::Remote(reference) => {
+            let (documents, workspace) = documents.ok_or(PLAN_STORE_UNAVAILABLE)?;
+            let project = workspace.binding().project().key();
+            let copied = documents
+                .validate_binding(workspace.binding())
+                .and_then(|()| {
+                    documents.read(
+                        project,
+                        Some(&source.id.to_string()),
+                        &LocalDocumentRef::Plan(reference),
+                    )
+                })
+                .and_then(|document| {
+                    documents.create_plan_with_content(
+                        project,
+                        &owner.to_string(),
+                        &document.content,
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+            PlanTarget::Remote(copied)
+        }
+    };
+    Ok(ForkedPlan {
+        target,
+        written: plan.written,
+    })
+}
+
+impl<'a> ForkTarget<'a> {
+    /// The fork of `source` into `id`: in `place` when given, on the
+    /// workspace bound there, else in its source's directory and workspace.
+    pub fn placed(
+        id: &'a SessionRef,
+        source: &'a StoredSession,
+        place: Option<&'a ForkPlace>,
+        permission_mode: Option<PermissionMode>,
+    ) -> Self {
+        let (cwd, workspace_binding) = match place {
+            Some(place) => (place.cwd.as_str(), place.workspace_binding.as_ref()),
+            None => (source.cwd.as_str(), source.workspace_binding()),
+        };
+        Self {
+            id,
+            cwd,
+            workspace_binding,
+            permission_mode,
+            start: ForkStart::default(),
+        }
+    }
+}
+
+/// Binds `plan` as the session's plan, as its record keeps it.
+pub fn bind_plan(meta: &mut SessionMeta, plan: PlanTarget) {
+    match plan {
+        PlanTarget::Local(path) => {
+            let path = path.to_string_lossy().into_owned();
+            meta.plan_path = Some(path.clone());
+            meta.plan_target = Some(StoredPlanTarget::LocalPath { path });
+        }
+        PlanTarget::Remote(reference) => {
+            meta.plan_path = None;
+            meta.plan_target = Some(StoredPlanTarget::PlanRef { reference });
+        }
+    }
+}
+
+/// The title the next fork of a session titled `title` takes: its base title,
+/// numbered one past the highest fork of that base among `siblings` and
+/// `title` itself, so a fork of a fork counts with its source's forks.
+pub fn fork_title<'a>(title: &str, siblings: impl IntoIterator<Item = &'a str>) -> String {
+    let (base, own_number) = split_fork_title(title);
+    let number = siblings
+        .into_iter()
+        .filter_map(|sibling| {
+            let (candidate, number) = split_fork_title(sibling);
+            (candidate == base).then_some(number).flatten()
+        })
+        .chain(own_number)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    format!("{base}{FORK_NUMBER_OPEN}{number}{FORK_NUMBER_CLOSE}")
+}
+
+fn split_fork_title(title: &str) -> (&str, Option<u32>) {
+    let Some((base, suffix)) = title.rsplit_once(FORK_NUMBER_OPEN) else {
+        return (title, None);
+    };
+    let Some(number) = suffix
+        .strip_suffix(FORK_NUMBER_CLOSE)
+        .and_then(|number| number.parse().ok())
+    else {
+        return (title, None);
+    };
+    (base, Some(number))
+}
+
+/// The title of `source`'s next fork, numbered among the sessions of its
+/// workspace when it is remote, else of its directory.
+fn next_fork_title(storage: &StateDir, source: &StoredSession) -> Result<String, SessionError> {
+    let siblings = match source
+        .workspace_binding()
+        .filter(|binding| !binding.is_local())
+    {
+        Some(binding) => StoredSession::list_for_workspace(binding, storage),
+        None => StoredSession::list(&source.cwd, storage),
+    }?;
+    Ok(fork_title(
+        &source.title,
+        siblings.iter().map(|sibling| sibling.title.as_str()),
+    ))
+}
+
+/// Where a conversation stood before one of its prompts: the item that
+/// prompt followed, and what the user wrote, which a rewind hands back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeforePrompt {
+    /// The prompt's message, the group id its items share.
+    pub message: CaudraId,
+    /// `None` when the prompt opened the conversation.
+    pub head: Option<CaudraId>,
+    /// The first item of the prompt's message, where a file revert measures from.
+    pub first: CaudraId,
+    pub text: String,
+    pub images: Vec<ImageSource>,
+    /// The PDFs it carried, as stored: their bytes stay in the media store.
+    pub documents: Vec<DocumentSource>,
+}
+
+/// The point before the user prompt committed as `message`, the group id its
+/// items share. `None` when no such prompt is among `items`.
+pub fn before_prompt(items: &[HistoryItem], message: CaudraId) -> Option<BeforePrompt> {
+    let group: Vec<_> = items
+        .iter()
+        .filter(|item| item.group_id == message)
+        .collect();
+    if !group
+        .iter()
+        .any(|item| matches!(item.kind, HistoryItemKind::User { .. }))
+    {
+        return None;
+    }
+    let first = group.first()?;
+    let display_text = group.iter().find_map(|item| match &item.kind {
+        HistoryItemKind::User {
+            display_text: Some(text),
+            ..
+        } if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    });
+    let text = display_text.unwrap_or_else(|| {
+        group
+            .iter()
+            .filter_map(|item| match &item.kind {
+                HistoryItemKind::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    });
+    let images = group
+        .iter()
+        .filter_map(|item| match &item.kind {
+            HistoryItemKind::User { images, .. } => Some(images.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let documents = group
+        .iter()
+        .filter_map(|item| match &item.kind {
+            HistoryItemKind::User { documents, .. } => Some(documents.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    Some(BeforePrompt {
+        message,
+        head: first.parent_id,
+        first: first.id,
+        text,
+        images,
+        documents,
+    })
+}
+
+/// The message the user prompted last among `items`: the newest typed turn,
+/// never a delivery from a task, workflow, automation, autopilot or peer.
+pub fn last_prompt(items: &[HistoryItem]) -> Option<CaudraId> {
+    items.iter().rev().find_map(|item| match &item.kind {
+        HistoryItemKind::User {
+            origin: UserOrigin::Turn,
+            task_event: None,
+            workflow_event: None,
+            automation_event: None,
+            autopilot_event: None,
+            peer_event: None,
+            standing_reminder: None,
+            ..
+        } => Some(item.group_id),
+        _ => None,
+    })
 }
 
 /// Copies the active branch of `source`, the subagent histories it reaches,
@@ -68,16 +329,51 @@ pub fn fork_stored_session(
     source: &StoredSession,
     target: ForkTarget<'_>,
 ) -> Result<Vec<HistoryItem>, SessionForkError> {
+    let active = active_history_items(source.messages(), active_head(source))?;
+    fork_history(storage, source, target, active)
+}
+
+/// As [`fork_stored_session`], but only as far as the prompt committed as
+/// `message` on the source's active branch, which the fork leaves out with
+/// everything after it.
+pub fn fork_stored_session_before(
+    storage: &StateDir,
+    source: &StoredSession,
+    target: ForkTarget<'_>,
+    message: CaudraId,
+) -> Result<Vec<HistoryItem>, SessionForkError> {
+    let before = stored_prompt(source, message)?;
+    let kept = active_history_items(source.messages(), before.head)?;
+    fork_history(storage, source, target, kept)
+}
+
+/// The prompt committed as `message` on `source`'s active branch.
+pub fn stored_prompt(
+    source: &StoredSession,
+    message: CaudraId,
+) -> Result<BeforePrompt, SessionForkError> {
+    let active = active_history_items(source.messages(), active_head(source))?;
+    before_prompt(&active, message).ok_or(SessionForkError::UnknownPrompt(message))
+}
+
+fn active_head(source: &StoredSession) -> Option<CaudraId> {
+    resolve_history_head(
+        source.messages(),
+        source.meta.history_head,
+        source.meta.pending_revert.is_some(),
+    )
+}
+
+fn fork_history(
+    storage: &StateDir,
+    source: &StoredSession,
+    target: ForkTarget<'_>,
+    active: Vec<HistoryItem>,
+) -> Result<Vec<HistoryItem>, SessionForkError> {
     if target.id.id() == source.id {
         return Err(SessionForkError::SameSession(target.id.clone()));
     }
     ensure_fork_target_available(storage, target.id)?;
-    let head = resolve_history_head(
-        source.messages(),
-        source.meta.history_head,
-        source.meta.pending_revert.is_some(),
-    );
-    let active = active_history_items(source.messages(), head)?;
     let tasks = ReachableTasks::of(&active, source);
     let history = rebase_history(active)?;
     let subagent_histories = tasks
@@ -152,12 +448,32 @@ fn save_fork(
         |binding| StoredSession::new_with_workspace(&source.model, target.cwd, binding.clone()),
     );
     fork.id = target.id.id();
-    fork.meta.system_prompt_profile = source.meta.system_prompt_profile.clone();
+    let ForkStart {
+        mode,
+        system_prompt_profile,
+        plan,
+        draft,
+    } = &target.start;
+    fork.meta.mode = *mode;
+    fork.meta.system_prompt_profile = system_prompt_profile
+        .clone()
+        .or_else(|| source.meta.system_prompt_profile.clone());
     fork.meta.permission_mode = target.permission_mode.clone();
     fork.meta.thinking = source.meta.thinking.clone();
     fork.meta.fast = source.meta.fast;
+    if let Some(plan) = plan {
+        bind_plan(&mut fork.meta, plan.target.clone());
+        fork.meta.plan_written = plan.written;
+    }
+    if let Some(draft) = draft {
+        fork.meta.input_draft = Some(draft.text.clone());
+        fork.meta.input_draft_images = draft.images.iter().map(StoredImage::from).collect();
+    }
     fork.replace_messages(history.to_vec());
-    fork.set_title(format!("{} (fork)", source.title));
+    fork.set_title(
+        next_fork_title(storage, source)
+            .map_err(|error| SessionForkError::Number(Box::new(error)))?,
+    );
     fork.copy_saved_outputs_from(
         source.id,
         history_output_ids(
@@ -454,6 +770,8 @@ mod tests {
     const CWD: &str = "/repo";
     const FORK_CWD: &str = "/fork-target";
     const FORK_HISTORY: &str = "history retained without source authority";
+    const FORK_REPLY: &str = "the reply the fork keeps";
+    const LATER_PROMPT: &str = "the prompt the fork leaves out";
     const SOURCE_PLAN: &str = "/source/plan.md";
     const FORK_LEVEL: &str = "high";
     const PHRASE_TASK: &str = "happy-cute-tick";
@@ -470,6 +788,29 @@ mod tests {
 
     fn storage(temp: &TempDir) -> StateDir {
         StateDir::from_path(temp.path().join("state"))
+    }
+
+    #[test_case("Investigate", &[], "Investigate (fork #1)" ; "a_first_fork_is_number_one")]
+    #[test_case(
+        "Investigate",
+        &["Investigate (fork #2)", "Other (fork #7)"],
+        "Investigate (fork #3)" ;
+        "the_next_number_after_the_forks_of_its_base_only"
+    )]
+    #[test_case("Investigate (fork #3)", &[], "Investigate (fork #4)" ; "a_fork_of_a_fork_numbers_on_from_its_own")]
+    #[test_case(
+        "Investigate (fork #1)",
+        &["Investigate (fork #5)"],
+        "Investigate (fork #6)" ;
+        "a_fork_of_a_fork_counts_its_sources_forks"
+    )]
+    #[test_case("Plan (fork #x)", &[], "Plan (fork #x) (fork #1)" ; "a_suffix_without_a_number_is_part_of_the_base")]
+    fn a_fork_title_numbers_on_from_its_base_titles_forks(
+        title: &str,
+        siblings: &[&str],
+        expected: &str,
+    ) {
+        assert_eq!(fork_title(title, siblings.iter().copied()), expected);
     }
 
     fn history_messages(items: Vec<HistoryItem>) -> Vec<Message> {
@@ -491,6 +832,7 @@ mod tests {
             cwd: FORK_CWD,
             workspace_binding: None,
             permission_mode: None,
+            start: ForkStart::default(),
         }
     }
 
@@ -1002,6 +1344,7 @@ mod tests {
                 cwd,
                 workspace_binding: binding.as_ref(),
                 permission_mode: None,
+                start: ForkStart::default(),
             },
         )
         .unwrap();
@@ -1061,6 +1404,45 @@ mod tests {
         assert_eq!(reloaded.messages(), source.messages());
         assert_eq!(reloaded.title, source.title);
         assert_eq!(reloaded.meta.structured_permission_rules.len(), 1);
+    }
+
+    #[test_case(true; "before_a_prompt_of_the_conversation")]
+    #[test_case(false; "before_no_prompt_of_the_conversation")]
+    fn a_fork_before_a_prompt_keeps_only_what_came_before_it(known: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = storage(&temp);
+        let kept = vec![
+            Message::user(FORK_HISTORY.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: FORK_REPLY.into(),
+                }],
+                ..Default::default()
+            },
+        ];
+        let mut source = StoredSession::new(MODEL_SPEC, CWD);
+        source.replace_messages(
+            History::new([kept.clone(), vec![Message::user(LATER_PROMPT.into())]].concat())
+                .into_items(),
+        );
+        let later = source.messages().last().unwrap().group_id;
+        let message = if known { later } else { CaudraId::generate() };
+        let target_id = SessionRef::generate();
+
+        let result = fork_stored_session_before(&storage, &source, target(&target_id), message);
+
+        let fork = crate::open_stored_session(target_id.id(), &storage);
+        if known {
+            result.unwrap();
+            assert_eq!(
+                serde_json::to_value(history_messages(fork.unwrap().messages().to_vec())).unwrap(),
+                serde_json::to_value(kept).unwrap()
+            );
+        } else {
+            assert!(matches!(result, Err(SessionForkError::UnknownPrompt(id)) if id == message));
+            assert!(fork.is_err());
+        }
     }
 
     #[test]

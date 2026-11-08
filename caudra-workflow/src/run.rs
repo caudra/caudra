@@ -1,26 +1,23 @@
 use std::time::Duration;
 
-#[cfg(feature = "rhai")]
-use caudra_script::SandboxLimits;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use workcell_js_runtime::Limits;
 
 use crate::meta::MAX_SOURCE_BYTES;
 
 pub const MAX_PAUSE_KIND_BYTES: usize = 32;
 
-pub const DEFAULT_MAX_OPERATIONS: u64 = 50_000_000;
-pub const DEFAULT_MAX_CALL_LEVELS: usize = 64;
-pub const DEFAULT_MAX_EXPR_DEPTH: usize = 128;
-pub const DEFAULT_MAX_STRING_SIZE: usize = 16 * 1024 * 1024;
-pub const DEFAULT_MAX_ARRAY_SIZE: usize = 65_536;
-pub const DEFAULT_MAX_MAP_SIZE: usize = 65_536;
 pub const DEFAULT_MAX_ARGS_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_MAX_HOST_CALLS: u64 = 10_000;
+pub const DEFAULT_MAX_HOST_CALLS: u32 = 10_000;
 pub const DEFAULT_MAX_LOG_ENTRIES: u64 = 10_000;
 pub const DEFAULT_MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_WALL_TIME: Duration = Duration::from_secs(4 * 60 * 60);
+/// QuickJS interrupt polls, one per about 10,000 bytecode operations.
+pub const DEFAULT_POLLS: u64 = 100_000;
+/// Time inside the guest across an attempt; waiting on agents does not count.
+pub const DEFAULT_GUEST_TIME: Duration = Duration::from_secs(10 * 60);
+pub const DEFAULT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Why a workflow paused, as named by the script (for example `verification`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,57 +80,48 @@ pub enum WorkflowOutcome {
     BudgetLimited,
 }
 
-/// Every bound the engine enforces on a single run.
+/// Every bound the engine enforces on a single run. The runtime's share of them is part of the
+/// fingerprint a resume must match, so they are fixed per build.
 ///
-/// `max_host_calls` counts result-bearing calls (`agent`, each `parallel` item, `write_scratch_file`);
+/// `max_host_calls` counts `agent`, `decide`, each `rerank` batch and `write_scratch_file`;
 /// `max_log_entries` and `max_log_bytes` cover `phase` and `log` emissions together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineLimits {
-    pub max_operations: u64,
-    pub max_call_levels: usize,
-    pub max_expr_depth: usize,
-    pub max_string_size: usize,
-    pub max_array_size: usize,
-    pub max_map_size: usize,
     pub max_source_bytes: usize,
     pub max_args_bytes: usize,
     pub max_output_bytes: usize,
-    pub max_host_calls: u64,
+    pub max_host_calls: u32,
     pub max_log_entries: u64,
     pub max_log_bytes: usize,
-    pub wall_time: Duration,
+    pub polls: u64,
+    pub guest_time: Duration,
+    pub memory_bytes: usize,
 }
 
 impl Default for EngineLimits {
     fn default() -> Self {
         Self {
-            max_operations: DEFAULT_MAX_OPERATIONS,
-            max_call_levels: DEFAULT_MAX_CALL_LEVELS,
-            max_expr_depth: DEFAULT_MAX_EXPR_DEPTH,
-            max_string_size: DEFAULT_MAX_STRING_SIZE,
-            max_array_size: DEFAULT_MAX_ARRAY_SIZE,
-            max_map_size: DEFAULT_MAX_MAP_SIZE,
             max_source_bytes: MAX_SOURCE_BYTES,
             max_args_bytes: DEFAULT_MAX_ARGS_BYTES,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_host_calls: DEFAULT_MAX_HOST_CALLS,
             max_log_entries: DEFAULT_MAX_LOG_ENTRIES,
             max_log_bytes: DEFAULT_MAX_LOG_BYTES,
-            wall_time: DEFAULT_WALL_TIME,
+            polls: DEFAULT_POLLS,
+            guest_time: DEFAULT_GUEST_TIME,
+            memory_bytes: DEFAULT_MEMORY_BYTES,
         }
     }
 }
 
-#[cfg(feature = "rhai")]
-impl From<&EngineLimits> for SandboxLimits {
-    fn from(limits: &EngineLimits) -> Self {
-        Self {
-            max_operations: limits.max_operations,
-            max_call_levels: limits.max_call_levels,
-            max_expr_depth: limits.max_expr_depth,
-            max_string_size: limits.max_string_size,
-            max_array_size: limits.max_array_size,
-            max_map_size: limits.max_map_size,
+impl EngineLimits {
+    pub(crate) fn runtime(&self) -> Limits {
+        Limits {
+            polls: self.polls,
+            wall_time: self.guest_time,
+            memory_bytes: self.memory_bytes,
+            host_calls: self.max_host_calls,
+            ..Limits::default()
         }
     }
 }

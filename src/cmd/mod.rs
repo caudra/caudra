@@ -2,18 +2,23 @@ mod accounts;
 mod acp;
 mod config;
 mod decisions;
+mod images;
+mod link;
 mod logs;
 mod message;
+mod node;
 mod permissions;
 mod restart;
 mod sandbox;
 mod sandbox_transfer;
+mod serve;
 mod storage;
 mod subcmd;
 mod tui;
 mod workcell_runtime;
 mod worktree;
 
+use std::any::Any;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,6 +28,7 @@ use color_eyre::Result;
 use color_eyre::eyre::Context;
 
 use caudra_agent::tools::ToolRegistry;
+use caudra_agent::tools::native::browser;
 use caudra_agent::tools::native::skill::{host_skill, install_builtin_skill};
 use caudra_config::config_file::{
     self, ConfigFileError, global_init_lua_path, project_init_lua_path,
@@ -32,11 +38,14 @@ use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
 use caudra_lua::PluginHost;
 use caudra_providers::accounts::{parse_account_overrides, set_process_selection};
 use caudra_storage::accounts::{AccountSelection, ensure_legacy_auth_migrated};
+use caudra_storage::paths;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
-use crate::cli::{AuthAction, Cli, Command, McpAction, WorkcellAuthAction, normalize_tool_name};
+use crate::cli::{
+    AuthAction, Cli, Command, McpAction, ServeAction, WorkcellAuthAction, normalize_tool_name,
+};
 use crate::docs;
 use crate::startup::Startup;
 use crate::update;
@@ -50,6 +59,17 @@ const INIT_LUA_SKIPPED: &str = "init.lua not loaded, because Lua plugins are exp
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
 const ACCOUNT_ENV: &str = "CAUDRA_ACCOUNT";
+
+/// Guards a command hands back because work they guard may outlive it:
+/// `main` drops them last, after the final telemetry and log flushes.
+#[derive(Default)]
+pub struct HeldToExit(Vec<Box<dyn Any>>);
+
+impl HeldToExit {
+    pub fn hold(&mut self, guard: impl Any) {
+        self.0.push(Box::new(guard));
+    }
+}
 
 /// `CAUDRA_ACCOUNT` first, so a `--account` for the same provider wins. Both
 /// hold for this process only.
@@ -87,15 +107,20 @@ fn permission_mode_seed(config: &Config) -> PermissionMode {
 
 /// Every entry point builds its Lua host here, so none can boot a VM the
 /// startup policy left off. A disabled host runs no VM, thread, or watchdog.
-fn plugin_host(runs_lua: bool, no_jit: bool, registry: Arc<ToolRegistry>) -> Result<PluginHost> {
+fn plugin_host(
+    runs_lua: bool,
+    no_jit: bool,
+    registry: Arc<ToolRegistry>,
+    session_dir: Option<PathBuf>,
+) -> Result<PluginHost> {
     if !runs_lua {
         return Ok(PluginHost::disabled());
     }
-    PluginHost::with_jit(registry, !no_jit).context("initialize lua plugin host")
+    PluginHost::with_jit(registry, !no_jit, session_dir).context("initialize lua plugin host")
 }
 
 fn cli_plugin_host(cli: &Cli, registry: Arc<ToolRegistry>) -> Result<PluginHost> {
-    plugin_host(cli.runs_lua(), cli.no_jit, registry)
+    plugin_host(cli.runs_lua(), cli.no_jit, registry, None)
 }
 
 /// What the `init.lua` files contributed to the settings, kept so a reload
@@ -405,6 +430,15 @@ fn configure_native_tools(config: &Config) {
     }
     caudra_agent::tools::native::task::set_max_concurrent(agent.task_max_concurrent);
     caudra_workcell::configure_web(&config.web);
+    if agent.features.enabled(Feature::Serve)
+        && let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir())
+    {
+        browser::install(caudra_serve::over_socket_reach(
+            storage,
+            agent.browser.executable.clone(),
+            cache,
+        ));
+    }
 }
 
 /// Points the temp-directory variables at Caudra's own scratch directory, so a
@@ -472,6 +506,9 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
             features.require(Feature::RemoteWorkcell)
         }
         Some(Command::Message { .. }) => features.require(Feature::CrossSessionMessaging),
+        Some(Command::Serve { .. } | Command::Node { .. } | Command::Link { .. }) => {
+            features.require(Feature::Serve)
+        }
         _ => Ok(()),
     }
 }
@@ -499,7 +536,11 @@ fn report_upgrade_notices(cli: &Cli) {
     }
 }
 
-pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Result<Finish> {
+pub fn dispatch(
+    mut cli: Cli,
+    startup: Result<Startup, ConfigFileError>,
+    held: &mut HeldToExit,
+) -> Result<Finish> {
     caudra_storage::paths::check_namespace_override()?;
     cli.startup = match startup {
         Ok(startup) => startup,
@@ -554,10 +595,16 @@ pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Resu
                 AuthAction::Sandbox { action } => sandbox::auth(action, &storage)?,
                 AuthAction::Login {
                     provider,
+                    image: true,
+                    ..
+                } => images::login(provider.as_deref(), &storage)?,
+                AuthAction::Login {
+                    provider,
                     method,
                     hostname,
                     name,
                     decision,
+                    image: false,
                 } => subcmd::auth_login(
                     provider.as_deref(),
                     decision,
@@ -568,6 +615,11 @@ pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Resu
                 )?,
                 AuthAction::Logout {
                     provider,
+                    image: true,
+                    ..
+                } => images::logout(&provider, &storage)?,
+                AuthAction::Logout {
+                    provider,
                     decision: true,
                     ..
                 } => subcmd::decision_logout(&provider, &storage)?,
@@ -575,7 +627,7 @@ pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Resu
                     provider,
                     name,
                     all,
-                    decision: false,
+                    ..
                 } => subcmd::auth_logout(&provider, name, all, &storage)?,
                 AuthAction::Status { refresh } => subcmd::auth_status(&storage, refresh)?,
                 AuthAction::Use { provider, account } => {
@@ -644,6 +696,30 @@ pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Resu
             login: false,
         }) => {
             acp::run(model.as_deref(), &cli)?;
+        }
+        Some(Command::Serve {
+            action: Some(ServeAction::Pair { node: false }),
+            ..
+        }) => return serve::pair().map(Finish::Exit),
+        Some(Command::Serve {
+            action: Some(ServeAction::Pair { node: true }),
+            ..
+        }) => return serve::pair_node().map(Finish::Exit),
+        Some(Command::Serve {
+            action: Some(ServeAction::Nodes { action }),
+            ..
+        }) => return serve::nodes(action).map(Finish::Exit),
+        Some(Command::Serve {
+            action: None,
+            port,
+            bind,
+            replace,
+        }) => return serve::run(port, bind, replace, &cli, held).map(Finish::Exit),
+        Some(Command::Node { roots, hubs, name }) => {
+            return node::run(roots, hubs, name, &cli, held).map(Finish::Exit);
+        }
+        Some(Command::Link { action, url, label }) => {
+            return link::run(action, url, label.as_deref()).map(Finish::Exit);
         }
         Some(Command::Tools {
             enabled_only,
@@ -896,6 +972,21 @@ mod tests {
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
             (!allowed).then_some(Feature::Automations)
+        );
+    }
+
+    #[test_case(FeatureFlags::NONE, &["serve"], false; "serve_experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve"], true; "serve_experiment_on")]
+    #[test_case(FeatureFlags::NONE, &["serve", "pair"], false; "pair_experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve", "pair"], true; "pair_experiment_on")]
+    fn serve_requires_the_experiment(features: FeatureFlags, args: &[&str], allowed: bool) {
+        let mut cli = Cli::parse_from(["caudra"].iter().chain(args));
+        cli.startup.features = features;
+        assert_eq!(
+            require_requested_features(&cli)
+                .err()
+                .map(|FeatureDisabled(feature)| feature),
+            (!allowed).then_some(Feature::Serve)
         );
     }
 

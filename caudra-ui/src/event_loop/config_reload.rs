@@ -15,6 +15,7 @@ use caudra_agent::decisions::{Decisions, PERMISSION_QUESTION_FILE, resolve_activ
 use caudra_agent::mcp::config::try_load_config;
 use caudra_agent::mcp::start_with_config;
 use caudra_agent::prompt::profile::{PROFILE_EXTENSION, PromptProfileCatalog};
+use caudra_agent::session::control::SessionCommand;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::skill;
 use caudra_config::config_file::{global_config_path, project_config_path};
@@ -27,7 +28,8 @@ use caudra_workcell::WebsearchControl;
 use toml::Table;
 use tracing::{debug, info, warn};
 
-use super::EventLoop;
+use super::root_mcp::RootMcp;
+use super::{EventLoop, SessionRuntime, canonical_cwd, same_directory};
 use crate::agent::Settings;
 use crate::app::decisions::rebuilt_decisions;
 
@@ -35,7 +37,7 @@ const SEPARATOR: &str = " · ";
 const LIST_SEPARATOR: &str = ", ";
 const RELOADED: &str = "Reloaded";
 const SETTINGS_FILE: &str = "caudra.toml";
-const PERMISSIONS_FILE: &str = "permissions.toml";
+pub(super) const PERMISSIONS_FILE: &str = "permissions.toml";
 const PROVIDERS_FILE: &str = "providers.toml";
 const MCP_FILE: &str = "mcp.toml";
 const SKILLS_LABEL: &str = "skills";
@@ -45,7 +47,8 @@ const SETTINGS_KEPT: &str = "keeping the last valid settings";
 const PROVIDERS_KEPT: &str = "keeping the last valid providers";
 const MCP_KEPT: &str = "keeping the running servers";
 const PROFILES_KEPT: &str = "a session using one keeps the version it loaded";
-const PERMISSIONS_FAILED_CLOSED: &str = "every tool call is denied until the file loads again";
+pub(super) const PERMISSIONS_FAILED_CLOSED: &str =
+    "every tool call is denied until the file loads again";
 const PERMISSIONS_REVIEW: &str = "project rules wait for review in /permissions";
 const MCP_ERROR_PREFIX: &str = "MCP config error: ";
 const DECISION_ENGINE: &str = "decision engine";
@@ -92,6 +95,13 @@ const FILE_SOURCES: [ConfigSource; 9] = [
     ConfigSource::Sandboxes,
     ConfigSource::GlobalEnv,
     ConfigSource::ProjectEnv,
+];
+/// What a directory only tabs work in reads of its own, merged over the
+/// global files of the same source.
+const TAB_ROOT_SOURCES: [ConfigSource; 3] = [
+    ConfigSource::Permissions,
+    ConfigSource::Commands,
+    ConfigSource::Mcp,
 ];
 
 /// Re-reads the settings layers in a directory, merging the `init.lua` layers
@@ -336,31 +346,48 @@ fn profile_problem(catalog: &PromptProfileCatalog) -> Option<String> {
 /// last applied, and how to read the settings again.
 pub(super) struct ConfigReload {
     reloader: SettingsReloader,
-    changed_tx: flume::Sender<BTreeSet<ConfigSource>>,
-    changed_rx: flume::Receiver<BTreeSet<ConfigSource>>,
+    changed_tx: flume::Sender<ConfigChange>,
+    changed_rx: flume::Receiver<ConfigChange>,
     watcher: Option<ConfigWatcher>,
+    process_root: PathBuf,
     roots: WatchRoots,
+    /// The project files of each other directory a local tab works in.
+    tab_roots: HashMap<PathBuf, TabRootWatch>,
     fingerprints: Fingerprints,
     tables: SettingsTables,
+}
+
+/// Sources that changed, under the process's own directory or, with `root`,
+/// under a directory only tabs work in.
+pub(super) struct ConfigChange {
+    pub(super) root: Option<PathBuf>,
+    pub(super) sources: BTreeSet<ConfigSource>,
+}
+
+struct TabRootWatch {
+    _watcher: Option<ConfigWatcher>,
+    roots: WatchRoots,
 }
 
 impl ConfigReload {
     pub(super) fn new(reloader: SettingsReloader, cwd: &Path) -> Self {
         let (changed_tx, changed_rx) = flume::unbounded();
-        let watcher = watch(cwd, &changed_tx);
         let roots = WatchRoots::discover(cwd);
+        let watcher = watch(roots.clone(), None, &changed_tx);
         Self {
             reloader,
             changed_tx,
             changed_rx,
             watcher,
+            process_root: cwd.to_path_buf(),
+            tab_roots: HashMap::new(),
             fingerprints: Fingerprints::read(&roots),
             tables: SettingsTables::read(&roots),
             roots,
         }
     }
 
-    pub(super) fn changes(&self) -> &flume::Receiver<BTreeSet<ConfigSource>> {
+    pub(super) fn changes(&self) -> &flume::Receiver<ConfigChange> {
         &self.changed_rx
     }
 
@@ -368,10 +395,66 @@ impl ConfigReload {
     /// files as they read now.
     pub(super) fn rewatch(&mut self, cwd: &Path) {
         self.watcher = None;
-        self.watcher = watch(cwd, &self.changed_tx);
         self.roots = WatchRoots::discover(cwd);
-        self.fingerprints = Fingerprints::read(&self.roots);
+        self.watcher = watch(self.roots.clone(), None, &self.changed_tx);
+        self.process_root = cwd.to_path_buf();
+        self.tab_roots.remove(cwd);
+        self.fingerprints
+            .0
+            .extend(Fingerprints::read(&self.roots).0);
         self.tables = SettingsTables::read(&self.roots);
+    }
+
+    /// Watches the project files of every directory in `roots` besides the
+    /// process's own, and stops watching the ones no tab works in any more.
+    pub(super) fn watch_tab_roots(&mut self, mut roots: BTreeSet<PathBuf>) {
+        roots.remove(&self.process_root);
+        self.tab_roots.retain(|root, _| roots.contains(root));
+        for root in roots {
+            if self.tab_roots.contains_key(&root) {
+                continue;
+            }
+            let watched = WatchRoots::project_only(&root);
+            self.fingerprints.0.extend(Fingerprints::read(&watched).0);
+            let watcher = watch(watched.clone(), Some(root.clone()), &self.changed_tx);
+            self.tab_roots.insert(
+                root,
+                TabRootWatch {
+                    _watcher: watcher,
+                    roots: watched,
+                },
+            );
+        }
+    }
+
+    /// The sources whose files under the process's own directory changed, and
+    /// among them those whose global files did, which every directory a tab
+    /// works in reads as well.
+    fn triage(
+        &mut self,
+        sources: &BTreeSet<ConfigSource>,
+    ) -> (BTreeMap<ConfigSource, Change>, BTreeSet<ConfigSource>) {
+        let global = WatchRoots {
+            project: Vec::new(),
+            ..self.roots.clone()
+        };
+        let global_changes = self.fingerprints.triage(sources, &global);
+        let mut changes = self.fingerprints.triage(sources, &self.roots);
+        for (&source, &change) in &global_changes {
+            changes
+                .entry(source)
+                .and_modify(|merged| {
+                    if change == Change::Edited {
+                        *merged = change;
+                    }
+                })
+                .or_insert(change);
+        }
+        let shared = global_changes
+            .into_keys()
+            .filter(|source| TAB_ROOT_SOURCES.contains(source))
+            .collect();
+        (changes, shared)
     }
 
     /// The top-level `caudra.toml` keys that changed since the settings were
@@ -384,10 +467,17 @@ impl ConfigReload {
     }
 }
 
-fn watch(cwd: &Path, changed: &flume::Sender<BTreeSet<ConfigSource>>) -> Option<ConfigWatcher> {
+fn watch(
+    roots: WatchRoots,
+    root: Option<PathBuf>,
+    changed: &flume::Sender<ConfigChange>,
+) -> Option<ConfigWatcher> {
     let changed = changed.clone();
-    ConfigWatcher::spawn(WatchRoots::discover(cwd), move |sources| {
-        let _ = changed.send(sources);
+    ConfigWatcher::spawn(roots, move |sources| {
+        let _ = changed.send(ConfigChange {
+            root: root.clone(),
+            sources,
+        });
     })
     .map_err(|error| warn!(%error, "config files are not watched; /reload applies edits"))
     .ok()
@@ -481,23 +571,26 @@ impl Report {
 }
 
 impl EventLoop<'_> {
+    pub(super) fn apply_config_change(&mut self, change: ConfigChange) {
+        match change.root {
+            Some(root) => self.apply_root_config_changes(&root, &change.sources),
+            None => self.apply_config_changes(change.sources),
+        }
+    }
+
     pub(super) fn apply_config_changes(&mut self, sources: BTreeSet<ConfigSource>) {
-        let changes = self
-            .config_reload
-            .fingerprints
-            .triage(&sources, &self.config_reload.roots);
+        let (changes, shared) = self.config_reload.triage(&sources);
         if changes.is_empty() {
             debug!(?sources, "config files unchanged");
             return;
         }
         let mut report = Report::default();
-        let cwd = env::current_dir().ok();
-        let cwd = cwd.as_deref();
+        let cwd = self.config_reload.process_root.clone();
         let local = self.ctx.workspace_session.is_none();
         let mut publish = false;
         for (&source, &change) in &changes {
             let mut part = Report::default();
-            publish |= self.apply_source(source, cwd, local, &mut part);
+            publish |= self.apply_source(source, Some(&cwd), local, &mut part);
             report.merge(part, change);
         }
         if publish {
@@ -510,6 +603,21 @@ impl EventLoop<'_> {
         );
         if let Some(message) = report.render() {
             self.focused_app().flash(message);
+        }
+        self.apply_shared_changes(&shared);
+    }
+
+    /// Reads the global files in `shared` again for the tabs in every other
+    /// directory, whose own files merge over them. The process's report already
+    /// named the change, so those tabs hear only of problems.
+    fn apply_shared_changes(&mut self, shared: &BTreeSet<ConfigSource>) {
+        if shared.is_empty() {
+            return;
+        }
+        let changes = shared.iter().map(|&source| (source, Change::Own)).collect();
+        let roots: Vec<PathBuf> = self.config_reload.tab_roots.keys().cloned().collect();
+        for root in roots {
+            self.apply_tab_root_changes(&root, &changes);
         }
     }
 
@@ -603,12 +711,11 @@ impl EventLoop<'_> {
         if self.ctx.workspace_session.is_none() {
             let _ = self.checked_permissions(cwd);
         }
-        if !self.ctx.mcp_config_errors.is_empty() {
-            self.ctx.config_problems.set(
-                MCP_FILE,
-                self.ctx.mcp_config_errors.to_string(),
-                MCP_KEPT,
-            );
+        let mcp_config_errors = self.ctx.mcp.errors();
+        if !mcp_config_errors.is_empty() {
+            self.ctx
+                .config_problems
+                .set(MCP_FILE, mcp_config_errors.to_string(), MCP_KEPT);
         }
         self.check_providers(&mut Report::default());
         self.check_prompt_profiles(&mut Report::default());
@@ -824,12 +931,17 @@ impl EventLoop<'_> {
     }
 
     fn publish_settings(&mut self) {
-        for runtime in &mut self.sessions {
-            runtime.handles.publish_settings(Settings {
+        for index in 0..self.sessions.len() {
+            let settings = Box::new(Settings {
                 config: self.ctx.config.clone(),
                 prompt_profiles: Arc::clone(&self.ctx.prompt_profiles),
-                mcp: self.ctx.mcp_handle.clone(),
+                mcp: self.sessions[index].mcp.handle.clone(),
             });
+            if let Err(error) = self.session_control(index, |reply| {
+                SessionCommand::ReloadSettings { settings, reply }
+            }) {
+                self.sessions[index].app.flash(error.to_string());
+            }
         }
     }
 
@@ -851,27 +963,72 @@ impl EventLoop<'_> {
         self.ctx
             .permissions
             .set_project_with_config(cwd, permissions.clone());
-        for runtime in &mut self.sessions {
-            runtime.app.reload_permissions(cwd, permissions.clone());
-        }
+        self.reload_tab_permissions(cwd, permissions);
         if self.ctx.permissions.needs_project_permission_config_trust() {
             report.note(PERMISSIONS_REVIEW);
         }
     }
 
+    /// [`Self::reload_permissions`] for a directory only tabs work in, whose
+    /// failure the tabs there report rather than the status bar.
+    fn reload_root_permissions(&mut self, root: &Path, report: &mut Report) {
+        let permissions = match try_load_permissions(root) {
+            Ok(permissions) => {
+                report.reloaded.push(PERMISSIONS_FILE);
+                permissions
+            }
+            Err(error) => {
+                warn!(%error, root = %root.display(), "permissions failed closed");
+                report
+                    .problems
+                    .push(format!("{error}; {PERMISSIONS_FAILED_CLOSED}"));
+                fail_closed_permissions()
+            }
+        };
+        self.reload_tab_permissions(root, permissions);
+        if self.sessions_in(root).any(|runtime| {
+            runtime
+                .app
+                .permissions
+                .needs_project_permission_config_trust()
+        }) {
+            report.note(PERMISSIONS_REVIEW);
+        }
+    }
+
+    fn reload_tab_permissions(&mut self, root: &Path, permissions: PermissionsConfig) {
+        for runtime in self.sessions_in(root) {
+            runtime.app.reload_permissions(root, permissions.clone());
+        }
+    }
+
+    /// The tabs working in `root`, which take its project files.
+    fn sessions_in<'a>(
+        &'a mut self,
+        root: &'a Path,
+    ) -> impl Iterator<Item = &'a mut SessionRuntime> {
+        self.sessions
+            .iter_mut()
+            .filter(move |runtime| same_directory(Path::new(&runtime.app.state.session.cwd), root))
+    }
+
     fn reload_commands(&mut self, cwd: &Path) {
+        self.ctx.custom_commands = self.reload_tab_commands(cwd);
+    }
+
+    fn reload_tab_commands(&mut self, root: &Path) -> Arc<[CustomCommand]> {
         let commands: Arc<[CustomCommand]> = if self.ctx.no_commands {
             Arc::from([])
         } else {
             Arc::from(discover_commands(
-                cwd,
+                root,
                 &self.ctx.config.builtin_skills.packs(),
             ))
         };
-        for runtime in &mut self.sessions {
+        for runtime in self.sessions_in(root) {
             runtime.app.reload_commands(Arc::clone(&commands));
         }
-        self.ctx.custom_commands = commands;
+        commands
     }
 
     /// An invalid file keeps every server running as it was. When startup
@@ -881,69 +1038,185 @@ impl EventLoop<'_> {
         let Some(cwd) = cwd else {
             return false;
         };
-        let config = match try_load_config(cwd) {
-            Ok(config) => config,
+        let servers = Arc::clone(&self.ctx.mcp);
+        match self.reload_servers(cwd, &servers, report) {
             Err(errors) => {
-                warn!(%errors, "mcp config reload failed");
-                let error = errors.to_string();
-                report
-                    .problems
-                    .push(format!("{MCP_ERROR_PREFIX}{error}; {MCP_KEPT}"));
-                self.ctx.config_problems.set(MCP_FILE, error, MCP_KEPT);
-                self.show_mcp_errors(errors);
-                return false;
+                self.ctx
+                    .config_problems
+                    .set(MCP_FILE, errors.to_string(), MCP_KEPT);
+                false
             }
-        };
-        self.ctx.config_problems.clear(MCP_FILE);
-        self.show_mcp_errors(McpConfigErrors::new(cwd.to_path_buf()));
-        if let Some(handle) = &self.ctx.mcp_handle {
-            handle.reload(config);
-            report.reloaded.push(MCP_FILE);
-            return false;
+            Ok(started) => {
+                self.ctx.config_problems.clear(MCP_FILE);
+                let Some(started) = started else {
+                    return false;
+                };
+                self.ctx.mcp = started;
+                true
+            }
         }
-        let Some(handle) = start_with_config(config) else {
-            return false;
-        };
-        for runtime in &mut self.sessions {
-            runtime.app.adopt_mcp_reader(handle.reader());
-        }
-        self.ctx.mcp_handle = Some(handle);
-        report.reloaded.push(MCP_FILE);
-        true
     }
 
-    fn show_mcp_errors(&mut self, errors: McpConfigErrors) {
-        for runtime in &mut self.sessions {
+    /// [`Self::reload_mcp`] for a directory only tabs work in.
+    fn reload_root_mcp(&mut self, root: &Path, report: &mut Report) -> bool {
+        let Some(servers) = self
+            .sessions_in(root)
+            .next()
+            .map(|runtime| Arc::clone(&runtime.mcp))
+        else {
+            return false;
+        };
+        matches!(self.reload_servers(root, &servers, report), Ok(Some(_)))
+    }
+
+    /// Reloads `servers`, which the tabs in `root` share, from its `mcp.toml`,
+    /// with the servers it started when there were none before.
+    fn reload_servers(
+        &mut self,
+        root: &Path,
+        servers: &Arc<RootMcp>,
+        report: &mut Report,
+    ) -> Result<Option<Arc<RootMcp>>, McpConfigErrors> {
+        let config = match try_load_config(root) {
+            Ok(config) => config,
+            Err(errors) => {
+                warn!(%errors, root = %root.display(), "mcp config reload failed");
+                report
+                    .problems
+                    .push(format!("{MCP_ERROR_PREFIX}{errors}; {MCP_KEPT}"));
+                self.show_mcp_errors(servers, errors.clone());
+                return Err(errors);
+            }
+        };
+        self.show_mcp_errors(servers, McpConfigErrors::new(root.to_path_buf()));
+        if let Some(handle) = &servers.handle {
+            handle.reload(config);
+            report.reloaded.push(MCP_FILE);
+            return Ok(None);
+        }
+        let Some(handle) = start_with_config(config) else {
+            return Ok(None);
+        };
+        let reader = handle.reader();
+        let started = Arc::new(RootMcp::new(Some(handle), servers.errors()));
+        if let Ok(root) = canonical_cwd(root) {
+            self.ctx.root_mcps.replace(&root, &started);
+        }
+        for runtime in self.sessions_on(servers) {
+            runtime.app.adopt_mcp_reader(reader.clone());
+            runtime.mcp = Arc::clone(&started);
+        }
+        report.reloaded.push(MCP_FILE);
+        Ok(Some(started))
+    }
+
+    /// The tabs on `servers`, which one directory's `mcp.toml` drives.
+    fn sessions_on<'a>(
+        &'a mut self,
+        servers: &'a Arc<RootMcp>,
+    ) -> impl Iterator<Item = &'a mut SessionRuntime> {
+        self.sessions
+            .iter_mut()
+            .filter(move |runtime| Arc::ptr_eq(&runtime.mcp, servers))
+    }
+
+    fn show_mcp_errors(&mut self, servers: &Arc<RootMcp>, errors: McpConfigErrors) {
+        for runtime in self.sessions_on(servers) {
             runtime.app.set_mcp_config_errors(errors.clone());
         }
-        self.ctx.mcp_config_errors = errors;
+        servers.set_errors(errors);
+    }
+
+    /// Applies the changes under `root`, a directory only tabs work in, to
+    /// those tabs alone. Its global files are the process watch's to apply.
+    fn apply_root_config_changes(&mut self, root: &Path, sources: &BTreeSet<ConfigSource>) {
+        let reload = &mut self.config_reload;
+        let Some(watch) = reload.tab_roots.get(root) else {
+            return;
+        };
+        let changes = reload.fingerprints.triage(sources, &watch.roots);
+        if changes.is_empty() {
+            debug!(?sources, root = %root.display(), "config files unchanged");
+            return;
+        }
+        self.apply_tab_root_changes(root, &changes);
+    }
+
+    /// Applies `changes` to the tabs working in `root`, a directory only tabs
+    /// work in, and tells those tabs what the reload did.
+    fn apply_tab_root_changes(&mut self, root: &Path, changes: &BTreeMap<ConfigSource, Change>) {
+        let mut report = Report::default();
+        let mut publish = false;
+        for (&source, &change) in changes {
+            let mut part = Report::default();
+            match source {
+                ConfigSource::Permissions => self.reload_root_permissions(root, &mut part),
+                ConfigSource::Commands => {
+                    self.reload_tab_commands(root);
+                    part.reloaded.push(COMMANDS_LABEL);
+                }
+                ConfigSource::Mcp => publish |= self.reload_root_mcp(root, &mut part),
+                ConfigSource::ProjectEnv => part.note(PROJECT_ENV_CHANGED),
+                _ => {}
+            }
+            report.merge(part, change);
+        }
+        if publish {
+            self.publish_settings();
+        }
+        info!(
+            root = %root.display(),
+            changes = ?changes,
+            problems = report.problems.len(),
+            "applied configuration changes in a tab's directory"
+        );
+        if let Some(message) = report.render() {
+            for runtime in self.sessions_in(root) {
+                runtime.app.flash(message.clone());
+            }
+        }
+    }
+
+    /// Keeps a watch on the directory of every local tab.
+    pub(super) fn sync_config_watches(&mut self) {
+        let roots = self
+            .sessions
+            .iter()
+            .filter_map(|runtime| runtime.app.local_directory())
+            .collect();
+        self.config_reload.watch_tab_roots(roots);
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use caudra_agent::config_watch::{ConfigSource, WatchRoots};
     use caudra_agent::prompt::profile::{PROFILE_DIR, PROFILE_EXTENSION, PromptProfileCatalog};
-    use caudra_config::RawConfig;
+    use caudra_config::files::PERMISSIONS;
     use caudra_config::own_writes;
     use caudra_config::websearch::{
         SearxngSettings, SecretValue, WebsearchBackendName, WebsearchConfig,
     };
+    use caudra_config::{Effect, PROJECT_DIR, RawConfig};
     use caudra_workcell::{WebsearchControl, WorkcellHost};
+    use ratatui::DefaultTerminal;
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use super::super::tests::{idle_runtime_with_context, quiet_event_loop, undrawn_terminal};
     use super::{
-        Change, Fingerprints, LIST_SEPARATOR, LIVE_SUFFIX, NOW_SUFFIX, RELOAD_SUFFIX, RELOADED,
-        RESTART_SUFFIX, Report, SEPARATOR, SETTINGS_FILE, SettingsReloader, SettingsTables,
-        WEBSEARCH_REMOTE, WEBSEARCH_TABLE, profile_problem, settings_note, websearch_env_changed,
-        websearch_saved,
+        Change, ConfigChange, ConfigReload, EventLoop, Fingerprints, LIST_SEPARATOR, LIVE_SUFFIX,
+        NOW_SUFFIX, RELOAD_SUFFIX, RELOADED, RESTART_SUFFIX, Report, SEPARATOR, SETTINGS_FILE,
+        SettingsReloader, SettingsTables, TabRootWatch, WEBSEARCH_REMOTE, WEBSEARCH_TABLE,
+        canonical_cwd, profile_problem, settings_note, websearch_env_changed, websearch_saved,
     };
+    use crate::AppSession;
 
     const PROBLEM: &str = "providers.toml: expected `=`";
     const FIRST: &str = "skills";
@@ -973,6 +1246,11 @@ mod tests {
     const UNCLOSED_PROFILE: (&str, &str) = ("draft", "---\nlayout: custom\nReview.");
     const EMPTY_FILE: &str = "blank.md";
     const UNCLOSED_FILE: &str = "draft.md";
+    const DELIVERY_DEADLINE: Duration = Duration::from_secs(10);
+    const DENIED_SCOPE: &str = "touch reload-routing-probe";
+    const DENYING_POLICY: &str =
+        "version = 2\n\n[shell]\ndeny = [\"touch reload-routing-probe\"]\n";
+    const GLOBAL_POLICY: &str = "version = 2\n";
 
     fn roots(global: &Path) -> WatchRoots {
         WatchRoots {
@@ -984,6 +1262,173 @@ mod tests {
 
     fn settings_file(dir: &TempDir) -> PathBuf {
         dir.path().join(SETTINGS_FILE)
+    }
+
+    /// A reload of `process_root` whose own files go unwatched, so only the
+    /// tabs' directories report.
+    pub(in crate::event_loop) fn tab_roots_only(process_root: &Path) -> ConfigReload {
+        unwatched(process_root, WatchRoots::default())
+    }
+
+    /// A reload of `process_root` that has read the files under `roots` and
+    /// watches none of them, so a test hands it the changes.
+    fn unwatched(process_root: &Path, roots: WatchRoots) -> ConfigReload {
+        let (changed_tx, changed_rx) = flume::unbounded();
+        let reloader: SettingsReloader = Arc::new(|_| Err(String::new()));
+        ConfigReload {
+            reloader,
+            changed_tx,
+            changed_rx,
+            watcher: None,
+            process_root: process_root.to_path_buf(),
+            tab_roots: Default::default(),
+            fingerprints: Fingerprints::read(&roots),
+            tables: SettingsTables::read(&roots),
+            roots,
+        }
+    }
+
+    #[test]
+    fn an_edit_in_a_tabs_directory_reports_that_directory_while_a_tab_works_there() {
+        let process = TempDir::new().unwrap();
+        let tab = TempDir::new().unwrap();
+        let project = tab.path().join(PROJECT_DIR);
+        fs::create_dir(&project).unwrap();
+        let mut reload = tab_roots_only(process.path());
+
+        reload.watch_tab_roots(BTreeSet::from([
+            process.path().to_path_buf(),
+            tab.path().to_path_buf(),
+        ]));
+        fs::write(project.join(PERMISSIONS.name), "").unwrap();
+        let change = reload.changes().recv_timeout(DELIVERY_DEADLINE).unwrap();
+
+        assert_eq!(change.root.as_deref(), Some(tab.path()));
+        assert_eq!(change.sources, BTreeSet::from([ConfigSource::Permissions]));
+        assert_eq!(
+            reload.tab_roots.keys().collect::<Vec<_>>(),
+            [&tab.path().to_path_buf()]
+        );
+        reload.watch_tab_roots(BTreeSet::from([process.path().to_path_buf()]));
+        assert!(reload.tab_roots.is_empty());
+    }
+
+    /// A tab in `process`, the process's directory, then one in `other`, which
+    /// only tabs work in, under a reload that takes `global` for the global
+    /// directory.
+    fn tabs_in_two_roots<'t>(
+        terminal: &'t mut DefaultTerminal,
+        global: &Path,
+        process: &Path,
+        other: &Path,
+    ) -> EventLoop<'t> {
+        let (first_tab, ctx) = idle_runtime_with_context();
+        let model = first_tab.app.state.session.model.clone();
+        first_tab.handles.cancel();
+        ctx.permissions.set_project(process);
+        let [process_tab, other_tab] = [process, other].map(|root| {
+            let session = AppSession::new(&model, &root.to_string_lossy());
+            ctx.spawn_fresh_runtime(&session, None).unwrap()
+        });
+        let process_root = ctx.permissions.project_cwd();
+        let mut reload = unwatched(
+            &process_root,
+            WatchRoots {
+                global: Some(global.to_path_buf()),
+                ..WatchRoots::project_only(&process_root)
+            },
+        );
+        let other_root = canonical_cwd(other).unwrap();
+        let watched = WatchRoots::project_only(&other_root);
+        reload.fingerprints.0.extend(Fingerprints::read(&watched).0);
+        reload.tab_roots.insert(
+            other_root,
+            TabRootWatch {
+                _watcher: None,
+                roots: watched,
+            },
+        );
+        quiet_event_loop(terminal, vec![process_tab, other_tab], ctx, reload)
+    }
+
+    fn write_denying_policy(root: &Path) {
+        let project = root.join(PROJECT_DIR);
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(PERMISSIONS.name), DENYING_POLICY).unwrap();
+    }
+
+    /// Whether each tab, in order, denies the call the denying policy names.
+    fn denying_tabs(event_loop: &EventLoop<'_>) -> Vec<bool> {
+        event_loop
+            .sessions
+            .iter()
+            .map(|runtime| {
+                runtime
+                    .app
+                    .permissions
+                    .active_policy()
+                    .iter()
+                    .any(|active| {
+                        active.rule.effect == Effect::Deny
+                            && active.rule.scope.as_deref() == Some(DENIED_SCOPE)
+                    })
+            })
+            .collect()
+    }
+
+    fn cancel_tabs(event_loop: &mut EventLoop<'_>) {
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
+    }
+
+    #[test_case(true, &[false, true] ; "an_edit_where_only_tabs_work")]
+    #[test_case(false, &[true, false] ; "an_edit_in_the_process_directory")]
+    fn a_project_permissions_edit_reaches_only_the_tabs_in_its_directory(
+        in_other: bool,
+        expected: &[bool],
+    ) {
+        let [global, process, other] = [(); 3].map(|()| TempDir::new().unwrap());
+        let mut terminal = undrawn_terminal();
+        let mut event_loop =
+            tabs_in_two_roots(&mut terminal, global.path(), process.path(), other.path());
+        let (edited, root) = if in_other {
+            let other_root = canonical_cwd(other.path()).unwrap();
+            (other.path(), Some(other_root))
+        } else {
+            (process.path(), None)
+        };
+
+        write_denying_policy(edited);
+        event_loop.apply_config_change(ConfigChange {
+            root,
+            sources: BTreeSet::from([ConfigSource::Permissions]),
+        });
+
+        assert_eq!(denying_tabs(&event_loop), expected);
+        cancel_tabs(&mut event_loop);
+    }
+
+    /// Every directory's permissions merge its own file over the global one,
+    /// so a global edit reads the file of each directory a tab works in again.
+    /// One edited where only tabs work, whose change was not reported yet,
+    /// shows that the tabs there took the global edit.
+    #[test]
+    fn a_global_permissions_edit_reaches_the_tabs_in_every_directory() {
+        let [global, process, other] = [(); 3].map(|()| TempDir::new().unwrap());
+        let mut terminal = undrawn_terminal();
+        let mut event_loop =
+            tabs_in_two_roots(&mut terminal, global.path(), process.path(), other.path());
+        write_denying_policy(other.path());
+
+        fs::write(global.path().join(PERMISSIONS.name), GLOBAL_POLICY).unwrap();
+        event_loop.apply_config_change(ConfigChange {
+            root: None,
+            sources: BTreeSet::from([ConfigSource::Permissions]),
+        });
+
+        assert_eq!(denying_tabs(&event_loop), [false, true]);
+        cancel_tabs(&mut event_loop);
     }
 
     #[test]
@@ -1199,7 +1644,7 @@ mod tests {
     }
 
     fn local_websearch(root: &TempDir) -> (WorkcellHost, Arc<Mutex<Option<String>>>) {
-        let host = WorkcellHost::new(root.path(), None).expect("workcell host");
+        let host = WorkcellHost::new(root.path()).expect("workcell host");
         (host, Arc::new(Mutex::new(None)))
     }
 

@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use agent_client_protocol_schema::v1::{Error as AcpError, SessionUpdate};
+use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, SessionUpdate};
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::{AgentMode, History, open_stored_session};
+use caudra_agent::{AgentMode, History, StoredSession, ToolOutput, open_stored_session};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
@@ -14,19 +16,22 @@ use caudra_providers::{
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::media::MediaStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
-use caudra_storage::sessions::{PermissionMode, StoredMode, StoredPlanTarget, StoredTokenUsage};
+use caudra_storage::sessions::{
+    PermissionMode, SessionDatabase, SessionError, StoredMode, StoredPlanTarget, StoredTokenUsage,
+};
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_storage::{StateDir, paths};
+use caudra_storage::{StateDir, StorageError, paths};
 use caudra_workspace::LocalDocumentRef;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::errors::{internal, json_str};
 use crate::listing::rfc3339;
-use crate::{AcpRuntime, translate};
+use crate::{SessionView, translate};
 
 #[derive(Debug)]
 pub(crate) struct Restored {
+    pub(crate) outputs: HashMap<String, Arc<ToolOutput>>,
     pub(crate) history: Vec<HistoryItem>,
     /// Only set when the session recorded an absolute cwd.
     pub(crate) cwd: Option<PathBuf>,
@@ -51,22 +56,81 @@ pub(crate) struct Restored {
 impl Restored {
     /// The stored name the client is told once the session is open, unless
     /// the session was never named.
-    pub(crate) fn info(&self) -> Option<SessionUpdate> {
+    pub(crate) fn info(&self) -> Option<SessionInfoUpdate> {
         let title = self.title.trim();
         (!title.is_empty())
             .then(|| translate::session_info(title.to_owned(), rfc3339(self.updated_at)))
     }
+
+    /// The bytes the conversation takes as stored, about as many as its
+    /// replay takes.
+    pub(crate) fn history_bytes(&self) -> Result<usize, AcpError> {
+        let mut counted = ByteCount(0);
+        serde_json::to_writer(&mut counted, &self.history).map_err(|e| internal(&e))?;
+        Ok(counted.0)
+    }
 }
 
-/// Remote cwd stays logical; only local legacy relative recordings fall back
-/// to the caller's cwd when replayed.
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the stored conversation of `session_id` holds, unless storage
+/// cannot say at once without loading the conversation: it waits on no
+/// lock and no writer.
+pub(crate) fn stored_bytes(storage: &StateDir, session_id: CaudraId) -> Option<usize> {
+    SessionDatabase::open_read_only_nonblocking(storage)
+        .and_then(|database| database.logical_bytes(session_id))
+        .inspect_err(|error| debug!(%session_id, %error, "stored conversation size not read"))
+        .ok()
+}
+
+fn stored_not_found(session_id: CaudraId, error: &SessionError) -> AcpError {
+    AcpError::resource_not_found(Some(format!("session/{session_id}"))).data(json_str(error))
+}
+
+/// Opens a stored session as the user opening it, which records the
+/// activity retention keys on.
 pub(crate) fn load_history_from(
     storage: &StateDir,
     session_id: CaudraId,
 ) -> Result<Restored, AcpError> {
-    let session = open_stored_session(session_id, storage).map_err(|e| {
-        AcpError::resource_not_found(Some(format!("session/{session_id}"))).data(json_str(&e))
-    })?;
+    let session = open_stored_session(session_id, storage)
+        .map_err(|error| stored_not_found(session_id, &error))?;
+    restored(&session)
+}
+
+/// Reads a stored session on a read-only connection, recording nothing, so
+/// a read never writes to a session another process holds. Only a session
+/// or store that is not there is not found; a store that cannot be read is
+/// an internal error.
+pub(crate) fn read_history_from(
+    storage: &StateDir,
+    session_id: CaudraId,
+) -> Result<Restored, AcpError> {
+    let session: StoredSession = SessionDatabase::open_read_only(storage)
+        .and_then(|database| database.load(session_id))
+        .map_err(|error| match error {
+            SessionError::Storage(StorageError::NotFound(_)) => {
+                stored_not_found(session_id, &error)
+            }
+            error => internal(&error),
+        })?;
+    restored(&session)
+}
+
+/// What `session` holds as it would be restored. Remote cwd stays logical; only
+/// local legacy relative recordings fall back to the caller's cwd when replayed.
+pub(crate) fn restored(session: &StoredSession) -> Result<Restored, AcpError> {
     let recorded = if session
         .workspace_binding()
         .is_some_and(|binding| !binding.is_local())
@@ -83,6 +147,7 @@ pub(crate) fn load_history_from(
     );
     let history = active_history_items(session.messages(), head).map_err(|e| internal(&e))?;
     Ok(Restored {
+        outputs: session.tool_outputs().clone(),
         cwd: recorded,
         usage: session.token_usage,
         by_model: session.usage_by_model().clone(),
@@ -110,14 +175,23 @@ pub(crate) fn replay(
     history: &History,
     cwd: &Path,
     storage: &StateDir,
+    outputs: &HashMap<String, Arc<ToolOutput>>,
 ) -> Vec<SessionUpdate> {
-    translate::replay_history(
+    let mut updates = translate::replay_history(
         registry,
         history,
         cwd,
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
-    )
+    );
+    crate::structured::replay(
+        &mut updates,
+        outputs,
+        history,
+        registry,
+        &crate::structured::policy(cwd),
+    );
+    updates
 }
 
 /// Replays a session this process already runs, from what it has stored so far.
@@ -127,13 +201,14 @@ pub(crate) fn replay_stored(
     session: CaudraId,
     request_cwd: &Path,
 ) -> Result<Vec<SessionUpdate>, AcpError> {
-    let restored = load_history_from(storage, session)?;
+    let restored = read_history_from(storage, session)?;
     let history = History::restored(restored.history).map_err(|e| internal(&e))?;
     Ok(replay(
         registry,
         &history,
         restored.cwd.as_deref().unwrap_or(request_cwd),
         storage,
+        &restored.outputs,
     ))
 }
 
@@ -177,7 +252,7 @@ pub(crate) fn restored_usage(history: &History, model: &Model, cost: Option<f64>
 pub(crate) fn restored_plan(
     target: Option<&StoredPlanTarget>,
     legacy_path: Option<&str>,
-    runtime: &AcpRuntime,
+    runtime: &SessionView,
     session: &SessionRef,
 ) -> Option<PlanTarget> {
     let path = match target {
@@ -219,10 +294,13 @@ pub(crate) fn restored_mode(stored: Option<StoredMode>, plan: Option<&PlanTarget
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::thread;
+
     use caudra_agent::ToolOutput;
     use caudra_agent::permissions::PermissionRequest;
     use caudra_providers::{ContentBlock as MsgBlock, Message, Role, expand_message};
-    use caudra_storage::sessions::Session;
+    use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::PlanRef;
     use tempfile::TempDir;
@@ -230,7 +308,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        OFFLINE_SPEC, PLAN_FILE, SELECTED_SPEC, history_items, stored_local_plan,
+        FRAME_TIMEOUT, OFFLINE_SPEC, PLAN_FILE, SELECTED_SPEC, history_items, stored_local_plan,
     };
 
     /// Neither resolves in the price tables, so nothing can re-price a restored
@@ -253,7 +331,7 @@ mod tests {
             }
         };
         let session_ref = SessionRef::from(CaudraId::generate());
-        let plan = restored_plan(Some(&target), None, &AcpRuntime::default(), &session_ref);
+        let plan = restored_plan(Some(&target), None, &SessionView::default(), &session_ref);
         assert_eq!(plan, None);
         assert_eq!(
             restored_mode(Some(StoredMode::Plan), None),
@@ -472,5 +550,34 @@ mod tests {
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         let err = load_history_from(&dir, CaudraId::generate()).unwrap_err();
         assert_eq!(err.code, AcpError::resource_not_found(None).code);
+    }
+
+    /// Storage held for itself, as a migration or a backup holds it, leaves
+    /// a stored size unread at once instead of waited for.
+    #[test]
+    fn a_stored_size_is_not_waited_for_while_storage_is_held_for_itself() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session: Session<HistoryItem, TokenUsage, ToolOutput> =
+            Session::new(OFFLINE_SPEC, "/project");
+        session.save(&storage).unwrap();
+        let held = File::open(storage.path().join(SESSIONS_DB_LOCK_FILE)).unwrap();
+        held.lock().unwrap();
+        let (read_tx, read) = flume::unbounded();
+
+        let while_held = thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = read_tx.send(stored_bytes(&storage, session.id));
+            });
+            let answer = read.recv_timeout(FRAME_TIMEOUT);
+            held.unlock().unwrap();
+            answer
+        });
+
+        assert_eq!(while_held, Ok(None));
+        assert!(
+            stored_bytes(&storage, session.id).is_some(),
+            "free storage says"
+        );
     }
 }

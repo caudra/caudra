@@ -1,5 +1,6 @@
+use std::collections::BTreeSet;
 use std::env;
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -12,17 +13,21 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_io::{Async, Timer};
+use async_lock::Semaphore;
+use caudra_storage::id::CaudraId;
 use futures_lite::{AsyncReadExt, AsyncWriteExt, future};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::release::{TERMINAL_GONE, deadline_ms};
 use super::topics::validate_patterns;
 use super::work::valid_memberships;
 use super::{
     Delivery, HostInner, MAX_FRAME_BYTES, MAX_LABEL_BYTES, MAX_PATH_BYTES, MAX_SESSIONS,
-    OLDER_RECIPIENT, PROTOCOL_VERSION, PeerInfo, PeerSession, Request, Response, Route,
-    STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
+    NOT_LISTED, OLDER_RECIPIENT, PROTOCOL_VERSION, PeerInfo, PeerSession, RELEASE_LIMIT,
+    RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseWhen, Request, Response,
+    Route, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
     STATUS_UNKNOWN, SendReceipt, lock, valid_handle, valid_token,
 };
 
@@ -32,12 +37,25 @@ const PERMISSION_MASK: u32 = 0o7777;
 const STICKY_BIT: u32 = 0o1000;
 const MAX_SOCKET_PATH: usize = 103;
 const MAX_MANIFEST_BYTES: u64 = 1024;
+/// The hosts taking messages that discovery lists before it is partial.
 const MAX_HOSTS: usize = 32;
 const MAX_DIRECTORY_ENTRIES: usize = 256;
+/// The sessions taking messages that discovery lists before it is partial.
 const MAX_PEERS: usize = 128;
+/// The sessions that only say what they do that discovery lists; it skips
+/// the rest.
+pub(super) const MAX_SHOWN_PEERS: usize = 128;
+/// The hosts discovery asks at once, each holding a descriptor until it
+/// answers. A host that listens has a socket and a manifest, so at most half
+/// of [`MAX_DIRECTORY_ENTRIES`] can keep a query waiting for [`IO_TIMEOUT`],
+/// and they all answer within two rounds, inside [`DISCOVERY_TIMEOUT`].
+const MAX_QUERIES: usize = 64;
 const MAX_CONNECTIONS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a socket with no manifest is kept while it refuses, which a
+/// socket bound a moment before its host listens on it does.
+const UNLISTENED_GRACE: Duration = IO_TIMEOUT;
 const TIMEOUT: &str = "Local peer transport timed out";
 const HUNG_UP: &str = "The recipient hung up without answering";
 pub(super) const PARTIAL: &str =
@@ -69,6 +87,8 @@ pub(super) struct Endpoint {
     socket_identity: Metadata,
     manifest: PathBuf,
     manifest_identity: Metadata,
+    /// The manifest, locked while this host lives, so no bind prunes it.
+    _alive: File,
 }
 
 fn uid() -> u32 {
@@ -290,6 +310,122 @@ impl Directory {
         check_peer_uid(stream.get_ref())?;
         Ok(stream)
     }
+
+    /// Removes what each host gone without cleaning up left among `names`,
+    /// this directory's entries, as [`Self::prune_host`] judges it. Reads at
+    /// most [`MAX_DIRECTORY_ENTRIES`] names, and judges each host they name
+    /// once, by its manifest or its socket, so a bind prunes every host the
+    /// names it read mention, whichever of its two entries comes first,
+    /// except `own`, the binding host, whose socket a probe would leave a
+    /// dead connection on. `directory` is the verified descriptor of this
+    /// one.
+    fn prune_stale(&self, directory: &File, own: &str, names: impl Iterator<Item = OsString>) {
+        let pruned = mentioned_hosts(names)
+            .iter()
+            .filter(|host| *host != own && self.prune_host(directory, host))
+            .count();
+        if pruned > 0 {
+            tracing::debug!(pruned, directory = %self.path.display(), "Pruned stale peer manifests");
+        }
+    }
+
+    /// Removes `host`'s manifest, then its socket, once it is gone: no
+    /// process holds the manifest's lock, which every host holds while it
+    /// lives, and nothing listens on the socket. Both are needed: a host
+    /// whose listen queue is full refuses a connection on macOS, and a host
+    /// from before the lock holds none. A host listens before it publishes
+    /// and incarnations are random, so a socket without a manifest goes
+    /// once nothing listens on it, but only past [`UNLISTENED_GRACE`], since
+    /// a host binds its socket a moment before it listens on it. A manifest
+    /// that is not a plain file, a symlink included, keeps both.
+    fn prune_host(&self, directory: &File, host: &str) -> bool {
+        let manifest = format!("{host}{MANIFEST_SUFFIX}");
+        let socket = format!("{host}{SOCKET_SUFFIX}");
+        let socket_path = self.path.join(&socket);
+        let held = match open_at(directory, &manifest) {
+            Ok(file) => match file.metadata() {
+                Ok(metadata) if metadata.is_file() && file.try_lock().is_ok() => Some(file),
+                _ => return false,
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return false,
+        };
+        if held.is_none() && !older_than(&socket_path, UNLISTENED_GRACE) {
+            return false;
+        }
+        if !nothing_listens(&socket_path) {
+            return false;
+        }
+        if held.is_some() && unlink_at(directory, Path::new(&manifest)).is_err() {
+            return false;
+        }
+        unlink_at(directory, Path::new(&socket)).is_ok() || held.is_some()
+    }
+}
+
+/// The hosts the first [`MAX_DIRECTORY_ENTRIES`] of `names` name, by a
+/// manifest or a socket, each once.
+fn mentioned_hosts(names: impl Iterator<Item = OsString>) -> BTreeSet<String> {
+    names
+        .take(MAX_DIRECTORY_ENTRIES)
+        .filter_map(|name| {
+            let name = name.to_str()?;
+            let host = name
+                .strip_suffix(MANIFEST_SUFFIX)
+                .or_else(|| name.strip_suffix(SOCKET_SUFFIX))?;
+            valid_token(host).then(|| host.to_owned())
+        })
+        .collect()
+}
+
+/// Opens `name` inside `directory` to read, never following a symlink.
+fn open_at(directory: &File, name: &str) -> io::Result<File> {
+    let name = CString::new(name).map_err(io::Error::other)?;
+    // SAFETY: the directory fd and terminated basename remain valid for openat.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful openat returns a new owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Whether `socket` is missing, or is a socket that refuses a connection at
+/// once. A symlink, a connection that succeeds or waits, and any other error
+/// say something may listen.
+fn nothing_listens(socket: &Path) -> bool {
+    match fs::symlink_metadata(socket) {
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+        Ok(metadata) if metadata.file_type().is_socket() => matches!(
+            future::block_on(future::poll_once(Async::<UnixStream>::connect(socket))),
+            Some(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused
+        ),
+        Ok(_) => false,
+    }
+}
+
+/// Whether `entry`, never followed, was last modified at least `grace` ago.
+/// One that is missing, or modified in the future, is not.
+fn older_than(entry: &Path, grace: Duration) -> bool {
+    fs::symlink_metadata(entry)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= grace))
+}
+
+/// Unlinks `name` inside `directory`, never following a symlink.
+fn unlink_at(directory: &File, name: &Path) -> Result<(), String> {
+    let name = c_string(name)?;
+    // SAFETY: the directory fd and terminated basename remain valid for unlinkat.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 impl Endpoint {
@@ -329,6 +465,13 @@ impl Endpoint {
             return Err(UNSAFE_ENTRY.into());
         }
         private(&current, false)?;
+        if let Ok(entries) = fs::read_dir(&directory.path) {
+            directory.prune_stale(
+                &dir,
+                incarnation,
+                entries.map_while(Result::ok).map(|entry| entry.file_name()),
+            );
+        }
         let manifest = directory
             .path
             .join(format!("{incarnation}{MANIFEST_SUFFIX}"));
@@ -343,6 +486,7 @@ impl Endpoint {
                 .map_err(|error| error.to_string())?;
             let identity = file.metadata().map_err(|error| error.to_string())?;
             private(&identity, false)?;
+            file.try_lock().map_err(|error| error.to_string())?;
             let bytes = serde_json::to_vec(&Manifest {
                 version: PROTOCOL_VERSION,
                 incarnation: incarnation.into(),
@@ -354,10 +498,10 @@ impl Endpoint {
                 .and_then(|()| fs::hard_link(&temporary, &manifest));
             remove_owned(&temporary, &identity);
             published.map_err(|error| error.to_string())?;
-            Ok::<_, String>(identity)
+            Ok::<_, String>((file, identity))
         })();
-        let manifest_identity = match published {
-            Ok(identity) => identity,
+        let (alive, manifest_identity) = match published {
+            Ok(published) => published,
             Err(error) => {
                 remove_owned(&socket, &socket_identity);
                 return Err(error);
@@ -369,6 +513,7 @@ impl Endpoint {
             socket_identity,
             manifest,
             manifest_identity,
+            _alive: alive,
         };
         let listener = Async::new(listener).map_err(|error| error.to_string())?;
         Ok((endpoint, listener))
@@ -397,7 +542,7 @@ impl Drop for Endpoint {
 }
 
 #[cfg(target_os = "linux")]
-fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
+pub(crate) fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
     let mut credential = libc::ucred {
         pid: 0,
         uid: 0,
@@ -424,7 +569,7 @@ fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
+pub(crate) fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
     let mut peer_uid = 0;
     let mut peer_gid = 0;
     // SAFETY: getpeereid receives valid output pointers and a live socket fd.
@@ -439,7 +584,7 @@ fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn check_peer_uid(_stream: &UnixStream) -> Result<(), String> {
+pub(crate) fn check_peer_uid(_stream: &UnixStream) -> Result<(), String> {
     Err("Local peer credentials are unsupported on this Unix platform".into())
 }
 
@@ -546,13 +691,46 @@ pub(super) fn listen(host: Weak<HostInner>, listener: Async<UnixListener>) -> sm
             let host = host.clone();
             smol::spawn(async move {
                 let _permit = permit;
-                let _ = timeout(IO_TIMEOUT, async {
+                let Ok(request) = timeout(IO_TIMEOUT, async {
                     check_peer_uid(stream.get_ref())?;
-                    let request = read_frame(&mut stream).await?;
-                    let response = host.upgrade().ok_or("Peer host closed")?.handle(request);
-                    write_frame(&mut stream, &response).await
+                    read_frame(&mut stream).await
                 })
-                .await;
+                .await
+                else {
+                    return;
+                };
+                let Some(host) = host.upgrade() else {
+                    return;
+                };
+                // A take-over waits on this process's loop, up to its own
+                // deadline or until the asker hangs up, which leaves the
+                // request abandoned; everything else answers at once.
+                let response = match request {
+                    Request::Release {
+                        version,
+                        host: incarnation,
+                        session,
+                        when,
+                        deadline_ms,
+                    } if version == PROTOCOL_VERSION && incarnation == host.incarnation => {
+                        let hung_up = async {
+                            let _ = (&stream).read(&mut [0; 1]).await;
+                            None
+                        };
+                        let Some(response) = future::or(
+                            async { Some(host.release(session, when, deadline_ms).await) },
+                            hung_up,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        response
+                    }
+                    request => host.handle(request),
+                };
+                drop(host);
+                let _ = timeout(IO_TIMEOUT, write_frame(&mut stream, &response)).await;
             })
             .detach();
         }
@@ -643,80 +821,259 @@ pub(super) async fn deliver(
     })
 }
 
-pub(super) async fn discover(directory: &Directory) -> Result<Vec<PeerInfo>, String> {
-    timeout(DISCOVERY_TIMEOUT, async {
-        directory.verify()?;
-        let mut hosts = Vec::new();
-        for (index, entry) in fs::read_dir(&directory.path)
-            .map_err(|error| error.to_string())?
-            .enumerate()
-        {
-            if index >= MAX_DIRECTORY_ENTRIES {
-                return Err(PARTIAL.into());
-            }
-            let entry = entry.map_err(|error| error.to_string())?;
-            let name = entry.file_name();
-            let Some(host) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(MANIFEST_SUFFIX))
-                .filter(|host| valid_token(host))
-            else {
+async fn list_peers(directory: &Directory, host: &str) -> Result<Response, String> {
+    let mut stream = directory.connect(host).await?;
+    write_frame(
+        &mut stream,
+        &Request::List {
+            version: PROTOCOL_VERSION,
+            host: host.to_owned(),
+        },
+    )
+    .await?;
+    read_frame::<Response>(&mut stream).await
+}
+
+/// Every host with a manifest in `directory`, by name.
+fn hosts(directory: &Directory) -> Result<Vec<String>, String> {
+    directory.verify()?;
+    let mut hosts = Vec::new();
+    for (index, entry) in fs::read_dir(&directory.path)
+        .map_err(|error| error.to_string())?
+        .enumerate()
+    {
+        if index >= MAX_DIRECTORY_ENTRIES {
+            return Err(PARTIAL.into());
+        }
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let Some(host) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(MANIFEST_SUFFIX))
+            .filter(|host| valid_token(host))
+        else {
+            continue;
+        };
+        hosts.push(host.to_owned());
+    }
+    hosts.sort();
+    Ok(hosts)
+}
+
+/// Asks the host process `holder` runs to let go of `session`, as
+/// [`super::release_session`] says. Only a host whose socket that process
+/// listens on is asked. No listing is asked for first, so a frozen terminal
+/// is asked too: its answer is waited for until the deadline, past which it
+/// refuses to act once it wakes.
+pub(super) async fn release(
+    directory: &Directory,
+    session: CaudraId,
+    holder: u32,
+    when: ReleaseWhen,
+    within: Duration,
+) -> Result<Option<i64>, ReleaseFailure> {
+    let within = within.min(RELEASE_LIMIT);
+    let deadline_ms = deadline_ms(within);
+    let asked = async {
+        let hosts = hosts(directory).map_err(ReleaseFailure::Unavailable)?;
+        let mut found = None;
+        for host in hosts {
+            let Ok(stream) = timeout(IO_TIMEOUT, directory.connect(&host)).await else {
                 continue;
             };
-            if hosts.len() == MAX_HOSTS {
-                return Err(PARTIAL.into());
+            if peer_pid(stream.get_ref()).is_ok_and(|pid| pid == holder) {
+                found = Some((host, stream));
+                break;
             }
-            hosts.push(host.to_owned());
         }
-        hosts.sort();
-        let mut peers = Vec::new();
-        for host in hosts {
-            let response = timeout(IO_TIMEOUT, async {
-                let mut stream = directory.connect(&host).await?;
-                write_frame(
-                    &mut stream,
-                    &Request::List {
-                        version: PROTOCOL_VERSION,
-                        host: host.clone(),
-                    },
-                )
-                .await?;
-                read_frame::<Response>(&mut stream).await
+        let (host, mut stream) = found.ok_or(ReleaseFailure::NotListed)?;
+        let request = Request::Release {
+            version: PROTOCOL_VERSION,
+            host,
+            session,
+            when,
+            deadline_ms,
+        };
+        write_frame(&mut stream, &request)
+            .await
+            .map_err(ReleaseFailure::Gone)?;
+        match read_response(&mut stream)
+            .await
+            .map_err(ReleaseFailure::Gone)?
+        {
+            Some(Response::Released { write_version }) => Ok(write_version),
+            Some(Response::Error { reason }) if reason == RELEASE_TIMED_OUT => {
+                Err(ReleaseFailure::TimedOut)
+            }
+            Some(Response::Error { reason }) if reason == NOT_LISTED => {
+                Err(ReleaseFailure::NotListed)
+            }
+            Some(Response::Error { reason }) if reason == RELEASE_UNSAVED_EDITS => {
+                Err(ReleaseFailure::UnsavedEdits)
+            }
+            Some(Response::Error { reason }) if reason == TERMINAL_GONE => {
+                Err(ReleaseFailure::Gone(reason))
+            }
+            Some(Response::Error { reason }) => Err(ReleaseFailure::Refused(reason)),
+            None => Err(ReleaseFailure::Gone(HUNG_UP.into())),
+            Some(_) => Err(ReleaseFailure::Unavailable(
+                "Invalid peer release response".into(),
+            )),
+        }
+    };
+    future::race(asked, async {
+        Timer::after(within).await;
+        Err(ReleaseFailure::TimedOut)
+    })
+    .await
+}
+
+/// The process listening on the other end of `stream`.
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Result<u32, String> {
+    let mut credential = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: both output buffers match the supplied lengths and remain live.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credential as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    u32::try_from(credential.pid).map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Result<u32, String> {
+    let mut pid: libc::pid_t = 0;
+    let mut length = size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: the output buffer matches the supplied length and remains live.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    u32::try_from(pid).map_err(|error| error.to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_pid(_stream: &UnixStream) -> Result<u32, String> {
+    Err("Local peer processes are unnamed on this Unix platform".into())
+}
+
+/// Whether `peer`, as `host` listed it, is one of its sessions and within
+/// what a peer may list.
+fn listable(host: &str, peer: &PeerInfo) -> bool {
+    Route::parse(&peer.target)
+        .is_ok_and(|route| route.host == host && route.session == peer.session_id)
+        && peer.name.len() <= MAX_LABEL_BYTES
+        && peer.handle.as_deref().is_none_or(valid_handle)
+        && peer.cwd.as_os_str().len() <= MAX_PATH_BYTES
+        && validate_patterns(&peer.topics).is_ok()
+        && valid_memberships(&peer.groups)
+}
+
+/// The sessions every host here lists. Up to [`MAX_QUERIES`] hosts are asked
+/// at once, each within [`IO_TIMEOUT`], and one that is gone, refuses, or
+/// does not answer in time is skipped, so a suspended terminal costs one
+/// deadline and hides nothing else. Only hosts and sessions that take
+/// messages count against [`MAX_HOSTS`] and [`MAX_PEERS`], so sessions that
+/// only say what they do never make discovery partial: one that is not
+/// valid, past its host's [`MAX_SESSIONS`], or past [`MAX_SHOWN_PEERS`] in
+/// all, by host and then by session, is skipped. A reply that is not a
+/// listing still is partial, as nothing before it says whether its host
+/// takes messages.
+pub(super) async fn discover(directory: &Directory) -> Result<Vec<PeerInfo>, String> {
+    timeout(DISCOVERY_TIMEOUT, async {
+        let hosts = hosts(directory)?;
+        let slots = Arc::new(Semaphore::new(MAX_QUERIES));
+        let queries: Vec<_> = hosts
+            .into_iter()
+            .map(|host| {
+                let directory = directory.clone();
+                let slots = Arc::clone(&slots);
+                smol::spawn(async move {
+                    let _slot = slots.acquire_arc().await;
+                    let response = timeout(IO_TIMEOUT, list_peers(&directory, &host)).await;
+                    (host, response)
+                })
             })
-            .await;
+            .collect();
+        let mut peers = Vec::new();
+        let mut messaging_hosts = 0;
+        let mut messaging_peers = 0;
+        let mut shown = 0;
+        let mut skipped = 0;
+        for query in queries {
+            let (host, response) = query.await;
             match response {
                 Ok(Response::Peers {
                     version,
-                    peers: found,
+                    peers: mut found,
                 }) if version == PROTOCOL_VERSION => {
-                    if found.len() > MAX_SESSIONS || peers.len() + found.len() > MAX_PEERS {
+                    // Every closed terminal leaves its manifest behind, so only
+                    // hosts that answer count against the cap.
+                    let messaging = found.iter().filter(|peer| !peer.status_only).count();
+                    if messaging > MAX_SESSIONS {
                         return Err(PARTIAL.into());
                     }
+                    if messaging > 0 {
+                        messaging_hosts += 1;
+                        messaging_peers += messaging;
+                    }
+                    if messaging_hosts > MAX_HOSTS || messaging_peers > MAX_PEERS {
+                        return Err(PARTIAL.into());
+                    }
+                    found.sort_by_key(|peer| peer.status_only.then_some(peer.session_id));
+                    let mut listed = 0;
                     for peer in found {
-                        let route = Route::parse(&peer.target)?;
-                        if route.host != host
-                            || route.session != peer.session_id
-                            || peer.name.len() > MAX_LABEL_BYTES
-                            || peer
-                                .handle
-                                .as_deref()
-                                .is_some_and(|handle| !valid_handle(handle))
-                            || peer.cwd.as_os_str().len() > MAX_PATH_BYTES
-                            || validate_patterns(&peer.topics).is_err()
-                            || !valid_memberships(&peer.groups)
-                        {
-                            return Err("Invalid discovered peer metadata".into());
+                        let valid = listable(&host, &peer);
+                        if !peer.status_only {
+                            if !valid {
+                                return Err("Invalid discovered peer metadata".into());
+                            }
+                        } else if !valid || listed == MAX_SESSIONS || shown == MAX_SHOWN_PEERS {
+                            skipped += 1;
+                            continue;
+                        } else {
+                            shown += 1;
                         }
+                        listed += 1;
                         peers.push(peer);
                     }
                 }
-                // Stale manifests are expected after a crash. They are never removed
-                // by discovery, which cannot prove ownership of a live replacement.
-                Err(reason) if reason != TIMEOUT => {
-                    tracing::debug!(reason, "Peer discovery skipped unavailable host")
+                // Stale manifests are expected after a crash, and a suspended
+                // host never answers. Discovery skips both and removes nothing;
+                // the next host to bind prunes those nothing listens on.
+                Err(reason) => {
+                    tracing::debug!(reason, host, "Peer discovery skipped unavailable host")
                 }
-                _ => return Err(PARTIAL.into()),
+                Ok(_) => return Err(PARTIAL.into()),
             }
+        }
+        if skipped > 0 {
+            tracing::debug!(
+                skipped,
+                shown,
+                "Peer discovery skipped sessions that only say what they do"
+            );
         }
         Ok(peers)
     })
@@ -732,13 +1089,20 @@ pub(super) async fn discover(directory: &Directory) -> Result<Vec<PeerInfo>, Str
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::ffi::{CString, OsString};
     use std::fs::{self, Permissions};
+    use std::io;
+    use std::mem;
     use std::ops::Not;
-    use std::os::unix::fs::{PermissionsExt, chown, symlink};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use async_io::Async;
     use caudra_config::InboundPolicy;
@@ -751,10 +1115,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DIRECTORY_MODE, Directory, Endpoint, FILE_MODE, MAX_DIRECTORY_ENTRIES, MAX_FRAME_BYTES,
-        OLDER_RECIPIENT, PARTIAL, PERMISSION_MASK, Request, Response, STATUS_HELD, STATUS_QUEUED,
-        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNKNOWN, SendReceipt, UNSAFE_ENTRY,
-        check_peer_uid, discover, make_private_directory, read_frame, uid, write_frame,
+        DIRECTORY_MODE, Directory, Endpoint, FILE_MODE, IO_TIMEOUT, MANIFEST_SUFFIX,
+        MAX_DIRECTORY_ENTRIES, MAX_FRAME_BYTES, MAX_HOSTS, MAX_LABEL_BYTES, MAX_SESSIONS,
+        MAX_SHOWN_PEERS, Manifest, OLDER_RECIPIENT, PARTIAL, PERMISSION_MASK, PROTOCOL_VERSION,
+        PeerInfo, Request, Response, SOCKET_SUFFIX, STATUS_HELD, STATUS_QUEUED,
+        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNKNOWN, SendReceipt, UNLISTENED_GRACE,
+        UNSAFE_ENTRY, check_peer_uid, discover, make_private_directory, read_frame, uid,
+        write_frame,
     };
     use crate::AgentMode;
     use crate::peers::tests::{descriptor, directory};
@@ -768,6 +1135,21 @@ mod tests {
     const AUTOMATION: &str = "nightly-digest";
     const TEXT: &str = "The nightly build failed";
     const REQUEST_ID: &str = "automation:fire-1:0";
+    /// Past the hosts one bind can prune within its enumeration cap, and
+    /// past the cap a directory holding them all would reach.
+    const GONE_HOSTS: usize = 200;
+    /// Named as no incarnation is.
+    const MISNAMED_HOST: &str = "not-a-host";
+    /// Sessions a host lists past what it may.
+    const PAST_A_HOSTS_CAP: usize = 4;
+    /// The sessions listed first that a host may not list.
+    const INVALID_LISTED: usize = 3;
+    /// Hosts listed whole before the one the cap cuts through.
+    const WHOLE_HOSTS: usize = 2;
+    const WHOLE_HOST_SESSIONS: usize = 50;
+    /// More than the cap leaves room for after the whole hosts.
+    const CUT_HOST_SESSIONS: usize = 40;
+    const INSERTED_SESSIONS: usize = 20;
 
     /// A send request as a peer from before the automation marker reads it.
     #[derive(Serialize, Deserialize)]
@@ -925,6 +1307,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_owner_can_reach_a_bound_socket() {
+        let directory = directory();
+        let (endpoint, _listener) = Endpoint::bind(open(&directory), &token().unwrap()).unwrap();
+
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & PERMISSION_MASK;
+
+        assert_eq!(mode(&endpoint.socket), FILE_MODE);
+        assert_eq!(mode(&endpoint.manifest), FILE_MODE);
+        assert_eq!(mode(directory.path()), DIRECTORY_MODE);
+    }
+
+    #[test]
     fn manifest_mode_is_checked_before_reading() {
         let directory = directory();
         let id = token().unwrap();
@@ -946,6 +1340,406 @@ mod tests {
             smol::block_on(discover(&endpoint.directory)).unwrap_err(),
             PARTIAL
         );
+    }
+
+    /// Leaves what a host named `host` that went without cleaning up leaves:
+    /// its manifest and a socket nothing listens on. Nothing binds meanwhile,
+    /// so nothing prunes.
+    fn left_by(directory: &TempDir, host: &str) -> (PathBuf, PathBuf) {
+        let (manifest, socket, listener) = published_by(directory, host);
+        drop(listener);
+        (manifest, socket)
+    }
+
+    /// What a host named `host` publishes, as one from before the lock does:
+    /// its manifest, unlocked, and the socket it listens on.
+    fn published_by(directory: &TempDir, host: &str) -> (PathBuf, PathBuf, UnixListener) {
+        let socket = directory.path().join(format!("{host}{SOCKET_SUFFIX}"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, Permissions::from_mode(FILE_MODE)).unwrap();
+        let manifest = directory.path().join(format!("{host}{MANIFEST_SUFFIX}"));
+        let written = Manifest {
+            version: PROTOCOL_VERSION,
+            incarnation: host.to_owned(),
+            socket: format!("{host}{SOCKET_SUFFIX}"),
+        };
+        fs::write(&manifest, serde_json::to_vec(&written).unwrap()).unwrap();
+        fs::set_permissions(&manifest, Permissions::from_mode(FILE_MODE)).unwrap();
+        (manifest, socket, listener)
+    }
+
+    fn gone_host(directory: &TempDir) -> (PathBuf, PathBuf) {
+        left_by(directory, &token().unwrap())
+    }
+
+    fn live_host(directory: &TempDir) -> (PeerHost, PeerSession) {
+        let host =
+            PeerHost::start_in(directory.path().to_owned(), Arc::new(AtomicUsize::new(0))).unwrap();
+        let session = host
+            .register(descriptor(directory.path(), InboundPolicy::Auto))
+            .unwrap();
+        (host, session)
+    }
+
+    fn bind_another(directory: &TempDir) -> (Endpoint, Async<UnixListener>) {
+        Endpoint::bind(open(directory), &token().unwrap()).unwrap()
+    }
+
+    fn present(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    #[test]
+    fn hosts_gone_since_the_last_bind_do_not_hide_live_ones() {
+        let directory = directory();
+        let (_host, session) = live_host(&directory);
+        for _ in 0..=MAX_HOSTS {
+            gone_host(&directory);
+        }
+
+        let peers = smol::block_on(discover(&open(&directory))).unwrap();
+
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].session_id, session.session_id());
+    }
+
+    #[test_case(false; "refusing_socket")]
+    #[test_case(true; "missing_socket")]
+    fn a_gone_host_is_pruned_at_bind(socket_removed: bool) {
+        let directory = directory();
+        let (manifest, socket) = gone_host(&directory);
+        if socket_removed {
+            fs::remove_file(&socket).unwrap();
+        }
+
+        let _bound = bind_another(&directory);
+
+        assert!(!present(&manifest));
+        assert!(!present(&socket));
+    }
+
+    #[test]
+    fn a_live_host_is_kept_at_bind() {
+        let directory = directory();
+        let (live, _listener) = bind_another(&directory);
+
+        let _bound = bind_another(&directory);
+
+        assert!(present(&live.manifest));
+        assert!(present(&live.socket));
+    }
+
+    /// A live host whose socket refuses, as one whose listen queue is full
+    /// does on macOS, holds its manifest's lock, so a bind keeps it.
+    #[test]
+    fn a_live_host_whose_socket_refuses_is_kept_at_bind() {
+        let directory = directory();
+        let (live, _listener) = bind_another(&directory);
+        fs::remove_file(&live.socket).unwrap();
+        drop(UnixListener::bind(&live.socket).unwrap());
+
+        let _bound = bind_another(&directory);
+
+        assert!(present(&live.manifest));
+        assert!(present(&live.socket));
+    }
+
+    /// A host from before the lock holds none, so only its listening socket
+    /// keeps it.
+    #[test]
+    fn a_host_from_before_the_lock_is_kept_while_it_listens() {
+        let directory = directory();
+        let (manifest, socket, _listener) = published_by(&directory, &token().unwrap());
+
+        let _bound = bind_another(&directory);
+
+        assert!(present(&manifest));
+        assert!(present(&socket));
+    }
+
+    /// A socket bound and not listened on yet, as a host's is for a moment
+    /// before it publishes, the way one bound by a host that went refuses.
+    fn bound_not_listening(socket: &Path) -> OwnedFd {
+        // SAFETY: socket has no memory preconditions.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: a successful socket returns a new owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: sockaddr_un is plain data, valid when zeroed.
+        let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
+        address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).unwrap();
+        for (slot, &byte) in address
+            .sun_path
+            .iter_mut()
+            .zip(socket.as_os_str().as_bytes())
+        {
+            *slot = libc::c_char::from_ne_bytes([byte]);
+        }
+        let length = libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_un>()).unwrap();
+        // SAFETY: the descriptor is live and the address outlives the call.
+        let bound = unsafe { libc::bind(fd.as_raw_fd(), (&raw const address).cast(), length) };
+        assert_eq!(bound, 0, "{}", io::Error::last_os_error());
+        fd
+    }
+
+    /// Sets `entry`'s modification time `by` into the past, never following it.
+    fn age(entry: &Path, by: Duration) {
+        let since = (SystemTime::now() - by).duration_since(UNIX_EPOCH).unwrap();
+        let time = libc::timespec {
+            tv_sec: libc::time_t::try_from(since.as_secs()).unwrap(),
+            tv_nsec: since.subsec_nanos().into(),
+        };
+        let path = CString::new(entry.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is terminated and the times outlive the call.
+        let changed = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                [time, time].as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        assert_eq!(changed, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// A socket with no manifest that refuses goes once it is older than a
+    /// host takes from binding to listening, and stays while it is younger.
+    #[test_case(true; "older_than_the_grace")]
+    #[test_case(false; "bound_a_moment_ago")]
+    fn a_socket_without_a_manifest_is_pruned_once_nothing_listens_past_its_grace(old: bool) {
+        let directory = directory();
+        let orphan = directory
+            .path()
+            .join(format!("{}{SOCKET_SUFFIX}", token().unwrap()));
+        let _bound_only = bound_not_listening(&orphan);
+        if old {
+            age(&orphan, UNLISTENED_GRACE * 2);
+        }
+
+        let _bound = bind_another(&directory);
+
+        assert_eq!(present(&orphan), !old);
+    }
+
+    #[test]
+    fn entries_not_named_as_a_host_or_symlinked_are_kept_at_bind() {
+        let directory = directory();
+        let (misnamed, misnamed_socket) = left_by(&directory, MISNAMED_HOST);
+        let (linked_manifest, linked) = gone_host(&directory);
+        fs::remove_file(&linked).unwrap();
+        symlink(directory.path().join(MISNAMED_HOST), &linked).unwrap();
+
+        let _bound = bind_another(&directory);
+
+        for kept in [misnamed, misnamed_socket, linked_manifest, linked] {
+            assert!(present(&kept), "{}", kept.display());
+        }
+    }
+
+    fn sockets_first(names: &mut [OsString]) {
+        names.sort_by_key(|name| {
+            (
+                !name.to_string_lossy().ends_with(SOCKET_SUFFIX),
+                name.clone(),
+            )
+        });
+    }
+
+    fn manifests_first(names: &mut [OsString]) {
+        names.sort_by_key(|name| {
+            (
+                !name.to_string_lossy().ends_with(MANIFEST_SUFFIX),
+                name.clone(),
+            )
+        });
+    }
+
+    /// Each host's two entries side by side, so the names one bind reads
+    /// mention the fewest hosts.
+    fn pairs(names: &mut [OsString]) {
+        names.sort();
+    }
+
+    /// One bind leaves discovery complete past [`MAX_DIRECTORY_ENTRIES`]
+    /// entries gone hosts left, whichever order the directory lists them
+    /// in: the names it reads mention at least half that many hosts.
+    #[test_case(sockets_first; "sockets_first")]
+    #[test_case(manifests_first; "manifests_first")]
+    #[test_case(pairs; "pairs")]
+    fn many_hosts_gone_leave_discovery_complete_after_one_bind(order: fn(&mut [OsString])) {
+        let directory = directory();
+        let (_host, session) = live_host(&directory);
+        for _ in 0..GONE_HOSTS {
+            gone_host(&directory);
+        }
+        let mut names: Vec<OsString> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(names.len() > MAX_DIRECTORY_ENTRIES);
+        order(&mut names);
+        let opened = open(&directory);
+
+        opened.prune_stale(
+            &opened.verify().unwrap(),
+            &token().unwrap(),
+            names.into_iter(),
+        );
+
+        let peers = smol::block_on(discover(&opened)).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].session_id, session.session_id());
+    }
+
+    /// A host that takes connections and never answers, as a suspended one
+    /// does, is skipped, and hosts are asked at once, so two of them cost
+    /// one deadline.
+    #[test]
+    fn hosts_that_never_answer_are_skipped_within_one_deadline() {
+        let directory = directory();
+        let (_host, session) = live_host(&directory);
+        let _hung: Vec<_> = (0..2)
+            .map(|_| published_by(&directory, &token().unwrap()))
+            .collect();
+        let started = Instant::now();
+
+        let peers = smol::block_on(discover(&open(&directory))).unwrap();
+
+        assert!(started.elapsed() < IO_TIMEOUT * 2);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].session_id, session.session_id());
+    }
+
+    /// A session of `host` that only says what it does.
+    fn shown_by(host: &str, session: CaudraId) -> PeerInfo {
+        PeerInfo {
+            target: Route {
+                host: host.to_owned(),
+                session,
+                generation: token().unwrap(),
+            }
+            .target(),
+            session_id: session,
+            name: String::new(),
+            handle: None,
+            cwd: PathBuf::new(),
+            busy: false,
+            blocked: false,
+            inbound: InboundPolicy::Refuse,
+            topics: Vec::new(),
+            broadcasts: false,
+            groups: Vec::new(),
+            status: None,
+            status_only: true,
+        }
+    }
+
+    fn shown_sessions(host: &str, count: usize) -> Vec<PeerInfo> {
+        (0..count)
+            .map(|_| shown_by(host, CaudraId::generate()))
+            .collect()
+    }
+
+    /// A host named `host` that answers every list with what `listing`
+    /// holds by then.
+    fn listing_host(
+        directory: &TempDir,
+        host: &str,
+        listing: Arc<Mutex<Vec<PeerInfo>>>,
+    ) -> smol::Task<()> {
+        let (_manifest, _socket, listener) = published_by(directory, host);
+        let listener = Async::new(listener).unwrap();
+        smol::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_frame::<Request>(&mut stream).await;
+                let peers = lock(&listing).clone();
+                let response = Response::Peers {
+                    version: PROTOCOL_VERSION,
+                    peers,
+                };
+                let _ = write_frame(&mut stream, &response).await;
+            }
+        })
+    }
+
+    fn shown_in(peers: &[PeerInfo]) -> BTreeSet<CaudraId> {
+        peers
+            .iter()
+            .filter(|peer| peer.status_only)
+            .map(|peer| peer.session_id)
+            .collect()
+    }
+
+    /// Sessions that only say what they do and a host may not list, one not
+    /// its own, one past what a peer may list, one with no route, and those
+    /// past its own cap, are skipped and leave messaging complete.
+    #[test]
+    fn a_host_listing_only_what_sessions_do_never_makes_discovery_partial() {
+        let directory = directory();
+        let (_host, session) = live_host(&directory);
+        let name = token().unwrap();
+        let mut listing = shown_sessions(&name, MAX_SESSIONS + PAST_A_HOSTS_CAP);
+        listing[0].target = Route {
+            host: token().unwrap(),
+            session: listing[0].session_id,
+            generation: token().unwrap(),
+        }
+        .target();
+        listing[1].name = "x".repeat(MAX_LABEL_BYTES + 1);
+        listing[2].target = MISNAMED_HOST.into();
+        let valid: BTreeSet<CaudraId> = listing[INVALID_LISTED..]
+            .iter()
+            .map(|peer| peer.session_id)
+            .take(MAX_SESSIONS)
+            .collect();
+        let _listing = listing_host(&directory, &name, Arc::new(Mutex::new(listing)));
+
+        let peers = smol::block_on(discover(&open(&directory))).unwrap();
+
+        assert_eq!(
+            peers
+                .iter()
+                .filter(|peer| !peer.status_only)
+                .map(|peer| peer.session_id)
+                .collect::<Vec<_>>(),
+            [session.session_id()]
+        );
+        assert_eq!(shown_in(&peers), valid);
+    }
+
+    /// The cap cuts a host's sessions by id, whatever order it lists them
+    /// in, so the same are kept run after run and as the host lists more.
+    #[test]
+    fn a_host_the_cap_cuts_through_keeps_its_first_sessions() {
+        let directory = directory();
+        let mut hosts: Vec<String> = (0..WHOLE_HOSTS + 1).map(|_| token().unwrap()).collect();
+        hosts.sort();
+        let cut = hosts.pop().unwrap();
+        let mut kept = BTreeSet::new();
+        let _whole: Vec<_> = hosts
+            .iter()
+            .map(|host| {
+                let listing = shown_sessions(host, WHOLE_HOST_SESSIONS);
+                kept.extend(listing.iter().map(|peer| peer.session_id));
+                listing_host(&directory, host, Arc::new(Mutex::new(listing)))
+            })
+            .collect();
+        let room = MAX_SHOWN_PEERS - kept.len();
+        let mut listing = shown_sessions(&cut, CUT_HOST_SESSIONS);
+        kept.extend(listing.iter().map(|peer| peer.session_id).take(room));
+        listing.reverse();
+        let listing = Arc::new(Mutex::new(listing));
+        let _cut = listing_host(&directory, &cut, Arc::clone(&listing));
+        let opened = open(&directory);
+
+        let first = shown_in(&smol::block_on(discover(&opened)).unwrap());
+        let again = shown_in(&smol::block_on(discover(&opened)).unwrap());
+        lock(&listing).splice(0..0, shown_sessions(&cut, INSERTED_SESSIONS));
+        let after_inserts = shown_in(&smol::block_on(discover(&opened)).unwrap());
+
+        assert_eq!(first, kept);
+        assert_eq!(again, kept);
+        assert_eq!(after_inserts, kept);
     }
 
     #[test]

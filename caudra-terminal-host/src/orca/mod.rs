@@ -47,6 +47,22 @@ pub const PANE_ENVIRONMENT: &[&str] = &[
     ORCA_RELAY_NODE_PATH,
     ORCA_RELAY_SOCKET_PATH,
 ];
+/// The variables Orca points at a directory of its own for the agents its
+/// terminals run, each with the variables that record Orca's value, so one
+/// equal to a record is Orca's overlay rather than the user's own
+/// (`host-env/assembly.ts`). Orca's data account, its `XDG_DATA_HOME` and
+/// `XDG_STATE_HOME`, is not among them: Caudra keeps its own data there, so a
+/// browser terminal's `caudra` finds the sessions its server shows.
+pub(crate) const OVERLAYS: &[(&str, &[&str])] = &[
+    ("OPENCODE_CONFIG_DIR", &["ORCA_OPENCODE_CONFIG_DIR"]),
+    (
+        "PI_CODING_AGENT_DIR",
+        &["ORCA_PI_CODING_AGENT_DIR", "ORCA_OMP_CODING_AGENT_DIR"],
+    ),
+    ("CODEX_HOME", &["ORCA_CODEX_HOME"]),
+    ("MIMOCODE_HOME", &["ORCA_MIMOCODE_HOME"]),
+    ("CLAUDE_CONFIG_DIR", &["ORCA_CLAUDE_INJECTED_CONFIG_DIR"]),
+];
 const SKILL_NAME: &str = "orca";
 const SKILL_ARGS: [&str; 3] = ["skills", "get", "orca-cli"];
 const SKILL_DESCRIPTION: &str = "Control Orca, the terminal app this session runs in: inspect and drive its worktrees, terminals and the agents running in them. Use only when the user asks for Orca.";

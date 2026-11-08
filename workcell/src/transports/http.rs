@@ -1,6 +1,6 @@
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, Mutex as SyncMutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -103,20 +103,10 @@ pub enum ShutdownOutcome {
 }
 
 struct HttpServerInner {
-    lifecycle: Arc<SyncMutex<Option<WorkcellServer>>>,
     shutdown: CancellationToken,
     task: Mutex<Option<JoinHandle<Result<(), std::io::Error>>>>,
     abort: AbortHandle,
     state_tx: watch::Sender<ServeState>,
-}
-
-impl HttpServerInner {
-    fn server(&self) -> Option<WorkcellServer> {
-        self.lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
 }
 
 #[derive(Clone)]
@@ -172,8 +162,6 @@ impl HttpServer {
             .with_sse_retry(Some(SSE_RETRY))
             .with_cancellation_token(shutdown.child_token())
             .with_allowed_hosts(configuration.allowed_hosts.clone());
-        let lifecycle = Arc::new(SyncMutex::new(Some(server.clone())));
-        let task_server = server.clone();
         let service: StreamableHttpService<WorkcellServer, NeverSessionManager> =
             StreamableHttpService::new(
                 move || Ok(server.clone()),
@@ -204,17 +192,10 @@ impl HttpServer {
         let (state_tx, _state_rx) = watch::channel(ServeState::Running);
         let task_shutdown = shutdown.clone();
         let task_state = state_tx.clone();
-        let task_lifecycle = lifecycle.clone();
         let task = tokio::spawn(async move {
             let result = axum::serve(listener, router)
                 .with_graceful_shutdown(task_shutdown.cancelled_owned())
                 .await;
-            task_server.shutdown().await;
-            drop(task_server);
-            task_lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
             task_state.send_replace(if result.is_ok() {
                 ServeState::Completed
             } else {
@@ -227,7 +208,6 @@ impl HttpServer {
             address,
             bind_mode: configuration.bind_mode,
             inner: Arc::new(HttpServerInner {
-                lifecycle,
                 shutdown,
                 task: Mutex::new(Some(task)),
                 abort,
@@ -280,14 +260,6 @@ impl HttpServer {
                         ServeState::Completed | ServeState::Forced => break,
                     }
                 }
-                if let Some(server) = self.inner.server() {
-                    server.shutdown().await;
-                }
-                self.inner
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
                 Ok(())
             })
             .await

@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use caudra_agent::session::persist::SessionWriter;
 use caudra_storage::StateDir;
 use caudra_storage::sessions::{SessionError, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -12,7 +13,6 @@ use caudra_terminal_host::resume::resume_command_line;
 use caudra_terminal_host::workspaces::{PaneSite, Workspaces};
 use tracing::warn;
 
-use crate::storage_writer::StorageWriter;
 use crate::{AppSession, SessionTab};
 
 const NOTICE_SEPARATOR: &str = ". ";
@@ -39,7 +39,7 @@ pub(super) fn opens_in_host_tab(session: &AppSession, remote: bool, ephemeral: b
 /// the tab takes the session.
 pub(super) fn open_in_host_tab(
     host: &dyn Workspaces,
-    writer: &StorageWriter,
+    writer: &SessionWriter,
     storage: &StateDir,
     session: AppSession,
     lease: Arc<SessionLease>,
@@ -77,6 +77,7 @@ fn here(session: Arc<AppSession>, lease: Arc<SessionLease>, warning: String) -> 
         Box::new(SessionTab {
             session: Arc::unwrap_or_clone(session),
             lease,
+            link_private: false,
             cursor: None,
         }),
         warning,
@@ -246,14 +247,14 @@ mod tests {
     struct Fixture {
         _temp: TempDir,
         storage: StateDir,
-        writer: StorageWriter,
+        writer: SessionWriter,
     }
 
     impl Fixture {
         fn new() -> Self {
             let temp = TempDir::new().unwrap();
             let storage = StateDir::from_path(temp.path().to_path_buf());
-            let writer = StorageWriter::new(storage.clone(), flume::unbounded().0);
+            let writer = SessionWriter::new(storage.clone(), flume::unbounded().0);
             Self {
                 _temp: temp,
                 storage,

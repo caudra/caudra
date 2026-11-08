@@ -1,0 +1,24 @@
+=== before
+class Tally {
+    static int count(String[] words) {
+        int [-total-] = 0;
+        for (String word : words) {
+            if (!word.isEmpty()) {
+                [-total-]++;
+            }
+        }
+        return [-total-];
+    }
+}
+=== after
+class Tally {
+    static int count(String[] words) {
+        int {+sum+} = 0;
+        for (String word : words) {
+            if (!word.isEmpty()) {
+                {+sum+}++;
+            }
+        }
+        return {+sum+};
+    }
+}

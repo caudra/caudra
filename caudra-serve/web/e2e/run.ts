@@ -1,0 +1,115 @@
+import { spawn, type ChildProcess } from "node:child_process"
+import { chmod, mkdir, mkdtemp, writeFile, appendFile, rm } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
+import { resolve, join } from "node:path"
+import { once } from "node:events"
+import { preview, type PreviewServer } from "vite"
+import { chromium } from "@playwright/test"
+
+import { scriptedModel } from "./model"
+
+const BINARY = process.env.CAUDRA_BIN ?? join(homedir(), "workspace/worktrees/caudra/orca/target/debug/caudra")
+const ROOT = await mkdtemp(join(tmpdir(), "web-e2e-"))
+const NAMESPACE = "web-e2e"
+const WEB = resolve(import.meta.dirname, "..")
+const children = new Set<ChildProcess>()
+const env: NodeJS.ProcessEnv = {
+  PATH: process.env.PATH,
+  HOME: join(ROOT, "home"),
+  USER: process.env.USER,
+  SHELL: "/bin/bash",
+  LANG: "C.UTF-8",
+  TMPDIR: ROOT,
+  XDG_CONFIG_HOME: join(ROOT, "c"),
+  XDG_STATE_HOME: join(ROOT, "s"),
+  XDG_DATA_HOME: join(ROOT, "d"),
+  XDG_CACHE_HOME: join(ROOT, "k"),
+  CAUDRA_NAMESPACE: NAMESPACE,
+  CAUDRA_MODELS_REFRESH: "0",
+  CAUDRA_ENABLE_TELEMETRY: "0",
+  NO_PROXY: "127.0.0.1,localhost",
+}
+const project = join(ROOT, "project")
+for (const path of [env.HOME!, env.XDG_CONFIG_HOME!, env.XDG_STATE_HOME!, env.XDG_DATA_HOME!, env.XDG_CACHE_HOME!, project]) {
+  await mkdir(path, { recursive: true, mode: 0o700 })
+}
+await chmod(ROOT, 0o700)
+await writeFile(join(project, "fixture.txt"), "Hello from the local fixture.\n")
+const config = join(env.XDG_CONFIG_HOME!, NAMESPACE)
+await mkdir(config, { mode: 0o700 })
+const model = scriptedModel((entry) => { void appendFile(join(ROOT, "model.jsonl"), JSON.stringify(entry) + "\n") })
+let vite: PreviewServer | undefined
+
+function child(args: string[], options: { env: NodeJS.ProcessEnv; cwd: string }) {
+  const process = spawn(args[0], args.slice(1), { ...options, stdio: ["ignore", "pipe", "pipe"] })
+  children.add(process)
+  process.once("close", () => children.delete(process))
+  return process
+}
+
+function printedLink(process: ChildProcess): Promise<URL> {
+  return new Promise((resolve, reject) => {
+    let output = ""
+    const timeout = setTimeout(() => reject(new Error("Caudra did not print a sign-in link within 60 seconds")), 60_000)
+    process.on("error", (error) => { clearTimeout(timeout); reject(error) })
+    process.stdout!.on("data", (chunk) => {
+      output += chunk.toString()
+      const link = output.match(/http:\/\/127\.0\.0\.1:\d+\/#code=[A-Za-z0-9_-]+/)
+      if (link) { clearTimeout(timeout); resolve(new URL(link[0])) }
+    })
+    process.once("exit", (code) => { clearTimeout(timeout); reject(new Error(`Caudra exited before printing a sign-in link (${code}). See ${ROOT}/server.log`)) })
+  })
+}
+
+async function cleanup() {
+  await Promise.all([...children].map(async (process) => {
+    if (!process.pid || process.exitCode !== null || process.signalCode !== null) return
+    const exited = once(process, "exit")
+    process.kill("SIGTERM")
+    const force = setTimeout(() => process.kill("SIGKILL"), 5000)
+    await exited
+    clearTimeout(force)
+  }))
+  await vite?.close()
+  model.stop(true)
+  await Promise.all([env.HOME!, env.XDG_CONFIG_HOME!, env.XDG_STATE_HOME!, env.XDG_DATA_HOME!, env.XDG_CACHE_HOME!, project]
+    .map((path) => rm(path, { recursive: true, force: true })))
+}
+let stopping: Promise<void> | undefined
+function stop() {
+  return stopping ??= cleanup()
+}
+for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => { void stop().finally(() => process.exit(1)) })
+
+try {
+  await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\nsupports_vision = true\n`)
+  await writeFile(join(config, "caudra.toml"), `version = 6\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[browser]\nexecutable = ${JSON.stringify(process.env.CAUDRA_E2E_BROWSER_EXECUTABLE ?? chromium.executablePath())}\nallow_unsandboxed = true\n`)
+  const server = child([BINARY, "serve", "--port", "0", "--yolo"], { env, cwd: project })
+  server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
+  const login = await printedLink(server)
+  process.env.CAUDRA_SERVE_URL = login.origin
+  vite = await preview({
+    root: WEB,
+    preview: {
+      host: "127.0.0.1", port: 0,
+      proxy: { "/api": { target: login.origin, ws: true }, "/auth": { target: login.origin } },
+      headers: { "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; style-src 'self' 'nonce-__CAUDRA_STYLE_NONCE__'" },
+    },
+  })
+  const address = vite.httpServer.address()
+  if (!address || typeof address === "string") throw new Error("Vite did not bind a TCP port")
+  const origin = `http://127.0.0.1:${address.port}`
+  const runtime = join(ROOT, "runtime.json")
+  await writeFile(runtime, JSON.stringify({ binary: BINARY, env, project, origin, modelOrigin: `http://127.0.0.1:${model.port}` }), { mode: 0o600 })
+  console.log(`Web e2e artifacts: ${ROOT}`)
+  const tests = child([process.execPath, "x", "--no-install", "playwright", "test", ...process.argv.slice(2)], {
+    cwd: WEB,
+    env: { ...process.env, E2E_RUNTIME: runtime, E2E_ARTIFACTS: ROOT, E2E_ORIGIN: origin },
+  })
+  tests.stdout!.pipe(process.stdout)
+  tests.stderr!.pipe(process.stderr)
+  const [code] = await once(tests, "exit")
+  process.exitCode = code ?? 1
+} finally {
+  await stop()
+}

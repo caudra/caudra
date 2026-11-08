@@ -2,10 +2,13 @@
 //! that says what was cut off, and the resume that picks the main turn and the
 //! tasks it started back up, at once or on `/continue`.
 
+use std::mem;
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_agent::CancelToken;
 use caudra_agent::automation::clock::{Clock, SystemClock};
+use caudra_agent::code::resume::{self, CodeResume};
 use caudra_agent::restart::{DanglingCall, InterruptedJob, Interruption, MainState, RestoredWork};
 use caudra_automation::event::StartedBy;
 use caudra_config::ResumeInterrupted;
@@ -31,14 +34,21 @@ impl App {
     /// `resume_max_age_hours`.
     pub(crate) fn restore_interruption(
         &mut self,
-        work: RestoredWork,
+        mut work: RestoredWork,
         dangling: Vec<DanglingCall>,
         configured: ResumeInterrupted,
         max_age_hours: u64,
     ) {
+        let code_reports = mem::take(&mut work.code_reports);
+        if !code_reports.is_empty() {
+            smol::spawn(resume::redeliver(
+                self.storage.clone(),
+                self.state.session.id,
+                code_reports,
+            ))
+            .detach();
+        }
         self.interrupted = None;
-        self.resume_due = false;
-        self.resume_preamble = None;
         if !work.recovered.is_empty()
             && self.automatic_wakes_suppressed
             && self.wakes_suppressed_reason.is_none()
@@ -51,11 +61,13 @@ impl App {
             self.automatic_wakes_suppressed = false;
         }
         self.restore_interrupted_chats(&work);
+        let (code_resumes, strays) = resume::plan(&work, &dangling);
+        self.abandon_code_runs(strays);
         let open_run = self.state.session.meta.open_run.as_ref();
         let Some(interruption) =
             Interruption::new(work, dangling, open_run, self.state.session.updated_at)
         else {
-            self.state.session_mut().meta.open_run = None;
+            self.state.session_mut().set_open_run(None);
             return;
         };
         let choice = interruption.choice(
@@ -77,10 +89,8 @@ impl App {
         );
         let wakes_main = interruption.main == MainState::AwaitingBackground;
         if choice == ResumeInterrupted::Off || !(interruption.resumable() || wakes_main) {
-            self.state.session_mut().meta.open_run = None;
-            if let Some(nudge) = interruption.main_nudge(false) {
-                self.resume_preamble = Some(Message::synthetic(nudge));
-            }
+            self.abandon_code_runs(code_resumes.into_iter().map(|run| run.run_id).collect());
+            self.state.session_mut().set_open_run(None);
             self.notice(format!("{INTERRUPTED_NOTICE}{}", interruption.summary()));
             return;
         }
@@ -89,22 +99,29 @@ impl App {
                 "{INTERRUPTED_NOTICE}{} ({ASK_HINT})",
                 interruption.summary()
             ));
+            self.interrupted = Some(interruption);
+            return;
         }
-        self.resume_due = choice == ResumeInterrupted::Auto;
-        self.interrupted = Some(interruption);
-    }
-
-    pub(crate) fn interrupted_resume_due(&self) -> bool {
-        self.resume_due && self.interrupted.is_some()
+        let jobs = interruption.work.resumable().count();
+        let resumes_at_once = match interruption.main {
+            MainState::Working => true,
+            MainState::AwaitingBackground => jobs == 0,
+            MainState::Idle => false,
+        };
+        if interruption.main != MainState::Working {
+            self.state.session_mut().set_open_run(None);
+        }
+        if !resumes_at_once {
+            self.notice(format!("{RESUMED_NOTICE}{}", interruption.summary()));
+        }
     }
 
     /// Restarts the tasks the main chat started, then the main turn itself
     /// when one was running. A main chat that was only waiting gets its
-    /// reminder with the first report a restarted task sends. The reminder's
-    /// row names what resumed, so the notice saying it shows only while the
-    /// reminder is held back.
+    /// reminder with the next run, which the first report a restarted task
+    /// sends starts. The reminder's row names what resumed, so the notice
+    /// saying it shows only while the reminder is held back.
     pub(crate) fn resume_interrupted(&mut self) -> Vec<Action> {
-        self.resume_due = false;
         let Some(interruption) = self.interrupted.take() else {
             return Vec::new();
         };
@@ -112,8 +129,16 @@ impl App {
         for job in &jobs {
             self.restart_task(job, interruption.task_nudge(job));
         }
+        let (code_resumes, _) = resume::plan(&interruption.work, &interruption.dangling);
+        for code_resume in code_resumes {
+            self.resume_code_run(code_resume);
+        }
         let nudge = interruption.main_nudge(true).map(Message::synthetic);
         let reminds = nudge.is_some();
+        let held_back = interruption.main == MainState::AwaitingBackground && !jobs.is_empty();
+        if let Some(session_reminder) = &self.session_reminder {
+            session_reminder.hand_over(nudge.clone().filter(|_| held_back));
+        }
         let actions = match interruption.main {
             MainState::Working => {
                 let mut input = self.continuation_input();
@@ -121,13 +146,12 @@ impl App {
                 input.preamble.extend(nudge);
                 self.start_run(input, String::new(), StartedBy::Resume)
             }
-            MainState::AwaitingBackground if !jobs.is_empty() => {
-                self.state.session_mut().meta.open_run = None;
-                self.resume_preamble = nudge;
+            _ if held_back => {
+                self.state.session_mut().set_open_run(None);
                 Vec::new()
             }
             MainState::AwaitingBackground | MainState::Idle => {
-                self.state.session_mut().meta.open_run = None;
+                self.state.session_mut().set_open_run(None);
                 match nudge {
                     Some(nudge) => self.start_mailbox_run(vec![nudge], StartedBy::Resume),
                     None => Vec::new(),
@@ -148,10 +172,9 @@ impl App {
             resumed,
             SystemClock::new().now_ms(),
         );
-        self.state.session_mut().meta.open_run = Some(run);
+        self.state.session_mut().set_open_run(Some(run));
         if !resumed {
             self.interrupted = None;
-            self.resume_due = false;
         }
     }
 
@@ -168,8 +191,8 @@ impl App {
     /// cut off stays open for the next start.
     pub(super) fn settle_open_run(&mut self) {
         if self.state.session.meta.open_run.is_some() {
-            let meta = &mut self.state.session_mut().meta;
-            meta.open_run = StoredOpenRun::settle(meta.open_run.take());
+            let settled = StoredOpenRun::settle(self.state.session.meta.open_run.clone());
+            self.state.session_mut().set_open_run(settled);
         }
     }
 
@@ -185,8 +208,9 @@ impl App {
     }
 
     pub(super) fn mark_open_run_shut_down(&mut self) {
-        if let Some(run) = &mut self.state.session_mut().meta.open_run {
+        if let Some(mut run) = self.state.session.meta.open_run.clone() {
             run.shut_down_at = Some(SystemClock::new().now_ms());
+            self.state.session_mut().set_open_run(Some(run));
         }
     }
 
@@ -221,6 +245,7 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Path::new(&self.state.session.cwd),
         );
         for ((subagent, _), (display, items)) in restorable.into_iter().zip(rendered) {
             self.push_restored_subagent(
@@ -276,17 +301,60 @@ impl App {
         })
         .detach();
     }
+
+    /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
+    /// chat as a report.
+    fn resume_code_run(&mut self, code_resume: CodeResume) {
+        let (Some(host), Some(events)) = (self.task_host.clone(), self.restore_event_tx.clone())
+        else {
+            warn!(run_id = %code_resume.run_id, "interrupted code run not resumed: background tasks are unavailable");
+            self.abandon_code_runs(vec![code_resume.run_id]);
+            return;
+        };
+        let plan = self.state.plan.target();
+        let workflow = self.workflow.runtime_handle();
+        let state_dir = self.storage.clone();
+        let session = self.state.session.id;
+        smol::spawn(async move {
+            let (_trigger, cancel) = CancelToken::new();
+            let context = crate::agent::task_context(
+                &host,
+                workflow.as_ref(),
+                cancel,
+                events,
+                &code_resume.call_id,
+            )
+            .await;
+            match context {
+                Ok(mut ctx) => {
+                    ctx.plan = plan;
+                    resume::resume(&ctx, state_dir, session, code_resume).await;
+                }
+                Err(error) => {
+                    warn!(run_id = %code_resume.run_id, %error, "interrupted code run did not resume");
+                    resume::abandon(state_dir, vec![code_resume.run_id]).await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn abandon_code_runs(&self, run_ids: Vec<String>) {
+        if !run_ids.is_empty() {
+            smol::spawn(resume::abandon(self.storage.clone(), run_ids)).detach();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::restart::{InterruptedJob, RestoredWork, StopCause};
+    use caudra_agent::restart::{InterruptedJob, Interruption, RestoredWork, StopCause};
     use caudra_agent::{AgentEvent, DoneReason, QueueConsumedItem, QueueItemId};
     use caudra_config::ResumeInterrupted;
     use caudra_providers::TokenUsage;
     use caudra_storage::background::{JobKind, JobOwner};
     use caudra_storage::now_epoch;
-    use caudra_storage::sessions::{SessionMeta, StoredOpenRun, StoredQueuedPrompt};
+    use caudra_storage::sessions::{SessionMeta, StoredOpenRun};
     use test_case::test_case;
 
     use super::super::App;
@@ -295,15 +363,16 @@ mod tests {
     };
     use super::super::tests::{agent_msg, streaming_app, test_app};
     use super::RESUMED_NOTICE;
-    use crate::components::{Action, DisplayRole};
+    use crate::components::DisplayRole;
 
     const MAX_AGE_HOURS: u64 = 24;
-    const RESUME_HEADING: &str = "Resumed after interruption";
     const SHELL_TASK: &str = "shell-1";
     const MAIN_TASK: &str = "brave-otter";
     const QUEUED_PROMPT: &str = "queued before the restart";
     const QUEUED_RUN_OPENS: &str = "a run the queue starts must be open, so a crash resumes it";
-    const HELD_LEAVES_RESUME: &str = "held prompts must not hold back the resume";
+    const SETTLE_UNWRITTEN: &str =
+        "an open-run change must move the revision, or the save is skipped";
+    const FINISHED_RESTORES: &str = "a finished run must not restore as interrupted";
 
     fn reopened(open_run: Option<u32>, work: RestoredWork, configured: ResumeInterrupted) -> App {
         let mut app = test_app();
@@ -345,49 +414,6 @@ mod tests {
         }
     }
 
-    fn reminded_run(actions: &[Action]) -> bool {
-        actions.iter().any(|action| match action {
-            Action::SendMessage(input) => input.preamble.iter().any(|message| {
-                message
-                    .first_text_content()
-                    .is_some_and(|text| text.contains(RESUME_HEADING))
-            }),
-            _ => false,
-        })
-    }
-
-    #[test_case(ResumeInterrupted::Auto, 0 => true; "auto_resumes")]
-    #[test_case(ResumeInterrupted::Auto, 1 => false; "a_crashed_resume_asks")]
-    #[test_case(ResumeInterrupted::Ask, 0 => false; "ask_waits")]
-    #[test_case(ResumeInterrupted::Off, 0 => false; "off_does_nothing")]
-    fn a_cut_off_turn_resumes_on_its_own_only_under_auto(
-        configured: ResumeInterrupted,
-        attempts: u32,
-    ) -> bool {
-        reopened(Some(attempts), RestoredWork::default(), configured).interrupted_resume_due()
-    }
-
-    #[test]
-    fn the_resumed_turn_reads_the_reminder_and_counts_the_attempt() {
-        let mut app = reopened(Some(0), RestoredWork::default(), ResumeInterrupted::Auto);
-        let actions = app.resume_interrupted();
-        assert!(reminded_run(&actions));
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::SendMessage(input) if input.resume))
-        );
-        let attempts = app
-            .state
-            .session
-            .meta
-            .open_run
-            .as_ref()
-            .map(|run| run.resume_attempts);
-        assert_eq!(attempts, Some(1));
-        assert!(!app.interrupted_resume_due());
-    }
-
     fn resumed_notices(app: &mut App) -> usize {
         let chat = app.main_chat();
         (0..chat.message_count())
@@ -409,26 +435,7 @@ mod tests {
             ..RestoredWork::default()
         };
         let mut app = reopened(open_run, work, ResumeInterrupted::Auto);
-        app.resume_interrupted();
         resumed_notices(&mut app)
-    }
-
-    #[test]
-    fn off_holds_the_reminder_for_the_next_turn() {
-        let app = reopened(Some(0), RestoredWork::default(), ResumeInterrupted::Off);
-        assert!(app.resume_preamble.is_some());
-        assert!(app.state.session.meta.open_run.is_none());
-    }
-
-    #[test]
-    fn waiting_on_nothing_resumable_wakes_the_main_chat() {
-        let work = RestoredWork {
-            jobs: vec![shell_job()],
-            ..RestoredWork::default()
-        };
-        let mut app = reopened(None, work, ResumeInterrupted::Auto);
-        assert!(app.interrupted_resume_due());
-        assert!(reminded_run(&app.resume_interrupted()));
     }
 
     #[test_case(true, None => false; "legacy_suppression_after_a_recovery")]
@@ -498,6 +505,71 @@ mod tests {
         app.automatic_wakes_suppressed
     }
 
+    fn reopened_finding(app: &App) -> Option<Interruption> {
+        Interruption::new(
+            RestoredWork::default(),
+            Vec::new(),
+            app.state.session.meta.open_run.as_ref(),
+            app.state.session.updated_at,
+        )
+    }
+
+    fn done() -> AgentEvent {
+        AgentEvent::Done {
+            usage: TokenUsage::default(),
+            num_turns: 1,
+            reason: DoneReason::EndTurn,
+        }
+    }
+
+    #[test]
+    fn a_run_that_ends_is_written_as_settled() {
+        let mut app = streaming_app();
+        app.open_run(false);
+        let revision = app.state.session.revision();
+
+        app.update(agent_msg(done()));
+
+        assert!(
+            app.state.session.revision() > revision,
+            "{SETTLE_UNWRITTEN}"
+        );
+        assert!(reopened_finding(&app).is_none(), "{FINISHED_RESTORES}");
+    }
+
+    #[test_case(false => false; "an_idle_session")]
+    #[test_case(true => true; "a_replacement_run")]
+    fn a_cancelled_run_settles_unless_a_replacement_owns_the_record(replaced: bool) -> bool {
+        let mut app = streaming_app();
+        app.open_run(false);
+        app.begin_main_cancel(true, true);
+        if replaced {
+            app.replacement_item = Some(QueueItemId::new());
+        }
+
+        app.update(agent_msg(done()));
+
+        app.state.session.meta.open_run.is_some()
+    }
+
+    #[test]
+    fn a_shutdown_mark_is_written_and_restores_as_a_shutdown() {
+        let mut app = streaming_app();
+        app.open_run(false);
+        let revision = app.state.session.revision();
+
+        app.prepare_shutdown();
+
+        assert!(
+            app.state.session.revision() > revision,
+            "{SETTLE_UNWRITTEN}"
+        );
+        assert_eq!(
+            reopened_finding(&app).map(|finding| finding.cause),
+            Some(StopCause::Shutdown)
+        );
+    }
+
     #[test_case(false; "one_item")]
     #[test_case(true; "a_batch")]
     fn a_run_the_queue_starts_is_open(batch: bool) {
@@ -508,6 +580,7 @@ mod tests {
             AgentEvent::QueueBatchConsumed {
                 items: vec![QueueConsumedItem {
                     id,
+                    message_id: None,
                     text: QUEUED_PROMPT.into(),
                     images: Vec::new(),
                 }],
@@ -515,6 +588,7 @@ mod tests {
         } else {
             AgentEvent::QueueItemConsumed {
                 id,
+                message_id: None,
                 text: QUEUED_PROMPT.into(),
                 images: Vec::new(),
             }
@@ -526,34 +600,5 @@ mod tests {
             app.state.session.meta.open_run.is_some(),
             "{QUEUED_RUN_OPENS}"
         );
-    }
-
-    #[test]
-    fn held_prompts_leave_the_resume_due() {
-        let mut app = test_app();
-        app.state.session_mut().meta.queued_messages = vec![StoredQueuedPrompt {
-            text: QUEUED_PROMPT.into(),
-            mode: None,
-            images: Vec::new(),
-            paste_ranges: Vec::new(),
-        }];
-        app.restore_resumed_session();
-        let session = app.state.session_mut();
-        session.updated_at = now_epoch();
-        session.meta.open_run = Some(StoredOpenRun {
-            started_at: 0,
-            resume_attempts: 0,
-            shut_down_at: None,
-        });
-        app.restore_interruption(
-            RestoredWork::default(),
-            Vec::new(),
-            ResumeInterrupted::Auto,
-            MAX_AGE_HOURS,
-        );
-
-        assert_eq!(app.queue.held_prompts().count(), 1);
-        assert!(app.queue.is_empty());
-        assert!(app.interrupted_resume_due(), "{HELD_LEAVES_RESUME}");
     }
 }

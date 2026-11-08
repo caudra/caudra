@@ -493,6 +493,11 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn history_jump_pending(&self) -> bool {
+        self.history_search.jump.is_some()
+    }
+
     /// Lands a pending jump once the main transcript has loaded, or gives up when it never does.
     fn poll_history_jump(&mut self, now: Instant) -> Dirty {
         let Some((reference, deadline)) = &self.history_search.jump else {

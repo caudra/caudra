@@ -1,0 +1,785 @@
+//! What a viewer socket carries. The server sends text JSON [`ServerMessage`]s and binary frames
+//! ([`encode_frame`]); the client sends text JSON [`ClientMessage`]s.
+
+use std::path::PathBuf;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::discover::{Flavor, Found};
+
+/// The JSON messages both ways. Raise it when a message changes shape or meaning.
+pub const STREAM_PROTOCOL_VERSION: u32 = 1;
+/// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
+pub const FRAME_FORMAT_VERSION: u32 = 1;
+const HEADER_LENGTH_BYTES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Owner {
+    Unclaimed,
+    User,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabSummary {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    /// A `data:` URL, so the UI never loads it from the page's origin.
+    pub favicon: Option<String>,
+    pub owner: Owner,
+    pub active: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub dialog: Option<Dialog>,
+    pub file_chooser: Option<FileChooser>,
+}
+
+/// A JavaScript dialog the page opened, which pauses it until answered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dialog {
+    /// `alert`, `confirm`, `prompt` or `beforeunload`.
+    pub kind: String,
+    pub message: String,
+    pub default_prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChooser {
+    /// `selectSingle` or `selectMultiple`.
+    pub mode: String,
+    #[serde(skip)]
+    pub backend_node_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleEntry {
+    /// `log`, `info`, `warning`, `error`, `debug` or `result`.
+    pub level: String,
+    pub text: String,
+    pub url: Option<String>,
+    pub ts: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkEntry {
+    pub id: String,
+    pub method: String,
+    pub url: String,
+    pub resource: Option<String>,
+    pub status: Option<u16>,
+    pub mime: Option<String>,
+    pub failed: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadState {
+    InProgress,
+    Completed,
+    Canceled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Download {
+    pub guid: String,
+    pub url: String,
+    pub name: String,
+    pub state: DownloadState,
+    pub bytes: Option<u64>,
+}
+
+/// A `<select>` the user clicked: Chromium draws its popup outside the screencast, so the UI draws
+/// these options and answers with [`ClientMessage::Pick`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Picker {
+    pub selected: i64,
+    /// `x`, `y`, width and height in page CSS pixels.
+    pub rect: [f64; 4],
+    pub options: Vec<PickerOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickerOption {
+    pub label: String,
+    pub disabled: bool,
+    pub group: Option<String>,
+}
+
+/// How a viewer shows its tab. Each kind is a socket of its own, and every kind counts as watching
+/// the tab it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ViewerKind {
+    /// JPEG frames from Chromium's screencast, with input sent back as CDP input events.
+    #[default]
+    Screencast,
+    /// Experimental: a sanitized copy of the page's DOM for a sandboxed frame, with input sent
+    /// back aimed at nodes.
+    Dom,
+}
+
+/// A node of the copy a DOM viewer sent, and a point inside its box as fractions of its width
+/// and height.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomTarget {
+    pub doc: String,
+    pub generation: u32,
+    pub node: u32,
+    #[serde(default = "middle")]
+    pub fx: f64,
+    #[serde(default = "middle")]
+    pub fy: f64,
+}
+
+fn middle() -> f64 {
+    0.5
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomTouchPoint {
+    pub target: DomTarget,
+    #[serde(default)]
+    pub id: u32,
+}
+
+/// What a DOM viewer's input does, aimed at a node where it needs one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DomInputKind {
+    Mouse {
+        target: DomTarget,
+        event: MouseEvent,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default)]
+        buttons: u32,
+        #[serde(default)]
+        click_count: u32,
+        #[serde(default)]
+        modifiers: u32,
+    },
+    Wheel {
+        target: DomTarget,
+        dx: f64,
+        dy: f64,
+        #[serde(default)]
+        modifiers: u32,
+    },
+    /// Scrolls the node, or the document for the document node, to this offset.
+    Scroll {
+        target: DomTarget,
+        left: f64,
+        top: f64,
+    },
+    /// Sets an input's, a textarea's or a select's value, as a native picker in the copy chose.
+    Value {
+        target: DomTarget,
+        value: String,
+    },
+    Focus {
+        target: DomTarget,
+    },
+    Select {
+        target: DomTarget,
+        start: u32,
+        end: u32,
+        #[serde(default)]
+        direction: Option<String>,
+    },
+    Key(KeyInput),
+    Text {
+        text: String,
+    },
+    Ime {
+        text: String,
+        sel_start: u32,
+        sel_end: u32,
+    },
+    /// Presses on `target`, moves to `to` and releases there, as an HTML drag and drop when the
+    /// page starts one.
+    Drag {
+        target: DomTarget,
+        to: DomTarget,
+    },
+    /// Touch events as the screencast viewer sends them, each point aimed at a node.
+    Touch {
+        event: TouchEvent,
+        points: Vec<DomTouchPoint>,
+    },
+}
+
+/// Why a DOM viewer's input did not reach the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DomInputError {
+    /// The page shows another document now.
+    Document,
+    /// The document took a fresh snapshot, which numbered its nodes anew.
+    Generation,
+    /// The node is gone from the page.
+    Stale,
+    /// The node has no element to aim at.
+    Detached,
+    NotFormControl,
+    /// The agent controls the tab.
+    Blocked,
+    /// The browser did not answer.
+    Failed,
+}
+
+/// Why a DOM viewer cannot show its tab, so the panel shows the screencast instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DomFallbackReason {
+    /// A batch over [`crate::dom::MAX_BATCH_BYTES`].
+    TooLarge,
+    /// No snapshot came within [`crate::dom::SNAPSHOT_DEADLINE`] of opening or navigating.
+    NoSnapshot,
+    /// The page is no HTML document, such as a PDF or a `chrome://` page.
+    NotHtml,
+    RecorderFailed,
+}
+
+/// The header of a DOM viewer's binary frame: a JPEG of the part of a canvas, video or frame
+/// node the copy cannot draw itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionHeader {
+    pub node: u32,
+    pub doc: String,
+    pub generation: u32,
+    /// The captured part's size in page CSS pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The captured part of the node's box as fractions of it: left, top, right, bottom.
+    pub part: [f64; 4],
+}
+
+/// The body of `POST /api/n/<node>/browser/{project}/dom/frame-ticket`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomFrameTicketRequest {
+    pub capability: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomFrameTicketReply {
+    /// The frame document, relative to the server, which works once within 30 seconds. Load it in
+    /// an iframe sandboxed with `allow-scripts` alone.
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ServerMessage {
+    Hello {
+        protocol: u32,
+        frame_format: u32,
+        kind: ViewerKind,
+        /// Whether this browser ships Chrome's DevTools frontend.
+        devtools: bool,
+    },
+    Tabs {
+        tabs: Vec<TabSummary>,
+        active: Option<String>,
+    },
+    Viewport {
+        width: u32,
+        height: u32,
+        dpr: f64,
+        mobile: bool,
+    },
+    Console {
+        tab: String,
+        entry: ConsoleEntry,
+    },
+    Picker {
+        tab: String,
+        picker: Picker,
+    },
+    /// The page's selected text, for the client's copy event.
+    Selection {
+        tab: String,
+        text: String,
+    },
+    Download {
+        download: Download,
+    },
+    /// The agent drives this tab; input was dropped until the user takes control.
+    OwnerBlocked {
+        tab: String,
+    },
+    /// Where the agent is about to act, in page CSS pixels.
+    AgentCursor {
+        tab: String,
+        x: f64,
+        y: f64,
+        action: String,
+    },
+    /// The tab this viewer showed is gone; show `id`, the active one, instead.
+    NeedSwitch {
+        id: Option<String>,
+    },
+    Stats {
+        produced: u64,
+        sent: u64,
+        acked: u64,
+        bytes: u64,
+        rtt_ms: f64,
+        level: usize,
+        quality: u8,
+        scale: f64,
+    },
+    /// The element the user picked in grab mode. `payload` comes from the page: untrusted.
+    Grab {
+        payload: Option<Value>,
+        error: Option<String>,
+    },
+    /// Chromium stopped and started again; tabs reopened by URL.
+    Restarted {
+        reason: String,
+    },
+    /// A DOM viewer attached to a tab: trade `capability` for the frame with
+    /// [`DomFrameTicketRequest`]. Each attach has a new one, and the old one stops working.
+    DomSession {
+        capability: String,
+    },
+    /// Sanitized rrweb events of document `doc`, whose node ids hold until `generation` changes.
+    DomBatch {
+        doc: String,
+        generation: u32,
+        events: Vec<Value>,
+    },
+    DomInputResult {
+        seq: u64,
+        error: Option<DomInputError>,
+    },
+    DomFallback {
+        reason: DomFallbackReason,
+    },
+    Pong {
+        t: f64,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseEvent {
+    #[serde(rename = "mousePressed")]
+    Pressed,
+    #[serde(rename = "mouseReleased")]
+    Released,
+    #[serde(rename = "mouseMoved")]
+    Moved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    #[default]
+    None,
+    Left,
+    Middle,
+    Right,
+    Back,
+    Forward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyEvent {
+    KeyDown,
+    KeyUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TouchEvent {
+    TouchStart,
+    TouchMove,
+    TouchEnd,
+    TouchCancel,
+}
+
+/// A key press or release, sent to the focused element of either viewer's tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeyInput {
+    pub event: KeyEvent,
+    pub key: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub key_code: u32,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub modifiers: u32,
+    #[serde(default)]
+    pub location: u32,
+    #[serde(default)]
+    pub repeat: bool,
+    /// Editing commands such as `selectAll`, which a headless page does not derive from keys.
+    #[serde(default)]
+    pub commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TouchPoint {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadFile {
+    pub name: String,
+    /// Base64 of the file's bytes.
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ClientMessage {
+    /// The client drew frame `seq` and every one before it.
+    Ack {
+        seq: u64,
+    },
+    /// Show tab `id`, or the active tab.
+    Attach {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    Resize {
+        width: u32,
+        height: u32,
+        dpr: f64,
+        #[serde(default)]
+        mobile: bool,
+    },
+    Mouse {
+        event: MouseEvent,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default)]
+        buttons: u32,
+        #[serde(default)]
+        click_count: u32,
+        #[serde(default)]
+        modifiers: u32,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        #[serde(default)]
+        modifiers: u32,
+    },
+    Key(KeyInput),
+    Touch {
+        event: TouchEvent,
+        points: Vec<TouchPoint>,
+    },
+    /// An IME composition in progress.
+    Ime {
+        text: String,
+        sel_start: u32,
+        sel_end: u32,
+    },
+    InsertText {
+        text: String,
+    },
+    Paste {
+        text: String,
+    },
+    Navigate {
+        url: String,
+    },
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    NewTab {
+        #[serde(default)]
+        url: Option<String>,
+    },
+    CloseTab {
+        id: String,
+    },
+    SwitchTab {
+        id: String,
+    },
+    /// Grab mode: hovering highlights, a click picks an element instead of reaching the page.
+    Grab {
+        on: bool,
+    },
+    /// The option the user chose in the [`Picker`].
+    Pick {
+        index: i64,
+    },
+    /// Answers the tab's open [`Dialog`].
+    Dialog {
+        accept: bool,
+        #[serde(default)]
+        text: String,
+    },
+    /// Answers the tab's open [`FileChooser`].
+    Files {
+        files: Vec<UploadFile>,
+    },
+    TakeControl,
+    Release,
+    Ping {
+        t: f64,
+    },
+    /// A DOM viewer's input, answered by a [`ServerMessage::DomInputResult`] with the same `seq`.
+    DomInput {
+        seq: u64,
+        input: DomInputKind,
+    },
+    /// The canvas, video and frame nodes a DOM viewer paints from captures, at most
+    /// [`crate::dom::MAX_REGIONS`].
+    DomRegions {
+        nodes: Vec<u32>,
+    },
+    /// Asks a DOM viewer for a fresh full snapshot.
+    DomSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameHeader {
+    pub seq: u64,
+    /// Chromium's capture time, seconds since the epoch.
+    pub ts: f64,
+    pub width: u32,
+    pub height: u32,
+    pub level: usize,
+    pub offset_top: f64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    /// A full-quality capture sent once the page went still. Acked like any frame.
+    pub still: bool,
+}
+
+/// The body of `POST /api/n/<node>/browser/{project}/ticket`, which mints the ticket a viewer socket offers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TicketRequest {
+    #[serde(default)]
+    pub kind: ViewerKind,
+}
+
+/// The body of `POST /api/n/<node>/browser/{project}/devtools-ticket`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DevtoolsTicketRequest {
+    pub tab: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevtoolsTicketReply {
+    /// The frontend page, relative to the server. Load it in an iframe sandboxed without
+    /// `allow-same-origin`, after `?ws=<host><socket>` names the socket.
+    pub frontend: String,
+    /// The socket path, which the single-use ticket is part of.
+    pub socket: String,
+}
+
+/// `GET /api/n/<node>/browser/{project}/status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserStatus {
+    pub executable: Option<Found>,
+    /// Why no browser can start, with how to install one.
+    pub missing: Option<String>,
+    /// Why the browser does not start: Chromium's sandbox cannot run, and
+    /// `[browser] allow_unsandboxed` is off.
+    pub refused: Option<String>,
+    /// Why Chromium runs without its sandbox, which `[browser] allow_unsandboxed` permits.
+    pub unsandboxed: Option<String>,
+    pub running: bool,
+    pub devtools: bool,
+    pub tabs: Vec<TabSummary>,
+    pub install: InstallProgress,
+}
+
+/// The body of `POST /api/n/<node>/browser/install`: the user's own go-ahead to download Chrome for Testing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstallRequest {
+    pub flavor: Flavor,
+    pub consent: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum InstallProgress {
+    #[default]
+    Idle,
+    Resolving,
+    Downloading {
+        version: String,
+        received: u64,
+        total: Option<u64>,
+    },
+    Unpacking {
+        version: String,
+    },
+    Done {
+        version: String,
+        path: PathBuf,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl InstallProgress {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Resolving | Self::Downloading { .. } | Self::Unpacking { .. }
+        )
+    }
+}
+
+/// A screencast's [`FrameHeader`] or a DOM viewer's [`RegionHeader`], then the JPEG.
+pub fn encode_frame(header: &impl Serialize, jpeg: &[u8]) -> Vec<u8> {
+    let header = serde_json::to_vec(header).unwrap_or_default();
+    let mut bytes = Vec::with_capacity(HEADER_LENGTH_BYTES + header.len() + jpeg.len());
+    bytes.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(jpeg);
+    bytes
+}
+
+pub fn decode_frame<H: DeserializeOwned>(bytes: &[u8]) -> Option<(H, &[u8])> {
+    let (length, rest) = bytes.split_first_chunk::<HEADER_LENGTH_BYTES>()?;
+    let (header, jpeg) = rest.split_at_checked(u32::from_be_bytes(*length) as usize)?;
+    Some((serde_json::from_slice(header).ok()?, jpeg))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use test_case::test_case;
+
+    use super::*;
+
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xD9];
+
+    #[test]
+    fn a_frame_reads_back_as_written() {
+        let header = FrameHeader {
+            seq: 7,
+            ts: 1.5,
+            width: 1280,
+            height: 800,
+            level: 2,
+            offset_top: 0.0,
+            scroll_x: 0.0,
+            scroll_y: 40.0,
+            still: false,
+        };
+        let bytes = encode_frame(&header, JPEG);
+        assert_eq!(decode_frame(&bytes), Some((header, JPEG)));
+    }
+
+    #[test_case(&[0, 0, 0, 9, b'{'] ; "header_longer_than_message")]
+    #[test_case(&[0, 0] ; "no_length")]
+    fn a_short_frame_is_refused(bytes: &[u8]) {
+        assert_eq!(decode_frame::<FrameHeader>(bytes), None);
+    }
+
+    #[test]
+    fn a_region_frame_names_its_node() {
+        let header = RegionHeader {
+            node: 12,
+            doc: "d1".to_owned(),
+            generation: 3,
+            width: 300,
+            height: 150,
+            part: [0.0, 0.25, 1.0, 1.0],
+        };
+        let bytes = encode_frame(&header, JPEG);
+        assert_eq!(decode_frame(&bytes), Some((header, JPEG)));
+    }
+
+    #[test_case(json!({"type": "domInput", "seq": 4, "input": {"kind": "mouse", "target": {"doc": "d", "generation": 1, "node": 7}, "event": "mousePressed", "button": "left"}}), ClientMessage::DomInput { seq: 4, input: DomInputKind::Mouse { target: DomTarget { doc: "d".to_owned(), generation: 1, node: 7, fx: 0.5, fy: 0.5 }, event: MouseEvent::Pressed, button: MouseButton::Left, buttons: 0, click_count: 0, modifiers: 0 } } ; "dom_mouse_aims_at_the_middle")]
+    #[test_case(json!({"type": "domInput", "seq": 5, "input": {"kind": "touch", "event": "touchEnd", "points": []}}), ClientMessage::DomInput { seq: 5, input: DomInputKind::Touch { event: TouchEvent::TouchEnd, points: Vec::new() } } ; "dom_touch_end")]
+    #[test_case(json!({"type": "domSnapshot"}), ClientMessage::DomSnapshot ; "dom_snapshot")]
+    fn dom_messages_parse(value: Value, expected: ClientMessage) {
+        assert_eq!(
+            serde_json::from_value::<ClientMessage>(value).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_dom_input_with_an_unknown_field_is_refused() {
+        let parsed = serde_json::from_value::<ClientMessage>(
+            json!({"type": "domInput", "seq": 1, "input": {"kind": "text", "text": "a", "x": 1}}),
+        );
+        assert!(parsed.is_err());
+    }
+
+    #[test_case(json!({"type": "ack", "seq": 3}), ClientMessage::Ack { seq: 3 } ; "ack")]
+    #[test_case(json!({"type": "mouse", "event": "mousePressed", "x": 1.0, "y": 2.0, "button": "left", "clickCount": 1}), ClientMessage::Mouse { event: MouseEvent::Pressed, x: 1.0, y: 2.0, button: MouseButton::Left, buttons: 0, click_count: 1, modifiers: 0 } ; "mouse")]
+    #[test_case(json!({"type": "takeControl"}), ClientMessage::TakeControl ; "unit")]
+    fn client_messages_parse(value: Value, expected: ClientMessage) {
+        assert_eq!(
+            serde_json::from_value::<ClientMessage>(value).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_is_refused() {
+        let parsed =
+            serde_json::from_value::<ClientMessage>(json!({"type": "ack", "seq": 1, "x": 0}));
+        assert!(parsed.is_err());
+    }
+}

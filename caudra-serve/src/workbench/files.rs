@@ -1,0 +1,483 @@
+use std::fs::File;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use caudra_files::fs::confined::{self, EntryKind, MAX_FILE_BYTES, Root};
+use caudra_files::quick_open::{self, MAX_MATCHES, PathMatcher};
+use http::header::{
+    ACCEPT_RANGES, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    IF_RANGE, RANGE,
+};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
+use crate::auth::Principal;
+use crate::media::{self, FrameTicketReply, Kind, PlayTicketReply, TicketQuery};
+use crate::node::NodeState;
+
+const STALE: &str = "The file changed since it was read; reload it before saving";
+const BINARY: &str = "Binary files cannot be edited as text";
+const EMPTY_PATH: &str = "A file path is required";
+const RANGE_ERROR: &str = "Request one satisfiable bytes range";
+const BINARY_HEADER: &str = "x-caudra-binary";
+const HASH_HEADER: &str = "x-caudra-content-hash";
+const MAX_QUERY_BYTES: usize = 4096;
+const QUICK_LIMIT: usize = 50;
+const IMAGE_TYPE: &str = "image/";
+
+#[derive(Default, Deserialize)]
+pub(super) struct FileQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    include_ignored: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct TreeEntry {
+    pub path: String,
+    pub kind: EntryKind,
+    pub symlink: bool,
+    pub bytes: u64,
+}
+
+#[derive(Serialize)]
+pub(super) struct TreeReply {
+    pub entries: Vec<TreeEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct HashReply {
+    pub hash: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct WriteRequest {
+    path: String,
+    contents: String,
+    expected_hash: String,
+    #[serde(default)]
+    include_ignored: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateRequest {
+    path: String,
+    #[serde(default)]
+    directory: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RenameRequest {
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct QuickQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    include_ignored: bool,
+    #[serde(default = "quick_limit")]
+    limit: usize,
+}
+
+fn quick_limit() -> usize {
+    QUICK_LIMIT
+}
+
+pub(super) async fn tree(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Result<Json<TreeReply>, ApiError> {
+    run(state, id, Access::Read, move |root, _| {
+        let (entries, truncated) = root.tree(&query.path, query.include_ignored)?;
+        Ok(Json(TreeReply {
+            entries: entries
+                .into_iter()
+                .map(|entry| TreeEntry {
+                    path: entry.path,
+                    kind: entry.kind,
+                    symlink: entry.symlink,
+                    bytes: entry.bytes,
+                })
+                .collect(),
+            truncated,
+        }))
+    })
+    .await
+}
+
+pub(super) fn hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn binary(bytes: &[u8]) -> bool {
+    bytes.contains(&0) || str::from_utf8(bytes).is_err()
+}
+
+/// The type a raster image or PDF sniffs as; any other file is text or bytes.
+fn content_type(bytes: &[u8]) -> &'static str {
+    let kind = media::content_type(bytes);
+    if kind == media::PDF_KIND || kind.0.starts_with(IMAGE_TYPE) && kind != media::SVG_KIND {
+        kind.0
+    } else if binary(bytes) {
+        "application/octet-stream"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+}
+
+pub(super) async fn read(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    run(state, id, Access::Read, move |root, _| {
+        require_file(root, &query.path, query.include_ignored)?;
+        let bytes = root.read(&query.path)?;
+        let digest = hash(&bytes);
+        let etag = format!("\"{digest}\"");
+        let not_modified = headers
+            .get(IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|tag| tag.trim().trim_start_matches("W/") == etag || tag.trim() == "*")
+            });
+        let mut response = if not_modified {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            let requested = headers.get(RANGE).filter(|_| {
+                headers
+                    .get(IF_RANGE)
+                    .is_none_or(|value| value == etag.as_str())
+            });
+            let selected = requested.map(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| byte_range(value, bytes.len()))
+            });
+            let mut response = match selected {
+                Some(Some(range)) => {
+                    let content_range =
+                        format!("bytes {}-{}/{}", range.start, range.end - 1, bytes.len());
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(CONTENT_RANGE, content_range)],
+                        bytes[range].to_vec(),
+                    )
+                        .into_response()
+                }
+                Some(None) => (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(CONTENT_RANGE, format!("bytes */{}", bytes.len()))],
+                    RANGE_ERROR,
+                )
+                    .into_response(),
+                None => bytes.clone().into_response(),
+            };
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type(&bytes)));
+            response
+        };
+        let headers = response.headers_mut();
+        headers.insert(ETAG, HeaderValue::from_str(&etag).map_err(ApiError::bad)?);
+        headers.insert(
+            HASH_HEADER,
+            HeaderValue::from_str(&digest).map_err(ApiError::bad)?,
+        );
+        headers.insert(
+            BINARY_HEADER,
+            HeaderValue::from_static(if binary(&bytes) { "true" } else { "false" }),
+        );
+        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'"),
+        );
+        Ok(response)
+    })
+    .await
+}
+
+fn byte_range(value: &str, size: usize) -> Option<Range<usize>> {
+    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if size == 0 {
+        return None;
+    }
+    if start.is_empty() {
+        let count: usize = end.parse().ok()?;
+        return (count > 0).then_some(size.saturating_sub(count)..size);
+    }
+    let start: usize = start.parse().ok()?;
+    let end = if end.is_empty() {
+        size
+    } else {
+        end.parse::<usize>().ok()?.saturating_add(1).min(size)
+    };
+    (start < end && start < size).then_some(start..end)
+}
+
+fn require_file(root: &Root, path: &str, include_ignored: bool) -> Result<(), ApiError> {
+    if path.is_empty() {
+        return Err(ApiError::bad(EMPTY_PATH));
+    }
+    root.resolve(path, include_ignored)?;
+    Ok(())
+}
+
+pub(super) async fn play_ticket(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Extension(holder): Extension<Principal>,
+    Json(request): Json<FileQuery>,
+) -> Result<Json<PlayTicketReply>, ApiError> {
+    let scope = file_scope(
+        &state.prefix,
+        PLAY_PATH,
+        &id,
+        &request.path,
+        request.include_ignored,
+    );
+    run(Arc::clone(&state), id, Access::Read, move |root, _| {
+        playable(root, &request).map(drop)
+    })
+    .await?;
+    Ok(Json(media::play_ticket_reply(&state.auth, scope, holder)?))
+}
+
+/// A project file's audio or video for a media element that sends a playback
+/// ticket, in the range it asks for, until the ticket's device signs out.
+/// The file is open before the reply streams, so the reply holds no claim on
+/// the worktree.
+pub(super) async fn play(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+    Query(ticket): Query<TicketQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let scope = file_scope(
+        &state.prefix,
+        PLAY_PATH,
+        &id,
+        &query.path,
+        query.include_ignored,
+    );
+    let closed = state
+        .auth
+        .admit_playback_ticket(ticket.ticket(), &scope, Instant::now())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let (file, size, kind) = run(state, id, Access::Read, move |root, _| {
+        playable(root, &query)
+    })
+    .await?;
+    let response = media::ranged(file, size, None, &headers, closed.cancelled_owned()).await?;
+    Ok(media::playback(response, kind))
+}
+
+fn playable(root: &Root, query: &FileQuery) -> Result<(File, u64, Kind), ApiError> {
+    require_file(root, &query.path, query.include_ignored)?;
+    let mut file = root.open(&query.path)?;
+    let size = file.metadata().map_err(confined::Error::from)?.len();
+    let kind = media::sniff(&mut file).map_err(confined::Error::from)?;
+    if !media::playable(kind) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            media::NOT_PLAYABLE,
+        ));
+    }
+    Ok((file, size, kind))
+}
+
+pub(super) async fn svg_frame_ticket(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Extension(holder): Extension<Principal>,
+    Json(request): Json<FileQuery>,
+) -> Result<Json<FrameTicketReply>, ApiError> {
+    let scope = file_scope(
+        &state.prefix,
+        SVG_FRAME_PATH,
+        &id,
+        &request.path,
+        request.include_ignored,
+    );
+    run(Arc::clone(&state), id, Access::Read, move |root, _| {
+        svg(root, &request).map(drop)
+    })
+    .await?;
+    Ok(Json(media::frame_ticket_reply(&state.auth, scope, holder)?))
+}
+
+pub(super) async fn svg_frame(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+    Query(ticket): Query<TicketQuery>,
+) -> Result<Response, ApiError> {
+    let scope = file_scope(
+        &state.prefix,
+        SVG_FRAME_PATH,
+        &id,
+        &query.path,
+        query.include_ignored,
+    );
+    state
+        .auth
+        .redeem_workbench_ticket(ticket.ticket(), &scope, Instant::now())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let bytes = run(state, id, Access::Read, move |root, _| svg(root, &query)).await?;
+    let size = bytes.len() as u64;
+    Ok(media::svg_document(Body::from(bytes), size)?)
+}
+
+fn svg(root: &Root, query: &FileQuery) -> Result<Vec<u8>, ApiError> {
+    require_file(root, &query.path, query.include_ignored)?;
+    let bytes = root.read(&query.path)?;
+    if media::content_type(&bytes) != media::SVG_KIND {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            media::NOT_SVG,
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) async fn write(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<WriteRequest>,
+) -> Result<Json<HashReply>, ApiError> {
+    run(state, id, Access::Write, move |root, _| {
+        require_file(root, &request.path, request.include_ignored)?;
+        if request.contents.len() as u64 > MAX_FILE_BYTES {
+            return Err(caudra_files::fs::confined::Error::TooLarge.into());
+        }
+        let original = root.read(&request.path)?;
+        if hash(&original) != request.expected_hash {
+            return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, STALE));
+        }
+        let expected = str::from_utf8(&original)
+            .ok()
+            .filter(|_| !binary(&original))
+            .ok_or_else(|| ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, BINARY))?;
+        if request.contents.contains('\0') {
+            return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, BINARY));
+        }
+        root.write(&request.path, &request.contents, expected)?;
+        Ok(Json(HashReply {
+            hash: hash(request.contents.as_bytes()),
+        }))
+    })
+    .await
+}
+
+pub(super) async fn create(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<CreateRequest>,
+) -> Result<StatusCode, ApiError> {
+    run(state, id, Access::Write, move |root, _| {
+        root.create(&request.path, request.directory)?;
+        Ok(StatusCode::CREATED)
+    })
+    .await
+}
+
+pub(super) async fn rename(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<RenameRequest>,
+) -> Result<StatusCode, ApiError> {
+    run(state, id, Access::Write, move |root, _| {
+        root.rename(&request.from, &request.to)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub(super) async fn delete(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<FileQuery>,
+) -> Result<StatusCode, ApiError> {
+    run(state, id, Access::Write, move |root, _| {
+        if request.path.is_empty() {
+            return Err(ApiError::bad(EMPTY_PATH));
+        }
+        root.entry_path(&request.path, request.include_ignored)?;
+        root.delete(&request.path)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub(super) async fn quick_open(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<QuickQuery>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    if query.q.len() > MAX_QUERY_BYTES {
+        return Err(ApiError::bad("The query exceeds 4096 bytes"));
+    }
+    if query.limit == 0 || query.limit > MAX_MATCHES {
+        return Err(ApiError::bad("Use a quick-open limit between 1 and 200"));
+    }
+    run(state, id, Access::Read, move |root, _| {
+        let paths = quick_open::walk_confined(root, query.include_ignored);
+        let ranked = PathMatcher::default().rank(&paths, &[], &query.q);
+        Ok(Json(
+            ranked
+                .into_iter()
+                .take(query.limit)
+                .map(|index| paths[index].clone())
+                .collect(),
+        ))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::content_type;
+
+    const OCTETS: &str = "application/octet-stream";
+    const TEXT: &str = "text/plain; charset=utf-8";
+
+    #[test_case(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "image/png"; "png")]
+    #[test_case(b"\xff\xd8\xff\xe0\0\x10JFIF", "image/jpeg"; "jpeg")]
+    #[test_case(b"GIF89a\x01\0\x01\0", "image/gif"; "gif")]
+    #[test_case(b"RIFF\x24\0\0\0WEBPVP8 ", "image/webp"; "webp")]
+    #[test_case(b"\0\0\0\x1cftypavif\0\0\0\0avifmif1", "image/avif"; "avif")]
+    #[test_case(b"\0\0\0\x1cftypavis\0\0\0\0avismif1", "image/avif"; "avif_sequence")]
+    #[test_case(b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0", "image/bmp"; "bmp")]
+    #[test_case(b"%PDF-1.7\n", "application/pdf"; "pdf")]
+    #[test_case(b"RIFF\x24\0\0\0WAVEfmt ", OCTETS; "riff_wave_is_no_image")]
+    #[test_case(b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom", OCTETS; "other_ftyp_brand_is_no_image")]
+    #[test_case(b"BMW owners' manual\n", TEXT; "text_starting_bm_is_no_image")]
+    #[test_case(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", TEXT; "svg_stays_text")]
+    fn read_types_files_by_their_header(bytes: &[u8], expected: &str) {
+        assert_eq!(content_type(bytes), expected);
+    }
+}

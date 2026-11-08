@@ -21,6 +21,9 @@ ignored = ["workspace-hack"]
 name = "caudra"
 path = "src/main.rs"
 
+[features]
+web-ui = ["caudra-serve/web-ui"]
+
 [dependencies]
 async-trait = { workspace = true }
 caudra-ui = { workspace = true }
@@ -30,6 +33,7 @@ caudra-acp = { workspace = true }
 caudra-config = { workspace = true }
 caudra-sandbox = { workspace = true }
 caudra-providers = { workspace = true }
+caudra-serve = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
 caudra-lua = { workspace = true }
@@ -63,17 +67,29 @@ include_dir = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+portable-pty = { workspace = true }
 async-lock = { workspace = true }
+caudra-acp = { workspace = true, features = ["test-support"] }
 caudra-agent = { workspace = true, features = ["test-support"] }
+caudra-sandbox = { workspace = true, features = ["test-support"] }
+futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+wait-timeout = { workspace = true }
 
 [workspace]
-exclude = ["vendor/crossterm", "workcell/crates/output-filter/evals"]
+exclude = [
+  "vendor/crossterm",
+  "workcell/crates/js-guest",
+  "workcell/crates/output-filter/evals",
+]
 default-members = ["."]
 members = [
   "caudra-acp",
   "caudra-agent",
   "caudra-automation",
+  "caudra-browser",
   "caudra-config",
   "caudra-decision",
   "caudra-sandbox",
@@ -81,9 +97,10 @@ members = [
   "caudra-docgen",
   "caudra-docs",
   "caudra-emil",
+  "caudra-files",
   "caudra-grab",
   "caudra-highlight",
-  "caudra-interpreter",
+  "caudra-link",
   "caudra-lua",
   "caudra-markdown",
   "caudra-mattpocock",
@@ -92,7 +109,7 @@ members = [
   "caudra-providers",
   "caudra-proxy",
   "caudra-pstack",
-  "caudra-script",
+  "caudra-serve",
   "caudra-skillpack",
   "caudra-storage",
   "caudra-config-macro",
@@ -106,12 +123,12 @@ members = [
   "workcell",
   "workcell/crates/source-code-graph",
   "workcell/crates/environment",
+  "workcell/crates/js-runtime",
   "workcell/crates/mcp-code",
   "workcell/crates/mcp-source-code-graph",
   "workcell/crates/mcp-files",
   "workcell/crates/mcp-shell",
   "workcell/crates/mcp-web",
-  "workcell/crates/monty-worker",
   "workcell/crates/net",
   "workcell/crates/output-filter",
   "workcell/crates/snapshot-store",
@@ -131,7 +148,7 @@ resolver = "3"
 ignored = ["workspace-hack"]
 
 [workspace.package]
-version = "0.2.0-preview.16"
+version = "0.2.0-preview.17"
 edition = "2024"
 authors = [
   "Thorsten Born <tensorninja@caudra.ai>",
@@ -147,16 +164,16 @@ quote = "1"
 proc-macro2 = "1"
 caudra-agent = { path = "caudra-agent" }
 caudra-acp = { path = "caudra-acp" }
+caudra-browser = { path = "caudra-browser" }
 caudra-config = { path = "caudra-config" }
 caudra-decision = { path = "caudra-decision" }
 caudra-sandbox = { path = "caudra-sandbox" }
 caudra-diff = { path = "caudra-diff" }
 caudra-docs = { path = "caudra-docs" }
-caudra-interpreter = { path = "caudra-interpreter" }
 caudra-providers = { path = "caudra-providers" }
 caudra-proxy = { path = "caudra-proxy" }
 caudra-pstack = { path = "caudra-pstack" }
-caudra-script = { path = "caudra-script", default-features = false }
+caudra-serve = { path = "caudra-serve" }
 caudra-skillpack = { path = "caudra-skillpack" }
 caudra-automation = { path = "caudra-automation" }
 caudra-storage = { path = "caudra-storage" }
@@ -167,12 +184,14 @@ caudra-config-macro = { path = "caudra-config-macro" }
 caudra-lua-macro = { path = "caudra-lua-macro" }
 caudra-grab = { path = "caudra-grab" }
 caudra-highlight = { path = "caudra-highlight" }
+caudra-link = { path = "caudra-link" }
 caudra-markdown = { path = "caudra-markdown" }
 caudra-emil = { path = "caudra-emil" }
 caudra-mattpocock = { path = "caudra-mattpocock" }
 caudra-models = { path = "caudra-models" }
 caudra-otel = { path = "caudra-otel" }
 caudra-workbench = { path = "caudra-workbench" }
+caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
 caudra-workspace = { path = "caudra-workspace" }
 caudra-workflow = { path = "caudra-workflow" }
@@ -180,12 +199,12 @@ workcell = { path = "workcell/crates/workcell", default-features = false }
 workcell-source-code-graph = { path = "workcell/crates/source-code-graph", default-features = false }
 workcell-environment = { path = "workcell/crates/environment", default-features = false }
 workcell-host-contract = { path = "workcell/crates/workcell-host-contract" }
+workcell-js-runtime = { path = "workcell/crates/js-runtime" }
 workcell-mcp-code = { path = "workcell/crates/mcp-code", default-features = false }
 workcell-mcp-source-code-graph = { path = "workcell/crates/mcp-source-code-graph", default-features = false }
 workcell-mcp-files = { path = "workcell/crates/mcp-files", default-features = false }
 workcell-mcp-shell = { path = "workcell/crates/mcp-shell", default-features = false }
 workcell-mcp-web = { path = "workcell/crates/mcp-web", default-features = false }
-workcell-monty-worker = { path = "workcell/crates/monty-worker" }
 workcell-net = { path = "workcell/crates/net" }
 workcell-output-filter = { path = "workcell/crates/output-filter" }
 workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }
@@ -210,11 +229,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json", "registry"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
+wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "anyhow", "reexport-wasmparser", "parallel-compilation"] }
 ring = "0.17.14"
+snow = { version = "0.10.0", default-features = false, features = ["ring-accelerated", "use-curve25519", "use-chacha20poly1305", "use-sha2"] }
+yamux = "0.14.1"
 hmac = { version = "0.13", default-features = false }
 base64 = "0.23"
 url = "2"
 getrandom = "0.4"
+if-addrs = "0.15"
 fastrand = "2"
 test-case = "3"
 ignore = "0.4"
@@ -264,6 +287,8 @@ bitflags = "2"
 async-io = "2"
 event-listener = "5"
 futures-lite = "2"
+piper = "0.2"
+portable-pty = "0.9"
 futures = "0.3"
 isahc = { version = "2.0", default-features = false, features = ["text-decoding", "static-curl", "rustls-tls", "http2"] }
 flate2 = "1"
@@ -272,7 +297,7 @@ indicatif = "0.18"
 libc = "0.2"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 winapi-util = "0.1.11"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
 open = "5"
@@ -315,8 +340,6 @@ tree-sitter-css = "0.25"
 tree-sitter-hcl = "1.1"
 tree-sitter-json = "0.24"
 tree-sitter-make = "1.1"
-monty = { git = "https://github.com/pydantic/monty.git", tag = "1.4.0", package = "monty" }
-monty-types = { git = "https://github.com/pydantic/monty.git", tag = "1.4.0", package = "monty-types" }
 # The fork carries optional `mcp`/`cli` features, the disjunctive-action label fix and `keep_graph` until upstream takes them.
 tla-checker = { git = "https://github.com/tensorninja/tla-rs", rev = "807f334a2825cd6f225fc9a61870d1ab6e4acd86", default-features = false }
 notify = { version = "=9.0.0-rc.6", default-features = false, features = ["flume", "macos_fsevent"] }
@@ -326,11 +349,11 @@ agent-client-protocol-schema = { version = "1", features = ["unstable_end_turn_t
 async-trait = "0.1"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
+tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
 
 wait-timeout = "0.2"
 inventory = "0.3"
-rhai = { version = "1.26", default-features = false, features = ["std", "serde", "internals", "no_time", "no_module"] }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
 bytes = "1.12.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 dom_query = { version = "=0.29.0", features = ["markdown", "mini_selector"] }
@@ -341,13 +364,9 @@ file-format = { version = "0.29.0", default-features = false }
 futures-util = "0.3.32"
 http = "1.4.2"
 httpdate = "1.0.3"
+hyper = { version = "1.12.0", default-features = false }
+hyper-util = { version = "0.1.21", default-features = false }
 lru = "0.19.0"
-monty-pool = "=1.4.0"
-monty-types-registry = { package = "monty-types", version = "=1.4.0" }
-# The parser Monty runs snippets with: keep in lockstep with Monty's own `ruff_*` versions.
-ruff_python_ast = "=0.0.14"
-ruff_python_parser = "=0.0.14"
-ruff_text_size = "=0.0.14"
 notify-8 = { package = "notify", version = "8.2.0", default-features = false, features = ["macos_kqueue"] }
 pdf_oxide = { version = "0.3.74", default-features = false }
 proptest = "1.11.0"
@@ -356,6 +375,7 @@ resvg = { version = "=0.49.0", default-features = false }
 roxmltree = "0.21.1"
 rmcp = { version = "=3.7.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.2.1"
+socket2 = "0.6.5"
 subtle = "2.6.1"
 tree-sitter-cmake = "0.7.5"
 tree-sitter-cuda = "0.21.2"
@@ -364,6 +384,7 @@ tree-sitter-proto = "0.6.0"
 tree-sitter-tlaplus = "1.5.0"
 tree-sitter-xml = "0.7.0"
 wiremock = "0.6.5"
+zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

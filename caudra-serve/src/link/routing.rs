@@ -1,0 +1,384 @@
+use axum::Json;
+use axum::response::{IntoResponse, Response};
+use caudra_config::LinkService;
+use caudra_link::control::ProcessKind;
+use caudra_link::identity::Locator;
+use caudra_storage::id::SessionRef;
+use http::StatusCode;
+use serde::{Deserialize, Serialize};
+
+use super::{Attached, Linked, PolicyView};
+use crate::node::NOT_SERVED;
+use crate::projects::ProjectError;
+use crate::terminal::TerminalRefusal;
+
+const CONTROL_PAUSED: &str = "Remote control is paused";
+const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since [link] allow_new_sessions is off";
+const SESSION_OUTSIDE_ROOTS: &str =
+    "is outside every directory [link] roots lets a hub start sessions in";
+const SESSION_NOT_SERVED: &str = "session is not served by this process";
+const MISSING_DIRECTORY: &str = "Choose the new session's directory";
+const NO_INSTANCE: &str = "No linked instance admits this request";
+
+#[derive(Default, Deserialize)]
+pub(crate) struct Selection {
+    pub node: Option<String>,
+    pub instance: Option<String>,
+    pub session: Option<String>,
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub new_session: bool,
+    #[serde(skip)]
+    pub service: Option<LinkService>,
+    #[serde(skip)]
+    http: bool,
+    #[serde(skip)]
+    mutation: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct InstanceRefusal {
+    instance: String,
+    process_kind: ProcessKind,
+    pid: u32,
+    reason: String,
+}
+
+impl InstanceRefusal {
+    fn new(attached: &Attached, reason: String) -> Self {
+        Self {
+            instance: attached.instance.to_string(),
+            process_kind: attached.process_kind.clone(),
+            pid: attached.pid,
+            reason,
+        }
+    }
+}
+
+fn explain(candidates: &[InstanceRefusal]) -> String {
+    match candidates {
+        [] => NO_INSTANCE.to_owned(),
+        [only] => only.reason.clone(),
+        _ => candidates
+            .iter()
+            .map(|candidate| {
+                let kind = match candidate.process_kind {
+                    ProcessKind::Tui => "TUI",
+                    ProcessKind::Headless => "Headless node",
+                    ProcessKind::Server => "Server",
+                };
+                format!("{kind} (PID {}): {}", candidate.pid, candidate.reason)
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum RoutingRefusal {
+    #[error("This instance is not linked")]
+    UnknownInstance,
+    #[error("The session's instance is offline")]
+    OfflineInstance,
+    #[error("{}", explain(.candidates))]
+    SessionNotServed { candidates: Vec<InstanceRefusal> },
+    #[error("{}", explain(.candidates))]
+    PolicyDenied { candidates: Vec<InstanceRefusal> },
+    #[error("{}", explain(.candidates))]
+    ServiceDenied {
+        service: &'static str,
+        candidates: Vec<InstanceRefusal>,
+    },
+    #[error("More than one instance admits this request. Select an instance")]
+    AmbiguousInstance,
+}
+
+impl IntoResponse for RoutingRefusal {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct Refusal {
+            #[serde(flatten)]
+            kind: RoutingRefusal,
+            error: String,
+        }
+        let status = match self {
+            Self::UnknownInstance | Self::SessionNotServed { .. } => StatusCode::NOT_FOUND,
+            Self::OfflineInstance => StatusCode::SERVICE_UNAVAILABLE,
+            Self::AmbiguousInstance => StatusCode::CONFLICT,
+            Self::PolicyDenied { .. } | Self::ServiceDenied { .. } => StatusCode::FORBIDDEN,
+        };
+        let error = self.to_string();
+        (status, Json(Refusal { kind: self, error })).into_response()
+    }
+}
+
+impl Selection {
+    pub(crate) fn for_http(mut self, path: &str, mutation: bool) -> Self {
+        self.http = true;
+        self.mutation = mutation;
+        let mut parts = path.trim_start_matches('/').split('/');
+        self.service = match parts.next() {
+            Some("terminals") => Some(LinkService::Terminal),
+            Some("browser") => Some(LinkService::Browser),
+            Some("worktrees") if parts.nth(1).is_some_and(|part| part != "sessions") => {
+                Some(LinkService::Workbench)
+            }
+            Some("sessions") => {
+                if let Some(session) = parts.next().filter(|id| id.parse::<SessionRef>().is_ok()) {
+                    self.session = Some(session.to_owned());
+                }
+                None
+            }
+            _ => None,
+        };
+        self
+    }
+
+    fn reason(&self, policy: &PolicyView) -> Option<String> {
+        if policy.paused && (self.new_session || self.mutation) {
+            return Some(CONTROL_PAUSED.to_owned());
+        }
+        if let Some(service) = self.service
+            && !policy.services.contains(service.name())
+        {
+            return Some(format!("{NOT_SERVED} {}", service.name()));
+        }
+        if self.new_session {
+            if !policy.allow_new_sessions {
+                return Some(NEW_SESSIONS_OFF.to_owned());
+            }
+            if self.cwd.is_none() {
+                return Some(MISSING_DIRECTORY.to_owned());
+            }
+        }
+        if let Some(cwd) = &self.cwd
+            && !policy.roots.iter().any(|root| below(cwd, root))
+        {
+            return Some(if self.service == Some(LinkService::Terminal) {
+                TerminalRefusal::OutsideRoots(cwd.into()).to_string()
+            } else if self.http {
+                ProjectError::OutsideRoots(cwd.into()).to_string()
+            } else {
+                format!("{cwd} {SESSION_OUTSIDE_ROOTS}")
+            });
+        }
+        None
+    }
+}
+
+impl Linked {
+    pub(super) fn select(&self, selection: &Selection) -> Result<&Attached, RoutingRefusal> {
+        let owner = selection.session.as_ref().and_then(|session| {
+            session
+                .parse::<SessionRef>()
+                .ok()
+                .and_then(|session| self.sessions.get(&session.id()))
+        });
+        if let Some(instance) = &selection.instance {
+            let instance = Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
+            let attached = self
+                .instances
+                .iter()
+                .find(|attached| attached.instance == instance)
+                .ok_or(RoutingRefusal::UnknownInstance)?;
+            return Ok(attached);
+        }
+        if let Some(owner) = owner {
+            let attached = self
+                .instances
+                .iter()
+                .find(|attached| attached.instance == owner.holder.instance)
+                .filter(|_| !owner.offline)
+                .ok_or(RoutingRefusal::OfflineInstance)?;
+            return match selection.reason(&attached.policy) {
+                None => Ok(attached),
+                Some(reason) => Err(RoutingRefusal::PolicyDenied {
+                    candidates: vec![InstanceRefusal::new(attached, reason)],
+                }),
+            };
+        }
+        let mut admitted = None;
+        let mut candidates = Vec::new();
+        for attached in &self.instances {
+            let reason = if selection.session.is_some() && attached.process_kind == ProcessKind::Tui
+            {
+                Some(SESSION_NOT_SERVED.to_owned())
+            } else {
+                selection.reason(&attached.policy)
+            };
+            match reason {
+                Some(reason) => candidates.push(InstanceRefusal::new(attached, reason)),
+                None if admitted.is_some() => return Err(RoutingRefusal::AmbiguousInstance),
+                None => admitted = Some(attached),
+            }
+        }
+        if let Some(admitted) = admitted {
+            return Ok(admitted);
+        }
+        let refusal = if let Some(service) = selection.service
+            && self
+                .instances
+                .iter()
+                .all(|attached| !attached.policy.services.contains(service.name()))
+        {
+            RoutingRefusal::ServiceDenied {
+                service: service.name(),
+                candidates,
+            }
+        } else if selection.session.is_some() {
+            RoutingRefusal::SessionNotServed { candidates }
+        } else {
+            RoutingRefusal::PolicyDenied { candidates }
+        };
+        Err(refusal)
+    }
+}
+
+// The root belongs to another machine. The selected node resolves symlinks
+// and enforces roots again before serving the request.
+fn below(path: &str, root: &str) -> bool {
+    let windows = root.starts_with("\\\\") || root.as_bytes().get(1) == Some(&b':');
+    match (components(path, windows), components(root, windows)) {
+        (Some(path), Some(root)) => path.starts_with(&root),
+        _ => false,
+    }
+}
+
+fn components(path: &str, windows: bool) -> Option<Vec<&str>> {
+    let separator = |ch| ch == '/' || (windows && ch == '\\');
+    let drive = windows && path.as_bytes().get(1) == Some(&b':');
+    if !path.starts_with(separator) && !(drive && path[2..].starts_with(separator)) {
+        return None;
+    }
+    let prefix = if windows && path.starts_with("\\\\") {
+        2
+    } else {
+        usize::from(drive)
+    };
+    let mut parts = Vec::new();
+    for part in path.split(separator) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > prefix {
+                    parts.pop();
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_link::control::ProcessKind;
+    use test_case::test_case;
+
+    use super::{
+        CONTROL_PAUSED, InstanceRefusal, NEW_SESSIONS_OFF, SESSION_OUTSIDE_ROOTS, Selection, below,
+        explain,
+    };
+    use crate::link::PolicyView;
+
+    const ROOT: &str = "/work/project";
+    const TERMINAL: &str = "terminal";
+
+    #[test_case(false; "one_candidate")]
+    #[test_case(true; "several_candidates")]
+    fn denied_candidates_keep_each_nodes_reason(several: bool) {
+        let mut candidates = vec![InstanceRefusal {
+            instance: String::new(),
+            process_kind: ProcessKind::Tui,
+            pid: 1,
+            reason: NEW_SESSIONS_OFF.to_owned(),
+        }];
+        let expected = if several {
+            candidates.push(InstanceRefusal {
+                instance: String::new(),
+                process_kind: ProcessKind::Headless,
+                pid: 2,
+                reason: CONTROL_PAUSED.to_owned(),
+            });
+            format!("TUI (PID 1): {NEW_SESSIONS_OFF}; Headless node (PID 2): {CONTROL_PAUSED}")
+        } else {
+            NEW_SESSIONS_OFF.to_owned()
+        };
+        assert_eq!(explain(&candidates), expected);
+    }
+
+    #[test_case(ROOT, true; "root")]
+    #[test_case("/work/project/child", true; "child_cwd")]
+    #[test_case("/work/elsewhere", false; "outside_cwd")]
+    fn a_new_session_may_start_anywhere_inside_the_roots(cwd: &str, admitted: bool) {
+        let policy = PolicyView {
+            revision: 1,
+            paused: false,
+            allow_new_sessions: true,
+            roots: vec![ROOT.to_owned()],
+            max_permission_mode: String::new(),
+            services: Default::default(),
+        };
+        let selection = Selection {
+            cwd: Some(cwd.to_owned()),
+            new_session: true,
+            ..Selection::default()
+        };
+        assert_eq!(
+            selection.reason(&policy),
+            (!admitted).then(|| format!("{cwd} {SESSION_OUTSIDE_ROOTS}")),
+        );
+    }
+
+    #[test_case("/work/project", ROOT, true; "root")]
+    #[test_case("/work/project/child", ROOT, true; "descendant")]
+    #[test_case("/work/project-other", ROOT, false; "shared_prefix")]
+    #[test_case("/work/project/../other", ROOT, false; "parent_components")]
+    #[test_case("/work/project/./child", ROOT, true; "current_components")]
+    #[test_case("/work/project/child/..", ROOT, true; "parent_inside")]
+    #[test_case("/work/project", "/", true; "filesystem_root")]
+    #[test_case(r"C:\work\project\child", r"C:\work\project", true; "windows_descendant")]
+    #[test_case(r"C:\work\project-other", r"C:\work\project", false; "windows_prefix")]
+    #[test_case(r"C:\work\project\..\other", r"C:\work\project", false; "windows_traversal")]
+    #[test_case(r"C:\work\project\child\..", r"C:\work\project", true; "windows_parent_inside")]
+    fn remote_paths_are_matched_without_probing_the_hub_filesystem(
+        path: &str,
+        root: &str,
+        admitted: bool,
+    ) {
+        assert_eq!(below(path, root), admitted);
+    }
+
+    #[test_case(false, true, true; "allowed_new")]
+    #[test_case(false, false, false; "new_disabled")]
+    #[test_case(true, true, false; "paused")]
+    fn new_session_routing_requires_the_announced_permission(
+        paused: bool,
+        allow_new_sessions: bool,
+        admitted: bool,
+    ) {
+        let policy = PolicyView {
+            revision: 1,
+            paused,
+            allow_new_sessions,
+            roots: vec![ROOT.to_owned()],
+            max_permission_mode: String::new(),
+            services: [TERMINAL.to_owned()].into(),
+        };
+        let selection = Selection {
+            cwd: Some(ROOT.to_owned()),
+            new_session: true,
+            ..Selection::default()
+        };
+        assert_eq!(selection.reason(&policy).is_none(), admitted);
+        assert!(
+            Selection {
+                cwd: None,
+                ..selection
+            }
+            .reason(&policy)
+            .is_some()
+        );
+    }
+}

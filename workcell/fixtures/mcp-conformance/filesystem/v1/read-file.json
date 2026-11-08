@@ -20,7 +20,7 @@
     ]
   },
   "expected": {
-    "contentText": "2: beta\n3: alpha beta",
+    "contentText": "2: beta\n3: alpha beta\n[truncated: showing lines up to 3 of 4; continue with offset=4]",
     "structuredContent": {
       "kind": "file",
       "path": "{{ROOT}}/notes.txt",

@@ -1,0 +1,8 @@
+{
+  "output": {
+    "Peers": {
+      "kind": "sessions",
+      "sessions": []
+    }
+  }
+}

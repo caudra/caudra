@@ -33,6 +33,7 @@ pub(crate) mod key_freshness;
 pub mod keybindings;
 pub(crate) mod learn_inspector;
 pub(crate) mod learn_transcript;
+pub(crate) mod link_modal;
 pub(crate) mod list_picker;
 pub(crate) mod literal;
 pub(crate) mod login_picker;
@@ -113,8 +114,8 @@ use std::time::{Duration, Instant};
 use caudra_agent::AgentInput;
 use caudra_agent::decisions::{DecisionFeature, NoteOutcome};
 use caudra_agent::peers::{PeerDecision, PeerReviewToken};
+use caudra_agent::tools::ToolEffect;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::tools::{SHELL_TOOL_NAME, ToolEffect};
 use caudra_agent::worktree::Request as WorktreeRequest;
 use caudra_agent::{
     BufferSnapshot, CallStage, ImageSource, SubagentActivity, SubagentProgress, ToolInput,
@@ -141,6 +142,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::LinkCommand;
 use crate::animation::live_elapsed;
 use crate::selection::wrap_breaks;
 use card_decisions::CardDecision;
@@ -1144,6 +1146,7 @@ pub struct PlanHandoff {
 }
 
 pub enum Action {
+    Link(LinkCommand),
     SendMessage(Box<AgentInput>),
     ClearAndImplement(Box<PlanHandoff>),
     ManualExit,
@@ -1174,6 +1177,7 @@ pub enum Action {
     NewSession(Arc<caudra_storage::sessions::SessionLease>),
     LoadSession(Box<LoadedSession>),
     ForkSession(Box<ForkedSession>),
+    RequestFork(Option<CaudraId>),
     RevertSession {
         source: DisplaySource,
         mode: RestoreMode,
@@ -1271,34 +1275,7 @@ pub enum Action {
     OpenUpdatePrompt,
 }
 
-pub struct ForkedSession {
-    pub session: crate::AppSession,
-    pub lease: Arc<caudra_storage::sessions::SessionLease>,
-    pub draft: Option<ForkDraft>,
-    pub warning: Option<String>,
-}
-
-pub struct ForkDraft {
-    pub text: String,
-    pub images: Vec<ImageSource>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreMode {
-    Conversation,
-    Files,
-    Both,
-}
-
-impl RestoreMode {
-    pub(crate) fn restores_conversation(self) -> bool {
-        matches!(self, Self::Conversation | Self::Both)
-    }
-
-    pub(crate) fn restores_files(self) -> bool {
-        matches!(self, Self::Files | Self::Both)
-    }
-}
+pub use caudra_agent::session::control::{ForkDraft, ForkedSession, RestoreMode};
 
 const ERROR_DISPLAY: Duration = Duration::from_secs(5);
 
@@ -1664,25 +1641,11 @@ impl ToolRole {
     /// A call whose card is the only record of what it changed, which a shell
     /// command is not: its header names it in full.
     pub fn is_write(&self) -> bool {
-        self.effect == ToolEffect::Mutating && !self.is_collapsible()
+        caudra_agent::card::is_write(self.effect, &self.name)
     }
 }
 
-/// Whether a call can be put away behind its header without losing the record
-/// of what it did.
-///
-/// `ToolEffect` alone cannot answer this. It says whether a call may change
-/// something, which is what permissions need, and a write and a shell command
-/// are both `Mutating`. What matters here is where the record lives. A write's
-/// diff exists nowhere but the body, so hiding it loses the change. A shell
-/// command is named in full by its own header, down to its exit status, and
-/// what its body holds is what the command printed rather than what it did.
-///
-/// Taken loose from `ToolRole` because a batch child is the same call without
-/// a card of its own, and it has to fold by the same rule or the two drift.
-pub(crate) fn is_collapsible(effect: ToolEffect, tool: &str) -> bool {
-    effect.is_collapsible() || tool == SHELL_TOOL_NAME
-}
+pub(crate) use caudra_agent::card::is_collapsible;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayRole {

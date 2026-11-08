@@ -18,6 +18,7 @@ pub mod changelog;
 pub mod checkout;
 pub mod decision_log;
 pub mod decisions;
+pub mod deferred;
 pub mod digest_trust;
 #[path = "sessions/engine_decisions.rs"]
 pub mod engine_decisions;
@@ -25,6 +26,7 @@ pub mod engine_decisions;
 pub mod goal_log;
 pub mod history_search;
 pub mod id;
+pub mod images;
 pub mod input_history;
 #[path = "sessions/learning.rs"]
 pub mod learning;
@@ -47,11 +49,16 @@ pub mod prompt_stash;
 pub mod remote_operation_journal;
 pub mod retention;
 pub mod sandbox_auth;
+#[path = "sessions/script_runs.rs"]
+pub mod script_runs;
 #[path = "sessions/secrets.rs"]
 pub mod secrets;
+pub mod serve_record;
 pub mod sessions;
 pub mod shell_history;
 pub mod shell_runs;
+#[cfg(unix)]
+mod stale_ephemeral;
 pub mod state;
 pub mod theme;
 pub mod thinking;
@@ -79,18 +86,22 @@ pub use words::{
 };
 
 pub use sessions::{
-    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, hold_instance, open_instances,
-    try_instance_lock,
+    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, ServeLock, hold_instance, open_instances,
+    try_instance_lock, try_serve_lock,
 };
 
+#[cfg(unix)]
+use rustix::process::getuid;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::process;
 use std::sync::OnceLock;
 #[cfg(windows)]
@@ -105,18 +116,24 @@ const RENAME_ATTEMPTS: usize = 20;
 #[cfg(windows)]
 const NUL_IN_PATH: &str = "path contains an embedded NUL";
 const XDG_RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
-const EPHEMERAL_DIR_PREFIX: &str = "caudra";
+const EPHEMERAL_DIR_PREFIX: &str = "caudra-ephemeral";
+/// Held locked in an ephemeral root by the run that made it, for as long as
+/// that run lives.
+#[cfg(unix)]
+const EPHEMERAL_LOCK_FILE: &str = "alive.lock";
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const STATE_DIRECTORY_MODE: u32 = 0o700;
 const SESSION_ARTIFACT_LOCK_FILE: &str = "caudra.db.artifacts.lock";
-/// How long a bounded artifact-lock wait sleeps between attempts. `flock`
+/// How long a bounded state-lock wait sleeps between attempts. `flock`
 /// grants no queue and no fairness, so a waiter polls rather than blocks.
-const ARTIFACT_LOCK_POLL: Duration = Duration::from_millis(20);
+const STATE_LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// Where state lives. Normally one directory. An ephemeral run splits it:
 /// session data goes to a volatile root removed at exit, while credentials,
 /// preferences, and trust keep using the persistent root.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateDir {
     root: PathBuf,
     persistent: Option<PathBuf>,
@@ -132,26 +149,47 @@ pub enum StateClass {
 }
 
 /// Removes the volatile root when dropped. Held by the process that
-/// activated ephemeral mode for as long as the run lasts.
-pub struct EphemeralRoot(PathBuf);
+/// activated ephemeral mode for as long as the run lasts, together with the
+/// lock in the root that tells a later run this one still lives.
+pub struct EphemeralRoot {
+    path: PathBuf,
+    #[cfg(unix)]
+    _alive: File,
+}
 
 impl EphemeralRoot {
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    /// Leaves the root in place, still locked, for something that may write
+    /// to it after this process lets go. The next ephemeral start removes it
+    /// once this process is gone and the lock with it.
+    pub fn leave_behind(self) {
+        mem::forget(self);
     }
 }
 
 impl Drop for EphemeralRoot {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0)
+        if let Err(error) = fs::remove_dir_all(&self.path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            tracing::warn!(path = %self.0.display(), %error, "ephemeral state root not removed");
+            tracing::warn!(path = %self.path.display(), %error, "ephemeral state root not removed");
         }
     }
 }
 
 static PROCESS_OVERRIDE: OnceLock<StateDir> = OnceLock::new();
+
+/// Where an ephemeral run keeps its volatile root: the runtime directory when
+/// it names one, the temporary directory otherwise.
+fn ephemeral_parent() -> PathBuf {
+    env::var_os(XDG_RUNTIME_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .unwrap_or_else(env::temp_dir)
+}
 
 pub struct SessionArtifactLock {
     _file: File,
@@ -194,11 +232,7 @@ impl StateDir {
     /// this process return the split. Fails when ephemeral mode was already
     /// activated.
     pub fn activate_ephemeral(persistent: Self) -> Result<(Self, EphemeralRoot), StorageError> {
-        let parent = env::var_os(XDG_RUNTIME_DIR_ENV)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && path.is_dir())
-            .unwrap_or_else(env::temp_dir);
-        let (dir, root) = Self::ephemeral_in(&persistent, &parent)?;
+        let (dir, root) = Self::ephemeral_in(&persistent, &ephemeral_parent())?;
         if PROCESS_OVERRIDE.set(dir.clone()).is_err() {
             drop(root);
             return Err(StorageError::EphemeralAlreadyActive);
@@ -206,18 +240,29 @@ impl StateDir {
         Ok((dir, root))
     }
 
-    fn ephemeral_in(
+    /// A volatile root in `parent` beside `persistent`, after removing the
+    /// roots dead runs left there, without making this process ephemeral.
+    pub fn ephemeral_in(
         persistent: &Self,
         parent: &Path,
     ) -> Result<(Self, EphemeralRoot), StorageError> {
-        let prefix = format!("{EPHEMERAL_DIR_PREFIX}-{}-", process::id());
+        #[cfg(unix)]
+        let (volatile, alive) = {
+            stale_ephemeral::remove_stale_roots(parent, getuid().as_raw());
+            stale_ephemeral::create_root(parent, File::try_lock, stale_ephemeral::random_suffix)?
+        };
+        #[cfg(not(unix))]
         let volatile = tempfile::Builder::new()
-            .prefix(&prefix)
+            .prefix(&format!("{EPHEMERAL_DIR_PREFIX}-{}-", process::id()))
             .tempdir_in(parent)?
             .keep();
         Ok((
             Self::split(volatile.clone(), persistent.persistent_path().to_path_buf()),
-            EphemeralRoot(volatile),
+            EphemeralRoot {
+                path: volatile,
+                #[cfg(unix)]
+                _alive: alive,
+            },
         ))
     }
 
@@ -332,6 +377,27 @@ fn staged_write(path: &Path, data: &[u8]) -> Result<NamedTempFile, StorageError>
 }
 
 pub fn atomic_write_permissions(path: &Path, data: &[u8], mode: u32) -> Result<(), StorageError> {
+    let tmp = temp_with_permissions(path, data, mode)?;
+    tmp.as_file().sync_all()?;
+    persist(tmp, path)
+}
+
+/// [`atomic_write_permissions`] without its fsyncs, for a record that only
+/// means something while a live process holds a lock beside it: readers see
+/// the old contents or the new, and a crash leaves a record nobody honours.
+pub(crate) fn atomic_write_volatile(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+) -> Result<(), StorageError> {
+    rename_into_place(temp_with_permissions(path, data, mode)?, path)
+}
+
+fn temp_with_permissions(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+) -> Result<NamedTempFile, StorageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(data)?;
@@ -339,30 +405,32 @@ pub fn atomic_write_permissions(path: &Path, data: &[u8], mode: u32) -> Result<(
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
     #[cfg(not(unix))]
     let _ = mode;
-    tmp.as_file().sync_all()?;
-    persist(tmp, path)
+    Ok(tmp)
 }
 
 pub(crate) fn exclusive_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    validate_lock_path(path)?;
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    options
-        .mode(mode)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    let file = open_state_lock(path, mode)?;
     file.lock()?;
     Ok(file)
 }
 
 pub fn try_exclusive_state_lock(path: &Path, mode: u32) -> Result<Option<File>, StorageError> {
+    let file = open_state_lock(path, mode)?;
+    try_lock(file, File::try_lock)
+}
+
+pub(crate) fn shared_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
+    let file = open_state_lock(path, mode)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+pub(crate) fn try_shared_state_lock(path: &Path, mode: u32) -> Result<Option<File>, StorageError> {
+    let file = open_state_lock(path, mode)?;
+    try_lock(file, File::try_lock_shared)
+}
+
+fn open_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     validate_lock_path(path)?;
@@ -377,30 +445,18 @@ pub fn try_exclusive_state_lock(path: &Path, mode: u32) -> Result<Option<File>, 
     let file = options.open(path)?;
     #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(mode))?;
-    match file.try_lock() {
+    Ok(file)
+}
+
+fn try_lock(
+    file: File,
+    lock: fn(&File) -> Result<(), fs::TryLockError>,
+) -> Result<Option<File>, StorageError> {
+    match lock(&file) {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }
-}
-
-pub(crate) fn shared_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    validate_lock_path(path)?;
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    options
-        .mode(mode)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
-    file.lock_shared()?;
-    Ok(file)
 }
 
 pub(crate) fn shared_existing_state_lock(path: &Path) -> Result<File, StorageError> {
@@ -410,12 +466,11 @@ pub(crate) fn shared_existing_state_lock(path: &Path) -> Result<File, StorageErr
 }
 
 pub(crate) fn try_exclusive_existing_state_lock(path: &Path) -> Result<Option<File>, StorageError> {
-    let file = existing_state_lock(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(error)) => Err(error.into()),
-    }
+    try_lock(existing_state_lock(path)?, File::try_lock)
+}
+
+pub(crate) fn try_shared_existing_state_lock(path: &Path) -> Result<Option<File>, StorageError> {
+    try_lock(existing_state_lock(path)?, File::try_lock_shared)
 }
 
 fn existing_state_lock(path: &Path) -> Result<File, StorageError> {
@@ -467,16 +522,37 @@ pub fn lock_session_artifacts_within(
     budget: Duration,
 ) -> Result<Option<SessionArtifactLock>, StorageError> {
     let path = state_dir.path().join(SESSION_ARTIFACT_LOCK_FILE);
-    let deadline = Instant::now() + budget;
+    Ok(exclusive_state_lock_within(&path, 0o600, budget)?
+        .map(|file| SessionArtifactLock { _file: file }))
+}
+
+/// [`exclusive_state_lock`], giving up after `budget`: `None` while another
+/// process still holds the lock by then.
+pub(crate) fn exclusive_state_lock_within(
+    path: &Path,
+    mode: u32,
+    budget: Duration,
+) -> Result<Option<File>, StorageError> {
+    lock_until(Instant::now() + budget, || {
+        try_exclusive_state_lock(path, mode)
+    })
+}
+
+/// Retries `attempt` until it takes its lock or `deadline` passes: `None`
+/// while the lock is still held by then.
+pub(crate) fn lock_until(
+    deadline: Instant,
+    mut attempt: impl FnMut() -> Result<Option<File>, StorageError>,
+) -> Result<Option<File>, StorageError> {
     loop {
-        if let Some(file) = try_exclusive_state_lock(&path, 0o600)? {
-            return Ok(Some(SessionArtifactLock { _file: file }));
+        if let Some(file) = attempt()? {
+            return Ok(Some(file));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
         }
-        std::thread::sleep(ARTIFACT_LOCK_POLL.min(remaining));
+        std::thread::sleep(STATE_LOCK_POLL.min(remaining));
     }
 }
 

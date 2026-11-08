@@ -1,0 +1,268 @@
+use std::mem;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use caudra_link::LinkError;
+use caudra_storage::StateDir;
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use super::dial::{Dialer, Hub, HubEnd};
+use super::headless::{NodeError, chosen, hub_lines, pair_pin};
+use super::policy::PolicySnapshot;
+
+#[cfg(unix)]
+const LOCAL_ID: &str = "local";
+#[cfg(unix)]
+const LOCAL_LABEL: &str = "local server";
+
+pub(super) type DialTasks = Vec<(Hub, JoinHandle<Result<HubEnd, LinkError>>)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkPhase {
+    Connecting,
+    Connected,
+    Disabled,
+    Revoked,
+    Removed,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedHubStatus {
+    pub id: String,
+    pub label: String,
+    pub phase: LinkPhase,
+    pub clients: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessLinkStatus {
+    pub enabled: bool,
+    pub paused: bool,
+    pub hubs: Vec<LinkedHubStatus>,
+}
+
+#[derive(Clone)]
+pub(super) struct LinkActivity(watch::Sender<Vec<LinkedHubStatus>>);
+
+impl Default for LinkActivity {
+    fn default() -> Self {
+        Self(watch::Sender::new(Vec::new()))
+    }
+}
+
+impl LinkActivity {
+    pub(super) fn phase(&self, hub: &Hub, phase: LinkPhase) {
+        let (id, label) = match hub {
+            Hub::Paired { id, label } => (id.clone(), label.clone()),
+            #[cfg(unix)]
+            Hub::Local(_) => (LOCAL_ID.to_owned(), LOCAL_LABEL.to_owned()),
+        };
+        self.0.send_if_modified(|hubs| {
+            if let Some(status) = hubs.iter_mut().find(|hub| hub.id == id) {
+                if status.phase == phase {
+                    return false;
+                }
+                status.phase = phase;
+            } else {
+                hubs.push(LinkedHubStatus {
+                    id,
+                    label,
+                    phase,
+                    clients: 0,
+                });
+            }
+            true
+        });
+    }
+
+    pub(super) fn client(&self, hub: &Hub) -> Client {
+        let id = match hub {
+            Hub::Paired { id, .. } => id.clone(),
+            #[cfg(unix)]
+            Hub::Local(_) => LOCAL_ID.to_owned(),
+        };
+        self.0.send_modify(|hubs| {
+            if let Some(hub) = hubs.iter_mut().find(|hub| hub.id == id) {
+                hub.clients += 1;
+            }
+        });
+        Client {
+            activity: self.clone(),
+            id,
+        }
+    }
+}
+
+pub(super) struct Client {
+    activity: LinkActivity,
+    id: String,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.activity.0.send_modify(|hubs| {
+            if let Some(hub) = hubs.iter_mut().find(|hub| hub.id == self.id) {
+                hub.clients = hub.clients.saturating_sub(1);
+            }
+        });
+    }
+}
+
+#[derive(Clone)]
+pub struct LinkedControl {
+    pub(super) dialer: Arc<Dialer>,
+    pub(super) runtime: Handle,
+    pub(super) tasks: Arc<Mutex<DialTasks>>,
+    pub(super) selected: Vec<String>,
+    pub(super) auto_local: bool,
+    pub(super) state_dir: StateDir,
+}
+
+impl LinkedControl {
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), NodeError> {
+        self.dialer.policy.set_enabled(enabled)?;
+        Ok(())
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), NodeError> {
+        self.dialer.policy.set_paused(paused)?;
+        Ok(())
+    }
+
+    pub fn status(&self) -> ProcessLinkStatus {
+        let policy = self.dialer.policy.snapshot();
+        let mut hubs = self.dialer.activity.0.borrow().clone();
+        if !policy.enabled {
+            for hub in &mut hubs {
+                hub.phase = LinkPhase::Disabled;
+            }
+        }
+        ProcessLinkStatus {
+            enabled: policy.enabled,
+            paused: policy.paused,
+            hubs,
+        }
+    }
+
+    pub fn policy(&self) -> Arc<PolicySnapshot> {
+        self.dialer.policy.snapshot()
+    }
+
+    pub fn watch(&self) -> LinkWatch {
+        LinkWatch {
+            activity: self.dialer.activity.0.subscribe(),
+            policy: self.dialer.policy.subscribe(),
+        }
+    }
+
+    pub fn list(&self) -> Result<String, NodeError> {
+        hub_lines(&self.dialer.store)
+    }
+
+    /// Pairs and starts any newly selected hub. Blocks; run off the UI executor.
+    pub fn pair(&self, invitation: &str) -> Result<String, NodeError> {
+        let pin = pair_pin(&self.dialer.store, invitation, None)?;
+        let hubs = chosen(
+            &self.dialer.store,
+            &self.selected,
+            self.auto_local,
+            &self.state_dir,
+        )?;
+        self.start(hubs);
+        Ok(pin.label)
+    }
+
+    pub(super) fn start(&self, hubs: Vec<Hub>) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.dialer.stop.is_cancelled() {
+            return;
+        }
+        for hub in hubs {
+            if tasks
+                .iter()
+                .any(|(active, task)| active == &hub && !task.is_finished())
+            {
+                continue;
+            }
+            tasks.retain(|(active, _)| active != &hub);
+            self.dialer.activity.phase(&hub, LinkPhase::Connecting);
+            let dialer = Arc::clone(&self.dialer);
+            let dialing = hub.clone();
+            let task = self.runtime.spawn(async move {
+                let result = Arc::clone(&dialer).link(dialing.clone()).await;
+                let phase = match &result {
+                    Ok(HubEnd::Revoked) => LinkPhase::Revoked,
+                    Ok(HubEnd::Removed) => LinkPhase::Removed,
+                    Ok(HubEnd::Stopped) => LinkPhase::Disabled,
+                    Err(error) => LinkPhase::Failed(error.to_string()),
+                };
+                dialer.activity.phase(&dialing, phase);
+                result
+            });
+            tasks.push((hub, task));
+        }
+    }
+
+    pub(super) fn take_tasks(&self) -> DialTasks {
+        mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(super) fn hubs(&self) -> Vec<Hub> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(hub, _)| hub.clone())
+            .collect()
+    }
+}
+
+pub struct LinkWatch {
+    activity: watch::Receiver<Vec<LinkedHubStatus>>,
+    policy: watch::Receiver<Arc<PolicySnapshot>>,
+}
+
+impl LinkWatch {
+    pub async fn changed(&mut self) -> bool {
+        tokio::select! {
+            result = self.activity.changed() => result.is_ok(),
+            result = self.policy.changed() => result.is_ok(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LinkActivity, LinkPhase};
+    use crate::link::dial::Hub;
+    use test_case::test_case;
+
+    const HUB: &str = "hub";
+
+    #[test_case(LinkPhase::Connecting; "reconnecting")]
+    #[test_case(LinkPhase::Revoked; "revoked")]
+    fn clients_follow_channel_lifetimes_even_after_a_phase_change(phase: LinkPhase) {
+        let activity = LinkActivity::default();
+        let hub = Hub::Paired {
+            id: HUB.into(),
+            label: HUB.into(),
+        };
+        let mut changes = activity.0.subscribe();
+        activity.phase(&hub, LinkPhase::Connected);
+        changes.borrow_and_update();
+        activity.phase(&hub, LinkPhase::Connected);
+        assert!(!changes.has_changed().unwrap());
+        let first = activity.client(&hub);
+        let second = activity.client(&hub);
+        assert_eq!(activity.0.borrow()[0].clients, 2);
+        activity.phase(&hub, phase.clone());
+        drop(first);
+        assert_eq!(activity.0.borrow()[0].clients, 1);
+        assert_eq!(activity.0.borrow()[0].phase, phase);
+        drop(second);
+        assert_eq!(activity.0.borrow()[0].clients, 0);
+        assert!(changes.has_changed().unwrap());
+    }
+}

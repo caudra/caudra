@@ -156,7 +156,7 @@ fn create(
     storage: &StateDir,
     backend: &Backend,
 ) -> Executed {
-    let created = match worktree::create(backend, request) {
+    let created = match worktree::create(backend, &request.worktree()) {
         Ok(created) => created,
         Err(error) => {
             return Executed::resumed(tabs, focused, vec![format!("{CREATE_FAILED}: {error}")]);
@@ -732,6 +732,7 @@ esac"#;
             SessionTab {
                 session,
                 lease,
+                link_private: false,
                 cursor: None,
             }
         }

@@ -1,25 +1,43 @@
+mod activity;
+mod adopted;
+mod adopting;
 mod asks;
 mod auth;
+mod btw;
 mod catalog;
+mod changes;
 mod child_work;
+mod claims;
 mod commands;
 #[cfg(test)]
 mod conformance;
+mod controls;
 mod dispatch;
 #[cfg(all(test, unix))]
 mod e2e;
 pub mod elicitation;
 mod errors;
+mod fork;
 mod lifecycle;
 mod listing;
+mod mcp_resources;
 mod mcp_servers;
 pub mod methods;
 mod outbound;
+mod owner;
 pub mod permissions;
 mod plan_drafts;
+mod policy;
+mod prompt_queue;
+mod rename;
 mod restore;
+mod rewind;
 mod server;
 mod session;
+mod structured;
+mod tasks;
+#[cfg(all(test, unix))]
+mod test_link;
 #[cfg(test)]
 mod test_support;
 pub mod translate;
@@ -29,23 +47,45 @@ mod turn;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(test)]
+use agent_client_protocol_schema::v1::SessionId;
+use caudra_agent::automation::http::HttpClient;
+use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{AgentConfig, PermissionsConfig};
 use caudra_config::decisions::DecisionsConfig;
-use caudra_config::{ModelPolicy, SnapshotsConfig};
+use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use caudra_providers::provider::Provider;
 use caudra_providers::{ThinkingConfig, Timeouts};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
+#[cfg(test)]
+use flume::Sender;
 
+#[cfg(test)]
+use lifecycle::{StartHook, ThreadHook};
+
+pub use activity::{ActivityChange, ActivitySink, SessionActivity};
+pub use adopting::{NewSession, NewSessionError, NewSessionFuture, NewSessionHandoff};
 pub use auth::{AcpAccounts, check_credentials};
+pub use claims::{Activity, IdleClose, WorktreeClaim};
+pub use outbound::ConnectionId;
+pub use owner::{
+    AdoptError, AdoptedSession, Adopter, Adoption, AttachedSession, ForkFuture, ForkHandoff,
+    NativeAttachment, NativeReads, SessionResources, SessionView,
+};
+pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
+pub use server::{
+    AcpHost, Open, SharedMcp, SharedMcpStart, TabAutomations, TabMcp, TabParams, TabWorkspace, host,
+};
 
 pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.
@@ -57,6 +97,19 @@ pub struct AcpParams {
     pub model_policy: Arc<ModelPolicy>,
     pub runtime_resolver: AcpRuntimeResolver,
     pub accounts: Arc<dyn AcpAccounts>,
+    /// The tools a session registers, by name and kind, which show a stored
+    /// session read without starting it as a running session shows it.
+    pub stored_tools: Arc<ToolRegistry>,
+    #[cfg(test)]
+    pub(crate) start_steps: Option<StartHook>,
+    #[cfg(test)]
+    pub(crate) start_threads: Option<ThreadHook>,
+    /// The stack each session start runs on, in place of the real one.
+    #[cfg(test)]
+    pub(crate) start_stack: Option<usize>,
+    /// Hears each session that was still stopping once its stop ended.
+    #[cfg(test)]
+    pub(crate) stopped: Option<Sender<SessionId>>,
 }
 
 pub type AcpRuntimeResolver = Arc<
@@ -74,6 +127,8 @@ pub struct AcpRuntime {
     pub decisions_config: DecisionsConfig,
     pub seed_permission_mode: Option<PermissionMode>,
     pub snapshots: SnapshotsConfig,
+    /// Where a session spawned here records its file changes.
+    pub change_stores: ChangeStores,
     pub prompt_slots: Arc<ResolvedSlots>,
     /// Built from this session's own config, so one project's `builtin_skills.pstack` never
     /// reaches another session's profiles.
@@ -87,9 +142,19 @@ pub struct AcpRuntime {
     pub remote_project_context:
         Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
     pub local_documents: Option<Arc<LocalDocumentStore>>,
+    /// The `[automations]` settings of the session's project, used when its features turn
+    /// automations on.
+    pub automations: AutomationsConfig,
+    /// The limits every autopilot engagement of the session runs under.
+    pub autopilot: AutopilotConfig,
+    /// Sends an automation's `http()`; without one every `http()` fails as unavailable.
+    pub automation_http: Option<Arc<dyn HttpClient>>,
+    /// The process's cross-session messaging, which a local session registers with for the
+    /// peer tools and peer wakes.
+    pub peer_host: Option<Arc<PeerHost>>,
     /// Answers in place of the provider the session's model names.
-    #[cfg(test)]
-    pub(crate) provider: Option<Arc<dyn Provider>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub provider: Option<Arc<dyn Provider>>,
 }
 
 pub fn run(params: AcpParams) -> color_eyre::Result<()> {

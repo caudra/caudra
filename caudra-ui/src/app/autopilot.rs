@@ -6,15 +6,17 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use caudra_agent::AgentMode;
 use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::autopilot::{
     ActionName, AutopilotDecision, AutopilotHandle, DecisionKind, EngagementSpend, StoodDown,
     running_engagement,
 };
+use caudra_agent::headless::ClientImplement;
 use caudra_agent::permissions::AutopilotNote;
+use caudra_agent::session::control::{AutopilotRequest, SessionCommand, UnsupportedControl};
+use caudra_agent::session::persist::AutopilotWrite;
+use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::types::AutopilotEvent;
-use caudra_automation::event::StartedBy;
 use caudra_config::AutopilotConfig;
 use caudra_providers::model_registry;
 use caudra_providers::{
@@ -48,7 +50,6 @@ use crate::components::command::words::{LOG_ARG, MODEL_ARG, OFF_ARG, STOP_ARG};
 use crate::components::messages::markdown_code_span;
 use crate::components::status_bar::AutopilotChip;
 use crate::components::{Action, DisplayMessage, Overlay, format_elapsed};
-use crate::storage_writer::AutopilotWrite;
 
 const GOAL_COMMAND: &str = "/goal";
 const AUTOPILOT_COMMAND: &str = "/autopilot";
@@ -66,6 +67,14 @@ const LINE_BREAK: &str = "\n";
 const AUTOPILOT_LOG: &str = "autopilot";
 /// Autopilot retries the main agent's runs alone.
 const MAIN_CHAT: usize = 0;
+
+/// Who made an autopilot transition: the session, which announced it on its stream and records
+/// it itself when it writes the session, or the app on the handle the two share.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MadeBy {
+    Session,
+    App,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AutopilotCommand<'a> {
@@ -282,7 +291,7 @@ impl App {
                 Vec::new()
             }
             AutopilotCommand::Engage => {
-                self.engage_autopilot(false);
+                self.engage_autopilot_alone();
                 Vec::new()
             }
             AutopilotCommand::Goal(condition) => {
@@ -299,12 +308,48 @@ impl App {
         }
     }
 
-    fn stop_autopilot_by_command(&mut self) {
-        if !self.end_autopilot(AutopilotEnd::Stopped {
-            by: AutopilotStopper::Command,
-        }) {
+    /// Ends the engagement through the session's runtime, which tells every controller.
+    pub(crate) fn stop_autopilot_by_command(&mut self) {
+        if !self.state.autopilot.is_engaged() {
             self.flash(NOT_ENGAGED_MSG.into());
+            return;
         }
+        if !self.forward_autopilot(AutopilotRequest::Stop) {
+            self.end_autopilot(AutopilotEnd::Stopped {
+                by: AutopilotStopper::Command,
+            });
+        }
+    }
+
+    /// Engages with a fresh budget and no goal of its own, through the session's runtime, which
+    /// tells every controller and checks what the engagement runs without.
+    pub(crate) fn engage_autopilot_alone(&mut self) {
+        if !self.forward_autopilot(AutopilotRequest::Engage { goal: None }) {
+            self.engage_autopilot(false);
+        }
+    }
+
+    /// Hands `request` to the session's runtime, `false` when none that holds autopilot runs
+    /// the session, which leaves it to the app.
+    fn forward_autopilot(&mut self, request: AutopilotRequest) -> bool {
+        if !self.session_runtime.as_ref().is_some_and(|runtime| {
+            runtime
+                .capabilities()
+                .supports(&UnsupportedControl::Autopilot)
+        }) {
+            return false;
+        }
+        if let Some(Err(error)) =
+            self.ask_runtime(|reply| SessionCommand::Autopilot { request, reply })
+        {
+            self.flash(error.to_string());
+        }
+        true
+    }
+
+    /// A session runtime the tab attached checks the engagement it resumed itself.
+    pub(crate) fn leave_resumed_check_to_runtime(&mut self) {
+        self.autopilot_check_due = false;
     }
 
     fn open_autopilot_model_picker(&mut self) -> Vec<Action> {
@@ -578,7 +623,7 @@ impl App {
 
     /// Spend outside the main agent's own turns, which the goal and an
     /// engaged autopilot both count. The delegate's spend is counted where it
-    /// is made.
+    /// is made, and a subagent's by the session's runtime.
     pub(super) fn record_external_spend(
         &mut self,
         usage: TokenUsage,
@@ -596,38 +641,38 @@ impl App {
         }
     }
 
-    /// Counts a turn autopilot starts without a human. A budget that runs out
-    /// ends autopilot, never the turn.
-    pub(super) fn count_autopilot_continuation(&mut self) {
-        let autopilot = &self.state.autopilot;
-        if let Err(ended) = autopilot.try_continue(&autopilot.limits()) {
-            self.note_autopilot_event(ended);
-        }
-    }
-
     /// An event from the agent path, sent under `run_id`.
     pub(super) fn on_autopilot_event(&mut self, event: AutopilotEvent, run_id: u64) {
         match event {
             AutopilotEvent::ImplementPlan { seq } => self.autopilot_implement = Some((run_id, seq)),
-            event => self.note_autopilot_event(event),
+            event => self.take_autopilot_event(event, MadeBy::Session),
         }
+    }
+
+    /// An engagement change or decision the App made itself.
+    pub(crate) fn note_autopilot_event(&mut self, event: AutopilotEvent) {
+        self.take_autopilot_event(event, MadeBy::App);
     }
 
     /// Where every engagement change and decision lands, from the agent or
     /// from the App itself.
-    pub(crate) fn note_autopilot_event(&mut self, event: AutopilotEvent) {
+    fn take_autopilot_event(&mut self, event: AutopilotEvent, made_by: MadeBy) {
         match event {
             AutopilotEvent::Engaged { engagement, goal } => {
-                self.autopilot_engaged(engagement, goal);
+                self.autopilot_engaged(engagement, goal, made_by);
             }
-            AutopilotEvent::Decided(decision) => self.log_autopilot_decision(*decision),
-            AutopilotEvent::StoodDown(stood_down) => self.autopilot_stood_down(*stood_down),
-            AutopilotEvent::Settled { seq, outcome } => self.autopilot_settled(seq, outcome),
+            AutopilotEvent::Decided(decision) => self.log_autopilot_decision(*decision, made_by),
+            AutopilotEvent::StoodDown(stood_down) => {
+                self.autopilot_stood_down(*stood_down, made_by);
+            }
+            AutopilotEvent::Settled { seq, outcome } => {
+                self.autopilot_settled(seq, outcome, made_by);
+            }
             AutopilotEvent::Ended {
                 reason,
                 engagement,
                 spend,
-            } => self.autopilot_ended(reason, engagement, &spend),
+            } => self.autopilot_ended(reason, engagement, &spend, made_by),
             AutopilotEvent::Retrying {
                 attempt,
                 limit,
@@ -715,11 +760,11 @@ impl App {
 
     /// A decision autopilot gave up before it answered: its card stays with
     /// whoever holds it, and the log says who.
-    fn autopilot_stood_down(&mut self, stood_down: StoodDown) {
+    fn autopilot_stood_down(&mut self, stood_down: StoodDown, made_by: MadeBy) {
         self.release_deciding_card(stood_down.seq);
         let decision = StoredAutopilotDecision::from(stood_down);
         self.main_chat().push(decision_message(&decision));
-        self.record_autopilot(|_| AutopilotWrite::Decision(Box::new(decision)));
+        self.record_autopilot(made_by, |_| AutopilotWrite::Decision(Box::new(decision)));
     }
 
     /// The card stops saying autopilot is deciding it.
@@ -750,16 +795,16 @@ impl App {
         self.main_chat().push(DisplayMessage::autopilot(text));
     }
 
-    fn log_autopilot_decision(&mut self, decision: AutopilotDecision) {
+    fn log_autopilot_decision(&mut self, decision: AutopilotDecision, made_by: MadeBy) {
         self.settle_autopilot_card(&decision);
         let decision = StoredAutopilotDecision::from(decision);
         self.main_chat().push(decision_message(&decision));
-        self.record_autopilot(|_| AutopilotWrite::Decision(Box::new(decision)));
+        self.record_autopilot(made_by, |_| AutopilotWrite::Decision(Box::new(decision)));
     }
 
     /// What became of a logged decision. Its row is retitled while the
     /// handle still holds the decision, and the log learns it either way.
-    fn autopilot_settled(&mut self, seq: u32, outcome: DecisionOutcome) {
+    fn autopilot_settled(&mut self, seq: u32, outcome: DecisionOutcome, made_by: MadeBy) {
         let settled = self
             .state
             .autopilot
@@ -774,13 +819,13 @@ impl App {
             self.main_chat()
                 .rewrite_autopilot_decision(decision.seq, decision_body(&decision));
         }
-        self.record_autopilot(|_| AutopilotWrite::Settle {
+        self.record_autopilot(made_by, |_| AutopilotWrite::Settle {
             seq: u64::from(seq),
             outcome,
         });
     }
 
-    fn autopilot_engaged(&mut self, engagement: u32, goal: Option<String>) {
+    fn autopilot_engaged(&mut self, engagement: u32, goal: Option<String>, made_by: MadeBy) {
         self.push_autopilot_row(ENGAGED_ROW.to_owned());
         let stored = self.state.autopilot.stored();
         let engaged_at_ms = stored
@@ -788,7 +833,7 @@ impl App {
             .and_then(|stored| stored.engaged_at_ms)
             .unwrap_or_else(|| self.state.autopilot.now_ms());
         let owns_goal = stored.is_some_and(|stored| stored.owns_goal);
-        self.record_autopilot(|app| {
+        self.record_autopilot(made_by, |app| {
             AutopilotWrite::Engaged(StoredAutopilotEngagement {
                 engagement,
                 engaged_at_ms,
@@ -809,7 +854,13 @@ impl App {
 
     /// The row says why the engagement ended and what it spent. The notice
     /// says only why, as a notification carries fixed text alone.
-    fn autopilot_ended(&mut self, end: AutopilotEnd, engagement: u32, spend: &EngagementSpend) {
+    fn autopilot_ended(
+        &mut self,
+        end: AutopilotEnd,
+        engagement: u32,
+        spend: &EngagementSpend,
+        made_by: MadeBy,
+    ) {
         let ended_at_ms = self.state.autopilot.now_ms();
         let ended = StoredAutopilotEngagement {
             engagement,
@@ -830,7 +881,7 @@ impl App {
         self.autopilot_notice = Some(Notification::AutopilotEnded {
             reason: end_notice(&end),
         });
-        self.record_autopilot(|app| {
+        self.record_autopilot(made_by, |app| {
             AutopilotWrite::Ended(StoredAutopilotEngagement {
                 ended_history_len: Some(app.autopilot_history_len()),
                 ..ended
@@ -840,13 +891,16 @@ impl App {
 
     /// The session's row goes to the writer first, so the log has one to
     /// reference, and `write` is built after it, so a history length it
-    /// measures counts what that merged. An open panel's Log takes it too.
-    fn record_autopilot(&mut self, write: impl FnOnce(&Self) -> AutopilotWrite) {
+    /// measures counts what that merged. An open panel's Log takes it too. A runtime that writes
+    /// the session records what the session made itself.
+    fn record_autopilot(&mut self, made_by: MadeBy, write: impl FnOnce(&Self) -> AutopilotWrite) {
         self.checkpoint_now();
         let write = write(self);
         self.autopilot_panel.note(&write);
-        self.storage_writer
-            .record_autopilot(self.state.session.id, write);
+        if made_by == MadeBy::App || !self.runtime_records_events {
+            self.storage_writer
+                .record_autopilot(self.state.session.id, write);
+        }
     }
 
     /// History items the session holds, counted as a decision's row counts
@@ -861,50 +915,58 @@ impl App {
             .map_or(transcript, |snapshot| snapshot.history_len.max(transcript))
     }
 
-    /// Starts the plan's implementation as `implement_plan` does, once the run
-    /// that chose it is done. The text is an autopilot observation, not a
-    /// message, so the turn reads as no human's. Input queued meanwhile goes
-    /// first, and the plan stays for the user. A stop or a plan the user
-    /// already took leaves nothing to do.
-    pub(super) fn implement_for_autopilot(&mut self, seq: u32) -> Vec<Action> {
-        if self.status != Status::Idle
+    /// Decides the plan's implementation as `implement_plan` does, once the run that chose it
+    /// is done, and hands the session its opening, which the session starts in build mode. A
+    /// stop, input queued meanwhile, or a plan the user already took leaves the plan to the
+    /// user, which the session hears too.
+    pub(super) fn implement_for_autopilot(&mut self, chosen_by: u64, seq: u32) {
+        let opening = self.autopilot_implement_opening(seq);
+        if let Some(handoff) = &self.implement_handoff {
+            handoff.store(Some(Arc::new(ClientImplement { chosen_by, opening })));
+        }
+    }
+
+    /// The implement run's opening, an autopilot observation rather than a message, so the
+    /// turn reads as no human's. The plan it captures is shown once the run starts.
+    fn autopilot_implement_opening(&mut self, seq: u32) -> Option<Message> {
+        let verdict = AutomaticInput::Implement.admits(&SessionFacts {
+            prompt_waiting: !self.queue.is_empty(),
+            running: self.status != Status::Idle,
+            paused: self.queue.controller_paused(),
+            ..SessionFacts::default()
+        });
+        if verdict == Verdict::NotNow
             || !self.state.autopilot.is_engaged()
             || !self.state.plan.is_ready()
             || self.plan_unsaved()
         {
-            return Vec::new();
+            return None;
         }
-        if !self.queue.is_empty() {
+        if verdict == Verdict::PromptFirst {
             self.flash(PLAN_LEFT_TO_YOU.into());
-            return Vec::new();
+            return None;
         }
         let snapshot = match self.capture_plan() {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.flash(format!("{IMPLEMENT_CAPTURE_FAILED}: {error}"));
-                return Vec::new();
+                return None;
             }
         };
         if let Err(error) = self.admit_run() {
             self.flash(error);
-            return Vec::new();
+            return None;
         }
-        self.count_autopilot_continuation();
         let header = self.implement_header(&snapshot.target);
-        let mut input = self.continuation_input();
-        input.mode = AgentMode::Build;
-        input.preamble.push(Message::autopilot_observation(
+        let opening = Message::autopilot_observation(
             format!("{header}\n\n{}", snapshot.content),
             AutopilotOrigin {
                 seq,
                 kind: AutopilotMessageKind::Implement,
             },
-        ));
-        let actions = self.start_admitted_run(input, String::new(), StartedBy::Autopilot);
-        self.leave_plan();
-        self.main_chat()
-            .push(DisplayMessage::plan(snapshot.content, snapshot.source));
-        actions
+        );
+        self.implementing = Some(snapshot);
+        Some(opening)
     }
 }
 

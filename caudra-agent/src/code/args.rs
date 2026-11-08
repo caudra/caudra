@@ -1,4 +1,4 @@
-//! Reading a host function's arguments the way Python binds them.
+//! Reading a host function's arguments: positional ones, then the options object.
 
 use serde_json::{Map, Value};
 
@@ -13,7 +13,7 @@ pub fn bind(
     let type_error = |message: String| ScriptError::new(ScriptErrorKind::Type, message);
     if call.args.len() > params.len() {
         return Err(type_error(format!(
-            "{helper}() takes at most {} positional arguments ({} given)",
+            "{helper}() takes at most {} arguments ({} given)",
             params.len(),
             call.args.len()
         )));
@@ -25,13 +25,11 @@ pub fn bind(
         .collect();
     for (name, value) in &call.kwargs {
         if !params.contains(&name.as_str()) {
-            return Err(type_error(format!(
-                "{helper}() got an unexpected keyword argument '{name}'"
-            )));
+            return Err(type_error(format!("{helper}() takes no option '{name}'")));
         }
         if bound.insert(name.clone(), value.clone()).is_some() {
             return Err(type_error(format!(
-                "{helper}() got multiple values for argument '{name}'"
+                "{helper}() got '{name}' both as an argument and as an option"
             )));
         }
     }
@@ -48,7 +46,7 @@ pub fn text(
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(_) => Err(ScriptError::new(
             ScriptErrorKind::Type,
-            format!("{helper}() argument '{param}' must be a str"),
+            format!("{helper}() argument '{param}' must be a string"),
         )),
     }
 }
@@ -80,7 +78,7 @@ pub fn count(
             .ok_or_else(|| {
                 ScriptError::new(
                     ScriptErrorKind::Value,
-                    format!("{helper}() argument '{param}' must be a non-negative int"),
+                    format!("{helper}() argument '{param}' must be a non-negative integer"),
                 )
             }),
     }

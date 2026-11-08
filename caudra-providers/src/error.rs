@@ -46,6 +46,7 @@ const FREE_USAGE_EXHAUSTED_CODE: &str = "subscription:free-usage-exhausted";
 
 /// Auth and billing never become healthy by waiting, whatever the body says.
 const NEVER_TRANSIENT_STATUSES: [u16; 3] = [401, 402, 403];
+const OUTAGE_STATUSES: [u16; 6] = [408, 429, 502, 503, 504, 529];
 /// A provider that names its own outage is worth retrying even when it labelled
 /// the failure with a status that says otherwise. Phrases are narrow on purpose:
 /// "try again later" rather than "try again", which genuine refusals also say.
@@ -186,6 +187,26 @@ impl AgentError {
             | Self::SteeringExhausted { .. }
             | Self::Rerouted(_)
             | Self::HttpRequest(_) => false,
+        }
+    }
+
+    /// A failure that waiting cures without anyone's help: the path to the
+    /// provider is down, or the provider named an outage or a limit that
+    /// lifts. A 500 is left out because a request that crashes the provider
+    /// crashes it again, and a missing model because waiting never brings it.
+    pub fn is_outage(&self) -> bool {
+        if self.is_model_unavailable() {
+            return false;
+        }
+        match self {
+            Self::Io(_) | Self::Http(_) | Self::Timeout { .. } => true,
+            Self::Api {
+                status, message, ..
+            } => {
+                OUTAGE_STATUSES.contains(status)
+                    || (!NEVER_TRANSIENT_STATUSES.contains(status) && is_transient_message(message))
+            }
+            _ => false,
         }
     }
 
@@ -604,6 +625,9 @@ mod tests {
         r#"{"code":"subscription:free-usage-exhausted","message":"Please try again later."}"#;
     const NESTED_FREE_USAGE_EXHAUSTED_BODY: &str =
         r#"{"error":{"code":"subscription:free-usage-exhausted"}}"#;
+    const MODEL_GONE_TEXT: &str = "The model does not exist";
+    const MODEL_GONE_BODY: &str =
+        r#"{"error":{"code":"model_not_found","message":"model 'qwen' not found"}}"#;
 
     #[test_case(AgentError::api(401, BODY), Some(UserFailure::Auth) ; "rejected_credentials")]
     #[test_case(AgentError::api(401, GATEWAY_HTML), Some(UserFailure::Auth) ; "gateway_rejected_credentials")]
@@ -937,6 +961,26 @@ mod tests {
             retry_after: after,
         };
         assert_eq!(error.user_message_without_wait(), RATE_LIMIT_FALLBACK);
+    }
+
+    #[test_case(408, true ; "request_timeout")]
+    #[test_case(429, true ; "rate_limited")]
+    #[test_case(502, true ; "bad_gateway")]
+    #[test_case(503, true ; "unavailable")]
+    #[test_case(504, true ; "gateway_timeout")]
+    #[test_case(529, true ; "overloaded")]
+    #[test_case(500, false ; "internal_error")]
+    #[test_case(400, false ; "bad_request")]
+    fn outage_statuses_retry_until_cancelled(status: u16, expected: bool) {
+        assert_eq!(api(status).is_outage(), expected);
+    }
+
+    #[test_case(503, MODEL_GONE_TEXT ; "unavailable_text")]
+    #[test_case(503, MODEL_GONE_BODY ; "unavailable_structured")]
+    fn a_missing_model_keeps_the_retry_budget(status: u16, message: &str) {
+        let error = api_msg(status, message);
+        assert!(error.is_retryable());
+        assert!(!error.is_outage());
     }
 
     #[test]

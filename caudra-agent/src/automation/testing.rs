@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use caudra_automation::event::{SessionStatus, SessionView, WorkView};
@@ -34,6 +35,7 @@ use crate::peers::{
     RecipientReceipt, STATUS_QUEUED, SendFailure, SendFailureKind, SendOrigin, SendReceipt,
     StoredDelivery, WorkCursor, WorkItem,
 };
+use crate::test_gate::{Gates, Held};
 
 pub const DESCRIPTION: &str = "Exercises the runtime";
 const START_MS: i64 = 1_790_000_000_000;
@@ -44,7 +46,7 @@ const CONFIG_DIR: &str = "config";
 const PROJECT_DIR: &str = "project";
 const CAUDRA_DIR: &str = ".caudra";
 const AUTOMATIONS_DIR: &str = "automations";
-const SCRIPT_EXTENSION: &str = "rhai";
+const SCRIPT_EXTENSION: &str = "ts";
 const TITLE: &str = "Automation fixture";
 const MODE: &str = "build";
 const SPAWNS: &str = "the fixture's runtime must spawn";
@@ -58,6 +60,28 @@ pub const RELEASE_REFUSED: &str = "the session is closed";
 const NO_PUBLISHER: &str = "the fake session published no work";
 const START_DROPPED: &str = "the runtime must never drop a workflow start it sent";
 const FEED_OBSERVED_ONCE: &str = "the runtime must observe the settle feed once";
+
+static BOOT_GATES: Gates = Gates::new();
+
+/// Holds the next boot of the session's automation runtime before it arms anything, until
+/// dropped. Runtimes of other sessions boot as usual.
+pub struct BootHold(Held);
+
+impl BootHold {
+    pub fn of(session_id: CaudraId) -> Self {
+        Self(BOOT_GATES.hold(session_id))
+    }
+
+    /// Whether the held runtime reached its boot within `timeout`.
+    pub fn entered(&self, timeout: Duration) -> bool {
+        self.0.entered(timeout)
+    }
+}
+
+/// Waits while a [`BootHold`] holds the boot of `session_id`'s runtime.
+pub(super) async fn held_boot(session_id: CaudraId) {
+    BOOT_GATES.pass(session_id).await;
+}
 
 /// What the runtime asked of its session's peers, in the order it asked.
 #[derive(Debug, Clone, PartialEq)]
@@ -233,6 +257,8 @@ impl Messaging for FakeMessaging {
         let _ = self.calls.send(MessagingCall::GiveBack(key.clone()));
         true
     }
+
+    fn offer_again(&self) {}
 
     fn release(&self, delivery: &str) -> MessagingFuture<Result<(), ReleaseError>> {
         let _ = self.calls.send(MessagingCall::Release(delivery.to_owned()));
@@ -526,14 +552,14 @@ impl AutomationFixture {
         self.config_dir().join(AUTOMATIONS_DIR)
     }
 
-    /// `<name>.rhai` in `dir`: a header naming `name` and [`DESCRIPTION`] with `fields`, then
+    /// `<name>.ts` in `dir`: a header naming `name` and [`DESCRIPTION`] with `fields`, then
     /// `body` from line 2.
     pub fn script(&self, dir: &Path, name: &str, fields: &str, body: &str) -> PathBuf {
         self.write(
             dir,
             name,
             &format!(
-                "let meta = #{{ name: \"{name}\", description: \"{DESCRIPTION}\", {fields} }};\n{body}"
+                "export const meta = {{ name: \"{name}\", description: \"{DESCRIPTION}\", {fields} }};\n{body}"
             ),
         )
     }
@@ -598,13 +624,18 @@ impl AutomationFixture {
         self.spawn_session(self.session.id, launch).await
     }
 
+    /// A runtime for `session_id`, booted with `launch` armed.
     pub async fn spawn_session(&self, session_id: CaudraId, launch: &[&str]) -> AutomationRuntime {
-        AutomationRuntime::spawn(self.deps(session_id, launch))
+        let runtime = AutomationRuntime::spawn(self.deps(session_id, launch))
             .await
-            .expect(SPAWNS)
+            .expect(SPAWNS);
+        runtime.handle().booted().await;
+        runtime
     }
 
-    fn config_dir(&self) -> PathBuf {
+    /// The user's config directory, whose `automations/` and `workflows/` scopes the runtimes
+    /// scan.
+    pub fn config_dir(&self) -> PathBuf {
         self.temp.path().join(CONFIG_DIR)
     }
 }
@@ -628,16 +659,17 @@ mod tests {
     use super::{AutomationFixture, AutomationRuntime, fs, until};
 
     const NAME: &str = "git-probe";
-    const TRIGGERS: &str = r#"triggers: [#{ kind: "armed" }]"#;
+    const TRIGGERS: &str = r#"triggers: [{ kind: "armed" }]"#;
     const BODY: &str = r#"
+        let comparison: GitComparison | null;
         try {
-            let comparison = git_compare("main");
-            if comparison != () && comparison.behind == 0 { skip("current"); }
-            throw "wrong repository";
-        } catch (err) {
-            if err.kind == "unavailable" { skip("remote"); }
-            throw err;
+            comparison = await git_compare("main");
+        } catch (error) {
+            if ((error as AutomationError).kind === "unavailable") { skip("remote"); }
+            throw error;
         }
+        if (comparison !== null && comparison.behind === 0) { skip("current"); }
+        throw new Error("wrong repository");
     "#;
     const CURRENT: &str = "current";
     const REMOTE: &str = "remote";

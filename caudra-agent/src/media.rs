@@ -42,6 +42,23 @@ pub(crate) async fn stored_images(
     .await
 }
 
+/// Stores every PDF off the executor, as [`stored_images`] does.
+pub(crate) async fn stored_documents(
+    mut documents: Vec<DocumentSource>,
+    store: MediaStore,
+) -> Vec<DocumentSource> {
+    if documents.iter().all(|document| document.stored.is_some()) {
+        return documents;
+    }
+    smol::unblock(move || {
+        for document in &mut documents {
+            store_document(document, &store);
+        }
+        documents
+    })
+    .await
+}
+
 /// Stores every image the messages carry, as [`stored_images`] does.
 pub(crate) async fn stored_message_images(
     mut messages: Vec<Message>,
@@ -76,7 +93,7 @@ fn unloaded_media(messages: &[Message]) -> Vec<MediaHash> {
         });
     let documents = messages
         .iter()
-        .flat_map(|message| message.tool_result_documents.values().flatten())
+        .flat_map(Message::all_documents)
         .filter(|document| document.data.is_none())
         .filter_map(|document| document.stored.as_ref());
     images
@@ -119,7 +136,7 @@ fn load_media(messages: &mut [Message], store: &MediaStore) {
                 source.load_from(store);
             }
         }
-        for document in message.tool_result_documents.values_mut().flatten() {
+        for document in message.all_documents_mut() {
             document.load_from(store);
         }
     }
@@ -128,15 +145,27 @@ fn load_media(messages: &mut [Message], store: &MediaStore) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::num::NonZeroU64;
     use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
 
     use caudra_providers::{ImageMediaType, Role};
     use caudra_storage::StateDir;
+    use caudra_storage::media::MEDIA_GRACE;
+    use caudra_storage::sessions::{SessionDatabase, sweep};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::{History, StoredSession};
 
     const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    /// A one-page PDF, as a prompt carries it.
+    const PDF: &str = "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvUGFnZSA+PgplbmRvYmoK";
+    const PDF_URI: &str = "attachment:0c1d/report.pdf";
+    const PDF_QUESTION: &str = "What does the report conclude?";
+    const SPEC: &str = "openai/gpt-5";
+    const STORE_BUDGET: NonZeroU64 = NonZeroU64::new(64 * 1024 * 1024).unwrap();
+    const PAST_GRACE: Duration = Duration::from_secs(60);
 
     fn store() -> (TempDir, MediaStore) {
         let temp = TempDir::new().unwrap();
@@ -194,5 +223,40 @@ mod tests {
         let source = image(&messages[0]);
         assert!(source.data().is_none());
         assert!(source.unavailable_note().contains(hash.as_str()));
+    }
+
+    /// The prune keeps what a saved session's payload names by hash, and a
+    /// prompt's PDF is saved by its hash alone.
+    #[test]
+    fn a_saved_prompt_pdf_survives_a_media_prune() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let store = MediaStore::new(&state_dir);
+        let attached = DocumentSource::attached(PDF_URI, PDF).unwrap();
+        let documents = smol::block_on(stored_documents(vec![attached], store.clone()));
+        let kept = documents[0].stored.clone().unwrap().sha256;
+        let dropped = store.put(PDF_QUESTION.as_bytes()).unwrap().sha256;
+        for hash in [&kept, &dropped] {
+            fs::File::options()
+                .write(true)
+                .open(store.path(hash))
+                .unwrap()
+                .set_modified(SystemTime::now() - MEDIA_GRACE - PAST_GRACE)
+                .unwrap();
+        }
+        let mut session = StoredSession::new(SPEC, &temp.path().to_string_lossy());
+        let prompt = Message {
+            documents,
+            ..Message::user(PDF_QUESTION.into())
+        };
+        session.replace_messages(History::new(vec![prompt]).into_items());
+        session.save(&state_dir).unwrap();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+
+        let report = sweep::prune(&mut database, &state_dir, STORE_BUDGET, false).unwrap();
+
+        assert_eq!(report.unreferenced_media_files, 1);
+        assert!(store.path(&kept).exists());
+        assert!(!store.path(&dropped).exists());
     }
 }

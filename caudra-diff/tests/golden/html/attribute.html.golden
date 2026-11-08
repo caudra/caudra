@@ -1,0 +1,10 @@
+=== before
+<nav class="menu">
+  <a href="/docs" title="Read the [-guide-]">Docs</a>
+  <a href="/blog">Blog</a>
+</nav>
+=== after
+<nav class="menu">
+  <a href="/docs" title="Read the {+manual+}">Docs</a>
+  <a href="/blog">Blog</a>
+</nav>

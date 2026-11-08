@@ -538,8 +538,8 @@ def validate_evidence(files: dict[str, bytes], manifest: dict) -> None:
     graphs = manifest.get("graphs", [])
     require(
         len(graphs) == 2
-        and {graph["name"] for graph in graphs} == {"artifact", "worker"},
-        "Attribution must identify artifact and worker graphs",
+        and {graph["name"] for graph in graphs} == {"artifact", "guest"},
+        "Attribution must identify artifact and guest graphs",
     )
     packages = manifest.get("packages", [])
     identities = {package["id"] for package in packages}
@@ -589,7 +589,7 @@ def validate_evidence(files: dict[str, bytes], manifest: dict) -> None:
     require(
         bool(runtime)
         and {name for entry in runtime for name in entry["graphs"]}
-        == {"artifact", "worker"},
+        == {"artifact", "guest"},
         "Missing Rust runtime attribution",
     )
     for entry in runtime:
@@ -617,11 +617,7 @@ def verify_archives(directory: Path, tag: str, layout: str) -> None:
             windows = target.endswith("windows-msvc")
             symbols = name.endswith("-symbols.tar.gz")
             required = {"caudra.exe" if windows else "caudra"}
-            if symbols:
-                required.add("monty.exe" if windows else "monty")
-            allowed = required | (
-                {"caudra.pdb", "monty.pdb"} if symbols and windows else set()
-            )
+            allowed = required | ({"caudra.pdb"} if symbols and windows else set())
             require(
                 required <= set(payloads) <= allowed
                 and all(size > 0 for size in payloads.values()),

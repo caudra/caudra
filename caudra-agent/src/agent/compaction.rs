@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 pub use self::retention::Retention;
 use self::retention::{RetentionPlan, rank_tool_results};
+use super::call_ids::CallIds;
 use super::history::{History, is_user_turn, remove_orphaned_tool_results, repair_tool_pairs};
 use super::requirements::{
     self, REQUIREMENTS_MARKER, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput,
@@ -141,6 +142,9 @@ impl PreparedCompaction {
         self.validate()?;
         let reminders = self.history.as_slice()[self.reminders_from..].to_vec();
         history.install(std::mem::take(&mut self.history));
+        event_tx.send(AgentEvent::CompactionDone {
+            rewrite_generation: history.rewrite_generation(),
+        })?;
         if let Some(completed) = self.completed.take() {
             event_tx.send(AgentEvent::TurnComplete(Box::new(completed)))?;
         }
@@ -327,7 +331,9 @@ pub async fn prepare_compaction(
                 RequestOptions::default(),
                 None,
                 None,
+                CallIds::default(),
                 &mut StreamRetry::default(),
+                None,
                 None,
             )
             .await
@@ -1511,7 +1517,11 @@ mod tests {
                 .unwrap();
             assert_eq!(mirror.load().epoch, epoch);
             let events: Vec<_> = rx.drain().map(|envelope| envelope.event).collect();
-            assert!(matches!(events.first(), Some(AgentEvent::TurnComplete(_))));
+            assert!(matches!(
+                events.as_slice(),
+                [AgentEvent::CompactionDone { rewrite_generation }, AgentEvent::TurnComplete(_), ..]
+                    if *rewrite_generation == history.rewrite_generation()
+            ));
             let injected: Vec<_> = events
                 .iter()
                 .filter_map(|event| match event {

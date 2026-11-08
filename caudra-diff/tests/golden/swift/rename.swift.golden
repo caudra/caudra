@@ -1,0 +1,16 @@
+=== before
+func count(_ words: [String]) -> Int {
+    var [-total-] = 0
+    for word in words where !word.isEmpty {
+        [-total-] += 1
+    }
+    return [-total-]
+}
+=== after
+func count(_ words: [String]) -> Int {
+    var {+sum+} = 0
+    for word in words where !word.isEmpty {
+        {+sum+} += 1
+    }
+    return {+sum+}
+}

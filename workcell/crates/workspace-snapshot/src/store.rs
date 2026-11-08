@@ -119,6 +119,8 @@ pub(crate) struct TestHooks {
     pub admission_ms: AtomicU64,
     /// Runs after a revert publishes each path, as another writer acting between publications.
     pub publication: Mutex<Option<PublicationHook>>,
+    /// The directories the sweep of crash temporaries synced, in order.
+    pub swept: Mutex<Vec<PathBuf>>,
 }
 
 #[cfg(test)]
@@ -150,8 +152,7 @@ impl Store {
         binding: &str,
         create: bool,
     ) -> Result<Self, SnapshotError> {
-        let private_root = validate_private_root(requested, workspace)?;
-        validate_store_binding(binding)?;
+        let private_root = validate(requested, workspace, binding)?;
         let root = private_root.join(binding);
         if create {
             create_private_directory(&root)?;
@@ -168,8 +169,13 @@ impl Store {
             }
         }
         let repository = root.join(REPOSITORY);
-        for directory in [REPOSITORY].into_iter().chain(DIRECTORIES) {
-            create_private_directory(&root.join(directory))?;
+        create_private_directory(&repository)?;
+        let mut created = Vec::new();
+        for directory in DIRECTORIES {
+            let path = root.join(directory);
+            if create_private_directory(&path)? {
+                created.push(path);
+            }
         }
         validate_repository(&repository)?;
         let objects = ObjectStore::open(
@@ -180,6 +186,9 @@ impl Store {
             },
         )
         .map_err(|_| SnapshotError::InvalidConfiguration)?;
+        for directory in &created {
+            sync_directory(directory)?;
+        }
         sync_directory(&repository)?;
         sync_directory(&root)?;
         sync_directory(&private_root)?;
@@ -371,18 +380,24 @@ impl Store {
     }
 
     /// Removes temporaries a crash left behind. Nothing reads them, so none is ever resumed.
+    /// Only a directory that lost one is synced.
     pub(crate) fn remove_temporaries(&self) -> Result<(), SnapshotError> {
         for directory in DIRECTORIES {
             let path = self.root.join(directory);
+            let mut removed = false;
             for entry in private_entries(&path)? {
                 let (name, _) = entry?;
                 if is_temporary(&name) {
                     fs::remove_file(path.join(&name))
                         .map_err(|_| SnapshotError::UnhealthyStorage)?;
+                    removed = true;
                 }
             }
-            self.sync(directory)?;
+            if removed {
+                self.sync_swept(&path)?;
+            }
         }
+        let mut removed = false;
         let entries = fs::read_dir(&self.root).map_err(|_| SnapshotError::UnhealthyStorage)?;
         for (index, entry) in entries.enumerate() {
             let entry = entry.map_err(|_| SnapshotError::UnhealthyStorage)?;
@@ -395,9 +410,23 @@ impl Store {
                 .is_file();
             if is_file && entry.file_name().to_str().is_some_and(is_temporary) {
                 fs::remove_file(entry.path()).map_err(|_| SnapshotError::UnhealthyStorage)?;
+                removed = true;
             }
         }
-        sync_directory(&self.root)
+        if removed {
+            self.sync_swept(&self.root)?;
+        }
+        Ok(())
+    }
+
+    fn sync_swept(&self, directory: &Path) -> Result<(), SnapshotError> {
+        #[cfg(test)]
+        self.hooks
+            .swept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(directory.to_path_buf());
+        sync_directory(directory)
     }
 
     /// A store file's content; a missing one is not found.
@@ -602,6 +631,17 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
     left.len() == right.len()
 }
 
+/// The private root `requested` resolves to, once it and `binding` are fit to hold a store.
+pub(crate) fn validate(
+    requested: &Path,
+    workspace: Option<&Path>,
+    binding: &str,
+) -> Result<PathBuf, SnapshotError> {
+    let private_root = validate_private_root(requested, workspace)?;
+    validate_store_binding(binding)?;
+    Ok(private_root)
+}
+
 fn validate_private_root(
     requested: &Path,
     workspace: Option<&Path>,
@@ -678,22 +718,24 @@ fn validate_private_permissions(metadata: &Metadata) -> Result<(), SnapshotError
 }
 
 /// Creates a private directory, or accepts one already there, even one another process created
-/// a moment ago.
-fn create_private_directory(path: &Path) -> Result<(), SnapshotError> {
-    match fs::create_dir(path) {
+/// a moment ago. Answers whether this call created it.
+fn create_private_directory(path: &Path) -> Result<bool, SnapshotError> {
+    let created = match fs::create_dir(path) {
         Ok(()) => {
             #[cfg(unix)]
             fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
                 .map_err(|_| SnapshotError::InvalidConfiguration)?;
+            true
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
         Err(_) => return Err(SnapshotError::InvalidConfiguration),
-    }
+    };
     let metadata = fs::symlink_metadata(path).map_err(|_| SnapshotError::InvalidConfiguration)?;
     if !metadata.file_type().is_dir() {
         return Err(SnapshotError::InvalidConfiguration);
     }
-    validate_private_permissions(&metadata)
+    validate_private_permissions(&metadata)?;
+    Ok(created)
 }
 
 /// The umask, read off a file the kernel created under it: asking for it directly would change it

@@ -396,16 +396,17 @@ fn interaction_rows(interactions: &[McpInteraction]) -> Rows {
             ElicitAction::Decline => (DECLINED_LABEL, theme.tool_warning),
             ElicitAction::Cancel => (CANCELLED_LABEL, theme.tool_dim),
         };
-        let by = match interaction.by {
+        let by = match &interaction.by {
             Answerer::User => BY_USER_LABEL,
             Answerer::Autopilot => BY_AUTOPILOT_LABEL,
+            Answerer::Controller { label } => label.as_str(),
         };
         let mut lines = vec![Line::from(vec![
             Span::styled(ASKED_LABEL, theme.tool_dim),
             Span::styled(one_line(&interaction.message), theme.tool),
             Span::styled(OUTCOME_ARROW, theme.tool_dim),
             Span::styled(outcome, style),
-            Span::styled(by, theme.tool_dim),
+            Span::styled(by.to_owned(), theme.tool_dim),
         ])];
         let url = interaction.url.as_deref().map(|url| (URL_KEY, url));
         let answers = interaction

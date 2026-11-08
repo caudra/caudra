@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use caudra_config::Feature;
 use caudra_providers::PeerAudience;
@@ -233,7 +234,7 @@ impl Tool for ListSessions {
 }
 
 impl ToolInvocation for ListCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain("Live local sessions".into()))
     }
 
@@ -295,7 +296,7 @@ impl Tool for SendMessage {
 }
 
 impl ToolInvocation for SendCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain("Send peer message".into()))
     }
 
@@ -303,7 +304,10 @@ impl ToolInvocation for SendCall {
         PlanModeAccess::Prompted
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async { Some(PermissionScopes::single(self.target.clone())) })
     }
 
@@ -402,7 +406,7 @@ impl Tool for PublishMessage {
 }
 
 impl ToolInvocation for PublishCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain("Publish peer message".into()))
     }
 
@@ -410,7 +414,10 @@ impl ToolInvocation for PublishCall {
         PlanModeAccess::Prompted
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async { Some(PermissionScopes::single(self.scope())) })
     }
 
@@ -505,7 +512,7 @@ impl Tool for ReadTopic {
 }
 
 impl ToolInvocation for ReadCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain("Read message history".into()))
     }
 
@@ -572,7 +579,7 @@ impl Tool for WorkAssignment {
 }
 
 impl ToolInvocation for WorkCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         let header = match self {
             Self::List => "List assigned work".into(),
             Self::Report { work, outcome } => {
@@ -601,7 +608,10 @@ impl ToolInvocation for WorkCall {
         }
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async {
             self.report()
                 .map(|(work, _)| PermissionScopes::single(work.to_owned()))

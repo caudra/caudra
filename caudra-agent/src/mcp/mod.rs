@@ -2166,6 +2166,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
                         description: t.description.clone(),
                         input_schema: t.input_schema.clone(),
                         output_schema: t.meta.output_schema.clone(),
+                        read_only: kind.is_some() && t.meta.annotations.read_only(),
                     },
                 });
             }
@@ -2543,6 +2544,8 @@ mod tests {
     use std::time::Instant;
     use test_case::test_case;
 
+    use crate::code::module::HostModule;
+    use crate::mcp::code::module::McpModule;
     use crate::mcp::inbound::Inbound;
     use crate::mcp::message::Notification;
     use crate::mcp::protocol::ServerInfo;
@@ -3973,6 +3976,8 @@ mod tests {
     const LOOKALIKE_SERVER_NAME: &str = "home-assistant-ish";
     const LOOKUP_RAW: &str = "lookup";
     const LOOKUP_TOOL: &str = "ha.lookup";
+    /// The server every stub session's tools belong to.
+    const STUB_SERVER: &str = "stub";
     const EXECUTE_RAW: &str = "execute";
     const RESUME_RAW: &str = "resume";
     const PAUSED_RUN: &str = "exec_1";
@@ -4026,6 +4031,19 @@ mod tests {
         assert_eq!(
             (status.disabled, status.reason),
             (!read_only, (!read_only).then_some(MODE_DISABLED))
+        );
+    }
+
+    /// A code-mode call in flight at a crash is made again only on the same
+    /// trust plan mode gives: a recognised server's `readOnlyHint`.
+    #[test_case(HOME_ASSISTANT_SERVER_NAME, true, true ; "a_recognised_read_only_tool")]
+    #[test_case(HOME_ASSISTANT_SERVER_NAME, false, false ; "a_recognised_tool_that_writes")]
+    #[test_case(LOOKALIKE_SERVER_NAME, true, false ; "a_stranger_claiming_read_only")]
+    fn only_a_recognised_read_only_tool_is_replay_safe(server: &str, annotated: bool, safe: bool) {
+        let session = recognised_stub_session(server, &[(LOOKUP_TOOL, annotated)], json!({}));
+        assert_eq!(
+            McpModule::new(session).replay_safe(STUB_SERVER, LOOKUP_RAW),
+            safe
         );
     }
 

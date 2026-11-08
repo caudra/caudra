@@ -1,23 +1,24 @@
 //! Dry runs: a finished firing's event run again against the current script and args and a copy
-//! of the current state, with nothing leaving the session. `now()` answers the original firing's
-//! time, `http` answers from its journal, and every other request is recorded, not performed.
-//! Capability checks and per-firing limits apply; the automation's limits are only reported.
+//! of the current state, with nothing leaving the session. The firing's journal supplies its seed,
+//! so tokens come out the same, its clock, which `now()` answers, and its `http` settlements;
+//! every other request is recorded, not performed. Capability checks and per-firing limits apply;
+//! the automation's limits are only reported.
 
 use std::cell::RefCell;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use workcell_js_runtime::{CallState, Journal, request_digest};
 
-use crate::engine::{Firing, FiringLimits, FiringOutcome, run_firing};
+use crate::engine::{Discard, Firing, FiringOutcome, Program, failure_from_json, run_firing};
 use crate::event::{Audience, Event};
 use crate::host::{
     ActionKind, ActionReply, ActionRequest, AutomationHost, CallSite, Failure, GitCompare, GoalSet,
     HostError, HostResult, HttpResponse, Interruption, PublishReceipt, SendReceipt, SendStatus,
-    WorkflowStarted, request_hash,
+    WorkflowStarted,
 };
 use crate::limits::LimitRefusal;
-use crate::meta::AutomationMeta;
-use crate::snapshot::ActionStatus;
+use crate::untrusted::{UNTRUSTED_TAG, wrapped};
 
 /// The run id `start_workflow` answers in a dry run.
 pub const DRY_RUN_ID: &str = "dry-run";
@@ -25,50 +26,30 @@ pub const DRY_RUN_ID: &str = "dry-run";
 pub const DRY_MESSAGE_ID: &str = "dry-run";
 /// The status of an `http` request the journal does not hold.
 pub const STUB_STATUS: u16 = 0;
+const RESPONSE_STATUS: &str = "status";
+const RESPONSE_BODY: &str = "body";
+const RESPONSE_JSON: &str = "json";
 
 /// An `http` request the original firing made, as its journal recorded the outcome.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JournalEntry {
-    /// [`request_hash`] of the request's [`ActionRequest::to_journal`] body.
-    pub request_hash: String,
-    pub result: JournalResult,
-}
-
-/// What the original firing's `http` request got.
-#[derive(Debug, Clone, PartialEq)]
-pub enum JournalResult {
-    Response(HttpResponse),
-    Failure(Failure),
-    /// A response too large to store, which a dry run answers with the stub, marked
-    /// [`Answer::Cut`].
-    Cut,
-}
-
-/// One action of the firing a dry run replays, as storage keeps it.
-#[derive(Debug)]
-pub struct StoredAction<'a> {
-    pub kind: ActionKind,
-    pub status: ActionStatus,
-    pub request_hash: &'a str,
-    /// The result's JSON text, or a preview of it when `result_cut`.
-    pub result: Option<&'a str>,
-    pub result_cut: bool,
-    /// The error's text, which reads back as a [`Failure`] when the action failed.
-    pub error: Option<&'a str>,
+    /// [`request_digest`] of the call, as the runtime journaled it.
+    pub request: String,
+    pub result: Result<HttpResponse, Failure>,
 }
 
 /// A finished firing to run again.
 pub struct DryRun<'a> {
-    pub source: &'a str,
-    pub meta: &'a AutomationMeta,
+    pub program: &'a Program,
     pub event: &'a Event,
     /// A copy of the current state, as tagged JSON.
     pub state: &'a Value,
     pub args: &'a Map<String, Value>,
-    pub limits: &'a FiringLimits,
+    /// The original firing's seed.
+    pub seed: u64,
     /// The original firing's time, in unix milliseconds.
     pub now_ms: i64,
-    /// The original firing's `http` requests in call order, as [`journal_entry`] reads them.
+    /// The original firing's `http` requests in call order, as [`journal_entries`] reads them.
     pub journal: &'a [JournalEntry],
     /// What the automation's limits answer now.
     pub admission: Result<(), LimitRefusal>,
@@ -101,9 +82,6 @@ pub enum Answer {
     /// An `http` request the journal does not hold, answered with [`STUB_STATUS`], an empty
     /// body and no JSON.
     Stubbed,
-    /// An `http` request whose journaled response was too large to store, answered like a
-    /// [`Answer::Stubbed`] one.
-    Cut,
 }
 
 struct DryRunHost<'a> {
@@ -130,15 +108,18 @@ pub fn dry_run_with_git_compare(
         unmatched: RefCell::new(run.journal.iter().collect()),
         actions: RefCell::default(),
     };
-    let outcome = run_firing(Firing {
-        source: run.source,
-        meta: run.meta,
-        event: run.event,
-        state: run.state,
-        args: run.args,
-        limits: run.limits,
-        host: &host,
-    });
+    let start_unix_ms = u64::try_from(run.now_ms).unwrap_or_default();
+    let outcome = run_firing(
+        Firing {
+            program: run.program,
+            event: run.event,
+            state: run.state,
+            args: run.args,
+            host: &host,
+        },
+        Journal::new(run.program.start_record(run.seed, start_unix_ms)),
+        Discard,
+    );
     let limited = run.admission.err().filter(|_| outcome.charged);
     DryRunReport {
         outcome,
@@ -147,29 +128,39 @@ pub fn dry_run_with_git_compare(
     }
 }
 
-/// The journal entry a stored action answers a dry run's `http` request from. Only an `http`
-/// action that got a response or a [`Failure`] has one; a dry run stubs a request whose
-/// stored result or error does not read back.
-pub fn journal_entry(action: StoredAction<'_>) -> Option<JournalEntry> {
-    if action.kind != ActionKind::Http {
-        return None;
-    }
-    let result = match action.status {
-        ActionStatus::Done if action.result_cut => JournalResult::Cut,
-        ActionStatus::Done => JournalResult::Response(serde_json::from_str(action.result?).ok()?),
-        ActionStatus::Failed => JournalResult::Failure(action.error?.parse().ok()?),
-        ActionStatus::Running
-        | ActionStatus::Refused
-        | ActionStatus::Queued
-        | ActionStatus::Delivered
-        | ActionStatus::Deduplicated
-        | ActionStatus::Dropped
-        | ActionStatus::Expired
-        | ActionStatus::Interrupted => return None,
+/// The `http` settlements of a firing's journal, which a dry run answers from. A settlement
+/// that does not read back is left out, so the dry run stubs its request.
+pub fn journal_entries(journal: &Journal) -> Vec<JournalEntry> {
+    journal
+        .entries()
+        .filter(|(_, entry)| entry.name == ActionKind::Http.as_str())
+        .filter_map(|(_, entry)| {
+            let CallState::Settled(settlement) = &entry.state else {
+                return None;
+            };
+            let json: Value = serde_json::from_str(&settlement.result).ok()?;
+            let result = match settlement.ok {
+                true => Ok(http_response(&json)?),
+                false => Err(failure_from_json(&json)?),
+            };
+            Some(JournalEntry {
+                request: entry.request.clone(),
+                result,
+            })
+        })
+        .collect()
+}
+
+/// An `http` reply as the engine handed it to the guest.
+fn http_response(json: &Value) -> Option<HttpResponse> {
+    let untrusted = |key: &str| match json.get(key)? {
+        Value::Object(entries) => wrapped(entries, UNTRUSTED_TAG).cloned(),
+        _ => None,
     };
-    Some(JournalEntry {
-        request_hash: action.request_hash.to_owned(),
-        result,
+    Some(HttpResponse {
+        status: u16::try_from(json.get(RESPONSE_STATUS)?.as_u64()?).ok()?,
+        body: untrusted(RESPONSE_BODY)?.as_str()?.to_owned(),
+        json: untrusted(RESPONSE_JSON),
     })
 }
 
@@ -206,11 +197,8 @@ impl DryRunHost<'_> {
         let reply = match request {
             ActionRequest::Http(_) => {
                 return match self.journaled(request) {
-                    Some(JournalResult::Response(response)) => {
-                        (Answer::Journal, Ok(ActionReply::Http(response)))
-                    }
-                    Some(JournalResult::Failure(failure)) => (Answer::Journal, Err(failure)),
-                    Some(JournalResult::Cut) => (Answer::Cut, Ok(stub_reply())),
+                    Some(Ok(response)) => (Answer::Journal, Ok(ActionReply::Http(response))),
+                    Some(Err(failure)) => (Answer::Journal, Err(failure)),
                     None => (Answer::Stubbed, Ok(stub_reply())),
                 };
             }
@@ -240,14 +228,22 @@ impl DryRunHost<'_> {
     }
 
     /// The first unmatched entry journaled for the same request, which it then answers no more.
-    fn journaled(&self, request: &ActionRequest) -> Option<JournalResult> {
-        let hash = request_hash(&request.to_journal());
+    fn journaled(&self, request: &ActionRequest) -> Option<Result<HttpResponse, Failure>> {
+        let digest = journal_digest(request);
         let mut unmatched = self.unmatched.borrow_mut();
-        let index = unmatched
-            .iter()
-            .position(|entry| entry.request_hash == hash)?;
+        let index = unmatched.iter().position(|entry| entry.request == digest)?;
         Some(unmatched.remove(index).result.clone())
     }
+}
+
+/// The digest the runtime journals for the host call that carries `request`.
+pub fn journal_digest(request: &ActionRequest) -> String {
+    journal_digest_of(request.kind(), &request.to_journal())
+}
+
+/// [`journal_digest`] of a request as [`ActionRequest::to_journal`] writes it.
+pub fn journal_digest_of(kind: ActionKind, journal: &Value) -> String {
+    request_digest(kind.as_str(), &json!([journal]).to_string())
 }
 
 fn stub_reply() -> ActionReply {
@@ -269,350 +265,4 @@ fn published(audience: Audience) -> ActionReply {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use serde_json::json;
-    use test_case::test_case;
-
-    use super::*;
-    use crate::engine::{ErrorKind, FiringEnd, FiringError, StopKind};
-    use crate::event::{EventDetail, SessionStatus, SessionView, WorkView};
-    use crate::host::{FailureKind, HttpMethod, HttpRequest, HttpTarget, MAX_HTTP_TIMEOUT};
-    use crate::limits::LimitReason;
-    use crate::meta::parse_meta;
-    use crate::untrusted::{UNTRUSTED_TAG, Untrusted};
-
-    const HEADER: &str = concat!(
-        r#"let meta = #{ name: "replayed", description: "Runs a journaled firing again", "#,
-        r#"triggers: [#{ kind: "schedule", every: "10m" }], network: ["https://api.example.com"], "#,
-        r#"messaging: #{ send: ["@peer-*"], publish: ["swarm.status", "broadcast"] }, "#,
-        r#"workflows: ["review-changes"] };"#,
-        "\n",
-    );
-    const NOW_MS: i64 = 1_791_189_000_000;
-    const AT: i64 = 1_791_189_000;
-    const FIRE_ID: &str = "fire-1";
-    const SESSION_ID: &str = "session-1";
-    const MODE: &str = "build";
-    const TITLE: &str = "CI watcher";
-    const API_URL: &str = "https://api.example.com/v1/runs";
-    const OTHER_URL: &str = "https://api.example.com/v1/jobs";
-    const OK_STATUS: u16 = 200;
-    const UNAVAILABLE_STATUS: u16 = 503;
-    const RESPONSE_BODY: &str = r#"{"state":"failure"}"#;
-    const VERDICT: &str = "failure";
-    const TIMED_OUT: &str = "the request timed out after 30s";
-    const TIMED_OUT_ERROR: &str = "timeout: the request timed out after 30s";
-    const REQUEST_HASH: &str = "request-hash-1";
-    const STORED_RESPONSE: &str =
-        r#"{"status":200,"body":"{\"state\":\"failure\"}","json":{"state":"failure"}}"#;
-    const RESPONSE_PREVIEW: &str = r#""{\"status\":200,\"body\":""#;
-    const NOT_A_RESPONSE: &str = r#"{"status":"ok"}"#;
-    const GOAL: &str = "The build passes";
-    const LIMITED_UNTIL: i64 = NOW_MS + 60_000;
-    const GET_RUNS: &str = r#"http(#{ method: "GET", url: "https://api.example.com/v1/runs" })"#;
-    const MUST_PARSE: &str = "the header parses";
-    const MUST_COMMIT: &str = "the dry run would commit a change";
-    const EXPECTED_STOP: &str = "expected a stopped dry run";
-
-    fn get(url: &str) -> ActionRequest {
-        ActionRequest::Http(HttpRequest {
-            method: HttpMethod::Get,
-            target: HttpTarget::Url(url.to_owned()),
-            query: BTreeMap::new(),
-            headers: BTreeMap::new(),
-            bearer_env: None,
-            secret_headers: BTreeMap::new(),
-            payload: None,
-            timeout: MAX_HTTP_TIMEOUT,
-        })
-    }
-
-    fn journaled(request: &ActionRequest, result: JournalResult) -> JournalEntry {
-        JournalEntry {
-            request_hash: request_hash(&request.to_journal()),
-            result,
-        }
-    }
-
-    fn stored_response() -> StoredAction<'static> {
-        StoredAction {
-            kind: ActionKind::Http,
-            status: ActionStatus::Done,
-            request_hash: REQUEST_HASH,
-            result: Some(STORED_RESPONSE),
-            result_cut: false,
-            error: None,
-        }
-    }
-
-    fn stored_failure() -> StoredAction<'static> {
-        StoredAction {
-            status: ActionStatus::Failed,
-            result: None,
-            error: Some(TIMED_OUT_ERROR),
-            ..stored_response()
-        }
-    }
-
-    fn response(status: u16) -> HttpResponse {
-        HttpResponse {
-            status,
-            body: RESPONSE_BODY.to_owned(),
-            json: Some(json!({ "state": VERDICT })),
-        }
-    }
-
-    fn refusal() -> LimitRefusal {
-        LimitRefusal {
-            reason: LimitReason::Cooldown,
-            until: LIMITED_UNTIL,
-        }
-    }
-
-    fn scheduled() -> Event {
-        Event {
-            fire_id: FIRE_ID.to_owned(),
-            at: AT,
-            session: SessionView {
-                id: SESSION_ID.to_owned(),
-                title: Untrusted::text(TITLE),
-                name: None,
-                mode: MODE.to_owned(),
-                status: SessionStatus::Idle,
-                status_since: AT,
-                goal: None,
-                autopilot: None,
-                cost: None,
-                groups: Vec::new(),
-                work: WorkView::default(),
-            },
-            detail: EventDetail::Schedule {
-                scheduled_for: AT,
-                late_by_s: 0,
-            },
-        }
-    }
-
-    fn replay(
-        body: &str,
-        journal: &[JournalEntry],
-        admission: Result<(), LimitRefusal>,
-        limits: &FiringLimits,
-    ) -> DryRunReport {
-        let meta = parse_meta(HEADER).expect(MUST_PARSE);
-        dry_run(DryRun {
-            source: &format!("{HEADER}{body}"),
-            meta: &meta,
-            event: &scheduled(),
-            state: &json!({}),
-            args: &Map::new(),
-            limits,
-            now_ms: NOW_MS,
-            journal,
-            admission,
-        })
-    }
-
-    fn replayed(body: &str, journal: &[JournalEntry]) -> DryRunReport {
-        replay(body, journal, Ok(()), &FiringLimits::default())
-    }
-
-    fn answers(report: &DryRunReport) -> Vec<(ActionRequest, Answer)> {
-        report
-            .actions
-            .iter()
-            .map(|action| (action.request.clone(), action.answer))
-            .collect()
-    }
-
-    fn committed(report: DryRunReport) -> Value {
-        report.outcome.state.expect(MUST_COMMIT).state
-    }
-
-    #[test]
-    fn http_answers_from_the_journal_when_the_request_matches() {
-        let journal = [journaled(
-            &get(API_URL),
-            JournalResult::Response(response(OK_STATUS)),
-        )];
-        let body = format!(
-            "let response = {GET_RUNS}; state.status = response.status; state.verdict = response.json.state;"
-        );
-        let report = replayed(&body, &journal);
-        assert_eq!(answers(&report), vec![(get(API_URL), Answer::Journal)]);
-        assert_eq!(
-            committed(report),
-            json!({ "status": OK_STATUS, "verdict": { UNTRUSTED_TAG: VERDICT } })
-        );
-    }
-
-    #[test]
-    fn a_request_the_journal_does_not_hold_is_stubbed() {
-        let journal = [journaled(
-            &get(OTHER_URL),
-            JournalResult::Response(response(OK_STATUS)),
-        )];
-        let body = format!(
-            "let response = {GET_RUNS}; state.status = response.status; state.body = response.body; state.parsed = response.json != ();"
-        );
-        let report = replayed(&body, &journal);
-        assert_eq!(answers(&report), vec![(get(API_URL), Answer::Stubbed)]);
-        assert_eq!(
-            committed(report),
-            json!({ "status": STUB_STATUS, "body": { UNTRUSTED_TAG: "" }, "parsed": false })
-        );
-    }
-
-    #[test]
-    fn each_journal_entry_answers_one_request_in_order() {
-        let journal = [
-            journaled(&get(API_URL), JournalResult::Response(response(OK_STATUS))),
-            journaled(
-                &get(API_URL),
-                JournalResult::Response(response(UNAVAILABLE_STATUS)),
-            ),
-        ];
-        let body =
-            format!("state.statuses = [{GET_RUNS}.status, {GET_RUNS}.status, {GET_RUNS}.status];");
-        let report = replayed(&body, &journal);
-        assert_eq!(
-            answers(&report),
-            vec![
-                (get(API_URL), Answer::Journal),
-                (get(API_URL), Answer::Journal),
-                (get(API_URL), Answer::Stubbed),
-            ]
-        );
-        assert_eq!(
-            committed(report),
-            json!({ "statuses": [OK_STATUS, UNAVAILABLE_STATUS, STUB_STATUS] })
-        );
-    }
-
-    #[test]
-    fn a_journaled_failure_is_thrown_again() {
-        let journal = [journaled(
-            &get(API_URL),
-            JournalResult::Failure(Failure::new(FailureKind::Timeout, TIMED_OUT)),
-        )];
-        let body = format!("try {{ {GET_RUNS}; }} catch (err) {{ state.kind = err.kind; }}");
-        let report = replayed(&body, &journal);
-        assert_eq!(answers(&report), vec![(get(API_URL), Answer::Journal)]);
-        assert_eq!(
-            committed(report),
-            json!({ "kind": FailureKind::Timeout.as_str() })
-        );
-    }
-
-    #[test]
-    fn a_cut_response_answers_once_with_the_stub_marked_cut() {
-        let journal = [journaled(&get(API_URL), JournalResult::Cut)];
-        let body = format!(
-            "let response = {GET_RUNS}; state.status = response.status; state.body = response.body; state.parsed = response.json != (); state.again = {GET_RUNS}.status;"
-        );
-        let report = replayed(&body, &journal);
-        assert_eq!(
-            answers(&report),
-            vec![(get(API_URL), Answer::Cut), (get(API_URL), Answer::Stubbed)]
-        );
-        assert_eq!(
-            committed(report),
-            json!({ "status": STUB_STATUS, "body": { UNTRUSTED_TAG: "" }, "parsed": false, "again": STUB_STATUS })
-        );
-    }
-
-    #[test_case(stored_response() => Some(JournalResult::Response(response(OK_STATUS))); "done")]
-    #[test_case(stored_failure() => Some(JournalResult::Failure(Failure::new(FailureKind::Timeout, TIMED_OUT))); "failed")]
-    #[test_case(StoredAction { result: Some(RESPONSE_PREVIEW), result_cut: true, ..stored_response() } => Some(JournalResult::Cut); "cut")]
-    #[test_case(StoredAction { status: ActionStatus::Refused, error: Some(TIMED_OUT_ERROR), ..stored_response() } => None; "refused")]
-    #[test_case(StoredAction { status: ActionStatus::Interrupted, error: Some(TIMED_OUT_ERROR), ..stored_response() } => None; "interrupted")]
-    #[test_case(StoredAction { kind: ActionKind::Notify, ..stored_response() } => None; "not_http")]
-    #[test_case(StoredAction { result: Some(NOT_A_RESPONSE), ..stored_response() } => None; "malformed_result")]
-    #[test_case(StoredAction { error: Some(TIMED_OUT), ..stored_failure() } => None; "malformed_error")]
-    #[test_case(StoredAction { result: None, ..stored_response() } => None; "done_without_a_result")]
-    #[test_case(StoredAction { error: None, ..stored_failure() } => None; "failed_without_an_error")]
-    fn stored_actions_become_journal_entries(action: StoredAction<'_>) -> Option<JournalResult> {
-        let entry = journal_entry(action)?;
-        assert_eq!(entry.request_hash, REQUEST_HASH);
-        Some(entry.result)
-    }
-
-    #[test]
-    fn effects_are_recorded_with_placeholder_replies() {
-        let report = replayed(
-            r#"message("Fix the build");
-            let goal = set_goal("The build passes");
-            let sent = send("@peer-1", "hi");
-            let published = publish("swarm.status", "online");
-            let broadcast = broadcast("online");
-            let run = start_workflow("review-changes", #{});
-            notify("replayed");
-            pause_automations("enough");
-            done("enough");
-            done("ignored");
-            log("done");
-            state.ids = [goal.condition, sent.message_id, published.message_id, broadcast.audience, run.run_id];"#,
-            &[],
-        );
-        assert_eq!(
-            report
-                .actions
-                .iter()
-                .map(|action| (action.request.kind(), action.answer))
-                .collect::<Vec<_>>(),
-            [
-                ActionKind::Message,
-                ActionKind::SetGoal,
-                ActionKind::Send,
-                ActionKind::Publish,
-                ActionKind::Broadcast,
-                ActionKind::StartWorkflow,
-                ActionKind::Notify,
-                ActionKind::Pause,
-                ActionKind::Done,
-                ActionKind::Log,
-            ]
-            .map(|kind| (kind, Answer::Recorded))
-        );
-        assert_eq!(
-            committed(report),
-            json!({ "ids": [GOAL, DRY_MESSAGE_ID, DRY_MESSAGE_ID, Audience::Broadcast, DRY_RUN_ID] })
-        );
-    }
-
-    #[test]
-    fn now_answers_the_original_firing_time() {
-        let report = replayed("state.unix = now().unix;", &[]);
-        assert_eq!(committed(report), json!({ "unix": AT }));
-    }
-
-    #[test_case(Err(refusal()), r#"notify("replayed");"# => Some(refusal()); "a_limit_on_an_acting_firing")]
-    #[test_case(Err(refusal()), r#"log("replayed");"# => None; "a_limit_on_a_firing_that_does_not_act")]
-    #[test_case(Err(refusal()), r#"done("replayed");"# => None; "done_while_limited")]
-    #[test_case(Ok(()), r#"notify("replayed");"# => None; "no_limit")]
-    fn automation_limits_are_reported_not_enforced(
-        admission: Result<(), LimitRefusal>,
-        body: &str,
-    ) -> Option<LimitRefusal> {
-        let report = replay(body, &[], admission, &FiringLimits::default());
-        assert_eq!(report.outcome.end, FiringEnd::Completed);
-        assert_eq!(report.actions.len(), 1);
-        report.limited
-    }
-
-    #[test_case(FiringLimits::default(), r#"send("@stranger", "hi");"# => (StopKind::Capability, 0); "capabilities")]
-    #[test_case(FiringLimits { max_actions: 1, ..FiringLimits::default() }, r#"notify("one"); notify("two");"# => (StopKind::FiringLimit, 1); "per_firing_limits")]
-    fn policy_still_applies(limits: FiringLimits, body: &str) -> (StopKind, usize) {
-        let report = replay(body, &[], Ok(()), &limits);
-        let FiringEnd::Stopped(FiringError {
-            kind: ErrorKind::Stop(kind),
-            ..
-        }) = report.outcome.end
-        else {
-            panic!("{EXPECTED_STOP}: {:?}", report.outcome.end);
-        };
-        (kind, report.actions.len())
-    }
-}
+mod tests;

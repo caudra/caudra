@@ -4,6 +4,8 @@
 
 use std::borrow::Cow;
 use std::fmt::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_workflow::{
@@ -12,6 +14,7 @@ use caudra_workflow::{
     WorkflowResponse,
 };
 use serde_json::Value;
+use workcell_js_runtime::{Phase, PhaseSink};
 
 use crate::code::hosted::HostedCall;
 use crate::tools::registry::{
@@ -19,16 +22,16 @@ use crate::tools::registry::{
     ToolFailure, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{DescriptionContext, ToolAudience, ToolContext};
+use crate::tools::{DescriptionContext, ToolAudience, ToolContext, ToolLive};
 use crate::types::{TextOutput, ToolOutput, WorkflowRunCard, counted, format_live_duration};
-use crate::workflow::WorkflowHandle;
+use crate::workflow::{Progress, WorkflowHandle};
 
-pub const DESCRIPTION: &str = "Run durable, multi-agent workflows: scripted plans that launch subagents in phases, keep a journal, and can be paused and resumed.
+pub const DESCRIPTION: &str = "Run durable, multi-agent workflows: TypeScript or JavaScript scripts that launch subagents in phases, keep a journal, and can be paused and resumed.
 
 Actions:
 - `list`: every workflow this session can launch, with its source, trust state, and description. Invalid scripts are listed with their error.
-- `validate`: parse, compile, and smoke-run `name` against a canned host without launching agents.
-- `start`: launch `name` with `args` (an object the script reads as `args`; `objective` or `query` becomes the run's objective) and an optional `agent_budget`. Only trusted definitions start: built-in and user scripts always are, a project script must be approved first via `/workflows`. Returns immediately with the run id; the run continues in the background and its agents' results are not returned here.
+- `validate`: read the header of `name`, type-check it, and smoke-run it against a canned host without launching agents.
+- `start`: launch `name` with `args` (an object the script reads as `args`; `objective` or `query` becomes the run's objective) and an optional `agent_budget`. Only trusted definitions start: built-in and user scripts always are, a project script must be approved first via `/workflows`. A script that fails the type check does not start. Returns immediately with the run id; the run continues in the background and its agents' results are not returned here.
 - `status`: the run named by `run_id`, or every run of the session when omitted. Poll it to see the current phase, the phases entered so far, the agent roster, usage, and, once the run has ended, its `result` or `error`.
 - `inspect`: one run in full, from any session: its snapshot, every journaled host call with timings and a bounded result or error, and its timeline of phases and log lines.
 - `history`: recent runs of earlier sessions, newest first, each with the title of the session that ran it. View only: a run resumes only in the session that started it.
@@ -231,7 +234,7 @@ struct WorkflowCall {
 }
 
 impl ToolInvocation for WorkflowCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(header(&self.action, &self.request)))
     }
 
@@ -247,8 +250,39 @@ impl ToolInvocation for WorkflowCall {
             let Some(handle) = ctx.workflow.as_ref() else {
                 return error(ToolFailure::Other, UNAVAILABLE.to_owned());
             };
-            render(handle, self.request, ctx.hosted.as_ref()).await
+            let progress = LivePhases::progress(ctx.live_sink.clone());
+            render(handle, self.request, progress, ctx.hosted.as_ref()).await
         })
+    }
+}
+
+/// Puts what the runtime is doing while it prepares a script on the call's card,
+/// each phase once.
+struct LivePhases {
+    live: flume::Sender<ToolLive>,
+    last: Mutex<Option<Phase>>,
+}
+
+impl LivePhases {
+    fn progress(live: Option<flume::Sender<ToolLive>>) -> Progress {
+        match live {
+            Some(live) => Arc::new(Self {
+                live,
+                last: Mutex::default(),
+            }),
+            None => caudra_workflow::silent(),
+        }
+    }
+}
+
+impl PhaseSink for LivePhases {
+    fn publish(&self, phase: Phase) {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.replace(phase) != Some(phase) {
+            let _ = self
+                .live
+                .try_send(ToolLive::Annotation(phase.label().to_owned()));
+        }
     }
 }
 
@@ -268,9 +302,10 @@ fn header(action: &str, request: &WorkflowRequest) -> String {
 async fn render(
     handle: &WorkflowHandle,
     request: WorkflowRequest,
+    progress: Progress,
     hosted: Option<&HostedCall>,
 ) -> ToolExecResult {
-    let answer = handle.request(request).await;
+    let answer = handle.request_with_progress(request, progress).await;
     if let (Some(hosted), Ok(answer)) = (hosted, &answer) {
         hosted.offer_detail(answer);
     }
@@ -608,7 +643,7 @@ mod tests {
     const NAME: &str = "review";
     const RUN_ID: &str = "run-1";
     const DIGEST: &str = "abc123";
-    const SCRIPT_PATH: &str = "/project/.caudra/workflows/review.rhai";
+    const SCRIPT_PATH: &str = "/project/.caudra/workflows/review.ts";
     const PROJECT_WORKFLOWS_DIR: &str = "/project/.caudra/workflows";
     const USER_WORKFLOWS_DIR: &str = "/home/me/.config/caudra/workflows";
     const RUNTIME_ANSWERS: &str = "the tool must relay the runtime's answer";
@@ -758,7 +793,7 @@ mod tests {
                     shadowed: Vec::new(),
                 }],
                 invalid: vec![InvalidEntry {
-                    path: "/project/.caudra/workflows/broken.rhai".into(),
+                    path: "/project/.caudra/workflows/broken.ts".into(),
                     source_kind: SourceKind::Project,
                     error: "meta: missing name".into(),
                 }],
@@ -776,7 +811,7 @@ mod tests {
         );
         assert!(text.contains("Plan → Review"), "{text}");
         assert!(text.contains(INVALID_HEADING), "{text}");
-        assert!(text.contains("broken.rhai"), "{text}");
+        assert!(text.contains("broken.ts"), "{text}");
         assert!(
             text.contains(&format!("{PROJECT_DIR_LABEL}{PROJECT_WORKFLOWS_DIR}")),
             "{text}"

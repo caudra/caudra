@@ -36,6 +36,7 @@ pub struct WorkbenchStyles {
     pub diff_new: Style,
     pub diff_old_emphasis: Style,
     pub diff_new_emphasis: Style,
+    pub diff_moved: Style,
     pub diff_line_nr: Style,
     pub match_highlight: Style,
     /// A match on the selected row, which the plain one cannot paint: it carries
@@ -90,6 +91,7 @@ impl Default for WorkbenchStyles {
             diff_new: Style::default().bg(Color::Rgb(0x1c, 0x30, 0x20)),
             diff_old_emphasis: Style::default().bg(Color::Rgb(0x5c, 0x2a, 0x2a)),
             diff_new_emphasis: Style::default().bg(Color::Rgb(0x2a, 0x4a, 0x30)),
+            diff_moved: Style::default().bg(Color::Rgb(0x2e, 0x26, 0x40)),
             diff_line_nr: dim,
             match_highlight: Style::default().fg(Color::Black).bg(Color::Yellow),
             match_highlight_selected: Style::default().fg(Color::Black).bg(Color::Yellow),

@@ -1,0 +1,50 @@
+{
+  "preview": {
+    "files": [
+      {
+        "path": "hello.txt",
+        "hash": "58967db10e4491d6ba34a2032f293d910a7fe4ed8ea485c1809e6e391172edfe",
+        "matches": [
+          {
+            "line": 1,
+            "column": 1,
+            "before": "hello",
+            "after": "edited"
+          }
+        ]
+      }
+    ],
+    "limit": 1000,
+    "byte_limit": 1048576,
+    "truncated": false
+  },
+  "apply": {
+    "files": [
+      {
+        "path": "hello.txt",
+        "status": "replaced",
+        "hash": "a51c40524a0a3a188fb876d1a5a2bc1f761bba0c6cfe5fa3652babc898248ec7",
+        "count": 1
+      },
+      {
+        "path": "stale.txt",
+        "status": "stale"
+      },
+      {
+        "path": "binary.bin",
+        "status": "skipped",
+        "reason": "binary"
+      },
+      {
+        "path": "large.txt",
+        "status": "skipped",
+        "reason": "too_large"
+      },
+      {
+        "path": "missing.txt",
+        "status": "skipped",
+        "reason": "vanished"
+      }
+    ]
+  }
+}

@@ -73,8 +73,13 @@ Source: `rtk-ai/rtk` revision `4ef8730cf3a0dea11c8d64a9b90bc0616fe52100`,
 including `Copyright 2026 RTK AI Labs`. No root upstream `NOTICE` exists at that revision.
 `crates/output-filter/NOTICE` records the incorporated material and local behavioral differences.
 
-## Monty worker
+## JavaScript runtime
 
-The `monty` worker binary is installed from a pinned upstream release rather than built with the
-workspace, and is not vendored into this tree. `crates/monty-worker` embeds the bytes of that
-release at build time when `WORKCELL_BUNDLED_MONTY_WORKER` is set.
+The `code` tool runs QuickJS-NG, which `crates/js-guest` compiles to WebAssembly through
+`rquickjs-sys`, and type-checks snippets with `lib/typescript.js` from the npm package `typescript`
+5.9.3. Neither is vendored into this tree. `scripts/build-js-guest.py` builds the guest from its own
+`crates/js-guest/Cargo.lock` and fetches the TypeScript archive pinned by SHA-256, and
+`crates/js-runtime` embeds both at build time from `WORKCELL_JS_GUEST_WASM` and
+`WORKCELL_TYPESCRIPT_JS_GZ`. `TypeScript.txt` and `TypeScriptThirdPartyNotices.txt` preserve the
+archive's `LICENSE.txt` and `ThirdPartyNoticeText.txt` byte for byte. Build attribution covers the
+guest's crates, including QuickJS-NG's license.

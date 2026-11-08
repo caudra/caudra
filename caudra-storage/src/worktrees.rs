@@ -3,7 +3,7 @@
 //! linked worktree Caudra sees is recorded while it exists. A session left in
 //! one that is gone is then moved back to a checkout that still exists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -30,7 +30,25 @@ struct RecordedWorktree {
     admin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branch: Option<String>,
+    /// The sessions a removal found in it, each kept until it has moved,
+    /// so none is missed when its directory, written through a symlink, no
+    /// longer leads into the worktree once it is gone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    leaving: BTreeMap<CaudraId, Leaving>,
 }
+
+/// A session a removal moves out of a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Leaving {
+    /// Where it worked when the removal found it; once it works anywhere
+    /// else, it has moved.
+    cwd: String,
+    destination: PathBuf,
+}
+
+/// The sessions [`remember`] recorded as leaving a worktree.
+#[derive(Debug)]
+pub struct Remembered(BTreeMap<CaudraId, Leaving>);
 
 /// Sessions moved back out of one removed worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +76,20 @@ impl fmt::Display for MovedBack {
     }
 }
 
+/// A checkout a removed worktree's sessions may move to.
+struct Target {
+    root: PathBuf,
+    /// Takes a session in the directory below it that matches the one it left.
+    nested: bool,
+}
+
+/// A session to move, leased so nothing opens it until it has moved.
+#[derive(Debug)]
+pub struct LeasedMove {
+    pub lease: SessionLease,
+    pub destination: PathBuf,
+}
+
 /// A checkout of the repository and the sessions working in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckoutSessions {
@@ -74,13 +106,153 @@ pub struct CheckoutSessions {
 /// directory in the main checkout, else the main checkout itself. A session
 /// another Caudra has open stays until a later pass finds it free.
 pub fn reconcile(state_dir: &StateDir, cwd: &Path) -> Result<Vec<MovedBack>, SessionError> {
-    if state_dir.is_ephemeral() {
-        return Ok(Vec::new());
-    }
     match checkout::discover(cwd) {
         Some(checkout) => reconcile_repository(state_dir, &checkout.repository),
         None => Ok(Vec::new()),
     }
+}
+
+/// Records the linked worktrees of `repository`, as [`reconcile`] does, and
+/// the sessions of `moves` as leaving the one at `root` for their
+/// destinations, so that once it is gone a later pass moves each one still
+/// there, by its ID, however its directory is written. Moves no session.
+/// Returns what it recorded, for [`forget_leaving`].
+pub fn remember(
+    state_dir: &StateDir,
+    repository: &RepositoryKey,
+    root: &Path,
+    moves: &[LeasedMove],
+) -> Result<Remembered, SessionError> {
+    let members = checkout::members(repository);
+    let mut database = SessionDatabase::open_state(state_dir)?;
+    record(&mut database, repository, &members)?;
+    let mut leaving = BTreeMap::new();
+    for planned in moves {
+        let id = planned.lease.id();
+        if let Some(cwd) = database.local_session_cwd(id)? {
+            leaving.insert(
+                id,
+                Leaving {
+                    cwd,
+                    destination: planned.destination.clone(),
+                },
+            );
+        }
+    }
+    database.state_update(
+        SCOPE_GLOBAL,
+        RECORDED_WORKTREES_KEY,
+        |recorded: &mut Recorded| {
+            recorded
+                .entry(root.to_string_lossy().into_owned())
+                .or_insert_with(|| RecordedWorktree {
+                    repository: repository.clone(),
+                    admin: String::new(),
+                    branch: None,
+                    leaving: BTreeMap::new(),
+                })
+                .leaving = leaving.clone();
+        },
+    )?;
+    Ok(Remembered(leaving))
+}
+
+/// Forgets `remembered`, the sessions [`remember`] recorded as leaving the
+/// worktree at `root`, for a removal that failed and left it in place, so
+/// none moves once something else removes it. Sessions another removal
+/// recorded there since stay recorded.
+pub fn forget_leaving(
+    state_dir: &StateDir,
+    root: &Path,
+    remembered: &Remembered,
+) -> Result<(), SessionError> {
+    let mut database = SessionDatabase::open_state(state_dir)?;
+    let root = root.to_string_lossy();
+    // Returned as the error when there is nothing to forget, which leaves the
+    // row unwritten.
+    database
+        .state_try_update(
+            SCOPE_GLOBAL,
+            RECORDED_WORKTREES_KEY,
+            |recorded: &mut Recorded| match recorded.get_mut(root.as_ref()) {
+                Some(worktree)
+                    if !worktree.leaving.is_empty() && worktree.leaving == remembered.0 =>
+                {
+                    worktree.leaving.clear();
+                    Ok(())
+                }
+                _ => Err(()),
+            },
+        )
+        .map(|_cleared| ())
+}
+
+/// Moves each leased session to its destination while its lease is still
+/// held, so nothing opens it on the way, each with the usage recorded for
+/// the directory it left. Stops at the first that will not move, leaving
+/// every one moved before it moved whole; one deleted since it was leased
+/// is skipped.
+pub fn move_leased(state_dir: &StateDir, moves: &[LeasedMove]) -> Result<(), SessionError> {
+    let mut database = SessionDatabase::open_state(state_dir)?;
+    let mut locations: HashMap<CaudraId, SessionLocation> = database
+        .local_session_locations()?
+        .into_iter()
+        .map(|location| (location.id, location))
+        .collect();
+    for planned in moves {
+        let id = planned.lease.id();
+        planned.lease.validate(state_dir, id)?;
+        let Some(location) = locations.remove(&id) else {
+            continue;
+        };
+        let cwd = location.cwd.clone();
+        let destination = planned.destination.to_string_lossy().into_owned();
+        database.relocate_sessions(&SessionRelocation {
+            sessions: vec![location],
+            source_cwd: None,
+            destination: destination.clone(),
+            include_project_usage: false,
+            keep_plan: true,
+        })?;
+        database.relocate_project_usage(&cwd, &destination)?;
+    }
+    Ok(())
+}
+
+/// [`reconcile_repository`] for each repository with a recorded worktree
+/// that is gone, so the sessions left in one move out without waiting for a
+/// change to its repository. Reads only the record while none is gone.
+pub fn reconcile_removed(state_dir: &StateDir) -> Result<Vec<MovedBack>, SessionError> {
+    reconcile_removed_where(state_dir, |_| true)
+}
+
+/// [`reconcile_removed`] for only the admitted sessions and those a removal
+/// recorded as leaving, which that removal was free to move.
+pub fn reconcile_removed_where(
+    state_dir: &StateDir,
+    admitted: impl Fn(CaudraId) -> bool,
+) -> Result<Vec<MovedBack>, SessionError> {
+    let recorded: Recorded = SessionDatabase::open_state(state_dir)?
+        .state_get(SCOPE_GLOBAL, RECORDED_WORKTREES_KEY)?
+        .unwrap_or_default();
+    let mut repositories: Vec<RepositoryKey> = Vec::new();
+    for (root, worktree) in &recorded {
+        if is_gone(Path::new(root)) && !repositories.contains(&worktree.repository) {
+            repositories.push(worktree.repository.clone());
+        }
+    }
+    let leaving = |id: CaudraId| {
+        recorded
+            .values()
+            .any(|worktree| worktree.leaving.contains_key(&id))
+    };
+    let mut reports = Vec::new();
+    for repository in &repositories {
+        reports.extend(reconcile_repository_where(state_dir, repository, |id| {
+            admitted(id) || leaving(id)
+        })?);
+    }
+    Ok(reports)
 }
 
 /// [`reconcile`] for the repository of the removed worktree session `id` works
@@ -90,9 +262,6 @@ pub fn reconcile_session(
     state_dir: &StateDir,
     id: CaudraId,
 ) -> Result<Vec<MovedBack>, SessionError> {
-    if state_dir.is_ephemeral() {
-        return Ok(Vec::new());
-    }
     let database = SessionDatabase::open_state(state_dir)?;
     let Some(cwd) = database.local_session_cwd(id)?.map(PathBuf::from) else {
         return Ok(Vec::new());
@@ -104,7 +273,12 @@ pub fn reconcile_session(
         .state_get(SCOPE_GLOBAL, RECORDED_WORKTREES_KEY)?
         .unwrap_or_default();
     drop(database);
-    match holder(&recorded, &cwd) {
+    let holder = holder(&recorded, &cwd).or_else(|| {
+        recorded
+            .values()
+            .find(|worktree| worktree.leaving.contains_key(&id))
+    });
+    match holder {
         Some(worktree) => reconcile_repository(state_dir, &worktree.repository),
         None => Ok(Vec::new()),
     }
@@ -170,9 +344,21 @@ fn sessions_by_checkout(
         .collect()
 }
 
-fn reconcile_repository(
+/// [`reconcile`] for `repository`, which a bare one needs, having no
+/// checkout of its own to find it from.
+pub fn reconcile_repository(
     state_dir: &StateDir,
     repository: &RepositoryKey,
+) -> Result<Vec<MovedBack>, SessionError> {
+    reconcile_repository_where(state_dir, repository, |_| true)
+}
+
+/// Reconciles only the admitted sessions, retaining records and project usage
+/// while any excluded sessions remain in a removed worktree.
+pub fn reconcile_repository_where(
+    state_dir: &StateDir,
+    repository: &RepositoryKey,
+    admitted: impl Fn(CaudraId) -> bool,
 ) -> Result<Vec<MovedBack>, SessionError> {
     let members = checkout::members(repository);
     let mut database = SessionDatabase::open_state(state_dir)?;
@@ -186,9 +372,10 @@ fn reconcile_repository(
             Path::new(&root),
             &worktree,
             &members,
+            &admitted,
         )?;
         if report.stranded == 0 {
-            settled.push(root);
+            settled.push((root, worktree));
         }
         if report.moved > 0 {
             tracing::info!(
@@ -200,18 +387,31 @@ fn reconcile_repository(
             reports.push(report);
         }
     }
-    if !settled.is_empty() {
-        database.state_update(
-            SCOPE_GLOBAL,
-            RECORDED_WORKTREES_KEY,
-            |recorded: &mut Recorded| {
-                for root in &settled {
+    forget_settled(&mut database, &settled)?;
+    Ok(reports)
+}
+
+/// Forgets each of `settled`, the worktrees a pass moved every session out
+/// of, unless its record changed since the pass read it, as when a removal
+/// remembered sessions leaving it meanwhile.
+fn forget_settled(
+    database: &mut SessionDatabase,
+    settled: &[(String, RecordedWorktree)],
+) -> Result<(), SessionError> {
+    if settled.is_empty() {
+        return Ok(());
+    }
+    database.state_update(
+        SCOPE_GLOBAL,
+        RECORDED_WORKTREES_KEY,
+        |recorded: &mut Recorded| {
+            for (root, read) in settled {
+                if recorded.get(root) == Some(read) {
                     recorded.remove(root);
                 }
-            },
-        )?;
-    }
-    Ok(reports)
+            }
+        },
+    )
 }
 
 /// Records each live linked worktree in `members`, forgets the worktrees of
@@ -230,12 +430,18 @@ fn record(
             recorded.retain(|_, worktree| !is_gone(worktree.repository.as_path()));
             for member in members.iter().filter(|member| !member.prunable) {
                 if let Some(admin) = &member.admin {
+                    let root = member.root.to_string_lossy().into_owned();
+                    let leaving = recorded
+                        .remove(&root)
+                        .map(|worktree| worktree.leaving)
+                        .unwrap_or_default();
                     recorded.insert(
-                        member.root.to_string_lossy().into_owned(),
+                        root,
                         RecordedWorktree {
                             repository: repository.clone(),
                             admin: admin.clone(),
                             branch: member.branch.clone(),
+                            leaving,
                         },
                     );
                 }
@@ -261,37 +467,91 @@ fn record(
 
 /// Moves the sessions under `root`, a removed worktree, to the first of its
 /// [`targets`] that exists, along with the usage recorded for each directory
-/// every session left.
+/// every session left, once all of them have moved. Each one a removal found
+/// there and that still works where it was found, in a directory now gone,
+/// moves to the destination the removal chose, wherever its directory is
+/// written; one whose directory still exists is not this removal's to move,
+/// and one whose directory cannot be read waits for a later pass.
 fn move_back(
     database: &mut SessionDatabase,
     state_dir: &StateDir,
     root: &Path,
     worktree: &RecordedWorktree,
     members: &[CheckoutMember],
+    admitted: &impl Fn(CaudraId) -> bool,
 ) -> Result<MovedBack, SessionError> {
     let targets = targets(root, worktree, members);
-    let mut by_cwd: BTreeMap<String, Vec<SessionLocation>> = BTreeMap::new();
+    let found_there = |session: &SessionLocation| {
+        worktree
+            .leaving
+            .get(&session.id)
+            .filter(|leaving| leaving.cwd == session.cwd)
+    };
+    let mut by_cwd: BTreeMap<String, Vec<(SessionLocation, Option<PathBuf>)>> = BTreeMap::new();
     for session in database.local_sessions_under(root)? {
-        by_cwd.entry(session.cwd.clone()).or_default().push(session);
+        if found_there(&session).is_none() {
+            by_cwd
+                .entry(session.cwd.clone())
+                .or_default()
+                .push((session, None));
+        }
     }
     let mut report = MovedBack {
         worktree: worktree.branch.clone().unwrap_or_else(|| label(root)),
         moved: 0,
         stranded: 0,
     };
+    if !worktree.leaving.is_empty() {
+        for session in database.local_session_locations()? {
+            let Some(leaving) = found_there(&session) else {
+                continue;
+            };
+            match gone(Path::new(&session.cwd)) {
+                Ok(true) => {
+                    let destination = leaving.destination.clone();
+                    by_cwd
+                        .entry(session.cwd.clone())
+                        .or_default()
+                        .push((session, Some(destination)));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        session_id = %session.id,
+                        cwd = %session.cwd,
+                        "could not tell whether a session left in a removed worktree is gone"
+                    );
+                    report.stranded += 1;
+                }
+            }
+        }
+    }
     for (cwd, sessions) in by_cwd {
-        let Some(destination) = destination(root, Path::new(&cwd), &targets) else {
-            report.stranded += sessions.len();
-            continue;
-        };
-        let count = sessions.len();
-        let moved = sessions
-            .iter()
-            .filter(|session| relocate(database, state_dir, session, &destination))
-            .count();
-        report.moved += moved;
-        report.stranded += count - moved;
-        if moved == count {
+        let mut moved_to = None;
+        let mut stranded = 0;
+        for (session, chosen) in &sessions {
+            if !admitted(session.id) {
+                stranded += 1;
+                continue;
+            }
+            let destination = chosen
+                .clone()
+                .filter(|destination| destination.is_dir())
+                .or_else(|| destination(root, Path::new(&cwd), &targets))
+                .or_else(|| destination(root, root, &targets));
+            match destination {
+                Some(destination) if relocate(database, state_dir, session, &destination) => {
+                    report.moved += 1;
+                    moved_to = Some(destination);
+                }
+                _ => stranded += 1,
+            }
+        }
+        report.stranded += stranded;
+        if stranded == 0
+            && let Some(destination) = moved_to
+        {
             database.relocate_project_usage(&cwd, &destination.to_string_lossy())?;
         }
     }
@@ -332,32 +592,44 @@ fn relocate(
 
 /// Where a removed worktree's sessions go, in order: the checkout git moved it
 /// to, when it was moved rather than removed, then every live checkout, the
-/// main one first.
-fn targets(root: &Path, worktree: &RecordedWorktree, members: &[CheckoutMember]) -> Vec<PathBuf> {
+/// main one first. A repository with no main checkout, a bare one, takes
+/// them in its own directory rather than in another worktree, and never in a
+/// directory inside it, which is git's own.
+fn targets(root: &Path, worktree: &RecordedWorktree, members: &[CheckoutMember]) -> Vec<Target> {
     let live = members
         .iter()
         .filter(|member| !member.prunable && member.root != root);
     let moved = live.clone().filter(|member| {
         member.admin.as_deref() == Some(worktree.admin.as_str()) && member.branch == worktree.branch
     });
-    moved
-        .chain(live)
-        .map(|member| member.root.clone())
-        .collect()
+    let checkout = |member: &CheckoutMember| Target {
+        root: member.root.clone(),
+        nested: true,
+    };
+    let mut targets: Vec<Target> = moved.map(checkout).collect();
+    if members.iter().any(|member| member.admin.is_none()) {
+        targets.extend(live.map(checkout));
+    } else {
+        targets.push(Target {
+            root: worktree.repository.as_path().to_path_buf(),
+            nested: false,
+        });
+    }
+    targets
 }
 
 /// The first target that exists, entered at the directory `cwd` was in below
-/// `root` when the target has it too.
-fn destination(root: &Path, cwd: &Path, targets: &[PathBuf]) -> Option<PathBuf> {
+/// `root` when the target takes nested sessions and has that directory too.
+fn destination(root: &Path, cwd: &Path, targets: &[Target]) -> Option<PathBuf> {
     let relative = cwd.strip_prefix(root).ok()?;
     targets.iter().find_map(|target| {
-        let target = target.canonicalize().ok()?;
+        let canonical = target.root.canonicalize().ok()?;
         let nested = target
-            .join(relative)
-            .canonicalize()
-            .ok()
-            .filter(|nested| nested.is_dir() && nested.starts_with(&target));
-        Some(nested.unwrap_or(target))
+            .nested
+            .then(|| canonical.join(relative).canonicalize().ok())
+            .flatten()
+            .filter(|nested| nested.is_dir() && nested.starts_with(&canonical));
+        Some(nested.unwrap_or(canonical))
     })
 }
 
@@ -379,9 +651,20 @@ fn innermost<'a>(members: &'a [CheckoutMember], cwd: &Path) -> Option<&'a PathBu
         .max_by_key(|root| root.components().count())
 }
 
-/// Gone for certain, rather than unreadable for a moment.
+/// Gone for certain, as is a symlink to a directory that is gone; one that
+/// cannot be read is neither, and counts as still there.
 fn is_gone(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    matches!(gone(path), Ok(true))
+}
+
+/// Whether `path` is gone, or the error that keeps it from telling, such
+/// as a directory on the way that cannot be read.
+fn gone(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 fn label(root: &Path) -> String {
@@ -401,24 +684,48 @@ fn session_count(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use serde_json::Value;
     use test_case::test_case;
 
     use super::*;
     use crate::checkout::fixture::{
-        ADMIN, BRANCH, Links, canonical_tempdir, linked_pair, linked_pair_with_state,
+        ADMIN, BRANCH, Links, bare, canonical_tempdir, linked_pair, linked_pair_with_state,
         linked_worktree,
     };
     use crate::projects::GIT_MARKER;
-    use crate::sessions::{Session, TitleSource};
+    use crate::sessions::{SESSIONS_DB_FILE, Session, TitleSource};
+    use crate::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 
     const MODEL: &str = "test-model";
+    const PROVIDER: &str = "test-provider";
+    const TOKENS: u32 = 1;
+    const PERSISTENT_DIR: &str = "persistent";
+    const VOLATILE_DIR: &str = "volatile";
     const NESTED: &str = "crates/app";
     const MOVED_DIR: &str = "moved";
     const WORKTREES_DIR: &str = "worktrees";
     const NOT_MOVED: &str = "a session must stay where it is until its worktree is gone";
     const NOT_BACK: &str = "a session left in a removed worktree must move back";
+    const BARE_DIR: &str = "app.git";
+    const STATE_DIR: &str = "state";
+    const OTHER_STATE_DIR: &str = "other-state";
+    const OTHER_ADMIN: &str = "signup";
+    const OTHER_BRANCH: &str = "feature/signup";
+    #[cfg(unix)]
+    const ALIAS: &str = "alias";
+    #[cfg(unix)]
+    const BLOCKED: &str = "blocked";
+    #[cfg(unix)]
+    const UNREADABLE: u32 = 0o000;
+    #[cfg(unix)]
+    const READABLE: u32 = 0o755;
+    /// A directory every git directory has, and a worktree may have too.
+    const HOOKS: &str = "hooks";
 
     #[derive(Clone, Serialize, Deserialize)]
     struct Message;
@@ -527,6 +834,429 @@ mod tests {
         drop(lease);
         assert_eq!(reconcile(&state_dir, &main).unwrap().len(), 1);
         assert_eq!(cwd_of(&state_dir, id), main, "{NOT_BACK}");
+    }
+
+    #[test]
+    fn remembering_records_a_worktree_and_moves_nothing() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let id = session_in(&state_dir, &worktree);
+        let repository = checkout::discover(&main).unwrap().repository;
+        remember(&state_dir, &repository, &worktree, &[]).unwrap();
+        remove_worktree(&main, &worktree);
+
+        remember(&state_dir, &repository, &worktree, &[]).unwrap();
+
+        assert_eq!(cwd_of(&state_dir, id), worktree, "{NOT_MOVED}");
+        assert_eq!(reconcile(&state_dir, &main).unwrap().len(), 1);
+        assert_eq!(cwd_of(&state_dir, id), main, "{NOT_BACK}");
+    }
+
+    /// A session saved through `alias`, a symlink to the worktree, in a
+    /// directory the removal deletes along with it: no path under the
+    /// worktree's root names it, so only the ID the removal remembered does.
+    /// The destination the removal chose, `NESTED` in the main checkout when
+    /// it has one, is where the session goes; a change to the repository
+    /// before git deletes the worktree keeps what was remembered.
+    #[cfg(unix)]
+    #[test_case(None, false ; "at_the_alias")]
+    #[test_case(Some(NESTED), false ; "in_a_deleted_child")]
+    #[test_case(Some(NESTED), true ; "in_a_child_the_main_checkout_has_too")]
+    fn a_session_saved_through_an_alias_moves_back_by_its_id(
+        child: Option<&str>,
+        main_has_it: bool,
+    ) {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let alias = main.with_file_name(ALIAS);
+        symlink(&worktree, &alias).unwrap();
+        let cwd = child.map_or_else(|| alias.clone(), |child| alias.join(child));
+        fs::create_dir_all(&cwd).unwrap();
+        let destination = if main_has_it {
+            fs::create_dir_all(main.join(NESTED)).unwrap();
+            main.join(NESTED)
+        } else {
+            main.clone()
+        };
+        let id = session_in(&state_dir, &cwd);
+        remember_leaving(&state_dir, &main, &worktree, id, &destination);
+        reconcile(&state_dir, &main).unwrap();
+        remove_worktree(&main, &worktree);
+        assert_eq!(cwd_of(&state_dir, id), cwd, "{NOT_MOVED}");
+
+        assert_eq!(reconcile_removed(&state_dir).unwrap().len(), 1);
+
+        assert_eq!(cwd_of(&state_dir, id), destination, "{NOT_BACK}");
+    }
+
+    /// What a removal records before git deletes `worktree`: that session
+    /// `id` leaves it for `destination`.
+    fn remember_leaving(
+        state_dir: &StateDir,
+        main: &Path,
+        worktree: &Path,
+        id: CaudraId,
+        destination: &Path,
+    ) -> Remembered {
+        let repository = checkout::discover(main).unwrap().repository;
+        remember(
+            state_dir,
+            &repository,
+            worktree,
+            &[LeasedMove {
+                lease: SessionLease::acquire(state_dir, id).unwrap(),
+                destination: destination.to_path_buf(),
+            }],
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test_case(false ; "to_a_directory_still_there")]
+    #[test_case(true ; "to_a_directory_gone_since")]
+    fn a_remembered_session_that_moved_on_stays_where_it_went(gone_since: bool) {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let alias = main.with_file_name(ALIAS);
+        symlink(&worktree, &alias).unwrap();
+        let elsewhere = main.with_file_name(MOVED_DIR);
+        fs::create_dir(&elsewhere).unwrap();
+        let id = session_in(&state_dir, &alias);
+        remember_leaving(&state_dir, &main, &worktree, id, &main);
+        remove_worktree(&main, &worktree);
+        move_leased(
+            &state_dir,
+            &[LeasedMove {
+                lease: SessionLease::acquire(&state_dir, id).unwrap(),
+                destination: elsewhere.clone(),
+            }],
+        )
+        .unwrap();
+        if gone_since {
+            fs::remove_dir(&elsewhere).unwrap();
+        }
+
+        reconcile_removed(&state_dir).unwrap();
+
+        assert_eq!(cwd_of(&state_dir, id), elsewhere);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resuming_a_session_saved_through_an_alias_moves_it_back_first() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let alias = main.with_file_name(ALIAS);
+        symlink(&worktree, &alias).unwrap();
+        let id = session_in(&state_dir, &alias);
+        remember_leaving(&state_dir, &main, &worktree, id, &main);
+        remove_worktree(&main, &worktree);
+
+        assert_eq!(reconcile_session(&state_dir, id).unwrap().len(), 1);
+
+        assert_eq!(cwd_of(&state_dir, id), main, "{NOT_BACK}");
+    }
+
+    /// The record of what a removal left behind outlives every pass that
+    /// cannot move one of its sessions yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_remembered_session_still_open_keeps_the_record_until_it_moves() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let alias = main.with_file_name(ALIAS);
+        symlink(&worktree, &alias).unwrap();
+        let id = session_in(&state_dir, &alias);
+        remember_leaving(&state_dir, &main, &worktree, id, &main);
+        remove_worktree(&main, &worktree);
+        let open = SessionLease::acquire(&state_dir, id).unwrap();
+
+        assert!(reconcile_removed(&state_dir).unwrap().is_empty());
+        assert!(reconcile_removed(&state_dir).unwrap().is_empty());
+        assert_eq!(cwd_of(&state_dir, id), alias, "{NOT_MOVED}");
+
+        drop(open);
+        assert_eq!(reconcile_removed(&state_dir).unwrap().len(), 1);
+        assert_eq!(cwd_of(&state_dir, id), main, "{NOT_BACK}");
+    }
+
+    fn recorded(state_dir: &StateDir) -> Recorded {
+        SessionDatabase::open_state(state_dir)
+            .unwrap()
+            .state_get(SCOPE_GLOBAL, RECORDED_WORKTREES_KEY)
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    /// `alias` led into the worktree when its removal found the session
+    /// there, and leads elsewhere by the time the worktree is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_remembered_session_whose_directory_still_exists_stays_and_is_forgotten() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let alias = main.with_file_name(ALIAS);
+        symlink(&worktree, &alias).unwrap();
+        let id = session_in(&state_dir, &alias);
+        remember_leaving(&state_dir, &main, &worktree, id, &main);
+        let elsewhere = main.with_file_name(MOVED_DIR);
+        fs::create_dir(&elsewhere).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&elsewhere, &alias).unwrap();
+        remove_worktree(&main, &worktree);
+
+        assert!(reconcile_removed(&state_dir).unwrap().is_empty());
+
+        assert_eq!(cwd_of(&state_dir, id), alias, "{NOT_MOVED}");
+        assert!(recorded(&state_dir).is_empty());
+    }
+
+    /// `alias` leads, once the worktree is gone, into `BLOCKED`, a directory
+    /// nobody may read, so whether the session's directory is gone cannot be
+    /// told until it may again. Root reads it anyway, so the test is skipped
+    /// when run as root.
+    #[cfg(unix)]
+    #[test]
+    fn a_remembered_session_whose_directory_cannot_be_read_waits_for_a_later_pass() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let alias = main.with_file_name(ALIAS);
+        symlink(&worktree, &alias).unwrap();
+        let id = session_in(&state_dir, &alias);
+        remember_leaving(&state_dir, &main, &worktree, id, &main);
+        let blocked = main.with_file_name(BLOCKED);
+        fs::create_dir(&blocked).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(blocked.join(NESTED), &alias).unwrap();
+        remove_worktree(&main, &worktree);
+        fs::set_permissions(&blocked, Permissions::from_mode(UNREADABLE)).unwrap();
+        if fs::metadata(&alias).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            fs::set_permissions(&blocked, Permissions::from_mode(READABLE)).unwrap();
+            eprintln!("skipped: running as root, which reads any directory");
+            return;
+        }
+
+        let first = reconcile_removed(&state_dir).unwrap();
+
+        fs::set_permissions(&blocked, Permissions::from_mode(READABLE)).unwrap();
+        assert!(first.is_empty());
+        assert_eq!(cwd_of(&state_dir, id), alias, "{NOT_MOVED}");
+        assert_eq!(reconcile_removed(&state_dir).unwrap().len(), 1);
+        assert_eq!(cwd_of(&state_dir, id), main, "{NOT_BACK}");
+    }
+
+    /// A failed removal forgets what it remembered, unless another removal
+    /// remembered other sessions leaving the worktree since.
+    #[test]
+    fn a_failed_removal_forgets_only_what_it_remembered() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let root = worktree.to_string_lossy().into_owned();
+        let first = session_in(&state_dir, &worktree);
+        let second = session_in(&state_dir, &worktree);
+        let failed = remember_leaving(&state_dir, &main, &worktree, first, &main);
+        let later = remember_leaving(&state_dir, &main, &worktree, second, &main);
+
+        forget_leaving(&state_dir, &worktree, &failed).unwrap();
+
+        let leaving = &recorded(&state_dir)[&root].leaving;
+        assert_eq!(leaving.keys().collect::<Vec<_>>(), [&second]);
+        forget_leaving(&state_dir, &worktree, &later).unwrap();
+        assert!(recorded(&state_dir)[&root].leaving.is_empty());
+    }
+
+    /// Two sessions saved through `alias`, one of them open, so only the
+    /// other moves at first.
+    #[cfg(unix)]
+    #[test]
+    fn a_remembered_directorys_usage_moves_once_every_session_in_it_has() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let alias = main.with_file_name(ALIAS);
+        symlink(&worktree, &alias).unwrap();
+        let moving = session_in(&state_dir, &alias);
+        let open = session_in(&state_dir, &alias);
+        let ledger = usage_in(&state_dir, &alias);
+        let repository = checkout::discover(&main).unwrap().repository;
+        let moves = [moving, open].map(|id| LeasedMove {
+            lease: SessionLease::acquire(&state_dir, id).unwrap(),
+            destination: main.clone(),
+        });
+        remember(&state_dir, &repository, &worktree, &moves).unwrap();
+        drop(moves);
+        remove_worktree(&main, &worktree);
+        let lease = SessionLease::acquire(&state_dir, open).unwrap();
+
+        reconcile_removed(&state_dir).unwrap();
+
+        assert_eq!(cwd_of(&state_dir, moving), main, "{NOT_BACK}");
+        assert_eq!(usage_projects(&ledger), [alias.to_string_lossy()]);
+        drop(lease);
+        reconcile_removed(&state_dir).unwrap();
+        assert_eq!(cwd_of(&state_dir, open), main, "{NOT_BACK}");
+        assert_eq!(usage_projects(&ledger), [main.to_string_lossy()]);
+    }
+
+    /// A removal remembers a session leaving the worktree after a pass read
+    /// its record and before that pass forgets it.
+    #[test]
+    fn a_record_rewritten_since_a_pass_read_it_outlives_that_pass() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        reconcile(&state_dir, &main).unwrap();
+        let root = worktree.to_string_lossy().into_owned();
+        let read = recorded(&state_dir).remove(&root).unwrap();
+        let id = session_in(&state_dir, &worktree);
+        remember_leaving(&state_dir, &main, &worktree, id, &main);
+        let mut database = SessionDatabase::open_state(&state_dir).unwrap();
+
+        forget_settled(&mut database, &[(root.clone(), read)]).unwrap();
+
+        let rewritten = recorded(&state_dir).remove(&root).unwrap();
+        assert!(rewritten.leaving.contains_key(&id));
+        forget_settled(&mut database, &[(root.clone(), rewritten)]).unwrap();
+        assert!(!recorded(&state_dir).contains_key(&root));
+    }
+
+    /// Records a turn's usage in `cwd`, returning the ledger.
+    fn usage_in(state_dir: &StateDir, cwd: &Path) -> UsageLedger {
+        let ledger = UsageLedger::open(state_dir).unwrap();
+        ledger
+            .record(&TurnUsage {
+                provider: PROVIDER.into(),
+                account: String::new(),
+                model: MODEL.into(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                purpose: LedgerPurpose::Chat,
+                input: TOKENS,
+                output: TOKENS,
+                cache_creation: 0,
+                cache_read: 0,
+                cost: None,
+                subscription: false,
+            })
+            .unwrap();
+        ledger
+    }
+
+    fn usage_projects(ledger: &UsageLedger) -> Vec<String> {
+        ledger
+            .lifetime()
+            .unwrap()
+            .by_project
+            .into_iter()
+            .map(|project| project.label)
+            .collect()
+    }
+
+    #[test]
+    fn a_leased_session_moves_while_its_lease_is_held() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let id = session_in(&state_dir, &worktree);
+        let ledger = usage_in(&state_dir, &worktree);
+        let lease = SessionLease::acquire(&state_dir, id).unwrap();
+
+        move_leased(
+            &state_dir,
+            &[LeasedMove {
+                lease,
+                destination: main.clone(),
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(cwd_of(&state_dir, id), main);
+        assert_eq!(usage_projects(&ledger), [main.to_string_lossy()]);
+    }
+
+    /// The second session's lease belongs to another state directory, so it
+    /// will not move.
+    #[test]
+    fn a_session_moved_before_one_that_will_not_takes_its_usage_along() {
+        let (_temp, base) = canonical_tempdir();
+        let (main, worktree) = linked_pair(&base);
+        let nested = worktree.join(NESTED);
+        fs::create_dir_all(&nested).unwrap();
+        let state_dir = StateDir::from_path(base.join(STATE_DIR));
+        let other_state = StateDir::from_path(base.join(OTHER_STATE_DIR));
+        fs::create_dir(other_state.path()).unwrap();
+        let moving = session_in(&state_dir, &worktree);
+        let stuck = session_in(&state_dir, &nested);
+        let ledger = usage_in(&state_dir, &worktree);
+
+        let result = move_leased(
+            &state_dir,
+            &[
+                LeasedMove {
+                    lease: SessionLease::acquire(&state_dir, moving).unwrap(),
+                    destination: main.clone(),
+                },
+                LeasedMove {
+                    lease: SessionLease::acquire(&other_state, stuck).unwrap(),
+                    destination: main.clone(),
+                },
+            ],
+        );
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(cwd_of(&state_dir, moving), main);
+        assert_eq!(usage_projects(&ledger), [main.to_string_lossy()]);
+        assert_eq!(cwd_of(&state_dir, stuck), nested, "{NOT_MOVED}");
+    }
+
+    /// Bare `app.git` with worktrees `login` and `signup`, each with a
+    /// `hooks` directory as the repository has.
+    #[test]
+    fn a_bare_repositorys_removed_worktree_moves_its_sessions_to_the_repository_itself() {
+        let (_temp, base) = canonical_tempdir();
+        let state_dir = StateDir::from_path(base.join(STATE_DIR));
+        let repository = base.join(BARE_DIR);
+        bare(&repository);
+        let worktree = base.join(ADMIN);
+        linked_worktree(&repository, ADMIN, &worktree, BRANCH, Links::Absolute);
+        let other = base.join(OTHER_ADMIN);
+        linked_worktree(
+            &repository,
+            OTHER_ADMIN,
+            &other,
+            OTHER_BRANCH,
+            Links::Absolute,
+        );
+        for directory in [&repository, &worktree, &other] {
+            fs::create_dir_all(directory.join(HOOKS)).unwrap();
+        }
+        let at_root = session_in(&state_dir, &worktree);
+        let in_hooks = session_in(&state_dir, &worktree.join(HOOKS));
+        let key = checkout::bare_repository(&repository).unwrap();
+        reconcile_repository(&state_dir, &key).unwrap();
+        fs::remove_dir_all(&worktree).unwrap();
+        fs::remove_dir_all(repository.join(WORKTREES_DIR).join(ADMIN)).unwrap();
+
+        reconcile_repository(&state_dir, &key).unwrap();
+
+        assert_eq!(cwd_of(&state_dir, at_root), repository, "{NOT_BACK}");
+        assert_eq!(cwd_of(&state_dir, in_hooks), repository, "{NOT_BACK}");
+    }
+
+    #[test]
+    fn sessions_left_in_a_removed_worktree_move_without_a_change_to_its_repository() {
+        let (_temp, state_dir, main, worktree) = linked_pair_with_state();
+        let id = session_in(&state_dir, &worktree);
+        reconcile(&state_dir, &main).unwrap();
+        assert!(reconcile_removed(&state_dir).unwrap().is_empty());
+        assert_eq!(cwd_of(&state_dir, id), worktree, "{NOT_MOVED}");
+        remove_worktree(&main, &worktree);
+
+        assert_eq!(reconcile_removed(&state_dir).unwrap().len(), 1);
+
+        assert_eq!(cwd_of(&state_dir, id), main, "{NOT_BACK}");
+        assert!(reconcile_removed(&state_dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ephemeral_run_moves_its_sessions_back_in_its_own_database() {
+        let (_temp, base) = canonical_tempdir();
+        let (main, worktree) = linked_pair(&base);
+        let persistent = base.join(PERSISTENT_DIR);
+        let state_dir = StateDir::split(base.join(VOLATILE_DIR), persistent.clone());
+        let id = session_in(&state_dir, &worktree);
+        reconcile(&state_dir, &main).unwrap();
+        remove_worktree(&main, &worktree);
+
+        reconcile(&state_dir, &main).unwrap();
+
+        assert_eq!(cwd_of(&state_dir, id), main, "{NOT_BACK}");
+        assert!(!persistent.join(SESSIONS_DB_FILE).exists());
     }
 
     #[test]

@@ -4,7 +4,9 @@
 //! once. A stopped task keeps the change for its next continuation.
 
 use caudra_agent::SettingsChange;
+use caudra_agent::session::control::{LiveCommand, LiveControl, TaskSwitched};
 use caudra_providers::{Model, ThinkingConfig};
+use caudra_storage::sessions::StoredSubagentTaskSpec;
 use caudra_storage::thinking::StoredThinking;
 
 use super::{App, THINKING_UNSUPPORTED_MSG};
@@ -13,8 +15,8 @@ use crate::chat::Chat;
 use crate::components::{Action, Status};
 
 const TASK_GONE: &str = "That task is no longer in this session";
-const NEXT_REQUEST: &str = "from its next request";
-const NEXT_CONTINUATION: &str = "when it continues";
+pub(super) const NEXT_REQUEST: &str = "from its next request";
+pub(super) const NEXT_CONTINUATION: &str = "when it continues";
 const NOW_ON: &str = "now on";
 
 impl App {
@@ -94,19 +96,42 @@ impl App {
         let summary = self.describe(&self.chats[idx], &change);
         let running = !self.chats[idx].is_finished();
         if running && let Some(control) = self.subagent_controls.get(task_id) {
-            control.live.request(change);
+            control.live_command(LiveCommand::Switch(Box::new(change)));
             self.flash(format!("{summary} {NEXT_REQUEST}"));
             return;
         }
-        match self.retarget_stopped_task(idx, task_id, change) {
+        match self.retarget_stopped_task(task_id, change) {
             Ok(()) => self.flash(format!("{summary} {NEXT_CONTINUATION}")),
             Err(error) => self.flash(error),
         }
     }
 
+    /// Shows what the session's runtime did with a switch of the task `task_id`, and keeps
+    /// the spec it moved a stopped task to in the record this client writes.
+    pub(crate) fn task_switched(
+        &mut self,
+        task_id: &str,
+        change: SettingsChange,
+        switched: &TaskSwitched,
+    ) {
+        let summary = self
+            .chat_index
+            .get(task_id)
+            .map(|&idx| self.describe(&self.chats[idx], &change));
+        let applies = match switched {
+            TaskSwitched::Live => NEXT_REQUEST,
+            TaskSwitched::Retargeted(spec) => {
+                self.adopt_retarget(task_id, spec.clone(), change);
+                NEXT_CONTINUATION
+            }
+        };
+        if let Some(summary) = summary {
+            self.flash(format!("{summary} {applies}"));
+        }
+    }
+
     fn retarget_stopped_task(
         &mut self,
-        idx: usize,
         task_id: &str,
         change: SettingsChange,
     ) -> Result<(), String> {
@@ -118,6 +143,16 @@ impl App {
                 change.thinking.clone().map(StoredThinking::from),
             )
             .map_err(|error| error.to_string())?;
+        self.adopt_retarget(task_id, spec, change);
+        Ok(())
+    }
+
+    fn adopt_retarget(
+        &mut self,
+        task_id: &str,
+        spec: StoredSubagentTaskSpec,
+        change: SettingsChange,
+    ) {
         let messages = self
             .state
             .session
@@ -128,6 +163,9 @@ impl App {
         self.state
             .session_mut()
             .set_subagent_history(task_id.to_owned(), messages, Some(spec));
+        let Some(&idx) = self.chat_index.get(task_id) else {
+            return;
+        };
         let model = match change.route {
             Some((_, model)) => model,
             None => self.task_model(&self.chats[idx]),
@@ -137,7 +175,6 @@ impl App {
         chat.model_id = Some(model.spec());
         chat.thinking = thinking.label_for(&model);
         self.sync_subagents();
-        Ok(())
     }
 
     /// Forwards a model the user picked to the main run, unless the run is
@@ -153,11 +190,11 @@ impl App {
         }
     }
 
-    pub(super) fn forward_main(&self, change: SettingsChange) {
+    pub(crate) fn forward_main(&self, change: SettingsChange) {
         if self.status == Status::Streaming
             && let Some(control) = &self.main_control
         {
-            control.live.request(change);
+            control.live_command(LiveCommand::Switch(Box::new(change)));
         }
     }
 
@@ -175,7 +212,7 @@ impl App {
             return vec![Action::AdoptLiveSwitch(model)];
         }
         if let Some(parent) = self.chats[chat_idx].parent_tool_use_id().cloned() {
-            self.chats[0].set_tool_model(&parent, &model);
+            self.chats[0].set_tool_model(&parent, &model, thinking.as_deref());
         }
         let chat = &mut self.chats[chat_idx];
         let name = chat.name.clone();
@@ -192,16 +229,16 @@ impl App {
         self.retry_chat(self.active_subagent_id().map(str::to_owned));
     }
 
-    pub(super) fn retry_chat(&self, task_id: Option<String>) {
+    pub(crate) fn retry_chat(&self, task_id: Option<String>) {
         match task_id {
             Some(task_id) => {
                 if let Some(control) = self.subagent_controls.get(&task_id) {
-                    control.retry_now.notify();
+                    control.live_command(LiveCommand::RetryNow);
                 }
             }
             None => {
-                if let Some(cmd_tx) = &self.cmd_tx {
-                    let _ = cmd_tx.try_send(AgentCommand::RetryNow);
+                if let Some(control) = &self.run_control {
+                    let _ = control.run_command(AgentCommand::RetryNow);
                 }
             }
         }

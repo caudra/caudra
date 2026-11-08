@@ -1,0 +1,705 @@
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import type { ElicitationSchema, SessionConfigOption } from "@agentclientprotocol/sdk"
+
+import { FormCard, PermissionCard } from "@/chat/ask-card"
+import { SHOWN_LINES } from "@/chat/budget"
+import { MODEL_OPTION } from "@/acp/wire"
+import {
+  ChatPane,
+  CLOSED_PLACEHOLDER,
+  closedNotice,
+  HELD_PLACEHOLDER,
+  MACHINE_NOTICES,
+  omittedNote,
+  omittedSettingsNote,
+  REOPEN,
+} from "@/chat/chat-pane"
+import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
+import { MessageList } from "@/chat/message-list"
+import { CardContext } from "@/chat/cards"
+import { DeferredBody } from "@/chat/deferred-output"
+import { emptySession } from "@/chat/reducer"
+import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
+import { Refused } from "@/lib/api"
+import { nodeIdSchema } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import {
+  HELD_DETAIL,
+  heldTitle,
+  TAKE_OVER_DETAIL,
+  TAKE_OVER_NOW_QUESTION,
+  TAKING_OVER,
+} from "@/sessions/held-banner"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+
+const SHOW_MORE = '[data-testid="show-more"]'
+const REPLIES = [1, 2]
+const MORE = "And more after it."
+const noted = (reply: number) => `Reply ${reply} cites a source.[^1]\n\n[^1]: The source of reply ${reply}.`
+/** How often a streaming reply grows, once a frame. */
+const FRAME_MS = 16
+const STREAMED_WINDOWS = 6
+const SESSION = "s1"
+const DIR = "/proj"
+const DRAFT = "a prompt typed while the session loads"
+const PROMPT = '[data-testid="prompt"]'
+const SEND = '[data-testid="send"]'
+const HELD_BANNER = '[data-testid="held-banner"]'
+const OPEN_HERE = '[data-testid="open-here"]'
+const TAKE_OVER = '[data-testid="take-over"]'
+const TAKE_OVER_NOW = '[data-testid="take-over-now"]'
+const CONFIRM_NOW = '[data-testid="confirm-take-over-now"]'
+const KEEP_WAITING = '[data-testid="cancel-take-over-now"]'
+const TAKE_OVER_PROGRESS = '[data-testid="take-over-progress"]'
+const TAKE_OVER_ERROR = '[data-testid="take-over-error"]'
+const KEPT = "The terminal holding this session (pid 4242) did not let go of it within 10 s, so it keeps it."
+const GATEWAY_TIMEOUT = 504
+const WORKING = '[data-testid="working"]'
+const STOP = '[data-testid="stop"]'
+const CLOSED_BANNER = '[data-testid="closed-session"]'
+const REOPEN_BUTTON = '[data-testid="reopen-session"]'
+const WORKTREE = "/work/app.worktrees/login"
+const HOLDER_PID = 4242
+const TITLE = "Explain the build"
+const STOOD_IN = "[message, 9.0 MiB, not shown in the browser]"
+const OMITTED = '[data-testid="picker-omitted"]'
+const OMITTED_COUNT = 41
+const CHOICE = "provider/model-0"
+const CHOICE_NAME = "Model 0"
+const manyLines = (count: number) => Array.from({ length: count }, (_, index) => `line ${index}`).join("\n")
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const page = window.location.href
+const mounted: Root[] = []
+
+/** Renders `node` into the page and returns where, and how to render it again. */
+function mount(node: ReactNode): { container: HTMLElement; render: (next: ReactNode) => void } {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() => root.render(node))
+  return { container, render: (next) => act(() => root.render(next)) }
+}
+
+function click(element: Element | null | undefined) {
+  expect(element).toBeInstanceOf(HTMLElement)
+  act(() => (element as HTMLElement).click())
+}
+
+/** Lets the whole-document parse that follows a stream land. */
+function settle() {
+  act(() => jest.advanceTimersByTime(WHOLE_PARSE_MS))
+}
+
+describe("deferred structured output", () => {
+  test("loads UTF-8 pages on demand and never displays partial JSON", async () => {
+    const text = JSON.stringify({ Plain: { text: "A complete result with a Unicode character λ." } })
+    const split = text.indexOf("λ") + 1
+    const first = text.slice(0, split)
+    const offset = new TextEncoder().encode(first).length
+    const bytes = new TextEncoder().encode(text).length
+    const outputPage = mock(async (_id: string, handle: string, start: number) => ({ handle, bytes, offset: start, nextOffset: start === 0 ? offset : null, text: start === 0 ? first : text.slice(split) }))
+    const { container } = mount(<CardContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes, handle: "output" }} /></CardContext>)
+    await act(async () => {})
+    expect(outputPage).toHaveBeenCalledTimes(1)
+    expect(container.textContent).not.toContain("A complete result")
+    await act(async () => { click(container.querySelector("button")) })
+    expect(outputPage.mock.calls[1]).toEqual(["call", "output", offset])
+    expect(container.textContent).toContain("A complete result with a Unicode character λ.")
+    expect(container.querySelector('[data-card-kind="Plain"]')).not.toBeNull()
+  })
+
+  test("a changed handle fails visibly instead of appending another call's output", async () => {
+    const outputPage = mock(async () => ({ handle: "other", bytes: 2, offset: 0, nextOffset: null, text: "{}" }))
+    const { container } = mount(<CardContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes: 2, handle: "output" }} /></CardContext>)
+    await act(async () => {})
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("The output changed")
+    expect(container.querySelector('[data-card-kind]')).toBeNull()
+  })
+})
+
+beforeEach(() => {
+  jest.useFakeTimers()
+})
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) {
+    act(() => root.unmount())
+  }
+  document.body.replaceChildren()
+  jest.useRealTimers()
+})
+
+describe("a question's form", () => {
+  test("showing more of the question and of a field's description sends no answer", () => {
+    const answer = mock(() => undefined)
+    const long = manyLines(2 * SHOWN_LINES)
+    const schema = {
+      type: "object",
+      properties: { note: { type: "string", description: long } },
+    } as ElicitationSchema
+    const { container } = mount(<FormCard ask={{ kind: "form", requestId: 1, message: long, schema }} answer={answer} />)
+    let submitted = 0
+    container.querySelector("form")!.addEventListener("submit", () => submitted++)
+
+    const expanders = [...container.querySelectorAll(SHOW_MORE)]
+    for (const expander of expanders) {
+      click(expander)
+    }
+
+    expect(expanders.length).toBe(2)
+    expect(container.querySelectorAll(SHOW_MORE).length).toBe(0)
+    expect(submitted).toBe(0)
+    expect(answer).not.toHaveBeenCalled()
+  })
+})
+
+describe("a reply's footnotes", () => {
+  test("each mark and its arrow jump within their own reply and never through the address", () => {
+    const scrolled: Element[] = []
+    const scroll = spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+      scrolled.push(this)
+    })
+    const requests = spyOn(globalThis, "fetch")
+    let hashChanges = 0
+    window.addEventListener("hashchange", () => hashChanges++)
+    const { container } = mount(
+      REPLIES.map((reply) => (
+        <div key={reply} data-reply={reply}>
+          <Markdown text={noted(reply)} />
+        </div>
+      ))
+    )
+
+    try {
+      for (const reply of REPLIES) {
+        const shown = container.querySelector(`[data-reply="${reply}"]`)!
+        const mark = shown.querySelector("sup button")
+        click(mark)
+        const note = scrolled.at(-1)
+        click(shown.querySelector("section[data-footnotes] li button"))
+
+        expect(note?.tagName).toBe("LI")
+        expect(shown.contains(note!)).toBe(true)
+        expect(note?.textContent).toContain(`The source of reply ${reply}.`)
+        expect(scrolled.at(-1)).toBe(mark!)
+      }
+      expect(scrolled.length).toBe(2 * REPLIES.length)
+      expect(hashChanges).toBe(0)
+      expect(window.location.href).toBe(page)
+      expect(requests).not.toHaveBeenCalled()
+    } finally {
+      scroll.mockRestore()
+      requests.mockRestore()
+    }
+  })
+
+  test("a reply that streams on keeps its footnote ids and shows what came", () => {
+    const ids = (container: Element) => [...container.querySelectorAll("[id]")].map((element) => element.id)
+    const { container, render } = mount(<Markdown text={noted(1)} />)
+    const before = ids(container)
+
+    render(<Markdown text={`${noted(1)}\n\n${MORE}`} />)
+    settle()
+
+    expect(before.length).toBeGreaterThan(0)
+    expect(ids(container)).toEqual(before)
+    expect(container.textContent).toContain(MORE)
+  })
+
+  test("a reply that grows every frame, never pausing, shows what came at least once a window", () => {
+    const streamed = (frames: number) =>
+      `${noted(1)}\n\n${Array.from({ length: frames + 1 }, (_, frame) => `w${frame}`).join(" ")}`
+    const { container, render } = mount(<Markdown text={streamed(0)} />)
+    const lagFrames = Math.ceil(WHOLE_PARSE_MS / FRAME_MS) + 1
+    const frames = Math.ceil((STREAMED_WINDOWS * WHOLE_PARSE_MS) / FRAME_MS)
+
+    for (let frame = 1; frame <= frames; frame++) {
+      render(<Markdown text={streamed(frame)} />)
+      act(() => jest.advanceTimersByTime(FRAME_MS))
+      if (frame > lagFrames) {
+        expect(container.textContent).toContain(`w${frame - lagFrames} `)
+      }
+    }
+  })
+})
+
+describe("a transcript the reader follows", () => {
+  const reply = (text: string): ChatItem[] => [{ type: "message", key: "reply", role: "agent", text }]
+
+  /** Gives `element` a height that grows with its text and a scroll offset
+   * the test reads, since the test page lays nothing out. */
+  function measured(element: HTMLElement): { top: () => number; height: () => number } {
+    let top = 0
+    const height = () => element.textContent?.length ?? 0
+    Object.defineProperty(element, "scrollHeight", { get: height })
+    Object.defineProperty(element, "clientHeight", { get: () => 0 })
+    Object.defineProperty(element, "scrollTop", { get: () => top, set: (value: number) => (top = value) })
+    return { top: () => top, height }
+  }
+
+  test("ends at the last line when a reply's whole-document parse lands after its last chunk", () => {
+    const start = noted(1)
+    const { container, render } = mount(<MessageList items={reply(start)} />)
+    const scroller = measured(container.querySelector<HTMLElement>('[data-testid="message-list"]')!)
+
+    render(<MessageList items={reply(`${start}\n\n${MORE}`)} />)
+    settle()
+
+    expect(container.textContent).toContain(MORE)
+    expect(scroller.top()).toBe(scroller.height())
+  })
+
+  test.each(["pending", "echoed", undefined] as const)("only a newly sent local prompt anchors the viewport, local=%s", (local) => {
+    const before = reply(MORE)
+    const { container, render } = mount(<MessageList items={before} />)
+    const scroller = measured(container.querySelector<HTMLElement>('[data-testid="message-list"]')!)
+    const promptOffset = 100
+    spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return new DOMRect(0, this.dataset.rowIndex === "1" ? promptOffset - scroller.top() : 0, 0, 0)
+    })
+    const sent: ChatItem = { type: "message", key: "user:message-id", role: "user", text: DRAFT, ...(local ? { local } : {}) }
+    render(<MessageList items={[...before, sent]} running />)
+    settle()
+    expect(scroller.top()).toBe(local ? promptOffset : scroller.height())
+    render(<MessageList items={[...before, sent, { type: "message", key: "reply-2", role: "agent", text: MORE }]} running />)
+    settle()
+    expect(scroller.top()).toBe(local ? promptOffset : scroller.height())
+  })
+
+  test("replayed prompts and a rewind to an older local prompt keep following", () => {
+    const earlier: ChatItem = { type: "message", key: "user:earlier", role: "user", text: DRAFT, local: "echoed" }
+    const replayed: ChatItem = { type: "message", key: "user:replayed", role: "user", text: MORE }
+    const { container, render } = mount(<MessageList items={[earlier, replayed]} />)
+    const scroller = measured(container.querySelector<HTMLElement>('[data-testid="message-list"]')!)
+    render(<MessageList items={[earlier, replayed, ...reply(MORE)]} />)
+    settle()
+    expect(scroller.top()).toBe(scroller.height())
+    render(<MessageList items={[earlier]} />)
+    settle()
+    expect(scroller.top()).toBe(scroller.height())
+  })
+})
+
+describe("a session's composer", () => {
+  /** A store showing session `SESSION` at `readiness`, whose sends `takes` decides. */
+  function sessionStore(readiness: Readiness, takes: (text: string) => boolean): AppStore {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness } },
+      activeSessionId: SESSION,
+      send: takes,
+    })
+    return store
+  }
+
+  function type(container: HTMLElement, text: string) {
+    const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!
+    act(() => {
+      setValue.call(prompt, text)
+      prompt.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+  }
+
+  function enter(container: HTMLElement) {
+    act(() => {
+      container.querySelector(PROMPT)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+    })
+  }
+
+  const prompt = (container: HTMLElement) => container.querySelector<HTMLTextAreaElement>(PROMPT)!.value
+  const sendDisabled = (container: HTMLElement) => container.querySelector<HTMLButtonElement>(SEND)!.disabled
+
+  test("sends nothing and keeps the draft while the session loads, then sends it once", () => {
+    const send = mock((_: string) => true)
+    const store = sessionStore("loading", send)
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+
+    type(container, DRAFT)
+    enter(container)
+    expect(sendDisabled(container)).toBe(true)
+    expect(prompt(container)).toBe(DRAFT)
+    expect(send).not.toHaveBeenCalled()
+    act(() => store.setState({ sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready" } } }))
+    expect(sendDisabled(container)).toBe(false)
+    enter(container)
+
+    expect(send.mock.calls).toEqual([[DRAFT]])
+    expect(prompt(container)).toBe("")
+  })
+
+  test("a session on a machine that went offline says so, sends nothing, and keeps the draft until it links again", () => {
+    const node = nodeIdSchema.parse("r".repeat(43))
+    const linked: LinkedNode = {
+      id: node,
+      label: "build box",
+      kind: "remote",
+      online: false,
+      instances: [],
+      sessions: { total: 1, offline: 1 },
+      scopes: [],
+      created_at: null,
+      last_seen: null,
+      revoked_at: null,
+    }
+    const send = mock((_: string) => true)
+    const store = sessionStore("ready", send)
+    store.setState({
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR, node), readiness: "ready" } },
+      nodeChats: { [node]: { connection: "open", ended: null, features: [], models: null } },
+      nodeListing: { kind: "listed", nodes: [linked] },
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+
+    type(container, DRAFT)
+    enter(container)
+    expect(container.querySelector('[data-testid="machine-notice"]')?.textContent).toBe(MACHINE_NOTICES.offline)
+    expect(sendDisabled(container)).toBe(true)
+    expect(send).not.toHaveBeenCalled()
+    act(() => store.setState({ nodeListing: { kind: "listed", nodes: [{ ...linked, online: true }] } }))
+    enter(container)
+
+    expect(container.querySelector('[data-testid="machine-notice"]')).toBeNull()
+    expect(send.mock.calls).toEqual([[DRAFT]])
+  })
+
+  test("keeps the draft when the store refuses the send", () => {
+    const send = mock((_: string) => false)
+    const { container } = mount(
+      <StoreContext.Provider value={sessionStore("ready", send)}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+
+    type(container, DRAFT)
+    enter(container)
+
+    expect(send.mock.calls).toEqual([[DRAFT]])
+    expect(prompt(container)).toBe(DRAFT)
+  })
+})
+
+describe("a session another process holds", () => {
+  /** Shows a refused load held by `holder`, and records what it opens. */
+  function heldPane(holder: Holder, takeOver: (sessionId: string, when: string) => Promise<void> = async () => undefined, live: Partial<ChatSession> = {}) {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    const open = mock((_: unknown) => undefined)
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), title: TITLE, readiness: "held", blockedBy: holder, ...live } },
+      activeSessionId: SESSION,
+      open,
+      takeOver: mock(takeOver),
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+    return { container, open, takeOver: store.getState().takeOver as ReturnType<typeof mock> }
+  }
+
+  test.each([
+    ["a process it names", HOLDER_PID, HELD_DETAIL],
+    ["a process the platform does not name", null, HELD_DETAIL],
+  ])("held by %s, it says so, takes no prompt, and opens here again on asking", (_, pid, detail) => {
+    const { container, open } = heldPane({ pid, kind: "process", takeOver: false })
+    const banner = container.querySelector(HELD_BANNER)
+    const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
+
+    expect(banner?.textContent).toContain(heldTitle({ pid, kind: "process", takeOver: false }))
+    expect(banner?.textContent).toContain(detail)
+    expect(container.querySelector(TAKE_OVER)).toBeNull()
+    expect(container.querySelector(TAKE_OVER_NOW)).toBeNull()
+    expect(prompt.disabled).toBe(true)
+    expect(prompt.placeholder).toBe(HELD_PLACEHOLDER)
+    expect(container.querySelector<HTMLButtonElement>(SEND)!.disabled).toBe(true)
+    click(container.querySelector(OPEN_HERE))
+
+    expect(open.mock.calls).toEqual([[{ id: SESSION, cwd: DIR, title: TITLE }]])
+  })
+
+  const disabled = (container: HTMLElement, selector: string) => container.querySelector<HTMLButtonElement>(selector)!.disabled
+
+  test("held by a terminal it can ask, Take over asks it to let go once its turn ends and shows the wait", () => {
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, () => new Promise(() => undefined))
+
+    expect(container.querySelector(HELD_BANNER)?.textContent).toContain(TAKE_OVER_DETAIL)
+    expect(container.querySelector(TAKE_OVER_PROGRESS)).toBeNull()
+    click(container.querySelector(TAKE_OVER))
+
+    expect(takeOver.mock.calls).toEqual([[SESSION, "idle"]])
+    expect(container.querySelector(TAKE_OVER_PROGRESS)?.textContent).toBe(TAKING_OVER.idle)
+    expect(disabled(container, TAKE_OVER)).toBe(true)
+    expect(disabled(container, TAKE_OVER_NOW)).toBe(true)
+  })
+
+  test("Take over now asks first, and only the confirmation stops the terminal's turn", () => {
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, () => new Promise(() => undefined))
+
+    click(container.querySelector(TAKE_OVER_NOW))
+    expect(container.querySelector(HELD_BANNER)?.textContent).toContain(TAKE_OVER_NOW_QUESTION)
+    click(container.querySelector(KEEP_WAITING))
+    expect(container.querySelector(CONFIRM_NOW)).toBeNull()
+    expect(takeOver).not.toHaveBeenCalled()
+    click(container.querySelector(TAKE_OVER_NOW))
+    click(container.querySelector(CONFIRM_NOW))
+
+    expect(takeOver.mock.calls).toEqual([[SESSION, "now"]])
+    expect(container.querySelector(TAKE_OVER_PROGRESS)?.textContent).toBe(TAKING_OVER.now)
+  })
+
+  test("a take-over the terminal refuses shows what the server said, and may be asked again", async () => {
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, async () => {
+      throw new Refused(KEPT, GATEWAY_TIMEOUT)
+    })
+
+    click(container.querySelector(TAKE_OVER))
+    await act(async () => undefined)
+
+    expect(container.querySelector(TAKE_OVER_ERROR)?.textContent).toBe(KEPT)
+    expect(container.querySelector(TAKE_OVER_PROGRESS)).toBeNull()
+    expect(disabled(container, TAKE_OVER)).toBe(false)
+    click(container.querySelector(TAKE_OVER))
+    expect(takeOver).toHaveBeenCalledTimes(2)
+    expect(container.querySelector(TAKE_OVER_ERROR)).toBeNull()
+  })
+
+  test("while its holder runs a turn, it shows working but offers no stop", () => {
+    const { container } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, undefined, { turn: { promptId: null } })
+
+    expect(container.querySelector(WORKING)).not.toBeNull()
+    expect(container.querySelector(STOP)).toBeNull()
+  })
+
+})
+
+describe("a session the server closed for a worktree removal", () => {
+  /** Shows session `SESSION` with `readiness`, closed once for `WORKTREE`,
+   * and records each reopen. */
+  function closedPane(readiness: Readiness) {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    const reopen = mock(() => undefined)
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, WORKTREE), readiness, closedFor: WORKTREE } },
+      activeSessionId: SESSION,
+      reopen,
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+    return { container, reopen }
+  }
+
+  test("says why it closed, takes no prompt, and Reopen is the way back", () => {
+    const { container, reopen } = closedPane("closed")
+    const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
+    const banner = container.querySelector(CLOSED_BANNER)
+
+    expect(banner?.textContent).toContain(closedNotice(WORKTREE))
+    expect(container.querySelector(REOPEN_BUTTON)?.textContent).toBe(REOPEN)
+    expect(prompt.disabled).toBe(true)
+    expect(prompt.placeholder).toBe(CLOSED_PLACEHOLDER)
+    expect(container.querySelector<HTMLButtonElement>(SEND)!.disabled).toBe(true)
+    click(container.querySelector(REOPEN_BUTTON))
+
+    expect(reopen).toHaveBeenCalledTimes(1)
+  })
+
+  test("while it loads again, it shows no banner and the prompt waits for the load", () => {
+    const { container } = closedPane("loading")
+    const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
+
+    expect(container.querySelector(CLOSED_BANNER)).toBeNull()
+    expect(prompt.disabled).toBe(false)
+    expect(prompt.placeholder).not.toBe(CLOSED_PLACEHOLDER)
+  })
+})
+
+describe("a form that stands in for one too long to show", () => {
+  const schema = { type: "object", properties: {} } as ElicitationSchema
+
+  test("offers only to decline, and an enter that would submit sends nothing", () => {
+    const answer = mock((_: unknown, __: unknown) => undefined)
+    const { container } = mount(
+      <FormCard ask={{ kind: "form", requestId: 1, message: STOOD_IN, schema, replaced: true }} answer={answer} />
+    )
+
+    act(() => {
+      container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    expect(answer).not.toHaveBeenCalled()
+    expect(container.querySelector('button[type="submit"]')).toBeNull()
+    click(container.querySelector('button[type="button"]'))
+
+    expect(answer.mock.calls).toEqual([[1, { action: "decline" }]])
+  })
+})
+
+describe("a permission request that stands in for one too long to show", () => {
+  const options = [
+    { optionId: "allow_once", name: "Allow once", kind: "allow_once" as const },
+    { optionId: "allow_always", name: "Allow always", kind: "allow_always" as const },
+    { optionId: "reject_once", name: "Reject once", kind: "reject_once" as const },
+    { optionId: "reject_always", name: "Reject always", kind: "reject_always" as const },
+  ]
+  const toolCall = { toolCallId: "c", title: STOOD_IN }
+
+  function card(replaced: boolean) {
+    const answer = mock((_: unknown, __: unknown) => undefined)
+    const { container } = mount(
+      <PermissionCard ask={{ kind: "permission", requestId: 1, toolCall, options, replaced }} answer={answer} />
+    )
+    const buttons = [...container.querySelectorAll("button")]
+    return { answer, buttons, labels: buttons.map((button) => button.textContent) }
+  }
+
+  test("offers only its rejections and a dismissal, which answers cancelled", () => {
+    const { answer, buttons, labels } = card(true)
+
+    expect(labels).toEqual(["Reject once", "Reject always", "Dismiss"])
+    click(buttons.at(-1))
+    expect(answer.mock.calls).toEqual([[1, { outcome: { outcome: "cancelled" } }]])
+  })
+
+  test("one shown whole offers every option", () => {
+    expect(card(false).labels).toEqual(options.map((option) => option.name))
+  })
+})
+
+describe("a picker whose list the host cut short", () => {
+  type SelectChoices = Extract<SessionConfigOption, { type: "select" }>["options"]
+
+  /** A select opened under fake timers leaves the page's later tests
+   * waiting on timers that never fire. */
+  beforeEach(() => {
+    jest.useRealTimers()
+  })
+
+  function pickerPane(options: SelectChoices, meta: Record<string, unknown>) {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    const option = {
+      id: MODEL_OPTION,
+      name: "Model",
+      type: "select",
+      currentValue: CHOICE,
+      options,
+      _meta: meta,
+    } as SessionConfigOption
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready", configOptions: [option] } },
+      activeSessionId: SESSION,
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+    const trigger = container.querySelector(`[data-testid="picker-${MODEL_OPTION}"]`)!
+    act(() => {
+      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+    })
+  }
+
+  test("a list of settings cut short says how many more it held", () => {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready", configOmitted: OMITTED_COUNT } },
+      activeSessionId: SESSION,
+    })
+
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+
+    expect(container.querySelector('[data-testid="settings-omitted"]')?.textContent).toBe(
+      omittedSettingsNote(OMITTED_COUNT)
+    )
+  })
+
+  const notes = () => [...document.body.querySelectorAll(OMITTED)].map((note) => note.textContent)
+  const offered = () => [...document.body.querySelectorAll('[role="option"]')].map((choice) => choice.textContent)
+  const counted = (omitted: number) => ({ caudra: { omitted } })
+
+  test.each([
+    ["a flat list", [{ value: CHOICE, name: CHOICE_NAME }], counted(OMITTED_COUNT), [omittedNote(OMITTED_COUNT, false)], [CHOICE_NAME]],
+    [
+      "a grouped list, within a group and of the groups",
+      [{ group: "g", name: "Group", options: [{ value: CHOICE, name: CHOICE_NAME }], _meta: counted(OMITTED_COUNT) }],
+      counted(1),
+      [omittedNote(OMITTED_COUNT, false), omittedNote(1, true)],
+      [CHOICE_NAME],
+    ],
+    ["a list with no choice left", [], counted(OMITTED_COUNT), [omittedNote(OMITTED_COUNT, false)], []],
+  ])("in %s, says how many more it held, offering none of them", (_, options, meta, said, choices) => {
+    pickerPane(options as SelectChoices, meta)
+
+    expect(notes()).toEqual(said)
+    expect(offered()).toEqual(choices)
+  })
+})

@@ -281,6 +281,7 @@ mod tests {
 
     use test_case::test_case;
 
+    use crate::native::wire_json;
     use crate::permissions::tests::{
         COMPOSED_PROMPT_MISSING, CONTROLLED_REQUEST, FIRST_COMMAND, MISSING_UPDATE, SECOND_COMMAND,
         broad_shell_grant, controlled_enforcement, default_mgr, make_config, mgr_with,
@@ -325,8 +326,7 @@ mod tests {
             let input = serde_json::json!({"command": "cargo test"});
             let (event_tx, event_rx) = flume::unbounded::<crate::Envelope>();
             let event_tx = crate::EventSender::new(event_tx, 0);
-            let (_answer_tx, answer_rx) = flume::unbounded();
-            let answer_rx = Arc::new(async_lock::Mutex::new(answer_rx));
+            let answer_rx = Arc::new(crate::AnswerBroker::default());
             let start = |manager: Arc<PermissionManager>| {
                 let scopes = scopes.clone();
                 let input = input.clone();
@@ -1371,6 +1371,54 @@ mod tests {
         assert!(manager.structured_conversation_rules_snapshot().is_empty());
     }
 
+    /// The release of a prompt nobody answered names no source on the native
+    /// wire, which tells it apart from a withdrawal's own resolve.
+    #[test]
+    fn a_released_prompt_resolves_without_a_source_on_the_native_wire() {
+        let manager = default_mgr();
+        let request = PermissionRequest::from_legacy(
+            CONTROLLED_REQUEST.into(),
+            ToolKey::native("bash"),
+            vec![FIRST_COMMAND.into()],
+            serde_json::json!({"command": FIRST_COMMAND}),
+            &manager.project_cwd(),
+            false,
+        );
+        let (sender, _receiver) = flume::bounded(1);
+        let (changed, _changes) = flume::bounded(1);
+        let (events, received) = flume::unbounded();
+        let events = EventSender::new(events, 0);
+        manager.pending().entry(manager.id).or_default().insert(
+            CONTROLLED_REQUEST.into(),
+            super::PendingPermission {
+                request,
+                evaluation: None,
+                project: None,
+                context_revision: *manager.context_revision.read().unwrap(),
+                answering: false,
+                abandoned: false,
+                claimed_by_human: false,
+                cancel: crate::CancelToken::none(),
+                delegate_stop: None,
+                changed,
+                sender: sender.clone(),
+            },
+        );
+        drop(super::PendingRegistration {
+            manager: &manager,
+            request_id: CONTROLLED_REQUEST,
+            sender,
+            event_tx: &events,
+        });
+
+        let sent = wire_json(&received.try_recv().unwrap());
+        let event = &sent["envelope"]["event"];
+        assert_eq!(event["type"], "permission_request_resolved");
+        assert_eq!(event["body"]["request_id"], CONTROLLED_REQUEST);
+        assert_eq!(event["body"]["source_request_id"], "");
+        assert_eq!(manager.pending_count(), 0);
+    }
+
     fn pending_call(manager: &Arc<PermissionManager>) -> PendingCall {
         pending_tool_enforcement(
             Arc::clone(manager),
@@ -1393,7 +1441,7 @@ mod tests {
             let (call, events) = pending_call(&manager);
             events.recv_async().await.unwrap();
 
-            assert!(manager.answer_as(CONTROLLED_REQUEST, guided_denial(), first));
+            assert!(manager.answer_as(CONTROLLED_REQUEST, guided_denial(), first.clone()));
             assert!(
                 !manager.answer_as(CONTROLLED_REQUEST, PermissionAnswer::AllowOnce, second),
                 "{SECOND_ANSWER_WON}"

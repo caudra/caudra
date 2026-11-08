@@ -1,0 +1,25 @@
+{
+  "taskId": "task-7",
+  "invocationId": "invocation-7",
+  "updates": [
+    {
+      "sessionUpdate": "user_message_chunk",
+      "content": {
+        "type": "text",
+        "text": "Also cover the error path."
+      },
+      "messageId": "CUhBfhm2csHNXtpwnyEjF"
+    },
+    {
+      "sessionUpdate": "agent_message_chunk",
+      "content": {
+        "type": "text",
+        "text": "Done."
+      },
+      "messageId": "CUhBfhm2csHNXtpwnyEjF"
+    }
+  ],
+  "nextCursor": null,
+  "prevCursor": null,
+  "total": 2
+}

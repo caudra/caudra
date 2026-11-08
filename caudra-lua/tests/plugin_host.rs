@@ -102,7 +102,7 @@ caudra.api.register_tool({
 struct UsageTool;
 
 impl ToolInvocation for UsageTool {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(USAGE_TOOL_NAME.into()))
     }
 
@@ -726,7 +726,8 @@ caudra.api.register_tool({{
         .parse(&input)
         .unwrap();
 
-    let scopes = smol::block_on(invocation.permission_scopes()).unwrap();
+    let scopes =
+        smol::block_on(invocation.permission_scopes(&stub_ctx(&AgentMode::Build))).unwrap();
     assert!(scopes.force_prompt);
     assert_eq!(scopes.scopes, [input.to_string()]);
 }
@@ -3245,7 +3246,7 @@ fn command_handler_receives_args_and_fargs(args: &str, expected_flash: &str) {
     .unwrap();
     let rx = host.ui_action_rx();
     host.event_handle()
-        .run_command(Arc::from("p"), Arc::from("/echo"), args.into(), 0);
+        .run_command(Arc::from("p"), Arc::from("/echo"), args.into(), 0, None);
 
     let action = rx
         .recv_timeout(Duration::from_secs(5))
@@ -3278,7 +3279,7 @@ fn run_command_round_trips_through_ui(reply: Result<(), String>, expected_flash:
     .unwrap();
     let rx = host.ui_action_rx();
     host.event_handle()
-        .run_command(Arc::from("p"), Arc::from("/go"), String::new(), 0);
+        .run_command(Arc::from("p"), Arc::from("/go"), String::new(), 0, None);
 
     let caudra_lua::UiAction::RunCommand {
         cmdline,
@@ -4116,101 +4117,7 @@ fn registration_with_schema_rejects(fields: &str, schema: &str, expected_err: &s
     assert!(err.to_string().contains(expected_err), "got: {err}");
 }
 
-#[test]
-fn interpreter_on_output_streams_lines() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"caudra.api.register_tool({{
-            name = "interp_stream",
-            description = "streams interpreter output",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local lines = {{}}
-                local result, err = caudra.interpreter.run("print('a')\nprint('b')", {{
-                    timeout = 10,
-                    max_memory_mb = 50,
-                    on_output = function(line)
-                        table.insert(lines, line)
-                    end,
-                }})
-                if err then return "err: " .. err end
-                return table.concat(lines, "|") .. ";stdout=" .. (result.stdout or "")
-            end
-        }})"#,
-    );
-    host.load_source("interp_stream_plugin", &src).unwrap();
-    let out = exec_tool(&reg, "interp_stream", serde_json::json!({})).unwrap();
-    assert_eq!(out, "a|b;stdout=a\nb");
-}
-
 const SESSION_CLOSED_ERR: &str = "session closed";
-
-fn interp_tool_plugin(name: &str, python: &str, tools_lua: &str) -> String {
-    format!(
-        r#"caudra.api.register_tool({{
-            name = "{name}",
-            description = "test",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local lines = {{}}
-                local result, err = caudra.interpreter.run("{python}", {{
-                    timeout = 10,
-                    max_memory_mb = 50,
-                    on_output = function(line) table.insert(lines, line) end,
-                    tools = {tools_lua},
-                }})
-                if err then return "err: " .. err end
-                return table.concat(lines, "|")
-            end
-        }})"#
-    )
-}
-
-#[test]
-fn interpreter_tools_fn_map_kwargs_reach_lua_tool() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = interp_tool_plugin(
-        "interp_tools",
-        r"r = await greet(name='bob')\nprint(r)",
-        "{ greet = function(input) return 'hi:' .. input.name end }",
-    );
-    host.load_source("interp_tools_plugin", &src).unwrap();
-    let out = exec_tool(&reg, "interp_tools", serde_json::json!({})).unwrap();
-    assert_eq!(out, "hi:bob");
-}
-
-#[test]
-fn interpreter_tools_nil_err_pair_fails_call() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = interp_tool_plugin(
-        "interp_err",
-        r"await bad()",
-        "{ bad = function(input) return nil, 'boom' end }",
-    );
-    host.load_source("interp_err_plugin", &src).unwrap();
-    let out = exec_tool(&reg, "interp_err", serde_json::json!({})).unwrap();
-    assert!(out.starts_with("err: "), "got: {out}");
-    assert!(out.contains("boom"), "got: {out}");
-}
-
-#[test]
-fn interpreter_tools_gather_resolves_parallel_batch() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = interp_tool_plugin(
-        "interp_gather",
-        r"import asyncio\nasync def main():\n    a, b = await asyncio.gather(t_a(), t_b())\n    print(a + '|' + b)\nawait main()",
-        "{ t_a = function(input) return 'A' end, t_b = function(input) return 'B' end }",
-    );
-    host.load_source("interp_gather_plugin", &src).unwrap();
-    let out = exec_tool(&reg, "interp_gather", serde_json::json!({})).unwrap();
-    assert_eq!(out, "A|B");
-}
 
 #[test]
 fn call_tool_resolves_lua_tool_and_reports_unknown() {
@@ -4288,7 +4195,7 @@ fn lua_model_suffix_reaches_parent_model_but_not_flattened_output(is_error: bool
     assert_eq!(done.is_error, is_error);
     assert_eq!(done.output.as_text(), VISIBLE_OUTPUT);
     assert_eq!(done.model_suffix(), Some(MODEL_SUFFIX));
-    let flattened = caudra_agent::tools::interpreter_bridge::flatten(&done);
+    let flattened = done.text_result();
     if is_error {
         assert_eq!(flattened.unwrap_err(), VISIBLE_OUTPUT);
     } else {
@@ -4557,7 +4464,7 @@ fn lua_tool_image_reply_maps_to_image_output() {
 
 #[test]
 fn call_tool_flattens_image_output_with_not_visible_note() {
-    use caudra_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE;
+    use caudra_agent::IMAGE_NOT_VISIBLE_NOTE;
 
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
@@ -4591,11 +4498,8 @@ fn view_image_tool_returns_image_output() {
 
     let (reg, _host) = view_image_host();
 
-    // The python_execution bridge flattens output to text, so view_image is
-    // pointless from the interpreter.
     let audience = reg.get("view_image").unwrap().tool.audience();
     assert!(audience.contains(caudra_agent::tools::ToolAudience::MAIN));
-    assert!(!audience.contains(caudra_agent::tools::ToolAudience::INTERPRETER));
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny.png");
@@ -4742,27 +4646,6 @@ fn view_image_small_gif_passes_through_unchanged() {
     );
 }
 
-#[test]
-fn interpreter_bridge_flattens_image_with_visibility_note() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    load_img_tool(&host);
-
-    let mut ctx = caudra_agent::tools::test_support::stub_ctx(&caudra_agent::AgentMode::Build);
-    ctx.registry = Arc::clone(&reg);
-    let out = smol::block_on(caudra_agent::tools::interpreter_bridge::dispatch(
-        &ctx,
-        "img_probe",
-        &serde_json::json!({}),
-    ))
-    .unwrap();
-    assert!(out.starts_with("[image: test 1x1]"), "got: {out}");
-    assert!(
-        out.contains(caudra_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE),
-        "got: {out}"
-    );
-}
-
 /// The sessions picker parks its command handler in a `win:recv` loop while a
 /// `caudra.async.run` task fetches the stored-session list. Queued async tasks
 /// must run while the spawning handler is still parked, not wait for the next
@@ -4788,7 +4671,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
     .unwrap();
     let rx = host.ui_action_rx();
     let handle = host.event_handle();
-    handle.run_command(Arc::from("p"), Arc::from("/park"), String::new(), 0);
+    handle.run_command(Arc::from("p"), Arc::from("/park"), String::new(), 0, None);
 
     let action = rx
         .recv_timeout(Duration::from_secs(5))
@@ -4819,7 +4702,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
     .unwrap();
     let rx = host.ui_action_rx();
     let handle = host.event_handle();
-    handle.run_command(Arc::from("p"), Arc::from("/stream"), String::new(), 0);
+    handle.run_command(Arc::from("p"), Arc::from("/stream"), String::new(), 0, None);
 
     let action = rx
         .recv_timeout(Duration::from_secs(5))

@@ -34,9 +34,9 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-use workcell::host_contract::MAX_RECORD_PAGE_SIZE;
+use workcell::host_contract::{self as contract, MAX_RECORD_PAGE_SIZE};
 use workcell::snapshots::{
-    ChangeStore, PreparedCleanup, PreparedRevert, SnapshotError, SnapshotManager,
+    BoundStore, ChangeStore, PreparedCleanup, PreparedRevert, SnapshotError, SnapshotManager,
 };
 
 use crate::{HostError, HostInner};
@@ -66,10 +66,12 @@ pub struct ChangeInventory {
 }
 
 /// The change records of the session directory `cwd`, kept beneath `state`.
-/// The store opens on the first call that needs it, and the next call tries
-/// again after a failed open. Until it opens, a failure that may clear holds
+/// The store binds on the first call that needs it, and the next call tries
+/// again after a failed bind. Until it binds, a failure that may clear holds
 /// the call, and any other lets it run unrecorded, as on a remote host
-/// without change records.
+/// without change records. The store itself is created by the first call that
+/// needs it: until then, the reads a session makes as it loads or forks
+/// answer as an empty store does.
 pub(crate) fn bound(
     host: Arc<HostInner>,
     cwd: &Path,
@@ -82,7 +84,7 @@ pub(crate) fn bound(
     Arc::new(LocalChanges::new(host, cwd.to_path_buf(), Box::new(opener)))
 }
 
-/// Why an attempt to open the store failed.
+/// Why an attempt to bind or open the store failed.
 enum OpenFailure {
     Engine(SnapshotError),
     /// The runtime dropped the attempt.
@@ -93,23 +95,29 @@ enum OpenFailure {
     NoFileTools,
 }
 
+/// Binds on the host runtime, with the disk work on its blocking pool, so the
+/// thread that awaits the bind never waits on the disk.
 async fn open(
     host: Arc<HostInner>,
     cwd: PathBuf,
     state: StateDir,
-) -> Result<SnapshotManager, OpenFailure> {
-    let key = workspace_key(&cwd).map_err(|_| OpenFailure::Unkeyed)?;
-    let private_root = private_root(&state);
-    let exclusions = exclusions(&cwd, &state);
+) -> Result<BoundStore, OpenFailure> {
     let groups = Arc::clone(&host);
     host.runtime
         .spawn(async move {
+            let directory = cwd.clone();
+            let (key, private_root, exclusions) = tokio::task::spawn_blocking(move || {
+                let key = workspace_key(&directory).map_err(|_| OpenFailure::Unkeyed)?;
+                Ok((key, private_root(&state), exclusions(&directory, &state)))
+            })
+            .await
+            .map_err(|_| OpenFailure::Interrupted)??;
             let files = groups
                 .project_groups(cwd)
                 .await
                 .map_err(|_| OpenFailure::NoFileTools)?
                 .files;
-            SnapshotManager::open_bound(
+            SnapshotManager::bind(
                 files.workspace_snapshot_access(),
                 private_root,
                 &exclusions,
@@ -259,13 +267,14 @@ async fn plan_cleanup(
     Ok((prepared, wire::cleanup_preview(preview)))
 }
 
-/// One attempt to open the store.
-type Opener = Box<dyn Fn() -> Boxed<Result<SnapshotManager, OpenFailure>> + Send + Sync>;
+/// One attempt to bind the store.
+type Opener = Box<dyn Fn() -> Boxed<Result<BoundStore, OpenFailure>> + Send + Sync>;
 
 struct LocalChanges {
     host: Arc<HostInner>,
     cwd: PathBuf,
     open: Opener,
+    bound: OnceCell<BoundStore>,
     engine: OnceCell<SnapshotManager>,
     failure_logged: AtomicBool,
     registry: Arc<Mutex<Registry>>,
@@ -277,27 +286,66 @@ impl LocalChanges {
             host,
             cwd,
             open,
+            bound: OnceCell::new(),
             engine: OnceCell::new(),
             failure_logged: AtomicBool::new(false),
             registry: Arc::default(),
         }
     }
 
-    /// The engine, opened by the first call that needs it. Concurrent calls
-    /// share one attempt, a failed attempt leaves it for the next call, and
-    /// only the first failure is logged.
+    /// The store, bound by the first call that needs it. Concurrent calls
+    /// share one attempt, and a failed attempt leaves it for the next call.
+    async fn bound(&self) -> Result<&BoundStore, WorkspaceError> {
+        self.bound
+            .get_or_try_init(|| async {
+                (self.open)().await.map_err(|failure| self.failed(failure))
+            })
+            .await
+    }
+
+    /// The engine, opened by the first call that needs it, which creates the
+    /// store if nothing has yet.
     async fn engine(&self) -> Result<&SnapshotManager, WorkspaceError> {
         self.engine
             .get_or_try_init(|| async {
-                (self.open)().await.map_err(|failure| {
-                    let error = open_error(failure);
-                    if !self.failure_logged.swap(true, Ordering::Relaxed) {
-                        warn!(cwd = %self.cwd.display(), %error, "local change records are unavailable");
-                    }
-                    error
-                })
+                let bound = self.bound().await?.clone();
+                self.host
+                    .runtime
+                    .spawn(async move { bound.open().await })
+                    .await
+                    .map_err(|_| OpenFailure::Interrupted)
+                    .and_then(|opened| opened.map_err(OpenFailure::Engine))
+                    .map_err(|failure| self.failed(failure))
             })
             .await
+    }
+
+    /// The engine when the store exists. Until a call creates it, reads
+    /// answer as an empty store does, and create nothing.
+    async fn existing(&self) -> Result<Option<&SnapshotManager>, WorkspaceError> {
+        if let Some(engine) = self.engine.get() {
+            return Ok(Some(engine));
+        }
+        let bound = self.bound().await?.clone();
+        let exists = self
+            .runtime()
+            .spawn(async move { bound.exists().await })
+            .await
+            .map_err(|_| WorkspaceError::Unavailable)?;
+        if exists {
+            self.engine().await.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Only the first failure is logged.
+    fn failed(&self, failure: OpenFailure) -> WorkspaceError {
+        let error = open_error(failure);
+        if !self.failure_logged.swap(true, Ordering::Relaxed) {
+            warn!(cwd = %self.cwd.display(), %error, "local change records are unavailable");
+        }
+        error
     }
 
     fn runtime(&self) -> &Handle {
@@ -314,6 +362,26 @@ impl LocalChanges {
     {
         let engine = self.engine().await?.clone();
         on_runtime(self.runtime(), |token| work(engine, token)).await
+    }
+
+    /// [`Self::run`] for a read, answered with `empty` while the store does
+    /// not exist.
+    async fn read<T, Fut>(
+        &self,
+        empty: T,
+        work: impl FnOnce(SnapshotManager) -> Fut,
+    ) -> Result<T, WorkspaceError>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = Result<T, SnapshotError>> + Send + 'static,
+    {
+        match self.existing().await? {
+            Some(engine) => {
+                let engine = engine.clone();
+                on_runtime(self.runtime(), |_| work(engine)).await
+            }
+            None => Ok(empty),
+        }
     }
 
     fn register(
@@ -363,17 +431,21 @@ impl WorkspaceChangeService for LocalChanges {
 
     async fn open_records(&self, holder: &RecordHolder) -> Result<Vec<OpenRecord>, WorkspaceError> {
         let holder = wire::holder(holder)?;
-        self.run(|engine, _| async move { engine.store().open_records(&holder).await })
-            .await?
-            .into_iter()
-            .map(wire::open_record)
-            .collect()
+        self.read(Vec::new(), |engine| async move {
+            engine.store().open_records(&holder).await
+        })
+        .await?
+        .into_iter()
+        .map(wire::open_record)
+        .collect()
     }
 
     async fn abandon_open_records(&self, holder: &RecordHolder) -> Result<u32, WorkspaceError> {
         let holder = wire::holder(holder)?;
-        self.run(|engine, _| async move { engine.store().abandon_open_records(&holder).await })
-            .await
+        self.read(0, |engine| async move {
+            engine.store().abandon_open_records(&holder).await
+        })
+        .await
     }
 
     async fn records(
@@ -383,9 +455,17 @@ impl WorkspaceChangeService for LocalChanges {
         page_size: u32,
     ) -> Result<RecordPage, WorkspaceError> {
         let holder = wire::holder(holder)?;
+        if page_size == 0 {
+            return Err(change_error(SnapshotError::InvalidRequest));
+        }
         let page_size = page_size.min(MAX_RECORD_PAGE_SIZE);
+        let empty = contract::RecordPage {
+            records: Vec::new(),
+            next_after_seq: None,
+            evicted_through: None,
+        };
         let page = self
-            .run(move |engine, _| async move {
+            .read(empty, move |engine| async move {
                 engine.store().records(&holder, after_seq, page_size).await
             })
             .await?;
@@ -408,8 +488,11 @@ impl WorkspaceChangeService for LocalChanges {
 
     async fn hold(&self, from: &RecordHolder, to: &RecordHolder) -> Result<u32, WorkspaceError> {
         let (from, to) = (wire::holder(from)?, wire::holder(to)?);
-        self.run(|engine, _| async move { engine.store().hold(&from, &to).await })
-            .await
+        self.read(
+            0,
+            |engine| async move { engine.store().hold(&from, &to).await },
+        )
+        .await
     }
 
     async fn release(
@@ -474,9 +557,15 @@ impl WorkspaceChangeService for LocalChanges {
 
     async fn status(&self, holder: &RecordHolder) -> Result<RevertStatus, WorkspaceError> {
         let holder = wire::holder(holder)?;
+        let empty = contract::RevertStatus {
+            holder: holder.clone(),
+            pending: Vec::new(),
+        };
         wire::revert_status(
-            self.run(|engine, _| async move { engine.store().status(&holder).await })
-                .await?,
+            self.read(empty, |engine| async move {
+                engine.store().status(&holder).await
+            })
+            .await?,
         )
     }
 
@@ -1002,8 +1091,8 @@ mod tests {
     use std::fs;
     use std::num::NonZeroU64;
     use std::path::Path;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::time::{Duration, UNIX_EPOCH};
 
     use caudra_storage::StateDir;
@@ -1011,17 +1100,19 @@ mod tests {
     use caudra_storage::sessions::WORKSPACE_CHANGES_DIR;
     use caudra_storage::sessions::change_stores::ChangeStores;
     use caudra_workspace::{
-        CancellationResult, ChangeOperationPreview, ChangeOperationResult, OperationId,
+        CancellationResult, ChangeOperationPreview, ChangeOperationResult, OpenRecord, OperationId,
         OperationPhase, OperationState, PreparedChangeOperation, RecordHolder, RecordLimits,
-        RecordRequest, RecordScope, RecordState, RecordSummary, ReleaseResult, ReleaseSelection,
-        ReleaseSummary, RevertConflictKind, RevertPreview, TransportErrorKind,
-        WorkspaceChangeService, WorkspaceError, WorkspacePath,
+        RecordPage, RecordRequest, RecordScope, RecordState, RecordSummary, ReleaseResult,
+        ReleaseSelection, ReleaseSummary, RevertConflictKind, RevertPreview, RevertStatus,
+        TransportErrorKind, WorkspaceChangeService, WorkspaceError, WorkspacePath,
     };
     use futures_lite::FutureExt;
     use futures_lite::future::{self, Boxed};
     use serde_json::json;
+    use smol::channel::Sender;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::runtime::Runtime;
     use tokio_util::sync::CancellationToken;
     use workcell::host_contract::SnapshotLimit;
     use workcell::snapshots::SnapshotError;
@@ -1065,6 +1156,11 @@ mod tests {
     const IDLE_CLEANUP_WRITES_NOTHING: &str =
         "a cleanup with nothing to do must leave the store's age alone";
     const STORE_STATE_FILE: &str = "state";
+    const UNRECORDED_HOLDER: &str = "unrecorded-holder";
+    const READS_CREATE_NOTHING: &str = "reads before the first record must leave no store on disk";
+    const FIRST_RECORD_CREATES_THE_STORE: &str = "the first record creates the store";
+    const CALLER_WAITS_ON_NO_DISK: &str =
+        "binding must leave its disk work to the host runtime, not the caller's thread";
     const LONG_AGO: Duration = Duration::from_secs(1_000_000_000);
     const OPEN_OUTCOME: OperationState<ChangeOperationResult> = OperationState::Indeterminate {
         side_effects_possible: true,
@@ -1150,7 +1246,7 @@ mod tests {
     }
 
     fn bound(workspace: &Path, state: &StateDir) -> Arc<dyn WorkspaceChangeService> {
-        WorkcellHost::new(workspace, None)
+        WorkcellHost::new(workspace)
             .unwrap()
             .change_service(workspace, state)
     }
@@ -1163,7 +1259,7 @@ mod tests {
         state: &Path,
         attempt: impl Fn() -> Boxed<Option<OpenFailure>> + Send + Sync + 'static,
     ) -> LocalChanges {
-        let host = Arc::clone(&WorkcellHost::new(workspace, None).unwrap().inner);
+        let host = Arc::clone(&WorkcellHost::new(workspace).unwrap().inner);
         let (opener_host, cwd, state) =
             (Arc::clone(&host), workspace.to_path_buf(), state_dir(state));
         let opener = move || {
@@ -1903,7 +1999,7 @@ mod tests {
         smol::block_on(async {
             let (base, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
             let cwd = base.path().join(SESSION_DIR);
-            let changes = WorkcellHost::new(base.path(), None)
+            let changes = WorkcellHost::new(base.path())
                 .unwrap()
                 .change_service(&cwd, &state_dir(state.path()));
             let request = request(RecordScope::Workspace, WORKSPACE_CALL);
@@ -1940,5 +2036,91 @@ mod tests {
             first.unwrap();
             second.unwrap();
         });
+    }
+
+    type Reads = (
+        RevertStatus,
+        Vec<OpenRecord>,
+        u32,
+        u32,
+        RecordPage,
+        WorkspaceError,
+    );
+
+    /// What a session reads as it loads and forks, for a holder of no records.
+    async fn reads_of(changes: &dyn WorkspaceChangeService, name: &str) -> Reads {
+        let reader = holder(name);
+        (
+            changes.status(&reader).await.unwrap(),
+            changes.open_records(&reader).await.unwrap(),
+            changes.abandon_open_records(&reader).await.unwrap(),
+            changes.hold(&reader, &holder(FORK)).await.unwrap(),
+            changes.records(&reader, None, PAGE_SIZE).await.unwrap(),
+            changes.records(&reader, None, 0).await.unwrap_err(),
+        )
+    }
+
+    #[test]
+    fn reads_before_the_first_record_leave_no_store_on_disk() {
+        smol::block_on(async {
+            let session = Session::new();
+            let store = session
+                .state
+                .path()
+                .join(WORKSPACE_CHANGES_DIR)
+                .join(workspace_key(session.workspace.path()).unwrap());
+            reads_of(session.changes.as_ref(), HOLDER).await;
+            assert!(!store.exists(), "{READS_CREATE_NOTHING}");
+            session.record_two().await;
+            assert!(store.exists(), "{FIRST_RECORD_CREATES_THE_STORE}");
+        });
+    }
+
+    #[test]
+    fn an_absent_store_reads_as_an_empty_one() {
+        smol::block_on(async {
+            let session = Session::new();
+            let absent = reads_of(session.changes.as_ref(), UNRECORDED_HOLDER).await;
+            session.record_two().await;
+            assert_eq!(
+                reads_of(session.changes.as_ref(), UNRECORDED_HOLDER).await,
+                absent
+            );
+        });
+    }
+
+    /// Blocks every worker of `runtime` until the returned sender drops.
+    fn occupy_workers(runtime: &Runtime) -> Sender<()> {
+        let workers = runtime.metrics().num_workers();
+        let started = Arc::new(Barrier::new(workers + 1));
+        let (release, released) = smol::channel::bounded(1);
+        for _ in 0..workers {
+            let (started, released) = (Arc::clone(&started), released.clone());
+            runtime.spawn(async move {
+                started.wait();
+                let _ = released.recv_blocking();
+            });
+        }
+        started.wait();
+        release
+    }
+
+    #[test]
+    fn binding_leaves_the_disk_work_to_the_host_runtime() {
+        let (workspace, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = Arc::clone(&WorkcellHost::new(workspace.path()).unwrap().inner);
+        let private_root = state.path().join(WORKSPACE_CHANGES_DIR);
+        let release = occupy_workers(&host.runtime);
+        let mut binding = open(
+            Arc::clone(&host),
+            workspace.path().to_path_buf(),
+            state_dir(state.path()),
+        )
+        .boxed();
+        assert!(future::block_on(future::poll_once(&mut binding)).is_none());
+        assert!(!private_root.exists(), "{CALLER_WAITS_ON_NO_DISK}");
+        drop(release);
+        assert!(future::block_on(binding).is_ok());
+        assert!(private_root.exists());
     }
 }

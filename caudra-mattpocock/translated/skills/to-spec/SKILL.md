@@ -10,7 +10,7 @@ This skill takes the current conversation context, the relevant current session 
 
 ## Process
 
-1. Explore the repo to understand the current state of the codebase, if you haven't already. Use the project's domain glossary vocabulary throughout the spec, and respect any ADRs in the area you're touching. If prior decisions are missing from context, recover them with targeted history queries in `code`: read `help("history")`, use `await history.search(query, scope="session")` (or `scope="project"` for related sessions), then `await history.read(hit["ref"], around=2)` on relevant returned hits. Verify current behavior against files; history is not current file truth. Mark unresolved assumptions rather than inventing decisions.
+1. Explore the repo to understand the current state of the codebase, if you haven't already. Use the project's domain glossary vocabulary throughout the spec, and respect any ADRs in the area you're touching. If prior decisions are missing from context, recover them with targeted history queries in `code`: read `help("history")`, use `await history.search(query, { scope: "session" })` (or `scope: "project"` for related sessions), then `await history.read(hit.ref, { around: 2 })` on relevant returned hits. Verify current behavior against files; history is not current file truth. Mark unresolved assumptions rather than inventing decisions.
 
 2. Sketch out the seams at which you're going to test the feature. Existing seams should be preferred to new ones. Use the highest seam possible. If new seams are needed, propose them at the highest point you can. The fewer seams across the codebase, the better - the ideal number is one.
 

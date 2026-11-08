@@ -18,14 +18,16 @@ pub use timeline::TimelineItem;
 
 use std::fmt;
 use std::ops::Range;
-use std::path::{MAIN_SEPARATOR, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::str::FromStr;
 
 use rusqlite::InterruptHandle;
 use rusqlite::types::Value as SqlValue;
 use thiserror::Error;
 
+use crate::checkout;
 use crate::id::CaudraId;
+use crate::paths::canonicalize_clean;
 use crate::sessions::{AFTER_SEPARATOR, SessionDatabase, SessionError};
 use crate::workspace_binding::StoredWorkspaceBinding;
 
@@ -247,6 +249,27 @@ pub enum ProjectScope {
     Workspace(WorkspaceIdentity),
 }
 
+impl ProjectScope {
+    /// The local project `cwd` is in: its main checkout and every verified
+    /// linked worktree, with the main checkout as the directory that names it.
+    /// Outside a repository, the directory alone. Reads the filesystem.
+    pub fn local(cwd: &Path) -> (PathBuf, Self) {
+        let Some(found) = checkout::discover(cwd) else {
+            let root = canonicalize_clean(cwd);
+            return (root.clone(), Self::Local(vec![root]));
+        };
+        let mut roots: Vec<PathBuf> = checkout::members(&found.repository)
+            .into_iter()
+            .filter(|member| !member.prunable)
+            .map(|member| member.root)
+            .collect();
+        if !roots.contains(&found.root) {
+            roots.push(found.root);
+        }
+        (found.main_root, Self::Local(roots))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryScope {
     /// One session with its subagents and everything compaction or revert
@@ -284,8 +307,8 @@ impl HistoryScope {
                 ("0".to_owned(), Vec::new())
             }
             Self::Project(ProjectScope::Local(roots)) => {
-                let local = StoredWorkspaceBinding::local_from_cwd("");
-                let mut values = vec![SqlValue::Text(local.trust_anchor().as_str().to_owned())];
+                let (local, anchor) = local_source();
+                let mut values = vec![anchor];
                 let mut roots_sql = Vec::with_capacity(roots.len());
                 for root in roots {
                     let root = root.to_string_lossy();
@@ -298,10 +321,7 @@ impl HistoryScope {
                     ]);
                 }
                 (
-                    format!(
-                        "(s.workspace_source IN ('', ?) AND ({}))",
-                        roots_sql.join(" OR ")
-                    ),
+                    format!("({local} AND ({}))", roots_sql.join(" OR ")),
                     values,
                 )
             }
@@ -354,6 +374,17 @@ pub struct HistoryQuery {
     pub offset: usize,
     /// At most this many hits from one session, when the scope spans several.
     pub per_session_cap: Option<usize>,
+    /// Reads matches past the page to fill [`HistoryPage::matched`]. Off, the
+    /// scan stops once the page is full, and `matched` counts only what it
+    /// read.
+    pub count_matches: bool,
+    /// Only the sessions `session/list` lists: local ones saved in an
+    /// absolute directory. They are filtered as the scan reads them, so a
+    /// page fills with them however many others rank higher.
+    pub listed_only: bool,
+    /// Only archived sessions with `Some(true)`, only the others with
+    /// `Some(false)`, either with `None`.
+    pub archived: Option<bool>,
 }
 
 impl HistoryQuery {
@@ -369,6 +400,9 @@ impl HistoryQuery {
             limit: DEFAULT_LIMIT,
             offset: 0,
             per_session_cap: None,
+            count_matches: true,
+            listed_only: false,
+            archived: None,
         }
     }
 }
@@ -487,6 +521,15 @@ fn source(stream: &str) -> &'static str {
 
 fn id_value(id: CaudraId) -> SqlValue {
     SqlValue::Blob(id.as_bytes().to_vec())
+}
+
+/// A condition on `s` keeping local sessions, with its parameter.
+fn local_source() -> (&'static str, SqlValue) {
+    let local = StoredWorkspaceBinding::local_from_cwd("");
+    (
+        "s.workspace_source IN ('', ?)",
+        SqlValue::Text(local.trust_anchor().as_str().to_owned()),
+    )
 }
 
 /// The label a hit names its project by: the directory of a local session,

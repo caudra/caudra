@@ -1,14 +1,17 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
-    CompactionId, CompactionStatus, CompactionUpdate, Content, ContentBlock, ContentChunk, Cost,
-    Diff, ImageContent, Meta, Notice, NoticeSeverity, Plan, PlanEntry, PlanEntryPriority,
-    PlanEntryStatus, PromptResponse, SessionInfoUpdate, SessionUpdate, StopReason, TextContent,
-    ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    BlobResourceContents, CompactionId, CompactionStatus, CompactionUpdate, Content, ContentBlock,
+    ContentChunk, Cost, Diff, EmbeddedResource, EmbeddedResourceResource, ImageContent, Meta,
+    Notice, NoticeSeverity, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptResponse,
+    ResourceLink, SessionInfoUpdate, SessionUpdate, StopReason, TextContent, ToolCall,
+    ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind, Usage, UsageUpdate,
 };
+use caudra_agent::mentions;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::{
     TodoItem, TodoPriority, TodoStatus, ToolDoneEvent, ToolOutput, ToolStartEvent,
@@ -16,13 +19,15 @@ use caudra_agent::types::{
 };
 use caudra_agent::{DoneReason, History};
 use caudra_providers::{
-    CaudraId, ContentBlock as MsgBlock, ImageMediaType, ImageSource, Message, Role as MsgRole,
-    TokenUsage, add_cost,
+    CaudraId, ContentBlock as MsgBlock, DocumentSource, ImageMediaType, ImageSource, Message,
+    PDF_MEDIA_TYPE, Role as MsgRole, TokenUsage, add_cost,
 };
 use caudra_storage::media::MediaStore;
 use serde_json::{Value, json};
 use tracing::warn;
+use url::Url;
 
+use crate::structured::STRUCTURED_ONLY;
 use crate::turn::{META_USAGE, PromptIdentity};
 
 /// Where Caudra's own fields live in an ACP `_meta`.
@@ -33,6 +38,8 @@ pub(crate) const META_DELAY_MS: &str = "delayMs";
 pub(crate) const RETRY_TITLE: &str = "Retrying request, attempt";
 /// The tool a call ran, which the title and kind only describe.
 pub(crate) const META_TOOL_NAME: &str = "toolName";
+/// The PDFs a user's message carried, under [`META_NAMESPACE`].
+pub(crate) const META_DOCUMENTS: &str = "documents";
 /// What a call still open when its turn ended reports.
 pub(crate) const CANCELLED_TOOL_TEXT: &str = "Cancelled";
 /// A thinking block's id is its message's id, this, and its position.
@@ -157,6 +164,65 @@ impl MessageCursor {
 
 fn chunk(content: ContentBlock, message_id: &str) -> ContentChunk {
     ContentChunk::new(content).message_id(message_id)
+}
+
+/// A prompt stored under `message_id` as a replay of the stored conversation
+/// shows it, without its PDFs: its text, then its images, read back from
+/// `store` when they carry no bytes. Its PDFs, mentioned ones included,
+/// follow as [`documents_update`] once the agent stores them.
+pub(crate) fn prompt_echo(
+    message_id: CaudraId,
+    text: &str,
+    images: &[ImageSource],
+    store: &MediaStore,
+) -> Vec<SessionUpdate> {
+    let id = message_id.to_string();
+    let mut blocks = Vec::new();
+    push_text(&mut blocks, text);
+    blocks.extend(images.iter().map(|image| {
+        let mut source = image.clone();
+        let _ = source.store_in(store);
+        image_block(&source, Some(store))
+    }));
+    user_blocks(blocks, &id)
+}
+
+/// The PDFs a user's message carried, as one empty chunk whose `_meta` lists
+/// them without their bytes, which a client fetches from the media store.
+/// Only a structured client reads that list, so no other is sent the chunk.
+pub(crate) fn documents_update(
+    documents: &[DocumentSource],
+    message_id: &str,
+) -> Option<SessionUpdate> {
+    (!documents.is_empty()).then(|| {
+        let meta = Meta::from_iter([(
+            META_NAMESPACE.to_owned(),
+            json!({ META_DOCUMENTS: documents, STRUCTURED_ONLY: true }),
+        )]);
+        SessionUpdate::UserMessageChunk(
+            chunk(ContentBlock::Text(TextContent::new("")), message_id).meta(meta),
+        )
+    })
+}
+
+fn image_content(source: &ImageSource, data: &str) -> ContentBlock {
+    let mut content = ImageContent::new(data.to_owned(), mime_type(&source.media_type));
+    if let Some(media) = source.stored() {
+        content.meta = Some(Meta::from_iter([(
+            META_NAMESPACE.into(),
+            json!({"media": media}),
+        )]));
+    }
+    ContentBlock::Image(content)
+}
+
+/// The text of a user's prompt, as a replay shows it, under the id it is
+/// stored with.
+pub(crate) fn user_text(text: &str, message_id: &str) -> SessionUpdate {
+    SessionUpdate::UserMessageChunk(chunk(
+        ContentBlock::Text(TextContent::new(text)),
+        message_id,
+    ))
 }
 
 fn tool_meta(name: &str) -> Meta {
@@ -342,6 +408,17 @@ pub fn tool_output(id: &str, name: Option<&str>, content: &str) -> SessionUpdate
 
 /// A call the turn ended or was cancelled under before it finished, which a
 /// client would otherwise keep showing as running.
+/// A call a terminal runs, as it moves on. It never announces the call,
+/// which its stored message does, so whichever lands first leaves the card
+/// as far on as the other said.
+pub fn tool_status(id: &str, name: Option<&str>, status: ToolCallStatus) -> SessionUpdate {
+    call_update(id, name, ToolCallUpdateFields::new().status(status))
+}
+
+pub(crate) fn tool_delta(id: &str, name: &str) -> SessionUpdate {
+    call_update(id, Some(name), ToolCallUpdateFields::new())
+}
+
 pub fn tool_cancelled(id: &str, name: &str) -> SessionUpdate {
     let fields = ToolCallUpdateFields::new()
         .status(ToolCallStatus::Failed)
@@ -362,8 +439,8 @@ pub fn cancel_open_calls(open: &mut OpenCalls) -> Vec<SessionUpdate> {
 }
 
 /// A shell's streams and exit code as the structured output a client reads,
-/// any other output as the text the model read.
-fn raw_output(output: &ToolOutput) -> Option<Value> {
+/// any other output as the text the model read, its paths named from `cwd`.
+fn raw_output(output: &ToolOutput, cwd: &Path) -> Option<Value> {
     if let ToolOutput::Shell(shell) = output {
         return Some(json!({
             RAW_STDOUT: shell.stdout,
@@ -371,7 +448,7 @@ fn raw_output(output: &ToolOutput) -> Option<Value> {
             RAW_EXIT_CODE: shell.exit_code,
         }));
     }
-    let text = output.as_text();
+    let text = output.as_text_in(cwd);
     (!text.is_empty()).then_some(Value::String(text))
 }
 
@@ -397,7 +474,7 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
             vec![ToolCallContent::Diff(diff)]
         }
         _ => {
-            let text = event.output.as_text();
+            let text = event.output.as_text_in(cwd);
             if text.is_empty() {
                 vec![]
             } else {
@@ -409,7 +486,7 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
     };
 
     let mut fields = ToolCallUpdateFields::new().status(status).content(content);
-    if let Some(raw) = raw_output(&event.output) {
+    if let Some(raw) = raw_output(&event.output, cwd) {
         fields = fields.raw_output(raw);
     }
 
@@ -530,12 +607,12 @@ pub fn context_usage(used: u32, size: u32, cost_total: Option<f64>) -> SessionUp
 }
 
 /// The session's name, and when the session last changed when that is known.
-pub fn session_info(title: String, updated_at: Option<String>) -> SessionUpdate {
-    let mut update = SessionInfoUpdate::new().title(title);
-    if let Some(updated_at) = updated_at {
-        update = update.updated_at(updated_at);
+pub fn session_info(title: String, updated_at: Option<String>) -> SessionInfoUpdate {
+    let update = SessionInfoUpdate::new().title(title);
+    match updated_at {
+        Some(updated_at) => update.updated_at(updated_at),
+        None => update,
     }
-    SessionUpdate::SessionInfoUpdate(update)
 }
 
 /// Where compaction `id` stands; `error` says why a failed one failed.
@@ -578,12 +655,18 @@ pub fn retry_notice(attempt: u32, message: String, delay_ms: u64) -> SessionUpda
 /// items share, which is also the id its live chunks carried. A history whose
 /// items do not line up with its messages has none.
 fn message_ids(history: &History) -> Option<Vec<CaudraId>> {
-    let ids: Vec<_> = history
+    message_spans(history).map(|spans| spans.into_iter().map(|(id, _)| id).collect())
+}
+
+/// Each message of `history` as the id it was committed under and how many
+/// items it holds, which grows as a message gains items.
+pub fn message_spans(history: &History) -> Option<Vec<(CaudraId, usize)>> {
+    let spans: Vec<_> = history
         .active_items()
         .chunk_by(|a, b| a.group_id == b.group_id)
-        .map(|group| group[0].group_id)
+        .map(|group| (group[0].group_id, group.len()))
         .collect();
-    (ids.len() == history.len()).then_some(ids)
+    (spans.len() == history.len()).then_some(spans)
 }
 
 pub fn replay_history(
@@ -592,6 +675,18 @@ pub fn replay_history(
     cwd: &Path,
     home: Option<&Path>,
     media: Option<&MediaStore>,
+) -> Vec<SessionUpdate> {
+    replay_history_from(registry, history, cwd, home, media, 0)
+}
+
+/// What [`replay_history`] shows of the messages from index `from` on.
+pub fn replay_history_from(
+    registry: &ToolRegistry,
+    history: &History,
+    cwd: &Path,
+    home: Option<&Path>,
+    media: Option<&MediaStore>,
+    from: usize,
 ) -> Vec<SessionUpdate> {
     let ids = message_ids(history);
     let mut replay = Replay {
@@ -607,9 +702,13 @@ pub fn replay_history(
             .as_ref()
             .map_or_else(CaudraId::generate, |ids| ids[index])
             .to_string();
+        let shown = replay.updates.len();
         match msg.role {
             MsgRole::User => replay.user(msg, &id),
             MsgRole::Assistant => replay.assistant(msg, id),
+        }
+        if index < from {
+            replay.updates.truncate(shown);
         }
     }
     replay.updates
@@ -627,30 +726,115 @@ struct Replay<'a> {
     updates: Vec<SessionUpdate>,
 }
 
-impl<'a> Replay<'a> {
-    fn image_data(&self, source: &ImageSource) -> Option<Arc<str>> {
-        if let Some(data) = source.data() {
-            return Some(Arc::clone(data));
-        }
-        let (store, stored) = (self.media?, source.stored()?);
+/// `source` as the protocol carries it, inline, read back from `media` when
+/// it is stored; a note says so when it cannot be.
+fn image_block(source: &ImageSource, media: Option<&MediaStore>) -> ContentBlock {
+    let data = source.data().map(Arc::clone).or_else(|| {
+        let (store, stored) = (media?, source.stored()?);
         store
             .base64(&stored.sha256)
-            .inspect_err(
-                |error| warn!(sha256 = %stored.sha256, %error, "replayed image unreadable"),
-            )
+            .inspect_err(|error| warn!(sha256 = %stored.sha256, %error, "stored image unreadable"))
             .ok()
             .flatten()
+    });
+    match data {
+        Some(data) => image_content(source, &data),
+        None => ContentBlock::Text(TextContent::new(source.unavailable_note())),
     }
+}
 
+/// `document` as the resource block it was attached as, read back from
+/// `media`; a note says so when it cannot be.
+fn document_block(document: &DocumentSource, media: &MediaStore) -> ContentBlock {
+    let data = document.data.clone().or_else(|| {
+        let stored = document.stored.as_ref()?;
+        media
+            .base64(&stored.sha256)
+            .inspect_err(|error| warn!(sha256 = %stored.sha256, %error, "stored PDF unreadable"))
+            .ok()
+            .flatten()
+    });
+    match data {
+        Some(data) => ContentBlock::Resource(EmbeddedResource::new(
+            EmbeddedResourceResource::BlobResourceContents(
+                BlobResourceContents::new(data.as_ref(), document.url.as_str())
+                    .mime_type(PDF_MEDIA_TYPE.to_owned()),
+            ),
+        )),
+        None => ContentBlock::Text(TextContent::new(document.unavailable_note())),
+    }
+}
+
+/// A prompt handed back for its client to edit: its text, then its images,
+/// then its PDFs. With a `root`, each line that is only an `@` mention of a
+/// whole file in it comes back as a resource link, the block that line was
+/// written from.
+pub(crate) fn prompt_blocks(
+    text: &str,
+    images: &[ImageSource],
+    documents: &[DocumentSource],
+    media: &MediaStore,
+    root: Option<&Path>,
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    let mut rest = 0;
+    for (span, link) in root.map_or_else(Vec::new, |root| linked_files(text, root)) {
+        let before = &text[rest..span.start];
+        push_text(&mut blocks, before.strip_suffix('\n').unwrap_or(before));
+        blocks.push(ContentBlock::ResourceLink(link));
+        rest = (span.end + 1).min(text.len());
+    }
+    push_text(&mut blocks, &text[rest..]);
+    blocks.extend(images.iter().map(|image| image_block(image, Some(media))));
+    blocks.extend(
+        documents
+            .iter()
+            .map(|document| document_block(document, media)),
+    );
+    blocks
+}
+
+/// Each line of `text` that is only an `@` mention of a whole file in
+/// `root`: where it stands, and the link it reads as.
+fn linked_files(text: &str, root: &Path) -> Vec<(Range<usize>, ResourceLink)> {
+    let alone = |span: &Range<usize>| {
+        (span.start == 0 || text[..span.start].ends_with('\n'))
+            && (span.end == text.len() || text[span.end..].starts_with('\n'))
+    };
+    mentions::scan(text, |path| root.join(path).is_file())
+        .into_iter()
+        .filter(|(span, mention)| mention.lines.is_none() && alone(span))
+        .filter_map(|(span, mention)| {
+            let uri = Url::from_file_path(root.join(mention.local_path()?)).ok()?;
+            Some((
+                span,
+                ResourceLink::new(mention.display_path(), uri.to_string()),
+            ))
+        })
+        .collect()
+}
+
+fn push_text(blocks: &mut Vec<ContentBlock>, text: &str) {
+    if !text.is_empty() {
+        blocks.push(ContentBlock::Text(TextContent::new(text)));
+    }
+}
+
+/// `blocks` as the user's message `message_id` names.
+pub(crate) fn user_blocks(blocks: Vec<ContentBlock>, message_id: &str) -> Vec<SessionUpdate> {
+    blocks
+        .into_iter()
+        .map(|block| SessionUpdate::UserMessageChunk(chunk(block, message_id)))
+        .collect()
+}
+
+impl<'a> Replay<'a> {
     fn user(&mut self, msg: &'a Message, id: &str) {
         if msg.is_observation() {
             return;
         }
         if let Some(text) = msg.user_text() {
-            self.updates.push(SessionUpdate::UserMessageChunk(chunk(
-                ContentBlock::Text(TextContent::new(text)),
-                id,
-            )));
+            self.updates.push(user_text(text, id));
         }
         for block in &msg.content {
             match block {
@@ -665,19 +849,14 @@ impl<'a> Replay<'a> {
                         .push(replay_tool_result(tool_use_id, name, content, *is_error));
                 }
                 MsgBlock::Image { source } => {
-                    let block = match self.image_data(source) {
-                        Some(data) => ContentBlock::Image(ImageContent::new(
-                            data.to_string(),
-                            mime_type(&source.media_type),
-                        )),
-                        None => ContentBlock::Text(TextContent::new(source.unavailable_note())),
-                    };
+                    let block = image_block(source, self.media);
                     self.updates
                         .push(SessionUpdate::UserMessageChunk(chunk(block, id)));
                 }
                 _ => {}
             }
         }
+        self.updates.extend(documents_update(&msg.documents, id));
     }
 
     fn assistant(&mut self, msg: &'a Message, id: String) {
@@ -760,11 +939,14 @@ mod tests {
     use caudra_agent::types::{ShellOutput, TodoItem};
     use caudra_config::FeatureFlags;
     use caudra_providers::{ImageSource, expand_message_in};
+    use caudra_storage::StateDir;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::test_support::{FIXTURE_MESSAGE_ID, PDF_DATA, PDF_QUESTION, PDF_URI, web_fixture};
 
     const CWD: &str = "/home/user/project";
     const HOME: &str = "/home/user";
@@ -915,6 +1097,37 @@ mod tests {
         assert_eq!(json[0]["content"]["type"], "image");
         assert_eq!(json[0]["content"]["mimeType"], "image/png");
         assert_eq!(json[0]["content"]["data"], "b64data");
+    }
+
+    /// The web shows a prompt's PDF from `_meta.caudra.documents`. Its echo
+    /// and the chunk sent once the agent stores the PDF match a reload's
+    /// replay, with the bytes left in the store.
+    #[test]
+    fn a_prompts_pdf_echoes_and_replays_as_the_web_reads_it() {
+        let temp = TempDir::new().unwrap();
+        let store = MediaStore::new(&StateDir::from_path(temp.path().into()));
+        let message_id: CaudraId = FIXTURE_MESSAGE_ID.parse().unwrap();
+        let mut document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
+        document.store_in(&store).unwrap();
+        let message = Message {
+            documents: vec![document],
+            ..Message::user(PDF_QUESTION.into())
+        };
+        let mut live = prompt_echo(message_id, PDF_QUESTION, &[], &store);
+        live.extend(documents_update(&message.documents, FIXTURE_MESSAGE_ID));
+        let live = json!(live);
+
+        let history = History::restored(expand_message_in(&message, None, message_id)).unwrap();
+        let replay = replay_history(
+            &ToolRegistry::default(),
+            &history,
+            Path::new(CWD),
+            None,
+            Some(&store),
+        );
+        assert_eq!(json!(replay), live);
+        assert!(!live.to_string().contains(PDF_DATA));
+        web_fixture("prompt-echo", &live);
     }
 
     #[test_case("read", ToolKind::Read ; "read")]
@@ -1426,6 +1639,26 @@ mod tests {
         );
         let json = serde_json::to_value(tool_done(&event, Path::new(CWD), None)).unwrap();
         assert_eq!(json["rawOutput"], SHELL_STDOUT);
+    }
+
+    const WRITTEN_PATH: &str = "/home/user/project/src/new.rs";
+    const WRITTEN_TEXT: &str = "wrote 1 line to src/new.rs";
+
+    #[test]
+    fn a_write_names_its_file_from_the_session_directory() {
+        let event = done_event(
+            "file_write",
+            ToolOutput::WriteCode {
+                path: WRITTEN_PATH.into(),
+                byte_count: 3,
+                lines: vec!["new".into()],
+            },
+            false,
+            Some(WRITTEN_PATH),
+        );
+        let json = serde_json::to_value(tool_done(&event, Path::new(CWD), None)).unwrap();
+        assert_eq!(json["rawOutput"], WRITTEN_TEXT);
+        assert_eq!(json["content"][0]["content"]["text"], fenced(WRITTEN_TEXT));
     }
 
     #[test]

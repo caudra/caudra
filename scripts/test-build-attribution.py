@@ -113,22 +113,20 @@ class AttributionTests(unittest.TestCase):
             "source": "registry+https://github.com/rust-lang/crates.io-index",
         }
 
-    def test_metadata_and_tree_are_locked_target_filtered_and_worker_has_no_defaults(
-        self,
-    ):
+    def test_metadata_and_tree_are_locked_and_target_filtered(self):
         manifest = self.root / "Cargo.toml"
         manifest.write_text("")
         metadata = {
             "packages": [
                 {
-                    "id": "worker",
-                    "name": "monty-runtime",
+                    "id": "guest",
+                    "name": "workcell-js-guest",
                     "version": "1.0.0",
                     "manifest_path": str(manifest),
                     "source": None,
                 }
             ],
-            "resolve": {"nodes": [{"id": "worker", "deps": []}]},
+            "resolve": {"nodes": [{"id": "guest", "deps": []}]},
             "workspace_root": str(self.root),
         }
         inherited = {
@@ -143,13 +141,13 @@ class AttributionTests(unittest.TestCase):
                 "check_output",
                 side_effect=[
                     json.dumps(metadata),
-                    "0monty-runtime v1.0.0 (" + str(self.root) + ")\n",
-                    "monty-runtime v1.0.0 (" + str(self.root) + ")\n",
+                    "0workcell-js-guest v1.0.0 (" + str(self.root) + ")\n",
+                    "workcell-js-guest v1.0.0 (" + str(self.root) + ")\n",
                 ],
             ) as run,
         ):
             attribution.load_graph(
-                manifest, "monty-runtime", "aarch64-apple-darwin", True
+                manifest, "workcell-js-guest", "aarch64-apple-darwin"
             )
             for key, value in inherited.items():
                 self.assertEqual(os.environ[key], value)
@@ -157,7 +155,7 @@ class AttributionTests(unittest.TestCase):
         for command in commands:
             self.assertIn("--locked", command)
             self.assertIn("--offline", command)
-            self.assertIn("--no-default-features", command)
+            self.assertNotIn("--no-default-features", command)
             self.assertIn("aarch64-apple-darwin", command)
         self.assertIn("--filter-platform", commands[0])
         self.assertIn("normal,build", commands[1])
@@ -546,7 +544,7 @@ class AttributionTests(unittest.TestCase):
         manifest = attribution.write_bundle(
             output,
             self.root,
-            [("artifact", graph), ("worker", old_graph)],
+            [("artifact", graph), ("guest", old_graph)],
             "fixture-target",
             policy,
         )
@@ -602,6 +600,155 @@ class AttributionTests(unittest.TestCase):
         package = self.package()
         with self.assertRaisesRegex(attribution.AttributionError, "license"):
             attribution.package_licenses(package, self.root, {})
+
+    def npm_package(self, directory, name, version, license=MIT, **fields):
+        directory.mkdir(parents=True)
+        (directory / "package.json").write_text(
+            json.dumps({"name": name, "version": version, "license": "MIT", **fields})
+        )
+        if license is not None:
+            (directory / "LICENSE").write_text(license)
+
+    def web_fixture(self):
+        web = self.root / "web"
+        modules = web / "node_modules"
+        self.npm_package(web, "app", "1.0.0", license=None, dependencies={"lib": "^1"})
+        self.npm_package(
+            modules / "lib",
+            "lib",
+            "1.0.0",
+            dependencies={"helper": "^2"},
+            optionalDependencies={"absent": "^1"},
+            peerDependencies={"peer": "^1"},
+        )
+        self.npm_package(modules / "lib/node_modules/helper", "helper", "2.0.0")
+        self.npm_package(modules / "helper", "helper", "1.0.0")
+        self.npm_package(modules / "peer", "peer", "1.0.0")
+        self.npm_package(
+            modules / "bundler", "bundler", "3.0.0", dependencies={"compiler": "^1"}
+        )
+        self.npm_package(modules / "compiler", "compiler", "1.0.0")
+        (web / "bun.lock").write_text(
+            " ".join(
+                f'"{p}"'
+                for p in (
+                    "lib@1.0.0",
+                    "helper@2.0.0",
+                    "helper@1.0.0",
+                    "peer@1.0.0",
+                    "bundler@3.0.0",
+                    "compiler@1.0.0",
+                )
+            )
+        )
+        return {"web_ui": {"root": "web", "bundled_tools": {"bundler": "fixture"}}}
+
+    def test_web_graph_is_the_dependency_closure_and_bundled_tools_alone(self):
+        policy = self.web_fixture()
+        web = attribution.load_web_graph(self.root, policy)
+        self.assertEqual(
+            [(p["name"], p["version"]) for p in web["packages"]],
+            [("bundler", "3.0.0"), ("helper", "2.0.0"), ("lib", "1.0.0")],
+        )
+        output = self.root / "bundle"
+        manifest = {"files": [], "graphs": [], "packages": []}
+        self.assertEqual(
+            attribution.include_web_ui(output, self.root, web, manifest, policy), []
+        )
+        self.assertEqual(manifest["graphs"][0]["name"], "web-ui")
+        self.assertEqual(
+            {p["selected_license"][0] for p in manifest["packages"]}, {"MIT"}
+        )
+
+    def test_web_graph_refuses_unlocked_and_unlicensed_packages(self):
+        policy = self.web_fixture()
+        (self.root / "web/node_modules/bundler/LICENSE").unlink()
+        web = attribution.load_web_graph(self.root, policy)
+        errors = attribution.include_web_ui(
+            self.root / "bundle",
+            self.root,
+            web,
+            {"files": [], "graphs": [], "packages": []},
+            policy,
+        )
+        self.assertEqual(errors, ["web-ui: bundler@3.0.0: Missing license texts"])
+        (self.root / "web/bun.lock").write_text('"lib@1.0.0"')
+        with self.assertRaisesRegex(attribution.AttributionError, "bun.lock"):
+            attribution.load_web_graph(self.root, policy)
+
+    def web_errors(self, policy):
+        web = attribution.load_web_graph(self.root, policy)
+        manifest = {"files": [], "graphs": [], "packages": []}
+        errors = attribution.include_web_ui(
+            self.root / "bundle", self.root, web, manifest, policy
+        )
+        return errors, {p["name"]: p for p in manifest["packages"]}
+
+    def test_web_supplement_expression_replaces_the_declared_license(self):
+        policy = self.web_fixture()
+        (
+            self.root / "web/node_modules/lib/node_modules/helper/package.json"
+        ).write_text(
+            json.dumps({"name": "helper", "version": "2.0.0", "license": "mit"})
+        )
+        errors, _ = self.web_errors(policy)
+        self.assertEqual(errors, ["web-ui: helper@2.0.0: Unreviewed SPDX license: mit"])
+        policy["packages"] = {"helper@2.0.0": {"expression": "MIT"}}
+        errors, packages = self.web_errors(policy)
+        self.assertEqual(errors, [])
+        self.assertEqual(packages["helper"]["declared_license"], "mit")
+        self.assertEqual(packages["helper"]["reviewed_expression"], "MIT")
+
+    def test_web_license_review_accepts_only_the_pinned_text(self):
+        policy = self.web_fixture()
+        lib = self.root / "web/node_modules/lib"
+        text = b"Eclipse Public License - v 2.0\n"
+        (lib / "LICENSE").write_bytes(text)
+        manifest = json.loads((lib / "package.json").read_text())
+        (lib / "package.json").write_text(
+            json.dumps({**manifest, "license": "EPL-2.0"})
+        )
+        errors, _ = self.web_errors(policy)
+        self.assertEqual(
+            errors, ["web-ui: lib@1.0.0: Unreviewed SPDX license: EPL-2.0"]
+        )
+        review = {
+            "license": "EPL-2.0",
+            "path": "LICENSE",
+            "sha256": attribution.digest(text),
+        }
+        policy["web_ui"]["license_reviews"] = {"lib@1.0.0": review}
+        errors, packages = self.web_errors(policy)
+        self.assertEqual(errors, [])
+        self.assertEqual(packages["lib"]["selected_license"], ["EPL-2.0"])
+        (lib / "LICENSE").write_bytes(text + b"changed\n")
+        errors, _ = self.web_errors(policy)
+        self.assertEqual(
+            errors, ["web-ui: lib@1.0.0: Reviewed license text changed: LICENSE"]
+        )
+
+    def test_web_graph_skips_node_only_packages_reached_as_optional(self):
+        policy = self.web_fixture()
+        modules = self.root / "web/node_modules"
+        self.npm_package(modules / "absent", "absent", "1.0.0", license=None)
+        (self.root / "web/bun.lock").write_text(
+            (self.root / "web/bun.lock").read_text() + ' "absent@1.0.0"'
+        )
+
+        def names():
+            graph = attribution.load_web_graph(self.root, policy)
+            return [p["name"] for p in graph["packages"]]
+
+        self.assertIn("absent", names())
+        policy["web_ui"]["node_only"] = {"absent": "fixture"}
+        self.assertNotIn("absent", names())
+        manifest = json.loads((modules / "helper/package.json").read_text())
+        (modules / "lib/node_modules/helper/package.json").write_text(
+            json.dumps(
+                {**manifest, "version": "2.0.0", "dependencies": {"absent": "^1"}}
+            )
+        )
+        self.assertIn("absent", names())
 
     def test_symlink_and_parent_escape_refused(self):
         outside = self.root / "secret"
@@ -887,15 +1034,15 @@ class AttributionTests(unittest.TestCase):
                 rejected, self.root, [("artifact", graph)], "fixture-target", policy
             )
 
-    def test_complete_bundle_deterministic_worker_mpl_and_manifest_hashes(self):
+    def test_complete_bundle_deterministic_guest_mpl_and_manifest_hashes(self):
         (self.root / "LICENSE").write_text(MIT)
         (self.root / "NOTICE.md").write_text("Root attribution")
         (self.root / "THIRD_PARTY_LICENSES").mkdir()
         (self.root / "THIRD_PARTY_LICENSES" / "Inherited.txt").write_text(MIT)
         (self.root / "Cargo.lock").write_text("version = 4\n")
         app = self.package("app")
-        worker = self.package("worker", "MPL-2.0")
-        for package, license_text in ((app, MIT), (worker, MPL)):
+        guest = self.package("guest", "MPL-2.0")
+        for package, license_text in ((app, MIT), (guest, MPL)):
             Path(package["manifest_path"]).with_name("LICENSE").write_text(license_text)
         graphs = [
             (
@@ -906,7 +1053,7 @@ class AttributionTests(unittest.TestCase):
                     "selected": [package],
                 },
             )
-            for label, package in (("artifact", app), ("worker", worker))
+            for label, package in (("artifact", app), ("guest", guest))
         ]
         bundles = [self.root / name for name in ("one", "two")]
         for output in bundles:
@@ -927,7 +1074,7 @@ class AttributionTests(unittest.TestCase):
         manifest = json.loads((bundles[0] / "manifest.json").read_text())
         self.assertNotIn(str(self.root), json.dumps(manifest))
         self.assertEqual(
-            [g["default_features"] for g in manifest["graphs"]], [True, False]
+            [g["default_features"] for g in manifest["graphs"]], [True, True]
         )
         self.assertEqual(len(list((bundles[0] / "sources").iterdir())), 1)
         for entry in manifest["files"]:
@@ -1016,8 +1163,8 @@ class AttributionTests(unittest.TestCase):
         (supplements / "Inherited.txt").write_bytes(MIT.encode())
         (self.root / "Cargo.lock").write_text("version = 4\n")
         app = self.package("app")
-        worker = self.package("worker", "MPL-2.0")
-        for package, text in ((app, MIT), (worker, MPL)):
+        guest = self.package("guest", "MPL-2.0")
+        for package, text in ((app, MIT), (guest, MPL)):
             root = Path(package["manifest_path"]).parent
             (root / "LICENSE").write_bytes(text.encode())
             (root / "source.rs").write_bytes(SOURCE_BYTES)
@@ -1034,7 +1181,7 @@ class AttributionTests(unittest.TestCase):
                     "selected": [package],
                 },
             )
-            for label, package in (("artifact", app), ("worker", worker))
+            for label, package in (("artifact", app), ("guest", guest))
         ]
         evidence = self.root / "evidence"
         evidence.mkdir()
@@ -1073,7 +1220,7 @@ class AttributionTests(unittest.TestCase):
                 (g["name"], g["package"], g["version"], g["default_features"])
                 for g in manifest["graphs"]
             ],
-            [("artifact", "app", "1.0.0", True), ("worker", "worker", "1.0.0", False)],
+            [("artifact", "app", "1.0.0", True), ("guest", "guest", "1.0.0", True)],
         )
         self.assertEqual(
             [entry["path"] for entry in manifest["files"]],
@@ -1141,7 +1288,7 @@ class AttributionTests(unittest.TestCase):
             self.assertIn(("id: " + package["id"]).encode(), notices)
         self.assertIn(b"Native source path: native/source.c", notices)
         self.assertIn(b"graphs: artifact", notices)
-        self.assertIn(b"graphs: worker", notices)
+        self.assertIn(b"graphs: guest", notices)
         self.assertNotIn(b"int value = 42;", notices)
 
     def test_compact_rejects_bad_inventory_paths_hashes_and_unlisted_files(self):
@@ -1241,10 +1388,6 @@ class AttributionTests(unittest.TestCase):
                     "caudra",
                     "--target",
                     "fixture-target",
-                    "--worker-manifest-path",
-                    str(self.root / "worker/Cargo.toml"),
-                    "--worker-package",
-                    "monty-runtime",
                     "--output-dir",
                     str(output),
                 ]
@@ -1300,10 +1443,6 @@ class AttributionTests(unittest.TestCase):
                     "caudra",
                     "--target",
                     "fixture-target",
-                    "--worker-manifest-path",
-                    str(self.root / "worker/Cargo.toml"),
-                    "--worker-package",
-                    "monty-runtime",
                     "--output-dir",
                     str(output),
                 ],
@@ -1481,6 +1620,61 @@ class AttributionTests(unittest.TestCase):
                 ):
                     attribution.package_licenses(package, repository, policy)
 
+    def test_locked_yamux_supplement_supplies_both_offered_texts(self):
+        repository = Path(__file__).resolve().parent.parent
+        locked = tomllib.loads((repository / "Cargo.lock").read_text())
+        dependency = next(p for p in locked["package"] if p["name"] == "yamux")
+        policy = attribution.load_policy(repository)
+        key = dependency["name"] + "@" + dependency["version"]
+        supplement = policy["packages"][key]
+        expression = "Apache-2.0 OR MIT"
+        package = self.package("yamux", expression)
+        package.update(
+            version=dependency["version"],
+            source=dependency["source"],
+            checksum=dependency["checksum"],
+        )
+        vcs_path = Path(package["manifest_path"]).parent / ".cargo_vcs_info.json"
+        vcs_path.write_text(json.dumps(supplement["provenance"]["cargo_vcs_info"]))
+        with self.assertRaisesRegex(
+            attribution.AttributionError, "Missing license texts"
+        ):
+            attribution.package_licenses(package, repository, {})
+        found, actual_expression, chosen = attribution.package_licenses(
+            package, repository, policy
+        )
+        self.assertEqual(actual_expression, expression)
+        self.assertEqual(chosen, ["Apache-2.0"])
+        self.assertEqual([name for _, name in found], supplement["required_files"])
+        for (path, _), offered in zip(found, ("Apache-2.0", "MIT"), strict=True):
+            with self.subTest(offered=offered):
+                self.assertEqual(
+                    attribution.choose_license(expression, path.read_text()), [offered]
+                )
+        for field, value, error in (
+            ("version", "unreviewed", "Missing license texts"),
+            ("checksum", "changed", "package checksum mismatch"),
+            ("license", "MIT", "declared-license mismatch"),
+        ):
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(attribution.AttributionError, error),
+            ):
+                attribution.package_licenses(
+                    {**package, field: value}, repository, policy
+                )
+        for field, value in (
+            ("git", {"sha1": "changed"}),
+            ("path_in_vcs", "test-harness"),
+        ):
+            with self.subTest(vcs_field=field):
+                vcs = {**supplement["provenance"]["cargo_vcs_info"], field: value}
+                vcs_path.write_text(json.dumps(vcs))
+                with self.assertRaisesRegex(
+                    attribution.AttributionError, "revision mismatch"
+                ):
+                    attribution.package_licenses(package, repository, policy)
+
     def test_supplement_rejects_changed_line_endings(self):
         package = self.package()
         license_path = self.root / "supplement.txt"
@@ -1539,10 +1733,10 @@ class AttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(attribution.AttributionError, "symlink"):
             attribution.package_licenses(package, self.root, policy)
 
-    def test_external_worker_workspace_inherits_actual_license_not_repository_license(
+    def test_external_workspace_inherits_actual_license_not_repository_license(
         self,
     ):
-        package = self.package("worker")
+        package = self.package("guest")
         package["source"] = None
         package["workspace_root"] = str(self.root)
         (self.root / "LICENSE").write_text(MIT)
@@ -1620,62 +1814,6 @@ class AttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(attribution.AttributionError, "git source"):
             attribution.package_licenses(package, self.root, {})
 
-    def test_pinned_workspace_without_git_retains_typeshed_supplement(self):
-        package = self.package("monty-typeshed")
-        package["source"] = None
-        package["workspace_root"] = str(self.root)
-        root = Path(package["manifest_path"]).parent
-        (root / "source_commit.txt").write_text("typeshed revision")
-        (self.root / "LICENSE").write_text(MIT)
-        repository = self.root / "repository"
-        repository.mkdir()
-        (repository / "typeshed-license").write_text(MIT)
-        pinned = {
-            "revision": "a" * 40,
-            "tree_sha256": attribution.workspace_digest(self.root),
-        }
-        policy = {
-            "workspace_sources": [pinned],
-            "packages": {
-                "monty-typeshed@1.0.0": {
-                    "provenance": {
-                        "source": "registry+https://example.invalid",
-                        "declared_license": "MIT",
-                        "cargo_vcs_info": {
-                            "git": {"sha1": "a" * 40},
-                            "path_in_vcs": "monty-typeshed",
-                        },
-                    },
-                    "files": [
-                        {
-                            "path": "typeshed-license",
-                            "sha256": attribution.digest(MIT.encode()),
-                        }
-                    ],
-                    "embedded_components": [
-                        {
-                            "name": "typeshed",
-                            "revision_evidence": {
-                                "package_path": "source_commit.txt",
-                                "sha256": attribution.digest(b"typeshed revision"),
-                            },
-                        }
-                    ],
-                    "required_files": ["supplements/typeshed-license"],
-                }
-            },
-        }
-        package["verified_workspace"] = attribution.verify_workspace(self.root, policy)
-        notices, _, _ = attribution.package_licenses(package, repository, policy)
-        self.assertIn(
-            (repository / "typeshed-license", "supplements/typeshed-license"), notices
-        )
-        (root / "source_commit.txt").write_text("changed")
-        with self.assertRaisesRegex(attribution.AttributionError, "revision"):
-            attribution.package_licenses(package, repository, policy)
-        with self.assertRaisesRegex(attribution.AttributionError, "workspace"):
-            attribution.verify_workspace(self.root, policy)
-
     def test_failed_cli_removes_partial_bundle_and_preserves_existing_output(self):
         output = self.root / "output"
         arguments = [
@@ -1686,10 +1824,6 @@ class AttributionTests(unittest.TestCase):
             "caudra",
             "--target",
             "fixture-target",
-            "--worker-manifest-path",
-            str(self.root / "worker/Cargo.toml"),
-            "--worker-package",
-            "monty-runtime",
             "--output-dir",
             str(output),
         ]
@@ -1720,34 +1854,34 @@ class AttributionTests(unittest.TestCase):
     @unittest.skipUnless(
         shutil.which("cargo"), "Cargo needed for graph integration fixture"
     )
-    def test_worker_cargo_discovers_its_own_config_outside_current_directory(self):
-        for name in ("worker", "config-only-dependency"):
+    def test_guest_cargo_discovers_its_own_config_outside_current_directory(self):
+        for name in ("guest", "config-only-dependency"):
             directory = self.root / name
             (directory / "src").mkdir(parents=True)
             (directory / "src/lib.rs").write_text("")
             (directory / "Cargo.toml").write_text(
                 f'[package]\nname = "{name}"\nversion = "1.0.0"\n'
             )
-        worker = self.root / "worker"
-        with (worker / "Cargo.toml").open("a") as manifest:
+        guest = self.root / "guest"
+        with (guest / "Cargo.toml").open("a") as manifest:
             manifest.write('[dependencies]\nconfig-only-dependency = "=1.0.0"\n')
-        (worker / ".cargo").mkdir()
-        (worker / ".cargo/config.toml").write_text(
+        (guest / ".cargo").mkdir()
+        (guest / ".cargo/config.toml").write_text(
             "[patch.crates-io]\nconfig-only-dependency = { path = "
             + json.dumps(str(self.root / "config-only-dependency"))
             + " }\n"
         )
         subprocess.run(
             ["cargo", "generate-lockfile", "--offline"],
-            cwd=worker,
+            cwd=guest,
             check=True,
             capture_output=True,
         )
         graph = attribution.load_graph(
-            worker / "Cargo.toml", "worker", "x86_64-unknown-linux-gnu", True
+            guest / "Cargo.toml", "guest", "x86_64-unknown-linux-gnu"
         )
         self.assertEqual(
-            {p["name"] for p in graph["selected"]}, {"worker", "config-only-dependency"}
+            {p["name"] for p in graph["selected"]}, {"guest", "config-only-dependency"}
         )
 
     @unittest.skipUnless(
@@ -1889,14 +2023,14 @@ class RustRuntimeTests(unittest.TestCase):
         def compiler(command, *, text, cwd, env, encoding, errors):
             self.assertTrue(text)
             self.assertEqual(env["RUSTUP_TOOLCHAIN"], RUNTIME_VERSION)
-            self.assertIn(cwd, [self.manifest.parent, self.root / "worker"])
+            self.assertIn(cwd, [self.manifest.parent, self.root / "guest"])
             return self.version if command == ["rustc", "-vV"] else str(self.sysroot)
 
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(attribution.subprocess, "check_output", side_effect=compiler),
         ):
-            for manifest in (self.manifest, self.root / "worker/Cargo.toml"):
+            for manifest in (self.manifest, self.root / "guest/Cargo.toml"):
                 runtime = attribution.discover_rust_runtime(
                     manifest, self.root, self.policy
                 )
@@ -2104,7 +2238,7 @@ class RustRuntimeTests(unittest.TestCase):
         self.assertNotIn("COPYRIGHT.html", data["files"])
         graphs = [
             (label, {"manifest_path": str(self.manifest)})
-            for label in ("artifact", "worker")
+            for label in ("artifact", "guest")
         ]
         snapshots = []
         for name in ("one", "two"):
@@ -2115,7 +2249,7 @@ class RustRuntimeTests(unittest.TestCase):
                     output, self.root, graphs, self.policy
                 )
             self.assertEqual(len(records), 1)
-            self.assertEqual(records[0]["graphs"], ["artifact", "worker"])
+            self.assertEqual(records[0]["graphs"], ["artifact", "guest"])
             self.assertEqual(records[0]["commit_hash"], RUNTIME_COMMIT)
             self.assertNotIn(str(self.root), json.dumps(records))
             for file in emitted:

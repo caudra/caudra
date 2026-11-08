@@ -80,7 +80,7 @@ mod tests {
     use super::*;
 
     const SOURCE: &[u8] = b"let meta = #{ name: \"review\" };";
-    const SOURCE_PATH: &str = ".caudra/workflows/review.rhai";
+    const SOURCE_PATH: &str = ".caudra/workflows/review.ts";
     const LANGUAGE_VERSION: u32 = 1;
     const ABI_VERSION: u32 = 1;
     const SOURCE_DIGEST: &str = "725998d0ba03af3a48a685d6d9e3e06a6ba4cf4170d7aea466c6b1565594bae2";

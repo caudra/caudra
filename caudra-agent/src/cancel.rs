@@ -202,6 +202,14 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
         self.changed.notify(usize::MAX);
     }
 
+    /// Drops the pending cancels `stale` picks that nothing registered under.
+    pub fn forget_pending(&self, stale: impl Fn(&K) -> bool) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, entry| !(entry.registrations.is_empty() && stale(id)));
+    }
+
     pub fn remove(&self, id: &K) {
         self.entries
             .lock()
@@ -216,6 +224,15 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(id)
+    }
+
+    /// Whether a cancel waits under {id} for a registration that has not come yet.
+    pub fn precancelled(&self, id: &K) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_some_and(|entry| entry.cancelled && entry.registrations.is_empty())
     }
 
     pub fn cancel_all(&self) {

@@ -96,7 +96,6 @@ The rules:
 | [`caudra.fs`](#caudra-fs) | File-system utilities, modelled after `vim.fs` and `vim.uv`. |
 | [`caudra.image`](#caudra-image) | Small building blocks for working with images: probe metadata, decode |
 | [`caudra.image.Image`](#caudra-image-Image) | A decoded image you can inspect, resize, and re-encode. |
-| [`caudra.interpreter`](#caudra-interpreter) | Run Python code in a memory-safe, time-limited sandbox. |
 | [`caudra.json`](#caudra-json) | JSON encoding, decoding, and schema validation. |
 | [`caudra.json.SchemaValidator`](#caudra-json-SchemaValidator) | A compiled JSON Schema validator. |
 | [`caudra.keymap`](#caudra-keymap) | Key mappings, modeled after `vim.keymap`. |
@@ -260,7 +259,7 @@ for later retrieval. Truncate in the producer only when loss is intentional.
     - `output_limits` (`table`) Host-enforced limits for this result.
       `max_lines` and `max_bytes` are required positive
       integers. Overrides the agent defaults.
-  - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
+  - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "research_sub", "general_sub", "all". Default: all audiences.
   - `effect` (`string`) Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
@@ -1033,7 +1032,7 @@ and tool set.
   - `task_id` (`string?`) completed task to continue with its existing history.
   - `audience` (`string?`) tool audience for capability gating. Default: `"general_sub"`.
   - `mcp` (`boolean?`) give the session access to your MCP servers. The
-    model calls them from Python through the `code` tool, so keep `code` in
+    model calls them from JavaScript through the `code` tool, so keep `code` in
     `tools`. Default: `true`.
   - `thinking` (`string|integer?`) thinking mode: `"off"`, `"adaptive"`, an
     effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
@@ -1571,7 +1570,8 @@ Requires the `run` [plugin permission](#plugin-permissions).
 
 - `{cmd}` (`string`) Shell command to run.
 - `{opts?}` (`table?`) Optional settings:
-  - `cwd` (`string?`) working directory (tilde is expanded).
+  - `cwd` (`string?`) working directory (tilde is expanded). It defaults to
+    the directory `caudra.uv.cwd` returns, and a relative `cwd` starts there.
   - `env` (`table?`) extra environment variables, `{ VAR = "value" }`.
   - `on_stdout` (`function?`) called with `(job_id, line)` for each stdout line.
   - `on_stderr` (`function?`) called with `(job_id, line)` for each stderr line.
@@ -1742,7 +1742,10 @@ caudra.fn.winrestview({ topline = 1 })
 File-system utilities, modelled after `vim.fs` and `vim.uv`.
 
 Fallible operations return `(value, err)` pairs and never throw.
-Paths support `~/` expansion. Relative paths resolve from the current working directory.
+Paths support `~/` expansion. Relative paths resolve from the session's
+directory. Code that runs for no session, such as the `init.lua` run that
+`caudra serve` and `caudra acp` make at startup, resolves them from the
+process working directory.
 
 ```lua
 local text, err = caudra.fs.read("init.lua")
@@ -1934,7 +1937,8 @@ caudra.fs.normalize("src/../src/api") -- "/home/user/project/src/api"
 caudra.fs.abspath({path})
 ```
 
-Make {path} absolute by prepending the current working directory when needed.
+Make {path} absolute by prepending the working directory that
+`caudra.uv.cwd` returns, when the path is relative.
 Unlike `normalize`, this does not resolve `.` or `..` segments.
 
 **Parameters:**
@@ -2406,72 +2410,6 @@ local bytes = img:encode("png")
 ```
 
 
-## caudra.interpreter {#caudra-interpreter}
-
-Run Python code in a memory-safe, time-limited sandbox.
-
-The sandbox uses the monty interpreter. Python code can call back into
-Lua-defined tools, and stdout is streamed line by line.
-
-```lua
-local r, err = caudra.interpreter.run("print('hello')", {
-  timeout = 10,
-  max_memory_mb = 128,
-  on_output = function(line) print(line) end,
-})
-```
-
----
-
-### `caudra.interpreter.run()` {#caudra-interpreter-run}
-
-```lua
-caudra.interpreter.run({code}, {opts})
-```
-
-Run Python code in a sandboxed interpreter with memory and time limits.
-Stdout lines are streamed to your {on_output} callback as they are produced.
-If the Python code calls tools, those calls are dispatched to the Lua
-functions you provide in {opts}.tools.
-
-The result table has optional fields: `stdout` (string, trimmed combined
-output) and `output` (string, the final expression value). On error, the
-table is empty and the second return value is the error message.
-
-Requires the `run` [plugin permission](#plugin-permissions).
-
-**Parameters:**
-
-- `{code}` (`string`) Python source code to execute.
-- `{opts}` (`table`) Required fields:
-  - `timeout` (`integer`) execution time limit in seconds.
-  - `max_memory_mb` (`integer`) memory limit in megabytes.
-  - `on_output` (`function`) called with each stdout line (string) as it is
-    produced. Must not yield.
-
-  Optional fields:
-
-  - `preamble` (`string?`) Python source (imports, helpers) compiled ahead of
-    {code}. Tracebacks are rebased so line 1 is {code} line 1.
-  - `tools` (`table?`) map of `name -> function` for tools the sandbox may call.
-    Each function receives the tool input table and must return `(string)` or
-    `(nil, err)`. Tool calls are batched and dispatched concurrently.
-
-**Returns:** (`table`, `string?`) Result table, plus an error string on failure.
-
-**Example:**
-
-```lua
-local result, err = caudra.interpreter.run("print(2 + 2)", {
-  timeout = 30,
-  max_memory_mb = 256,
-  on_output = function(line) print("py: " .. line) end,
-})
-if err then error(err) end
-if result.stdout then print(result.stdout) end
-```
-
-
 ## caudra.json {#caudra-json}
 
 JSON encoding, decoding, and schema validation. Encode Lua
@@ -2913,7 +2851,7 @@ directly, so it also works under ACP and SDK frontends.
 caudra.session.list()
 ```
 
-Lists sessions stored for the current project. Answered from a
+Lists sessions stored for the project in `caudra.uv.cwd()`. Answered from a
 background scan, so a slow disk never blocks the UI.
 
 **Returns:** (`table|nil`, `string|nil`) Array of `{id, title, updated_at}`, or nil and an error.
@@ -3015,7 +2953,7 @@ local _, err = caudra.session.delete(id)
 caudra.session.new({opts?})
 ```
 
-Starts a new session in the current project.
+Starts a new session in `caudra.uv.cwd()`.
 
 **Parameters:**
 
@@ -5222,11 +5160,14 @@ local home = caudra.uv.os_homedir()
 caudra.uv.cwd()
 ```
 
-Return the current working directory as an absolute path. Like `vim.uv.cwd`.
+Return the working directory as an absolute path. Like `vim.uv.cwd`.
+This is the session's directory: in a tool call, and in a command, keymap
+or session event of one tab. Code that runs for no session, such as
+`init.lua` and global UI events, sees the process's.
 
 Requires the `env` [plugin permission](#plugin-permissions).
 
-**Returns:** (`string?`) Current working directory, or nil if it cannot be determined.
+**Returns:** (`string?`) Working directory, or nil if it cannot be determined.
 
 **Example:**
 

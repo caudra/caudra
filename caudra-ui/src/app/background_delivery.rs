@@ -1,11 +1,17 @@
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_lock::{Mutex, MutexGuard};
-use caudra_agent::Nudge;
 use caudra_agent::background::BackgroundTasks;
+use caudra_agent::session::control::WorkflowControl;
+use caudra_agent::session::persist::SaveAcknowledgment;
+use caudra_agent::session::scheduler::{
+    DeliveryRetry, RunGate, RunPass, STOP_FAILED_REFUSAL, ScheduledRetry,
+};
 use caudra_agent::workflow::WorkflowHandle;
+use caudra_agent::{AgentEvent, Nudge};
 use caudra_providers::{Message, WorkflowEventOrigin};
 use caudra_storage::id::CaudraId;
 use caudra_workflow::{RunStatus, WorkflowRequest};
@@ -18,13 +24,8 @@ use super::tasks::{
 };
 use super::workflow::{WorkflowDelivery, WorkflowDeliveryResult};
 use crate::components::{DisplayMessage, DisplayRole};
-use crate::storage_writer::SaveAcknowledgment;
 
-pub(crate) const STOP_FAILED_ERR: &str =
-    "Session work did not stop cleanly; retry Stop before submitting more work";
-const DELIVERY_RETRY_INITIAL: Duration = Duration::from_secs(1);
-const DELIVERY_RETRY_MAX: Duration = Duration::from_secs(30);
-pub(crate) const DELIVERY_NOTICE_AFTER: u32 = 3;
+pub(crate) const STOP_FAILED_ERR: &str = STOP_FAILED_REFUSAL;
 pub(crate) const DELIVERY_RETRY_FLASH: &str = "Background results could not be saved, retrying";
 pub(crate) const DELIVERY_RETRY_NOTICE: &str = "Background results could not be saved; retrying. Automatic continuation resumes when a save succeeds.";
 pub(crate) const DELIVERY_RECOVERED_NOTICE: &str =
@@ -32,6 +33,7 @@ pub(crate) const DELIVERY_RECOVERED_NOTICE: &str =
 pub(crate) const DELIVERY_HALTED_NOTICE: &str = "Background tasks stopped";
 pub(crate) const DELIVERY_HALTED_RECOVERY: &str = "Restart Caudra to recover.";
 const SAVE_ACK_LOST: &str = "the session save ended without reporting its commit";
+const HALTED_CLAIM_SITE: &str = "background_claim";
 
 /// Why background results did not reach the session. A failed stop leaves
 /// work whose state is unknown, so it stays fail-closed until the user acts;
@@ -45,27 +47,6 @@ pub(crate) enum DeliveryFailure {
     Save(String),
     #[error("{0}")]
     Halted(String),
-}
-
-struct DeliveryRetry {
-    attempts: u32,
-    retry_at: Instant,
-    noticed: bool,
-}
-
-struct ScheduledRetry {
-    attempt: u32,
-    delay: Duration,
-    notice: bool,
-}
-
-fn retry_delay(attempt: u32) -> Duration {
-    let factor = 1u32
-        .checked_shl(attempt.saturating_sub(1))
-        .unwrap_or(u32::MAX);
-    DELIVERY_RETRY_INITIAL
-        .saturating_mul(factor)
-        .min(DELIVERY_RETRY_MAX)
 }
 
 #[derive(Default)]
@@ -106,6 +87,16 @@ impl DeliveryFence {
 
     pub(super) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+}
+
+impl RunGate for DeliveryFence {
+    fn enter(&self) -> Pin<Box<dyn Future<Output = RunPass<'_>> + Send + '_>> {
+        Box::pin(async { Box::new(DeliveryFence::enter(self).await) as RunPass<'_> })
+    }
+
+    fn admission_error(&self) -> Option<&'static str> {
+        DeliveryFence::admission_error(self)
     }
 }
 
@@ -154,7 +145,7 @@ pub(crate) struct BackgroundDelivery {
     queued: Option<DeliveryJob>,
     completed: Option<DeliveryKey>,
     sequence: u64,
-    retry: Option<DeliveryRetry>,
+    retry: DeliveryRetry,
     /// The background generation whose halt was already reported.
     halted_generation: Option<u64>,
     /// Whether a settled task's result save was last seen finding the
@@ -177,7 +168,7 @@ impl Default for BackgroundDelivery {
             stop_task: None,
             stop_id: None,
             rearm_after_stop: false,
-            retry: None,
+            retry: DeliveryRetry::default(),
             halted_generation: None,
             terminal_saves_busy: false,
         }
@@ -213,40 +204,22 @@ impl BackgroundDelivery {
 
     /// Whether a failed save is still backing off; nothing delivers until `now` passes it.
     pub(crate) fn retry_pending(&self, now: Instant) -> bool {
-        self.retry
-            .as_ref()
-            .is_some_and(|retry| now < retry.retry_at)
+        self.retry.pending(now)
     }
 
     #[cfg(test)]
     pub(crate) fn retry_at(&self) -> Option<Instant> {
-        self.retry.as_ref().map(|retry| retry.retry_at)
+        self.retry.retry_at()
     }
 
     fn record_failure(&mut self, now: Instant) -> ScheduledRetry {
         self.invalidate();
-        let (attempts, noticed) = self
-            .retry
-            .as_ref()
-            .map_or((0, false), |retry| (retry.attempts, retry.noticed));
-        let attempt = attempts.saturating_add(1);
-        let delay = retry_delay(attempt);
-        let notice = !noticed && attempt >= DELIVERY_NOTICE_AFTER;
-        self.retry = Some(DeliveryRetry {
-            attempts: attempt,
-            retry_at: now + delay,
-            noticed: noticed || notice,
-        });
-        ScheduledRetry {
-            attempt,
-            delay,
-            notice,
-        }
+        self.retry.fail(now)
     }
 
     pub(super) fn rearm(&mut self) -> bool {
         self.invalidate();
-        self.retry = None;
+        self.retry.clear();
         if self.stop_id.is_some() {
             self.rearm_after_stop = true;
             return false;
@@ -321,7 +294,7 @@ impl BackgroundDelivery {
         workflow: Option<WorkflowHandle>,
     ) {
         self.rearm_after_stop = false;
-        self.retry = None;
+        self.retry.clear();
         if self.stop_id.is_some() {
             return;
         }
@@ -343,7 +316,7 @@ impl BackgroundDelivery {
                         run.status,
                         RunStatus::Active | RunStatus::Paused | RunStatus::BudgetLimited
                     ) && let Err(error) = workflow
-                        .request(WorkflowRequest::Stop {
+                        .workflow_control(WorkflowRequest::Stop {
                             run_id: run.run_id.clone(),
                         })
                         .await
@@ -553,10 +526,29 @@ impl App {
         }
     }
 
+    /// A run fails with the background runtime's failure when that runtime stopped for good
+    /// before the run could take in its results, and delivery halts on it.
+    pub(crate) fn observe_halted_claim(&mut self, event: &AgentEvent) {
+        if let AgentEvent::Error { message } = event
+            && self
+                .background
+                .as_ref()
+                .and_then(BackgroundTasks::failure)
+                .as_ref()
+                == Some(message)
+        {
+            self.delivery_failed(
+                HALTED_CLAIM_SITE,
+                DeliveryFailure::Halted(message.clone()),
+                Instant::now(),
+            );
+        }
+    }
+
     /// A background runtime that stopped for good is reported once per
     /// generation and holds automatic wakes, since no retry can recover it.
     fn delivery_halted(&mut self, site: &'static str, error: String) {
-        self.background_delivery.retry = None;
+        self.background_delivery.retry.clear();
         self.suppress_background_wakes(WAKES_SUPPRESSED_RUNTIME_FAILED);
         let generation = self.background.as_ref().map(BackgroundTasks::generation);
         if self.background_delivery.halted_generation == generation {
@@ -598,7 +590,7 @@ impl App {
     }
 
     pub(super) fn delivery_recovered(&mut self) {
-        let Some(retry) = self.background_delivery.retry.take() else {
+        let Some(retry) = self.background_delivery.retry.recover() else {
             return;
         };
         info!(
@@ -640,20 +632,21 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use caudra_agent::session::control::QueueControl;
+    use caudra_agent::session::scheduler::{DELIVERY_NOTICE_AFTER, DELIVERY_RETRY_MAX};
     use caudra_agent::{AgentEvent, AgentMode, DoneReason, EventSender, PromptAdmission};
     use futures_lite::future::poll_once;
     use test_case::test_case;
 
     use super::{
         App, BackgroundDelivery, BackgroundTasks, DELIVERY_HALTED_NOTICE, DELIVERY_HALTED_RECOVERY,
-        DELIVERY_NOTICE_AFTER, DELIVERY_RECOVERED_NOTICE, DELIVERY_RETRY_FLASH, DELIVERY_RETRY_MAX,
-        DELIVERY_RETRY_NOTICE, DeliveryFailure, DeliveryKey, DeliveryReply, STOP_FAILED_ERR,
-        WorkflowDeliveryResult,
+        DELIVERY_RECOVERED_NOTICE, DELIVERY_RETRY_FLASH, DELIVERY_RETRY_NOTICE, DeliveryFailure,
+        DeliveryKey, DeliveryReply, STOP_FAILED_ERR, WorkflowDeliveryResult,
     };
     use crate::agent::QueuedMessage;
     use crate::agent::shared_queue::{self, QueueItem};
     use crate::app::queue::SubmitOutcome;
-    use crate::app::tests::test_app;
+    use crate::app::tests::{agent_msg, test_app};
     use crate::app::{Mode, Msg, PlanState};
     use crate::components::{Action, DisplayRole, Status};
 
@@ -685,6 +678,8 @@ mod tests {
             run_id: app.run_id,
             admission: PromptAdmission::Interrupt,
             displayed: false,
+            prepared: false,
+            controller: None,
         }
     }
 
@@ -701,11 +696,12 @@ mod tests {
             app.state.applied_mode = Mode::Build;
             app.state.plan =
                 PlanState::Drafting(PathBuf::from(&app.state.session.cwd).join(PLAN_FILE));
-            let (sender, receiver) = shared_queue::queue();
+            let (shared, receiver) = shared_queue::queue();
+            let sender = shared.sender().clone();
             let fence = Arc::clone(&app.background_delivery.fence);
             let dispatch = Arc::clone(&fence);
             sender.set_dispatch_guard(Arc::new(move || dispatch.dispatch_allowed()));
-            app.queue.set_shared(sender.clone());
+            app.queue.set_shared(shared);
             if processing {
                 sender.push(item(&app));
                 assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
@@ -775,7 +771,10 @@ mod tests {
             app.state.applied_mode = Mode::Plan;
             assert_eq!(app.cancelling_run, None);
             assert_eq!(app.replacement_item, None);
-            assert!(matches!(app.submit_prompt(prompt()), SubmitOutcome::Queued));
+            assert!(matches!(
+                app.submit_prompt(prompt()),
+                SubmitOutcome::Queued(_)
+            ));
         });
     }
 
@@ -788,9 +787,10 @@ mod tests {
             app.status = Status::Streaming;
             app.state.mode = Mode::Build;
             app.state.applied_mode = Mode::Build;
-            let (sender, receiver) = shared_queue::queue();
+            let (shared, receiver) = shared_queue::queue();
+            let sender = shared.sender().clone();
             sender.push(item(&app));
-            app.queue.set_shared(sender);
+            app.queue.set_shared(shared);
             if processing {
                 assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
             }
@@ -828,9 +828,10 @@ mod tests {
             let mut app = test_app();
             app.run_id = ORIGINAL_RUN;
             app.status = Status::Streaming;
-            let (sender, receiver) = shared_queue::queue();
+            let (shared, receiver) = shared_queue::queue();
+            let sender = shared.sender().clone();
             sender.push(item(&app));
-            app.queue.set_shared(sender);
+            app.queue.set_shared(shared);
             assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
             receiver.hold_next_turn();
             let (events, incoming) = flume::unbounded();
@@ -870,10 +871,11 @@ mod tests {
             let mut app = test_app();
             app.run_id = ORIGINAL_RUN;
             app.status = Status::Streaming;
-            let (sender, receiver) = shared_queue::queue();
+            let (shared, receiver) = shared_queue::queue();
+            let sender = shared.sender().clone();
             let fence = Arc::clone(&app.background_delivery.fence);
             sender.push(item(&app));
-            app.queue.set_shared(sender.clone());
+            app.queue.set_shared(shared);
             assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
             receiver.hold_next_turn();
             let dispatch = Arc::clone(&fence);
@@ -1095,6 +1097,31 @@ mod tests {
             1
         );
         assert_eq!(notices(&mut app, DELIVERY_RETRY_NOTICE), 0);
+    }
+
+    #[test_case(SAVE_ERROR, true; "the_runtime_failure_halts_delivery")]
+    #[test_case(RUN_ERROR, false; "another_error_leaves_delivery_alone")]
+    fn a_run_the_halted_runtime_refused_reports_the_halt(error: &str, halted: bool) {
+        let mut app = test_app();
+        let background = smol::block_on(BackgroundTasks::spawn(
+            app.storage.clone(),
+            app.state.session.id,
+        ))
+        .unwrap();
+        background.fail_for_test(SAVE_ERROR);
+        app.background = Some(background);
+
+        app.update(agent_msg(AgentEvent::Error {
+            message: error.into(),
+        }));
+
+        assert_eq!(
+            notices(
+                &mut app,
+                &format!("{DELIVERY_HALTED_NOTICE}: {SAVE_ERROR}. {DELIVERY_HALTED_RECOVERY}")
+            ),
+            usize::from(halted)
+        );
     }
 
     #[test]

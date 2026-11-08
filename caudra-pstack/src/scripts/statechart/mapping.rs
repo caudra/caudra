@@ -1,191 +1,197 @@
-//! The mapping that labels a model in the reader's words: `SPEC.map.rhai`, upstream's
-//! `SPEC.map.mjs` in Rhai. It holds only functions, run in the shared script sandbox, and every
-//! name upstream exports is a function here: `state`, `detail`, `step`, `guard`, `timer`, `cause`
-//! and `group` take the values upstream passes them, and `reader_actions`, `region_names`,
-//! `legend` and `group_colors` take none and return what upstream's constants hold.
+//! The mapping that labels a model in the reader's words: `SPEC.map.mjs`, upstream's own format.
+//! It is an ES module that exports `state`, and optionally `detail`, `step`, `guard`, `timer`,
+//! `cause` and `group`, and the constants `readerActions`, `regionNames`, `legend` and
+//! `groupColors`. One JavaScript run serves every label of one chart: the module runs once, each
+//! model's states load into it once, and each label is one request that the run answers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use caudra_script::{SandboxLimits, restricted_engine};
 use regex::Regex;
-use rhai::serde::to_dynamic;
-use rhai::{
-    AST, Array, CallFnOptions, Dynamic, Engine, EvalAltResult, EvalContext, INT, Identifier,
-    ImmutableString, Map as RhaiMap, Position, Scope, Target,
-};
-use serde_json::Value as Json;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value as Json, json};
 use thiserror::Error;
+use tree_sitter::{Node, Parser};
+use workcell_js_runtime::{
+    CallId, Image, Limits, Progress, Run, RunOptions, Runtime, SourceKind, State, Stop,
+    Termination, script_position,
+};
 
 use super::model::Vars;
 
-const LIMITS: SandboxLimits = SandboxLimits {
-    max_operations: 1_000_000,
-    max_call_levels: 64,
-    max_expr_depth: 128,
-    max_string_size: 256 * 1024,
-    max_array_size: 100_000,
-    max_map_size: 100_000,
+const PRELUDE: &str = include_str!("mapping.js");
+/// The host call through which the run asks for its next request, with its answer to the last.
+const NEXT: &str = "next";
+const POLLS_PER_REQUEST: u64 = 1_000;
+const WALL_TIME_PER_REQUEST: Duration = Duration::from_secs(10);
+const MEMORY_BYTES: usize = 1 << 30;
+const BYTES_PER_MIB: usize = 1 << 20;
+const RUN_OPTIONS: RunOptions = RunOptions {
+    seed: 0,
+    start_unix_ms: 0,
 };
-const HINT: &str = "a statechart mapping; return a value instead";
+const STRICT: &str = "\"use strict\"; ";
+const STOPPED_ANSWERING: &str = "the mapping stopped answering";
 
 const STATE: &str = "state";
 const DETAIL: &str = "detail";
 const STEP: &str = "step";
-const GUARD: &str = "guard";
-const TIMER: &str = "timer";
 const CAUSE: &str = "cause";
 const GROUP: &str = "group";
-const READER_ACTIONS: &str = "reader_actions";
-const REGION_NAMES: &str = "region_names";
-const LEGEND: &str = "legend";
-const GROUP_COLORS: &str = "group_colors";
-const GROUP_NAME: &str = "a group name or nothing";
-
-/// Each function a mapping may define, with the most arguments it takes. A definition may take
-/// fewer, and gets the leading ones.
-const SIGNATURES: [(&str, usize); 11] = [
-    (STATE, 2),
-    (DETAIL, 2),
-    (STEP, 3),
-    (GUARD, 3),
-    (TIMER, 3),
-    (CAUSE, 3),
-    (GROUP, 2),
-    (READER_ACTIONS, 0),
-    (REGION_NAMES, 0),
-    (LEGEND, 0),
-    (GROUP_COLORS, 0),
-];
-const LEGEND_KEYS: [&str; 3] = ["works", "wrong", "fixed"];
+const LOAD: &str = "load";
 const REGION_COUNT: usize = 2;
-const GUARD_BRACKETS: [char; 2] = ['[', ']'];
 
-const ENABLED: &str = "enabled";
-const SETTLED: &str = "settled";
 const VARIABLES: &str = r"\bVARIABLES?\s+(\w+(?:\s*,\s*\w+)*)";
 const DEFINITION: &str = r"^(\w+)\s*(?:\([^)]*\))?\s*==([\s\S]*)";
 const PRIMES_OR_UNCHANGED: &str = r"[\w)\]>}]'|\bUNCHANGED\b";
 const BLOCK_COMMENT: &str = r"\(\*[\s\S]*?\*\)";
 const LINE_COMMENT: &str = r"\\\*.*";
 const TOP_LEVEL: &str = r"\n(\S)";
-/// The key under which a map of a second model's state lists the fields it lacks. No TLA+ name
-/// starts with a NUL, and the map functions below leave it out.
-const LACKS: &str = "\u{0}lacks";
-/// The map functions that would otherwise show `LACKS`.
-const MAP_KEYS: &str = "keys";
-const MAP_VALUES: &str = "values";
-const MAP_LEN: &str = "len";
-const MAP_IS_EMPTY: &str = "is_empty";
-/// The name upstream's messages give the mapping's state argument.
-const STATE_ARGUMENT: &str = "v";
-const FIELD_SEPARATOR: &str = ".";
+
+static IMAGE: LazyLock<Result<Image, String>> = LazyLock::new(|| {
+    let limits = Limits {
+        polls: POLLS_PER_REQUEST,
+        wall_time: WALL_TIME_PER_REQUEST,
+        memory_bytes: MEMORY_BYTES,
+        host_calls: u32::MAX,
+        ..Limits::default()
+    };
+    smol::block_on(Runtime::shared())
+        .and_then(|runtime| Image::prepare(&runtime, PRELUDE, limits))
+        .map_err(|error| error.to_string())
+});
 
 #[derive(Debug, Error)]
 pub enum MappingError {
     #[error("cannot read {}: {source}", path.display())]
     Read { path: PathBuf, source: io::Error },
     #[error("{name}: {message}")]
-    Parse { name: String, message: String },
-    #[error(
-        "{name}: a mapping holds only functions, so {what} never runs. Move it into the function that uses it."
-    )]
-    Statement { name: String, what: String },
-    #[error("{name}: the mapping must define `fn state(v, facts)`")]
-    NoState { name: String },
-    #[error("{name}: `fn {function}` takes at most {most} arguments, not {given}")]
-    Arity {
+    Syntax { name: String, message: String },
+    #[error("{name}: line {line}: {message}")]
+    Module {
         name: String,
-        function: &'static str,
-        most: usize,
-        given: usize,
+        line: usize,
+        message: &'static str,
     },
+    #[error("{name}: the mapping must export `state(v, facts)`")]
+    NoState { name: String },
+    #[error("{name}: {message}")]
+    Constant { name: String, message: String },
+    #[error("{name}: the module failed: {message}")]
+    Load { name: String, message: String },
     #[error("{name}: {function}() failed: {message}")]
     Call {
         name: String,
-        function: &'static str,
+        function: String,
         message: String,
     },
     #[error("{name}: {function}() must return {expected}; got {got}")]
     Returned {
         name: String,
-        function: &'static str,
-        expected: &'static str,
+        function: String,
+        expected: String,
         got: String,
     },
-    #[error(
-        "{name}: {model} has no {path}, and the mapping reads {at}.{field} on its states. Label states and steps only from what both models have, or test \"{field}\" in {at} first."
-    )]
-    Lacks {
-        name: String,
-        model: Arc<str>,
-        path: String,
-        at: String,
-        field: String,
-    },
-}
-
-/// The fields that one map of a second model's state lacks, which the first model has.
-#[derive(Debug, Clone)]
-struct Lacking {
-    model: Arc<str>,
-    at: Vec<String>,
-    fields: BTreeSet<String>,
-}
-
-/// What the mapping read that the second model lacks.
-#[derive(Debug, Clone)]
-struct LackedRead {
-    model: Arc<str>,
-    at: Vec<String>,
-    field: String,
-}
-
-/// The paths a second model's states lack, as a tree: the fields missing at this level, and the
-/// paths below each field.
-#[derive(Debug, Default)]
-struct LackTree {
-    fields: BTreeSet<String>,
-    below: BTreeMap<String, Vec<Vec<String>>>,
-}
-
-impl LackTree {
-    fn new(paths: &[Vec<String>]) -> Self {
-        let mut tree = Self::default();
-        for path in paths {
-            match path.as_slice() {
-                [field] => {
-                    tree.fields.insert(field.clone());
-                }
-                [field, rest @ ..] => tree
-                    .below
-                    .entry(field.clone())
-                    .or_default()
-                    .push(rest.to_vec()),
-                [] => {}
-            }
-        }
-        tree
-    }
+    #[error("{name}: {message}")]
+    Lacks { name: String, message: String },
+    #[error("{name}: the JavaScript runtime failed: {message}")]
+    Runtime { name: String, message: String },
 }
 
 /// The legend's words for each status, where the mapping gives them.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 pub struct Legend {
     pub works: Option<String>,
     pub wrong: Option<String>,
     pub fixed: Option<String>,
 }
 
-#[derive(Debug)]
+/// One model state's labels: the reader's, the developer's when the mapping has `detail`, and its
+/// group, empty for none, when the mapping has `group`.
+#[derive(Debug, Deserialize)]
+pub struct StateWords {
+    pub state: String,
+    pub detail: Option<String>,
+    pub group: Option<String>,
+}
+
+/// One step's words: what the reader sees, the seconds a timer step waits, and when it can
+/// happen, without brackets.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StepWords {
+    #[serde(rename = "step")]
+    pub said: String,
+    #[serde(rename = "timer")]
+    pub seconds: Option<f64>,
+    pub guard: String,
+}
+
+/// A model whose states the run holds, by their index in the model.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Loaded {
+    model: u32,
+}
+
+/// What the module exports, as the run first reports it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Exports {
+    refused: Option<String>,
+    #[serde(default)]
+    functions: BTreeSet<String>,
+    #[serde(default)]
+    reader_actions: BTreeSet<String>,
+    region_names: Option<[String; REGION_COUNT]>,
+    #[serde(default)]
+    legend: Legend,
+    #[serde(default)]
+    group_colors: Vec<(String, Option<String>)>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Answer<T> {
+    Lacks { lacks: String },
+    Returned { returned: ReturnedValue },
+    Failed { failed: Failure },
+    Answered(T),
+}
+
+#[derive(Deserialize)]
+struct ReturnedValue {
+    function: String,
+    expected: String,
+    got: String,
+}
+
+#[derive(Deserialize)]
+struct Failure {
+    function: String,
+    message: String,
+    stack: String,
+}
+
+#[derive(Deserialize)]
+struct Cause {
+    cause: Option<String>,
+}
+
+/// The run that serves a mapping's labels, and the host call it waits on for the next request,
+/// or why it ended.
+struct Server {
+    run: Run,
+    waiting: Result<CallId, String>,
+}
+
 pub struct Mapping {
     name: String,
-    engine: Engine,
-    ast: AST,
-    arity: HashMap<&'static str, usize>,
+    server: Mutex<Server>,
+    functions: BTreeSet<String>,
     pub reader_actions: BTreeSet<String>,
     pub region_names: Option<[String; REGION_COUNT]>,
     pub legend: Legend,
@@ -203,89 +209,72 @@ impl Mapping {
     }
 
     pub fn parse(name: &str, source: &str) -> Result<Self, MappingError> {
-        let engine = restricted_engine(&LIMITS, HINT);
-        let ast = engine
-            .compile(source)
-            .map_err(|error| MappingError::Parse {
-                name: name.to_owned(),
-                message: error.to_string(),
+        let runtime = |message: String| MappingError::Runtime {
+            name: name.to_owned(),
+            message,
+        };
+        let body = module_body(source).map_err(|(line, message)| MappingError::Module {
+            name: name.to_owned(),
+            line,
+            message,
+        })?;
+        let image = IMAGE.as_ref().map_err(|message| runtime(message.clone()))?;
+        image
+            .check_syntax(source, SourceKind::Module)
+            .map_err(|error| match error {
+                workcell_js_runtime::Error::Syntax(syntax) => MappingError::Syntax {
+                    name: name.to_owned(),
+                    message: syntax.to_string(),
+                },
+                other => runtime(other.to_string()),
             })?;
-        if let Some(statement) = ast.statements().first() {
-            return Err(MappingError::Statement {
+        let mut run = image
+            .instantiate(RUN_OPTIONS, |function: &str, _: &str| {
+                Err(Stop {
+                    reason: format!("the mapping has no host function {function}"),
+                })
+            })
+            .map_err(|error| runtime(error.to_string()))?;
+        let progress = run
+            .start(&body)
+            .map_err(|error| runtime(error.to_string()))?;
+        let (waiting, exports) = next(progress).map_err(|message| MappingError::Load {
+            name: name.to_owned(),
+            message,
+        })?;
+        let exports: Exports =
+            serde_json::from_str(&exports).map_err(|error| runtime(error.to_string()))?;
+        if let Some(message) = exports.refused {
+            return Err(MappingError::Constant {
                 name: name.to_owned(),
-                what: format!("the statement at {}", statement.position()),
+                message,
             });
         }
-        let arity = arities(name, &ast)?;
-        if !arity.contains_key(STATE) {
+        if !exports.functions.contains(STATE) {
             return Err(MappingError::NoState {
                 name: name.to_owned(),
             });
         }
-        let mut mapping = Self {
+        Ok(Self {
             name: name.to_owned(),
-            engine,
-            ast,
-            arity,
-            reader_actions: BTreeSet::new(),
-            region_names: None,
-            legend: Legend::default(),
-            group_colors: Vec::new(),
-        };
-        mapping.reader_actions = match mapping.constant(READER_ACTIONS)? {
-            Some(value) => mapping
-                .strings(READER_ACTIONS, value, "an array of action names")?
-                .into_iter()
-                .collect(),
-            None => BTreeSet::new(),
-        };
-        mapping.region_names = mapping.region_names_of()?;
-        mapping.legend = mapping.legend_of()?;
-        mapping.group_colors = mapping.group_colors_of()?;
-        Ok(mapping)
-    }
-
-    /// The same mapping for the states of a second model, which `lacking_value` builds: reading
-    /// a field that such a state lacks fails, as upstream's guard does, where any other missing
-    /// field reads as `()`. A map's own functions do not show the marker that says what it lacks.
-    pub fn for_lacking_states(&self) -> Self {
-        let mut engine = restricted_engine(&LIMITS, HINT);
-        engine
-            .on_map_missing_property(missing_property)
-            .register_fn(MAP_KEYS, |map: &mut RhaiMap| -> Array {
-                unmarked(map).map(|(key, _)| key.clone().into()).collect()
-            })
-            .register_fn(MAP_VALUES, |map: &mut RhaiMap| -> Array {
-                unmarked(map).map(|(_, value)| value.clone()).collect()
-            })
-            .register_fn(MAP_LEN, |map: &mut RhaiMap| -> INT {
-                INT::try_from(unmarked(map).count()).unwrap_or(INT::MAX)
-            })
-            .register_fn(MAP_IS_EMPTY, |map: &mut RhaiMap| {
-                unmarked(map).next().is_none()
-            });
-        Self {
-            name: self.name.clone(),
-            engine,
-            ast: self.ast.clone(),
-            arity: self.arity.clone(),
-            reader_actions: self.reader_actions.clone(),
-            region_names: self.region_names.clone(),
-            legend: self.legend.clone(),
-            group_colors: self.group_colors.clone(),
-        }
+            server: Mutex::new(Server {
+                run,
+                waiting: Ok(waiting),
+            }),
+            functions: exports.functions,
+            reader_actions: exports.reader_actions,
+            region_names: exports.region_names,
+            legend: exports.legend,
+            group_colors: exports.group_colors,
+        })
     }
 
     pub fn has_detail(&self) -> bool {
-        self.arity.contains_key(DETAIL)
+        self.functions.contains(DETAIL)
     }
 
     pub fn has_group(&self) -> bool {
-        self.arity.contains_key(GROUP)
-    }
-
-    pub fn has_cause(&self) -> bool {
-        self.arity.contains_key(CAUSE)
+        self.functions.contains(GROUP)
     }
 
     /// Whether only the reader's own actions are among `enabled`, so nothing happens until the
@@ -294,344 +283,259 @@ impl Mapping {
         enabled.all(|action| self.reader_actions.contains(action))
     }
 
-    pub fn state(&self, vars: &Dynamic, facts: &Dynamic) -> Result<String, MappingError> {
-        let value = self.call(STATE, [vars.clone(), facts.clone()])?;
-        self.text(STATE, value)
+    /// Hands the run one model's states, each with the actions it enables. A second model's states
+    /// fail when the mapping reads one of the `lacks` paths, which the model `label` does not have.
+    pub fn load_model(
+        &self,
+        states: &[Vars],
+        enabled: &[Vec<&str>],
+        lacking: Option<(&[Vec<String>], &str)>,
+    ) -> Result<Loaded, MappingError> {
+        let settled: Vec<bool> = enabled
+            .iter()
+            .map(|actions| self.settled(actions.iter().copied()))
+            .collect();
+        let (lacks, label) = lacking.unzip();
+        let request = json!({ LOAD: {
+            "states": states,
+            "enabled": enabled,
+            "settled": settled,
+            "lacks": lacks,
+            "label": label,
+        }});
+        let polls = POLLS_PER_REQUEST.saturating_add(states.len() as u64);
+        self.ask(LOAD, &request, polls)
     }
 
-    /// The developer's label, or `None` when the mapping has no `detail`.
-    pub fn detail(&self, vars: &Dynamic, facts: &Dynamic) -> Result<Option<String>, MappingError> {
-        if !self.has_detail() {
-            return Ok(None);
-        }
-        let value = self.call(DETAIL, [vars.clone(), facts.clone()])?;
-        Ok(Some(display(&value)))
+    /// The labels of state `index` of a loaded model.
+    pub fn state(&self, model: Loaded, index: usize) -> Result<StateWords, MappingError> {
+        self.ask(
+            STATE,
+            &json!({ STATE: [model.model, index] }),
+            POLLS_PER_REQUEST,
+        )
     }
 
-    /// The step's words; the action itself when the mapping has no `step`. Empty draws no label.
+    /// The words of the step `action` from state `from` to state `to` of a loaded model. Without
+    /// `step` they are the action itself; empty words draw no label.
     pub fn step(
         &self,
+        model: Loaded,
         action: &str,
-        before: &Dynamic,
-        after: &Dynamic,
-    ) -> Result<String, MappingError> {
-        if !self.arity.contains_key(STEP) {
-            return Ok(action.to_owned());
-        }
-        let value = self.call(STEP, [action.into(), before.clone(), after.clone()])?;
-        self.text(STEP, value)
+        from: usize,
+        to: usize,
+    ) -> Result<StepWords, MappingError> {
+        let request = json!({ STEP: [model.model, action, from, to] });
+        self.ask(STEP, &request, POLLS_PER_REQUEST)
     }
 
-    /// When the step can happen, without brackets; empty when the mapping says nothing.
-    pub fn guard(
-        &self,
-        action: &str,
-        before: &Dynamic,
-        after: &Dynamic,
-    ) -> Result<String, MappingError> {
-        if !self.arity.contains_key(GUARD) {
-            return Ok(String::new());
-        }
-        let value = self.call(GUARD, [action.into(), before.clone(), after.clone()])?;
-        let words = if value.is_unit() {
-            String::new()
-        } else {
-            display(&value)
-        };
-        Ok(words.replace(GUARD_BRACKETS, "").trim().to_owned())
-    }
-
-    /// How many seconds the code waits before a timer step, or `None` for any other step.
-    pub fn timer(
-        &self,
-        action: &str,
-        before: &Dynamic,
-        after: &Dynamic,
-    ) -> Result<Option<f64>, MappingError> {
-        if !self.arity.contains_key(TIMER) {
-            return Ok(None);
-        }
-        let value = self.call(TIMER, [action.into(), before.clone(), after.clone()])?;
-        if value.is_unit()
-            || value
-                .clone()
-                .into_immutable_string()
-                .is_ok_and(|s| s.is_empty())
-        {
-            return Ok(None);
-        }
-        let seconds = match (value.as_int(), value.as_float()) {
-            (Ok(whole), _) => Some(whole as f64),
-            (_, Ok(fraction)) => Some(fraction),
-            _ => None,
-        };
-        match seconds {
-            Some(seconds) if seconds.is_finite() && seconds > 0.0 => Ok(Some(seconds)),
-            _ => Err(self.returned(TIMER, "a number of seconds above 0, or nothing", &value)),
-        }
-    }
-
-    /// The hidden reason a bad state is bad, or `None` when the end state stands in for it.
+    /// The hidden reason state `index` breaks `rule`, or `None` when the end state stands in for it.
     pub fn cause(
         &self,
-        vars: &Dynamic,
-        facts: &Dynamic,
+        model: Loaded,
+        index: usize,
         rule: &str,
     ) -> Result<Option<String>, MappingError> {
-        if !self.has_cause() {
-            return Ok(None);
-        }
-        let value = self.call(CAUSE, [vars.clone(), facts.clone(), rule.into()])?;
-        Ok(present(&value))
+        let request = json!({ CAUSE: [model.model, index, rule] });
+        let cause: Cause = self.ask(CAUSE, &request, POLLS_PER_REQUEST)?;
+        Ok(cause.cause)
     }
 
-    /// The group a model state is in, or `None`.
-    pub fn group(&self, vars: &Dynamic, facts: &Dynamic) -> Result<Option<String>, MappingError> {
-        if !self.has_group() {
-            return Ok(None);
-        }
-        let value = self.call(GROUP, [vars.clone(), facts.clone()])?;
-        if !value.is_unit() && !value.is_string() {
-            return Err(self.returned(GROUP, GROUP_NAME, &value));
-        }
-        Ok(present(&value))
-    }
-
-    fn call<const N: usize>(
+    fn ask<T: DeserializeOwned>(
         &self,
-        function: &'static str,
-        arguments: [Dynamic; N],
-    ) -> Result<Dynamic, MappingError> {
-        let given = self.arity.get(function).copied().unwrap_or_default();
-        let arguments: Vec<Dynamic> = arguments.into_iter().take(given).collect();
-        let options = CallFnOptions::new().eval_ast(false).rewind_scope(true);
-        self.engine
-            .call_fn_with_options::<Dynamic>(
-                options,
-                &mut Scope::new(),
-                &self.ast,
-                function,
-                arguments,
-            )
-            .map_err(|error| match lacked_read(&error) {
-                Some(read) => {
-                    let at = [STATE_ARGUMENT.to_owned()]
-                        .into_iter()
-                        .chain(read.at.iter().cloned())
-                        .collect::<Vec<_>>()
-                        .join(FIELD_SEPARATOR);
-                    let path = read
-                        .at
-                        .iter()
-                        .chain([&read.field])
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(FIELD_SEPARATOR);
-                    MappingError::Lacks {
-                        name: self.name.clone(),
-                        model: read.model,
-                        path,
-                        at,
-                        field: read.field,
+        function: &str,
+        request: &Json,
+        polls: u64,
+    ) -> Result<T, MappingError> {
+        let call = |message: String| MappingError::Call {
+            name: self.name.clone(),
+            function: function.to_owned(),
+            message,
+        };
+        let mut server = lock(&self.server);
+        let waiting = server.waiting.clone().map_err(call)?;
+        server.run.reset_budget(polls, WALL_TIME_PER_REQUEST);
+        let answered = server
+            .run
+            .settle(waiting, Ok(&request.to_string()))
+            .map_err(|error| error.to_string())
+            .and_then(next);
+        let answer = match answered {
+            Ok((waiting, answer)) => {
+                server.waiting = Ok(waiting);
+                answer
+            }
+            Err(message) => {
+                server.waiting = Err(message.clone());
+                return Err(call(message));
+            }
+        };
+        drop(server);
+        let answer: Answer<T> =
+            serde_json::from_str(&answer).map_err(|error| MappingError::Runtime {
+                name: self.name.clone(),
+                message: error.to_string(),
+            })?;
+        match answer {
+            Answer::Answered(value) => Ok(value),
+            Answer::Lacks { lacks } => Err(MappingError::Lacks {
+                name: self.name.clone(),
+                message: lacks,
+            }),
+            Answer::Returned { returned } => Err(MappingError::Returned {
+                name: self.name.clone(),
+                function: returned.function,
+                expected: returned.expected,
+                got: returned.got,
+            }),
+            Answer::Failed { failed } => Err(MappingError::Call {
+                name: self.name.clone(),
+                function: failed.function,
+                message: located(&failed.message, &failed.stack),
+            }),
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The run's next `next` call and the answer it carries, or why the run ended instead.
+fn next(progress: Progress) -> Result<(CallId, String), String> {
+    match progress.state {
+        State::Pending => progress
+            .calls
+            .into_iter()
+            .find(|call| call.name == NEXT)
+            .map(|call| (call.id, call.args))
+            .ok_or_else(|| STOPPED_ANSWERING.to_owned()),
+        State::Rejected(thrown) => {
+            let (message, stack) = thrown.split_once('\n').unwrap_or((&thrown, ""));
+            Err(located(message, stack))
+        }
+        State::Fulfilled(_) => Err(STOPPED_ANSWERING.to_owned()),
+        State::Terminated(termination) => Err(stopped(&termination)),
+    }
+}
+
+fn stopped(termination: &Termination) -> String {
+    match termination {
+        Termination::PollBudget | Termination::WallTime => {
+            "it ran too long and was stopped; look for a loop that never ends".to_owned()
+        }
+        Termination::MemoryCap => format!(
+            "it used more than {} MiB of memory and was stopped",
+            MEMORY_BYTES / BYTES_PER_MIB
+        ),
+        Termination::StackOverflow => "it recursed too deeply and was stopped".to_owned(),
+        other => format!("it was stopped: {other:?}"),
+    }
+}
+
+/// `message`, with the line and column of the mapping where `stack` says it was thrown.
+fn located(message: &str, stack: &str) -> String {
+    match script_position(stack) {
+        Some((line, column)) => format!("{message} (line {line}, column {column})"),
+        None => message.to_owned(),
+    }
+}
+
+/// The module as the body the run executes: strict, its `export` keywords blanked so every
+/// line and column stays where it was, and a last line that serves its exports. Imports, default
+/// exports and re-exports are refused with the 1-based line they are on. A module that does not
+/// parse comes back as it is, for the syntax check to say where.
+fn module_body(source: &str) -> Result<String, (usize, &'static str)> {
+    const IMPORT: &str = "a mapping cannot import; write what it needs in the mapping itself";
+    const DEFAULT: &str =
+        "export each label by its name, such as `export function state(v, facts)`, not as default";
+    const FROM: &str = "a mapping cannot re-export from another module";
+    const PATTERN: &str = "export each name on its own, not through a destructuring pattern";
+    const UNPARSED: &str = "the module does not parse";
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_javascript::LANGUAGE.into())
+        .map_err(|_| (1, UNPARSED))?;
+    let tree = parser.parse(source, None).ok_or((1, UNPARSED))?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return Ok(source.to_owned());
+    }
+    let mut blanks = Vec::new();
+    let mut exports: Vec<(String, String)> = Vec::new();
+    let text = |node: Node| source[node.byte_range()].to_owned();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        let line = statement.start_position().row + 1;
+        match statement.kind() {
+            "import_statement" => return Err((line, IMPORT)),
+            "export_statement" => {}
+            _ => continue,
+        }
+        let mut children = statement.walk();
+        let tokens: Vec<Node> = statement.children(&mut children).collect();
+        if tokens.iter().any(|token| token.kind() == "default") {
+            return Err((line, DEFAULT));
+        }
+        if statement.child_by_field_name("source").is_some() {
+            return Err((line, FROM));
+        }
+        if let Some(declaration) = statement.child_by_field_name("declaration") {
+            blanks.push(tokens[0].byte_range());
+            match declaration.child_by_field_name("name") {
+                Some(name) => exports.push((text(name), text(name))),
+                None => {
+                    let mut declarators = declaration.walk();
+                    for declarator in declaration.named_children(&mut declarators) {
+                        let Some(name) = declarator.child_by_field_name("name") else {
+                            continue;
+                        };
+                        if name.kind() != "identifier" {
+                            return Err((line, PATTERN));
+                        }
+                        exports.push((text(name), text(name)));
                     }
                 }
-                None => MappingError::Call {
-                    name: self.name.clone(),
-                    function,
-                    message: error.to_string(),
-                },
-            })
-    }
-
-    fn constant(&self, function: &'static str) -> Result<Option<Dynamic>, MappingError> {
-        if !self.arity.contains_key(function) {
-            return Ok(None);
-        }
-        self.call(function, []).map(Some)
-    }
-
-    fn text(&self, function: &'static str, value: Dynamic) -> Result<String, MappingError> {
-        value
-            .clone()
-            .into_string()
-            .map_err(|_| self.returned(function, "a string", &value))
-    }
-
-    fn strings(
-        &self,
-        function: &'static str,
-        value: Dynamic,
-        expected: &'static str,
-    ) -> Result<Vec<String>, MappingError> {
-        let fail = || self.returned(function, expected, &value);
-        value
-            .clone()
-            .into_typed_array::<Dynamic>()
-            .map_err(|_| fail())?
-            .into_iter()
-            .map(|item| item.into_string().map_err(|_| fail()))
-            .collect()
-    }
-
-    fn region_names_of(&self) -> Result<Option<[String; REGION_COUNT]>, MappingError> {
-        const EXPECTED: &str = "two names: the contexts', then the progress'";
-        let Some(value) = self.constant(REGION_NAMES)? else {
-            return Ok(None);
-        };
-        let names = self.strings(REGION_NAMES, value.clone(), EXPECTED)?;
-        names
-            .try_into()
-            .map(Some)
-            .map_err(|_| self.returned(REGION_NAMES, EXPECTED, &value))
-    }
-
-    fn legend_of(&self) -> Result<Legend, MappingError> {
-        const EXPECTED: &str = "a map of works, wrong and fixed to words";
-        let Some(value) = self.constant(LEGEND)? else {
-            return Ok(Legend::default());
-        };
-        let fail = || self.returned(LEGEND, EXPECTED, &value);
-        let mut words = value.clone().try_cast::<RhaiMap>().ok_or_else(fail)?;
-        let mut take = |key: &str| match words.remove(key) {
-            None => Ok(None),
-            Some(word) if word.is_unit() => Ok(None),
-            Some(word) => word.into_string().map(Some).map_err(|_| fail()),
-        };
-        let [works, wrong, fixed] = LEGEND_KEYS.map(&mut take);
-        if !words.is_empty() {
-            return Err(fail());
-        }
-        Ok(Legend {
-            works: works?,
-            wrong: wrong?,
-            fixed: fixed?,
-        })
-    }
-
-    fn group_colors_of(&self) -> Result<Vec<(String, Option<String>)>, MappingError> {
-        const EXPECTED: &str = r##"an array of [group, "#rrggbb" or ()] pairs"##;
-        let Some(value) = self.constant(GROUP_COLORS)? else {
-            return Ok(Vec::new());
-        };
-        let fail = || self.returned(GROUP_COLORS, EXPECTED, &value);
-        let pairs = value.clone().try_cast::<Array>().ok_or_else(fail)?;
-        pairs
-            .into_iter()
-            .map(|pair| {
-                let [group, color]: [Dynamic; 2] = pair
-                    .try_cast::<Array>()
-                    .and_then(|pair| pair.try_into().ok())
-                    .ok_or_else(fail)?;
-                let group = group.into_string().map_err(|_| fail())?;
-                let color = if color.is_unit() {
-                    None
-                } else {
-                    Some(color.into_string().map_err(|_| fail())?)
-                };
-                Ok((group, color))
-            })
-            .collect()
-    }
-
-    fn returned(
-        &self,
-        function: &'static str,
-        expected: &'static str,
-        got: &Dynamic,
-    ) -> MappingError {
-        MappingError::Returned {
-            name: self.name.clone(),
-            function,
-            expected,
-            got: shown(got),
-        }
-    }
-}
-
-/// One state's variables as the mapping reads them.
-pub fn value(vars: &Vars) -> Dynamic {
-    to_dynamic(vars).unwrap_or_default()
-}
-
-/// One state of a second model as `Mapping::for_lacking_states` reads it: without the `lacks`
-/// paths, which `model`, by its name in the reader's words, does not have.
-pub fn lacking_value(vars: &Vars, lacks: &[Vec<String>], model: &Arc<str>) -> Dynamic {
-    if lacks.is_empty() {
-        return value(vars);
-    }
-    marked(vars, &LackTree::new(lacks), model, &mut Vec::new())
-}
-
-fn marked(vars: &Vars, lacks: &LackTree, model: &Arc<str>, at: &mut Vec<String>) -> Dynamic {
-    let mut map = RhaiMap::new();
-    for (name, field) in vars {
-        let value = match (lacks.below.get(name), field) {
-            (Some(paths), Json::Object(record)) => {
-                at.push(name.clone());
-                let value = marked(record, &LackTree::new(paths), model, at);
-                at.pop();
-                value
             }
-            _ => to_dynamic(field).unwrap_or_default(),
-        };
-        map.insert(name.as_str().into(), value);
+            continue;
+        }
+        blanks.push(statement.byte_range());
+        for clause in tokens
+            .iter()
+            .filter(|token| token.kind() == "export_clause")
+        {
+            let mut specifiers = clause.walk();
+            for specifier in clause.named_children(&mut specifiers) {
+                let Some(local) = specifier.child_by_field_name("name") else {
+                    continue;
+                };
+                let exported = specifier.child_by_field_name("alias").unwrap_or(local);
+                if local.kind() != "identifier" {
+                    return Err((line, PATTERN));
+                }
+                exports.push((
+                    text(exported).trim_matches(['"', '\'']).to_owned(),
+                    text(local),
+                ));
+            }
+        }
     }
-    if !lacks.fields.is_empty() {
-        let lacking = Lacking {
-            model: model.clone(),
-            at: at.clone(),
-            fields: lacks.fields.clone(),
-        };
-        map.insert(LACKS.into(), Dynamic::from(lacking));
+    let mut body = source.to_owned();
+    for range in blanks {
+        let blank: String = source[range.clone()]
+            .chars()
+            .map(|c| if c == '\n' { c } else { ' ' })
+            .collect();
+        body.replace_range(range, &blank);
     }
-    map.into()
-}
-
-fn unmarked(map: &RhaiMap) -> impl Iterator<Item = (&Identifier, &Dynamic)> {
-    map.iter().filter(|(key, _)| key.as_str() != LACKS)
-}
-
-/// A field the second model lacks fails. Any other missing field reads as `()` and joins the map,
-/// since Rhai asks this one callback both to read a field and to assign it.
-fn missing_property<'a>(
-    map: &'a mut RhaiMap,
-    field: &str,
-    _: EvalContext,
-) -> Result<Target<'a>, Box<EvalAltResult>> {
-    let lacked = map
-        .get(LACKS)
-        .and_then(|marker| marker.read_lock::<Lacking>())
-        .filter(|lacking| lacking.fields.contains(field))
-        .map(|lacking| LackedRead {
-            model: lacking.model.clone(),
-            at: lacking.at.clone(),
-            field: field.to_owned(),
-        });
-    if let Some(read) = lacked {
-        return Err(EvalAltResult::ErrorRuntime(Dynamic::from(read), Position::NONE).into());
-    }
-    map.entry(field.into()).or_insert(Dynamic::UNIT).try_into()
-}
-
-fn lacked_read(error: &EvalAltResult) -> Option<LackedRead> {
-    match error {
-        EvalAltResult::ErrorRuntime(value, _) => value.read_lock::<LackedRead>().map(|r| r.clone()),
-        EvalAltResult::ErrorInFunctionCall(.., inner, _) => lacked_read(inner),
-        _ => None,
-    }
-}
-
-/// What the mapping knows of a state beyond its variables: the actions it enables, and whether
-/// only the reader's actions are among them.
-pub fn facts<'a>(enabled: impl IntoIterator<Item = &'a str>, settled: bool) -> Dynamic {
-    let enabled: Array = enabled
-        .into_iter()
-        .map(|action| ImmutableString::from(action).into())
+    let served: Vec<String> = exports
+        .iter()
+        .map(|(exported, local)| format!("{}: {local}", Json::from(exported.as_str())))
         .collect();
-    let mut facts = RhaiMap::new();
-    facts.insert(ENABLED.into(), enabled.into());
-    facts.insert(SETTLED.into(), settled.into());
-    facts.into()
+    Ok(format!(
+        "{STRICT}{body}\nreturn await __serve({{ {} }});",
+        served.join(", ")
+    ))
 }
 
 /// A mapping to start from, for a spec that has none: every label reads as the raw values, and
@@ -647,67 +551,65 @@ pub fn scaffold(name: &str, spec: &str) -> String {
     let actions = actions(&text);
     let steps: String = actions
         .iter()
-        .map(|action| format!("\t\t{}: {},\n", Json::from(*action), Json::from(*action)))
+        .map(|action| format!("\t{}: {},\n", Json::from(*action), Json::from(*action)))
         .collect();
     format!(
         r##"// Chart labels for {name}, for pstack.statechart. Write labels in plain words, not variable or action names.
-// Rhai, run in a sandbox: only functions, and each defined function is one the chart calls.
+// A JavaScript module, run in a sandbox: it cannot import, and the chart reads what it exports.
 // v, before, and after map each variable to its value. Strings, numbers, and booleans keep their kind.
-// Sequences, tuples, and sets become arrays, indexed from 0. Records and functions become maps.
+// Sequences, tuples, and sets become arrays, indexed from 0. Records and functions become objects.
 // Variables: {variables}.
 
 // The actions the reader takes. facts.settled is true when only these are enabled, and the overview
 // keeps the shortest path to each settled state, plus every bug path.
-fn reader_actions() {{
-	[]
-}}
+export const readerActions = [];
 
-// The label for one model state. facts.enabled is the array of actions the state enables,
+// The label for one model state. facts.enabled is the set of actions the state enables,
 // including steps that change no variable. Write it as "context: progress", such as
 // "Offline: upload queued": the chart puts the states of one context in one box.
 // Do not claim a result that a pending step can still change, such as "upload failed" while a
 // retry is still queued.
-fn state(v, facts) {{
-	v.to_json()
+export function state(v, facts) {{
+	return JSON.stringify(v);
 }}
 
 // The names of the two parallel regions, when the overview draws them: contexts, then progress.
-// fn region_names() {{ ["Network", "What happened to the file"] }}
+// export const regionNames = ["Network", "What happened to the file"];
 
 // The group of one model state, in words the reader sees, such as "Upload done". The chart fills
 // the states of one group with one color, and the legend names the groups. The model checker still
 // decides which states break a rule, and draws them with a thick red border on top of the group color.
-// group_colors gives a group a light color, in legend order. Groups without one take a palette color.
-// fn group(v, facts) {{}}
-// fn group_colors() {{ [["Upload done", "#d1f2eb"]] }}
+// groupColors gives a group a light color. Groups without one take a palette color.
+// export function group(v, facts) {{}}
+// export const groupColors = {{ "Upload done": "#d1f2eb" }};
 
 // The label for one step. A step that leaves the reader in the same state is not drawn,
 // unless the reader takes it on a bug path. "" draws no label, and a numbered bug step shows the action.
-fn step(action, before, after) {{
-	let steps = #{{
-{steps}	}};
-	steps[action] ?? action
+const STEPS = {{
+{steps}}};
+export function step(action, before, after) {{
+	return STEPS[action] ?? action;
 }}
 
 // When the step can happen, in plain words, such as "offline or disk full". The chart shows
 // "step [words]". "" adds nothing.
-// fn guard(action, before, after) {{}}
+// export function guard(action, before, after) {{}}
 
 // For a timer step, how many seconds the code waits, from the constant in the code. The chart
 // shows "after N s, step". Return nothing for other steps.
-// fn timer(action, before, after) {{}}
+// export function timer(action, before, after) {{}}
 
 // Why a bad state is bad, in words a product manager reads, such as "the laptop went offline, and
 // the app drops an upload it cannot send". No variable, function, or event names.
 // Counterexamples that break one rule with one cause are one bug, so two bugs that end on the
-// same screen stay apart only if their causes differ. Return () to group by the end state.
-// fn cause(v, facts, invariant) {{}}
+// same screen stay apart only if their causes differ. Return null to group by the end state.
+// export function cause(v, facts, invariant) {{}}
 
 // The developer's words for one model state. With it, each bug is also drawn through these states.
-// fn detail(v, facts) {{}}
+// export function detail(v, facts) {{}}
 
 // The legend's words for each status, in place of the defaults. Group entries keep their names.
-// fn legend() {{ #{{ works: "Works on main", wrong: "Wrong on main", fixed: "Fixed in the open PR" }} }}
+// export const legend = {{ works: "Works on main", wrong: "Wrong on main", fixed: "Fixed in the open PR" }};
 "##,
         variables = variables.join(", "),
     )
@@ -743,55 +645,6 @@ fn actions(text: &str) -> Vec<&str> {
     found.into_iter().collect()
 }
 
-fn arities(name: &str, ast: &AST) -> Result<HashMap<&'static str, usize>, MappingError> {
-    let mut arity = HashMap::new();
-    for function in ast.iter_functions() {
-        let Some(&(known, most)) = SIGNATURES.iter().find(|(known, _)| *known == function.name)
-        else {
-            continue;
-        };
-        let given = function.params.len();
-        if given > most {
-            return Err(MappingError::Arity {
-                name: name.to_owned(),
-                function: known,
-                most,
-                given,
-            });
-        }
-        let entry = arity.entry(known).or_insert(given);
-        *entry = (*entry).max(given);
-    }
-    Ok(arity)
-}
-
-fn present(value: &Dynamic) -> Option<String> {
-    if value.is_unit() {
-        return None;
-    }
-    let text = display(value);
-    (!text.is_empty()).then_some(text)
-}
-
-fn display(value: &Dynamic) -> String {
-    value
-        .clone()
-        .into_string()
-        .unwrap_or_else(|_| value.to_string())
-}
-
-fn shown(value: &Dynamic) -> String {
-    if value.is_unit() {
-        return "nothing".to_owned();
-    }
-    let text = value.to_string();
-    if value.is_string() {
-        format!("{text:?}")
-    } else {
-        text
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -801,10 +654,14 @@ mod tests {
     use crate::scripts::statechart::model::explore;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/statechart");
-    const NAME: &str = "Test.map.rhai";
+    const NAME: &str = "Test.map.mjs";
     const MUST_PARSE: &str = "the mapping must parse";
     const MUST_CALL: &str = "the mapping must run";
+    const MUST_LOAD: &str = "the states must load";
     const MUST_EXPLORE: &str = "the model must explore";
+    const STATE_S: &str = "export const state = () => \"s\";\n";
+    const SECOND_LABEL: &str = "the fix";
+    const RAN_TOO_LONG: &str = "ran too long";
 
     fn fixture(name: &str) -> PathBuf {
         PathBuf::from(FIXTURES).join(name)
@@ -814,37 +671,49 @@ mod tests {
         Mapping::parse(NAME, source).expect(MUST_PARSE)
     }
 
-    fn vars(json: Json) -> Dynamic {
+    fn vars(json: Json) -> Vars {
         let Json::Object(vars) = json else {
             panic!("vars are an object");
         };
-        value(&vars)
+        vars
+    }
+
+    /// One state with `vars`, which enables nothing.
+    fn one(mapping: &Mapping, json: Json) -> Loaded {
+        mapping
+            .load_model(&[vars(json)], &[Vec::new()], None)
+            .expect(MUST_LOAD)
+    }
+
+    fn label(source: &str, json: Json) -> Result<String, MappingError> {
+        let mapping = mapping(source);
+        let model = one(&mapping, json);
+        mapping.state(model, 0).map(|words| words.state)
     }
 
     #[test]
     fn output_folder_labels_its_first_state_as_upstream() {
         let model = explore(&fixture("OutputFolder.tla"), &fixture("OutputFolder.cfg"))
             .expect(MUST_EXPLORE);
-        let mapping = Mapping::load(&fixture("OutputFolder.map.rhai")).expect(MUST_PARSE);
-        let first = value(&model.states[model.initial[0]]);
-        let facts = facts(["Start"], true);
-        assert_eq!(
-            mapping.state(&first, &facts).expect(MUST_CALL),
-            "Before any run: no folder"
-        );
-        assert_eq!(
-            mapping.group(&first, &facts).expect(MUST_CALL).as_deref(),
-            Some("Not started")
-        );
+        let mapping = Mapping::load(&fixture("OutputFolder.map.mjs")).expect(MUST_PARSE);
+        let enabled = vec![vec!["Start"]; model.states.len()];
+        let loaded = mapping
+            .load_model(&model.states, &enabled, None)
+            .expect(MUST_LOAD);
+        let first = model.initial[0];
+        let words = mapping.state(loaded, first).expect(MUST_CALL);
+        assert_eq!(words.state, "Before any run: no folder");
+        assert_eq!(words.group.as_deref(), Some("Not started"));
+        assert_eq!(words.detail, None);
         assert_eq!(
             mapping
-                .cause(&first, &facts, "KeepsYourFiles")
+                .cause(loaded, first, "KeepsYourFiles")
                 .expect(MUST_CALL)
                 .as_deref(),
             Some("a run deleted a folder that had your notes in it")
         );
         assert_eq!(
-            mapping.cause(&first, &facts, "Unlisted").expect(MUST_CALL),
+            mapping.cause(loaded, first, "Unlisted").expect(MUST_CALL),
             None
         );
     }
@@ -853,16 +722,20 @@ mod tests {
     fn output_folder_says_every_step_upstream_says() {
         let model = explore(&fixture("OutputFolder.tla"), &fixture("OutputFolder.cfg"))
             .expect(MUST_EXPLORE);
-        let mapping = Mapping::load(&fixture("OutputFolder.map.rhai")).expect(MUST_PARSE);
-        let values: Vec<Dynamic> = model.states.iter().map(value).collect();
+        let mapping = Mapping::load(&fixture("OutputFolder.map.mjs")).expect(MUST_PARSE);
+        let enabled = vec![Vec::new(); model.states.len()];
+        let loaded = mapping
+            .load_model(&model.states, &enabled, None)
+            .expect(MUST_LOAD);
         let said: BTreeSet<String> = model
             .steps
             .iter()
             .map(|step| {
                 let action = step.action.as_deref().expect("every step is named");
                 mapping
-                    .step(action, &values[step.from], &values[step.to])
+                    .step(loaded, action, step.from, step.to)
                     .expect(MUST_CALL)
+                    .said
             })
             .collect();
         for words in [
@@ -875,20 +748,22 @@ mod tests {
         ] {
             assert!(said.contains(words), "{words:?} not among {said:?}");
         }
-        assert!(said.iter().all(|words| !words.contains("()")), "{said:?}");
+        assert!(
+            said.iter().all(|words| !words.contains("undefined")),
+            "{said:?}"
+        );
     }
 
     #[test]
     fn constants_read_as_upstream_exports() {
-        let mapping = mapping(
-            r##"
-            fn state(v) { "s" }
-            fn reader_actions() { ["Start", "Edit"] }
-            fn region_names() { ["Network", "Progress"] }
-            fn legend() { #{ works: "Works on main" } }
-            fn group_colors() { [["Done", "#d1f2eb"], ["Busy", ()]] }
-            "##,
-        );
+        let mapping = mapping(&format!(
+            r##"{STATE_S}
+            export const readerActions = ["Start", "Edit"];
+            export const regionNames = ["Network", "Progress"];
+            export const legend = {{ works: "Works on main" }};
+            export const groupColors = {{ Done: "#d1f2eb", Busy: null, Idle: "" }};
+            "##
+        ));
         assert_eq!(
             mapping.reader_actions,
             BTreeSet::from(["Edit".to_owned(), "Start".to_owned()])
@@ -908,7 +783,8 @@ mod tests {
             mapping.group_colors,
             vec![
                 ("Done".to_owned(), Some("#d1f2eb".to_owned())),
-                ("Busy".to_owned(), None)
+                ("Busy".to_owned(), None),
+                ("Idle".to_owned(), None),
             ]
         );
         assert!(mapping.settled(["Start", "Edit"].into_iter()));
@@ -917,80 +793,112 @@ mod tests {
 
     #[test]
     fn missing_functions_fall_back_as_upstream() {
-        let mapping = mapping("fn state(v, facts) { `${facts.settled}` }");
-        let none = vars(json!({}));
-        assert_eq!(mapping.step("Pay", &none, &none).expect(MUST_CALL), "Pay");
-        assert_eq!(mapping.guard("Pay", &none, &none).expect(MUST_CALL), "");
-        assert_eq!(mapping.timer("Pay", &none, &none).expect(MUST_CALL), None);
-        assert_eq!(mapping.cause(&none, &none, "Rule").expect(MUST_CALL), None);
-        assert_eq!(mapping.detail(&none, &none).expect(MUST_CALL), None);
+        let mapping = mapping(
+            "export function state(v, facts) { return `${facts.settled} ${[...facts.enabled]}`; }",
+        );
+        let model = one(&mapping, json!({}));
+        let words = mapping.step(model, "Pay", 0, 0).expect(MUST_CALL);
         assert_eq!(
-            mapping.state(&none, &facts([], true)).expect(MUST_CALL),
-            "true"
+            (words.said.as_str(), words.seconds, words.guard.as_str()),
+            ("Pay", None, "")
+        );
+        assert_eq!(mapping.cause(model, 0, "Rule").expect(MUST_CALL), None);
+        let state = mapping.state(model, 0).expect(MUST_CALL);
+        assert_eq!(
+            (state.state.as_str(), state.detail, state.group),
+            ("true ", None, None)
         );
     }
 
-    #[test_case("fn guard(a, b, c) { \" [offline] \" }" => "offline"; "brackets and space go")]
-    #[test_case("fn guard(a) { () }" => ""; "nothing is no words")]
-    #[test_case("fn guard(a) { 3 }" => "3"; "a number reads as text")]
-    fn guard_words(source: &str) -> String {
-        let mapping = mapping(&format!("fn state(v) {{ \"s\" }}\n{source}"));
-        let none = vars(json!({}));
-        mapping.guard("Retry", &none, &none).expect(MUST_CALL)
+    #[test]
+    fn facts_hold_the_enabled_set_and_whether_the_state_is_settled() {
+        let mapping = mapping(
+            r#"export const readerActions = ["Pay"];
+            export const state = (v, facts) => `${facts.enabled.has("Pay")} ${facts.enabled.size} ${facts.settled}`;"#,
+        );
+        let model = mapping
+            .load_model(
+                &[vars(json!({})), vars(json!({}))],
+                &[vec!["Pay"], vec!["Pay", "Tick"]],
+                None,
+            )
+            .expect(MUST_LOAD);
+        let labels: Vec<String> = (0..2)
+            .map(|index| mapping.state(model, index).expect(MUST_CALL).state)
+            .collect();
+        assert_eq!(labels, ["true 1 true", "true 2 false"]);
+    }
+
+    #[test_case("() => \" [offline] \"" => "offline"; "brackets and space go")]
+    #[test_case("() => undefined" => ""; "nothing is no words")]
+    #[test_case("() => 3" => "3"; "a number reads as text")]
+    fn guard_words(guard: &str) -> String {
+        let mapping = mapping(&format!("{STATE_S}export const guard = {guard};"));
+        let model = one(&mapping, json!({}));
+        mapping.step(model, "Retry", 0, 0).expect(MUST_CALL).guard
     }
 
     #[test_case("5" => Some(5.0); "whole seconds")]
     #[test_case("1.5" => Some(1.5); "fractions")]
-    #[test_case("()" => None; "nothing")]
+    #[test_case("undefined" => None; "nothing")]
+    #[test_case("null" => None; "null")]
     #[test_case("\"\"" => None; "empty text")]
     fn timer_seconds(returned: &str) -> Option<f64> {
-        let mapping = mapping(&format!(
-            "fn state(v) {{ \"s\" }}\nfn timer(action) {{ {returned} }}"
-        ));
-        let none = vars(json!({}));
-        mapping.timer("Retry", &none, &none).expect(MUST_CALL)
+        let mapping = mapping(&format!("{STATE_S}export const timer = () => {returned};"));
+        let model = one(&mapping, json!({}));
+        mapping.step(model, "Retry", 0, 0).expect(MUST_CALL).seconds
     }
 
-    #[test_case("0"; "zero")]
-    #[test_case("-1.5"; "negative")]
-    #[test_case("\"soon\""; "words")]
-    fn timer_refuses_what_is_not_a_wait(returned: &str) {
-        let mapping = mapping(&format!(
-            "fn state(v) {{ \"s\" }}\nfn timer(action) {{ {returned} }}"
-        ));
-        let none = vars(json!({}));
-        let error = mapping.timer("Retry", &none, &none).expect_err("refused");
-        assert!(
-            matches!(
-                error,
-                MappingError::Returned {
-                    function: TIMER,
-                    ..
-                }
-            ),
-            "{error}"
-        );
+    #[test_case("0" => "0"; "zero")]
+    #[test_case("-1.5" => "-1.5"; "negative")]
+    #[test_case("\"soon\"" => "\"soon\""; "words")]
+    fn timer_refuses_what_is_not_a_wait(returned: &str) -> String {
+        let mapping = mapping(&format!("{STATE_S}export const timer = () => {returned};"));
+        let model = one(&mapping, json!({}));
+        let error = mapping.step(model, "Retry", 0, 0).expect_err("refused");
+        let MappingError::Returned { function, got, .. } = error else {
+            panic!("refused for what it returned: {error}");
+        };
+        assert_eq!(function, "timer");
+        got
     }
 
     #[test_case("" => matches MappingError::NoState { .. }; "no state")]
-    #[test_case("fn state(v) { \"s\" }\nlet quiet = 1;" => matches MappingError::Statement { .. }; "top level statement")]
-    #[test_case("fn state(v, facts, extra) { \"s\" }" => matches MappingError::Arity { function: STATE, most: 2, given: 3, .. }; "too many arguments")]
-    #[test_case("fn state(v) { \"s\" " => matches MappingError::Parse { .. }; "parse error")]
-    #[test_case("fn state(v) { \"s\" }\nfn legend() { #{ broken: \"x\" } }" => matches MappingError::Returned { function: LEGEND, .. }; "unknown legend key")]
-    #[test_case("fn state(v) { \"s\" }\nfn region_names() { [\"one\"] }" => matches MappingError::Returned { function: REGION_NAMES, .. }; "one region name")]
-    #[test_case("fn state(v) { \"s\" }\nfn reader_actions() { [1] }" => matches MappingError::Returned { function: READER_ACTIONS, .. }; "action that is not a name")]
-    #[test_case("fn state(v) { \"s\" }\nfn group_colors() { #{ Done: \"#fff\" } }" => matches MappingError::Returned { function: GROUP_COLORS, .. }; "colors as a map lose their order")]
+    #[test_case("export const state = \"s\";" => matches MappingError::NoState { .. }; "a state that is not a function")]
+    #[test_case("export function state(v) { return \"s\"" => matches MappingError::Syntax { .. }; "parse error")]
+    #[test_case("import fs from \"fs\";\nexport const state = () => \"s\";" => matches MappingError::Module { line: 1, .. }; "an import")]
+    #[test_case("\nexport default function state() { return \"s\"; }" => matches MappingError::Module { line: 2, .. }; "a default export")]
+    #[test_case("export const { state } = { state: () => \"s\" };" => matches MappingError::Module { .. }; "a destructured export")]
+    #[test_case("export * from \"./other.mjs\";" => matches MappingError::Module { .. }; "a re-export")]
+    #[test_case("throw new Error(\"boom\");" => matches MappingError::Load { .. }; "a module that throws")]
+    #[test_case("for (;;) {}" => matches MappingError::Load { message, .. } if message.contains(RAN_TOO_LONG); "a module that never ends")]
+    #[test_case("export const state = () => \"s\";\nexport const legend = { broken: \"x\" };" => matches MappingError::Constant { .. }; "unknown legend key")]
+    #[test_case("export const state = () => \"s\";\nexport const regionNames = [\"one\"];" => matches MappingError::Constant { .. }; "one region name")]
+    #[test_case("export const state = () => \"s\";\nexport const readerActions = [1];" => matches MappingError::Constant { .. }; "action that is not a name")]
+    #[test_case("export const state = () => \"s\";\nexport const groupColors = [[\"Done\", \"#fff\"]];" => matches MappingError::Constant { .. }; "colors as pairs")]
     fn refused_mapping(source: &str) -> MappingError {
-        Mapping::parse(NAME, source).expect_err("refused")
+        Mapping::parse(NAME, source).err().expect("refused")
+    }
+
+    #[test]
+    fn a_refused_constant_says_what_it_got() {
+        let error = Mapping::parse(NAME, &format!("{STATE_S}export const readerActions = [1];"))
+            .err()
+            .expect("refused");
+        assert_eq!(
+            error.to_string(),
+            "Test.map.mjs: readerActions must be an array of action names; got [1]"
+        );
     }
 
     #[test_case("v.count" => "1"; "a number")]
     #[test_case("v.missing" => "nothing"; "a variable the state lacks")]
     fn state_must_be_text(body: &str) -> String {
-        let mapping = mapping(&format!("fn state(v) {{ {body} }}"));
-        let error = mapping
-            .state(&vars(json!({"count": 1})), &facts([], false))
-            .expect_err("refused");
+        let error = label(
+            &format!("export const state = (v) => {body};"),
+            json!({"count": 1}),
+        )
+        .expect_err("refused");
         let MappingError::Returned { function, got, .. } = error else {
             panic!("refused for what it returned: {error}");
         };
@@ -998,43 +906,129 @@ mod tests {
         got
     }
 
-    #[test_case("let keys = v.keys(); keys.sort(); keys.reduce(|all, key| all + key + \" \", \"\")" => "note retries "; "keys")]
-    #[test_case("v.note.values().len().to_string()" => "1"; "values")]
-    #[test_case("`${v.len()} ${v.note.len()}`" => "2 1"; "len")]
-    #[test_case("`${#{}.is_empty()} ${v.note.is_empty()}`" => "true false"; "is_empty")]
-    fn a_second_models_state_hides_what_it_lacks(body: &str) -> String {
-        let Json::Object(state) = json!({"note": {"text": "hi"}, "retries": 0}) else {
-            panic!("vars are an object");
+    #[test_case("export function state(v) {\n\treturn v.a.b;\n}" => "Test.map.mjs: state() failed: TypeError: cannot read property 'b' of undefined (line 2, column 9)"; "a type error")]
+    #[test_case("export function state(v) {\n\tundeclared = 1;\n}" => "Test.map.mjs: state() failed: ReferenceError: undeclared is not defined (line 2, column 2)"; "the module is strict")]
+    #[test_case("export function state() {\n\tthrow \"plain\";\n}" => "Test.map.mjs: state() failed: \"plain\""; "a thrown value")]
+    fn a_failed_call_says_where(source: &str) -> String {
+        label(source, json!({})).expect_err("failed").to_string()
+    }
+
+    #[test]
+    fn a_failed_detail_names_detail() {
+        let mapping = mapping(&format!("{STATE_S}export const detail = (v) => v.a.b;"));
+        let model = one(&mapping, json!({}));
+        let error = mapping.state(model, 0).expect_err("failed");
+        assert!(
+            matches!(&error, MappingError::Call { function, .. } if function == DETAIL),
+            "{error}"
+        );
+    }
+
+    #[test_case("Object.keys(v).sort().join(\" \")" => "note retries"; "keys")]
+    #[test_case("Object.keys(v.note).join(\" \")" => "text"; "nested keys")]
+    #[test_case("`${\"rev\" in v.note} ${\"count\" in v}`" => "false false"; "in")]
+    #[test_case("JSON.stringify(v)" => r#"{"note":{"text":"hi"},"retries":0}"#; "json")]
+    #[test_case("String(v.other)" => "undefined"; "a field neither model has")]
+    #[test_case("(() => { try { return String(v.count); } catch { return \"caught\"; } })()" => "caught"; "a caught read")]
+    fn a_second_models_state_reads_what_it_has(body: &str) -> String {
+        second_label(body).expect(MUST_CALL)
+    }
+
+    #[test_case("v.count" => "count"; "a variable")]
+    #[test_case("v.note.rev" => "note.rev"; "a nested field")]
+    #[test_case("v.count[0]" => "count"; "an index into it")]
+    #[test_case("v.count.toString()" => "count"; "a method of it")]
+    #[test_case("[v.note].map((note) => note.rev).join()" => "note.rev"; "through a callback")]
+    fn a_second_models_state_refuses_what_it_lacks(body: &str) -> String {
+        let error = second_label(body).expect_err("refused");
+        let MappingError::Lacks { message, .. } = &error else {
+            panic!("refused as lacking: {error}");
         };
+        let (field, at) = message
+            .strip_prefix(&format!("{SECOND_LABEL} has no "))
+            .and_then(|rest| rest.split_once(", and the mapping reads "))
+            .expect("upstream's message");
+        assert!(
+            at.starts_with(&format!("v.{field} on its states.")),
+            "{message}"
+        );
+        field.to_owned()
+    }
+
+    #[test]
+    fn a_lacked_read_says_what_upstream_says() {
+        let error = second_label("v.note.rev").expect_err("refused");
+        assert_eq!(
+            error.to_string(),
+            "Test.map.mjs: the fix has no note.rev, and the mapping reads v.note.rev on its states. Label states and steps only from what both models have, or test \"rev\" in v.note first."
+        );
+    }
+
+    fn second_label(body: &str) -> Result<String, MappingError> {
+        let mapping = mapping(&format!("export const state = (v) => {body};"));
         let lacks = [
             vec!["note".to_owned(), "rev".to_owned()],
             vec!["count".to_owned()],
         ];
-        let mapping = mapping(&format!("fn state(v) {{ {body} }}")).for_lacking_states();
-        mapping
-            .state(
-                &lacking_value(&state, &lacks, &Arc::from("the fix")),
-                &facts([], false),
+        let model = mapping
+            .load_model(
+                &[vars(json!({"note": {"text": "hi"}, "retries": 0}))],
+                &[Vec::new()],
+                Some((&lacks, SECOND_LABEL)),
             )
-            .expect(MUST_CALL)
+            .expect(MUST_LOAD);
+        mapping.state(model, 0).map(|words| words.state)
     }
 
     #[test]
-    fn a_runaway_loop_stops() {
-        let mapping = mapping("fn state(v) { loop {} }");
-        let error = mapping
-            .state(&vars(json!({})), &facts([], false))
-            .expect_err("refused");
-        assert!(
-            matches!(
-                error,
-                MappingError::Call {
-                    function: STATE,
-                    ..
-                }
-            ),
-            "{error}"
+    fn one_run_serves_every_label() {
+        let mapping = mapping(
+            "let calls = 0;\nexport function state() { calls += 1; return String(calls); }",
         );
+        let model = mapping
+            .load_model(
+                &[vars(json!({})), vars(json!({}))],
+                &[Vec::new(), Vec::new()],
+                None,
+            )
+            .expect(MUST_LOAD);
+        let labels: Vec<String> = [0, 1, 0]
+            .into_iter()
+            .map(|index| mapping.state(model, index).expect(MUST_CALL).state)
+            .collect();
+        assert_eq!(labels, ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn named_export_clauses_are_read() {
+        let source = "function label() { return \"s\"; }\nfunction words(a) { return a.toLowerCase(); }\nexport { label as state, words as \"step\" };";
+        let mapping = mapping(source);
+        let model = one(&mapping, json!({}));
+        assert_eq!(mapping.state(model, 0).expect(MUST_CALL).state, "s");
+        assert_eq!(
+            mapping.step(model, "Pay", 0, 0).expect(MUST_CALL).said,
+            "pay"
+        );
+    }
+
+    #[test]
+    fn labels_are_deterministic() {
+        let source = "export const state = () => `${Math.random()} ${Date.now()}`;";
+        let first = label(source, json!({})).expect(MUST_CALL);
+        assert_eq!(label(source, json!({})).expect(MUST_CALL), first);
+    }
+
+    #[test]
+    fn a_runaway_label_stops_and_the_mapping_stays_stopped() {
+        let mapping = mapping("export function state() { for (;;) {} }");
+        let model = one(&mapping, json!({}));
+        for _ in 0..2 {
+            let error = mapping.state(model, 0).expect_err("stopped");
+            assert!(
+                matches!(&error, MappingError::Call { function, message, .. } if function == STATE && message.contains(RAN_TOO_LONG)),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1044,23 +1038,28 @@ mod tests {
         assert!(source.contains(
             "// Variables: pc, inputOk, snap, read, out, aside, spec, noted, wrote, broke, exitCode."
         ));
-        assert!(source.contains("\t\t\"Start\": \"Start\",\n"), "{source}");
+        assert!(source.contains("\t\"Start\": \"Start\",\n"), "{source}");
         let mapping = mapping(&source);
         let model = explore(&fixture("OutputFolder.tla"), &fixture("OutputFolder.cfg"))
             .expect(MUST_EXPLORE);
-        let first = value(&model.states[model.initial[0]]);
-        let label = mapping.state(&first, &facts([], false)).expect(MUST_CALL);
+        let enabled = vec![Vec::new(); model.states.len()];
+        let loaded = mapping
+            .load_model(&model.states, &enabled, None)
+            .expect(MUST_LOAD);
+        let first = model.initial[0];
+        let label = mapping.state(loaded, first).expect(MUST_CALL).state;
         assert!(
             label.starts_with('{') && label.contains("\"pc\""),
             "{label}"
         );
-        assert_eq!(
-            mapping.step("Start", &first, &first).expect(MUST_CALL),
-            "Start"
-        );
-        assert_eq!(
-            mapping.step("Unknown", &first, &first).expect(MUST_CALL),
-            "Unknown"
-        );
+        for action in ["Start", "Unknown"] {
+            assert_eq!(
+                mapping
+                    .step(loaded, action, first, first)
+                    .expect(MUST_CALL)
+                    .said,
+                action
+            );
+        }
     }
 }

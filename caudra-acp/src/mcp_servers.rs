@@ -10,7 +10,7 @@ use tracing::warn;
 
 use crate::errors::invalid_params;
 
-const REMOTE_SESSION_SERVERS: &str =
+pub(crate) const REMOTE_SESSION_SERVERS: &str =
     "session MCP servers are disabled for remote Workcell sessions";
 
 /// Servers the client injects on `session/new` and `session/load`. A transport we

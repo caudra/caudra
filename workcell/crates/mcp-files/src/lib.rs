@@ -50,7 +50,7 @@ pub use group::fit_index_output;
 pub use group::{fit_glob_output, fit_grep_output};
 #[cfg(feature = "index")]
 pub use index::*;
-pub use model_text::ModelText;
+pub use model_text::{ModelText, limit_clamped_notice};
 #[cfg(feature = "index")]
 pub use prepared::PreparedFileIndex;
 pub use prepared::{

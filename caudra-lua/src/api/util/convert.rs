@@ -20,11 +20,11 @@ pub(crate) fn lua_tool_result(values: mlua::MultiValue) -> Result<String, String
 
 /// Convert a [`serde_json::Value`] into a Lua value by hand.
 ///
-/// mlua's `to_value` looks like the easy path, but monty turns on serde_json's
-/// `arbitrary_precision` feature for the whole workspace. With it, a number
-/// serializes as a little tagged struct instead of a plain scalar, so plugins
-/// end up with a Lua table where they asked for a number. We walk the tree
-/// ourselves to keep numbers as numbers.
+/// mlua's `to_value` looks like the easy path, but any dependency that turns on
+/// serde_json's `arbitrary_precision` feature turns it on for the whole build.
+/// With it, a number serializes as a little tagged struct instead of a plain
+/// scalar, so plugins end up with a Lua table where they asked for a number. We
+/// walk the tree ourselves to keep numbers as numbers.
 pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
     Ok(match value {
         JsonValue::Null => Value::Nil,

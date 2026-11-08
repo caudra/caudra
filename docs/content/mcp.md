@@ -75,22 +75,22 @@ Earlier versions read a top-level `defer_tools` key and a per-server `always_loa
 
 Every tool definition in a request costs tokens on every request, and a server can ship more than 100 tools when a task needs three. Changing the definitions costs more: providers cache a request from its start, so a tool array that changes when a server connects or a tool loads makes the provider read the whole conversation again at full price.
 
-So the model never sees an MCP tool definition. It reaches your servers by writing Python in the [`code`](/docs/code/) tool, the same fixed tool it uses for computation and history search:
+So the model never sees an MCP tool definition. It reaches your servers by writing JavaScript or TypeScript in the [`code`](/docs/code/) tool, the same fixed tool it uses for computation and history search:
 
-```python
-issues = await github.list_issues(owner="caudra", repo="caudra")
-[issue["title"] for issue in issues if issue["comments"] > 10]
+```ts
+const issues = await github.list_issues({ owner: "caudra", repo: "caudra" });
+return issues.filter((issue) => issue.comments > 10).map((issue) => issue.title);
 ```
 
 `code` is declared in every session, with or without servers. A server that connects, reconnects, fails, or changes its tools never changes the tool definitions or the system prompt, and plan mode keeps `code` too. See [The prompt cache](/docs/configuration/#the-prompt-cache).
 
-A snippet can filter, join, and summarise results before the model reads anything. Only what it prints and the value of its last expression come back, so a list of 500 issues can come back as three lines.
+A snippet can filter, join, and summarise results before the model reads anything. Only what it prints and the value it returns come back, so a list of 500 issues can come back as three lines.
 
 ### The server list
 
 The model learns what it can call from a `# MCP servers` [reminder](/docs/context/#what-caudra-writes-on-your-behalf) in the conversation. [Add an MCP server](/docs/configuration/#add-an-mcp-server) shows one.
 
-Each server has a header line with its state: connected with its tool count, `connecting`, `awaiting trust`, `needs login`, or `failed` with the error. The server's [instructions](#server-instructions) follow its header. Then come its tools, one line each, as a Python signature with the first sentence of the tool's description.
+Each server has a header line with its state: connected with its tool count, `connecting`, `awaiting trust`, `needs login`, or `failed` with the error. The server's [instructions](#server-instructions) follow its header. Then come its tools, one line each, as a TypeScript signature with the first sentence of the tool's description.
 
 The list aims to stay within about 2,000 tokens. Every server keeps its header and instructions, and the tool lines share the rest. Servers take turns adding their cheapest remaining tool, so one large server cannot push the others out. The list says whether it is complete. When it is not, a header reads like `showing 40 of 117 tools`, and the model finds the rest with `mcp.search()`.
 
@@ -102,45 +102,34 @@ A [system prompt profile](/docs/system-prompts/#choose-tool-availability) can ma
 
 ### Calling tools
 
-Each server is a Python namespace, and each of its tools is an async function of that namespace. Call a tool with keyword arguments, or with one dict of them, and `await` the result. Run independent calls together with `asyncio.gather`:
+Each server is a namespace, and each of its tools is an async method of that namespace. Call a tool with one object of arguments and `await` the result. A call starts when the snippet makes it, so independent calls run together under `Promise.all`:
 
-```python
-import asyncio
-
-issue, pulls = await asyncio.gather(
-    github.get_issue(owner="caudra", repo="caudra", issue_number=42),
-    github.list_pull_requests(owner="caudra", repo="caudra"),
-)
+```ts
+const [issue, pulls] = await Promise.all([
+  github.get_issue({ owner: "caudra", repo: "caudra", issue_number: 42 }),
+  github.list_pull_requests({ owner: "caudra", repo: "caudra" }),
+]);
+return { title: issue.title, open_pulls: pulls.length };
 ```
 
 Up to 8 calls run at once, and one run makes at most 100. The `mcp` module answers four calls beside the namespaces, and `help("github")` lists one server's tools with their signatures:
 
 | Function | What it returns |
 |---|---|
-| `mcp.search(query, server=None, limit=10, offset=0)` | The connected tools that match `query`, best first, with their exact signatures and full descriptions. It finds tools the list leaves out. `limit` goes up to 50 |
-| `mcp.servers()` | Every enabled server, with its state, tool count, and whether it offers resources |
+| `await mcp.search(query, { server, limit, offset })` | The connected tools that match `query`, best first, with their exact signatures and full descriptions. It finds tools the list leaves out. `limit` defaults to 10 and goes up to 50 |
+| `await mcp.servers()` | Every enabled server, with its state, tool count, and whether it offers resources |
 | `await mcp.resources(server)` | The [resources](#resources) and resource templates a server offers |
 | `await mcp.read_resource(server, uri)` | The contents of one resource |
 
-Snippets run in a Python subset on the bundled Monty worker. Top-level `await` works. There is no filesystem, network, subprocess, class inheritance, or third-party package. [The Python subset](/docs/code/#the-python-subset) lists the standard modules it offers.
+Snippets are the body of an async function, run on a JavaScript runtime with no file system, network, or timers. [The JavaScript runtime](/docs/code/#the-javascript-runtime) describes what it offers.
 
 ### Results and errors
 
-A tool returns its `structuredContent` when it has one. Otherwise it returns its text, parsed when the text is a JSON object or array, and a list when there are several content blocks. An image or audio block comes back as a dict with its type, MIME type, and size. The model never receives the image or audio data itself.
+A tool returns its `structuredContent` when it has one. Otherwise it returns its text, parsed when the text is a JSON object or array, and a list when there are several content blocks. An image or audio block comes back as an object with its type, MIME type, and size. The model never receives the image or audio data itself.
 
-A failed call raises `RuntimeError`: the server reported an error, the server is not connected, or the result is larger than 8 MiB. A refused call raises `PermissionError`: you declined it, plan mode or a read-only agent does not allow it, or the tool is disabled. A snippet can catch either and carry on. A misspelt tool name raises with the closest name and a hint to search, and a missing argument, or one the tool does not take, raises `TypeError` that names it.
+A failed call throws an `Error`: the server reported an error, the server is not connected, or the result is larger than 8 MiB. A refused call throws a `PermissionError`: you declined it, plan mode or a read-only agent does not allow it, or the tool is disabled. A snippet can catch either and carry on.
 
-Before a snippet runs, it is checked against the signatures of the tools it calls, so a misspelt tool or an argument of the wrong type stops it before any call is made, with the closest name and the line. Later runs of the same agent are checked too, but not the variables they take from earlier runs, because those runs alone knew their types.
-
-Some slips have only one possible meaning, so Caudra fixes them before the snippet runs. It imports a standard module the snippet uses without importing it, such as `asyncio` in `asyncio.gather`. It drops `await` before `help()`, removes a Markdown fence around the whole snippet, drops JavaScript's `const`, `let`, or `var` before an assignment, passes a JavaScript object given as a call's only argument, such as `gh.list({state: "open"})`, as keyword arguments, drops `return` from a snippet's last line, since a snippet ends on its value, and lines up a line indented deeper than its block, such as one that starts with a stray space, with that block, since Python goes deeper only after a line ending in `:`. A deeper block that names a server or a host function is left alone, because its indent may be all that is left of a missing `if` or loop, and lining it up would make its calls run every time. `asyncio.gather(..., return_exceptions=True)` works: each failed call settles as its exception while the others still answer. Each fix is found in the parsed snippet, so text in a string or comment is never touched, and the fixed snippet is parsed again: fixes that would leave it unreadable are not made. Each fix keeps the snippet's line numbers, so errors still point at the line the model wrote. The card lists the fixes, and the model reads in the result what it did wrong and the lines as repaired, numbered as it wrote them, so it can avoid the slip next time. The conversation keeps the snippet as the model wrote it.
-
-A snippet written in JavaScript or TypeScript runs as Python when every part of it has a Python form that keeps its meaning. Caudra translates declarations, `await`, `Promise.all`, object and array literals, property reads, `map`, `filter`, `find`, `some`, and `every` callbacks, `for…of` loops, template literals, `console.log`, `JSON`, and common string and array methods, and drops TypeScript's types. The card lists the translation and shows the Python that ran, and the model reads that Python with its line numbers, since errors point at its lines. The conversation keeps the JavaScript as the model wrote it.
-
-A snippet with any part outside that set does not run, so a translation never guesses. That covers constructs such as `class`, `switch`, `for…in`, `try` with `catch`, `**`, regular expressions, and `reduce`, and a comparison between two values that are not literals, since JavaScript compares objects by identity and Python by value. Loose `==` is translated only against `null`, and `<`, `<=`, `>`, or `>=` only when one side is known to be a number, such as `item.count > 0`. It also covers a test on a bare value, such as `if (items)`, and a default such as `r.items || []`, because an empty list is true in JavaScript and false in Python. A call to a server that the snippet neither awaits nor gathers with `Promise.all` is refused too, since Python would never make it.
-
-A translated snippet still runs as Python, so a few results read differently than in JavaScript. `true`, `null`, and lists inside a string or `console.log` print as Python writes them, such as `True`, `None`, and `['a']`. Dividing whole numbers gives a decimal, such as `5.0`. `.length` counts characters, so an emoji counts once, and on an object counts its keys. `console.error` prints with the rest of the output. Reading a property or index that does not exist stops the run with an error instead of giving `undefined`, except in a test such as `r.next == null`. So does comparing a number with something that is not a number, such as `"10" > 5`, and dividing by zero, where JavaScript converts or gives `Infinity`.
-
-Code that is not valid Python never runs. The error says what kind of code a snippet is: module code, so `return` belongs only inside a function, and Python, so JavaScript is named as such, together with the part that kept it from being translated and its line.
+Before a snippet runs, Caudra [type-checks](/docs/code/#type-checking) it against the input schema of every tool the session reaches, so a misspelt tool, a missing argument, an argument the tool does not take, or one of the wrong type stops it before any call is made, with the line and column. A tool whose server declares an output schema has a typed result too.
 
 Calls that ran before a failure keep their effects. When a run fails, the model reads why, followed by every server call the run made and how each ended, so it can check before it repeats one. The list names each call as the snippet wrote it, such as `my_server.get_sum`. Stopping the turn cancels the run and the calls it has in flight.
 
@@ -148,28 +137,28 @@ Calls that ran before a failure keep their effects. When a run fails, the model 
 
 With a [decision endpoint](/docs/providers/#decision-endpoints) active, a snippet can judge what a server returned before any of it reaches the model. `decisions.decide()` gives typed answers about one item, and `decisions.rerank()` keeps the candidates relevant to a query, best first:
 
-```python
-issues = await github.list_issues(owner="caudra", repo="caudra", state="open")
-titles = [issue["title"] for issue in issues]
-ranked = await decisions.rerank("crashes when saving a file", titles, threshold=0.5, top_k=10)
-[issues[entry["index"]]["number"] for entry in ranked]
+```ts
+const issues = await github.list_issues({ owner: "caudra", repo: "caudra", state: "open" });
+const titles = issues.map((issue) => issue.title);
+const ranked = await decisions.rerank("crashes when saving a file", titles, { threshold: 0.5, top_k: 10 });
+return ranked.map((entry) => issues[entry.index].number);
 ```
 
 Both belong to the `code` tool rather than to MCP, and work without any server. [Decisions and reranking](/docs/code/#decisions-and-reranking) describes their arguments, limits, and rows on the card.
 
 ### Variables between runs
 
-Variables that a run defines are still there in the next run of the same agent, so a snippet can fetch once and filter in later runs. See [Variables between runs](/docs/code/#variables-between-runs).
+Variables last for one run. A snippet that fetches once and filters in later runs keeps the result with `store(key, value)` and reads it back with `load(key)`. See [Variables between runs](/docs/code/#variables-between-runs).
 
 ### Where snippets run
 
-Snippets always run on this machine, because your MCP servers are clients of this Caudra process, even when the session's other tools run on a [remote Workcell](/docs/remote-workspaces/). Each server call passes the same permission check as a direct call would. [Where snippets run](/docs/code/#where-snippets-run) covers the worker process, its limits, and what happens in a build without it.
+Snippets always run on this machine, because your MCP servers are clients of this Caudra process, even when the session's other tools run on a [remote Workcell](/docs/remote-workspaces/). Each server call passes the same permission check as a direct call would. [Where snippets run](/docs/code/#where-snippets-run) covers the runtime and its limits.
 
 A run that starts while servers are still making their first connection waits for them, so every server that comes up is in reach.
 
 ### Servers with a code mode of their own
 
-Some servers wrap their tools in a code tool of their own. Inside `code`, the model would then write Python that writes code for the server. Ask such a server for its plain tools when it offers them:
+Some servers wrap their tools in a code tool of their own. Inside `code`, the model would then write a snippet that writes code for the server. Ask such a server for its plain tools when it offers them:
 
 - **Cloudflare**: add `?codemode=false` to the URL of Cloudflare's MCP server at `mcp.cloudflare.com`.
 - **Executor**: add `?mode=passthrough` to get its search and invoke tools (see [Executor](#executor)).
@@ -184,7 +173,7 @@ A conversation from before code mode resumes and sends as before. When the model
 
 Server names are ASCII letters, digits, and hyphens, with no dots, and cannot be the name of a built-in tool. Permission rules, `agent.disabled_tools`, and profiles name a tool as `server.tool`, with the server's configured name and the tool's own MCP name, such as `github.list_issues`.
 
-In `code`, a server is a Python namespace and its tools are its functions. Each character other than an ASCII letter, digit, or `_` becomes `_`, so the `my-server` server is `my_server`, and a name that starts with a digit gets a leading `_`. A name that is a Python keyword gets a trailing `_`, such as `class_`. A namespace also gets a trailing `_` when it would hide a Python builtin, a standard module, a name earlier versions used such as `search` or `rerank`, `help`, or a module of the `code` tool such as `history` or `image`. So a server named `json` is `json_`. When two names come out the same, the later one in name order gets `_2`, then `_3`, so names stay the same whatever order servers connect in. The server list and `mcp.search()` always show the names to call.
+In `code`, a server is a namespace and its tools are its methods. Each character other than an ASCII letter, digit, or `_` becomes `_`, so the `my-server` server is `my_server`, and a name that starts with a digit gets a leading `_`. A server name that is a JavaScript or TypeScript keyword gets a trailing `_`, such as `class_`. A namespace also gets a trailing `_` when it would hide a JavaScript global such as `JSON` or `Math`, a name earlier versions used such as `search` or `rerank`, `help`, `store`, `load`, `console`, or a module of the `code` tool such as `history` or `image`. So a server named `delete` is `delete_`. A tool keeps its name as a method even when it is a keyword, as in `github.delete`. When two names come out the same, the later one in name order gets `_2`, then `_3`, so names stay the same whatever order servers connect in. The server list and `mcp.search()` always show the names to call.
 
 See [Permissions](/docs/permissions/#mcp-tool-calls) for MCP call review and remembered decisions.
 
@@ -194,7 +183,7 @@ Generic MCP approvals are exact-input by default. The permission review shows th
 
 ## Results in the transcript
 
-A `code` card shows the snippet, numbered and highlighted as Python. Below it comes a row for each server call the snippet made, labelled `server › tool` with its status, then what the snippet printed, the value it returned, and why it stopped when it did not finish. The rows fill in while the snippet runs. A row uses the names permission prompts and rules use, so the snippet's `my_server.get_sum` call is the `my-server › get-sum` row.
+A `code` card shows the snippet, numbered and highlighted as TypeScript. Below it comes a row for each server call the snippet made, labelled `server › tool` with its status, then what the snippet printed, the value it returned, and why it stopped when it did not finish. The rows fill in while the snippet runs. A row uses the names permission prompts and rules use, so the snippet's `my_server.get_sum` call is the `my-server › get-sum` row.
 
 Open a call's row to see that call's own card, which the rest of this section describes. A call's card keeps up to 64 KiB of the result, and the snippet receives all of it.
 
@@ -210,7 +199,7 @@ Each block of the result is drawn by its type. A text block that is a whole JSON
 
 A card can also show the result as raw data when that shows something the card does not. That is a card a [recognised server](#recognised-servers) draws its own way, and a card whose `structuredContent` no text block repeats. Such a card ends with a `click for raw` row. The raw view shows each JSON object or array as an open tree, where a click on any `{` or `[` row folds or opens that part, and any other text exactly as the server wrote it, followed by the `structuredContent` under its name. Click `click for the card` to switch back. Changing the `/view` keeps the choice.
 
-When the server gives a tool a title, the label shows the title in place of the tool name. While a call runs, the progress the server reports shows beside the label, such as `3/10 · indexing`. A result the server marks as an error draws the card as failed, and the call raises `RuntimeError` with the server's error text.
+When the server gives a tool a title, the label shows the title in place of the tool name. While a call runs, the progress the server reports shows beside the label, such as `3/10 · indexing`. A result the server marks as an error draws the card as failed, and the call throws an `Error` with the server's error text.
 
 A card also lists the questions the server asked during the call (see [Server questions](#server-questions)), with each answer and who gave it. When a structured result does not match the output schema the tool declared, the card says so. The call still succeeds, and the log records the mismatch.
 
@@ -267,7 +256,7 @@ url = "https://mcp.executor.sh/mcp?elicitation_mode=native"
 
 `/mcp` shows the same advice for an Executor server in model mode.
 
-Executor's own tool takes code, so through [code mode](#code-mode) the model writes Python that sends code to Executor. Add `?mode=passthrough` to the URL to get four plain tools in its place:
+Executor's own tool takes code, so through [code mode](#code-mode) the model writes a snippet that sends code to Executor. Add `?mode=passthrough` to the URL to get four plain tools in its place:
 
 | Tool | What it does |
 |---|---|
@@ -276,7 +265,7 @@ Executor's own tool takes code, so through [code mode](#code-mode) the model wri
 | `search` | Finds a service's tools, with their IDs and input schemas |
 | `invoke` | Calls one tool by its ID |
 
-The model can then call them from Python like any other server's tools. Caudra asks before an `invoke` as it does for any MCP tool call. `/mcp` suggests this option for an Executor server whose URL lacks it.
+The model can then call them from a snippet like any other server's tools. Caudra asks before an `invoke` as it does for any MCP tool call. `/mcp` suggests this option for an Executor server whose URL lacks it.
 
 ```toml
 [mcp.executor]
@@ -393,7 +382,7 @@ A mention resolves only when its server is running and the URI is one the server
 
 When you send the message, Caudra reads the resource and adds it ahead of your message, the way it adds a [mentioned file](/docs/context/#mention-a-file-with): text inline, and an image as a real image when the model supports vision. Anything else becomes a line with its type and size. Resource text shares the per-turn budget of mentioned files, and text past it is cut with a note.
 
-The model reads resources from Python in [`code`](#calling-tools): `await mcp.resources(server)` lists the resources and templates a server offers, and `await mcp.read_resource(server, uri)` reads one. `mcp.servers()` says which servers offer any. Reading works in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). It asks first, and the prompt offers to always allow reads from that server for the conversation, the project, or every project.
+The model reads resources from a snippet in [`code`](#calling-tools): `await mcp.resources(server)` lists the resources and templates a server offers, and `await mcp.read_resource(server, uri)` reads one. `mcp.servers()` says which servers offer any. Reading works in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). It asks first, and the prompt offers to always allow reads from that server for the conversation, the project, or every project.
 
 ## Prompts
 

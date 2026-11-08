@@ -872,6 +872,7 @@ mod tests {
         },
         components::{Overlay, keybindings::key},
     };
+    use caudra_agent::session::control::QueueControl;
     use caudra_agent::workspace_transfer::{InventoryNode, OrchestrationLimits};
     use caudra_config::sandbox::{Revision, SandboxName};
     use caudra_storage::{id::CaudraId, workspace_binding::StoredWorkspaceBinding};
@@ -1109,8 +1110,9 @@ mod tests {
             scope: Box::new(scope),
         });
         ready.recv_timeout(TIMEOUT).unwrap();
-        let (queued, dispatch) = queue();
-        queued.push(QueueItem::Compact { run_id: 1 });
+        let (shared, dispatch) = queue();
+        let queued = shared.sender().clone();
+        queued.push(QueueItem::compact(1));
         assert!(dispatch.claim_idle(0).is_empty());
         assert_eq!(queued.len(), 1);
         let mut other = test_app();

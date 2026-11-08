@@ -24,6 +24,7 @@ const EXPIRES_FIELD: &str = "expires";
 const REFRESH_FIELD: &str = "refresh";
 const WORKCELL_AUTH_DIR: &str = "workcell";
 const DECISION_AUTH_DIR: &str = "decisions";
+const IMAGE_AUTH_DIR: &str = "images";
 const WORKCELL_CREDENTIAL_VERSION: u32 = 1;
 const WORKCELL_CREDENTIAL_FILE_MAX_BYTES: usize = MAX_WORKCELL_BEARER_TOKEN_BYTES + 1024;
 
@@ -359,8 +360,9 @@ fn workcell_auth_lock_path(dir: &StateDir, name: &WorkcellCredentialName) -> Pat
         .join(format!("{name}.lock"))
 }
 
-fn decision_auth_path(
+fn named_auth_path(
     dir: &StateDir,
+    kind: &str,
     name: &str,
     extension: &str,
 ) -> Result<PathBuf, StorageError> {
@@ -368,8 +370,35 @@ fn decision_auth_path(
     Ok(dir
         .persistent_path()
         .join(AUTH_DIR)
-        .join(DECISION_AUTH_DIR)
+        .join(kind)
         .join(format!("{name}.{extension}")))
+}
+
+fn load_named_credentials(
+    dir: &StateDir,
+    kind: &str,
+    name: &str,
+) -> Result<Option<ProviderCredentials>, StorageError> {
+    try_load_auth(&named_auth_path(dir, kind, name, "json")?)
+}
+
+fn save_named_credentials(
+    dir: &StateDir,
+    kind: &str,
+    name: &str,
+    api_key: &str,
+) -> Result<(), StorageError> {
+    let _lock = exclusive_state_lock(&named_auth_path(dir, kind, name, "lock")?, AUTH_FILE_MODE)?;
+    let credentials = ProviderCredentials {
+        api_key: api_key.to_owned(),
+        host: None,
+    };
+    save_auth(&named_auth_path(dir, kind, name, "json")?, &credentials)
+}
+
+fn delete_named_credentials(dir: &StateDir, kind: &str, name: &str) -> Result<bool, StorageError> {
+    let _lock = exclusive_state_lock(&named_auth_path(dir, kind, name, "lock")?, AUTH_FILE_MODE)?;
+    delete_auth(&named_auth_path(dir, kind, name, "json")?)
 }
 
 fn load_auth<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -600,7 +629,7 @@ pub fn load_decision_credentials(
     dir: &StateDir,
     name: &str,
 ) -> Result<Option<ProviderCredentials>, StorageError> {
-    try_load_auth(&decision_auth_path(dir, name, "json")?)
+    load_named_credentials(dir, DECISION_AUTH_DIR, name)
 }
 
 pub fn save_decision_credentials(
@@ -608,17 +637,32 @@ pub fn save_decision_credentials(
     name: &str,
     api_key: &str,
 ) -> Result<(), StorageError> {
-    let _lock = exclusive_state_lock(&decision_auth_path(dir, name, "lock")?, AUTH_FILE_MODE)?;
-    let credentials = ProviderCredentials {
-        api_key: api_key.to_owned(),
-        host: None,
-    };
-    save_auth(&decision_auth_path(dir, name, "json")?, &credentials)
+    save_named_credentials(dir, DECISION_AUTH_DIR, name, api_key)
 }
 
 pub fn delete_decision_credentials(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
-    let _lock = exclusive_state_lock(&decision_auth_path(dir, name, "lock")?, AUTH_FILE_MODE)?;
-    delete_auth(&decision_auth_path(dir, name, "json")?)
+    delete_named_credentials(dir, DECISION_AUTH_DIR, name)
+}
+
+/// The key saved for an image backend, such as `bfl` or a custom
+/// `[images.<name>]` endpoint.
+pub fn load_image_credentials(
+    dir: &StateDir,
+    name: &str,
+) -> Result<Option<ProviderCredentials>, StorageError> {
+    load_named_credentials(dir, IMAGE_AUTH_DIR, name)
+}
+
+pub fn save_image_credentials(
+    dir: &StateDir,
+    name: &str,
+    api_key: &str,
+) -> Result<(), StorageError> {
+    save_named_credentials(dir, IMAGE_AUTH_DIR, name, api_key)
+}
+
+pub fn delete_image_credentials(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
+    delete_named_credentials(dir, IMAGE_AUTH_DIR, name)
 }
 
 #[cfg(test)]
@@ -843,7 +887,7 @@ mod tests {
         let loaded = load_decision_credentials(&dir, NAME).unwrap().unwrap();
         assert_eq!(loaded.api_key, KEY);
         assert!(loaded.host.is_none());
-        let path = decision_auth_path(&dir, NAME, "json").unwrap();
+        let path = named_auth_path(&dir, DECISION_AUTH_DIR, NAME, "json").unwrap();
         assert!(path.ends_with(format!("{AUTH_DIR}/{DECISION_AUTH_DIR}/{NAME}.json")));
         #[cfg(unix)]
         assert_eq!(
@@ -855,6 +899,32 @@ mod tests {
         assert!(delete_decision_credentials(&dir, NAME).unwrap());
         assert!(load_decision_credentials(&dir, NAME).unwrap().is_none());
         assert!(!delete_decision_credentials(&dir, NAME).unwrap());
+    }
+
+    #[test]
+    fn image_and_decision_keys_of_one_name_stay_apart() {
+        const NAME: &str = "openai";
+        const DECISION_KEY: &str = "sk-decision";
+        const IMAGE_KEY: &str = "sk-image";
+
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        save_decision_credentials(&dir, NAME, DECISION_KEY).unwrap();
+        save_image_credentials(&dir, NAME, IMAGE_KEY).unwrap();
+
+        assert_eq!(
+            load_image_credentials(&dir, NAME).unwrap().unwrap().api_key,
+            IMAGE_KEY
+        );
+        assert!(delete_image_credentials(&dir, NAME).unwrap());
+        assert!(load_image_credentials(&dir, NAME).unwrap().is_none());
+        assert_eq!(
+            load_decision_credentials(&dir, NAME)
+                .unwrap()
+                .unwrap()
+                .api_key,
+            DECISION_KEY
+        );
     }
 
     #[test_case("", NameError::Empty; "empty")]

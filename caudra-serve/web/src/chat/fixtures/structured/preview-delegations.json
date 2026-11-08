@@ -1,0 +1,18 @@
+{
+  "preview": {
+    "preview": null,
+    "size": null,
+    "body": null,
+    "roster": null,
+    "todos": null,
+    "patch": null,
+    "delegations": [
+      {
+        "parent_tool_use_id": "structured-call",
+        "name": "Review",
+        "prompt": "Read the diff."
+      }
+    ],
+    "complete": false
+  }
+}

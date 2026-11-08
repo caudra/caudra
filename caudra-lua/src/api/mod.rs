@@ -6,7 +6,6 @@ pub(crate) mod env;
 pub(crate) mod r#fn;
 pub(crate) mod fs;
 pub(crate) mod image;
-pub(crate) mod interpreter;
 pub(crate) mod json;
 pub(crate) mod keymap;
 pub(crate) mod log;
@@ -91,10 +90,6 @@ pub(crate) fn create_caudra_global(
     split::split__register(&caudra, lua)?;
     version::version__register(&caudra, lua)?;
     caudra.set("async", r#async::create_async_table(lua)?)?;
-    caudra.set(
-        "interpreter",
-        interpreter::create_interpreter_table(lua, permissions)?,
-    )?;
     caudra.set("agent", agent::create_agent_table(lua)?)?;
     caudra.set(
         "keymap",

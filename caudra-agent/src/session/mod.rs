@@ -1,0 +1,47 @@
+mod cancel;
+pub mod changes;
+pub mod choice;
+mod compaction;
+pub mod control;
+pub mod events;
+pub mod goal;
+pub mod peer_steward;
+pub mod persist;
+pub mod queue;
+mod resources;
+pub mod scheduler;
+mod sender;
+pub mod session_queue;
+mod settings;
+pub mod sidecars;
+pub mod snapshot;
+pub mod transition;
+pub mod turn;
+pub mod work;
+
+pub use cancel::{ArmedRun, RunCancels};
+pub use compaction::{Compaction, Selection, compact_between_runs};
+pub use events::{
+    BacklogLimits, EventEncoder, NativeSubscription, RemoteEnvelope, RemoteEvent,
+    RemoteSubscription, SequencedEnvelope, SessionEvent, SessionEvents, TAB_BACKLOG,
+};
+pub use resources::{SessionReadResources, SessionResourceSlot};
+pub use sender::{EnvelopeSender, WeakEnvelopeSender};
+pub use settings::LiveSettings;
+#[cfg(any(test, feature = "test-support"))]
+pub use sidecars::StartContextHold;
+pub use sidecars::{
+    BtwPrompt, PrefixPublisher, SessionSidecars, SharedBtwPrompt, SidecarDeps, ToolsPreviewSource,
+};
+pub use snapshot::{
+    PendingAsk, RunBoundary, SelectedMode, SessionGoal, SessionSelection, SessionSnapshot,
+    SessionState, SessionStateChange,
+};
+pub use turn::{
+    BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RemoteRefresh, RunKind, SessionCwd,
+    ToolSurface, TurnAssembler, TurnRoute, TurnSession, TurnWiring,
+};
+pub use work::{
+    ClientAutomations, HeldAutomationEvents, ObservedSession, PlanEntry, SaveResponder,
+    SessionAutomations, SessionRuntimes, SessionSave, WorkStart, WorkflowStart,
+};

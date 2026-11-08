@@ -9,7 +9,6 @@ pub mod execution;
 mod file_tracker;
 pub mod grep;
 pub(crate) mod image_bytes;
-pub mod interpreter_bridge;
 pub mod json_repair;
 pub mod native;
 mod output_so_far;
@@ -35,8 +34,8 @@ pub use registry::{
 };
 pub use report::{ToolReport, ToolState, builtin_report};
 
+use crate::AnswerBroker;
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -63,13 +62,14 @@ use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentMode, EventSender, SharedBuf, SubagentHistoryStore, SubagentProgress,
 };
+use caudra_config::providers::ProvidersConfig;
 use caudra_config::{Feature, FeatureFlags, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::RequestOptions;
 use caudra_providers::calibration;
+use caudra_providers::images::images_available;
 use caudra_providers::provider::Provider;
 use caudra_providers::{Model, TokenScale};
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{StoredSecret, list_accounts};
 use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -311,27 +311,19 @@ pub fn feature_exclusions(features: FeatureFlags) -> impl Iterator<Item = &'stat
 }
 
 /// Same gate for tools that need a credential the user may not have. Offering
-/// `image_generate` to someone with no ChatGPT subscription only buys a tool
-/// call that always fails. Read every time rather than cached: logging in
-/// mid-session is the expected recovery from that tool's own error message.
+/// `image_generate` to someone with no image backend signed in only buys a
+/// tool call that always fails. Read every time rather than cached: signing
+/// in mid-session is the expected recovery from that tool's own error.
 pub fn credential_exclusions() -> &'static [&'static str] {
-    exclusions_without(openai_subscription_available())
-}
-
-fn openai_subscription_available() -> bool {
-    StateDir::resolve().is_ok_and(|dir| {
-        list_accounts(&dir, OPENAI_PROVIDER_SLUG).is_ok_and(|accounts| {
-            accounts
-                .iter()
-                .any(|(_, account)| matches!(account.secret, StoredSecret::OAuth(_)))
-        })
-    })
+    exclusions_without(
+        StateDir::resolve().is_ok_and(|dir| images_available(&dir, &ProvidersConfig::load())),
+    )
 }
 
 /// Split from the lookup so the policy is testable without depending on
 /// whether the machine running the tests happens to be logged in.
-fn exclusions_without(openai_subscription: bool) -> &'static [&'static str] {
-    if openai_subscription {
+fn exclusions_without(images_available: bool) -> &'static [&'static str] {
+    if images_available {
         &[]
     } else {
         &[IMAGE_GENERATE_TOOL_NAME]
@@ -352,8 +344,6 @@ pub const FILE_INDEX_TOOL_NAME: &str = "file_index";
 pub const FILE_READ_TOOL_NAME: &str = "file_read";
 pub const FILE_WRITE_TOOL_NAME: &str = "file_write";
 pub const IMAGE_GENERATE_TOOL_NAME: &str = "image_generate";
-/// The only backend `image_generate` can reach today.
-const OPENAI_PROVIDER_SLUG: &str = "openai";
 pub const MEMORY_TOOL_NAME: &str = "memory";
 pub const QUESTION_TOOL_NAME: &str = "question";
 pub const REQUEST_SECRET_TOOL_NAME: &str = "request_secret";
@@ -556,7 +546,7 @@ pub struct ToolContext {
     /// The tool result in this conversation that acknowledges owned job admission.
     /// Unlike the display root, this never names a call in a parent agent's history.
     pub local_root_tool_use_id: Option<String>,
-    pub user_response_rx: Option<Arc<async_lock::Mutex<flume::Receiver<String>>>>,
+    pub answers: Option<Arc<AnswerBroker>>,
     pub loaded_instructions: LoadedInstructions,
     pub cancel: CancelToken,
     pub mcp: Option<McpSession>,
@@ -717,34 +707,24 @@ pub fn expand_tilde(path: &str) -> Result<String, String> {
     }
 }
 
-pub fn resolve_path(path: &str) -> Result<String, String> {
-    let expanded = expand_tilde(path)?;
-
-    if Path::new(&expanded).is_relative() {
-        let cwd = env::current_dir().map_err(|e| format!("cwd error: {e}"))?;
-        Ok(cwd.join(&expanded).to_string_lossy().into_owned())
-    } else {
-        Ok(expanded)
-    }
+/// `path` as a session reads it: `~` expanded, a relative one under `cwd`, the
+/// session's directory, which one process serving sessions in many
+/// directories cannot take from its own.
+pub fn resolve_path(path: &str, cwd: &Path) -> Result<String, String> {
+    Ok(cwd.join(expand_tilde(path)?).to_string_lossy().into_owned())
 }
 
-pub fn resolve_search_path(path: Option<&str>) -> Result<String, String> {
-    match path {
-        Some(p) => resolve_path(p),
-        None => env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(|e| format!("cwd error: {e}")),
-    }
-}
-
-static CWD: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok());
 static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(caudra_storage::paths::home);
 
-pub(crate) fn relative_path(path: &str) -> String {
+/// The directory a test session works in, for calls that name no path.
+#[cfg(test)]
+pub(crate) const TEST_ROOT: &str = "/project";
+
+/// `path` as a session's tool output names it: relative under `root`, the
+/// session's directory, then under `~`, else absolute.
+pub fn relative_path(path: &str, root: &Path) -> String {
     let p = Path::new(path);
-    if let Some(cwd) = CWD.as_deref()
-        && let Ok(rel) = p.strip_prefix(cwd)
-    {
+    if let Ok(rel) = p.strip_prefix(root) {
         return format_rel("", ".", rel);
     }
     if let Some(home) = HOME.as_deref()
@@ -869,13 +849,13 @@ impl Provider for NullProvider {
     }
 }
 
-pub fn interpreter_ctx(
+pub fn standalone_tool_ctx(
     mode: &AgentMode,
     event_tx: &EventSender,
     cancel: CancelToken,
     permissions: Arc<PermissionManager>,
     file_tracker: Arc<FileReadTracker>,
-    user_response_rx: Option<Arc<async_lock::Mutex<flume::Receiver<String>>>>,
+    answers: Option<Arc<AnswerBroker>>,
     registry: Arc<ToolRegistry>,
 ) -> ToolContext {
     static PROVIDER: LazyLock<Arc<dyn Provider>> = LazyLock::new(|| Arc::new(NullProvider));
@@ -905,7 +885,7 @@ pub fn interpreter_ctx(
         tool_use_id: None,
         root_tool_use_id: None,
         local_root_tool_use_id: None,
-        user_response_rx,
+        answers,
         loaded_instructions: LoadedInstructions::new(),
         cancel,
         mcp: None,
@@ -948,7 +928,7 @@ pub fn interpreter_ctx(
 pub fn cli_tool_ctx(project_cwd: &Path) -> ToolContext {
     let (tx, _rx) = flume::unbounded::<crate::Envelope>();
     let event_tx = crate::EventSender::new(tx, 0);
-    interpreter_ctx(
+    standalone_tool_ctx(
         &AgentMode::Build,
         &event_tx,
         CancelToken::none(),
@@ -995,10 +975,13 @@ pub mod test_support {
     struct GuardedInvocation;
 
     impl registry::ToolInvocation for GuardedInvocation {
-        fn start_header(&self) -> registry::HeaderFuture {
+        fn start_header(&self, _root: &Path) -> registry::HeaderFuture {
             registry::HeaderFuture::Ready(registry::HeaderResult::plain("mock".into()))
         }
-        fn permission_scopes(&self) -> registry::BoxFuture<'_, Option<registry::PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> registry::BoxFuture<'a, Option<registry::PermissionScopes>> {
             Box::pin(std::future::ready(Some(
                 registry::PermissionScopes::single("guarded".into()),
             )))
@@ -1037,7 +1020,7 @@ pub mod test_support {
     struct NamedInvocation;
 
     impl registry::ToolInvocation for NamedInvocation {
-        fn start_header(&self) -> registry::HeaderFuture {
+        fn start_header(&self, _root: &Path) -> registry::HeaderFuture {
             registry::HeaderFuture::Ready(registry::HeaderResult::plain(MOCK_TOOL_OUTPUT.into()))
         }
         fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> registry::ExecFuture<'a> {
@@ -1109,7 +1092,7 @@ pub mod test_support {
                 &fallback_tx
             }
         };
-        let mut ctx = interpreter_ctx(
+        let mut ctx = standalone_tool_ctx(
             mode,
             event_tx,
             CancelToken::none(),
@@ -1150,7 +1133,7 @@ pub mod test_support {
     ) -> ToolContext {
         let (tx, _rx) = flume::unbounded::<crate::Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let mut ctx = interpreter_ctx(
+        let mut ctx = standalone_tool_ctx(
             mode,
             &event_tx,
             CancelToken::none(),
@@ -1163,6 +1146,26 @@ pub mod test_support {
         ctx
     }
 
+    /// A context whose session runs in `cwd` under the configured `rules`,
+    /// wherever the test process runs.
+    #[cfg(test)]
+    pub(crate) fn stub_ctx_in(
+        cwd: &Path,
+        rules: Vec<caudra_config::PermissionRule>,
+    ) -> ToolContext {
+        stub_ctx_with_permissions(
+            &AgentMode::Build,
+            Arc::new(PermissionManager::new_nonpersistent(
+                caudra_config::PermissionsConfig {
+                    rules,
+                    ..Default::default()
+                },
+                cwd.to_path_buf(),
+                Arc::default(),
+            )),
+        )
+    }
+
     /// A context with a user to ask: its permission prompts go out on `event_tx`, for a test to
     /// answer through `permissions`.
     pub fn stub_ctx_asking(
@@ -1170,14 +1173,13 @@ pub mod test_support {
         permissions: Arc<PermissionManager>,
         event_tx: &EventSender,
     ) -> ToolContext {
-        let (_replies, user_responses) = flume::unbounded();
-        interpreter_ctx(
+        standalone_tool_ctx(
             mode,
             event_tx,
             CancelToken::none(),
             permissions,
             Arc::new(FileReadTracker::new()),
-            Some(Arc::new(async_lock::Mutex::new(user_responses))),
+            Some(Arc::default()),
             Arc::new(ToolRegistry::new()),
         )
     }
@@ -1185,6 +1187,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::fs::{self, File};
 
     use tempfile::TempDir;
@@ -1229,13 +1232,13 @@ mod tests {
         );
     }
 
-    #[test_case(true  ; "subscribed_user_is_offered_image_generate")]
-    #[test_case(false ; "unsubscribed_user_never_learns_it_exists")]
-    fn image_generate_is_gated_on_an_openai_subscription(subscribed: bool) {
-        let excluded = exclusions_without(subscribed);
+    #[test_case(true  ; "signed_in_user_is_offered_image_generate")]
+    #[test_case(false ; "signed_out_user_never_learns_it_exists")]
+    fn image_generate_is_gated_on_an_image_backend(available: bool) {
+        let excluded = exclusions_without(available);
         assert_eq!(
             excluded.contains(&IMAGE_GENERATE_TOOL_NAME),
-            !subscribed,
+            !available,
             "a tool that can only fail must not be advertised"
         );
     }
@@ -1393,23 +1396,20 @@ mod tests {
         fs::write(dir.path().join("bin.dat"), b"hello \x00 binary").unwrap();
         let dir_str = dir.path().to_string_lossy().to_string();
 
-        let mut params = grep::GrepParams::new("hello".into());
-        params.path = Some(dir_str.clone());
+        let params = grep::GrepParams::new("hello".into(), dir_str.clone());
         let (_, entries) = grep::grep_search(params).unwrap();
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"a.txt"));
         assert!(paths.contains(&"b.rs"));
         assert!(!paths.contains(&"bin.dat"));
 
-        let mut params = grep::GrepParams::new("hello".into());
-        params.path = Some(dir_str.clone());
+        let mut params = grep::GrepParams::new("hello".into(), dir_str.clone());
         params.include = Some("*.rs".into());
         let (_, entries) = grep::grep_search(params).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "b.rs");
 
-        let mut params = grep::GrepParams::new("zzzznotfound".into());
-        params.path = Some(dir_str);
+        let params = grep::GrepParams::new("zzzznotfound".into(), dir_str);
         let (_, entries) = grep::grep_search(params).unwrap();
         assert!(entries.is_empty());
     }
@@ -1420,8 +1420,7 @@ mod tests {
         let file = dir.path().join("demo.rs");
         fs::write(&file, "fn main() {}\n").unwrap();
 
-        let mut params = grep::GrepParams::new("fn main".into());
-        params.path = Some(file.to_string_lossy().into());
+        let params = grep::GrepParams::new("fn main".into(), file.to_string_lossy().into());
         let (_, entries) = grep::grep_search(params).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "demo.rs");
@@ -1430,8 +1429,7 @@ mod tests {
     #[test]
     fn grep_search_invalid_regex_returns_error() {
         let dir = TempDir::new().unwrap();
-        let mut params = grep::GrepParams::new("[invalid".into());
-        params.path = Some(dir.path().to_string_lossy().into());
+        let params = grep::GrepParams::new("[invalid".into(), dir.path().to_string_lossy().into());
         let err = grep::grep_search(params).unwrap_err();
         assert!(err.contains(grep::INVALID_REGEX), "got: {err}");
     }
@@ -1441,8 +1439,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("span.rs"), "fn foo() {\n    bar\n}\n").unwrap();
 
-        let mut params = grep::GrepParams::new("(?s)foo.*\\n}".into());
-        params.path = Some(dir.path().to_string_lossy().into());
+        let params =
+            grep::GrepParams::new("(?s)foo.*\\n}".into(), dir.path().to_string_lossy().into());
         let (_, entries) = grep::grep_search(params).unwrap();
         assert_eq!(entries.len(), 1);
         let lines = &entries[0].groups[0].lines;
@@ -1458,8 +1456,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut params = grep::GrepParams::new("A|B".into());
-        params.path = Some(dir.path().to_string_lossy().into());
+        let mut params = grep::GrepParams::new("A|B".into(), dir.path().to_string_lossy().into());
         params.context_before = 1;
         params.context_after = 1;
         let (_, entries) = grep::grep_search(params).unwrap();
@@ -1489,8 +1486,7 @@ mod tests {
 
         let mut reference: Option<Vec<(String, usize, bool)>> = None;
         for _ in 0..20 {
-            let mut params = grep::GrepParams::new("needle".into());
-            params.path = Some(path_str.clone());
+            let mut params = grep::GrepParams::new("needle".into(), path_str.clone());
             params.limit = 1000;
             let (_, entries) = grep::grep_search(params).unwrap();
 
@@ -1519,8 +1515,7 @@ mod tests {
             fs::write(root.join(format!("m_{i}.rs")), "hit\n").unwrap();
         }
 
-        let mut params = grep::GrepParams::new("hit".into());
-        params.path = Some(root.to_string_lossy().into());
+        let mut params = grep::GrepParams::new("hit".into(), root.to_string_lossy().into());
         params.limit = 3;
         let (_, entries) = grep::grep_search(params).unwrap();
 
@@ -1586,11 +1581,11 @@ mod tests {
             ("/etc/hosts", "/etc/hosts"),
         ];
         for (input, expected) in cases {
-            assert_eq!(relative_path(input), *expected, "input: {input}");
+            assert_eq!(relative_path(input, &cwd), *expected, "input: {input}");
         }
 
         let no_partial = format!("{}sibling/file.txt", home.display());
-        assert_eq!(relative_path(&no_partial), no_partial);
+        assert_eq!(relative_path(&no_partial, &cwd), no_partial);
     }
 
     #[test]
@@ -1599,14 +1594,14 @@ mod tests {
         let home = caudra_storage::paths::home().unwrap();
 
         assert_eq!(
-            resolve_path("~/foo/bar").unwrap(),
+            resolve_path("~/foo/bar", &cwd).unwrap(),
             home.join("foo/bar").to_string_lossy()
         );
-        assert_eq!(resolve_path("~").unwrap(), home.to_string_lossy());
+        assert_eq!(resolve_path("~", &cwd).unwrap(), home.to_string_lossy());
         assert_eq!(expand_tilde("src/main.rs").unwrap(), "src/main.rs");
         assert_eq!(expand_tilde("~other/file.rs").unwrap(), "~other/file.rs");
         assert_eq!(
-            resolve_path("src/main.rs").unwrap(),
+            resolve_path("src/main.rs", &cwd).unwrap(),
             cwd.join("src/main.rs").to_string_lossy()
         );
 
@@ -1618,12 +1613,12 @@ mod tests {
             #[allow(clippy::join_absolute_paths)]
             let expected = cwd.join("/etc/hosts");
             assert_eq!(
-                resolve_path("/etc/hosts").unwrap(),
+                resolve_path("/etc/hosts", &cwd).unwrap(),
                 expected.to_string_lossy()
             );
         }
         #[cfg(not(windows))]
-        assert_eq!(resolve_path("/etc/hosts").unwrap(), "/etc/hosts");
+        assert_eq!(resolve_path("/etc/hosts", &cwd).unwrap(), "/etc/hosts");
     }
 
     #[test]

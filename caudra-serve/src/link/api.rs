@@ -1,0 +1,381 @@
+//! The hub's routes for linked nodes: `GET /api/link`, where a node dials
+//! in, and `/api/nodes`, where the command line and any signed-in device list
+//! the paired nodes, invite one more, rename one, and revoke one.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::{Extension, Json, Router};
+use caudra_link::control::{Policy, ProcessKind};
+use caudra_link::transport::WebSocketTransport;
+use caudra_link::{LinkError, Session};
+use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
+use http::{HeaderValue, StatusCode};
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use url::{Url, form_urlencoded};
+
+use super::{LinkHub, NodeKind};
+use crate::Peer;
+use crate::acp_socket::{CONNECTION_UPGRADE, WEBSOCKET, handshake_key};
+use crate::instance::HTTP_SCHEME;
+use crate::routes::AppState;
+
+pub(crate) const LINK_PATH: &str = "/api/link";
+pub(crate) const NODES_PATH: &str = "/api/nodes";
+pub(crate) const INVITATIONS_PATH: &str = "/api/nodes/invitations";
+pub(crate) const NODE_PATH: &str = "/api/nodes/{id}";
+/// What a process on this machine asks the server's socket to switch to
+/// before it sends link records.
+pub(crate) const LINK_PROTOCOL: &str = "caudra-link/1";
+const NO_NODE: &str = "No node with this id is paired with this server\n";
+const NO_LINK_UPGRADE: &str =
+    "Open this route as a WebSocket, or upgrade it to caudra-link/1 on the server's socket\n";
+const NOT_SAVED: &str =
+    "The node is denied until the server can save its revocation; see the server's log\n";
+const NO_INVITATION: &str = "The server could not mint an invitation; see the server's log\n";
+const NO_REGISTRY: &str = "The server could not read its paired nodes; see the server's log\n";
+
+/// An invitation that pairs one node within five minutes: one URL for each
+/// address the node may dial, all for the same single use.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NodeInvitation {
+    pub urls: Vec<String>,
+    /// UTC milliseconds.
+    pub expires_at: u64,
+}
+
+/// A node, as `GET /api/nodes` lists it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NodeView {
+    pub id: String,
+    pub label: String,
+    pub kind: NodeKind,
+    pub online: bool,
+    pub instances: Vec<InstanceView>,
+    pub sessions: SessionCounts,
+    pub scopes: BTreeSet<String>,
+    /// UTC milliseconds, as for every time below; `None` for a process of
+    /// this machine, which pairs with nothing.
+    pub created_at: Option<u64>,
+    pub last_seen: Option<u64>,
+    pub revoked_at: Option<u64>,
+}
+
+/// One process of a node with a link open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InstanceView {
+    pub instance: String,
+    pub process_kind: ProcessKind,
+    pub pid: u32,
+    pub app_version: String,
+    pub linked_at: u64,
+    pub policy: PolicyView,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct SessionCounts {
+    pub total: usize,
+    /// Held by a process whose link ended.
+    pub offline: usize,
+}
+
+/// One instance's policy, as it last told the hub.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PolicyView {
+    pub revision: u64,
+    pub paused: bool,
+    pub allow_new_sessions: bool,
+    /// The folders the node opens projects under.
+    pub roots: Vec<String>,
+    pub max_permission_mode: String,
+    pub services: BTreeSet<String>,
+}
+
+impl From<Policy> for PolicyView {
+    fn from(policy: Policy) -> Self {
+        Self {
+            revision: policy.revision.0,
+            paused: policy.paused,
+            allow_new_sessions: policy.allow_new_sessions,
+            roots: policy.roots,
+            max_permission_mode: policy.max_permission_mode,
+            services: policy.services,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Relabel {
+    label: String,
+}
+
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(NODES_PATH, get(list))
+        .route(INVITATIONS_PATH, post(invite))
+        .route(NODE_PATH, patch(relabel).delete(revoke))
+}
+
+fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {
+    state.nodes.links().map_err(|unavailable| {
+        Box::new((StatusCode::SERVICE_UNAVAILABLE, format!("{unavailable}\n")).into_response())
+    })
+}
+
+/// `GET /api/nodes`: every node paired, and each process of this machine
+/// linked now.
+async fn list(State(state): State<Arc<AppState>>) -> Response {
+    let links = match links(&state) {
+        Ok(links) => links,
+        Err(refusal) => return *refusal,
+    };
+    match links.views().await {
+        Ok(views) => Json(views).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "could not read the paired nodes");
+            (StatusCode::INTERNAL_SERVER_ERROR, NO_REGISTRY).into_response()
+        }
+    }
+}
+
+/// `POST /api/nodes/invitations`: an invitation for each address another
+/// device reaches the server at, or its own address for a server on
+/// loopback alone, which pairs a node of this machine.
+async fn invite(State(state): State<Arc<AppState>>) -> Response {
+    let links = match links(&state) {
+        Ok(links) => links,
+        Err(refusal) => return *refusal,
+    };
+    let addresses: Vec<Url> = match state.pair_addresses.as_slice() {
+        [] => vec![state.bound],
+        reachable => reachable.to_vec(),
+    }
+    .iter()
+    .filter_map(|address| dial_url(*address))
+    .collect();
+    match links.invite(&addresses).await {
+        Ok(invitation) => Json(invitation).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "could not mint a node invitation");
+            (StatusCode::INTERNAL_SERVER_ERROR, NO_INVITATION).into_response()
+        }
+    }
+}
+
+/// The route of node `id`, which no character of `id` can leave.
+pub(crate) fn node_path(id: &str) -> String {
+    let encoded: String = form_urlencoded::byte_serialize(id.as_bytes()).collect();
+    format!("{NODES_PATH}/{encoded}")
+}
+
+fn dial_url(address: SocketAddr) -> Option<Url> {
+    Url::parse(&format!("{HTTP_SCHEME}{address}")).ok()
+}
+
+/// `PATCH /api/nodes/{id}` with `{"label": …}`.
+async fn relabel(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(relabel): Json<Relabel>,
+) -> Response {
+    let links = match links(&state) {
+        Ok(links) => links,
+        Err(refusal) => return *refusal,
+    };
+    match links.relabel(&id, &relabel.label).await {
+        Ok(Some(view)) => Json(view).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
+        Err(error) => {
+            tracing::error!(node = %id, %error, "could not rename a node");
+            (StatusCode::INTERNAL_SERVER_ERROR, NO_REGISTRY).into_response()
+        }
+    }
+}
+
+/// `DELETE /api/nodes/{id}`: answers once the revocation is saved. Every
+/// link of the node closes either way, and none opens again.
+async fn revoke(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let links = match links(&state) {
+        Ok(links) => links,
+        Err(refusal) => return *refusal,
+    };
+    match links.revoke(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
+        Err(error) => {
+            tracing::error!(node = %id, %error, "could not save a node's revocation");
+            (StatusCode::INTERNAL_SERVER_ERROR, NOT_SAVED).into_response()
+        }
+    }
+}
+
+/// `GET /api/link`: a WebSocket on the server's port, or on its socket an
+/// upgrade to `caudra-link/1`, then link records. It takes no credential:
+/// the handshake that follows proves the node's keys.
+pub(crate) async fn upgrade(
+    State(state): State<Arc<AppState>>,
+    Extension(peer): Extension<Peer>,
+    request: Request,
+) -> Response {
+    let links = match links(&state) {
+        Ok(links) => Arc::clone(links),
+        Err(refusal) => return *refusal,
+    };
+    match peer {
+        Peer::Network(_) => upgrade_websocket(links, request),
+        #[cfg(unix)]
+        Peer::ControlSocket => local::upgrade(links, request),
+    }
+}
+
+fn upgrade_websocket(links: Arc<LinkHub>, mut request: Request) -> Response {
+    let Ok(key) = handshake_key(request.headers()) else {
+        return (StatusCode::BAD_REQUEST, NO_LINK_UPGRADE).into_response();
+    };
+    let Ok(accept) = HeaderValue::from_str(&derive_accept_key(key.as_bytes())) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let upgrading = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        let session = match upgrading.await {
+            Ok(upgraded) => accept_websocket(&links, upgraded).await,
+            Err(error) => Err(LinkError::Io(io::Error::other(error))),
+        };
+        serve_session(links, session).await;
+    });
+    switching(WEBSOCKET, Some(accept))
+}
+
+async fn accept_websocket(links: &LinkHub, upgraded: Upgraded) -> Result<Session, LinkError> {
+    let frames = WebSocketTransport.accept(TokioIo::new(upgraded)).await?;
+    links.accept(frames).await
+}
+
+async fn serve_session(links: Arc<LinkHub>, session: Result<Session, LinkError>) {
+    match session {
+        Ok(session) => links.serve(session).await,
+        Err(error) => tracing::info!(%error, code = ?error.close_code(), "refused a link"),
+    }
+}
+
+/// The answer that switches the connection to `protocol`.
+fn switching(protocol: &'static str, accept: Option<HeaderValue>) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(UPGRADE, HeaderValue::from_static(protocol));
+    headers.insert(CONNECTION, HeaderValue::from_static(CONNECTION_UPGRADE));
+    if let Some(accept) = accept {
+        headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
+    }
+    response
+}
+
+/// Links over the server's socket, which only this user can open: the
+/// process's uid is checked again before the handshake, which then proves
+/// either the state's own key, for a process sharing the server's state, or
+/// a paired node's.
+#[cfg(unix)]
+pub(crate) mod local {
+    use std::io;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::sync::Arc;
+
+    use axum::extract::Request;
+    use axum::response::{IntoResponse, Response};
+    use caudra_link::transport::{Transport, UnixTransport};
+    use caudra_link::{HANDSHAKE_DEADLINE, LinkError, Session};
+    use http::StatusCode;
+    use http::header::{CONNECTION, UPGRADE};
+    use hyper::upgrade::Upgraded;
+    use hyper_util::rt::TokioIo;
+    use rustix::net::{RecvFlags, recv};
+    use rustix::process::getuid;
+    use tokio::net::UnixStream;
+    use tokio::task;
+
+    use super::{LINK_PROTOCOL, LinkHub, NO_LINK_UPGRADE, serve_session, switching};
+    use crate::acp_socket::{CONNECTION_UPGRADE, single};
+
+    /// The first record's length, magic and version come before its mode.
+    const MODE_OFFSET: usize = 10;
+    const LOCAL_MODE: u8 = 3;
+    const SENT_EARLY: &str = "a process sent link records before the upgrade";
+
+    pub(super) fn upgrade(links: Arc<LinkHub>, mut request: Request) -> Response {
+        let upgrades = single(request.headers(), UPGRADE) == Some(LINK_PROTOCOL);
+        let connection = single(request.headers(), CONNECTION)
+            .is_some_and(|value| value.eq_ignore_ascii_case(CONNECTION_UPGRADE));
+        if !(upgrades && connection) {
+            return (StatusCode::BAD_REQUEST, NO_LINK_UPGRADE).into_response();
+        }
+        let upgrading = hyper::upgrade::on(&mut request);
+        tokio::spawn(async move {
+            let session = match upgrading.await {
+                Ok(upgraded) => accept(&links, upgraded).await,
+                Err(error) => Err(LinkError::Io(io::Error::other(error))),
+            };
+            serve_session(links, session).await;
+        });
+        switching(LINK_PROTOCOL, None)
+    }
+
+    async fn accept(links: &LinkHub, upgraded: Upgraded) -> Result<Session, LinkError> {
+        let parts = upgraded
+            .downcast::<TokioIo<UnixStream>>()
+            .map_err(|_| LinkError::Protocol(SENT_EARLY))?;
+        if !parts.read_buf.is_empty() {
+            return Err(LinkError::Protocol(SENT_EARLY));
+        }
+        let (stream, local) = peek_mode(parts.io.into_inner()).await?;
+        let transport = UnixTransport {
+            verify_uid: own_uid,
+        };
+        if local {
+            links.accept_local(transport.local(stream).await?).await
+        } else {
+            links.accept(transport.accept(stream).await?).await
+        }
+    }
+
+    /// Admits only a peer that runs as this user.
+    pub(crate) fn own_uid(uid: u32) -> Result<(), LinkError> {
+        if uid == getuid().as_raw() {
+            Ok(())
+        } else {
+            Err(LinkError::Authentication)
+        }
+    }
+
+    /// Whether the first record asks for a link of the state's own key,
+    /// waiting at most the handshake's deadline for it.
+    async fn peek_mode(stream: UnixStream) -> Result<(UnixStream, bool), LinkError> {
+        let stream = stream.into_std()?;
+        let (stream, mode) = task::spawn_blocking(move || peek(stream))
+            .await
+            .map_err(io::Error::other)??;
+        Ok((UnixStream::from_std(stream)?, mode == LOCAL_MODE))
+    }
+
+    fn peek(stream: StdUnixStream) -> io::Result<(StdUnixStream, u8)> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(HANDSHAKE_DEADLINE))?;
+        let mut first = [0; MODE_OFFSET + 1];
+        let peeked = recv(&stream, &mut first, RecvFlags::PEEK | RecvFlags::WAITALL)?;
+        stream.set_read_timeout(None)?;
+        stream.set_nonblocking(true)?;
+        if peeked.0 < first.len() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok((stream, first[MODE_OFFSET]))
+    }
+}

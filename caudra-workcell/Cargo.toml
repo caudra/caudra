@@ -9,8 +9,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "embedded-worker-smoke"
-path = "src/bin/embedded-worker-smoke.rs"
+name = "js-runtime-smoke"
+path = "src/bin/js-runtime-smoke.rs"
 test = false
 bench = false
 
@@ -40,7 +40,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 workcell-tool-contract = { workspace = true }
-workcell = { workspace = true, features = ["files-index", "web", "shell", "code-bundled", "source-code-graph-git", "environment", "host-contract", "snapshots"] }
+workcell = { workspace = true, features = ["files-index", "web", "shell", "code", "source-code-graph-git", "environment", "host-contract", "snapshots"] }
 workspace-hack.workspace = true
 
 [dev-dependencies]

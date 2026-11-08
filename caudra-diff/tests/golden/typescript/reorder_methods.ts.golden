@@ -1,0 +1,34 @@
+=== before
+export class Cart {
+  private items: Item[] = [];
+
+<~  clear(): void {
+    this.items = [];
+  }
+
+~>  add(item: Item): void {
+    const existing = this.items.find((entry) => entry.id === item.id);
+    if (existing) {
+      existing.quantity += item.quantity;
+    } else {
+      this.items.push(item);
+    }
+  }
+}
+=== after
+export class Cart {
+  private items: Item[] = [];
+
+  add(item: Item): void {
+    const existing = this.items.find((entry) => entry.id === item.id);
+    if (existing) {
+      existing.quantity += item.quantity;
+    } else {
+      this.items.push(item);
+    }
+  }
+<~
+  clear(): void {
+    this.items = [];
+  }
+~>}

@@ -1,0 +1,11 @@
+{
+  "output": {
+    "WriteCode": {
+      "path": "new.rs",
+      "byte_count": 13,
+      "lines": [
+        "fn main() {}"
+      ]
+    }
+  }
+}

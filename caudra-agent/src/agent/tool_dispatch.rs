@@ -1,9 +1,8 @@
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, VecDeque};
-use std::env;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -45,6 +44,7 @@ use crate::{
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
 use caudra_storage::decision_log::DecisionEffect;
+use caudra_storage::id::SessionRef;
 use caudra_storage::shell_runs::reading::Call;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 
@@ -849,8 +849,8 @@ async fn run_inner(
     ctx: &ToolContext,
     emit: &mut Emit<'_>,
 ) -> DispatchResult {
-    // Covers names re-entering from model JSON (batch children, `call_tool`,
-    // the interpreter bridge); streamed names are canonicalized in streaming.rs.
+    // Covers names re-entering from model JSON (batch children, `call_tool`);
+    // streamed names are canonicalized in streaming.rs.
     let name = canonical_tool_name(name, ctx);
     let local = ctx.local_tools.get(name);
     let entry = registry.get(name);
@@ -1102,12 +1102,14 @@ async fn run_inner(
             return done_error(refusal.failure, refusal.message);
         }
 
-        let header_result = invocation.start_header().await;
+        let header_result = invocation
+            .start_header(&ctx.permissions.project_cwd())
+            .await;
         let own_annotation = invocation.start_annotation();
         let mut forecast = if name == SHELL_TOOL
             && matches!(entry.source, ToolSource::Native { trusted: true, .. })
         {
-            shell_forecast(invocation.as_ref(), input, ctx).await
+            shell_forecast(invocation.as_ref(), input, ctx)
         } else {
             None
         };
@@ -1229,7 +1231,7 @@ async fn run_inner(
             owned.steering_observations = None;
             owned.steering_order.clear();
             owned.live_sink = None;
-            owned.user_response_rx = None;
+            owned.answers = None;
             owned.tool_use_id = Some(id.clone());
             let pending_report = Arc::new(PendingShellReport::default());
             let settlement = ShellSettlement {
@@ -1384,9 +1386,7 @@ async fn run_inner(
             });
         }
         if let Some(observation) = observation {
-            observation
-                .finish(&result, execution_ctx.cancel.is_cancelled())
-                .await;
+            observation.finish(&result, execution_ctx.cancel.is_cancelled());
         }
         let done = finish_invocation(id, tool_id, &entry.source, result, started.elapsed());
         if let Some(tracked) = tracked {
@@ -1420,7 +1420,7 @@ async fn execute_owned_shell(
     let observation = forecast.map(Forecast::begin);
     let result = invocation.execute(ctx).await;
     if let Some(observation) = observation {
-        observation.finish(&result, ctx.cancel.is_cancelled()).await;
+        observation.finish(&result, ctx.cancel.is_cancelled());
     }
     result
 }
@@ -1533,9 +1533,7 @@ async fn promote_at_limit(
             .around(&owned, invocation.execute(&execution))
             .await;
         if let Some(observation) = observation {
-            observation
-                .finish(&result, execution.cancel.is_cancelled())
-                .await;
+            observation.finish(&result, execution.cancel.is_cancelled());
         }
         let done = finish_invocation(call_id, call_tool, &call_source, result, started.elapsed());
         tracked.finish(&done);
@@ -1652,11 +1650,11 @@ fn promotion_notice(
     }
 }
 
-/// Asked after the verdict, of the command that will run. The first call of
-/// a process waits for the model to be trained. Off when
+/// Asked after the verdict, of the command that will run. Never waits: until
+/// the model is trained, only a literal sleep gets an ETA. Off when
 /// `[agent] shell_eta` is, for a shell that runs elsewhere, and for a context
 /// with no state dir to learn from.
-async fn shell_forecast(
+fn shell_forecast(
     invocation: &dyn ToolInvocation,
     input: &Value,
     ctx: &ToolContext,
@@ -1666,18 +1664,22 @@ async fn shell_forecast(
     }
     let shell_eta = ShellEta::shared(ctx.tool_output_store.as_ref()?.state_dir());
     let input = invocation.permission_input().unwrap_or(input);
-    let cwd = ctx.host_cwd.clone().or_else(|| env::current_dir().ok());
+    let cwd = ctx
+        .host_cwd
+        .clone()
+        .unwrap_or_else(|| ctx.permissions.project_cwd());
     let call = Call {
         command: input.get(BASH_COMMAND_FIELD)?.as_str()?,
         workdir: input.get(SHELL_WORKDIR_FIELD).and_then(Value::as_str),
-        cwd: cwd.as_deref().and_then(Path::to_str),
+        cwd: cwd.to_str(),
         timeout_secs: input.get(SHELL_TIMEOUT_FIELD).and_then(Value::as_f64),
     };
-    ctx.cancel
-        .race(shell_eta.forecast(&call, invocation.shell_timeout(), ctx.deadline))
-        .await
-        .ok()
-        .flatten()
+    shell_eta.forecast(
+        &call,
+        ctx.session_id.as_ref().map(SessionRef::id),
+        invocation.shell_timeout(),
+        ctx.deadline,
+    )
 }
 
 fn finish_invocation(
@@ -1955,7 +1957,7 @@ async fn enforce_permission(
                 intent,
                 input,
                 &ctx.event_tx,
-                ctx.user_response_rx.as_deref(),
+                ctx.answers.as_deref(),
                 id,
                 &ctx.cancel,
                 ctx.mode.plan_path(),
@@ -1965,7 +1967,7 @@ async fn enforce_permission(
             .await
             .map_err(|error| permission_refusal(ctx, &error))?;
     } else {
-        let scopes = inv.permission_scopes().await.unwrap_or_else(|| {
+        let scopes = inv.permission_scopes(ctx).await.unwrap_or_else(|| {
             crate::tools::PermissionScopes::single(crate::permissions::canonical_json(input))
         });
         ctx.permissions
@@ -1974,7 +1976,7 @@ async fn enforce_permission(
                 &scopes,
                 input,
                 &ctx.event_tx,
-                ctx.user_response_rx.as_deref(),
+                ctx.answers.as_deref(),
                 id,
                 &ctx.cancel,
                 ctx.mode.plan_path(),
@@ -2284,6 +2286,7 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, INVALID_TOOL_JSON_KEY, InvalidToolInput, Message, Role};
     use caudra_storage::StateDir;
+    use caudra_storage::deferred;
     use caudra_storage::id::SessionRef;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::shell_history::ShellExecutionState;
@@ -2466,13 +2469,16 @@ mod tests {
         fn shell_timeout(&self) -> Option<Duration> {
             self.tool.timeout
         }
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(CONTROLLED_SHELL.into()))
         }
         fn permission_input(&self) -> Option<&Value> {
             Some(&self.input)
         }
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Option<PermissionScopes>> {
             Box::pin(std::future::ready(Some(PermissionScopes::single(
                 SHELL_COMMAND.into(),
             ))))
@@ -2540,7 +2546,7 @@ mod tests {
                     assert!(ctx.steering_observations.is_none());
                     assert!(ctx.steering_order.is_empty());
                     assert!(ctx.live_sink.is_none());
-                    assert!(ctx.user_response_rx.is_none());
+                    assert!(ctx.answers.is_none());
                 }
                 ctx.event_tx.try_send(AgentEvent::ToolAnnotation {
                     id: SHELL_CALL.into(),
@@ -2675,7 +2681,8 @@ mod tests {
             .await
         }
 
-        fn seed_runs(&self, elapsed_ms: u64) {
+        /// Records runs and trains the model on them before any shell call.
+        async fn seed_runs(&self, elapsed_ms: u64) {
             let runs = ShellRuns::open(&self.dir).unwrap();
             for _ in 0..SEEDED_RUNS {
                 runs.append(
@@ -2694,9 +2701,11 @@ mod tests {
                 )
                 .unwrap();
             }
+            ShellEta::shared(&self.dir).train_now().await;
         }
 
         fn recorded_runs(&self) -> Vec<ShellRun> {
+            deferred::flush(&self.dir).unwrap();
             ShellRuns::open(&self.dir)
                 .unwrap()
                 .newest(SEEDED_RUNS + 1)
@@ -2723,7 +2732,7 @@ mod tests {
         smol::block_on(async {
             let mut fixture = ShellDispatchFixture::named(None, Effect::Allow, SHELL_TOOL).await;
             fixture.ctx.config.shell_eta = enabled;
-            fixture.seed_runs(SEEDED_RUN_MS);
+            fixture.seed_runs(SEEDED_RUN_MS).await;
             fixture
                 .results
                 .send(ToolExecResult::from(Ok(shell_result(Some(0), None, false))))
@@ -2830,7 +2839,7 @@ mod tests {
     fn a_denied_shell_call_is_not_recorded() {
         smol::block_on(async {
             let fixture = ShellDispatchFixture::named(None, Effect::Deny, SHELL_TOOL).await;
-            fixture.seed_runs(SEEDED_RUN_MS);
+            fixture.seed_runs(SEEDED_RUN_MS).await;
             let done = fixture
                 .dispatch_input(SHELL_TOOL, &json!({"command": SHELL_COMMAND}))
                 .await;
@@ -3324,8 +3333,7 @@ mod tests {
             fixture.ctx.steering_observations = Some(observations.clone());
             fixture.ctx.steering_order = vec![0];
             fixture.ctx.live_sink = Some(flume::unbounded().0);
-            fixture.ctx.user_response_rx =
-                Some(Arc::new(async_lock::Mutex::new(flume::unbounded().1)));
+            fixture.ctx.answers = Some(Arc::default());
             let done = fixture.dispatch().await;
             assert!(!done.is_error, "{}", done.output.as_text());
             assert!(done.accounting.outcome.is_none());
@@ -5227,14 +5235,17 @@ mod tests {
     }
 
     impl ToolInvocation for StartProbeInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("probe".into()))
         }
         fn start<'a>(&'a self, _ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
             self.started.store(true, Ordering::SeqCst);
             Box::pin(std::future::ready(()))
         }
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Option<PermissionScopes>> {
             Box::pin(std::future::ready(Some(PermissionScopes::single(
                 "probe".into(),
             ))))
@@ -5292,7 +5303,7 @@ mod tests {
     }
 
     impl ToolInvocation for NativeProbeInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("native probe".into()))
         }
 
@@ -5373,7 +5384,7 @@ mod tests {
     }
 
     impl ToolInvocation for EffectProbeInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("effect probe".into()))
         }
 
@@ -5717,7 +5728,7 @@ mod tests {
     }
 
     impl ToolInvocation for ReplacementTaskInvocation {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain("replacement task".into()))
         }
 
@@ -5855,8 +5866,7 @@ mod tests {
             );
             let (event_tx, event_rx) = flume::unbounded();
             ctx.event_tx = crate::EventSender::new(event_tx, 0);
-            let (_response_tx, response_rx) = flume::unbounded();
-            ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(response_rx)));
+            ctx.answers = Some(Arc::default());
             let registry = Arc::new(ToolRegistry::new());
             registry
                 .register(
@@ -6232,11 +6242,14 @@ mod tests {
     }
 
     impl ToolInvocation for RecordedCall {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(RECORDED_PROBE.into()))
         }
 
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Option<PermissionScopes>> {
             Box::pin(std::future::ready(Some(PermissionScopes::single(
                 RECORDED_PROBE.into(),
             ))))

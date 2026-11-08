@@ -1,0 +1,336 @@
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures::{
+    Sink, Stream, StreamExt,
+    future::BoxFuture,
+    io::{AsyncRead, AsyncWrite},
+};
+use std::{
+    io,
+    path::PathBuf,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+use tokio::io::{AsyncRead as TokioRead, AsyncWrite as TokioWrite};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
+use tokio_tungstenite::{
+    WebSocketStream, connect_async_with_config,
+    tungstenite::{
+        Error as WebSocketError, Message,
+        protocol::{Role, WebSocketConfig},
+    },
+};
+use tokio_util::{
+    codec::{Decoder, Encoder, Framed},
+    compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt},
+};
+use url::Url;
+
+use crate::{
+    CloseCode, LinkError, MAX_PENDING_OUTPUT, MAX_PLAINTEXT, MAX_RECORD, PIPE_CAPACITY, Result,
+};
+
+const RECORD_BACKPRESSURE: usize = 1;
+
+pub trait Records:
+    Stream<Item = Result<Bytes>> + Sink<Bytes, Error = LinkError> + Send + Unpin
+{
+}
+impl<T: Stream<Item = Result<Bytes>> + Sink<Bytes, Error = LinkError> + Send + Unpin> Records
+    for T
+{
+}
+pub type Frames = Box<dyn Records>;
+
+pub struct VerifiedLocalFrames(pub(crate) Frames);
+
+pub trait Transport: Send + Sync {
+    type Address: Send + Sync;
+    type Incoming: Send;
+    fn dial<'a>(&'a self, address: &'a Self::Address) -> BoxFuture<'a, Result<Frames>>;
+    fn accept(&self, incoming: Self::Incoming) -> BoxFuture<'_, Result<Frames>>;
+}
+
+#[derive(Default)]
+pub struct RecordCodec;
+
+impl Decoder for RecordCodec {
+    type Item = Bytes;
+    type Error = LinkError;
+
+    fn decode(&mut self, bytes: &mut BytesMut) -> Result<Option<Bytes>> {
+        let Some(prefix) = bytes.first_chunk::<{ size_of::<u32>() }>() else {
+            return Ok(None);
+        };
+        let length = u32::from_be_bytes(*prefix) as usize;
+        validate_length(length)?;
+        if bytes.len() < size_of::<u32>() + length {
+            return Ok(None);
+        }
+        bytes.advance(size_of::<u32>());
+        Ok(Some(bytes.split_to(length).freeze()))
+    }
+}
+
+impl Encoder<Bytes> for RecordCodec {
+    type Error = LinkError;
+
+    fn encode(&mut self, record: Bytes, bytes: &mut BytesMut) -> Result<()> {
+        validate_length(record.len())?;
+        bytes.put_u32(record.len() as u32);
+        bytes.extend_from_slice(&record);
+        Ok(())
+    }
+}
+
+fn validate_length(length: usize) -> Result<()> {
+    if length == 0 {
+        Err(LinkError::Protocol("empty record"))
+    } else if length > MAX_RECORD {
+        Err(LinkError::Oversized)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn records(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Frames {
+    let mut framed = Framed::new(io.compat(), RecordCodec);
+    framed.set_backpressure_boundary(RECORD_BACKPRESSURE);
+    Box::new(framed)
+}
+
+pub fn memory_pair() -> (Frames, Frames) {
+    let (left, right) = tokio::io::duplex(PIPE_CAPACITY);
+    (records(left.compat()), records(right.compat()))
+}
+
+#[cfg(unix)]
+pub struct UnixTransport<V> {
+    pub verify_uid: V,
+}
+
+#[cfg(unix)]
+impl<V: Fn(u32) -> Result<()> + Send + Sync> UnixTransport<V> {
+    pub async fn local(&self, stream: UnixStream) -> Result<VerifiedLocalFrames> {
+        Ok(VerifiedLocalFrames(self.accept(stream).await?))
+    }
+}
+
+#[cfg(unix)]
+impl<V: Fn(u32) -> Result<()> + Send + Sync> Transport for UnixTransport<V> {
+    type Address = PathBuf;
+    type Incoming = UnixStream;
+
+    fn dial<'a>(&'a self, address: &'a Self::Address) -> BoxFuture<'a, Result<Frames>> {
+        Box::pin(async move { self.accept(UnixStream::connect(address).await?).await })
+    }
+
+    fn accept(&self, incoming: Self::Incoming) -> BoxFuture<'_, Result<Frames>> {
+        Box::pin(async move {
+            (self.verify_uid)(incoming.peer_cred()?.uid())?;
+            Ok(records(incoming.compat()))
+        })
+    }
+}
+
+#[cfg(windows)]
+pub struct PipeTransport<V> {
+    pub verify: V,
+}
+
+#[cfg(windows)]
+impl<V: Fn(PipePeer<'_>) -> Result<()> + Send + Sync> PipeTransport<V> {
+    pub async fn local(&self, stream: NamedPipeServer) -> Result<VerifiedLocalFrames> {
+        Ok(VerifiedLocalFrames(self.accept(stream).await?))
+    }
+
+    pub async fn dial_local(&self, address: &PathBuf) -> Result<VerifiedLocalFrames> {
+        Ok(VerifiedLocalFrames(self.dial(address).await?))
+    }
+}
+
+#[cfg(windows)]
+pub enum PipePeer<'a> {
+    Client(&'a NamedPipeClient),
+    Server(&'a NamedPipeServer),
+}
+
+#[cfg(windows)]
+impl<V: Fn(PipePeer<'_>) -> Result<()> + Send + Sync> Transport for PipeTransport<V> {
+    type Address = PathBuf;
+    type Incoming = NamedPipeServer;
+
+    fn dial<'a>(&'a self, address: &'a Self::Address) -> BoxFuture<'a, Result<Frames>> {
+        Box::pin(async move {
+            let pipe = ClientOptions::new().open(address)?;
+            (self.verify)(PipePeer::Client(&pipe))?;
+            Ok(records(pipe.compat()))
+        })
+    }
+
+    fn accept(&self, incoming: Self::Incoming) -> BoxFuture<'_, Result<Frames>> {
+        Box::pin(async move {
+            (self.verify)(PipePeer::Server(&incoming))?;
+            Ok(records(incoming.compat()))
+        })
+    }
+}
+
+pub struct WebSocketTransport;
+
+pub trait UpgradedIo: TokioRead + TokioWrite + Unpin + Send {}
+impl<T: TokioRead + TokioWrite + Unpin + Send> UpgradedIo for T {}
+
+impl Transport for WebSocketTransport {
+    type Address = Url;
+    type Incoming = Box<dyn UpgradedIo>;
+
+    fn dial<'a>(&'a self, address: &'a Url) -> BoxFuture<'a, Result<Frames>> {
+        Box::pin(self.dial(address))
+    }
+
+    fn accept(&self, incoming: Self::Incoming) -> BoxFuture<'_, Result<Frames>> {
+        Box::pin(self.accept(incoming))
+    }
+}
+
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_RECORD))
+        .max_frame_size(Some(MAX_RECORD))
+        .write_buffer_size(0)
+        .max_write_buffer_size(MAX_PENDING_OUTPUT)
+}
+
+impl WebSocketTransport {
+    pub async fn dial(&self, address: &Url) -> Result<Frames> {
+        if !matches!(address.scheme(), "ws" | "wss") || address.fragment().is_some() {
+            return Err(LinkError::Protocol(
+                "WebSocket address must omit the invitation fragment",
+            ));
+        }
+        let (socket, _) =
+            connect_async_with_config(address.as_str(), Some(websocket_config()), false)
+                .await
+                .map_err(|error| match error {
+                    WebSocketError::Http(response) => LinkError::Refused {
+                        status: response.status().as_u16(),
+                        said: String::from_utf8_lossy(
+                            response.body().as_deref().unwrap_or_default(),
+                        )
+                        .trim()
+                        .to_owned(),
+                    },
+                    _ => LinkError::Closed(CloseCode::LinkLost),
+                })?;
+        Ok(records(WebSocketIo {
+            socket,
+            read: Bytes::new(),
+        }))
+    }
+
+    pub async fn accept<S>(&self, upgraded: S) -> Result<Frames>
+    where
+        S: TokioRead + TokioWrite + Unpin + Send + 'static,
+    {
+        let socket =
+            WebSocketStream::from_raw_socket(upgraded, Role::Server, Some(websocket_config()))
+                .await;
+        Ok(records(WebSocketIo {
+            socket,
+            read: Bytes::new(),
+        }))
+    }
+
+    pub fn from_socket<S>(&self, socket: WebSocketStream<S>) -> Result<Frames>
+    where
+        S: TokioRead + TokioWrite + Unpin + Send + 'static,
+    {
+        let config = socket.get_config();
+        if config.max_message_size.is_none_or(|size| size > MAX_RECORD)
+            || config.max_frame_size.is_none_or(|size| size > MAX_RECORD)
+            || config.max_write_buffer_size > MAX_PENDING_OUTPUT
+            || config.write_buffer_size != 0
+        {
+            return Err(LinkError::Protocol(
+                "WebSocket limits must be configured before upgrade",
+            ));
+        }
+        Ok(records(WebSocketIo {
+            socket,
+            read: Bytes::new(),
+        }))
+    }
+
+    pub fn config() -> WebSocketConfig {
+        websocket_config()
+    }
+}
+
+struct WebSocketIo<S> {
+    socket: WebSocketStream<S>,
+    read: Bytes,
+}
+
+impl<S: TokioRead + TokioWrite + Unpin> AsyncRead for WebSocketIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if output.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        while self.read.is_empty() {
+            match ready!(self.socket.poll_next_unpin(cx)) {
+                Some(Ok(Message::Binary(bytes))) => self.read = bytes,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                    ready!(Pin::new(&mut self.socket).poll_flush(cx)).map_err(io::Error::other)?;
+                }
+                Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(0)),
+                Some(Ok(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "link WebSocket requires binary messages",
+                    )));
+                }
+                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+            }
+        }
+        let count = output.len().min(self.read.len());
+        output[..count].copy_from_slice(&self.read.split_to(count));
+        Poll::Ready(Ok(count))
+    }
+}
+
+impl<S: TokioRead + TokioWrite + Unpin> AsyncWrite for WebSocketIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        ready!(Pin::new(&mut self.socket).poll_ready(cx)).map_err(io::Error::other)?;
+        let count = data.len().min(MAX_PLAINTEXT);
+        Pin::new(&mut self.socket)
+            .start_send(Message::Binary(Bytes::copy_from_slice(&data[..count])))
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket)
+            .poll_flush(cx)
+            .map_err(io::Error::other)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket)
+            .poll_close(cx)
+            .map_err(io::Error::other)
+    }
+}

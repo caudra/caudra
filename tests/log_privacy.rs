@@ -24,9 +24,9 @@ use caudra_agent::tools::{
     native,
 };
 use caudra_agent::{
-    Agent, AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams, CancelMap,
-    Envelope, EventSender, History, PermissionsConfig, StoredSession, SubagentHistoryStore,
-    ToolOutputLines,
+    Agent, AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
+    AnswerBroker, CancelMap, Envelope, EventSender, History, PermissionsConfig, StoredSession,
+    SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_config::config_file::CONFIG_FILE;
 use caudra_config::{DefaultEffect, FeatureFlags, ModelPolicy, TelemetryConfig};
@@ -337,9 +337,11 @@ fn agent_params(
 fn prompt(message: &str) -> AgentInput {
     AgentInput {
         message: message.into(),
+        message_id: None,
         mode: AgentMode::Build,
         plan: None,
         images: Vec::new(),
+        documents: Vec::new(),
         mentions: Vec::new(),
         commits: Vec::new(),
         preamble: Vec::new(),
@@ -391,7 +393,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
 
     let registry = Arc::new(ToolRegistry::new());
     native::register(&registry, FeatureFlags::default()).expect("native tools");
-    let host = WorkcellHost::new(project.path(), None).expect("Workcell host");
+    let host = WorkcellHost::new(project.path()).expect("Workcell host");
     host.register(&registry).expect("Workcell tools");
     let model = Arc::new(ScriptedModel {
         turns: Mutex::new(VecDeque::from([
@@ -415,7 +417,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
     );
     let secrets = params.secrets.clone().expect("vault");
     let (raw_tx, events) = flume::unbounded::<Envelope>();
-    let (answers, answer_rx) = flume::unbounded();
+    let answers = Arc::new(AnswerBroker::default());
     let mut history = History::new(Vec::new());
     let mut agent = Agent::new(
         params,
@@ -433,17 +435,20 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
             memory_store: None,
         },
     )
-    .with_user_response_rx(Arc::new(async_lock::Mutex::new(answer_rx)));
+    .with_answers(Arc::clone(&answers));
     let seen = Mutex::new(Vec::new());
     let card = || async {
         loop {
             let envelope = events.recv_async().await.expect("agent events");
-            if matches!(envelope.event, AgentEvent::Question(_)) {
+            if let AgentEvent::Question(question) = &envelope.event {
                 let reply = SecretReply::Save {
                     value: SecretValue::new(CANARY.to_owned()),
                     scope: SecretScope::Session,
                 };
-                answers.send(reply.encode()).expect("card answer");
+                assert!(
+                    answers.answer(&question.request_id, reply.encode()),
+                    "card answer"
+                );
             }
             seen.lock().unwrap().push(envelope.event);
         }

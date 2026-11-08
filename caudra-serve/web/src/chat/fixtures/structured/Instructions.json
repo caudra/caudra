@@ -1,0 +1,12 @@
+{
+  "output": {
+    "Instructions": {
+      "blocks": [
+        {
+          "path": "AGENTS.md",
+          "content": "Run tests."
+        }
+      ]
+    }
+  }
+}

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -21,38 +22,54 @@ use crate::components::{
 use crate::input_document::InputDraft;
 use crate::loading_screen::{LoadPhase, LoadProgress};
 use crate::repaint::{Dirty, Watch};
+use caudra_agent::AgentEvent;
+use caudra_agent::DoneReason;
+use caudra_agent::Envelope;
 use caudra_agent::GoalHandle;
 use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
+use caudra_agent::context::ContextKey;
+use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
-use caudra_agent::session_fork::history_output_ids;
+use caudra_agent::session::SessionSnapshot;
+use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
+use caudra_agent::session::control::{
+    BEING_REMOVED, ClientState, ControlError, ControlReply, ForkInto, RecoveredQueue,
+    RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
+};
+use caudra_agent::session::persist::SessionRecord;
+use caudra_agent::session_fork::{
+    BeforePrompt, ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
+};
+use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
+use caudra_automation::event::StartedBy;
 use caudra_config::Feature;
 use caudra_providers::{
-    HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model, TokenUsage,
-    UserOrigin, active_history_items, merge_history_items, project_messages,
-    validate_history_items,
+    AgentError, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model,
+    TokenUsage, UserOrigin, active_history_items, project_messages,
 };
 use caudra_storage::engine_decisions::StoredEngineDecision;
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
-    PendingConversationRevert, SessionDatabase, SessionLease, SessionLocation, SessionMeta,
-    StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredPromptAdmission,
-    StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent, StoredSubagentOutcome,
-    StoredSubagentTaskSpec,
+    SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation, SessionMeta,
+    StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredQueuedDraft, StoredSubagent,
+    StoredSubagentOutcome, StoredSubagentTaskSpec, private_sessions,
 };
 use caudra_storage::worktrees::{self, CheckoutSessions};
+use flume::{Receiver, TryRecvError};
 
 use crate::AppSession;
 
-use super::file_revert::{self, FileRevert, SETTLE_FAILED};
+use super::file_revert::SETTLE_FAILED;
 use super::mode::PLAN_COPY_FAILED;
 use super::permission_editor::{
     ConversationPermissions, PERMISSION_WORKER_BUSY, attach_session_permissions,
 };
 use super::session_state::SessionState;
+use super::step::{Finish, Restore, Restored, Restoring, Step};
 use super::tasks::restored_wake_suppression;
 use super::{App, Mode, PendingInput, PlanState, RestoreMode, Status};
 
@@ -63,12 +80,111 @@ const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
 pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
+const REWIND_UNAVAILABLE: &str = "Selected turn is no longer available";
 
-struct PreparedSessionReset {
+/// The session runtime that keeps a tab's client state in the session's record, what it was
+/// last given, and when.
+pub(crate) struct ClientStateSink {
+    runtime: Arc<dyn SessionControl>,
+    offered: Option<(ClientState, Instant)>,
+}
+
+impl ClientStateSink {
+    pub(crate) fn new(runtime: Arc<dyn SessionControl>) -> Self {
+        Self {
+            runtime,
+            offered: None,
+        }
+    }
+
+    /// Client state is UI state only, and each save of it costs the runtime a write and an
+    /// fsync, so a change reaches the runtime at most once per `soft_delay`, as the App's own
+    /// writes of it do.
+    fn offer(&mut self, state: ClientState, soft_delay: Duration) {
+        if let Some((offered, at)) = &self.offered
+            && (*offered == state || at.elapsed() < soft_delay)
+        {
+            return;
+        }
+        let command = SessionCommand::SaveClientState {
+            state: Box::new(state.clone()),
+            reply: ControlReply::ignored(),
+        };
+        if let Err(error) = self.runtime.request(command.into()) {
+            tracing::warn!(%error, "the session runtime refused the tab's client state");
+        }
+        self.offered = Some((state, Instant::now()));
+    }
+}
+
+fn stored_pastes(ranges: &[Range<usize>]) -> Vec<StoredPasteRange> {
+    ranges
+        .iter()
+        .map(|range| StoredPasteRange {
+            start: range.start,
+            end: range.end,
+        })
+        .collect()
+}
+
+/// A fresh session to take a tab's place, and its lease once taken off
+/// the event loop.
+pub(crate) struct ResetReservation {
+    pub(crate) session: Box<AppSession>,
+    pub(crate) lease: ReservedLease,
+}
+
+/// The lease of a fresh session, taken off the event loop. One never read
+/// is let go of off the loop too, whenever it comes.
+pub(crate) struct ReservedLease(Receiver<Result<SessionLease, String>>);
+
+impl ReservedLease {
+    pub(crate) fn try_take(&self) -> Result<Result<SessionLease, String>, TryRecvError> {
+        self.0.try_recv()
+    }
+
+    /// Whether the lease, or why it was not taken, has come.
+    #[cfg(all(test, unix))]
+    pub(crate) fn landed(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+impl Drop for ReservedLease {
+    /// Letting go of a lease takes the lock every lease shares, which
+    /// another process may hold, so a lease that came or is still coming
+    /// is received and dropped on a thread of its own.
+    fn drop(&mut self) {
+        if self.0.is_disconnected() && self.0.is_empty() {
+            return;
+        }
+        let unread = self.0.clone();
+        smol::unblock(move || drop(unread.recv())).detach();
+    }
+}
+
+/// A fresh session a reset may put in place, everything that could refuse
+/// it already done, so the current session is shut down only once nothing
+/// keeps it.
+pub(crate) struct PreparedSessionReset {
     session: AppSession,
     lease: Arc<SessionLease>,
     permissions: Arc<PermissionManager>,
     conversation_permissions: ConversationPermissions,
+    mode: Mode,
+    saved: bool,
+}
+
+/// A stored session a load may put in place, checked and its permissions
+/// forked, as [`PreparedSessionReset`] is for a fresh one.
+pub(crate) struct PreparedLoad {
+    session: AppSession,
+    permissions: Arc<PermissionManager>,
+    conversation_permissions: ConversationPermissions,
+}
+
+fn reserve_failed(error: SessionError) -> String {
+    format!("Failed to reserve new session: {error}")
 }
 
 fn plan_target(plan: &PlanState) -> Option<StoredPlanTarget> {
@@ -86,22 +202,6 @@ fn plan_target(plan: &PlanState) -> Option<StoredPlanTarget> {
     )
 }
 
-fn stored_queued_prompt(prompt: &PendingPrompt) -> StoredQueuedPrompt {
-    StoredQueuedPrompt {
-        mode: prompt.mode,
-        text: prompt.text.clone(),
-        images: prompt.images.iter().map(StoredImage::from).collect(),
-        paste_ranges: prompt
-            .paste_ranges
-            .iter()
-            .map(|range| StoredPasteRange {
-                start: range.start,
-                end: range.end,
-            })
-            .collect(),
-    }
-}
-
 fn stored_subagent_outcome(outcome: Option<TaskOutcome>) -> StoredSubagentOutcome {
     match outcome {
         None | Some(TaskOutcome::Unknown) => StoredSubagentOutcome::Unknown,
@@ -117,26 +217,6 @@ fn restored_subagent_outcome(outcome: StoredSubagentOutcome) -> (TaskOutcome, &'
         StoredSubagentOutcome::Done => (TaskOutcome::Done, DONE_TEXT),
         StoredSubagentOutcome::Killed => (TaskOutcome::Killed, CANCELLED_TEXT),
         StoredSubagentOutcome::Error => (TaskOutcome::Error, ERROR_TEXT),
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct RevertTarget {
-    pub(super) head: Option<CaudraId>,
-    /// The item a file revert is measured from: the prompt itself for a user
-    /// prompt, else the kept head.
-    pub(super) boundary: Option<CaudraId>,
-    draft: Option<(String, Vec<ImageSource>)>,
-}
-
-impl RevertTarget {
-    /// A target that keeps `head` and everything before it.
-    fn kept(head: CaudraId) -> Self {
-        Self {
-            head: Some(head),
-            boundary: Some(head),
-            draft: None,
-        }
     }
 }
 
@@ -184,6 +264,11 @@ fn appended_len(merged: &HistorySnapshot, snapshot: &HistorySnapshot) -> Option<
             .zip(snapshot.messages.iter())
             .all(|(old, new)| old.id == new.id);
     appended.then_some(known)
+}
+
+/// Whether `envelope` comes from the session's own run, not a task, workflow or subagent's.
+fn at_top_level(envelope: &Envelope) -> bool {
+    envelope.subagent.is_none() && envelope.task.is_none() && envelope.workflow.is_none()
 }
 
 /// The one content check: `App::checkpoint` saves a session only when this
@@ -253,6 +338,18 @@ impl App {
     }
 
     pub(super) fn checkpoint_with(&mut self, soft_delay: Duration) {
+        if !self.update_record() {
+            return;
+        }
+        self.send_record(soft_delay);
+        self.offer_client_state(soft_delay);
+    }
+
+    /// Brings the session's record up to date with live state, as headless
+    /// does before each save: the history merged, the runtime's meta kept,
+    /// the UI's own fields built. `false` when a file revert the merge would
+    /// settle failed to, leaving the record as it was.
+    pub(super) fn update_record(&mut self) -> bool {
         let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
         let mut meta = self.build_meta();
         if let Some(snapshot) = snapshot.filter(|snapshot| self.history_moved(snapshot)) {
@@ -283,14 +380,11 @@ impl App {
                     }
                 };
             let actual_work_added = added && !sanitizer_only;
-            let settles_file_revert = actual_work_added
-                && meta
-                    .pending_revert
-                    .as_ref()
-                    .is_some_and(file_revert::files_pending);
+            let settles_file_revert =
+                actual_work_added && meta.pending_revert.as_ref().is_some_and(files_pending);
             if settles_file_revert && let Err(error) = self.acknowledge_reverts() {
                 self.status_bar.flash(format!("{SETTLE_FAILED}: {error}"));
-                return;
+                return false;
             }
             match self.merge_snapshot(&snapshot, appended) {
                 Ok(()) => {
@@ -317,7 +411,10 @@ impl App {
             }
         }
         AppSession::checkpoint(&mut self.state.session, None, meta, self.state.token_usage);
+        true
+    }
 
+    fn send_record(&mut self, soft_delay: Duration) {
         if !self.has_content() {
             // A published session is fenced against its own row, so the row
             // outlives whatever emptied the session.
@@ -383,8 +480,18 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Path::new(&self.state.session.cwd),
         );
         self.main_chat().bind_sources(&messages);
+    }
+
+    /// The epoch the agent produced `event` in, taken in the order it sent
+    /// its events: a compaction it reports carries it on from that event.
+    pub(crate) fn produced_in(&mut self, event: &AgentEvent) -> u64 {
+        if let AgentEvent::CompactionDone { rewrite_generation } = event {
+            self.agent_rewrite_generation = *rewrite_generation;
+        }
+        self.agent_rewrite_generation
     }
 
     /// Drops the merge memo so the next checkpoint walks the graph again.
@@ -392,6 +499,93 @@ impl App {
     /// thing pointer identity cannot notice on its own.
     pub(crate) fn forget_merged_history(&mut self) {
         self.merged_history = None;
+    }
+
+    /// Mirrors the boundary the session's loop opened in place: the runs
+    /// before it are over, and the next one takes its id.
+    pub(crate) fn mirror_boundary(&mut self, receipt: &TransitionReceipt) {
+        self.run_id = receipt.boundary_run_id;
+        self.run_id_issued = true;
+        self.agent_first_run_id = receipt.boundary_run_id;
+        self.agent_rewrite_generation = receipt.rewrite_generation;
+        self.forget_merged_history();
+        self.background_delivery.invalidate();
+    }
+
+    /// Takes in what `envelope` says about the session's runs before anything reads it. The tab
+    /// calls it before its notifications read the event, and the app again as it reads it,
+    /// which changes nothing the second time.
+    pub(crate) fn follow_runs(&mut self, envelope: &mut Envelope) {
+        self.follow_run_starts();
+        self.follow_run_id(envelope);
+        self.settle_cancelled_compaction(envelope);
+    }
+
+    /// Takes in the runs the session started, each before any event of it. The app accepts the
+    /// workflow completions a run took in once its save holds them, and a run no prompt started
+    /// begins here as the app begins the runs it starts. A start below the app's current run is
+    /// one the app already moved past.
+    fn follow_run_starts(&mut self) {
+        while let Some(run) = self
+            .run_starts
+            .as_ref()
+            .and_then(|starts| starts.try_recv().ok())
+        {
+            self.last_run_start = self.last_run_start.max(Some(run.run_id));
+            if !(self.run_id..LEARNING_EVENT_RUN_ID).contains(&run.run_id) {
+                continue;
+            }
+            for origin in run.workflow_events {
+                self.workflow.record_claim(origin);
+            }
+            if let Some(started_by) = run.started_by.filter(|by| *by != StartedBy::User) {
+                self.begin_session_run(run.run_id, started_by);
+            }
+        }
+    }
+
+    /// Follows the run ids the session's runtime hands out: a top-level event of the run the
+    /// app issued shows a run took that id, and one of a later run, which the session started
+    /// on its own, makes that run the app's current one.
+    fn follow_run_id(&mut self, envelope: &Envelope) {
+        if at_top_level(envelope) && (self.run_id..LEARNING_EVENT_RUN_ID).contains(&envelope.run_id)
+        {
+            self.run_id = envelope.run_id;
+            self.run_id_issued = false;
+        }
+    }
+
+    /// Ends a compaction between runs that something other than the app called off on an error,
+    /// as the tab always saw it end, so its notifications, automations and `TurnError` handlers
+    /// see a failure rather than a stop the user asked for.
+    fn settle_cancelled_compaction(&mut self, envelope: &mut Envelope) {
+        if !at_top_level(envelope) || envelope.run_id != self.run_id {
+            return;
+        }
+        let compacting = match self.heard_run {
+            Some((run_id, compacting)) if run_id == envelope.run_id => compacting,
+            _ => {
+                let compacting = matches!(
+                    envelope.event,
+                    AgentEvent::Compacting | AgentEvent::QueueCompactStarted { .. }
+                );
+                self.heard_run = Some((envelope.run_id, compacting));
+                compacting
+            }
+        };
+        if compacting
+            && matches!(
+                envelope.event,
+                AgentEvent::Done {
+                    reason: DoneReason::Cancelled,
+                    ..
+                }
+            )
+        {
+            envelope.event = AgentEvent::Error {
+                message: AgentError::Cancelled.user_message(),
+            };
+        }
     }
 
     /// Whether either side of the history merge moved since the last one.
@@ -422,28 +616,15 @@ impl App {
         appended_len(&merged.snapshot, snapshot)
     }
 
-    /// Brings the producer's snapshot into the stored graph. A pure append
-    /// joins as it is, sparing the clone, the graph walk and the three deep
-    /// compares of everything already stored, which grow with the session
-    /// rather than with the context window. Anything else takes the full merge.
+    /// Brings the producer's snapshot into the stored graph, through the one
+    /// merge headless saves with. The session is copied only for a change.
     fn merge_snapshot(
         &mut self,
         snapshot: &HistorySnapshot,
         appended: Option<usize>,
     ) -> Result<(), HistoryProjectionError> {
-        if let Some(known) = appended {
-            validate_history_items(&snapshot.messages)?;
-            let session = self.state.session_mut();
-            session.append_history(snapshot, known);
-            session.update_title_if_default();
-            return Ok(());
-        }
-        let mut merged = self.state.session.messages().to_vec();
-        merge_history_items(&mut merged, &snapshot.messages)?;
-        if merged.as_slice() != self.state.session.messages() {
-            let session = self.state.session_mut();
-            session.merge_history(snapshot, merged);
-            session.update_title_if_default();
+        if let Some(merge) = SessionRecord::new(&self.state.session).merge(snapshot, appended)? {
+            merge.apply(self.state.session_mut(), snapshot);
         }
         Ok(())
     }
@@ -459,13 +640,24 @@ impl App {
             .enabled(Feature::CrossSessionMessaging)
             .then(|| PeerSession::lookup(state.session.id))
             .flatten();
-        let draft = self.input_box.draft();
-        let queued_prompts = if self.recoverable_queue.is_empty() {
-            self.queue.pending_prompts()
-        } else {
-            self.recoverable_queue.clone()
-        };
-        let goal = state.goal.stored();
+        let ClientState {
+            draft,
+            draft_images,
+            draft_pastes,
+            unsent_steers,
+            recovered_queue,
+        } = self.client_state();
+        let queued = recovered_queue.unwrap_or_else(|| {
+            let prompts = self.queue.pending_prompts();
+            RecoveredQueue {
+                prompts: prompts.iter().map(PendingPrompt::stored).collect(),
+                admissions: prompts
+                    .iter()
+                    .map(PendingPrompt::stored_admission)
+                    .collect(),
+                together: self.queue.delivery() == caudra_agent::QueueDelivery::TogetherNextTurn,
+            }
+        });
         let mut meta = SessionMeta {
             system_prompt_profile: if state.system_prompt_profile_override {
                 state.session.meta.system_prompt_profile.clone()
@@ -474,6 +666,7 @@ impl App {
             },
             history_head: state.session.meta.history_head,
             pending_revert: state.session.meta.pending_revert.clone(),
+            rewrite_generation: state.session.meta.rewrite_generation,
             mode: Some(state.mode.into()),
             execution_mode: Some(if self.execution_agent_mode().is_planning() {
                 StoredMode::Plan
@@ -488,70 +681,25 @@ impl App {
             context_size: state.context_size,
             turns: state.session.meta.turns,
             activity: state.session.meta.activity.clone(),
-            input_draft: (!draft.is_empty()).then_some(draft.text),
-            input_draft_images: self
-                .input_box
-                .pending_images()
-                .iter()
-                .map(StoredImage::from)
-                .collect(),
-            input_draft_pastes: draft
-                .paste_ranges
-                .into_iter()
-                .map(|range| StoredPasteRange {
-                    start: range.start,
-                    end: range.end,
-                })
-                .collect(),
-            queued_messages: queued_prompts.iter().map(stored_queued_prompt).collect(),
-            queued_message_admissions: queued_prompts
-                .iter()
-                .map(|prompt| match prompt.admission {
-                    caudra_agent::PromptAdmission::Queue => StoredPromptAdmission::Queue,
-                    caudra_agent::PromptAdmission::Steer => StoredPromptAdmission::Steer,
-                    caudra_agent::PromptAdmission::Interrupt => StoredPromptAdmission::Interrupt,
-                })
-                .collect(),
-            queued_messages_together: if self.recoverable_queue.is_empty() {
-                self.queue.delivery() == caudra_agent::QueueDelivery::TogetherNextTurn
-            } else {
-                self.recoverable_queue_together
-            },
+            input_draft: draft,
+            input_draft_images: draft_images,
+            input_draft_pastes: draft_pastes,
+            queued_messages: queued.prompts,
+            queued_message_admissions: queued.admissions,
+            queued_messages_together: queued.together,
             held_queued_messages: self
                 .queue
                 .held_prompts()
-                .map(stored_queued_prompt)
+                .map(PendingPrompt::stored)
                 .collect(),
-            unsent_subagent_messages: self
-                .unsent_subagent_steers
-                .iter()
-                .map(|(task_id, items)| {
-                    (
-                        task_id.clone(),
-                        items
-                            .iter()
-                            .map(|item| StoredQueuedDraft {
-                                text: item.draft.text.clone(),
-                                paste_ranges: item
-                                    .draft
-                                    .paste_ranges
-                                    .iter()
-                                    .map(|range| StoredPasteRange {
-                                        start: range.start,
-                                        end: range.end,
-                                    })
-                                    .collect(),
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
+            unsent_subagent_messages: unsent_steers,
             thinking: Some(state.thinking.clone().into()),
             fast: state.fast,
-            active_goal: goal.active,
-            goal_result: goal.result,
-            goal_continuation_limit: goal.continuation_limit,
-            goal_log: goal.log,
+            // `SessionRecord::keep_runtime` fills these four and the automations.
+            active_goal: None,
+            goal_result: None,
+            goal_continuation_limit: None,
+            goal_log: None,
             autopilot: self.stored_autopilot(),
             automatic_wakes_suppressed: self.automatic_wakes_suppressed
                 || peer.as_ref().is_some_and(PeerSession::wakes_suppressed),
@@ -563,13 +711,12 @@ impl App {
             peer_controls: peer
                 .map(|peer| peer.controls())
                 .or_else(|| state.session.meta.peer_controls.clone()),
-            automations: self
-                .stored_automation_controls()
-                .or_else(|| state.session.meta.automations.clone()),
+            automations: state.session.meta.automations.clone(),
             unrecorded: state.session.meta.unrecorded.clone(),
             record_coverage: state.session.meta.record_coverage.clone(),
             open_run: state.session.meta.open_run.clone(),
         };
+        SessionRecord::keep_runtime(&mut meta, &state.goal, self.automation_handle());
         if let Some(snapshot) = self.conversation_permissions.published() {
             let snapshot = snapshot.load();
             if let Err(error) = snapshot.apply_to_meta(state.session.id, &mut meta) {
@@ -580,6 +727,64 @@ impl App {
                 self.permissions.structured_conversation_rules_snapshot();
         }
         meta
+    }
+
+    /// What this tab keeps that its session's runtime does not: the composer's draft, the
+    /// guidance it has not sent a task yet, and the prompts it recovered from a runtime that let
+    /// them go.
+    pub(crate) fn client_state(&self) -> ClientState {
+        let draft = self.input_box.draft();
+        ClientState {
+            draft_pastes: stored_pastes(&draft.paste_ranges),
+            draft: (!draft.is_empty()).then_some(draft.text),
+            draft_images: self
+                .input_box
+                .pending_images()
+                .iter()
+                .map(StoredImage::from)
+                .collect(),
+            unsent_steers: self
+                .unsent_subagent_steers
+                .iter()
+                .map(|(task_id, items)| {
+                    (
+                        task_id.clone(),
+                        items
+                            .iter()
+                            .map(|item| StoredQueuedDraft {
+                                text: item.draft.text.clone(),
+                                paste_ranges: stored_pastes(&item.draft.paste_ranges),
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            recovered_queue: (!self.recoverable_queue.is_empty()).then(|| RecoveredQueue {
+                prompts: self
+                    .recoverable_queue
+                    .iter()
+                    .map(PendingPrompt::stored)
+                    .collect(),
+                admissions: self
+                    .recoverable_queue
+                    .iter()
+                    .map(PendingPrompt::stored_admission)
+                    .collect(),
+                together: self.recoverable_queue_together,
+            }),
+        }
+    }
+
+    /// Hands the session's runtime this tab's client state once it changed, when the runtime
+    /// keeps it in the session's record.
+    fn offer_client_state(&mut self, soft_delay: Duration) {
+        if self.client_state_sink.is_none() {
+            return;
+        }
+        let state = self.client_state();
+        if let Some(sink) = &mut self.client_state_sink {
+            sink.offer(state, soft_delay);
+        }
     }
 
     pub(super) fn push_restored_subagent(
@@ -600,7 +805,8 @@ impl App {
         );
         if let Some(parent_tool_use_id) = sa.parent_tool_use_id {
             if let Some(model) = &sa.model {
-                self.main_chat().set_tool_model(&parent_tool_use_id, model);
+                self.main_chat()
+                    .set_tool_model(&parent_tool_use_id, model, sa.thinking.as_deref());
             }
             chat.set_parent_tool_use_id(parent_tool_use_id);
         }
@@ -681,7 +887,6 @@ impl App {
         self.chats.push(main);
         self.active_chat = 0;
         self.chat_index.clear();
-        self.subagent_answers.clear();
         self.subagent_steers.clear();
         self.subagent_controls.clear();
         self.pending_subagent_steers.clear();
@@ -737,41 +942,11 @@ impl App {
         // them. The subagent and tool-output reachability below reads the same
         // path on purpose, so a card drawn above the border keeps its output.
         let phase_started = Instant::now();
-        let active_history = match crate::transcript_session_history(&self.state.session) {
-            Ok(history) => history,
-            Err(error) => {
-                self.status_bar
-                    .flash(format!("Failed to read session history: {error}"));
-                Vec::new()
-            }
-        };
+        let active_history = self.read_transcript();
         let transcript_elapsed = phase_started.elapsed();
         let phase_started = Instant::now();
         let decisions = self.stored_engine_decisions();
-        let mut log_rows = self.autopilot_log_rows();
-        log_rows.extend(self.goal_log_rows());
-        log_rows.extend(self.account_switch_rows());
-        log_rows.sort_by_key(|(place, _)| *place);
-        let mut inserts: Vec<_> = log_rows
-            .into_iter()
-            .map(|((history_len, _), row)| (history_len, row))
-            .collect();
-        let restored = decision_inserts(
-            &active_history,
-            decisions.iter().filter(|row| row.agent.is_none()),
-        );
-        inserts.extend(restored.rows);
-        let preparation_elapsed = phase_started.elapsed();
-        let phase_started = Instant::now();
-        let (mut display_msgs, restore_items) = interleaved_history_to_display(
-            &active_history,
-            self.state.session.tool_outputs(),
-            &self.ui_config.tool_output_lines,
-            self.ui_config.show_reminders,
-            inserts,
-            restored.turns,
-        );
-        attach_card_decisions(&mut display_msgs, restored.cards);
+        let (display_msgs, restore_items) = self.main_display(&active_history, &decisions);
         let main_display_elapsed = phase_started.elapsed();
         let phase_started = Instant::now();
         let mut reachable_subagents = reachable_subagent_ids(
@@ -945,6 +1120,7 @@ impl App {
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
+            Path::new(&self.state.session.cwd),
         );
         for ((sa, _), (display, items)) in restorable.into_iter().zip(rendered) {
             let finished = restored_subagent_outcome(sa.outcome);
@@ -968,7 +1144,6 @@ impl App {
             history_items = active_history.len(),
             restored_subagents = self.chats.len().saturating_sub(1),
             transcript_us = transcript_elapsed.as_micros() as u64,
-            preparation_us = preparation_elapsed.as_micros() as u64,
             main_display_us = main_display_elapsed.as_micros() as u64,
             reachability_us = reachability_elapsed.as_micros() as u64,
             installation_us = installation_elapsed.as_micros() as u64,
@@ -977,6 +1152,88 @@ impl App {
             total_us = restore_started.elapsed().as_micros() as u64,
             "session display restored"
         );
+    }
+
+    /// Reloads the tab once its session cut the events the tab fell too far behind on: the
+    /// transcript and each open task's from the session's live histories, then the questions
+    /// and permission prompts as `snapshot` has them.
+    pub(crate) fn reload_after_cut(&mut self, snapshot: &SessionSnapshot) -> Vec<Action> {
+        self.update_record();
+        let active_history = self.read_transcript();
+        let decisions = self.stored_engine_decisions();
+        let (display_msgs, restore_items) = self.main_display(&active_history, &decisions);
+        self.main_chat().reload_messages(display_msgs);
+        self.fire_restore_items(restore_items);
+        self.reload_open_tasks(&decisions);
+        self.sync_todo_panel();
+        self.reconcile_asks(&snapshot.state.pending_asks)
+    }
+
+    /// Rebuilds the chat of each task still running from the transcript it commits to.
+    fn reload_open_tasks(&mut self, decisions: &[StoredEngineDecision]) {
+        let Some(store) = self.context_store.clone() else {
+            return;
+        };
+        for index in 1..self.chats.len() {
+            let chat = &self.chats[index];
+            let Some(task_id) = chat.task_id().filter(|_| !chat.is_finished()).cloned() else {
+                continue;
+            };
+            let Some(history) = store.live_history(&ContextKey::task(Arc::clone(&task_id))) else {
+                continue;
+            };
+            let (display, restore_items) = subagent_display(
+                &task_id,
+                &history.load().messages,
+                decisions,
+                self.state.session.tool_outputs(),
+                &self.ui_config.tool_output_lines,
+                self.ui_config.show_reminders,
+                Path::new(&self.state.session.cwd),
+            );
+            self.chats[index].reload_messages(display);
+            self.fire_restore_items(restore_items);
+        }
+    }
+
+    fn read_transcript(&mut self) -> Vec<HistoryItem> {
+        crate::transcript_session_history(&self.state.session).unwrap_or_else(|error| {
+            self.status_bar
+                .flash(format!("Failed to read session history: {error}"));
+            Vec::new()
+        })
+    }
+
+    /// The main chat's rows for `active_history`, with its log and decision rows in place.
+    fn main_display(
+        &self,
+        active_history: &[HistoryItem],
+        decisions: &[StoredEngineDecision],
+    ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
+        let mut log_rows = self.autopilot_log_rows();
+        log_rows.extend(self.goal_log_rows());
+        log_rows.extend(self.account_switch_rows());
+        log_rows.sort_by_key(|(place, _)| *place);
+        let mut inserts: Vec<_> = log_rows
+            .into_iter()
+            .map(|((history_len, _), row)| (history_len, row))
+            .collect();
+        let restored = decision_inserts(
+            active_history,
+            decisions.iter().filter(|row| row.agent.is_none()),
+        );
+        inserts.extend(restored.rows);
+        let (mut display_msgs, restore_items) = interleaved_history_to_display(
+            active_history,
+            self.state.session.tool_outputs(),
+            &self.ui_config.tool_output_lines,
+            self.ui_config.show_reminders,
+            inserts,
+            restored.turns,
+            Path::new(&self.state.session.cwd),
+        );
+        attach_card_decisions(&mut display_msgs, restored.cards);
+        (display_msgs, restore_items)
     }
 
     pub(super) fn fire_restore_items(&self, items: Vec<caudra_lua::RestoreItem>) {
@@ -1021,7 +1278,7 @@ impl App {
     /// The one funnel for handing a history over. When the UI installs one the
     /// agent did not give it (rewind, load, new session), the mirror handle
     /// goes away in the same breath, so no later checkpoint can bring the
-    /// agent's stale copy back. Only `respawn_agent` hands a live mirror in.
+    /// agent's stale copy back. Only `open_session` hands a live mirror in.
     fn install_local_history(&mut self) -> LoadedSession {
         self.shared_history = None;
         self.merged_history = None;
@@ -1047,16 +1304,26 @@ impl App {
         })
     }
 
+    /// `/new` in place, as the tab's `replace_session` runs it.
+    #[cfg(test)]
     pub(crate) fn try_reset_session(&mut self) -> Result<Vec<Action>, String> {
-        self.prepare_session_reset()
-            .and_then(|prepared| self.commit_session_reset(prepared, self.state.mode))
+        let prepared = self.prepare_session_reset()?;
+        self.deliver_btw_harness();
+        self.commit_session_reset(prepared)
     }
 
-    /// The plan goes with the work, so the session left behind is saved
-    /// without it, and keeps it only if it is not left behind after all.
+    #[cfg(test)]
     pub(crate) fn reset_session_for_plan(&mut self) -> Result<Vec<Action>, String> {
+        self.prepare_plan_reset()
+            .and_then(|prepared| self.commit_plan_reset(prepared))
+    }
+
+    /// The fresh session the work of the plan runs in, refused as a run
+    /// would be. It starts with its conversation permissions published.
+    pub(crate) fn prepare_plan_reset(&self) -> Result<PreparedSessionReset, String> {
         self.check_run_admission()?;
         let mut prepared = self.prepare_session_reset()?;
+        prepared.mode = Mode::Build;
         if matches!(
             prepared.conversation_permissions,
             ConversationPermissions::Pending
@@ -1076,8 +1343,17 @@ impl App {
                 }
             }
         }
+        Ok(prepared)
+    }
+
+    /// The plan goes with the work, so the session left behind is saved
+    /// without it, and keeps it only if it is not left behind after all.
+    pub(crate) fn commit_plan_reset(
+        &mut self,
+        prepared: PreparedSessionReset,
+    ) -> Result<Vec<Action>, String> {
         let plan = mem::take(&mut self.state.plan);
-        self.commit_session_reset(prepared, Mode::Build)
+        self.commit_session_reset(prepared)
             .inspect_err(|_| self.state.plan = plan)
     }
 
@@ -1087,14 +1363,59 @@ impl App {
         }
     }
 
-    fn prepare_session_reset(&self) -> Result<PreparedSessionReset, String> {
+    pub(crate) fn prepare_session_reset(&self) -> Result<PreparedSessionReset, String> {
+        let replacement = self.replacement_session()?;
+        let private = private_sessions(&self.storage)
+            .map_err(reserve_failed)?
+            .contains(&self.state.session.id);
+        let lease = SessionLease::acquire_private(&self.storage, replacement.id, private)
+            .map_err(reserve_failed)?;
+        Ok(self.prepared_reset(replacement, lease, false))
+    }
+
+    /// Starts reserving a fresh session to take this one's place, taking
+    /// its lease off the event loop, so a lock held elsewhere holds up
+    /// nothing here, and waiting for that lock `within` at most, so no
+    /// thread is left waiting on it.
+    pub(crate) fn reserve_reset(&self, within: Duration) -> Result<ResetReservation, String> {
+        let session = self.replacement_session()?;
+        let (sender, lease) = flume::bounded(1);
+        let (storage, id) = (self.storage.clone(), session.id);
+        smol::unblock(move || {
+            let reserved = SessionLease::acquire_within(&storage, id, within);
+            let _ = sender.send(reserved.map_err(reserve_failed));
+        })
+        .detach();
+        Ok(ResetReservation {
+            session: Box::new(session),
+            lease: ReservedLease(lease),
+        })
+    }
+
+    /// A reset onto `session`, reserved under `lease`, for a session saved
+    /// a moment ago, which leaves it as stored rather than waiting on the
+    /// storage writer again.
+    pub(crate) fn prepare_reserved_reset(
+        &self,
+        session: AppSession,
+        lease: SessionLease,
+    ) -> PreparedSessionReset {
+        self.prepared_reset(session, lease, true)
+    }
+
+    /// The fresh session a reset puts in place, refused while a change that
+    /// a reset would cut short is under way.
+    fn replacement_session(&self) -> Result<AppSession, String> {
+        if self.being_removed {
+            return Err(BEING_REMOVED.into());
+        }
         if self.permission_mutation_pending() {
             return Err(PERMISSION_WORKER_BUSY.into());
         }
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
-        let replacement = self.state.session.workspace_binding().map_or_else(
+        Ok(self.state.session.workspace_binding().map_or_else(
             || AppSession::new(&self.state.session.model, &self.state.session.cwd),
             |binding| {
                 AppSession::new_with_workspace(
@@ -1103,24 +1424,36 @@ impl App {
                     binding.clone(),
                 )
             },
-        );
-        let lease = SessionLease::acquire(&self.storage, replacement.id)
-            .map_err(|error| format!("Failed to reserve new session: {error}"))?;
-        let permissions = Arc::new(self.permissions.fork_session(replacement.id));
-        Ok(PreparedSessionReset {
-            session: replacement,
-            lease: Arc::new(lease),
-            permissions,
-            conversation_permissions: self.conversation_permissions.deferred(),
-        })
+        ))
     }
 
-    fn commit_session_reset(
+    fn prepared_reset(
+        &self,
+        session: AppSession,
+        lease: SessionLease,
+        saved: bool,
+    ) -> PreparedSessionReset {
+        PreparedSessionReset {
+            permissions: Arc::new(self.permissions.fork_session(session.id)),
+            session,
+            lease: Arc::new(lease),
+            conversation_permissions: self.conversation_permissions.deferred(),
+            mode: self.state.mode,
+            saved,
+        }
+    }
+
+    pub(crate) fn commit_session_reset(
         &mut self,
         prepared: PreparedSessionReset,
-        mode: Mode,
     ) -> Result<Vec<Action>, String> {
-        if let Err(error) = self.retire_current_session() {
+        let retired = if prepared.saved {
+            self.close_current_session();
+            Ok(())
+        } else {
+            self.retire_current_session()
+        };
+        if let Err(error) = retired {
             if prepared.conversation_permissions.is_published() {
                 self.discard_unstarted_session(prepared.session.id);
             }
@@ -1137,8 +1470,8 @@ impl App {
         self.state.goal = GoalHandle::default();
         self.goal_deferred = false;
         self.state.plan = PlanState::None;
-        self.state.mode = mode;
-        self.state.applied_mode = mode;
+        self.state.mode = prepared.mode;
+        self.state.applied_mode = prepared.mode;
         self.permissions.set_session_mode(None);
         // Fire before the swap. A handler cleaning up after the session
         // that just ended needs its id, and the stamp always reads
@@ -1183,133 +1516,218 @@ impl App {
         }
     }
 
-    pub(crate) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
-        let active_history = match crate::active_session_history(&self.state.session) {
-            Ok(history) => history,
-            Err(error) => {
-                self.status_bar
-                    .flash(format!("Failed to read session history: {error}"));
-                return Vec::new();
-            }
-        };
-        let Some(selected) = active_history.get(entry.turn_index) else {
-            self.status_bar
-                .flash("Selected turn is no longer available".into());
-            return Vec::new();
-        };
-        self.revert_to(selected.id, RestoreMode::Conversation)
+    pub(crate) fn rewind_message(&self, entry: &RewindEntry) -> Result<CaudraId, String> {
+        let history = crate::active_session_history(&self.state.session)
+            .map_err(|error| format!("Failed to read session history: {error}"))?;
+        history
+            .get(entry.turn_index)
+            .map(|item| item.group_id)
+            .ok_or_else(|| REWIND_UNAVAILABLE.into())
     }
 
-    /// Reverts to `item_id`. A file revert previews first and runs when the
-    /// same action is repeated; a conflict aborts both halves.
-    pub fn revert_to(&mut self, item_id: CaudraId, mode: RestoreMode) -> Vec<Action> {
+    #[cfg(test)]
+    pub(crate) fn rewind_to(&mut self, entry: RewindEntry) {
+        match self.rewind_message(&entry) {
+            Ok(message) => self.restore_natively(Restore::Rewind {
+                message: Some(message),
+            }),
+            Err(error) => self.flash(error),
+        }
+    }
+
+    fn rewind_prompt(&self, message: Option<CaudraId>) -> Result<BeforePrompt, RewindError> {
+        let history = crate::active_session_history(&self.state.session)?;
+        let message = message
+            .or_else(|| last_prompt(&history))
+            .ok_or(RewindError::NoPrompt)?;
+        before_prompt(&history, message).ok_or(RewindError::UnknownPrompt(message))
+    }
+
+    /// Reverts to `item_id` once the step it starts lands. A file revert previews first and
+    /// runs when the same action is repeated; a conflict aborts both halves.
+    pub fn revert_to(&mut self, item_id: CaudraId, mode: RestoreMode) {
+        self.restore_natively(Restore::Revert { item_id, mode });
+    }
+
+    pub fn unrevert(&mut self) {
+        self.restore_natively(Restore::Unrevert);
+    }
+
+    fn restore_natively(&mut self, restore: Restore) {
+        if let Some(Restoring {
+            ended: Err(error), ..
+        }) = self.start_restore(restore, Finish::Native)
+        {
+            self.flash(error.to_string());
+        }
+    }
+
+    /// Starts `restore` on the change service off this thread, as the tab's step. Answers at
+    /// once when it is refused before it starts.
+    pub(crate) fn start_restore(&mut self, restore: Restore, finish: Finish) -> Option<Restoring> {
+        let (target, rewound) = match restore {
+            Restore::Rewind { message } => match self.rewind_prompt(message) {
+                Ok(prompt) => (
+                    Some((prompt.first, RestoreMode::Conversation)),
+                    Some(Box::new(prompt)),
+                ),
+                Err(error) => {
+                    return Some(Restoring {
+                        finish,
+                        ended: Err(ControlError::Rewind(error)),
+                    });
+                }
+            },
+            Restore::Revert { item_id, mode } => (Some((item_id, mode)), None),
+            Restore::Unrevert => (None, None),
+        };
         if self.is_reverting_blocked() {
             self.status_bar.flash(REVERT_BUSY_MSG.into());
-            return Vec::new();
+            return Some(Restoring {
+                finish,
+                ended: Ok((RestoreOutcome::Refused(RestoreRefusal::Busy), Vec::new())),
+            });
         }
-        self.checkpoint_now();
-        let conversation_source = crate::session_history_head(&self.state.session);
-        let target = match resolve_revert_target(
-            self.state.session.messages(),
-            conversation_source,
-            item_id,
-        ) {
-            Ok(target) => target,
-            Err(error) => {
-                self.status_bar.flash(error);
-                return Vec::new();
-            }
-        };
-        let mut blocked = None;
-        if mode.restores_files() {
-            match self.revert_files(conversation_source, &target, mode) {
-                FileRevert::Reverted if mode.restores_conversation() => {
-                    return self.finish_conversation_restore(conversation_source, target);
-                }
-                FileRevert::Reverted | FileRevert::Held => return Vec::new(),
-                FileRevert::Blocked(reason) if mode.restores_conversation() => {
-                    blocked = Some(reason);
-                }
-                FileRevert::Blocked(reason) => {
-                    self.status_bar.flash(reason);
-                    return Vec::new();
-                }
-            }
+        let unrevert = target.is_none();
+        if !unrevert {
+            self.checkpoint_now();
         }
-        self.release_revert_confirmation();
-        let previous = self.state.session.meta.pending_revert.clone();
-        let pending = PendingConversationRevert {
-            original_head: previous
-                .as_ref()
-                .map_or(conversation_source, |pending| pending.original_head),
-            target_head: target.head,
-            file_status: previous.and_then(|pending| pending.file_status),
+        let previous_head = crate::session_history_head(&self.state.session);
+        let mut changes = self.changes.detach();
+        let mut session = AppSession::clone(&self.state.session);
+        let workspace = self.workspace_session.clone();
+        let config = self.snapshots_config;
+        let (answer, restored) = flume::bounded(1);
+        smol::spawn(async move {
+            let step = match target {
+                Some((item_id, mode)) => {
+                    changes
+                        .revert_session(&mut session, workspace.as_ref(), item_id, mode, &config)
+                        .await
+                }
+                None => {
+                    changes
+                        .unrevert_session(&mut session, workspace.as_ref())
+                        .await
+                }
+            };
+            let _ = answer.send(Box::new(Restored {
+                changes,
+                history_head: session.meta.history_head,
+                pending_revert: session.meta.pending_revert,
+                step,
+            }));
+        })
+        .detach();
+        self.step = Some(Step::Restore {
+            previous_head,
+            unrevert,
+            rewound,
+            finish,
+            restored,
+        });
+        None
+    }
+
+    /// Takes up the restore the change service answered: its changes and conversation come
+    /// back to the tab, which follows. `None` while no restore waits.
+    pub(crate) fn restore_landed(&mut self, restored: Option<Box<Restored>>) -> Option<Restoring> {
+        let Some(Step::Restore {
+            previous_head,
+            unrevert,
+            rewound,
+            finish,
+            ..
+        }) = self
+            .step
+            .take_if(|step| matches!(step, Step::Restore { .. }))
+        else {
+            return None;
         };
+        let Some(restored) = restored else {
+            return Some(Restoring {
+                finish,
+                ended: Err(ControlError::Closed),
+            });
+        };
+        let Restored {
+            changes,
+            history_head,
+            pending_revert,
+            step,
+        } = *restored;
+        self.changes.rejoin(changes);
         self.state
             .session_mut()
-            .set_conversation_state(target.head, Some(pending));
-        let actions = self.finish_conversation_restore(conversation_source, target);
-        if let Some(reason) = blocked {
-            self.status_bar.flash(reason);
-        }
-        actions
+            .set_conversation_state(history_head, pending_revert);
+        let (outcome, actions) = self.finish_restore(step, previous_head, unrevert);
+        let outcome = match (outcome, rewound) {
+            (RestoreOutcome::Applied, Some(prompt)) => RestoreOutcome::Rewound(prompt),
+            (outcome, _) => outcome,
+        };
+        Some(Restoring {
+            finish,
+            ended: Ok((outcome, actions)),
+        })
     }
 
     fn is_reverting_blocked(&self) -> bool {
         self.status == Status::Streaming || self.awaiting_input() || self.cancelling_run.is_some()
     }
 
-    pub fn unrevert(&mut self) -> Vec<Action> {
-        if self.is_reverting_blocked() {
-            self.status_bar.flash(REVERT_BUSY_MSG.into());
-            return Vec::new();
+    /// Saves what a revert or unrevert moved, takes the conversation where
+    /// it goes, and tells the user. An unrevert saves the conversation at
+    /// once, since nothing after it would.
+    fn finish_restore(
+        &mut self,
+        step: RestoreStep,
+        previous_head: Option<CaudraId>,
+        save_conversation: bool,
+    ) -> (RestoreOutcome, Vec<Action>) {
+        if step.files_moved {
+            self.save_reverted_state();
         }
-        let Some(pending) = self.state.session.meta.pending_revert.clone() else {
-            return Vec::new();
-        };
-        self.release_revert_confirmation();
-        if let Err(error) =
-            active_history_items(self.state.session.messages(), pending.original_head)
-        {
-            self.status_bar
-                .flash(format!("Failed to read session history: {error}"));
-            return Vec::new();
+        let actions = step.conversation.map_or_else(Vec::new, |conversation| {
+            self.state
+                .session_mut()
+                .set_conversation_state(conversation.head, conversation.pending);
+            if save_conversation {
+                self.update_context_for_head(previous_head);
+                if let Err(error) = self.save_session_barrier() {
+                    self.status_bar
+                        .flash(format!("Failed to save the unreverted session: {error}"));
+                }
+                self.refresh_record_index();
+                self.reset_ui_chrome();
+                self.restore_display();
+                self.input_box.discard();
+                let loaded = self.install_local_history();
+                self.checkpoint_now();
+                vec![Action::LoadSession(Box::new(loaded))]
+            } else {
+                self.finish_conversation_restore(previous_head, conversation.draft)
+            }
+        });
+        if let Some(notice) = step.notice {
+            self.status_bar.flash(notice);
         }
-        if file_revert::files_pending(&pending) && !self.unrevert_files() {
-            return Vec::new();
-        }
-        let current_head = crate::session_history_head(&self.state.session);
-        self.state
-            .session_mut()
-            .set_conversation_state(pending.original_head, None);
-        self.update_context_for_head(current_head);
-        if let Err(error) = self.save_session_barrier() {
-            self.status_bar
-                .flash(format!("Failed to save the unreverted session: {error}"));
-        }
-        self.refresh_record_index();
-        self.reset_ui_chrome();
-        self.restore_display();
-        self.input_box.discard();
-        let loaded = self.install_local_history();
-        self.checkpoint_now();
-        vec![Action::LoadSession(Box::new(loaded))]
+        (step.outcome, actions)
     }
 
-    pub fn revert_at(&mut self, source: DisplaySource, mode: RestoreMode) -> Vec<Action> {
-        self.revert_to(source_target_id(source), mode)
+    pub fn revert_at(&mut self, source: DisplaySource, mode: RestoreMode) {
+        self.revert_to(source_target_id(source), mode);
     }
 
     fn finish_conversation_restore(
         &mut self,
         previous_head: Option<CaudraId>,
-        target: RevertTarget,
+        draft: Option<(String, Vec<ImageSource>)>,
     ) -> Vec<Action> {
         self.update_context_for_head(previous_head);
         self.reset_ui_chrome();
         self.restore_display();
         self.input_box.discard();
-        if let Some((text, images)) = target.draft {
+        if let Some((text, images)) = draft {
             self.input_box.set_input(text);
             for image in images {
                 self.input_box.attach_image(image);
@@ -1337,46 +1755,59 @@ impl App {
     }
 
     pub fn fork_at(&self, source: DisplaySource) -> Result<ForkedSession, String> {
-        self.fork_at_item(source_target_id(source))
+        self.fork_at_item(source_target_id(source), None)
     }
 
     /// `/fork`: the whole visible conversation when idle, else everything
     /// before the prompt that started the running turn, with that prompt
     /// drafted into the child's composer.
     pub(super) fn fork_latest(&mut self) -> Vec<Action> {
+        vec![Action::RequestFork(None)]
+    }
+
+    /// Forks into `into` when the caller reserved the session, else into a
+    /// fresh one in this session's directory and workspace.
+    pub(crate) fn control_fork(
+        &mut self,
+        item_id: Option<CaudraId>,
+        into: Option<ForkInto>,
+    ) -> Result<ForkedSession, String> {
         let busy = self.status == Status::Streaming || self.awaiting_input();
-        let item = if busy {
-            crate::active_session_history(&self.state.session)
-                .ok()
-                .and_then(|history| {
-                    history
-                        .iter()
-                        .rev()
-                        .find(|item| starts_run(&item.kind))
-                        .map(|item| item.id)
-                })
-        } else {
-            crate::session_history_head(&self.state.session)
-        };
-        let Some(item) = item else {
-            self.flash(NOTHING_TO_FORK.into());
-            return Vec::new();
-        };
-        let forked = self.fork_at_item(item);
-        self.fork_actions(forked)
-    }
-
-    pub(super) fn fork_actions(&mut self, forked: Result<ForkedSession, String>) -> Vec<Action> {
-        match forked {
-            Ok(forked) => vec![Action::ForkSession(Box::new(forked))],
-            Err(error) => {
-                self.flash(error);
-                Vec::new()
+        let item = item_id.or_else(|| {
+            if busy {
+                crate::active_session_history(&self.state.session)
+                    .ok()
+                    .and_then(|history| {
+                        history
+                            .iter()
+                            .rev()
+                            .find(|item| starts_run(&item.kind))
+                            .map(|item| item.id)
+                    })
+            } else {
+                crate::session_history_head(&self.state.session)
             }
+        });
+        let Some(item) = item else {
+            return Err(NOTHING_TO_FORK.into());
+        };
+        let mut forked = self.fork_at_item(item, into)?;
+        if let Some(draft) = &forked.draft {
+            forked.session.meta.input_draft = Some(draft.text.clone());
+            forked.session.meta.input_draft_images =
+                draft.images.iter().map(StoredImage::from).collect();
         }
+        self.storage_writer
+            .save_sync(Arc::new(forked.session.clone()))
+            .map_err(|error| error.to_string())?;
+        Ok(forked)
     }
 
-    fn fork_at_item(&self, item_id: CaudraId) -> Result<ForkedSession, String> {
+    fn fork_at_item(
+        &self,
+        item_id: CaudraId,
+        into: Option<ForkInto>,
+    ) -> Result<ForkedSession, String> {
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
@@ -1384,20 +1815,35 @@ impl App {
         let target = resolve_revert_target(self.state.session.messages(), current_head, item_id)?;
         let ancestor = active_history_items(self.state.session.messages(), target.head)
             .map_err(|error| format!("Failed to read session history: {error}"))?;
-        let mut child = self.state.session.workspace_binding().map_or_else(
-            || AppSession::new(&self.state.session.model, &self.state.session.cwd),
+        let ForkInto {
+            session: fork,
+            lease,
+            place,
+        } = match into {
+            Some(into) => into,
+            None => {
+                let session = SessionRef::generate();
+                let lease = SessionLease::acquire(&self.storage, session.id())
+                    .map_err(|error| format!("Failed to reserve fork session: {error}"))?;
+                ForkInto {
+                    session,
+                    lease: Arc::new(lease),
+                    place: None,
+                }
+            }
+        };
+        let placed = ForkTarget::placed(&fork, &self.state.session, place.as_ref(), None);
+        let mut child = placed.workspace_binding.map_or_else(
+            || AppSession::new(&self.state.session.model, placed.cwd),
             |binding| {
                 AppSession::new_with_workspace(
                     &self.state.session.model,
-                    &self.state.session.cwd,
+                    placed.cwd,
                     binding.clone(),
                 )
             },
         );
-        let lease = Arc::new(
-            SessionLease::acquire(&self.storage, child.id)
-                .map_err(|error| format!("Failed to reserve fork session: {error}"))?,
-        );
+        child.id = fork.id();
         child.meta = SessionMeta {
             system_prompt_profile: if self.state.system_prompt_profile_override {
                 self.state.session.meta.system_prompt_profile.clone()
@@ -1587,7 +2033,6 @@ impl App {
     }
 
     fn next_fork_title(&self) -> Result<String, String> {
-        let (base, own_number) = split_fork_title(&self.state.session.title);
         let sessions = if self.workspace_session.is_some() {
             let binding = self
                 .state
@@ -1600,17 +2045,10 @@ impl App {
             AppSession::list(&self.state.session.cwd, &self.storage)
         }
         .map_err(|error| format!("Failed to number fork: {error}"))?;
-        let number = sessions
-            .iter()
-            .filter_map(|session| {
-                let (candidate, number) = split_fork_title(&session.title);
-                (candidate == base).then_some(number).flatten()
-            })
-            .chain(own_number)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        Ok(format!("{base} (fork #{number})"))
+        Ok(fork_title(
+            &self.state.session.title,
+            sessions.iter().map(|session| session.title.as_str()),
+        ))
     }
 
     fn update_context_for_head(&mut self, previous_head: Option<CaudraId>) {
@@ -1623,21 +2061,23 @@ impl App {
         self.state.context_size = if current == 0 { 0 } else { baseline + current };
     }
 
+    /// A load in place, as the tab's `replace_session` runs it.
     #[cfg(test)]
     pub(crate) fn apply_loaded_session(
         &mut self,
         session: AppSession,
         fallback_model: &Model,
     ) -> Result<LoadedSession, String> {
-        self.apply_loaded_session_reporting(session, fallback_model, LoadProgress::SILENT)
+        let prepared = self.prepare_load(session, LoadProgress::SILENT)?;
+        self.deliver_btw_harness();
+        self.commit_load(prepared, fallback_model, LoadProgress::SILENT)
     }
 
-    pub(crate) fn apply_loaded_session_reporting(
-        &mut self,
+    pub(crate) fn prepare_load(
+        &self,
         mut session: AppSession,
-        fallback_model: &Model,
         progress: LoadProgress<'_>,
-    ) -> Result<LoadedSession, String> {
+    ) -> Result<PreparedLoad, String> {
         if self.permission_mutation_pending() {
             return Err(PERMISSION_WORKER_BUSY.into());
         }
@@ -1700,6 +2140,24 @@ impl App {
                 deferred
             }
         };
+        Ok(PreparedLoad {
+            session,
+            permissions,
+            conversation_permissions,
+        })
+    }
+
+    pub(crate) fn commit_load(
+        &mut self,
+        prepared: PreparedLoad,
+        fallback_model: &Model,
+        progress: LoadProgress<'_>,
+    ) -> Result<LoadedSession, String> {
+        let PreparedLoad {
+            session,
+            permissions,
+            conversation_permissions,
+        } = prepared;
         let (stored_suppression, stored_reason) = restored_wake_suppression(&session.meta);
         let kept_suppression =
             session.id == self.state.session.id && self.automatic_wakes_suppressed;
@@ -1743,17 +2201,21 @@ impl App {
     }
 
     fn retire_current_session(&mut self) -> Result<(), caudra_storage::sessions::SessionError> {
-        self.release_revert_confirmation();
-        self.close_extract();
-        self.discard_btw_threads();
-        self.flush_goal_log();
-        self.checkpoint_now();
+        self.close_current_session();
         if self.has_content() {
             self.storage_writer
                 .save_sync(Arc::clone(&self.state.session))
         } else {
             self.storage_writer.delete_sync(self.state.session.id)
         }
+    }
+
+    fn close_current_session(&mut self) {
+        self.release_revert_confirmation();
+        self.close_extract();
+        self.discard_btw_threads();
+        self.flush_goal_log();
+        self.checkpoint_now();
     }
 
     #[cfg(test)]
@@ -1786,7 +2248,7 @@ fn starts_run(kind: &HistoryItemKind) -> bool {
     )
 }
 
-pub(super) fn source_target_id(source: DisplaySource) -> CaudraId {
+pub(crate) fn source_target_id(source: DisplaySource) -> CaudraId {
     match source {
         DisplaySource::User(id)
         | DisplaySource::AssistantText(id)
@@ -1794,6 +2256,34 @@ pub(super) fn source_target_id(source: DisplaySource) -> CaudraId {
         | DisplaySource::ToolResult(id) => id,
         DisplaySource::ToolCall { id, result_id } => result_id.unwrap_or(id),
     }
+}
+
+/// The rows of the chat of task `task_id`, whose transcript is `messages`, with the decision
+/// rows made for it.
+fn subagent_display(
+    task_id: &str,
+    messages: &[HistoryItem],
+    decisions: &[StoredEngineDecision],
+    tool_outputs: &HashMap<String, Arc<caudra_agent::ToolOutput>>,
+    tool_output_lines: &caudra_config::ToolOutputLines,
+    show_reminders: bool,
+    root: &Path,
+) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
+    let rows = decisions
+        .iter()
+        .filter(|row| row.agent.as_deref() == Some(task_id));
+    let restored = decision_inserts(messages, rows);
+    let (mut display, restore) = interleaved_history_to_display(
+        messages,
+        tool_outputs,
+        tool_output_lines,
+        show_reminders,
+        restored.rows,
+        restored.turns,
+        root,
+    );
+    attach_card_decisions(&mut display, restored.cards);
+    (display, restore)
 }
 
 /// Renders each restored subagent's transcript on its own core. The work is
@@ -1806,22 +2296,18 @@ pub(super) fn render_subagent_displays(
     tool_outputs: &HashMap<String, Arc<caudra_agent::ToolOutput>>,
     tool_output_lines: &caudra_config::ToolOutputLines,
     show_reminders: bool,
+    root: &Path,
 ) -> Vec<(Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>)> {
     let render = |(subagent, messages): &(StoredSubagent, Arc<Vec<HistoryItem>>)| {
-        let rows = decisions
-            .iter()
-            .filter(|row| row.agent.as_deref() == Some(subagent.tool_use_id.as_str()));
-        let restored = decision_inserts(messages, rows);
-        let (mut display, restore) = interleaved_history_to_display(
+        subagent_display(
+            &subagent.tool_use_id,
             messages,
+            decisions,
             tool_outputs,
             tool_output_lines,
             show_reminders,
-            restored.rows,
-            restored.turns,
-        );
-        attach_card_decisions(&mut display, restored.cards);
-        (display, restore)
+            root,
+        )
     };
     let workers = restore_workers(restorable.len());
     if workers == 1 {
@@ -1958,141 +2444,6 @@ pub(crate) fn reachable_subagent_ids(
         }
     }
     reachable
-}
-
-fn split_fork_title(title: &str) -> (&str, Option<u32>) {
-    let Some((base, suffix)) = title.rsplit_once(" (fork #") else {
-        return (title, None);
-    };
-    let Some(number) = suffix
-        .strip_suffix(')')
-        .and_then(|number| number.parse().ok())
-    else {
-        return (title, None);
-    };
-    (base, Some(number))
-}
-
-pub(super) fn resolve_revert_target(
-    items: &[HistoryItem],
-    current_head: Option<CaudraId>,
-    item_id: CaudraId,
-) -> Result<RevertTarget, String> {
-    let selected = items
-        .iter()
-        .find(|item| item.id == item_id)
-        .ok_or_else(|| format!("History item {item_id} is no longer available"))?;
-
-    match &selected.kind {
-        HistoryItemKind::User { .. } => {
-            let group: Vec<_> = items
-                .iter()
-                .filter(|item| item.group_id == selected.group_id)
-                .collect();
-            let first = group
-                .first()
-                .ok_or_else(|| format!("History group {} is empty", selected.group_id))?;
-            let display_text = group.iter().find_map(|item| match &item.kind {
-                HistoryItemKind::User {
-                    display_text: Some(text),
-                    ..
-                } if !text.is_empty() => Some(text.clone()),
-                _ => None,
-            });
-            let text = display_text.unwrap_or_else(|| {
-                group
-                    .iter()
-                    .filter_map(|item| match &item.kind {
-                        HistoryItemKind::User { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            let images = group
-                .iter()
-                .filter_map(|item| match &item.kind {
-                    HistoryItemKind::User { images, .. } => Some(images.iter().cloned()),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            Ok(RevertTarget {
-                head: first.parent_id,
-                boundary: Some(first.id),
-                draft: Some((text, images)),
-            })
-        }
-        HistoryItemKind::ToolCall { call_id, .. } => {
-            let active = active_history_items(items, current_head)
-                .map_err(|error| format!("Failed to read session history: {error}"))?;
-            let result = active
-                .iter()
-                .position(|item| item.id == item_id)
-                .and_then(|position| {
-                    active[position + 1..].iter().find(|item| {
-                        matches!(
-                            &item.kind,
-                            HistoryItemKind::ToolResult {
-                                call_id: result_call_id,
-                                ..
-                            } if result_call_id == call_id
-                        )
-                    })
-                });
-            Ok(RevertTarget::kept(match result {
-                Some(result) => complete_tool_result_group_head(items, result.id)?,
-                None => complete_group_head(items, selected.id)?,
-            }))
-        }
-        HistoryItemKind::AssistantText { .. } | HistoryItemKind::Reasoning { .. } => {
-            Ok(RevertTarget::kept(selected.id))
-        }
-        HistoryItemKind::ToolResult { .. } => Ok(RevertTarget::kept(
-            complete_tool_result_group_head(items, selected.id)?,
-        )),
-    }
-}
-
-fn complete_tool_result_group_head(
-    items: &[HistoryItem],
-    result_id: CaudraId,
-) -> Result<CaudraId, String> {
-    let head_id = complete_group_head(items, result_id)?;
-    let path = active_history_items(items, Some(head_id))
-        .map_err(|error| format!("Failed to read session history: {error}"))?;
-    let mut unresolved = HashSet::new();
-    for item in &path {
-        match &item.kind {
-            HistoryItemKind::ToolCall { call_id, .. } => {
-                unresolved.insert(call_id.as_str());
-            }
-            HistoryItemKind::ToolResult { call_id, .. } => {
-                unresolved.remove(call_id.as_str());
-            }
-            _ => {}
-        }
-    }
-    if !unresolved.is_empty() {
-        return Err(format!(
-            "Tool result group is incomplete ({} unresolved tool calls)",
-            unresolved.len()
-        ));
-    }
-    Ok(head_id)
-}
-
-fn complete_group_head(items: &[HistoryItem], item_id: CaudraId) -> Result<CaudraId, String> {
-    let item = items
-        .iter()
-        .find(|item| item.id == item_id)
-        .ok_or_else(|| format!("History item {item_id} is no longer available"))?;
-    let mut head = item;
-    while let Some(next) = items.iter().find(|candidate| {
-        candidate.group_id == item.group_id && candidate.parent_id == Some(head.id)
-    }) {
-        head = next;
-    }
-    Ok(head.id)
 }
 
 fn is_sanitizer_only_unavailable_extension(
@@ -2338,6 +2689,12 @@ impl App {
         } else {
             self.other_checkout_rows(&seen)
         };
+        let mut arrangements = SessionDatabase::open_state(&self.storage)
+            .and_then(|database| database.arrangements())
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "failed to read which sessions are pinned or archived");
+                HashMap::new()
+            });
         live.iter()
             .cloned()
             .chain(
@@ -2351,9 +2708,14 @@ impl App {
                         activity: None,
                         focused: false,
                         checkout: None,
+                        arrangement: SessionArrangement::default(),
                     }),
             )
             .chain(elsewhere)
+            .map(|row| SessionRow {
+                arrangement: arrangements.remove(&row.id).unwrap_or_default(),
+                ..row
+            })
             .collect()
     }
 
@@ -2382,6 +2744,7 @@ impl App {
                             branch: branch.clone(),
                             cwd: PathBuf::from(session.cwd),
                         }),
+                        arrangement: SessionArrangement::default(),
                     })
                 },
             )
@@ -2734,6 +3097,7 @@ mod tests {
         HistorySnapshot {
             epoch: merged.epoch,
             messages: Arc::new(messages),
+            rewrite_generation: merged.rewrite_generation,
         }
     }
 

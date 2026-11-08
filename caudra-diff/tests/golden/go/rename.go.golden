@@ -1,0 +1,24 @@
+=== before
+package tally
+
+func Count(words []string) int {
+	[-count-] := 0
+	for _, word := range words {
+		if word != "" {
+			[-count-]++
+		}
+	}
+	return [-count-]
+}
+=== after
+package tally
+
+func Count(words []string) int {
+	{+total+} := 0
+	for _, word := range words {
+		if word != "" {
+			{+total+}++
+		}
+	}
+	return {+total+}
+}

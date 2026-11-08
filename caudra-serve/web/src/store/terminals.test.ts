@@ -1,0 +1,220 @@
+import { expect, test } from "bun:test"
+
+import { emptySession } from "@/chat/reducer"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import {
+  createAppStore,
+  newTerminalRefusal,
+  NO_TERMINALS_REFUSAL,
+  NOT_LINKED_REFUSAL,
+  SHOWN_TERMINAL,
+  shownTerminals,
+  type AppStore,
+  type TokenStorage,
+} from "@/store"
+import { terminalPath, terminalsPath, type TerminalInfo } from "@/terminal/api"
+import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
+
+const TERMINALS_PATH = terminalsPath()
+
+const DIR = "/work/app"
+const PICKED = "/work/picked"
+const PICKED_SESSIONS = "/api/n/self/projects/picked/sessions"
+const SHOWN = 2
+const GONE = 9
+const SESSION = "s1"
+const COLS = 120
+const ROWS = 40
+const NOT_FOUND = 404
+const NO_CONTENT = 204
+
+const terminal = (id: number, exited = false): TerminalInfo => ({ id, cwd: DIR, command: null, exited })
+const NODE = nodeIdSchema.parse("r".repeat(43))
+const REMOTE_ROOT = "/srv/build"
+const SEEN = Date.UTC(2026, 9, 30, 12)
+const MACHINE: LinkedNode = {
+  id: NODE,
+  label: "build box",
+  kind: "remote",
+  online: true,
+  instances: [{ instance: "i-node", process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: SEEN, policy: {
+    revision: 1,
+    paused: false,
+    allow_new_sessions: true,
+    max_permission_mode: "auto",
+    services: ["terminal"],
+    roots: [],
+  } }],
+  sessions: { total: 0, offline: 0 },
+  scopes: [],
+  created_at: SEEN,
+  last_seen: SEEN,
+  revoked_at: null,
+}
+
+function memoryStorage(): TokenStorage {
+  const items = new Map<string, string>()
+  return {
+    getItem: (key) => items.get(key) ?? null,
+    setItem: (key, value) => void items.set(key, value),
+    removeItem: (key) => void items.delete(key),
+  }
+}
+
+/** A store over a server that runs `running`, recording every request. */
+function rig(running: TerminalInfo[], tabStorage = memoryStorage()) {
+  const requests: { method: string; path: string; body: unknown }[] = []
+  const store: AppStore = createAppStore({
+    fetch: (async (path: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET"
+      requests.push({ method, path, body: init?.body === undefined ? null : JSON.parse(String(init.body)) })
+      if (path === TERMINALS_PATH) {
+        return Response.json(running)
+      }
+      const known = running.some((info) => path.startsWith(terminalPath(info.id)))
+      return new Response(null, { status: known ? NO_CONTENT : NOT_FOUND })
+    }) as typeof globalThis.fetch,
+    storage: memoryStorage(),
+    tabStorage,
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  return { store, requests, tabStorage }
+}
+
+test("a reload shows the terminal the tab showed, while the server still runs it", async () => {
+  const tabStorage = memoryStorage()
+  tabStorage.setItem(SHOWN_TERMINAL, String(SHOWN))
+  const { store } = rig([terminal(1), terminal(SHOWN)], tabStorage)
+
+  await store.getState().refreshTerminals()
+
+  expect(store.getState().view).toEqual({ kind: "terminal", id: SHOWN })
+})
+
+test("a reload shows the chat when the terminal the tab showed is gone", async () => {
+  const tabStorage = memoryStorage()
+  tabStorage.setItem(SHOWN_TERMINAL, String(GONE))
+  const { store } = rig([terminal(1)], tabStorage)
+
+  await store.getState().refreshTerminals()
+
+  expect(store.getState().view).toEqual({ kind: "chat" })
+})
+
+test("closing the shown terminal deletes it and shows the chat", async () => {
+  const { store, requests, tabStorage } = rig([terminal(SHOWN)])
+  await store.getState().refreshTerminals()
+  store.getState().showTerminal(SHOWN)
+
+  await store.getState().closeTerminal(SHOWN)
+
+  expect(requests.at(-1)).toEqual({ method: "DELETE", path: terminalPath(SHOWN), body: null })
+  expect(store.getState().terminals).toEqual([])
+  expect(store.getState().view).toEqual({ kind: "chat" })
+  expect(tabStorage.getItem(SHOWN_TERMINAL)).toBeNull()
+})
+
+test("closing a terminal the server already let go of still drops its tab", async () => {
+  const { store } = rig([])
+  store.setState({ terminals: [terminal(GONE)] })
+
+  await store.getState().closeTerminal(GONE)
+
+  expect(store.getState().terminals).toEqual([])
+  expect(store.getState().terminalError).toBeNull()
+})
+
+test("a new terminal asks the server for a shell in the directory", async () => {
+  const { store, requests } = rig([])
+
+  await store.getState().openTerminal(DIR)
+
+  expect(requests).toEqual([{ method: "POST", path: TERMINALS_PATH, body: { cwd: DIR } }])
+})
+
+test("a resize tells the server the new size", async () => {
+  const { store, requests } = rig([terminal(SHOWN)])
+
+  store.getState().resizeTerminal(SHOWN, COLS, ROWS)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  expect(requests).toEqual([{ method: "PUT", path: terminalPath(SHOWN), body: { cols: COLS, rows: ROWS } }])
+})
+
+test("a new terminal starts in the picked project or worktree, else where the open session runs", () => {
+  const { store } = rig([])
+  const directory = () => newTerminalDirectory(store.getState())
+  const nowhere = directory()
+  store.setState({ activeSessionId: SESSION, sessions: { [SESSION]: emptySession(SESSION, DIR) } })
+  const session = directory()
+  store.setState({ group: { root: PICKED, sessions: PICKED_SESSIONS } })
+
+  expect([nowhere, session, directory()]).toEqual([null, DIR, PICKED])
+})
+
+/** A store over a server that runs terminal 1, linked to `machine`, which
+ * runs its own terminal 1 at `REMOTE_ROOT`. */
+async function twoMachines(machine: LinkedNode = MACHINE) {
+  const requests: { method: string; path: string }[] = []
+  const store = createAppStore({
+    fetch: (async (path: string, init?: RequestInit) => {
+      requests.push({ method: init?.method ?? "GET", path })
+      if (path === TERMINALS_PATH) return Response.json([terminal(1)])
+      if (path === terminalsPath(NODE)) return Response.json([{ ...terminal(1), cwd: REMOTE_ROOT }])
+      return new Response(null, { status: NO_CONTENT })
+    }) as typeof globalThis.fetch,
+    storage: memoryStorage(),
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  store.setState({ nodeListing: { kind: "listed", nodes: [machine] } })
+  await store.getState().refreshTerminals()
+  return { store, requests }
+}
+
+test("a linked machine's terminals list beside the server's own, and one closes only on its machine", async () => {
+  const { store, requests } = await twoMachines()
+
+  expect(store.getState().terminals).toEqual([terminal(1), { ...terminal(1), cwd: REMOTE_ROOT, node: NODE }])
+  store.getState().showTerminal(1, NODE)
+  expect(store.getState().view).toEqual({ kind: "terminal", id: 1, node: NODE })
+  await store.getState().closeTerminal(1, NODE)
+
+  expect(requests.at(-1)).toEqual({ method: "DELETE", path: terminalPath(1, NODE) })
+  expect(store.getState().terminals).toEqual([terminal(1)])
+  expect(store.getState().view).toEqual({ kind: "chat" })
+})
+
+test("a machine that runs no terminals for this server is not asked for any", async () => {
+  const { store, requests } = await twoMachines({ ...MACHINE, instances: MACHINE.instances.map((row) => ({ ...row, policy: { ...row.policy!, services: [] } })) })
+
+  expect(requests.map((request) => request.path)).toEqual([TERMINALS_PATH])
+  expect(newTerminalRefusal(store.getState(), NODE)).toBe(NO_TERMINALS_REFUSAL)
+})
+
+test("a revoked machine's terminals leave the tabs, and it starts none", async () => {
+  const { store } = await twoMachines()
+
+  store.setState({ nodeListing: { kind: "listed", nodes: [{ ...MACHINE, online: false, revoked_at: SEEN }] } })
+
+  expect(shownTerminals(store.getState())).toEqual([terminal(1)])
+  expect(newTerminalRefusal(store.getState(), NODE)).toBe(NOT_LINKED_REFUSAL)
+})
+
+test("a new terminal starts on the machine of the picked row, else of the open session", () => {
+  const { store } = rig([])
+  const node = (): NodeId => newTerminalNode(store.getState())
+  store.setState({ activeSessionId: SESSION, sessions: { [SESSION]: emptySession(SESSION, REMOTE_ROOT, NODE) } })
+  const session = node()
+  store.setState({ group: { root: PICKED, sessions: PICKED_SESSIONS } })
+
+  expect([session, node()]).toEqual([NODE, SELF_NODE])
+})

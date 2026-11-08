@@ -1,0 +1,402 @@
+//! The host a test's tabs open their sessions on, as a running TUI opens them on its embedded
+//! host, and what a tab hands it.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use arc_swap::ArcSwap;
+use caudra_acp::{
+    AcpAccounts, AcpHost, AcpParams, AcpRuntime, Open, SharedMcp, TabAutomations, TabMcp, TabParams,
+};
+use caudra_agent::agent::aside::{AsideThread, SessionAsides};
+use caudra_agent::agent::task_runner::WorkflowHostContext;
+use caudra_agent::automation::catalog::Frontend;
+use caudra_agent::context::RequestPrefix;
+use caudra_agent::headless::{Duty, PickHold, TabRuntime};
+use caudra_agent::memory::compactor::Ledger;
+use caudra_agent::permissions::PermissionManager;
+use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::session::PlanEntry;
+use caudra_agent::session::control::{
+    AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
+    RunControl, SessionCommand, SessionControl, SessionController, SessionRequest, TaskControl,
+    TaskFuture, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
+};
+use caudra_agent::session::turn::ModelSlot;
+use caudra_agent::tools::{PathLocks, ToolRegistry};
+use caudra_agent::{AgentConfig, AgentEvent, Envelope, McpConfigErrors};
+use caudra_automation::request::{AutomationRequest, SessionSignal};
+use caudra_providers::provider::Provider;
+use caudra_providers::{CacheKey, Model, ThinkingConfig, Timeouts};
+use caudra_storage::StateDir;
+use caudra_storage::id::SessionRef;
+use caudra_storage::sessions::SessionLease;
+use caudra_workflow::WorkflowRequest;
+use flume::{Receiver, Sender};
+
+use crate::agent::AgentHandles;
+use crate::app::App;
+use crate::components::test_model;
+use crate::{AppSession, TabOpener};
+
+const TABS_ONLY: &str = "a test host opens only the sessions its tabs hand it";
+const NO_ASIDES: &str = "the app must ask a test's runtime its side questions";
+
+/// Signs in to every model, `0` the one sessions open on by default.
+pub(crate) struct ModelAccounts(pub(crate) Model);
+
+impl AcpAccounts for ModelAccounts {
+    fn check(&self, _: &Model) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn default_model(&self) -> Result<Model, String> {
+        Ok(self.0.clone())
+    }
+
+    fn model_specs(&self) -> Vec<String> {
+        vec![self.0.spec()]
+    }
+}
+
+/// Opens tabs' sessions on a host of their own over `storage`, which runs while the opener does.
+pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
+    let host = Arc::new(AcpHost::without_discovery(
+        AcpParams {
+            model: model.clone(),
+            timeouts: Timeouts::default(),
+            thinking: ThinkingConfig::default(),
+            system_prompt_profile_override: None,
+            permission_mode: None,
+            model_policy: Arc::default(),
+            runtime_resolver: Arc::new(|_, _| Err(TABS_ONLY.to_owned())),
+            accounts: Arc::new(ModelAccounts(model)),
+            stored_tools: Arc::default(),
+        },
+        storage,
+    ));
+    Arc::new(move |open, tab| {
+        let opening = host.open_native(open, tab);
+        Box::pin(async move { opening.await.map_err(|error| error.to_string()) })
+    })
+}
+
+/// What the tab showing a test's app hands the host each time it opens a session there, as the
+/// event loop's `tab_params` does. The host runs while the tab does.
+pub(crate) struct Tab {
+    pub(crate) opener: TabOpener,
+    pub(crate) model_slot: Arc<ArcSwap<ModelSlot>>,
+    pub(crate) permissions: Arc<PermissionManager>,
+    pub(crate) prompt_profiles: Arc<PromptProfileCatalog>,
+    pub(crate) registry: Arc<ToolRegistry>,
+    pub(crate) without_background: bool,
+    pub(crate) automations: TabAutomations,
+    /// Who writes the tab's sessions, the tab as a running TUI does unless a test says so.
+    pub(crate) persistence: Duty,
+    /// The hold a test arms to act between the tab's session picking its next run and arming it.
+    pub(crate) pick_hold: Option<Arc<PickHold>>,
+}
+
+impl Tab {
+    /// A tab over `storage` whose sessions run on `provider` under `app`'s permissions.
+    pub(crate) fn new(storage: &StateDir, app: &App, provider: Arc<dyn Provider>) -> Self {
+        Self {
+            opener: opener(storage.clone(), test_model()),
+            model_slot: Arc::new(ArcSwap::from_pointee(ModelSlot {
+                model: test_model(),
+                provider,
+                home: None,
+            })),
+            permissions: Arc::clone(&app.permissions),
+            prompt_profiles: Arc::default(),
+            registry: Arc::clone(ToolRegistry::global_arc()),
+            without_background: true,
+            automations: TabAutomations {
+                frontend: Frontend::Tui,
+                armings: Vec::new(),
+                user_config_dir: None,
+            },
+            persistence: Duty::Client,
+            pick_hold: None,
+        }
+    }
+
+    pub(crate) fn params(
+        &self,
+        app: &App,
+        config: AgentConfig,
+        path_locks: Arc<PathLocks>,
+    ) -> TabParams {
+        let prompt_profiles =
+            Arc::clone(&self.prompt_profiles).keeping(app.state.system_prompt_profile.as_ref());
+        let registry = Arc::clone(&self.registry);
+        TabParams {
+            runtime: TabRuntime {
+                permissions: Some(Arc::clone(&self.permissions)),
+                model: Some(Arc::clone(&self.model_slot)),
+                path_locks: Some(path_locks),
+                changes: Some(Arc::clone(&app.change_recorder)),
+                announce_drain: true,
+                render_html: true,
+                open_on_restore_error: true,
+                task_host: true,
+                peer_checkpoint: true,
+                persistence: self.persistence,
+                handed_resume: true,
+                peer_hold: Some(app.peer_hold.clone()),
+                without_background: self.without_background,
+                plan_entry: PlanEntry::Keep,
+                pick_hold: self.pick_hold.clone(),
+                ..TabRuntime::default()
+            },
+            mcp: Some(TabMcp {
+                opened: no_servers(),
+                start: Arc::new(|_| Box::pin(async { no_servers() })),
+            }),
+            automation_launch: self.automations.clone(),
+            resolver: Some(Arc::new(move |_, _| {
+                Ok(AcpRuntime {
+                    config: config.clone(),
+                    prompt_profiles: Arc::clone(&prompt_profiles),
+                    registry: Arc::clone(&registry),
+                    ..AcpRuntime::default()
+                })
+            })),
+            ..TabParams::default()
+        }
+    }
+
+    /// Opens `session` under `lease` in the tab showing `app`, with `config`.
+    pub(crate) fn attach(
+        &self,
+        session: AppSession,
+        lease: Arc<SessionLease>,
+        app: &App,
+        config: AgentConfig,
+    ) -> AgentHandles {
+        AgentHandles::attach(
+            &self.opener,
+            attaching(session, lease, app),
+            self.params(app, config, Arc::default()),
+            McpConfigErrors::new(PathBuf::new()),
+        )
+        .unwrap()
+    }
+
+    /// Opens `app`'s own session, with `config`.
+    pub(crate) fn open_app(&self, app: &App, config: AgentConfig) -> AgentHandles {
+        self.attach(app_session(app), lease(app), app, config)
+    }
+}
+
+/// A tab's session runtime reduced to its side conversations, which a test's app asks on as a
+/// tab asks its own. What the runtime publishes waits until the test delivers it, as the event
+/// loop delivers it between two frames, and every client attached hears it as it is published.
+pub(crate) struct AsideHarness {
+    asides: SessionAsides,
+    host: Arc<WorkflowHostContext>,
+    /// Kept so the runtime's weak sender stays open, as a running session keeps its stream.
+    _session: Sender<Envelope>,
+    published: Receiver<Envelope>,
+    undelivered: Mutex<VecDeque<Envelope>>,
+    clients: Mutex<Vec<Sender<Envelope>>>,
+}
+
+impl AsideHarness {
+    fn relay(&self, envelope: Envelope) {
+        for client in locked(&self.clients).iter() {
+            let _ = client.send(envelope.clone());
+        }
+        locked(&self.undelivered).push_back(envelope);
+    }
+
+    fn relay_published(&self) {
+        while let Ok(envelope) = self.published.try_recv() {
+            self.relay(envelope);
+        }
+    }
+
+    /// Everything published and not yet delivered, oldest first.
+    pub(crate) fn take(&self) -> Vec<Envelope> {
+        self.relay_published();
+        locked(&self.undelivered).drain(..).collect()
+    }
+
+    /// Whether something `wanted` was published, waiting for it until `deadline`.
+    pub(crate) fn await_event(
+        &self,
+        deadline: Instant,
+        wanted: impl Fn(&AgentEvent) -> bool,
+    ) -> bool {
+        self.relay_published();
+        if locked(&self.undelivered)
+            .iter()
+            .any(|envelope| wanted(&envelope.event))
+        {
+            return true;
+        }
+        while let Ok(envelope) = self.published.recv_deadline(deadline) {
+            let found = wanted(&envelope.event);
+            self.relay(envelope);
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// What a client attached now reads off the session's stream.
+    pub(crate) fn attach(&self) -> Receiver<Envelope> {
+        let (client, received) = flume::unbounded();
+        locked(&self.clients).push(client);
+        received
+    }
+
+    pub(crate) fn thread(
+        &self,
+        task_id: Option<&str>,
+        clarifying: bool,
+    ) -> Option<(u64, AsideThread)> {
+        self.asides.thread(task_id, clarifying)
+    }
+
+    /// Binds the prefix side questions continue, as the session's next request would.
+    pub(crate) fn bind(&self, prefix: Option<RequestPrefix>) {
+        self.asides.source().bind(prefix);
+    }
+}
+
+/// The runtime an [`AsideHarness`] stands in for, which answers side questions and leaves every
+/// other request to `rest`, which nobody reads.
+struct AsideControl {
+    harness: Arc<AsideHarness>,
+    rest: SessionController,
+}
+
+impl RunControl for AsideControl {
+    fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        self.rest.run_command(command)
+    }
+}
+
+impl TaskControl for AsideControl {
+    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+        self.rest.task_control(target, operation)
+    }
+}
+
+impl WorkflowControl for AsideControl {
+    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+        self.rest.workflow_control(request)
+    }
+}
+
+impl AutomationControl for AsideControl {
+    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+        self.rest.automation_control(request)
+    }
+
+    fn automation_signal(&self, signal: SessionSignal) {
+        self.rest.automation_signal(signal);
+    }
+}
+
+impl SessionControl for AsideControl {
+    fn capabilities(&self) -> ControlCapabilities {
+        self.rest.capabilities()
+    }
+
+    fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+        let SessionRequest::Command(SessionCommand::Aside(request)) = request else {
+            return self.rest.request(request);
+        };
+        self.harness.asides.apply(request);
+        self.harness.relay_published();
+        Ok(())
+    }
+}
+
+fn locked<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Gives `app` a session runtime that answers side questions over the conversation, tasks and
+/// prompt `app` holds, calling `host`'s tools, as the tab's own runtime answers them. It keeps
+/// no thread yet.
+pub(crate) fn install_asides(app: &mut App, host: Arc<WorkflowHostContext>) -> Arc<AsideHarness> {
+    let (session, published) = flume::unbounded();
+    let asides = SessionAsides::for_tests(
+        Arc::clone(&host),
+        Arc::clone(app.shared_history.get_or_insert_with(Arc::default)),
+        session.downgrade(),
+        Ledger {
+            state: app.storage.clone(),
+            cwd: app.state.session.cwd.clone(),
+        },
+        app.context_store.clone().unwrap_or_default(),
+        app.subagent_history.clone().unwrap_or_default(),
+    );
+    let session_ref = SessionRef::from(app.state.session.id);
+    asides
+        .source()
+        .bind(app.btw_prompt.as_ref().and_then(|prompt| {
+            let prompt = prompt.load();
+            (!prompt.system.is_empty()).then(|| prompt.prefix(CacheKey::session(&session_ref)))
+        }));
+    let harness = Arc::new(AsideHarness {
+        asides,
+        host,
+        _session: session,
+        published,
+        undelivered: Mutex::default(),
+        clients: Mutex::default(),
+    });
+    let (rest, _) = SessionController::channel(ControlCapabilities::matching(|capability| {
+        matches!(capability, UnsupportedControl::AsideThreads)
+    }));
+    app.session_runtime = Some(Arc::new(AsideControl {
+        harness: Arc::clone(&harness),
+        rest,
+    }));
+    app.btw.harness = Some(Arc::clone(&harness));
+    harness
+}
+
+/// [`install_asides`] again with the host `app`'s runtime calls, so it reads what `app` holds now.
+pub(crate) fn reinstall_asides(app: &mut App) -> Arc<AsideHarness> {
+    let host = Arc::clone(&app.btw.harness.as_ref().expect(NO_ASIDES).host);
+    install_asides(app, host)
+}
+
+/// The MCP servers of a root without any, which a test's tab shares as a running TUI shares
+/// its roots'.
+fn no_servers() -> SharedMcp {
+    SharedMcp {
+        handle: None,
+        hold: Arc::new(()),
+    }
+}
+
+/// Attaches `session` under `lease` in the tab showing `app`.
+pub(crate) fn attaching(session: AppSession, lease: Arc<SessionLease>, app: &App) -> Open {
+    let cwd = PathBuf::from(&session.cwd);
+    Open::Attach {
+        session: Box::new(session),
+        lease,
+        cwd,
+        plan: app.state.plan.target(),
+    }
+}
+
+/// `app`'s session as the tab opens it, on the profile the tab resolved.
+pub(crate) fn app_session(app: &App) -> AppSession {
+    let mut session = AppSession::clone(&app.state.session);
+    session.meta.system_prompt_profile = Some(app.state.system_prompt_profile_name.clone());
+    session
+}
+
+pub(crate) fn lease(app: &App) -> Arc<SessionLease> {
+    Arc::new(SessionLease::acquire(&app.storage, app.state.session.id).unwrap())
+}

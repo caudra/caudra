@@ -21,6 +21,7 @@ use caudra_storage::thinking::ReasoningOptions;
 use crate::atomic_file::{self, AtomicFileError};
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
 use crate::decisions::{DECISIONS_TABLE, DecisionEndpointDef};
+use crate::images::{IMAGES_TABLE, ImageEndpointDef};
 use crate::interpolation::{self, Lookup};
 use crate::migration::{self, ConfigFormat, MigrationError, ReadError};
 use crate::toml_document::{merge_item, to_table};
@@ -601,7 +602,7 @@ pub enum ProviderSlugError {
 }
 
 /// Slug for a new custom provider. Top-level keys of `providers.toml` are
-/// slugs, so the file's own `version`, `decisions`, and `switching` keys
+/// slugs, so the file's own `version`, `decisions`, `images`, and `switching` keys
 /// cannot be one.
 pub fn custom_provider_slug(name: &str) -> Result<String, ProviderSlugError> {
     let slug = slugify(name);
@@ -613,6 +614,7 @@ pub fn custom_provider_slug(name: &str) -> Result<String, ProviderSlugError> {
         DECISIONS_TABLE => Err(ProviderSlugError::Reserved {
             key: DECISIONS_TABLE,
         }),
+        IMAGES_TABLE => Err(ProviderSlugError::Reserved { key: IMAGES_TABLE }),
         SWITCHING_KEY => Err(ProviderSlugError::Reserved { key: SWITCHING_KEY }),
         _ => Ok(slug),
     }
@@ -1038,6 +1040,9 @@ pub struct ProvidersConfig {
     /// Named decision endpoints, `[decisions.<name>]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub decisions: BTreeMap<String, DecisionEndpointDef>,
+    /// Named image endpoints, `[images.<name>]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, ImageEndpointDef>,
     /// The cross-provider order, `[switching]`.
     #[serde(
         default,
@@ -1362,8 +1367,12 @@ pub fn builtin_provider(slug: &str) -> Option<&'static BuiltInProvider> {
         .find(|p| p.slug == slug)
 }
 
+/// In display-name order, so lists of providers do not change with the order
+/// the binary happened to link them in.
 pub fn all_builtins() -> Vec<&'static BuiltInProvider> {
-    inventory::iter::<BuiltInProvider>().collect()
+    let mut builtins: Vec<_> = inventory::iter::<BuiltInProvider>().collect();
+    builtins.sort_by_cached_key(|provider| provider.display_name.to_lowercase());
+    builtins
 }
 
 pub fn resolve_api_key_env(slug: &str, def: Option<&ProviderDef>) -> String {
@@ -1560,6 +1569,36 @@ context_window = 8192
     pub(super) fn parse_config(text: &str) -> Result<ProvidersConfig, TomlError> {
         let loaded = migration::upgrade_text(text.to_owned(), &PROVIDERS_FORMAT).unwrap();
         toml::from_str(&loaded.text)
+    }
+
+    macro_rules! submit_named {
+        ($slug:literal, $name:literal) => {
+            inventory::submit!(BuiltInProvider {
+                slug: $slug,
+                display_name: $name,
+                protocol: Protocol::Openai,
+                default_base_url: "",
+                default_api_key_env: "",
+                default_model: "",
+                plans: None,
+                login_url: None,
+                needs_url: false,
+            });
+        };
+    }
+
+    submit_named!("order-test-zeta", "zeta");
+    submit_named!("order-test-alpha", "Alpha");
+    submit_named!("order-test-beta", "beta");
+
+    #[test]
+    fn builtins_come_in_display_name_order_whatever_the_link_order() {
+        let names: Vec<_> = all_builtins()
+            .into_iter()
+            .map(|provider| provider.display_name)
+            .collect();
+
+        assert_eq!(names, ["Alpha", "beta", "zeta"]);
     }
 
     #[test_case("qwen3.8-27b-lora", Some(229_376) ; "exact_entry_inherits_what_it_omits")]
@@ -2020,6 +2059,7 @@ best = "gpt-4.1"
     #[test_case(" -- ", Err(ProviderSlugError::Empty) ; "separators_only")]
     #[test_case(" Version ", Err(ProviderSlugError::Reserved { key: CONFIG_VERSION_KEY }) ; "reserved_after_slugify")]
     #[test_case("Decisions", Err(ProviderSlugError::Reserved { key: DECISIONS_TABLE }) ; "decisions_reserved")]
+    #[test_case("Images", Err(ProviderSlugError::Reserved { key: IMAGES_TABLE }) ; "images_reserved")]
     #[test_case("Switching", Err(ProviderSlugError::Reserved { key: SWITCHING_KEY }) ; "switching_reserved")]
     fn custom_provider_slug_refuses_unusable_names(
         name: &str,
@@ -2121,6 +2161,19 @@ protocol = "anthropic"
         assert!(file.get(DECISIONS_TABLE).is_none());
         assert!(file.decision_endpoints()[TUNNEL].resolve(TUNNEL).is_ok());
         assert_eq!(file.config.providers.len(), 2);
+    }
+
+    #[test]
+    fn image_endpoints_are_not_providers() {
+        let file = ProvidersFile::parse(
+            "[images.together]\nwire = \"openai\"\nbase_url = \"https://api.together.xyz/v1\"\napi_key_env = \"TOGETHER_API_KEY\"\nmodels = [\"black-forest-labs/FLUX.2-pro\"]\n\n[untouched]\nprotocol = \"anthropic\"\n",
+        )
+        .unwrap();
+
+        assert!(file.get(IMAGES_TABLE).is_none());
+        let endpoint = file.config.images["together"].resolve("together").unwrap();
+        assert_eq!(endpoint.models, ["black-forest-labs/FLUX.2-pro"]);
+        assert_eq!(file.config.providers.len(), 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ use crate::api::util::ctx::{LuaCtx, ManagedToolOutputRef};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::runtime::{
     HintContent, LiveCtx, PromptHintCallbacks, PromptHintRegistration, Request, command_depth,
+    working_dir,
 };
 
 const TOOL_NAME_MAX: usize = 64;
@@ -292,7 +293,7 @@ impl ToolInvocation for LuaToolInvocation {
         Some(&self.input)
     }
 
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         if !self.has_header_fn {
             return HeaderFuture::Ready(HeaderResult::plain(self.tool.to_string()));
         }
@@ -372,7 +373,10 @@ impl ToolInvocation for LuaToolInvocation {
         })
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         match &self.permission_state {
             PermissionState::Ready(v) => Box::pin(std::future::ready(v.clone())),
             PermissionState::NeedsCompute => {
@@ -390,6 +394,7 @@ impl ToolInvocation for LuaToolInvocation {
                             tool,
                             contract,
                             input,
+                            session_dir: ctx.permissions.project_cwd(),
                             reply: reply_tx,
                         })
                         .await
@@ -410,6 +415,13 @@ impl ToolInvocation for LuaToolInvocation {
         let field = self.mutable_path_field.as_deref()?;
         let val = self.input.get(field)?.as_str()?;
         Some(Path::new(val))
+    }
+
+    fn mutation_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
+        self.mutable_path()
+            .map(|path| ctx.permissions.project_cwd().join(path))
+            .into_iter()
+            .collect()
     }
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -678,7 +690,7 @@ fn parse_hint_content(lua: &Lua, spec: &Table) -> LuaResult<HintContent> {
 ///                                output_limits (table) Host-enforced limits for this result.
 ///                                                      `max_lines` and `max_bytes` are required positive
 ///                                                      integers. Overrides the agent defaults.
-///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
+///   audiences       (string[]) Which model audiences see the tool. Values: "main", "research_sub", "general_sub", "all". Default: all audiences.
 ///   effect          (string)   Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
@@ -1072,7 +1084,8 @@ fn tool_header(lua: &Lua, name: String, input: LuaValue) -> LuaResult<String> {
         .map(|r| Arc::clone(&r))
         .ok_or_else(|| mlua::Error::runtime("tool_header: tool registry not available"))?;
     let input = lua.from_value(input).unwrap_or(Value::Null);
-    Ok(registry.resolve_header(&name, &input))
+    let root = working_dir(lua).map_err(mlua::Error::external)?;
+    Ok(registry.resolve_header(&name, &input, &root))
 }
 
 /// Look up a single tool by name. Returns its metadata table or nil if the
@@ -2149,7 +2162,7 @@ mod tests {
         let inv = tool
             .parse(&serde_json::json!({"url": "https://example.com"}))
             .unwrap();
-        let scopes = smol::block_on(inv.permission_scopes());
+        let scopes = smol::block_on(inv.permission_scopes(&stub_ctx(&AgentMode::Build)));
         assert_eq!(
             scopes.unwrap().scopes,
             vec!["https://example.com".to_string()]
@@ -2163,7 +2176,8 @@ mod tests {
         let inv = make_lua_tool(Some(PermissionScopeKind::Field(Arc::from(field))))
             .parse(&input)
             .unwrap();
-        let scopes = smol::block_on(inv.permission_scopes()).expect("should fail closed");
+        let scopes = smol::block_on(inv.permission_scopes(&stub_ctx(&AgentMode::Build)))
+            .expect("should fail closed");
         assert!(scopes.force_prompt);
         assert_eq!(scopes.scopes, vec![input.to_string()]);
     }
@@ -2173,7 +2187,9 @@ mod tests {
         let unconfigured = make_lua_tool(None)
             .parse(&serde_json::json!({"url": "https://example.com"}))
             .unwrap();
-        assert!(smol::block_on(unconfigured.permission_scopes()).is_none());
+        assert!(
+            smol::block_on(unconfigured.permission_scopes(&stub_ctx(&AgentMode::Build))).is_none()
+        );
     }
 
     #[test]
@@ -2245,7 +2261,8 @@ mod tests {
             start_annotation: None,
             has_start_fn: false,
         };
-        let scopes = smol::block_on(inv.permission_scopes()).expect("should fallback");
+        let scopes = smol::block_on(inv.permission_scopes(&stub_ctx(&AgentMode::Build)))
+            .expect("should fallback");
         assert!(scopes.force_prompt);
         assert!(!scopes.scopes.is_empty());
 
@@ -2270,7 +2287,8 @@ mod tests {
                 let _ = reply.send(None);
             }
         });
-        let scopes2 = smol::block_on(inv2.permission_scopes()).expect("should fallback");
+        let scopes2 = smol::block_on(inv2.permission_scopes(&stub_ctx(&AgentMode::Build)))
+            .expect("should fallback");
         assert!(scopes2.force_prompt);
     }
 
@@ -2300,7 +2318,7 @@ mod tests {
                 }));
             }
         });
-        let result = smol::block_on(inv.permission_scopes());
+        let result = smol::block_on(inv.permission_scopes(&stub_ctx(&AgentMode::Build)));
         let scopes = result.unwrap();
         assert_eq!(scopes.scopes, vec!["cargo", "test"]);
         assert!(!scopes.force_prompt);

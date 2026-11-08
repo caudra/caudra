@@ -1,0 +1,1660 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::process::{self, Command};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use axum::extract::Request;
+use axum::response::{IntoResponse, Response};
+use caudra_config::LinkService;
+use caudra_link::control::{
+    Counter, Hello, Holder, Message as ControlMessage, Policy, ProcessKind,
+};
+use caudra_link::identity::{Locator, random_id};
+use caudra_link::transport::{Frames, WebSocketTransport};
+use caudra_link::{
+    CloseCode, HubTrust, Invitation, Link, LinkError, LinkOptions, NodeIdentity, Session,
+};
+use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{OpenSession, PermissionMode};
+use caudra_terminal_host::status::{BlockKind, PaneState};
+use futures_lite::future;
+use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
+use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use http::header::{AUTHORIZATION, COOKIE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+use http::{HeaderMap, Method, StatusCode};
+use jiff::Timestamp;
+use reqwest::Response as HttpReply;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use test_case::test_case;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{WebSocketStream, accept_async_with_config, client_async};
+use tokio_util::sync::CancellationToken;
+use url::{Url, form_urlencoded};
+
+use super::api::{INVITATIONS_PATH, NODES_PATH};
+use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
+use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use super::headless::NodePolicy;
+use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
+use super::registry::node_id;
+use super::{
+    Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
+};
+use crate::acp_socket::{
+    ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
+};
+use crate::auth::{Auth, Secret};
+use crate::devices::{DEVICES_PATH, Devices};
+use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
+use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
+use crate::projects::PROJECTS_PATH;
+use crate::roots::Roots;
+use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
+use crate::status::{NODE_EVENT, NODES_EVENT, STATUS_PATH};
+use crate::take_over::TakeOvers;
+use crate::terminal::{
+    OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
+};
+use crate::test_server::{Reply, TestServer, no_status, private_dir, projects_of};
+use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
+
+/// Long enough for a link to open or close and its node to be told, so a
+/// hub that never tells fails the test instead of hanging it.
+const WAIT: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(10);
+const NODE_THREADS: usize = 2;
+const FILE: &str = "hello.txt";
+const PROJECT_DIRECTORY: &str = "project";
+const ID_PLACEHOLDER: &str = "{id}";
+const WEBSOCKET_SCHEME: &str = "ws://";
+const FIRST_EPOCH: u64 = 1;
+const PAIRED_AT: u64 = 1_000;
+const SEEN_AT: u64 = 2_000;
+const ORIGINAL: &str = "hello from the node\n";
+const CHANGED: &str = "edited through the hub\n";
+const TYPED: &str = "typed through the hub";
+const ECHOES_INPUT: &str = "exec cat";
+const ENTER: &str = "\n";
+const REPLY: &str = "an answer from the node's model";
+const AGENT_SESSION: &str = "agent-session";
+const PROBED_PATH: &str = "/probed";
+const SPOOFED: &str = "spoofed";
+const SOME_COOKIE: &str = "session=browser";
+const UNPAIRED_NODE: &str = "unpaired";
+const SHARING_NODE: &str = "sharing";
+const REMOTE_NODE: &str = "remote";
+const HOLDER_PID: u32 = 7;
+const SELF_FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+const LINK_LOST: u16 = 4001;
+const REVOKED: u16 = 4003;
+const ID_FIELD: &str = "id";
+const PID_FIELD: &str = "pid";
+const URLS_FIELD: &str = "urls";
+const ONLINE_FIELD: &str = "online";
+const REVOKED_FIELD: &str = "revoked";
+const POLICY_FIELD: &str = "policy";
+const INSTANCES_FIELD: &str = "instances";
+const REVISION_FIELD: &str = "revision";
+const PAUSED_FIELD: &str = "paused";
+const INITIAL_REVISION: u64 = 0;
+const SHARED_REVISION: u64 = 1;
+const PAUSED_REVISION: u64 = 2;
+const KIND_FIELD: &str = "kind";
+const REVOKED_AT_FIELD: &str = "revoked_at";
+const WORKTREES_FIELD: &str = "worktrees";
+const TICKET_FIELD: &str = "ticket";
+const LABEL_FIELD: &str = "label";
+const CURRENT_FIELD: &str = "current";
+const LOCAL_KIND: &str = "local";
+const HEADLESS_KIND: &str = "headless";
+const NEVER_ONLINE: &str = "the node never showed as linked";
+const NEVER_OFFLINE: &str = "the node never showed as unlinked";
+const NEVER_TOLD: &str = "the status stream never told what the test waited for";
+const NEVER_ENDED: &str = "the node's link did not end";
+const NEVER_ECHOED: &str = "the terminal never echoed what was typed";
+const NEVER_CLOSED: &str = "the socket did not close in time";
+const REUSED_INVITATION: &str = "a spent invitation paired a second node";
+const RECONNECTED_REVOKED: &str = "a revoked node linked again";
+const STRANGER_LISTED: &str = "a key the hub never paired was listed as a node";
+const NEVER_DIALED_AGAIN: &str = "the node stopped dialing a hub that dropped its handshakes";
+const PIN_LOST: &str = "dropped handshakes un-paired the node";
+const HUB_LABEL: &str = "home";
+const ANY_PORT: u16 = 0;
+const HANDSHAKES_DROPPED: usize = 10;
+const EVENT_FIELD: &str = "event: ";
+const DATA_FIELD: &str = "data: ";
+const EVENT_END: &str = "\n\n";
+const INITIALIZE: &str = "initialize";
+const NEW_SESSION: &str = "session/new";
+const PROMPT: &str = "session/prompt";
+const UPDATE: &str = "session/update";
+const NO_METHOD: i64 = -32601;
+const PROTOCOL_VERSION: u64 = 1;
+const END_TURN: &str = "end_turn";
+#[cfg(unix)]
+const HEAD_END: &[u8] = b"\r\n\r\n";
+#[cfg(unix)]
+const SWITCHED: &[u8] = b"HTTP/1.1 101";
+
+/// A hub, and a browser signed in to it.
+struct Rig {
+    hub: TestServer,
+    token: String,
+}
+
+impl Rig {
+    fn start() -> Self {
+        Self::around(TestServer::start())
+    }
+
+    fn around(hub: TestServer) -> Self {
+        let token = hub.device_token();
+        Self { hub, token }
+    }
+
+    fn send(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
+        self.hub.send(method, path, |request| {
+            let request = request.bearer_auth(&self.token);
+            match body {
+                Some(body) => request.json(&body),
+                None => request,
+            }
+        })
+    }
+
+    /// The pairing URL of a fresh invitation, as `caudra serve pair --node`
+    /// prints it.
+    fn invite(&self) -> String {
+        let reply = self.send(Method::POST, INVITATIONS_PATH, None);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let invitation: Value = serde_json::from_str(&reply.body).unwrap();
+        invitation[URLS_FIELD][0].as_str().unwrap().to_owned()
+    }
+
+    fn nodes(&self) -> Vec<Value> {
+        let reply = self.send(Method::GET, NODES_PATH, None);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    fn node(&self, id: &str) -> Option<Value> {
+        self.nodes().into_iter().find(|node| node[ID_FIELD] == id)
+    }
+
+    fn until_online(&self, id: &str, online: bool) {
+        let what = if online { NEVER_ONLINE } else { NEVER_OFFLINE };
+        eventually(what, || {
+            self.node(id)
+                .is_some_and(|node| node[ONLINE_FIELD] == Value::Bool(online))
+        });
+    }
+
+    fn revoke(&self, id: &str) -> StatusCode {
+        self.send(Method::DELETE, &format!("{NODES_PATH}/{id}"), None)
+            .status
+    }
+
+    /// The ACP socket of node `id`, opened as a page this hub served.
+    fn open_acp(&self, id: &str) -> Socket {
+        self.open_acp_selected(id, &[])
+    }
+
+    fn open_acp_selected(&self, id: &str, selection: &[(&str, &str)]) -> Socket {
+        let reply = self.send(Method::POST, TICKET_PATH, None);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let ticket: Value = serde_json::from_str(&reply.body).unwrap();
+        let ticket = ticket[TICKET_FIELD].as_str().unwrap();
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query
+            .append_pair(NODE_FIELD, id)
+            .extend_pairs(selection.iter().copied());
+        self.open_socket(
+            &format!("{ACP_PATH}?{}", query.finish()),
+            &format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
+        )
+    }
+
+    fn open_socket(&self, path: &str, protocols: &str) -> Socket {
+        let addr = self.hub.server.url().addr();
+        let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+        let headers = request.headers_mut();
+        headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
+        headers.insert(ORIGIN, format!("{HTTP_SCHEME}{addr}").parse().unwrap());
+        self.hub.block_on(async {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            client_async(request, stream).await.unwrap().0
+        })
+    }
+
+    fn acp_refusal(&self, id: &str, selection: &[(&str, &str)]) -> Reply {
+        let ticket = self.send(Method::POST, TICKET_PATH, None);
+        assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+        let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query
+            .append_pair(NODE_FIELD, id)
+            .extend_pairs(selection.iter().copied());
+        self.hub.send(
+            Method::GET,
+            &format!("{ACP_PATH}?{}", query.finish()),
+            |request| {
+                request.header(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    format!(
+                        "{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+                        ticket[TICKET_FIELD].as_str().unwrap()
+                    ),
+                )
+            },
+        )
+    }
+
+    /// The text frames `socket` hears until one answers request `id`.
+    fn exchange(&self, socket: &mut Socket, request: Value) -> Vec<Value> {
+        let id = request[ID_FIELD].clone();
+        self.hub.block_on(async {
+            socket
+                .send(Message::text(request.to_string()))
+                .await
+                .unwrap();
+            let mut heard = Vec::new();
+            time::timeout(WAIT, async {
+                while let Some(Ok(message)) = socket.next().await {
+                    if let Message::Text(text) = message {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        let answered = frame[ID_FIELD] == id;
+                        heard.push(frame);
+                        if answered {
+                            return;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect(NEVER_TOLD);
+            heard
+        })
+    }
+
+    /// The code `socket` closes with, reading past whatever comes first.
+    fn close_code(&self, socket: &mut Socket) -> Option<u16> {
+        self.hub.block_on(async {
+            time::timeout(WAIT, async {
+                while let Some(Ok(message)) = socket.next().await {
+                    if let Message::Close(frame) = message {
+                        return frame.map(|frame| u16::from(frame.code));
+                    }
+                }
+                None
+            })
+            .await
+            .expect(NEVER_CLOSED)
+        })
+    }
+}
+
+type Socket = WebSocketStream<TcpStream>;
+
+/// Another Caudra process with its keys, the hubs it trusts, and what it
+/// serves in a state directory of its own, on a runtime of its own.
+struct TestNode {
+    identity: NodeIdentity,
+    trust: HubTrust,
+    instance: Locator,
+    node: Arc<dyn Node>,
+    sessions: Arc<dyn SessionSource>,
+    runtime: Runtime,
+    state: TempDir,
+}
+
+impl TestNode {
+    /// A node whose own projects, files and terminals it serves, with
+    /// `agent` as its ACP host.
+    fn local(agent: Arc<Agent>) -> Self {
+        Self::local_with(None, agent)
+    }
+
+    /// A process that shares the state at `shared`, and so its key.
+    fn sharing(shared: &StateDir, agent: Arc<Agent>) -> Self {
+        let root = shared.persistent_path().canonicalize().unwrap();
+        Self::local_with(Some(NodeIdentity::load_or_create(&root).unwrap()), agent)
+    }
+
+    fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>) -> Self {
+        Self::new(identity, |state_dir, prefix| {
+            let feed = no_status();
+            let projects = projects_of(state_dir);
+            let auth = Devices::load(
+                &state_dir.persistent_path().join(SERVE_DIRECTORY),
+                CancellationToken::new(),
+                Timestamp::now(),
+            )
+            .and_then(|devices| Ok(Auth::new(Secret::generate()?, devices)))
+            .unwrap();
+            let node = LocalNode::new(NodeState {
+                auth: Arc::new(auth),
+                stop: CancellationToken::new(),
+                sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
+                host: Arc::clone(&agent) as Arc<dyn AcpConnector>,
+                terminals: projects.terminals(),
+                state_dir: state_dir.clone(),
+                projects,
+                take_overs: TakeOvers::new(feed.terminals()),
+                prefix,
+                policy: None,
+            });
+            let sessions = HostedSessions { host: agent, feed };
+            (Arc::new(node) as Arc<dyn Node>, Arc::new(sessions) as _)
+        })
+    }
+
+    /// A node that only notes the requests the hub sends it.
+    fn probing(probe: Arc<Probe>) -> Self {
+        Self::new(None, |_, _| (probe as _, Arc::new(NoSessions) as _))
+    }
+
+    fn new(
+        identity: Option<NodeIdentity>,
+        serves: impl FnOnce(&StateDir, String) -> (Arc<dyn Node>, Arc<dyn SessionSource>),
+    ) -> Self {
+        let state = private_dir();
+        let root = state.path().canonicalize().unwrap();
+        let identity = identity.unwrap_or_else(|| NodeIdentity::load_or_create(&root).unwrap());
+        let prefix = format!("{NODES_PREFIX}{}", node_id(identity.public()));
+        let (node, sessions) = serves(&StateDir::from_path(root.clone()), prefix);
+        Self {
+            identity,
+            trust: HubTrust::open(&root).unwrap(),
+            instance: random_id().unwrap(),
+            node,
+            sessions,
+            runtime: Builder::new_multi_thread()
+                .worker_threads(NODE_THREADS)
+                .enable_all()
+                .build()
+                .unwrap(),
+            state,
+        }
+    }
+
+    fn id(&self) -> String {
+        node_id(self.identity.public())
+    }
+
+    fn root(&self) -> &Path {
+        self.state.path()
+    }
+
+    /// Pairs with the invitation `url` names, over a WebSocket.
+    fn pair(&self, url: &str) -> Result<OpenLink, LinkError> {
+        let invitation = Invitation::parse(url)?;
+        self.runtime.block_on(async {
+            let frames = WebSocketTransport.dial(invitation.dial_address()).await?;
+            self.pair_over(frames, &invitation).await
+        })
+    }
+
+    async fn pair_over(
+        &self,
+        frames: Frames,
+        invitation: &Invitation,
+    ) -> Result<OpenLink, LinkError> {
+        let session =
+            Session::pair(frames, &self.identity, invitation, &self.trust, now_ms()).await?;
+        self.serve(session)
+    }
+
+    /// Links again to the hub it paired with, now at `hub`.
+    fn reconnect(&self, hub: &TestServer) -> Result<OpenLink, LinkError> {
+        let pin = self.trust.list()?.pop().ok_or(LinkError::Authentication)?;
+        let address = Url::parse(&format!(
+            "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+            hub.server.url().addr()
+        ))
+        .unwrap();
+        self.runtime.block_on(async {
+            let frames = WebSocketTransport.dial(&address).await?;
+            let session =
+                Session::reconnect(frames, &self.identity, &self.trust, &pin.id, now_ms()).await?;
+            self.serve(session)
+        })
+    }
+
+    /// Serves the hub at the other end of `session` until the link ends.
+    fn serve(&self, session: Session) -> Result<OpenLink, LinkError> {
+        let hub = session.peer_identity().clone();
+        let options = LinkOptions {
+            hello: Hello {
+                policy: Policy {
+                    revision: Counter(INITIAL_REVISION),
+                    allow_new_sessions: true,
+                    roots: vec![self.root().to_string_lossy().into_owned()],
+                    services: LinkService::ALL
+                        .into_iter()
+                        .map(|service| service.name().to_owned())
+                        .collect(),
+                    paused: false,
+                    ..Policy::default()
+                },
+                ..hello(
+                    self.identity.public(),
+                    self.instance.clone(),
+                    ProcessKind::Headless,
+                )
+            },
+            link_epoch: Counter(FIRST_EPOCH),
+            authorize: Arc::new(|_| Ok(())),
+        };
+        let (link, driver) = Link::start(session, options)?;
+        let driven = self.runtime.spawn(driver);
+        let told = link.clone();
+        let served = Served {
+            node: Arc::clone(&self.node),
+            sessions: Arc::clone(&self.sessions),
+            holder: Holder {
+                instance: self.instance.clone(),
+                kind: ProcessKind::Headless,
+            },
+        };
+        self.runtime
+            .spawn(async move { serve_link(link, &hub, served, None, None).await });
+        Ok(OpenLink { driven, link: told })
+    }
+
+    /// The code the link `open` ended with, as this node heard it.
+    fn ended(&self, open: OpenLink) -> CloseCode {
+        self.runtime.block_on(async {
+            match time::timeout(WAIT, open.driven).await.expect(NEVER_ENDED) {
+                Ok(Ok(())) => CloseCode::Normal,
+                Ok(Err(error)) => error.close_code(),
+                Err(_) => CloseCode::LinkLost,
+            }
+        })
+    }
+
+    /// Loses `open`, and waits for its link to end here.
+    fn lose(&self, open: OpenLink) {
+        open.lose();
+        self.ended(open);
+    }
+}
+
+/// A link a node opened, until it ends or is lost.
+struct OpenLink {
+    driven: JoinHandle<caudra_link::Result<()>>,
+    link: Link,
+}
+
+impl OpenLink {
+    /// Tells the hub this node's policy at `revision`.
+    fn share_policy(&self, revision: u64, paused: bool) {
+        self.link
+            .control()
+            .send(ControlMessage::Policy(Policy {
+                revision: Counter(revision),
+                allow_new_sessions: true,
+                roots: Vec::new(),
+                max_permission_mode: String::new(),
+                services: BTreeSet::new(),
+                scopes: BTreeSet::new(),
+                paused,
+            }))
+            .unwrap();
+    }
+
+    /// Drops the transport as a crash or a network loss would, saying
+    /// nothing to the hub.
+    fn lose(&self) {
+        self.driven.abort();
+    }
+}
+
+/// A hub and a node linked to it.
+struct Linked {
+    rig: Rig,
+    node: TestNode,
+    open: OpenLink,
+    id: String,
+}
+
+impl Linked {
+    fn start(agent: Arc<Agent>) -> Self {
+        Self::start_with(TestNode::local(agent))
+    }
+
+    fn start_with(node: TestNode) -> Self {
+        let rig = Rig::start();
+        let open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        rig.until_online(&id, true);
+        Self {
+            rig,
+            node,
+            open,
+            id,
+        }
+    }
+
+    fn path(&self, path: &str) -> String {
+        format!("{NODES_PREFIX}{}{path}", self.id)
+    }
+
+    /// Adds a git repository with [`FILE`] in it as a project of the node,
+    /// and answers its worktree's id.
+    fn add_project(&self) -> String {
+        let root = self.node.root().join(PROJECT_DIRECTORY);
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join(FILE), ORIGINAL).unwrap();
+        let reply = self.rig.send(
+            Method::POST,
+            &self.path(PROJECTS_PATH),
+            Some(json!({ "path": root })),
+        );
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        let project: Value = serde_json::from_str(&reply.body).unwrap();
+        project[WORKTREES_FIELD][0][ID_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Asks `probe` again until it holds, failing the test with `what` once
+/// [`WAIT`] has passed.
+fn eventually(what: &str, mut probe: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !probe() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(POLL);
+    }
+}
+
+/// Stands in for a node's ACP host and the model behind it: answers
+/// `initialize`, `session/new` and `session/prompt` as an agent does, and
+/// holds `open` open.
+#[derive(Default)]
+struct Agent {
+    open: Vec<OpenSession>,
+    stopped: AtomicBool,
+    connections: AtomicUsize,
+    marker: Option<CaudraId>,
+}
+
+impl Agent {
+    fn holding(session: CaudraId) -> Arc<Self> {
+        Arc::new(Self {
+            open: vec![OpenSession {
+                id: session,
+                cwd: None,
+            }],
+            ..Self::default()
+        })
+    }
+}
+
+impl HostSessions for Agent {
+    fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+        Some(self.open.clone())
+    }
+
+    fn claim(&self, _: &Path) -> Option<HostClaim> {
+        Some(HostClaim::new(|_, _| IdleClose::Closed))
+    }
+}
+
+impl AcpConnector for Agent {
+    fn connect(
+        &self,
+        mut input: AcpInput,
+        mut output: AcpOutput,
+        _: usize,
+        _: Option<String>,
+    ) -> Option<u64> {
+        self.connections.fetch_add(1, Ordering::Relaxed);
+        let marker = self.marker;
+        thread::spawn(move || {
+            future::block_on(async {
+                let mut line = String::new();
+                while input.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    for mut frame in answer(&request) {
+                        if let Some(marker) = marker
+                            && request["method"] == INITIALIZE
+                        {
+                            frame["result"]["agentInfo"] = json!({ "name": marker.to_string() });
+                        }
+                        if output
+                            .write_all(format!("{frame}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    line.clear();
+                }
+            });
+        });
+        None
+    }
+
+    fn shutdown(&self) -> Result<(), AcpStopError> {
+        self.stopped.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn answer(request: &Value) -> Vec<Value> {
+    let id = &request[ID_FIELD];
+    let result = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    match request["method"].as_str() {
+        Some(INITIALIZE) => vec![result(
+            json!({ "protocolVersion": PROTOCOL_VERSION, "agentCapabilities": {} }),
+        )],
+        Some(NEW_SESSION) => vec![result(json!({ "sessionId": AGENT_SESSION }))],
+        Some(PROMPT) => vec![
+            json!({
+                "jsonrpc": "2.0",
+                "method": UPDATE,
+                "params": {
+                    "sessionId": AGENT_SESSION,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": REPLY },
+                    },
+                },
+            }),
+            result(json!({ "stopReason": END_TURN })),
+        ],
+        _ => vec![json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": NO_METHOD, "message": "no such method" },
+        })],
+    }
+}
+
+/// A node that answers every request with no content and keeps the headers
+/// of the last one.
+#[derive(Default)]
+struct Probe(Mutex<Option<HeaderMap>>);
+
+impl Probe {
+    fn heard(&self) -> HeaderMap {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
+    }
+}
+
+impl Node for Probe {
+    fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+        None
+    }
+
+    fn http(&self, request: Request) -> BoxFuture<'static, Response> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(request.headers().clone());
+        future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
+    }
+}
+
+struct NoSessions;
+
+impl SessionSource for NoSessions {
+    fn sessions(&self) -> Vec<NodeSession> {
+        Vec::new()
+    }
+}
+
+/// Reads `/api/status` until a session status it tells passes `wanted`.
+fn told_status(rig: &Rig, wanted: impl Fn(&Value) -> bool) -> Value {
+    StatusStream::open(rig).until(rig, |_, status| wanted(status))
+}
+
+/// One `GET /api/status` stream of the signed-in browser, read event by
+/// event.
+struct StatusStream {
+    reply: HttpReply,
+    read: String,
+}
+
+impl StatusStream {
+    fn open(rig: &Rig) -> Self {
+        let request = rig
+            .hub
+            .request(Method::GET, STATUS_PATH)
+            .bearer_auth(&rig.token);
+        let reply = rig.hub.block_on(async { request.send().await }).unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        Self {
+            reply,
+            read: String::new(),
+        }
+    }
+
+    /// The first value told from here on, by its event's name, that
+    /// `wanted` accepts. Each session of a snapshot counts as one.
+    fn until(&mut self, rig: &Rig, wanted: impl Fn(&str, &Value) -> bool) -> Value {
+        rig.hub.block_on(async {
+            time::timeout(WAIT, async {
+                loop {
+                    while let Some(end) = self.read.find(EVENT_END) {
+                        let event: String = self.read.drain(..end + EVENT_END.len()).collect();
+                        let name = event
+                            .lines()
+                            .find_map(|line| line.strip_prefix(EVENT_FIELD))
+                            .unwrap_or_default();
+                        let told = event
+                            .lines()
+                            .filter_map(|line| line.strip_prefix(DATA_FIELD))
+                            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                            .flat_map(|data| match data {
+                                Value::Array(statuses) => statuses,
+                                status => vec![status],
+                            })
+                            .find(|status| wanted(name, status));
+                        if let Some(status) = told {
+                            return status;
+                        }
+                    }
+                    let chunk = self.reply.chunk().await.unwrap().expect(NEVER_TOLD);
+                    self.read.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            })
+            .await
+            .expect(NEVER_TOLD)
+        })
+    }
+
+    /// The presence of node `id` told next in an `event`.
+    fn presence(&mut self, rig: &Rig, event: &str, id: &str) -> Value {
+        self.until(rig, |name, told| name == event && told[NODE_FIELD] == id)
+    }
+}
+
+#[test_case(PaneState::Idle ; "idle")]
+#[test_case(PaneState::Working ; "working")]
+#[test_case(PaneState::Blocked(None) ; "blocked")]
+#[test_case(PaneState::Blocked(Some(BlockKind::Permission)) ; "blocked_on_permission")]
+#[test_case(PaneState::Blocked(Some(BlockKind::Question)) ; "blocked_on_question")]
+#[test_case(PaneState::Blocked(Some(BlockKind::Auth)) ; "blocked_on_auth")]
+#[test_case(PaneState::Done ; "done")]
+#[test_case(PaneState::Error ; "error")]
+fn state_reads_back_as_the_status_message_names_it(state: PaneState) {
+    assert_eq!(parse_state(state_name(state)), Some(state));
+}
+
+#[test]
+fn paired_node_lists_and_adds_projects_through_the_hub() {
+    let linked = Linked::start(Arc::default());
+
+    let worktree = linked.add_project();
+
+    let reply = linked
+        .rig
+        .send(Method::GET, &linked.path(PROJECTS_PATH), None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let projects: Vec<Value> = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        projects[0][WORKTREES_FIELD][0][ID_FIELD],
+        Value::from(worktree)
+    );
+}
+
+#[test]
+fn paired_node_reads_and_writes_files_through_the_hub() {
+    let linked = Linked::start(Arc::default());
+    let worktree = linked.add_project();
+    let file = |action: &str| linked.path(&format!("/worktrees/{worktree}/{action}"));
+
+    let read = linked
+        .rig
+        .send(Method::GET, &format!("{}?path={FILE}", file("read")), None);
+    let written = linked.rig.send(
+        Method::POST,
+        &file("write"),
+        Some(json!({
+            "path": FILE,
+            "contents": CHANGED,
+            "expected_hash": hex(&Sha256::digest(ORIGINAL)),
+        })),
+    );
+
+    assert_eq!(
+        (read.status, read.body.as_str()),
+        (StatusCode::OK, ORIGINAL)
+    );
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    let on_disk = fs::read_to_string(linked.node.root().join(PROJECT_DIRECTORY).join(FILE));
+    assert_eq!(on_disk.unwrap(), CHANGED);
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_node_terminal_streams_over_its_ticketed_socket() {
+    let linked = Linked::start(Arc::default());
+    let opened = linked.rig.send(
+        Method::POST,
+        &linked.path(TERMINALS_PATH),
+        Some(json!({ "cwd": linked.node.root(), "command": ECHOES_INPUT })),
+    );
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+    let terminal: Value = serde_json::from_str(&opened.body).unwrap();
+    let at = |template: &str| {
+        linked.path(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()))
+    };
+    let ticket = linked
+        .rig
+        .send(Method::POST, &at(TERMINAL_TICKET_PATH), None);
+    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+    let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
+
+    let mut socket = linked.rig.open_socket(
+        &format!("{}?cursor=0", at(TERMINAL_CONNECT_PATH)),
+        &format!(
+            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+            ticket[TICKET_FIELD].as_str().unwrap()
+        ),
+    );
+    let echoed = linked.rig.hub.block_on(async {
+        socket
+            .send(Message::binary(format!("{TYPED}{ENTER}").into_bytes()))
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        time::timeout(WAIT, async {
+            while !String::from_utf8_lossy(&output).contains(TYPED) {
+                match socket.next().await {
+                    Some(Ok(Message::Binary(frame))) if frame[0] == OUTPUT_TAG => {
+                        output.extend_from_slice(&frame[1..]);
+                    }
+                    Some(Ok(_)) => {}
+                    None | Some(Err(_)) => return false,
+                }
+            }
+            true
+        })
+        .await
+    });
+
+    assert_eq!(echoed.ok(), Some(true), "{NEVER_ECHOED}");
+}
+
+#[test]
+fn paired_node_answers_a_prompt_over_the_hubs_acp_socket() {
+    let linked = Linked::start(Arc::default());
+    let mut socket = linked.rig.open_acp(&linked.id);
+    let request = |id: u64, method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+
+    let initialized = linked.rig.exchange(
+        &mut socket,
+        request(
+            1,
+            INITIALIZE,
+            json!({ "protocolVersion": PROTOCOL_VERSION }),
+        ),
+    );
+    let created = linked.rig.exchange(
+        &mut socket,
+        request(
+            2,
+            NEW_SESSION,
+            json!({ "cwd": linked.node.root(), "mcpServers": [] }),
+        ),
+    );
+    let prompted = linked.rig.exchange(
+        &mut socket,
+        request(
+            3,
+            PROMPT,
+            json!({ "sessionId": AGENT_SESSION, "prompt": [{ "type": "text", "text": TYPED }] }),
+        ),
+    );
+
+    assert_eq!(
+        initialized[0]["result"]["protocolVersion"],
+        json!(PROTOCOL_VERSION)
+    );
+    assert_eq!(created[0]["result"]["sessionId"], json!(AGENT_SESSION));
+    assert_eq!(
+        prompted[0]["params"]["update"]["content"]["text"],
+        json!(REPLY)
+    );
+    assert_eq!(prompted[1]["result"]["stopReason"], json!(END_TURN));
+}
+
+#[test]
+fn browser_credentials_never_reach_a_node_and_its_controller_does() {
+    let probe = Arc::new(Probe::default());
+    let linked = Linked::start_with(TestNode::probing(Arc::clone(&probe)));
+    let devices = linked.rig.send(Method::GET, DEVICES_PATH, None);
+    let devices: Vec<Value> = serde_json::from_str(&devices.body).unwrap();
+    let label = devices
+        .iter()
+        .find(|device| device[CURRENT_FIELD] == Value::Bool(true))
+        .and_then(|device| device[LABEL_FIELD].as_str())
+        .unwrap()
+        .to_owned();
+
+    let reply = linked
+        .rig
+        .hub
+        .send(Method::GET, &linked.path(PROBED_PATH), |request| {
+            request
+                .bearer_auth(&linked.rig.token)
+                .header(COOKIE, SOME_COOKIE)
+                .header(CONTROLLER_HEADER, SPOOFED)
+        });
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    let heard = probe.heard();
+    assert!(!heard.contains_key(AUTHORIZATION));
+    assert!(!heard.contains_key(COOKIE));
+    let controller: String = form_urlencoded::byte_serialize(label.as_bytes()).collect();
+    assert_eq!(heard[CONTROLLER_HEADER], controller.as_str());
+    assert_eq!(heard[SAME_ORIGIN_HEADER], SAME_ORIGIN);
+}
+
+/// Who asks without a credential learns nothing of which ids are paired;
+/// a signed-in browser learns whether a node is unknown or only offline.
+#[test]
+fn node_requests_check_the_credential_before_the_node() {
+    let linked = Linked::start(Arc::default());
+    let offline = TestNode::local(Arc::default());
+    offline.lose(offline.pair(&linked.rig.invite()).unwrap());
+    linked.rig.until_online(&offline.id(), false);
+    let anonymous = |id: &str| {
+        linked.rig.hub.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{id}{PROJECTS_PATH}"),
+            |request| request,
+        )
+    };
+    let signed_in = |id: &str| {
+        linked.rig.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{id}{PROJECTS_PATH}"),
+            None,
+        )
+    };
+
+    for id in [linked.id.as_str(), &offline.id(), UNPAIRED_NODE] {
+        assert_eq!(anonymous(id).status, StatusCode::UNAUTHORIZED, "{id}");
+    }
+    let unknown = signed_in(UNPAIRED_NODE);
+    let unlinked = signed_in(&offline.id());
+    assert_eq!(
+        (unknown.status, unknown.body.as_str()),
+        (StatusCode::NOT_FOUND, UNKNOWN_NODE)
+    );
+    assert_eq!(
+        (unlinked.status, unlinked.body.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, NODE_OFFLINE)
+    );
+}
+
+#[test]
+fn invitation_pairs_one_node_once() {
+    let rig = Rig::start();
+    let url = rig.invite();
+    let first = TestNode::local(Arc::default());
+    let second = TestNode::local(Arc::default());
+
+    let _open = first.pair(&url).unwrap();
+    let again = second.pair(&url);
+
+    assert!(again.is_err(), "{REUSED_INVITATION}");
+    rig.until_online(&first.id(), true);
+    assert!(rig.node(&second.id()).is_none(), "{REUSED_INVITATION}");
+}
+
+#[test]
+fn revoked_node_loses_its_link_and_cannot_link_again() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+
+    assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
+
+    assert_eq!(node.ended(open), CloseCode::LinkLost);
+    assert!(node.reconnect(&rig.hub).is_err(), "{RECONNECTED_REVOKED}");
+    let listed = rig.node(&id).unwrap();
+    assert!(listed[REVOKED_AT_FIELD].is_u64());
+    assert_eq!(listed[ONLINE_FIELD], Value::Bool(false));
+}
+
+#[test]
+fn paired_node_stays_trusted_across_a_hub_restart() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+        ..
+    } = Linked::start(Arc::default());
+    node.lose(open);
+
+    let rig = Rig {
+        hub: rig.hub.restart(),
+        token: rig.token,
+    };
+    let _open = node.reconnect(&rig.hub).unwrap();
+
+    rig.until_online(&id, true);
+}
+
+#[test]
+fn link_loss_closes_the_nodes_sockets_and_leaves_its_own() {
+    let linked = Linked::start(Arc::default());
+    let mut theirs = linked.rig.open_acp(&linked.id);
+    let mut own = linked.rig.open_acp(SELF_NODE);
+
+    linked.open.lose();
+
+    assert_eq!(linked.rig.close_code(&mut theirs), Some(LINK_LOST));
+    linked.rig.hub.block_on(async {
+        own.send(Message::text(SELF_FRAME)).await.unwrap();
+        assert_eq!(
+            own.next().await.unwrap().unwrap(),
+            Message::text(SELF_FRAME)
+        );
+    });
+}
+
+#[test]
+fn revocation_closes_the_nodes_sockets() {
+    let linked = Linked::start(Arc::default());
+    let mut socket = linked.rig.open_acp(&linked.id);
+
+    assert_eq!(linked.rig.revoke(&linked.id), StatusCode::NO_CONTENT);
+
+    assert_eq!(linked.rig.close_code(&mut socket), Some(REVOKED));
+}
+
+#[test]
+fn status_names_each_sessions_node_and_marks_a_lost_nodes_sessions_offline() {
+    let session = CaudraId::generate();
+    let linked = Linked::start(Agent::holding(session));
+    let theirs = |status: &Value| status["session"] == session.to_string();
+
+    let told = told_status(&linked.rig, theirs);
+    linked.open.lose();
+    let offline = told_status(&linked.rig, |status| {
+        theirs(status) && status["offline"] == Value::Bool(true)
+    });
+
+    assert_eq!(told["node"], Value::from(linked.id.as_str()));
+    assert_eq!(told["held_by"]["node"], Value::from(linked.id.as_str()));
+    assert_eq!(told["held_by"][KIND_FIELD], HEADLESS_KIND);
+    assert_eq!(told["held_by"][PID_FIELD], process::id());
+    assert_eq!(offline["node"], Value::from(linked.id.as_str()));
+    assert_eq!(offline["held_by"][PID_FIELD], process::id());
+}
+
+#[test]
+fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
+    let rig = Rig::start();
+    let node = TestNode::local(Arc::default());
+    let id = node.id();
+    let presence = |online: bool, revoked: bool, instances: Value| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, INSTANCES_FIELD: instances });
+    let mut stream = StatusStream::open(&rig);
+
+    let open = node.pair(&rig.invite()).unwrap();
+    let linked = stream.presence(&rig, NODE_EVENT, &id);
+    let instances = rig.node(&id).unwrap()[INSTANCES_FIELD].clone();
+    node.lose(open);
+    let unlinked = stream.presence(&rig, NODE_EVENT, &id);
+    assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
+    let revoked = stream.presence(&rig, NODE_EVENT, &id);
+    let opened_later = StatusStream::open(&rig).presence(&rig, NODES_EVENT, &id);
+
+    assert_eq!(linked, presence(true, false, instances));
+    assert_eq!(unlinked, presence(false, false, json!([])));
+    assert_eq!(revoked, presence(false, true, json!([])));
+    assert_eq!(opened_later, presence(false, true, json!([])));
+}
+
+#[test]
+fn the_status_stream_tells_each_policy_a_node_shares_after_it_links() {
+    let Linked { rig, open, id, .. } = &Linked::start(Arc::default());
+    let mut stream = StatusStream::open(rig);
+
+    let linked = stream.presence(rig, NODES_EVENT, id);
+    open.share_policy(SHARED_REVISION, false);
+    let shared = stream.presence(rig, NODE_EVENT, id);
+    open.share_policy(PAUSED_REVISION, true);
+    let paused = stream.presence(rig, NODE_EVENT, id);
+
+    assert_eq!(
+        linked[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        INITIAL_REVISION
+    );
+    assert_eq!(
+        shared[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        SHARED_REVISION
+    );
+    assert_eq!(
+        paused[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        PAUSED_REVISION
+    );
+    assert_eq!(
+        rig.node(id).unwrap()[INSTANCES_FIELD][0][POLICY_FIELD][PAUSED_FIELD],
+        true
+    );
+}
+
+#[test]
+fn a_node_linked_again_immediately_uses_its_new_hello_policy() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+    let mut stream = StatusStream::open(&rig);
+    stream.presence(&rig, NODES_EVENT, &id);
+
+    open.share_policy(SHARED_REVISION, false);
+    stream.presence(&rig, NODE_EVENT, &id);
+    node.lose(open);
+    let unlinked = stream.presence(&rig, NODE_EVENT, &id);
+    let again = node.reconnect(&rig.hub).unwrap();
+    let relinked = stream.presence(&rig, NODE_EVENT, &id);
+    again.share_policy(SHARED_REVISION, false);
+    let shared = stream.presence(&rig, NODE_EVENT, &id);
+
+    assert_eq!(unlinked[INSTANCES_FIELD], json!([]));
+    assert_eq!(
+        relinked[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        INITIAL_REVISION
+    );
+    assert_eq!(
+        shared[INSTANCES_FIELD][0][POLICY_FIELD][REVISION_FIELD],
+        SHARED_REVISION
+    );
+}
+
+#[test]
+fn a_node_the_hub_revoked_is_told_so_once_it_proves_its_keys() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+    assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
+    node.ended(open);
+
+    let told = node.reconnect(&rig.hub).err();
+
+    assert!(
+        matches!(told, Some(LinkError::Closed(CloseCode::Revoked))),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn an_instance_is_first_listed_online_with_its_hello_policy() {
+    let rig = Rig::start();
+    let node = TestNode::local(Arc::default());
+    let mut stream = StatusStream::open(&rig);
+    let open = node.pair(&rig.invite()).unwrap();
+    let id = node.id();
+    let first = stream.presence(&rig, NODE_EVENT, &id);
+    let listed = rig.node(&id).unwrap();
+    let snapshot = StatusStream::open(&rig).presence(&rig, NODES_EVENT, &id);
+
+    for view in [first, listed, snapshot] {
+        assert_eq!(view[ONLINE_FIELD], true);
+        let instances = view[INSTANCES_FIELD].as_array().unwrap();
+        assert_eq!(instances.len(), 1);
+        let policy = &instances[0][POLICY_FIELD];
+        assert_eq!(policy[REVISION_FIELD], INITIAL_REVISION);
+        assert_eq!(policy[PAUSED_FIELD], false);
+        assert_eq!(policy["roots"], json!([node.root()]));
+        assert_eq!(policy["allow_new_sessions"], true);
+    }
+    node.lose(open);
+}
+
+#[test]
+fn a_key_the_hub_never_paired_is_dropped_without_a_word() {
+    let Linked { rig, node, .. } = Linked::start(Arc::default());
+    let stranger = TestNode::local(Arc::default());
+    let pin = node.trust.list().unwrap().pop().unwrap();
+    stranger.trust.save(&pin).unwrap();
+
+    let dropped = stranger
+        .reconnect(&rig.hub)
+        .err()
+        .map(|error| error.close_code());
+
+    assert_eq!(dropped, Some(CloseCode::LinkLost));
+    assert!(rig.node(&stranger.id()).is_none(), "{STRANGER_LISTED}");
+}
+
+/// A hub's link side alone, with its key and paired nodes in `state`, on
+/// the runtime of the test that opens it.
+fn link_hub(state: &Path) -> LinkHub {
+    link_hub_until(state, CancellationToken::new())
+}
+
+/// [`link_hub`], stopped by `stop`.
+fn link_hub_until(state: &Path, stop: CancellationToken) -> LinkHub {
+    let devices = Devices::load(
+        &state.join(SERVE_DIRECTORY),
+        CancellationToken::new(),
+        Timestamp::now(),
+    )
+    .unwrap();
+    let auth = Arc::new(Auth::new(Secret::generate().unwrap(), devices));
+    LinkHub::open(state, auth, stop).unwrap()
+}
+
+/// A link the server's stop ends is saved as seen only once the stopped
+/// runtime is gone, so a slow disk never holds the runtime's stop.
+#[test_case(false; "while_serving")]
+#[test_case(true; "at_stop")]
+fn when_a_node_was_last_linked_is_saved(stopping: bool) {
+    let state = private_dir();
+    let stop = CancellationToken::new();
+    let hub = link_hub_until(&state.path().canonicalize().unwrap(), stop.clone());
+    let node = NodeIdentity::generate().unwrap().public().clone();
+    let id = hub.pairing.registry.trust(&node, PAIRED_AT).unwrap().id;
+    let last_seen = || hub.pairing.registry.list().unwrap()[0].last_seen;
+    if stopping {
+        stop.cancel();
+    }
+
+    hub.note_seen(&id, SEEN_AT);
+    let before_the_runtime_stopped = last_seen();
+    hub.note_seen_at_stop();
+
+    let expected = if stopping { PAIRED_AT } else { SEEN_AT };
+    assert_eq!(before_the_runtime_stopped, expected);
+    assert_eq!(last_seen(), SEEN_AT);
+}
+
+/// Only a process that shares the server's state saves its sessions in the
+/// server's own store, so a remote node's are never read from it.
+#[tokio::test]
+async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() {
+    let state = private_dir();
+    let hub = link_hub(&state.path().canonicalize().unwrap());
+    let shared = CaudraId::generate();
+    let remote = CaudraId::generate();
+    for (node, kind, session) in [
+        (SHARING_NODE, NodeKind::Local, shared),
+        (REMOTE_NODE, NodeKind::Remote, remote),
+    ] {
+        let announced = Announced {
+            holder: Holder {
+                instance: random_id().unwrap(),
+                kind: ProcessKind::Tui,
+            },
+            pid: HOLDER_PID,
+            state: None,
+            offline: false,
+        };
+        hub.linked().insert(
+            node.to_owned(),
+            LinkedNode {
+                kind,
+                instances: Vec::new(),
+                sessions: BTreeMap::from([(session, announced)]),
+            },
+        );
+    }
+
+    assert_eq!(hub.sharing_state(), [shared]);
+}
+
+/// The link records of the next WebSocket dialed to `listener`.
+async fn accepted(listener: &TcpListener) -> Frames {
+    let (stream, _) = listener.accept().await.unwrap();
+    let socket = accept_async_with_config(stream, Some(WebSocketTransport::config()))
+        .await
+        .unwrap();
+    WebSocketTransport.from_socket(socket).unwrap()
+}
+
+/// A headless node that dials with `store` until `stop`, serving nothing.
+fn dialer(store: LinkStore, stop: CancellationToken) -> Arc<Dialer> {
+    let instance = random_id().unwrap();
+    Arc::new(Dialer {
+        activity: Default::default(),
+        hello: hello(
+            store.identity().public(),
+            instance.clone(),
+            ProcessKind::Headless,
+        ),
+        store: Arc::new(store),
+        policy: NodePolicy {
+            roots: Arc::new(Roots::new(&[]).unwrap()),
+            allow_new_sessions: false,
+            max_permission_mode: PermissionMode::Ask,
+            services: BTreeSet::new(),
+        }
+        .into(),
+        served: Box::new(move || Served {
+            node: Arc::new(Probe::default()),
+            sessions: Arc::new(NoSessions),
+            holder: Holder {
+                instance: instance.clone(),
+                kind: ProcessKind::Headless,
+            },
+        }),
+        stop,
+    })
+}
+
+/// A hub that restarts mid-handshake time after time, closing the socket or
+/// dropping it, never un-pairs its node: the node keeps its pin and links
+/// once the hub answers again.
+#[tokio::test(start_paused = true)]
+async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
+    let (hub_state, node_state) = (private_dir(), private_dir());
+    let hub = link_hub(&hub_state.path().canonicalize().unwrap());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ANY_PORT))
+        .await
+        .unwrap();
+    let address = Url::parse(&format!(
+        "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let invitation = Invitation::parse(&hub.invite(&[address]).await.unwrap().urls[0]).unwrap();
+    let store = LinkStore::open(node_state.path()).unwrap();
+    let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
+        hub.accept(accepted(&listener).await).await
+    });
+    let pin = pin.unwrap();
+    paired.unwrap();
+    let stop = CancellationToken::new();
+    let dialer = dialer(store, stop.clone());
+    let mut linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {
+        id: pin.id.clone(),
+        label: pin.label.clone(),
+    }));
+
+    let answering = async {
+        for dropped in 0..HANDSHAKES_DROPPED {
+            let mut frames = accepted(&listener).await;
+            frames.next().await;
+            if dropped % 2 == 0 {
+                let _ = frames.close().await;
+            }
+        }
+        hub.accept(accepted(&listener).await).await
+    };
+    let linked = tokio::select! {
+        linked = answering => linked,
+        ended = &mut linking => panic!("{NEVER_DIALED_AGAIN}: {ended:?}"),
+    };
+    stop.cancel();
+
+    assert!(linked.is_ok(), "{:?}", linked.err());
+    assert_eq!(linking.await.unwrap().unwrap(), HubEnd::Stopped);
+    let kept = dialer.store.pin(&pin.id).unwrap().unwrap();
+    assert!(kept.authorize(now_ms()).is_ok(), "{PIN_LOST}");
+}
+
+mod headless;
+mod stalled_disk;
+
+#[cfg(unix)]
+mod over_the_socket {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use caudra_link::transport::{Transport, UnixTransport};
+    use caudra_link::{Invitation, LinkError, Session};
+    use caudra_storage::serve_record::{read_serve_record, serve_record_path};
+    use http::{Method, StatusCode};
+    use rustix::process::getuid;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    use super::{
+        HEAD_END, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH, LOCAL_KIND, NODES_PATH,
+        NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE, SWITCHED, TestNode, UNPAIRED_NODE, WAIT,
+        now_ms,
+    };
+    use crate::link::api::LINK_PROTOCOL;
+    use crate::link::{
+        LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
+    };
+    use crate::test_server::TestServer;
+    use crate::{
+        Claim, Instance, Running, ServeError, ServeRecord, invite_node, node_lines, revoke_node,
+    };
+
+    const LINK_COMMAND_PREFIX: &str = "caudra link '";
+    const NEW_LABEL: &str = "laptop";
+    const QUOTE: char = '\'';
+    const LISTED_LINKED: &str = "linked, 0 sessions";
+    const LISTED_REVOKED: &str = "  revoked ";
+    const NOT_RUNNING: &str = "the hub did not answer as running";
+
+    /// The server's socket, switched to link records as a process of this
+    /// machine asks.
+    async fn dial(socket: &Path) -> UnixStream {
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        let request = format!(
+            "GET {LINK_PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: {LINK_PROTOCOL}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(HEAD_END) {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        assert!(
+            head.starts_with(SWITCHED),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        stream
+    }
+
+    fn own_uid(uid: u32) -> Result<(), LinkError> {
+        if uid == getuid().as_raw() {
+            Ok(())
+        } else {
+            Err(LinkError::Authentication)
+        }
+    }
+
+    fn running(hub: &TestServer) -> Running {
+        match Instance::claim(&hub.state_dir, WAIT).unwrap() {
+            Claim::Running(running) => running,
+            Claim::Won(_) => panic!("{NOT_RUNNING}"),
+        }
+    }
+
+    fn socket_of(hub: &TestServer) -> PathBuf {
+        read_serve_record::<ServeRecord>(&serve_record_path(&hub.state_dir))
+            .unwrap()
+            .unwrap()
+            .socket
+    }
+
+    #[test]
+    fn node_pairs_and_reconnects_over_the_servers_socket() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let invitation = Invitation::parse(&rig.invite()).unwrap();
+        let socket = socket_of(&rig.hub);
+
+        let open = node
+            .runtime
+            .block_on(async {
+                let transport = UnixTransport {
+                    verify_uid: own_uid,
+                };
+                let frames = transport.accept(dial(&socket).await).await?;
+                node.pair_over(frames, &invitation).await
+            })
+            .unwrap();
+        rig.until_online(&node.id(), true);
+        node.lose(open);
+        rig.until_online(&node.id(), false);
+        let pin = node.trust.list().unwrap().pop().unwrap();
+        let _again = node
+            .runtime
+            .block_on(async {
+                let transport = UnixTransport {
+                    verify_uid: own_uid,
+                };
+                let frames = transport.accept(dial(&socket).await).await?;
+                let session =
+                    Session::reconnect(frames, &node.identity, &node.trust, &pin.id, now_ms())
+                        .await?;
+                node.serve(session)
+            })
+            .unwrap();
+
+        rig.until_online(&node.id(), true);
+    }
+
+    #[test]
+    fn process_sharing_the_servers_state_links_as_this_machine() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let process = TestNode::sharing(&rig.hub.state_dir, Arc::default());
+        let socket = socket_of(&rig.hub);
+
+        let _open = process
+            .runtime
+            .block_on(async {
+                let transport = UnixTransport {
+                    verify_uid: own_uid,
+                };
+                let frames = transport.local(dial(&socket).await).await?;
+                let session = Session::local(frames, &process.identity, true).await?;
+                process.serve(session)
+            })
+            .unwrap();
+
+        rig.until_online(&process.id(), true);
+        let listed = rig.node(&process.id()).unwrap();
+        assert_eq!(listed[KIND_FIELD], Value::from(LOCAL_KIND));
+    }
+
+    #[test]
+    fn command_line_pairs_lists_and_revokes_a_node() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let running = running(&rig.hub);
+        let node = TestNode::local(Arc::default());
+        let unpaired = node_lines(&running).unwrap();
+
+        let printed = invite_node(&running).unwrap();
+        let lines: Vec<&str> = printed.lines().collect();
+        let url = lines[1]
+            .strip_prefix(LINK_COMMAND_PREFIX)
+            .and_then(|quoted| quoted.strip_suffix(QUOTE))
+            .unwrap();
+        let _open = node.pair(url).unwrap();
+        rig.until_online(&node.id(), true);
+        let linked = node_lines(&running).unwrap();
+        revoke_node(&running, &node.id()).unwrap();
+        let unknown = revoke_node(&running, UNPAIRED_NODE);
+
+        assert_eq!(unpaired, NO_NODES_LINE);
+        assert_eq!(lines.first(), Some(&NODE_PAIR_LINE));
+        assert_eq!(lines.last(), Some(&SHELL_HISTORY_LINE));
+        assert!(linked.starts_with(&node.id()), "{linked}");
+        assert!(linked.ends_with(LISTED_LINKED), "{linked}");
+        let revoked = node_lines(&running).unwrap();
+        assert!(revoked.contains(LISTED_REVOKED), "{revoked}");
+        assert!(
+            matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
+            "{unknown:?}"
+        );
+    }
+
+    #[test]
+    fn server_whose_state_its_group_may_write_starts_and_says_why_it_cannot_link() {
+        let rig = Rig::around(TestServer::start_claimed_in_group_writable());
+        let running = running(&rig.hub);
+        let shared = rig.hub.state_dir.persistent_path().parent().unwrap();
+        let unpaired = node_path(UNPAIRED_NODE);
+
+        let projects = rig.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{SELF_NODE}{PROJECTS_PATH}"),
+            None,
+        );
+        let dialed = rig
+            .hub
+            .send_without_origin(Method::GET, LINK_PATH, |request| request);
+        let answered = [
+            dialed,
+            rig.send(Method::GET, NODES_PATH, None),
+            rig.send(Method::POST, INVITATIONS_PATH, None),
+            rig.send(
+                Method::PATCH,
+                &unpaired,
+                Some(json!({ LABEL_FIELD: NEW_LABEL })),
+            ),
+            rig.send(Method::DELETE, &unpaired, None),
+        ];
+        let told = [
+            invite_node(&running),
+            node_lines(&running),
+            revoke_node(&running, UNPAIRED_NODE),
+        ];
+
+        assert_eq!(projects.status, StatusCode::OK, "{}", projects.body);
+        let reason = answered[0].body.trim_end();
+        assert!(reason.starts_with(LINKING_OFF), "{reason}");
+        assert!(reason.ends_with(RESTART_TO_LINK), "{reason}");
+        assert!(reason.contains(&shared.display().to_string()), "{reason}");
+        for reply in &answered {
+            assert_eq!(
+                (reply.status, reply.body.trim_end()),
+                (StatusCode::SERVICE_UNAVAILABLE, reason)
+            );
+        }
+        for result in told {
+            assert!(
+                matches!(&result, Err(ServeError::LinkingUnavailable { reason: said }) if said == reason),
+                "{result:?}"
+            );
+        }
+    }
+}

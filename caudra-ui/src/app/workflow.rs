@@ -5,13 +5,13 @@
 //! carry a snapshot; the runtime's own read model stays the quiescence
 //! authority in `AgentHandles`.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 
 use caudra_agent::Tracked;
+use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_config::Feature;
-use caudra_providers::{Message, WorkflowEventOrigin};
+use caudra_providers::WorkflowEventOrigin;
 #[cfg(test)]
 use caudra_workflow::RunStatus;
 use caudra_workflow::{
@@ -58,24 +58,12 @@ const HISTORY_LIMIT: Option<usize> = None;
 const BUDGET_FLAG: &str = "--agent-budget";
 const QUERY_ARG: &str = "query";
 const OBJECTIVE_ARG: &str = "objective";
-const REPORT_FIELD: &str = "report";
-const REPORT_LABEL: &str = "\nReport: ";
-const RESULT_LABEL: &str = "\nResult: ";
-const SCRATCH_LABEL: &str = "\nScratch file: ";
-const PAUSED_LABEL: &str = "\nPaused: ";
-const ERROR_LABEL: &str = "\nError: ";
-/// What a completion notice may carry into the turn: enough for a report,
-/// not enough to crowd out the conversation it lands in. The same shape and
-/// bound the headless surface uses, so a model sees one format everywhere.
-const NOTICE_BODY_LIMIT: usize = 8 * 1024;
-const TRUNCATED_MARKER: &str = "\u{2026}[truncated]";
 const INVALID_ACK: &str = "Workflow completion acknowledgment returned an unexpected response";
 
 pub(crate) struct WorkflowUi {
     handle: Option<WorkflowHandle>,
     runs: Tracked<Vec<RunSnapshot>>,
     claimed: Vec<WorkflowEventOrigin>,
-    ready: Vec<Message>,
     suppressed: HashSet<String>,
     reply_tx: flume::Sender<Reply>,
     reply_rx: flume::Receiver<Reply>,
@@ -130,7 +118,6 @@ impl WorkflowUi {
             handle: None,
             runs: Tracked::default(),
             claimed: Vec::new(),
-            ready: Vec::new(),
             suppressed: HashSet::new(),
             reply_tx,
             reply_rx,
@@ -268,7 +255,7 @@ impl WorkflowUi {
         };
         let reply_tx = self.reply_tx.clone();
         smol::spawn(async move {
-            let result = handle.request(request).await;
+            let result = handle.workflow_control(request).await;
             let _ = reply_tx.send(Reply { intent, result });
         })
         .detach();
@@ -285,20 +272,10 @@ impl WorkflowUi {
                     && !self.claimed.iter().any(|origin| {
                         origin.run_id == run.run_id && origin.revision == run.revision
                     })
-                    && !self.ready.iter().any(|message| {
-                        message.workflow_event.as_ref().is_some_and(|origin| {
-                            origin.run_id == run.run_id && origin.revision == run.revision
-                        })
-                    })
             })
-            .map(|run| {
-                (
-                    WorkflowEventOrigin {
-                        run_id: run.run_id.clone(),
-                        revision: run.revision,
-                    },
-                    completion_notice(run),
-                )
+            .map(|run| WorkflowEventOrigin {
+                run_id: run.run_id.clone(),
+                revision: run.revision,
             })
             .collect();
         WorkflowDelivery {
@@ -310,33 +287,12 @@ impl WorkflowUi {
         }
     }
 
-    pub(crate) fn claim_completions(&mut self) -> Result<Vec<Message>, String> {
-        if self.handle.is_none() {
-            self.ready.extend(
-                self.delivery_snapshot()
-                    .pending
-                    .into_iter()
-                    .map(|(origin, text)| Message::workflow_observation(text, origin)),
-            );
+    /// A completion a run took in, which the app accepts once its save holds the run.
+    pub(crate) fn record_claim(&mut self, origin: WorkflowEventOrigin) {
+        self.set_outbox(&origin, false);
+        if !self.claimed.contains(&origin) {
+            self.claimed.push(origin);
         }
-        let messages: Vec<_> = std::mem::take(&mut self.ready)
-            .into_iter()
-            .filter(|message| {
-                message.workflow_event.as_ref().is_some_and(|origin| {
-                    !self.suppressed.contains(&origin.run_id)
-                        && self.runs.iter().any(|run| {
-                            run.run_id == origin.run_id && run.revision == origin.revision
-                        })
-                })
-            })
-            .collect();
-        for message in &messages {
-            if let Some(origin) = &message.workflow_event {
-                self.set_outbox(origin, false);
-                self.claimed.push(origin.clone());
-            }
-        }
-        Ok(messages)
     }
 
     pub(crate) fn has_claims(&self) -> bool {
@@ -345,7 +301,6 @@ impl WorkflowUi {
 
     pub(crate) fn has_delivery(&self) -> bool {
         self.has_claims()
-            || !self.ready.is_empty()
             || self
                 .runs
                 .iter()
@@ -366,23 +321,6 @@ impl WorkflowUi {
             self.set_outbox(&origin, true);
             self.claimed.retain(|claim| claim != &origin);
         }
-        for message in result.ready {
-            if let Some(origin) = &message.workflow_event
-                && !self.suppressed.contains(&origin.run_id)
-                && self
-                    .runs
-                    .iter()
-                    .any(|run| run.run_id == origin.run_id && run.revision == origin.revision)
-                && !self.claimed.contains(origin)
-                && !self
-                    .ready
-                    .iter()
-                    .any(|ready| ready.workflow_event == message.workflow_event)
-            {
-                self.set_outbox(origin, false);
-                self.ready.push(message);
-            }
-        }
     }
 
     fn set_outbox(&mut self, origin: &WorkflowEventOrigin, pending: bool) {
@@ -399,15 +337,9 @@ impl WorkflowUi {
         for origin in std::mem::take(&mut self.claimed) {
             self.set_outbox(&origin, true);
         }
-        for message in std::mem::take(&mut self.ready) {
-            if let Some(origin) = message.workflow_event {
-                self.set_outbox(&origin, true);
-            }
-        }
     }
 
     pub(crate) fn suppress_completions(&mut self) {
-        self.ready.clear();
         self.suppressed
             .extend(self.runs.iter().map(|run| run.run_id.clone()));
     }
@@ -425,7 +357,7 @@ impl WorkflowUi {
 pub(super) struct WorkflowDelivery {
     handle: Option<WorkflowHandle>,
     pub claims: Vec<WorkflowEventOrigin>,
-    pub pending: Vec<(WorkflowEventOrigin, String)>,
+    pub pending: Vec<WorkflowEventOrigin>,
     #[cfg(test)]
     scripted: bool,
 }
@@ -434,7 +366,6 @@ pub(super) struct WorkflowDelivery {
 pub(super) struct WorkflowDeliveryResult {
     acked: Vec<WorkflowEventOrigin>,
     released: Vec<WorkflowEventOrigin>,
-    ready: Vec<Message>,
 }
 
 impl WorkflowDelivery {
@@ -448,15 +379,10 @@ impl WorkflowDelivery {
                 result.released.push(origin.clone());
             }
         }
-        for (origin, notice) in &self.pending {
+        for origin in &self.pending {
             if self.received(origin).await? {
                 self.ack(origin).await?;
                 result.acked.push(origin.clone());
-            } else {
-                result.ready.push(Message::workflow_observation(
-                    notice.clone(),
-                    origin.clone(),
-                ));
             }
         }
         Ok(result)
@@ -479,7 +405,7 @@ impl WorkflowDelivery {
         }
         let handle = self.handle.as_ref().ok_or(UNAVAILABLE_MSG)?;
         match handle
-            .request(WorkflowRequest::AckCompletion {
+            .workflow_control(WorkflowRequest::AckCompletion {
                 run_id: origin.run_id.clone(),
                 revision: origin.revision,
             })
@@ -851,12 +777,6 @@ impl App {
         }
     }
 
-    /// Notices for the runs that settled since the last quiet turn, as the
-    /// preamble of the one about to start.
-    pub(crate) fn claim_workflow_completions(&mut self) -> Result<Vec<Message>, String> {
-        self.workflow.claim_completions()
-    }
-
     /// Runs working now, and runs waiting on someone.
     #[cfg(test)]
     pub(crate) fn workflow_counts(&self) -> (usize, usize) {
@@ -958,45 +878,6 @@ pub(crate) fn outcome_headline(run: &RunSnapshot) -> String {
     )
 }
 
-/// What the model is told when a run settles: the outcome first, then what
-/// it produced, bounded so a long report cannot swamp the turn.
-pub(crate) fn completion_notice(run: &RunSnapshot) -> String {
-    let mut text = outcome_headline(run);
-    if let Some(result) = &run.result {
-        match result.get(REPORT_FIELD).and_then(Value::as_str) {
-            Some(report) => {
-                text.push_str(REPORT_LABEL);
-                text.push_str(&bounded(report));
-            }
-            None => {
-                text.push_str(RESULT_LABEL);
-                text.push_str(&bounded(&result.to_string()));
-            }
-        }
-    }
-    if let Some(path) = run.scratch_path() {
-        text.push_str(SCRATCH_LABEL);
-        text.push_str(path);
-    }
-    if let Some(message) = &run.pause_message {
-        text.push_str(PAUSED_LABEL);
-        text.push_str(message);
-    }
-    if let Some(error) = &run.error {
-        text.push_str(ERROR_LABEL);
-        text.push_str(error);
-    }
-    text
-}
-
-fn bounded(body: &str) -> Cow<'_, str> {
-    if body.len() <= NOTICE_BODY_LIMIT {
-        return Cow::Borrowed(body);
-    }
-    let end = body.floor_char_boundary(NOTICE_BODY_LIMIT);
-    Cow::Owned(format!("{}{TRUNCATED_MARKER}", &body[..end]))
-}
-
 #[cfg(test)]
 mod tests {
     use arc_swap::ArcSwap;
@@ -1018,6 +899,7 @@ mod tests {
         ActionRow, ActionStatus, AutomationState, FiringDetail, FiringStatus, FiringSummary,
     };
     use caudra_config::FeatureFlags;
+    use caudra_providers::Message;
     use caudra_workflow::{
         AgentRosterEntry, CatalogEntry, RosterState, RunDetail, RunHistoryEntry, RunUsage,
         SourceKind, WorkflowCatalog,
@@ -1041,10 +923,6 @@ mod tests {
     const UNEXPECTED_AGENT: &str = "Receipt fixture must not launch an agent";
     const COMPACTED: &str = "Compacted conversation without a workflow outcome.";
     const DISPLAY_NAME: &str = "deep-research-1";
-    const REPORT: &str = "Findings: the answer is 42.";
-    const REPORT_PATH: &str = "/tmp/scratch/report.md";
-    const PAUSE_MESSAGE: &str = "waiting for a decision";
-    const FAILURE: &str = "script raised";
     const ONE_ANNOUNCEMENT: &str = "a pending completion is announced exactly once";
     const ACK_AT_READ_REVISION: &str = "the ack must name the revision the notice was read at";
     const LOG_MESSAGE: &str = "searching the docs";
@@ -1136,67 +1014,6 @@ mod tests {
         parse_launch(args).unwrap_err()
     }
 
-    #[test]
-    fn completed_notice_carries_the_report_and_its_path() {
-        let mut run = run(RunStatus::Completed);
-        run.result = Some(json!({ "report": REPORT, "path": REPORT_PATH, "status": "complete" }));
-
-        let notice = completion_notice(&run);
-
-        assert_eq!(
-            notice,
-            format!(
-                "Workflow {DISPLAY_NAME} ({DEEP_RESEARCH_WORKFLOW}) finished with status completed.{REPORT_LABEL}{REPORT}{SCRATCH_LABEL}{REPORT_PATH}"
-            )
-        );
-    }
-
-    #[test]
-    fn completed_notice_without_a_report_field_carries_the_json() {
-        let mut run = run(RunStatus::Completed);
-        run.result = Some(json!(["one", "two"]));
-
-        let notice = completion_notice(&run);
-
-        assert!(
-            notice.ends_with(&format!("{RESULT_LABEL}[\"one\",\"two\"]")),
-            "{notice}"
-        );
-    }
-
-    #[test_case(RunStatus::Paused, Some(PAUSE_MESSAGE), None => format!("{PAUSED_LABEL}{PAUSE_MESSAGE}"); "paused_carries_the_pause_message")]
-    #[test_case(RunStatus::Failed, None, Some(FAILURE) => format!("{ERROR_LABEL}{FAILURE}"); "failed_carries_the_error")]
-    #[test_case(RunStatus::Cancelled, None, None => String::new(); "cancelled_is_the_status_alone")]
-    fn notice_tail(status: RunStatus, pause: Option<&str>, error: Option<&str>) -> String {
-        let mut run = run(status);
-        run.pause_message = pause.map(str::to_owned);
-        run.error = error.map(str::to_owned);
-
-        let notice = completion_notice(&run);
-        let head = format!(
-            "Workflow {DISPLAY_NAME} ({DEEP_RESEARCH_WORKFLOW}) finished with status {status}."
-        );
-        notice.strip_prefix(&head).unwrap().to_owned()
-    }
-
-    #[test]
-    fn a_long_report_is_bounded() {
-        let mut run = run(RunStatus::Completed);
-        run.result = Some(json!({ "report": "x".repeat(NOTICE_BODY_LIMIT * 2) }));
-
-        let notice = completion_notice(&run);
-
-        assert!(notice.ends_with(TRUNCATED_MARKER));
-        assert!(notice.len() <= head_len() + NOTICE_BODY_LIMIT + TRUNCATED_MARKER.len());
-    }
-
-    fn head_len() -> usize {
-        format!(
-            "Workflow {DISPLAY_NAME} ({DEEP_RESEARCH_WORKFLOW}) finished with status completed.{REPORT_LABEL}"
-        )
-        .len()
-    }
-
     struct NoAgent;
 
     impl TaskRunner for NoAgent {
@@ -1225,7 +1042,7 @@ mod tests {
                 user_config_dir: Some(app.storage.path().join("receipt-test-config")),
                 remote_project_context: None,
                 runner: Arc::new(NoAgent),
-                events: flume::unbounded().0,
+                events: flume::unbounded().0.into(),
                 mode: Arc::new(AgentMode::default),
                 subagent_cancels: Arc::new(CancelMap::default()),
                 features: FeatureFlags::NONE.with(Feature::Workflows),
@@ -1242,9 +1059,28 @@ mod tests {
         app.checkpoint_now();
     }
 
+    /// Takes in what `ui` holds pending as a run the session starts does: the run carries a
+    /// notice of each completion, and the app records its claim once it hears of the run.
+    fn take_in(ui: &mut WorkflowUi) -> Vec<Message> {
+        let pending = ui.delivery_snapshot().pending;
+        pending
+            .into_iter()
+            .map(|origin| {
+                let run = ui
+                    .runs
+                    .iter()
+                    .find(|run| run.run_id == origin.run_id)
+                    .unwrap();
+                let notice = Message::workflow_observation(outcome_headline(run), origin.clone());
+                ui.record_claim(origin);
+                notice
+            })
+            .collect()
+    }
+
     fn claim(app: &mut App) -> Vec<Message> {
         smol::block_on(app.flush_background_delivery(false)).unwrap();
-        app.claim_workflow_completions().unwrap()
+        take_in(&mut app.workflow)
     }
 
     #[test]
@@ -1282,18 +1118,14 @@ mod tests {
         let mut paused = run(RunStatus::Paused);
         paused.outbox_pending = true;
         ui.apply(paused);
-        assert_eq!(ui.claim_completions().unwrap().len(), 1);
+        assert_eq!(take_in(&mut ui).len(), 1);
 
         let mut done = run(RunStatus::Completed);
         done.revision = 9;
         done.outbox_pending = true;
         ui.apply(done);
 
-        assert_eq!(
-            ui.claim_completions().unwrap().len(),
-            1,
-            "{ONE_ANNOUNCEMENT}"
-        );
+        assert_eq!(take_in(&mut ui).len(), 1, "{ONE_ANNOUNCEMENT}");
         assert_eq!(ui.runs().len(), 1);
     }
 
@@ -1304,13 +1136,13 @@ mod tests {
         let mut done = run(RunStatus::Completed);
         done.outbox_pending = true;
         ui.apply(done);
-        assert_eq!(ui.claim_completions().unwrap().len(), 1);
+        assert_eq!(take_in(&mut ui).len(), 1);
         if stopped {
             ui.suppress_completions();
         }
         ui.release_completions();
         assert!(ui.sent.is_empty());
-        assert_eq!(ui.claim_completions().unwrap().is_empty(), stopped);
+        assert_eq!(take_in(&mut ui).is_empty(), stopped);
     }
 
     #[test]
@@ -1369,7 +1201,7 @@ mod tests {
             run_id: done.run_id.clone(),
             revision: done.revision,
         };
-        let notice = completion_notice(&done);
+        let notice = outcome_headline(&done);
         app.workflow.apply(done);
         let messages = if saved_before_claim {
             vec![Message::workflow_observation(notice, origin.clone())]
@@ -1487,12 +1319,13 @@ mod tests {
         app.workflow.apply(done);
         snapshot_messages(&mut app, &messages);
         smol::block_on(app.flush_background_delivery(true)).unwrap();
-        assert!(app.workflow.ready.iter().any(|message| {
-            message
-                .workflow_event
-                .as_ref()
-                .is_some_and(|origin| origin.revision == latest)
-        }));
+        assert!(
+            app.workflow
+                .delivery_snapshot()
+                .pending
+                .iter()
+                .any(|origin| origin.revision == latest)
+        );
         let latest_messages = claim(&mut app);
         assert_eq!(
             latest_messages[0].workflow_event.as_ref().unwrap().revision,
@@ -1613,7 +1446,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -1659,7 +1491,9 @@ mod tests {
     fn a_workflow_agents_auth_failure_is_not_swallowed() {
         let mut app = scripted_app();
 
-        app.update(workflow_agent_envelope(AgentEvent::AuthRequired));
+        app.update(workflow_agent_envelope(AgentEvent::AuthRequired {
+            request_id: String::new(),
+        }));
 
         assert_eq!(
             app.status_bar.flash_text(),
@@ -1845,7 +1679,7 @@ mod tests {
                 error: None,
                 repeats: 1,
                 attempts: 0,
-                operations: 0,
+                polls: 0,
                 state_outcome: None,
                 queued_at: 0,
                 deferred_until: None,
@@ -2329,7 +2163,7 @@ mod tests {
             result: Err(WorkflowError::TrustRequired {
                 name: "review".into(),
                 digest: "abc".into(),
-                path: "/project/.caudra/workflows/review.rhai".into(),
+                path: "/project/.caudra/workflows/review.ts".into(),
             }),
         });
 

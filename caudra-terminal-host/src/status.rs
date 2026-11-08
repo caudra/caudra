@@ -1,8 +1,11 @@
 use std::borrow::Cow;
 
+use serde::{Deserialize, Serialize};
+
 /// What a pane shows about the agent in it. `Done` and `Error` are outcomes
 /// the user has not acknowledged yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PaneState {
     Idle,
     Working,
@@ -11,7 +14,8 @@ pub enum PaneState {
     Error,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BlockKind {
     Permission,
     Question,
@@ -68,7 +72,7 @@ pub struct PaneMetadata<'a> {
 }
 
 /// A subagent a host may list under the pane that runs it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneSubagent {
     /// The task id `caudra.task` addresses it by.
     pub id: String,

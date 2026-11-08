@@ -1,4 +1,15 @@
 use super::{DisplayMessage, ToolProgress, ToolStatus, escape_terminal_controls, task_card};
+pub(crate) use caudra_agent::card::names_tool;
+#[cfg(test)]
+pub(crate) use caudra_agent::card::{
+    COMPACT_TOOLS, DRAW, READ, RUN, WRITING_BRIEF, WRITING_CODE, WRITING_COMMAND, WRITING_PROMPT,
+    WRITING_SCRIPT,
+};
+use caudra_agent::card::{
+    SUBCOMMANDS, compact_row, compact_tool, drafting_label, draws_live_markdown, live_script,
+    renders_as_markdown, same_key,
+};
+pub(crate) use caudra_agent::card::{Tense, draws_live_script};
 
 use super::card_decisions::{self, CardDecision, Chips};
 use super::code_view;
@@ -13,14 +24,13 @@ use caudra_storage::background::JobKind;
 use code_view::{
     BatchLiveMap, BatchProgressMap, BatchStartedMap, BatchViewMap, BatchViews, BodySource,
     CardPolicy, ChildChips, CodeRole, Disclosure, HighlightRegion, RenderLimits, RowTarget,
-    STANDALONE_CHILD, ScrollSpan, ScrollWindow, SourceTrace, SubagentModels, ToolContent,
-    UNCONSTRAINED_WIDTH, WrappedRows,
+    STANDALONE_CHILD, ScrollSpan, ScrollWindow, SourceTrace, SubagentModel, SubagentModels,
+    ToolContent, UNCONSTRAINED_WIDTH, WrappedRows,
 };
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::iter;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -37,6 +47,7 @@ use caudra_providers::{TokenScale, token_label};
 
 use crate::inline_image::ImageSpan;
 use crate::markdown::{LinkMap, expand_notice, should_truncate, text_to_painted};
+use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use caudra_agent::decisions::NoteOutcome;
 use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
 use caudra_agent::tools::native::peers::{
@@ -44,7 +55,6 @@ use caudra_agent::tools::native::peers::{
     READ_NAME as READ_TOPIC_TOOL_NAME, SEND_NAME as SEND_MESSAGE_TOOL_NAME,
     WORK_NAME as WORK_ASSIGNMENT_TOOL_NAME,
 };
-use caudra_agent::tools::native::plan;
 use caudra_agent::{
     ActivityChild, BatchToolStatus, BufferSnapshot, CallStage, IndexOutput, InstructionBlock,
     MCP_SUMMARY_PREFIX, McpOutput, NO_FILES_FOUND, PeerOutput, ShellOutput, SnapshotSpan,
@@ -52,9 +62,8 @@ use caudra_agent::{
     format_live_duration, format_settled_duration, mcp_tool_parts, pretty_json,
     tools::{
         AUTOMATION_TOOL_NAME, CODE_TOOL_NAME, FILE_READ_TOOL_NAME, FILE_WRITE_TOOL_NAME,
-        IMAGE_GENERATE_TOOL_NAME, MEMORY_TOOL_NAME, PYTHON_EXECUTION_TOOL_NAME, SHELL_TOOL_NAME,
-        TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, WORKFLOW_TOOL_NAME, humanize_duration,
-        timeout_annotation,
+        IMAGE_GENERATE_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME,
+        TOOL_OUTPUT_TOOL_NAME, WORKFLOW_TOOL_NAME, humanize_duration, timeout_annotation,
     },
 };
 use caudra_workcell::{CURRENT_WORKDIR, effective_timeout, requested_workdir};
@@ -67,6 +76,7 @@ const REPORT_TOOL_NAME: &str = "report_to_parent";
 const TASK_CONTROL_TOOL_NAME: &str = "task_control";
 const REPORT_BLOCKED: &str = "Blocked";
 const REPORT_TITLE_MAX_CHARS: usize = 80;
+const FIELD_LIST_SEPARATOR: &str = ", ";
 
 pub(crate) fn task_details(task: &TaskCard) -> String {
     let mut lines = Vec::new();
@@ -343,15 +353,15 @@ pub const CARD_AFFORDANCE: &str = "click for the card";
 const RAW_VIEW_LABEL: &str = "raw";
 const COMPACT_LOAD_PREFIX: &str = "↳ Loaded ";
 const COMPACT_FALLBACK_SIGIL: char = '⚙';
+/// What reasoning opens on where a tool would open on its sigil: the chat's
+/// thought header and a subagent's thinking row.
+pub(crate) const THINKING_SIGIL: char = '✻';
 const COMPACT_ARG_LIMIT: usize = 3;
 /// Short enough that three of them still leave the header readable, and that a
 /// payload argument cannot become the row.
 const COMPACT_ARG_MAX_CHARS: usize = 40;
 const ELLIPSIS: char = '…';
-const EDIT_KEYS: &[&str] = &["file_path", "old_string", "new_string"];
 const READ_RESULT_KEYS: &[&str] = &["offset", "limit"];
-/// Extensions whose file is worth more rendered than quoted.
-const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdx"];
 /// The inputs a tool's header spells verbatim, in the order it writes them:
 /// the literal the model searched for, then the path, note, skill, run, or task
 /// the call names.
@@ -378,48 +388,6 @@ const SHELL_COMMAND_KEY: &str = "command";
 /// The tools whose card keeps a clock: a command, and a `code` run, which can
 /// wait or poll for as long as its deadline allows.
 const CLOCKED_TOOLS: [&str; 2] = [SHELL_TOOL_NAME, CODE_TOOL_NAME];
-/// The tools whose streaming body is a source the call carries entire rather
-/// than a file it names, and whether the header is a summary of that same
-/// source. All three draw the body as numbered lines whole, so it is rendered
-/// here the way the settled card renders it and never through the window
-/// their output is drawn in, and it does not move when the call stamps the
-/// same value at dispatch.
-///
-/// A command's header is its own first line with the newlines spent as
-/// spaces, so an open card defers it to the body about to spell it out. A
-/// generation's header is the file it writes, which its prompt never repeats,
-/// so the row keeps it and the prompt is drawn beneath. That is also why an
-/// image prompt belongs here at all despite being prose: what makes the group
-/// is that the argument *is* the call, so the reader watches one body from
-/// the first token to the settled card.
-const LIVE_SCRIPT_TOOLS: &[(&str, bool)] = &[
-    (SHELL_TOOL_NAME, true),
-    (PYTHON_EXECUTION_TOOL_NAME, true),
-    (CODE_TOOL_NAME, true),
-    (IMAGE_GENERATE_TOOL_NAME, false),
-];
-/// A delegation is the one member whose live body is not what its settled card
-/// draws: the prompt arrives while the subagent works, and the answer replaces
-/// it on `ToolDone`. The two are different documents rather than one drawn
-/// twice, so the swap is the card reporting progress, not the flicker the rule
-/// against a mismatched live draw exists to prevent. Leave it.
-const LIVE_MARKDOWN_TOOLS: &[&str] = &[MEMORY_TOOL_NAME, plan::NAME, TASK_TOOL_NAME];
-pub(super) const WRITING_PROMPT: &str = "Writing prompt";
-pub(super) const WRITING_COMMAND: &str = "Writing command";
-pub(super) const WRITING_SCRIPT: &str = "Writing script";
-pub(super) const WRITING_CODE: &str = "Writing code";
-pub(super) const WRITING_BRIEF: &str = "Writing brief";
-/// What a call is doing while the model still writes its arguments, for the
-/// tools whose arguments take long enough to watch arrive. Every other tool
-/// keeps its present verb: its arguments are over before a stage could be
-/// read, and a generic "Writing" would pass for a file write.
-const DRAFTING_LABELS: &[(&str, &str)] = &[
-    (IMAGE_GENERATE_TOOL_NAME, WRITING_PROMPT),
-    (SHELL_TOOL_NAME, WRITING_COMMAND),
-    (PYTHON_EXECUTION_TOOL_NAME, WRITING_SCRIPT),
-    (CODE_TOOL_NAME, WRITING_CODE),
-    (TASK_TOOL_NAME, WRITING_BRIEF),
-];
 /// What any call whose permission prompt is open is doing.
 pub(super) const AWAITING_APPROVAL: &str = "Awaiting approval";
 const MILLIS_PER_SECOND: u64 = 1_000;
@@ -442,46 +410,6 @@ const DURATION_ARGS: &[(&str, &str, u64)] = &[
 /// Arguments that only spell out what the call would do anyway, so the
 /// brackets leave them out: a task on the built-in prompt is the common case.
 const DEFAULT_ARGS: &[(&str, &str, &str)] = &[(TASK_TOOL_NAME, "profile", BUILTIN_PROFILE_NAME)];
-/// What separates a server or namespace from the tool it qualifies.
-const QUALIFIER: [char; 3] = ['_', '.', '-'];
-
-/// How a tool names itself on a compact row. The `name> ` prefix is gone
-/// there, so the label is what identifies the call, and `header_keys` are the
-/// inputs the row already shows elsewhere -- in the header text, or in the
-/// annotation a timeout or a workdir is named by -- so the `[k=v]` suffix can
-/// skip them.
-/// Tools missing from the table fall back to their registered name.
-///
-/// The label is inflected, so the row says what the call is doing rather than
-/// only what it is. `memory` and `sessions` keep a noun in all three slots:
-/// their verb is the sub-command, which the `[k=v]` suffix already shows.
-struct CompactTool {
-    sigil: char,
-    plain: &'static str,
-    present: &'static str,
-    past: &'static str,
-    header_keys: &'static [&'static str],
-}
-
-/// Which form of a tool's name a row wants. The past tense asserts the call
-/// happened, so anything that has not finished well uses the plain verb.
-#[derive(Clone, Copy)]
-pub(super) enum Tense {
-    Plain,
-    Present,
-    Past,
-}
-
-impl CompactTool {
-    fn label(&self, tense: Tense) -> &'static str {
-        match tense {
-            Tense::Plain => self.plain,
-            Tense::Present => self.present,
-            Tense::Past => self.past,
-        }
-    }
-}
-
 impl From<Indicator> for Tense {
     fn from(indicator: Indicator) -> Self {
         match indicator {
@@ -490,241 +418,6 @@ impl From<Indicator> for Tense {
             Indicator::Error => Self::Plain,
         }
     }
-}
-
-impl From<BatchToolStatus> for Tense {
-    fn from(status: BatchToolStatus) -> Self {
-        match status {
-            BatchToolStatus::Running => Self::Present,
-            BatchToolStatus::Success => Self::Past,
-            BatchToolStatus::Drafting
-            | BatchToolStatus::Pending
-            | BatchToolStatus::AwaitingApproval
-            | BatchToolStatus::Error => Self::Plain,
-        }
-    }
-}
-
-/// Plain, present, past — the order a verb is usually taught in. Named rather
-/// than written into the table so each row stays one line, and because the
-/// irregular forms are the point: a suffix rule would say "Writed" and "Runned".
-type Inflection = (&'static str, &'static str, &'static str);
-
-const READ: Inflection = ("Read", "Reading", "Read");
-const FIND: Inflection = ("Find", "Finding", "Found");
-const GREP: Inflection = ("Grep", "Grepping", "Grepped");
-const WRITE: Inflection = ("Write", "Writing", "Wrote");
-const EDIT: Inflection = ("Edit", "Editing", "Edited");
-const PATCH: Inflection = ("Patch", "Patching", "Patched");
-const INDEX: Inflection = ("Index", "Indexing", "Indexed");
-const SEARCH: Inflection = ("Search", "Searching", "Searched");
-const FETCH: Inflection = ("Fetch", "Fetching", "Fetched");
-const RETRIEVE: Inflection = ("Retrieve output", "Retrieving output", "Retrieved output");
-const RUN: Inflection = ("Run", "Running", "Ran");
-const COMPUTE: Inflection = ("Compute", "Computing", "Computed");
-const INSPECT: Inflection = ("Inspect", "Inspecting", "Inspected");
-const DELEGATE: Inflection = ("Delegate", "Delegating", "Delegated");
-const BATCH: Inflection = ("Batch", "Batching", "Batched");
-const UPDATE: Inflection = ("Update", "Updating", "Updated");
-const LOAD_SKILL: Inflection = ("Load skill", "Loading skill", "Skill loaded");
-const ASK: Inflection = ("Ask", "Asking", "Asked");
-const REPORT: Inflection = ("Report", "Reporting", "Reported");
-const VIEW: Inflection = ("View", "Viewing", "Viewed");
-const DRAW: Inflection = ("Generate image", "Generating image", "Generated image");
-/// A store reached by sub-command. The verb is the `command` argument, which
-/// the `[k=v]` suffix already shows, so the row names the store instead.
-const LOCATE: Inflection = ("Locate", "Locating", "Located");
-const TRACE: Inflection = ("Trace", "Tracing", "Traced");
-const MEMORY: Inflection = ("Memory", "Memory", "Memory");
-const SESSIONS: Inflection = ("Sessions", "Sessions", "Sessions");
-const PEERS: Inflection = ("Peers", "Peers", "Peers");
-const JOBS: Inflection = ("Jobs", "Jobs", "Jobs");
-const WORKFLOW: Inflection = ("Workflow", "Workflow", "Workflow");
-const AUTOMATION: Inflection = ("Automation", "Automation", "Automation");
-
-const LIST_ACTION: Inflection = ("list", "listing", "listed");
-const VALIDATE_ACTION: Inflection = ("validate", "validating", "validated");
-const CHECK_ACTION: Inflection = ("check", "checking", "checked");
-const HISTORY_ACTION: Inflection = ("read history", "reading history", "read history");
-
-/// The verbs the header of a tool reached by sub-command opens with. It is the
-/// one case where the label cannot carry the tense, because the verb is an
-/// argument and varies per call; the header carries it instead, and the tool
-/// emits the plain form once for the row to conjugate.
-const SUBCOMMANDS: &[(&str, &[(&str, Inflection)])] = &[
-    (
-        MEMORY_TOOL_NAME,
-        &[
-            ("view", ("view", "viewing", "viewed")),
-            ("zoom", ("zoom", "zooming", "zoomed")),
-            ("search", ("search", "searching", "searched")),
-            ("read", ("read", "reading", "read")),
-            ("write", ("write", "writing", "wrote")),
-            ("delete", ("delete", "deleting", "deleted")),
-        ],
-    ),
-    (
-        TASK_CONTROL_TOOL_NAME,
-        &[
-            ("list", LIST_ACTION),
-            ("status", CHECK_ACTION),
-            ("cancel", ("cancel", "cancelling", "cancelled")),
-            (
-                "background",
-                ("background", "backgrounding", "backgrounded"),
-            ),
-        ],
-    ),
-    (
-        WORKFLOW_TOOL_NAME,
-        &[
-            ("list", LIST_ACTION),
-            ("validate", VALIDATE_ACTION),
-            ("start", ("start", "starting", "started")),
-            ("status", CHECK_ACTION),
-            ("inspect", ("inspect", "inspecting", "inspected")),
-            ("history", HISTORY_ACTION),
-            ("pause", ("pause", "pausing", "paused")),
-            ("resume", ("resume", "resuming", "resumed")),
-            ("stop", ("stop", "stopping", "stopped")),
-        ],
-    ),
-    (
-        AUTOMATION_TOOL_NAME,
-        &[
-            ("list", LIST_ACTION),
-            ("validate", VALIDATE_ACTION),
-            ("history", HISTORY_ACTION),
-        ],
-    ),
-];
-
-/// Header keys are matched ignoring case and underscores, so one spelling
-/// covers Workcell's camelCase wire names and the snake_case the legacy tools
-/// still carry in restored sessions.
-/// A sigil names its tool, because the label beside it already names the
-/// operation: family-coding both spends the only per-tool identifier on what
-/// the row repeats two columns right. Families survive only where the tools
-/// really are one tool with several verbs — the source-code graph, the two stores,
-/// and the cold members of read and write.
-const COMPACT_TOOLS: &[(&str, CompactTool)] = &[
-    tool_row("file_read", '→', READ, &["file_path"]),
-    tool_row("file_glob", '✱', FIND, &["pattern", "path"]),
-    tool_row("file_grep", '⌕', GREP, &["pattern", "path"]),
-    tool_row("file_write", '←', WRITE, &["file_path", "content"]),
-    tool_row("file_edit", '✎', EDIT, EDIT_KEYS),
-    tool_row("file_apply_patch", '±', PATCH, &["patch_text"]),
-    tool_row("file_index", '≡', INDEX, &["path"]),
-    tool_row("websearch", '◈', SEARCH, &["query"]),
-    tool_row("webfetch", '↓', FETCH, &["url"]),
-    tool_row(TOOL_OUTPUT_TOOL_NAME, '↩', RETRIEVE, &[]),
-    tool_row("shell", '$', RUN, &["command", "timeoutSec", "workdir"]),
-    tool_row("python_execution", 'λ', COMPUTE, &["code", "timeoutSec"]),
-    tool_row("source_code_context", '◇', LOCATE, &["task", "path"]),
-    tool_row("source_code_refs", '◇', TRACE, &["symbol", "path"]),
-    tool_row("execution_environment", '⌂', INSPECT, &[]),
-    // `model` is what the caller asked for, often a short name; the header
-    // names the model the subagent actually runs on instead.
-    tool_row("task", '❖', DELEGATE, &["prompt", "description", "model"]),
-    // `action` is folded by name for the reason `memory` folds `command`.
-    tool_row(TASK_CONTROL_TOOL_NAME, '◷', JOBS, &["action", "task_id"]),
-    tool_row(
-        WORKFLOW_TOOL_NAME,
-        '⑂',
-        WORKFLOW,
-        &["action", "name", "run_id"],
-    ),
-    tool_row(
-        AUTOMATION_TOOL_NAME,
-        '↻',
-        AUTOMATION,
-        &["action", "name", "fire_id"],
-    ),
-    tool_row("batch", '⇶', BATCH, &["invocations"]),
-    tool_row("todo_write", '✓', UPDATE, &["todos"]),
-    tool_row("skill", '→', LOAD_SKILL, &["name"]),
-    tool_row("question", '?', ASK, &["questions"]),
-    tool_row(
-        "request_secret",
-        '*',
-        ASK,
-        &["name", "label", "reason", "placeholder"],
-    ),
-    tool_row(
-        REPORT_TOOL_NAME,
-        '↑',
-        REPORT,
-        &["title", "message", "blocked"],
-    ),
-    // `command` is folded by name rather than left to the containment check,
-    // because the header spells the verb in a tense the argument never had.
-    tool_row(
-        "memory",
-        '▤',
-        MEMORY,
-        &["content", "command", "path", "query", "id", "n"],
-    ),
-    tool_row("sessions", '▤', SESSIONS, &[]),
-    tool_row(LIST_SESSIONS_TOOL_NAME, '⇄', PEERS, &[]),
-    tool_row(SEND_MESSAGE_TOOL_NAME, '⇄', PEERS, &["text"]),
-    tool_row(PUBLISH_MESSAGE_TOOL_NAME, '⇄', PEERS, &["text"]),
-    tool_row(READ_TOPIC_TOOL_NAME, '⇄', PEERS, &[]),
-    tool_row(
-        WORK_ASSIGNMENT_TOOL_NAME,
-        '⇄',
-        PEERS,
-        &["action", "work", "summary", "reason"],
-    ),
-    tool_row("view_image", '→', VIEW, &["path"]),
-    tool_row("image_generate", '←', DRAW, &["out", "prompt"]),
-];
-
-const fn tool_row(
-    tool: &'static str,
-    sigil: char,
-    (plain, present, past): Inflection,
-    header_keys: &'static [&'static str],
-) -> (&'static str, CompactTool) {
-    (
-        tool,
-        CompactTool {
-            sigil,
-            plain,
-            present,
-            past,
-            header_keys,
-        },
-    )
-}
-
-/// The row a tool answers to, with the name it is tabled under. A tool
-/// reaching the UI qualified still deserves its row: the same call wrapped by
-/// an MCP server arrives as `mcp_File_read`, and an exact match would hand it
-/// the fallback sigil, its own name in place of a label, and an empty
-/// `header_keys` that repeats the whole header back in brackets. Leading
-/// segments are dropped one at a time rather than the name matched as a bare
-/// suffix, so the qualifier has to end where the tool name begins and an
-/// unrelated `myfile_read` cannot pass for `file_read`.
-fn compact_row(name: &str) -> Option<(&'static str, &'static CompactTool)> {
-    qualifier_suffixes(name)
-        .find_map(|rest| COMPACT_TOOLS.iter().find(|(tool, _)| same_key(tool, rest)))
-        .map(|(tool, entry)| (*tool, entry))
-}
-
-/// The name, then the name with each leading qualifier segment dropped in
-/// turn. Longest first, so a row matching the whole name beats one matching a
-/// tail of it.
-fn qualifier_suffixes(name: &str) -> impl Iterator<Item = &str> {
-    iter::successors(Some(name), |rest| {
-        rest.split_once(QUALIFIER).map(|(_, tail)| tail)
-    })
-}
-
-/// Whether `name` is the tool `pattern` names, matched the way the compact
-/// table matches its rows. Config lists a tool by its bare name, and the call
-/// may still arrive qualified by the server that wrapped it.
-pub(crate) fn names_tool(pattern: &str, name: &str) -> bool {
-    qualifier_suffixes(name).any(|rest| same_key(pattern, rest))
 }
 
 /// What a window can say about its tail beyond the counts. `following` and
@@ -765,10 +458,6 @@ pub(crate) fn scroll_footer_text(above: usize, below: usize, tail: ScrollTail) -
         (ScrollTail::Live, _) => parts.push(PAUSED.to_owned()),
     }
     Some(format!("{NOTICE_PREFIX}{}", parts.join(FOOTER_SEPARATOR)))
-}
-
-fn compact_tool(name: &str) -> Option<&'static CompactTool> {
-    compact_row(name).map(|(_, entry)| entry)
 }
 
 fn literal_keys(name: &str) -> &'static [&'static str] {
@@ -820,11 +509,13 @@ pub(super) fn activity_detail(activity: &SubagentActivity) -> Option<String> {
 }
 
 /// The sigil an activity row opens on, so it reads like the row above it and
-/// the rows below it. A phase that is not a call has no tool to name, and
-/// falling back to the unknown-tool sigil would assert one that never ran.
+/// the rows below it. Reasoning has its own; any other phase that is not a
+/// call has no tool to name, and falling back to the unknown-tool sigil would
+/// assert one that never ran.
 pub(super) fn activity_sigil(activity: &SubagentActivity, tense: Tense) -> Option<char> {
     match activity {
         SubagentActivity::Tool { name, .. } => Some(compact_sigil_label(name, tense).0),
+        SubagentActivity::Thinking { .. } => Some(THINKING_SIGIL),
         _ => None,
     }
 }
@@ -1097,14 +788,7 @@ pub(super) fn report_header<'a>(
         text.lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .map(|line| {
-                let mut title = escape_terminal_controls(line);
-                if let Some((cut, _)) = title.char_indices().nth(REPORT_TITLE_MAX_CHARS) {
-                    title.truncate(cut);
-                    title.push(ELLIPSIS);
-                }
-                title
-            })
+            .map(bounded_title)
     };
     let title = raw_input
         .and_then(|input| input.get("title"))
@@ -1127,6 +811,46 @@ pub(super) fn report_header<'a>(
         Some(true) => format!("{REPORT_BLOCKED}{ACTIVITY_SEPARATOR}{title}"),
         _ => title,
     })
+}
+
+/// What a card's header says after its label. A report is named by its
+/// title and a returned result by the fields it holds, since the tool's own
+/// name is all the dispatcher gives either of them.
+pub(super) fn call_header<'a>(
+    tool: &str,
+    header: &'a str,
+    raw_input: Option<&Value>,
+) -> Cow<'a, str> {
+    if names_tool(STRUCTURED_OUTPUT_TOOL, tool) {
+        return Cow::Owned(result_fields(raw_input).unwrap_or_default());
+    }
+    report_header(tool, header, raw_input)
+}
+
+fn result_fields(raw_input: Option<&Value>) -> Option<String> {
+    let fields = raw_input?.as_object().filter(|fields| !fields.is_empty())?;
+    let names: Vec<&str> = fields.keys().map(String::as_str).collect();
+    Some(bounded_title(&names.join(FIELD_LIST_SEPARATOR)))
+}
+
+/// The value a returned result's card draws as a tree.
+pub(super) fn returned_result<'a>(tool: &str, raw_input: Option<&'a Value>) -> Option<&'a Value> {
+    raw_input.filter(|input| names_tool(STRUCTURED_OUTPUT_TOOL, tool) && input.is_object())
+}
+
+/// A returned result's size as its tree draws it, the value the parent receives.
+pub(super) fn returned_result_size(result: &Value, scale: TokenScale) -> Option<String> {
+    let pretty = serde_json::to_string_pretty(result).ok()?;
+    ToolOutput::Plain(pretty.into()).annotation(scale)
+}
+
+fn bounded_title(line: &str) -> String {
+    let mut title = escape_terminal_controls(line);
+    if let Some((cut, _)) = title.char_indices().nth(REPORT_TITLE_MAX_CHARS) {
+        title.truncate(cut);
+        title.push(ELLIPSIS);
+    }
+    title
 }
 
 pub(super) fn report_message<'a>(tool: &str, raw_input: Option<&'a Value>) -> Option<&'a str> {
@@ -1163,10 +887,7 @@ pub(super) fn compact_sigil_label(name: &str, tense: Tense) -> (char, &str) {
 /// already says as much.
 fn stage_label(tool: &str, stage: CallStage) -> Option<&'static str> {
     match stage {
-        CallStage::Drafting => DRAFTING_LABELS
-            .iter()
-            .find(|(known, _)| names_tool(known, tool))
-            .map(|(_, label)| *label),
+        CallStage::Drafting => drafting_label(tool),
         CallStage::AwaitingApproval => Some(AWAITING_APPROVAL),
     }
 }
@@ -1186,30 +907,6 @@ pub(super) fn title(tool: &str, tense: Tense, stage: Option<CallStage>) -> (char
     };
     let (sigil, verb) = compact_sigil_label(tool, tense);
     (sigil, staged.unwrap_or(verb), tense)
-}
-
-/// Whether a write to `path` is drawn as the document it is rather than as its
-/// source. A markdown file's rendering *is* what the write produced, so the
-/// gutter costs the thing the card is for.
-fn renders_as_markdown(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            MARKDOWN_EXTENSIONS
-                .iter()
-                .any(|md| ext.eq_ignore_ascii_case(md))
-        })
-}
-
-fn same_key(left: &str, right: &str) -> bool {
-    let normalize = |key: &str| {
-        key.chars()
-            .filter(|c| *c != '_')
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-    };
-    normalize(left) == normalize(right)
 }
 
 /// The literals the model wrote, set apart from the words around them: the
@@ -1239,6 +936,12 @@ pub(super) fn header_spans(
     .any(|peer_tool| names_tool(peer_tool, tool))
     {
         return vec![Span::styled(escape_terminal_controls(header), base)];
+    }
+    if names_tool(TASK_TOOL_NAME, tool) {
+        return vec![Span::styled(
+            escape_terminal_controls(header),
+            base.add_modifier(Modifier::ITALIC),
+        )];
     }
     if is_shell_command(tool, header, raw_input) {
         return overlay(command_spans(header), base);
@@ -1360,6 +1063,10 @@ fn compact_args(
     header_keys: &[&str],
     output: Option<&ToolOutput>,
 ) -> Option<String> {
+    // A returned result's header names its fields and its tree shows them.
+    if tool == Some(STRUCTURED_OUTPUT_TOOL) {
+        return None;
+    }
     let fields = raw_input?.as_object()?;
     let result_keys = match (tool, output) {
         (Some(FILE_READ_TOOL_NAME), Some(ToolOutput::ReadCode { .. })) => READ_RESULT_KEYS,
@@ -1615,6 +1322,7 @@ impl HighlightRequest {
             && self.region.role == other.region.role
             && self.region.limits.width == other.region.limits.width
             && self.region.limits.budget == other.region.limits.budget
+            && self.region.limits.views == other.region.limits.views
             && self.region.transforms == other.region.transforms
     }
 
@@ -2058,6 +1766,9 @@ struct ToolLineBuilder {
     images: Vec<ImageSpan>,
     /// The spans of row 0 the decision chips took, empty without any.
     chip_spans: Range<usize>,
+    /// Where row 0's annotation ends, counted past the head, which a body's
+    /// badge joins. `None` on a compact row, which has no body to report one.
+    annotation_end: Option<usize>,
     child_chips: Vec<ChildChips>,
 }
 
@@ -2088,6 +1799,7 @@ impl ToolLineBuilder {
             indicator,
             head: 0,
             chip_spans: 0..0,
+            annotation_end: None,
             child_chips: Vec::new(),
         }
     }
@@ -2144,6 +1856,7 @@ impl ToolLineBuilder {
             spans.push(Span::styled(args, theme::current().tool_dim));
         }
         push_annotation(&mut spans, &mut copy, annotation);
+        self.annotation_end = Some(spans.len());
         self.lines.push(Line::from(spans));
         self.search_text = copy;
     }
@@ -2242,6 +1955,24 @@ impl ToolLineBuilder {
         line.spans.extend(chips.spans);
         self.chip_spans = start..line.spans.len();
         self.search_text.push_str(&chips.text);
+    }
+
+    /// Row 0, straight after the annotation, so the badge reads beside the
+    /// change's size rather than after the chips and the clock.
+    fn insert_badge(&mut self, badge: &str) {
+        let (Some(line), Some(at)) = (self.lines.first_mut(), self.annotation_end) else {
+            return;
+        };
+        line.spans.insert(
+            self.head + at,
+            Span::styled(
+                format!("{ACTIVITY_SEPARATOR}{badge}"),
+                theme::current().tool_dim,
+            ),
+        );
+        if !self.chip_spans.is_empty() {
+            self.chip_spans = self.chip_spans.start + 1..self.chip_spans.end + 1;
+        }
     }
 
     fn push_search_text(&mut self, text: &str) {
@@ -2401,7 +2132,9 @@ impl ToolLineBuilder {
         if let Some(ToolInput::Code { code, .. } | ToolInput::Script { code, .. }) = input {
             self.push_search_text(code.trim_end());
         }
-        if let Some(text) = output.and_then(|o| o.structured_display_text()) {
+        if let Some(text) =
+            output.and_then(|o| o.structured_display_text(self.limits.cwd.as_deref()))
+        {
             self.push_search_text(&text);
         }
         if let Some(ToolOutput::Batch { text, .. }) = output {
@@ -2458,6 +2191,9 @@ impl ToolLineBuilder {
 
     fn push_content(&mut self, content: ToolContent) {
         self.truncation |= content.truncation;
+        if let Some(badge) = content.badge {
+            self.insert_badge(badge);
+        }
         let start = self.lines.len();
         match content.source {
             Some(source) => self.source.record(start, source.indented()),
@@ -3028,32 +2764,6 @@ fn header_repeats_script(header: &str, input: Option<&ToolInput>) -> bool {
     })
 }
 
-/// Whether this tool's streaming body is a script, which an open card draws
-/// whole rather than through the window its output is given, and whether the
-/// header summarises that same script. `None` for every tool whose live body
-/// is neither.
-fn live_script(tool_name: &str) -> Option<bool> {
-    LIVE_SCRIPT_TOOLS
-        .iter()
-        .find(|(known, _)| names_tool(known, tool_name))
-        .map(|(_, names_header)| *names_header)
-}
-
-pub(super) fn draws_live_script(tool_name: &str) -> bool {
-    live_script(tool_name).is_some()
-}
-
-/// Whether a still-arriving body is drawn as the document it is rather than as
-/// its source. A tool that settles to rendered markdown says so by name, since
-/// its header is a sub-command or an opaque reference and has no extension to
-/// read; everything else is judged by the path the header has spelled so far.
-fn draws_live_markdown(tool_name: &str, header: &str) -> bool {
-    LIVE_MARKDOWN_TOOLS
-        .iter()
-        .any(|known| names_tool(known, tool_name))
-        || renders_as_markdown(header)
-}
-
 pub(super) fn keeps_clock(tool_name: &str) -> bool {
     CLOCKED_TOOLS
         .iter()
@@ -3111,8 +2821,8 @@ pub(super) fn shell_job(output: Option<&ToolOutput>) -> Option<&TaskCard> {
     }
 }
 
-/// What the header says in parentheses: how much work the call has done, then
-/// what it spent doing it.
+/// What the header says in parentheses: what a subagent runs on, how much work
+/// the call has done, then what it spent doing it.
 ///
 /// Composed here rather than stored, because a running subagent's clock keeps
 /// counting past its last report and a stored string would show it stopped.
@@ -3121,18 +2831,26 @@ pub(super) fn shell_job(output: Option<&ToolOutput>) -> Option<&TaskCard> {
 /// A task card's annotation was written when its receipt landed, so the state
 /// it names is `receipt_state`, which the job has since moved on from. A
 /// folded row says the state the job is in now; an open card names it in its
-/// body, so its header leaves it out. `model` is the subagent's, which follows
+/// body, so its header leaves it out. `model` is the subagent's, which leads
 /// the tally on a running and a settled card alike.
 fn header_annotation(
     msg: &DisplayMessage,
     receipt_state: Option<&str>,
     open: bool,
-    model: Option<&str>,
+    model: Option<&SubagentModel>,
+    scale: TokenScale,
 ) -> Option<String> {
     let tally = msg
         .progress
         .as_ref()
         .map(|progress| SubagentProgress::tally(progress.report.tools, progress.elapsed()));
+    let result = msg
+        .role
+        .tool_name()
+        .and_then(|tool| returned_result(tool, msg.tool_raw_input.as_deref()));
+    if let Some(result) = result {
+        return subagent_annotation(tally, model, returned_result_size(result, scale));
+    }
     let own = match msg.tool_output.as_deref() {
         Some(ToolOutput::Peers(output)) => Some(output.annotation()),
         Some(ToolOutput::Tasks(tasks)) => match (tasks.as_slice(), msg.annotation.as_deref()) {
@@ -3148,19 +2866,25 @@ fn header_annotation(
     subagent_annotation(tally, model, own)
 }
 
-/// A subagent's tally, then its model, then what the call has to say. The run
-/// also announces its model live to whoever dispatched it, which a Lua plugin
-/// reads, so an annotation that is only that model is not said twice.
+/// A subagent's model and thinking level, then its tally, then what the call
+/// has to say. The run also announces its model live to whoever dispatched it,
+/// which a Lua plugin reads, so an annotation that is only that model is not
+/// said twice.
 pub(super) fn subagent_annotation(
     tally: Option<String>,
-    model: Option<&str>,
+    model: Option<&SubagentModel>,
     own: Option<String>,
 ) -> Option<String> {
-    let own = own.filter(|own| Some(own.as_str()) != model);
-    [tally, model.map(str::to_owned), own]
-        .into_iter()
-        .flatten()
-        .reduce(|joined, part| format!("{joined}{ACTIVITY_SEPARATOR}{part}"))
+    let own = own.filter(|own| model.is_none_or(|model| *own != model.model));
+    [
+        model.map(|model| model.model.clone()),
+        model.and_then(|model| model.thinking.clone()),
+        tally,
+        own,
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|joined, part| format!("{joined}{ACTIVITY_SEPARATOR}{part}"))
 }
 
 /// The annotation with its part that names `stale` replaced by `current`, or
@@ -3232,13 +2956,13 @@ pub fn build_tool_lines(
     // follows the subagent's activity and scrolls that heading away, so the
     // header keeps the title.
     if expansion.is_some()
-        && matches!(msg.tool_output.as_deref(), Some(ToolOutput::Tasks(_)))
+        && names_job(tool_name, msg.tool_output.as_deref())
         && msg.progress.as_ref().filter(follows).is_none()
     {
         header = "";
     }
-    let report_title = report_header(tool_name, header, msg.tool_raw_input.as_deref());
-    let header = report_title.as_ref();
+    let call_title = call_header(tool_name, header, msg.tool_raw_input.as_deref());
+    let header = call_title.as_ref();
     let is_report = names_tool(REPORT_TOOL_NAME, tool_name);
     let expanded = expansion.unwrap_or_default();
     // The card's own record of what is running, until a snapshot supersedes
@@ -3264,8 +2988,14 @@ pub fn build_tool_lines(
     let mut b = ToolLineBuilder::new(rctx.width, indicator, limits);
     b.stage = msg.tool_stage;
     b.apply_output_format(msg.tool_output.as_deref());
-    let model = rctx.subagent_models.cards.get(call_id).map(String::as_str);
-    let mut report = header_annotation(msg, receipt_state, expansion.is_some(), model);
+    let model = rctx.subagent_models.cards.get(call_id);
+    let mut report = header_annotation(
+        msg,
+        receipt_state,
+        expansion.is_some(),
+        model,
+        rctx.token_scale,
+    );
     if let Some(timeout) = header_timeout(tool_name, msg.tool_raw_input.as_deref()) {
         append_annotation(&mut report, &timeout_annotation(timeout));
     }
@@ -3378,6 +3108,29 @@ pub fn build_tool_lines(
             false,
         );
         b.push_resolved_output(&resolved);
+        return b.finish(None, None);
+    }
+    // A returned result is the value the call was given, drawn as a tree under
+    // the tool's reply: an acknowledgement, or what the schema refused.
+    if let Some(result) = returned_result(tool_name, msg.tool_raw_input.as_deref()) {
+        let resolved = resolve_output(
+            msg.tool_output.as_deref(),
+            body,
+            None,
+            msg.truncated_lines,
+            RenderLimits {
+                budget: usize::MAX,
+                scroll: None,
+                ..b.limits.clone()
+            },
+            false,
+        );
+        b.push_resolved_output(&resolved);
+        let folds = b.limits.views.tree_folds(STANDALONE_CHILD);
+        b.push_content(code_view::render_tree_content(result, &folds, &b.limits));
+        if let Ok(text) = serde_json::to_string_pretty(result) {
+            b.push_search_text(&text);
+        }
         return b.finish(None, None);
     }
     let mcp_call = is_mcp_call(tool_name, header, msg.tool_output.as_deref());
@@ -3500,6 +3253,13 @@ fn follows_progress(
     open: bool,
 ) -> bool {
     (indicator == Indicator::InProgress || progress.is_live()) && (!compact || open)
+}
+
+/// Whether the job receipt a call answered with names it below its header, so
+/// the header can leave the title to it. A task's title is what tells its rows
+/// apart, so the task keeps it on its own row.
+pub(super) fn names_job(tool: &str, output: Option<&ToolOutput>) -> bool {
+    matches!(output, Some(ToolOutput::Tasks(_))) && !names_tool(TASK_TOOL_NAME, tool)
 }
 
 fn project_task_output(
@@ -3781,6 +3541,7 @@ mod tests {
     use crate::components::command_text::tests::{
         NOT_TOLD_APART, assert_command_coloured, coloured,
     };
+    use crate::components::json_tree;
     use crate::components::{DisplayRole, ToolRole};
     use crate::inline_image::tests::{png_bytes, png_source};
     use crate::markdown::{TRUNCATION_PREFIX, truncate_output};
@@ -3789,9 +3550,10 @@ mod tests {
     use caudra_agent::code::output::CodeOutput;
     use caudra_agent::decisions::DecisionFeature;
     use caudra_agent::peers::SendReceipt;
+    use caudra_agent::tools::native::plan;
     use caudra_agent::tools::{
         BATCH_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_READ_TOOL_NAME,
-        SHELL_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
+        PYTHON_EXECUTION_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
     };
     use caudra_agent::{
         BatchToolEntry, BatchToolStatus, GrepFileEntry, GrepMatchGroup, McpBlock, McpServerKind,
@@ -4081,6 +3843,39 @@ mod tests {
             byte_count: HEADING_SOURCE.len(),
             lines: vec![HEADING_SOURCE.into()],
         }
+    }
+
+    const BADGE_MSG: &str = "an edit that only reindents says so on its header, beside its size";
+    const BADGE_SIZE: &str = "+1 -1";
+    const WHITESPACE_BADGE: &str = "whitespace only";
+
+    #[test]
+    fn a_whitespace_only_edit_badges_its_header() {
+        let mut msg = write_msg(
+            SOURCE_PATH,
+            None,
+            Some(ToolOutput::Diff {
+                path: SOURCE_PATH.into(),
+                before: "fn f() {\nwork();\n}\n".into(),
+                after: "fn f() {\n    work();\n}\n".into(),
+                summary: String::new(),
+            }),
+        );
+        msg.annotation = Some(BADGE_SIZE.into());
+        let tl = build_tool_lines(
+            &msg,
+            ToolStatus::Success,
+            &test_rctx(80),
+            Some(Disclosure::default()),
+        );
+        let header = line_text(&tl.lines[0]);
+
+        assert!(
+            header.ends_with(&format!(
+                "{ANNOTATION_OPEN}{BADGE_SIZE}{ANNOTATION_CLOSE}{ACTIVITY_SEPARATOR}{WHITESPACE_BADGE}"
+            )),
+            "{BADGE_MSG}: {header}"
+        );
     }
 
     const PATCH_BEFORE: &str = "fn old() {}";
@@ -4374,6 +4169,131 @@ mod tests {
             report_header(REPORT_TOOL_NAME, header, raw.as_ref()),
             expected
         );
+    }
+
+    const RESULT_ACK: &str = "Output recorded.";
+    const RESULT_REJECTED: &str = "Input does not match the required schema.";
+    const RESULT_SUMMARY: &str = "Writer lock found";
+    const RESULT_FINDING: &str = "pool.rs:42";
+    const RESULT_FIELDS: &str = "Returned result summary, findings, confidence";
+
+    fn result_input() -> Value {
+        serde_json::json!({
+            "summary": RESULT_SUMMARY,
+            "findings": [RESULT_FINDING],
+            "confidence": 0.9,
+        })
+    }
+
+    fn result_msg(status: ToolStatus) -> DisplayMessage {
+        DisplayMessage {
+            role: DisplayRole::Tool(Box::new(ToolRole {
+                id: "t1".into(),
+                effect: ToolEffect::ReadOnly,
+                status,
+                name: STRUCTURED_OUTPUT_TOOL.into(),
+            })),
+            tool_raw_input: Some(Arc::new(result_input())),
+            ..bash_msg(
+                STRUCTURED_OUTPUT_TOOL,
+                status,
+                None,
+                match status {
+                    ToolStatus::Success => Some(ToolOutput::Plain(RESULT_ACK.into())),
+                    ToolStatus::Error => Some(ToolOutput::Plain(RESULT_REJECTED.into())),
+                    ToolStatus::InProgress => None,
+                },
+            )
+        }
+    }
+
+    #[test_case(Some(result_input()), "summary, findings, confidence"; "fields_in_order")]
+    #[test_case(Some(serde_json::json!({"a\u{1b}[31m": 1})), "a\\u{1b}[31m"; "escapes_controls")]
+    #[test_case(Some(serde_json::json!([1])), ""; "array")]
+    #[test_case(Some(serde_json::json!("text")), ""; "scalar")]
+    #[test_case(Some(serde_json::json!({})), ""; "empty_object")]
+    #[test_case(None, ""; "missing_input")]
+    fn returned_results_are_named_by_their_fields(raw: Option<Value>, expected: &str) {
+        assert_eq!(
+            call_header(STRUCTURED_OUTPUT_TOOL, STRUCTURED_OUTPUT_TOOL, raw.as_ref()),
+            expected
+        );
+    }
+
+    #[test]
+    fn returned_result_fields_are_bounded() {
+        let raw = serde_json::json!({"界".repeat(REPORT_TITLE_MAX_CHARS + 1): 1});
+        assert_eq!(
+            call_header(STRUCTURED_OUTPUT_TOOL, STRUCTURED_OUTPUT_TOOL, Some(&raw)),
+            format!("{}{ELLIPSIS}", "界".repeat(REPORT_TITLE_MAX_CHARS))
+        );
+    }
+
+    #[test_case(false; "normal")]
+    #[test_case(true; "compact")]
+    fn returned_results_draw_their_value_as_an_open_tree(compact: bool) {
+        let ack_size = ToolOutput::Plain(RESULT_ACK.into())
+            .annotation(TokenScale::UNIT)
+            .unwrap();
+        let result_size = returned_result_size(&result_input(), TokenScale::UNIT).unwrap();
+        let mut msg = result_msg(ToolStatus::Success);
+        msg.annotation = Some(ack_size.clone());
+        let card = build_tool_lines(
+            &msg,
+            ToolStatus::Success,
+            &RenderCtx {
+                compact,
+                ..test_rctx(UNBROKEN)
+            },
+            Some(exp(false)),
+        );
+        let header = line_text(&card.lines[0]);
+        let text = lines_text(&card);
+        assert!(header.contains(RESULT_FIELDS), "{header}");
+        assert!(header.contains(&result_size), "{header}");
+        assert!(!header.contains(&ack_size), "{header}");
+        assert!(!header.contains('['), "{header}");
+        assert!(text.contains(RESULT_SUMMARY), "{text}");
+        assert!(text.contains(RESULT_FINDING), "{text}");
+        assert!(!text.contains(STRUCTURED_OUTPUT_TOOL), "{text}");
+        assert!(card.search_text.contains(RESULT_FINDING));
+        assert!(card.rows.contains(&Some(RowTarget::Node {
+            child: STANDALONE_CHILD,
+            tree: 0,
+            node: json_tree::ROOT,
+        })));
+    }
+
+    #[test_case(ToolStatus::Success, RESULT_ACK; "accepted")]
+    #[test_case(ToolStatus::Error, RESULT_REJECTED; "rejected")]
+    fn a_returned_result_shows_its_reply_above_its_tree(status: ToolStatus, reply: &str) {
+        let text = lines_text(&build_tool_lines(
+            &result_msg(status),
+            status,
+            &test_rctx(UNBROKEN),
+            Some(exp(false)),
+        ));
+        let reply = text.find(reply);
+        let tree = text.find(RESULT_SUMMARY);
+        assert!(reply.is_some() && tree > reply, "{text}");
+    }
+
+    #[test]
+    fn a_click_on_its_root_folds_a_returned_result() {
+        let views = HashMap::from([(
+            "t1".into(),
+            BatchViews::default().node_toggled(STANDALONE_CHILD, 0, json_tree::ROOT),
+        )]);
+        let text = lines_text(&build_tool_lines(
+            &result_msg(ToolStatus::Success),
+            ToolStatus::Success,
+            &RenderCtx {
+                batch_views: &views,
+                ..test_rctx(UNBROKEN)
+            },
+            Some(exp(false)),
+        ));
+        assert!(!text.contains(RESULT_SUMMARY), "{text}");
     }
 
     #[test_case(false, ToolStatus::Success, "Reported", REPORT_ACK; "normal_success")]
@@ -7407,13 +7327,12 @@ mod tests {
     }
 
     const TASK_TITLE: &str = "Find the auth middleware";
-    const TITLE_IN_HEADER_MSG: &str = "an open task card names its job in the header while the \
-                                       body follows the subagent, and in the body's heading once \
-                                       it settles";
+    const TITLE_IN_HEADER_MSG: &str =
+        "an open task card names its job in italics in the header, running or settled";
 
     #[test_case(true; "running")]
     #[test_case(false; "settled")]
-    fn an_open_running_task_keeps_its_title_in_the_header(running: bool) {
+    fn an_open_task_keeps_its_title_in_the_header(running: bool) {
         let task: TaskCard = serde_json::from_value(serde_json::json!({
             "task_id": "titled-task", "invocation_id": "invocation", "call_id": "t1",
             "root_call_id": "t1", "label": TASK_TITLE,
@@ -7446,24 +7365,18 @@ mod tests {
             Some(Disclosure::default()),
         );
         let header = line_text(&tl.lines[0]);
-        assert_eq!(
-            header.contains(TASK_TITLE),
-            running,
+        assert!(
+            tl.lines[0]
+                .spans
+                .iter()
+                .any(|span| span.content == TASK_TITLE
+                    && span.style.add_modifier.contains(Modifier::ITALIC)),
             "{TITLE_IN_HEADER_MSG}: {header}"
         );
         assert!(
             header.contains(HISTORY_HEADER_TALLY),
             "{TITLE_IN_HEADER_MSG}: {header}"
         );
-        if !running {
-            assert!(
-                tl.lines[1..]
-                    .iter()
-                    .any(|line| line_text(line).contains(TASK_TITLE)),
-                "{TITLE_IN_HEADER_MSG}: {}",
-                lines_text(&tl)
-            );
-        }
     }
 
     fn history_msg() -> DisplayMessage {
@@ -7497,10 +7410,10 @@ mod tests {
                 format!("{continuation}{TREE_TRUNK}{TREE_BRANCH}→ Reading {HISTORY_READ}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_BRANCH}$ Run {HISTORY_RUN}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_LAST}⌕ Grep {HISTORY_GREP}"),
-                format!("{continuation}{TREE_BRANCH}{HISTORY_THOUGHT}"),
+                format!("{continuation}{TREE_BRANCH}{THINKING_SIGIL} {HISTORY_THOUGHT}"),
                 format!("{continuation}{TREE_BRANCH}⇶ Batched {HISTORY_SECOND}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_LAST}$ Running {LONG_SUMMARY}"),
-                format!("{continuation}{TREE_LAST}{HISTORY_THINKING}"),
+                format!("{continuation}{TREE_LAST}{THINKING_SIGIL} {HISTORY_THINKING}"),
             ],
             "{HISTORY_TREE_MSG}"
         );
@@ -8085,6 +7998,8 @@ mod tests {
         }
         let fallback = UnicodeWidthStr::width(COMPACT_FALLBACK_SIGIL.to_string().as_str());
         assert_eq!(fallback, 1, "{SIGIL_WIDTH_MSG}: the unknown-tool sigil");
+        let thinking = UnicodeWidthStr::width(THINKING_SIGIL.to_string().as_str());
+        assert_eq!(thinking, 1, "{SIGIL_WIDTH_MSG}: the reasoning sigil");
     }
 
     /// The table used to hand `task` and `batch` one glyph and `shell` and
@@ -8093,6 +8008,10 @@ mod tests {
     #[test]
     fn no_two_tools_share_a_sigil_outside_a_declared_family() {
         for (index, (tool, entry)) in COMPACT_TOOLS.iter().enumerate() {
+            assert_ne!(
+                entry.sigil, THINKING_SIGIL,
+                "{SIGIL_CLASH_MSG}: {tool} reads as reasoning"
+            );
             if SHARED_SIGILS.contains(&entry.sigil) {
                 continue;
             }
@@ -8289,21 +8208,33 @@ mod tests {
     }
 
     const SUBAGENT_MODEL: &str = "openai/gpt-6.1-sol";
-    const SUBAGENT_ORDER_MSG: &str =
-        "a subagent's header reads its tally, then its model once, then what the call says";
+    const SUBAGENT_THINKING: &str = "xhigh";
+    const SUBAGENT_ORDER_MSG: &str = "a subagent's header reads its model once and its thinking \
+                                      level, then its tally, then what the call says";
 
-    #[test_case(Some("2 tools · 3s"), Some(SUBAGENT_MODEL), Some("1.2k↑"), Some("2 tools · 3s · openai/gpt-6.1-sol · 1.2k↑") ; "all_three_in_order")]
-    #[test_case(None, Some(SUBAGENT_MODEL), Some(SUBAGENT_MODEL), Some(SUBAGENT_MODEL) ; "the_announced_model_is_not_repeated")]
-    #[test_case(None, None, Some("1.2k↑"), Some("1.2k↑") ; "no_model_leaves_the_annotation")]
-    #[test_case(None, None, None, None ; "nothing_says_nothing")]
+    #[test_case(Some("2 tools · 3s"), Some(SUBAGENT_MODEL), None, Some("1.2k↑"), Some("openai/gpt-6.1-sol · 2 tools · 3s · 1.2k↑") ; "all_three_in_order")]
+    #[test_case(Some("2 tools · 3s"), Some(SUBAGENT_MODEL), Some(SUBAGENT_THINKING), None, Some("openai/gpt-6.1-sol · xhigh · 2 tools · 3s") ; "thinking_follows_the_model")]
+    #[test_case(None, Some(SUBAGENT_MODEL), None, Some(SUBAGENT_MODEL), Some(SUBAGENT_MODEL) ; "the_announced_model_is_not_repeated")]
+    #[test_case(None, None, None, Some("1.2k↑"), Some("1.2k↑") ; "no_model_leaves_the_annotation")]
+    #[test_case(None, None, None, None, None ; "nothing_says_nothing")]
     fn a_subagent_annotation_names_its_model_once(
         tally: Option<&str>,
         model: Option<&str>,
+        thinking: Option<&str>,
         own: Option<&str>,
         expected: Option<&str>,
     ) {
+        let model = model.map(|model| SubagentModel {
+            model: model.to_owned(),
+            thinking: thinking.map(str::to_owned),
+        });
         assert_eq!(
-            subagent_annotation(tally.map(str::to_owned), model, own.map(str::to_owned)).as_deref(),
+            subagent_annotation(
+                tally.map(str::to_owned),
+                model.as_ref(),
+                own.map(str::to_owned)
+            )
+            .as_deref(),
             expected,
             "{SUBAGENT_ORDER_MSG}"
         );
@@ -9110,7 +9041,7 @@ mod tests {
     )]
     #[test_case(
         "python_execution", serde_json::json!({ "timeoutSec": 5 }), None
-        ; "so does the code worker"
+        ; "so does a stored python_execution call"
     )]
     #[test_case(
         "webfetch", serde_json::json!({ "timeout": 30 }), Some(" [timeout=30s]")
@@ -9198,11 +9129,11 @@ mod tests {
     )]
     #[test_case(
         PYTHON_EXECUTION_TOOL_NAME, Some(serde_json::json!({ "code": DEADLINE_CODE })), Some("(5s timeout)")
-        ; "the code worker names its own default"
+        ; "a stored python_execution call names its own default"
     )]
     #[test_case(
         PYTHON_EXECUTION_TOOL_NAME, Some(serde_json::json!({ "code": DEADLINE_CODE, "timeoutSec": 0 })), None
-        ; "zero is not a deadline the code worker would take"
+        ; "zero is not a deadline python_execution would take"
     )]
     fn a_command_card_names_the_deadline_it_will_run_under(
         tool: &str,
@@ -9820,8 +9751,10 @@ mod tests {
                 text: SAVED_TEXT.into(),
             },
             Shown::SavedFile | Shown::MissingFile => ToolOutput::SavedImage {
+                media: None,
                 path: path.display().to_string(),
                 text: SAVED_TEXT.into(),
+                generated: None,
             },
         };
         let msg = bash_msg(SAVED_TEXT, status, None, Some(output));

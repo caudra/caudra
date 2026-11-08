@@ -93,6 +93,8 @@ const MARK_ADDED: char = '+';
 /// A line the alignment matched whose whitespace moved. Neither side of it is
 /// new, so neither `-` nor `+` describes it.
 const MARK_REINDENTED: char = '~';
+/// A line whose block moved elsewhere in the file, on either end of the move.
+const MARK_MOVED: char = '>';
 const CONFLICT_NOTICE: &str = "Changed on disk since it was opened";
 const FIND_PROMPT: &str = "Find: ";
 const GOTO_PROMPT: &str = "Go to line: ";
@@ -2312,9 +2314,10 @@ impl DiffColumns {
 
 fn diff_gutter(row: &DiffRow, columns: DiffColumns) -> String {
     let mark = match row.kind {
+        _ if row.moved_line => MARK_MOVED,
         DiffKind::Added => MARK_ADDED,
         DiffKind::Removed => MARK_REMOVED,
-        DiffKind::Reindented => MARK_REINDENTED,
+        DiffKind::Reindented | DiffKind::Folded => MARK_REINDENTED,
         DiffKind::Context | DiffKind::Header => MARK_UNCHANGED,
     };
     let number = |line: Option<usize>, width: u16| match line {
@@ -2344,10 +2347,13 @@ fn text_row(
     window: (usize, usize),
 ) -> Line<'static> {
     let diff = tab.diff_rows().and_then(|rows| rows.get(line));
+    let moved = diff.is_some_and(|row| row.moved_line);
     let (base, fill) = match diff.map(|row| row.kind) {
+        _ if moved => (styles.diff_moved, Some(styles.diff_moved)),
         Some(DiffKind::Added | DiffKind::Reindented) => (styles.diff_new, Some(styles.diff_new)),
         Some(DiffKind::Removed) => (styles.diff_old, Some(styles.diff_old)),
         Some(DiffKind::Header) => (styles.title, None),
+        Some(DiffKind::Folded) => (styles.dim, None),
         _ => (styles.text, None),
     };
 
@@ -2355,17 +2361,22 @@ fn text_row(
     // over it: what the reader asked to see outranks what the diff points at.
     let mut overlays: Vec<(Range<usize>, Style)> = diff
         .into_iter()
-        .flat_map(|row| row.emphasis.iter().cloned())
-        .map(|range| {
-            (
-                range,
-                match diff.map(|row| row.kind) {
-                    Some(DiffKind::Removed) => styles.diff_old_emphasis,
-                    _ => styles.diff_new_emphasis,
-                },
-            )
-        })
+        .flat_map(|row| row.moved.iter().cloned())
+        .map(|range| (range, styles.diff_moved))
         .collect();
+    overlays.extend(
+        diff.into_iter()
+            .flat_map(|row| row.emphasis.iter().cloned())
+            .map(|range| {
+                (
+                    range,
+                    match diff.map(|row| row.kind) {
+                        Some(DiffKind::Removed) => styles.diff_old_emphasis,
+                        _ => styles.diff_new_emphasis,
+                    },
+                )
+            }),
+    );
     let current = tab.find.current();
     for found in tab.find.on_line(line) {
         let style = match Some(*found) == current {
@@ -2389,12 +2400,14 @@ fn text_row(
         overlays.push((cursor.col..cursor.col + 1, styles.cursor));
     }
 
+    let note = diff.and_then(|row| row.counterpart.as_ref().map(ToString::to_string));
     render::Row {
         text: tab.buffer.line(line),
         segments,
         base,
         fill,
         overlays: &overlays,
+        note: note.as_deref().map(|note| (note, base.patch(styles.dim))),
     }
     .paint(window.0, window.1)
 }
@@ -2475,16 +2488,18 @@ mod tests {
     use super::menu_panel;
     use super::{
         CHANGE_TRAILING, COLLAPSED_MARK, Commit, CommitPath, Control, DiffColumns, DiffKind,
-        DiffRow, EXPANDED_MARK, Editor, Focus, GOTO_HINTS, GitMark, Line, MENU_MARK,
+        DiffRow, EXPANDED_MARK, Editor, Focus, GOTO_HINTS, GitMark, Line, MARK_MOVED, MENU_MARK,
         MIN_CODE_COLUMNS, RAIL_TRUNK, RAIL_UNDER_SIDE, RAIL_UNDER_TRUNK, Rail, ScmRow, Section,
         SidebarView, Style, Surface, Tab, TabHit, TabPart, Toggle, TreeRow, Workbench,
         WorkbenchStyles, chrome, commit_file_row, commit_row, control_at, diff_gutter, header_at,
-        hint_rects, hints, keys, on_menu_mark, scm_controls, scroll_column, tab_at, toggle_at,
-        tree_row, tree_style, visible_range,
+        hint_rects, hints, keys, on_menu_mark, paint_tab, scm_controls, scroll_column, tab_at,
+        toggle_at, tree_row, tree_style, visible_range,
     };
     use crate::fs::backend::WorkbenchPath;
     use crate::fs::tree::EntryKind;
     use crate::menu::{Menu, RowOffer};
+    use crate::scm::diff::unified;
+    use caudra_diff::Counterpart;
 
     const WRONG_TAB: &str = "the column does not fall on the tab the strip painted there";
     const WRONG_CONTROL: &str = "the column does not fall on the control the row painted there";
@@ -2569,6 +2584,77 @@ mod tests {
         assert_eq!(painted.len(), columns.width() as usize, "{GUTTER_ROOM}");
         if pane < 60 {
             assert_eq!(painted, expected, "{GUTTER_SIDES}");
+        }
+    }
+
+    const MOVE_DRAWN: &str = "a moved block is marked, banded as moved, and names its other end";
+    const MOVED_PATH: &str = "moved.rs";
+    const MOVED_BEFORE: &str =
+        "fn moved() {\n    work();\n}\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n";
+    const MOVED_AFTER: &str =
+        "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nfn moved() {\n    work();\n}\n";
+    const MOVED_OPENS: &str = "fn moved()";
+    const MOVED_PANE: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 10,
+    };
+
+    #[test]
+    fn a_moved_block_names_its_other_end() {
+        let rows = unified(MOVED_PATH, MOVED_BEFORE, MOVED_AFTER).rows;
+        let mut tab = Tab::synthetic(Path::new(MOVED_PATH), MOVED_PATH.to_owned(), rows, 0);
+        let styles = WorkbenchStyles::default();
+        let mut surface = Surface::empty(MOVED_PANE);
+        paint_tab(
+            &mut surface,
+            MOVED_PANE,
+            &mut tab,
+            &styles,
+            false,
+            false,
+            false,
+        );
+        let painted: Vec<String> = (0..MOVED_PANE.height)
+            .map(|y| {
+                (0..MOVED_PANE.width)
+                    .map(|x| surface[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        let opens: Vec<(usize, &String)> = painted
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.contains(MOVED_OPENS))
+            .collect();
+        let [(removed_y, removed), (added_y, added)] = opens[..] else {
+            panic!("{MOVE_DRAWN}: {painted:?}")
+        };
+        let code_x = removed.find(MOVED_OPENS).unwrap_or_default() as u16;
+
+        assert!(
+            removed.contains(MARK_MOVED) && added.contains(MARK_MOVED),
+            "{MOVE_DRAWN}: {painted:?}"
+        );
+        assert!(
+            removed
+                .trim_end()
+                .ends_with(&Counterpart::To(5).to_string()),
+            "{MOVE_DRAWN}: {painted:?}"
+        );
+        assert!(
+            added
+                .trim_end()
+                .ends_with(&Counterpart::From(1).to_string()),
+            "{MOVE_DRAWN}: {painted:?}"
+        );
+        for y in [removed_y, added_y] {
+            assert_eq!(
+                surface[(code_x, y as u16)].bg,
+                styles.diff_moved.bg.unwrap_or_default(),
+                "{MOVE_DRAWN}"
+            );
         }
     }
 

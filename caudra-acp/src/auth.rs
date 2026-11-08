@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
     AgentResponse, AuthMethod, AuthMethodAgent, AuthMethodTerminal, AuthenticateRequest,
-    AuthenticateResponse, Error as AcpError, Meta, RequestId,
+    AuthenticateResponse, Error as AcpError, Meta,
 };
 use caudra_providers::accounts::{invalidate, require_account};
 use caudra_providers::model::Model;
@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::errors::{SHUTTING_DOWN, auth_required, internal, invalid_target, parse_params};
+use crate::outbound::Caller;
 use crate::server::{Incoming, Server};
 
 pub(crate) const AUTHENTICATE: &str = "authenticate";
@@ -85,7 +86,7 @@ pub(crate) struct SignedIn {
 }
 
 pub(crate) struct AuthOutcome {
-    pub(crate) request_id: RequestId,
+    pub(crate) caller: Caller,
     pub(crate) result: Result<SignedIn, AcpError>,
 }
 
@@ -105,28 +106,62 @@ fn sign_in(accounts: &dyn AcpAccounts) -> Result<SignedIn, AcpError> {
     })
 }
 
+/// The default resolved again, when `current` has no account and the
+/// resolution now names another model that has one. A `-m`, a stored choice
+/// or `default_model` resolves to `current` again, so it stays.
+fn usable_default(accounts: &dyn AcpAccounts, current: &Model) -> Option<Model> {
+    accounts.check(current).err()?;
+    let model = accounts.default_model().ok()?;
+    (model.spec() != current.spec() && accounts.check(&model).is_ok()).then_some(model)
+}
+
 impl Server {
+    /// Reading accounts blocks on storage, so this runs off the main loop and
+    /// reports back only a default worth adopting.
+    pub(crate) fn revisit_default(&self) {
+        let Some(events) = self.events.upgrade() else {
+            return;
+        };
+        let accounts = Arc::clone(&self.params.accounts);
+        let current = self.default_model.clone();
+        smol::spawn(async move {
+            let replaces = current.spec();
+            let found = smol::unblock(move || usable_default(accounts.as_ref(), &current)).await;
+            if let Some(model) = found {
+                let model = Box::new(model);
+                let _ = events.send(Incoming::DefaultFound { replaces, model });
+            }
+        })
+        .detach();
+    }
+
+    /// A sign-in that moved the default meanwhile wins.
+    pub(crate) fn adopt_default(&mut self, replaces: &str, model: Model) {
+        if self.default_model.spec() != replaces {
+            return;
+        }
+        self.default_model = model;
+        self.announce_catalog();
+    }
+
     /// Reading accounts blocks on storage and may run a provider's auth
     /// script, so it runs off the main loop and reports back.
-    pub(crate) fn authenticate(&mut self, id: RequestId, raw: &serde_json::Value) {
+    pub(crate) fn authenticate(&mut self, caller: Caller, raw: &serde_json::Value) {
         let request: AuthenticateRequest = match parse_params(raw) {
             Ok(request) => request,
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Err(error) => return self.respond(caller, Err(error)),
         };
         if request.method_id.0.as_ref() != AUTH_METHOD_ID {
             let error = invalid_target(&format!("{UNKNOWN_AUTH_METHOD}: {}", request.method_id));
-            return self.outbound.respond(id, Err(error));
+            return self.respond(caller, Err(error));
         }
         let Some(events) = self.events.upgrade() else {
-            return self.outbound.respond(id, Err(internal(SHUTTING_DOWN)));
+            return self.respond(caller, Err(internal(SHUTTING_DOWN)));
         };
         let accounts = Arc::clone(&self.params.accounts);
         smol::spawn(async move {
             let result = smol::unblock(move || sign_in(accounts.as_ref())).await;
-            let outcome = AuthOutcome {
-                request_id: id,
-                result,
-            };
+            let outcome = AuthOutcome { caller, result };
             let _ = events.send(Incoming::Authenticated(Box::new(outcome)));
         })
         .detach();
@@ -138,15 +173,15 @@ impl Server {
         match outcome.result {
             Ok(SignedIn { model, specs }) => {
                 self.default_model = model;
-                self.outbound.respond(
-                    outcome.request_id,
+                self.respond(
+                    outcome.caller,
                     Ok(AgentResponse::AuthenticateResponse(
                         AuthenticateResponse::new(),
                     )),
                 );
                 self.refresh_models(specs);
             }
-            Err(error) => self.outbound.respond(outcome.request_id, Err(error)),
+            Err(error) => self.respond(outcome.caller, Err(error)),
         }
     }
 }
@@ -160,7 +195,9 @@ mod tests {
     use super::*;
     use crate::catalog::MODELS_CHANGED;
     use crate::errors::DATA_DETAILS;
-    use crate::test_support::{LOGIN_MISSING, OFFLINE_SPEC, TestServer};
+    use crate::test_support::{
+        DISCOVERED_SPEC, LOGIN_MISSING, OFFLINE_SPEC, SELECTED_SPEC, TestAccounts, TestServer,
+    };
 
     const AUTHENTICATE_ID: i64 = 41;
     const KEYLESS_SPEC: &str = "ollama/llama3.2";
@@ -244,6 +281,55 @@ mod tests {
             error["message"],
             format!("{UNKNOWN_AUTH_METHOD}: {UNKNOWN_METHOD}")
         );
+    }
+
+    #[test_case(false, Some(DISCOVERED_SPEC), SELECTED_SPEC, Some(DISCOVERED_SPEC) ; "a_found_model_replaces_one_without_an_account")]
+    #[test_case(true, Some(DISCOVERED_SPEC), SELECTED_SPEC, None ; "a_default_with_an_account_stays")]
+    #[test_case(false, None, SELECTED_SPEC, None ; "a_resolution_without_an_account_is_not_adopted")]
+    #[test_case(false, None, OFFLINE_SPEC, None ; "a_choice_that_resolves_again_stays")]
+    fn a_default_is_replaced_only_by_one_with_an_account(
+        signed_in: bool,
+        found: Option<&'static str>,
+        current: &str,
+        expected: Option<&str>,
+    ) {
+        let accounts = TestAccounts::new(signed_in);
+        if let Some(spec) = found {
+            accounts.find(spec);
+        }
+
+        let adopted = usable_default(accounts.as_ref(), &Model::from_spec(current).unwrap());
+
+        assert_eq!(adopted.map(|model| model.spec()).as_deref(), expected);
+    }
+
+    #[test]
+    fn a_listing_that_brings_a_usable_model_announces_it_as_the_default() {
+        let mut test = TestServer::signed_out();
+        test.accounts.find(DISCOVERED_SPEC);
+
+        test.server.refresh_models(vec![DISCOVERED_SPEC.to_owned()]);
+        let listed = test.next_message();
+        test.settle_next();
+
+        assert_eq!(listed["method"], MODELS_CHANGED);
+        assert_eq!(listed["params"]["defaultModel"], SELECTED_SPEC);
+        let changed = test.next_message();
+        assert_eq!(changed["method"], MODELS_CHANGED);
+        assert_eq!(changed["params"]["defaultModel"], DISCOVERED_SPEC);
+        assert_eq!(test.server.default_model.spec(), DISCOVERED_SPEC);
+    }
+
+    #[test]
+    fn a_default_a_sign_in_moved_is_not_replaced() {
+        let mut test = TestServer::signed_out();
+        test.server.default_model = Model::from_spec(OFFLINE_SPEC).unwrap();
+
+        test.server
+            .adopt_default(SELECTED_SPEC, Model::from_spec(DISCOVERED_SPEC).unwrap());
+
+        assert_eq!(test.server.default_model.spec(), OFFLINE_SPEC);
+        assert!(test.frames.try_recv().is_err());
     }
 
     /// A local server needs no key, so it never asks for a sign-in whatever

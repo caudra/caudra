@@ -18,8 +18,8 @@ description: "Every TOML config file in full, with each key commented out and de
 # brackets, such as <string>, marks a setting that has no default. The global
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
-# [experimental], [automations], [agent.shell_env], [web], [websearch], and the
-# ones marked global-only.
+# [experimental], [automations], [agent.shell_env], [images], [web],
+# [websearch], [browser], [link], and the ones marked global-only.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
@@ -34,7 +34,7 @@ description: "Every TOML config file in full, with each key commented out and de
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 5
+version = 6
 
 # Start every session with YOLO mode (skip permission prompts, deny rules still
 # apply); global config only.
@@ -85,6 +85,10 @@ version = 5
 # Turn on automations.
 # Type: bool.
 # automations = false
+
+# Turn on `caudra serve` and its web UI.
+# Type: bool.
+# serve = false
 
 [ui]
 
@@ -290,10 +294,10 @@ version = 5
 # Type: usize, at least 1.
 # web = 3
 
-# Rows for `automation`, `batch`, `execution_environment`, `list_sessions`,
-# `publish_message`, `question`, `read_topic`, `request_secret`,
-# `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`,
-# `work_assignment`, `workflow`.
+# Rows for `automation`, `batch`, `browser`, `execution_environment`,
+# `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`,
+# `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`,
+# `view_image`, `work_assignment`, `workflow`.
 # Type: usize, at least 1.
 # other = 3
 
@@ -434,11 +438,6 @@ version = 5
 # any flag the native tool cannot express is never affected.
 # Type: string.
 # shell_native_redirect = "enforce"
-
-# GPT Image 2.5 model behind `image_generate`: `sunburst` is the most capable
-# and the better editor, `flare` is faster at the same price.
-# Type: string.
-# image_model = "sunburst"
 
 # Keep the prompt cache from expiring by re-sending the last request with no
 # output, on the Anthropic API only: `running` while a run waits on a long
@@ -1023,6 +1022,19 @@ version = 5
 # Type: string. Default: `<data dir>/worktrees`.
 # directory = <string>
 
+[images]
+# The model behind `image_generate`. Image endpoints of your own are
+# `[images.<name>]` tables in the global providers.toml. Only the global
+# caudra.toml may hold this table, because the model decides what image calls
+# cost.
+
+# Image model behind `image_generate`, as `<backend>/<model>`, such as
+# `chatgpt/gpt-image-2.5-sunburst`, `openai/gpt-image-2.5-flare` or
+# `bfl/flux-2-pro`. A model picked on the Images page of `/model` takes
+# precedence.
+# Type: string. Default: the first backend you are signed in to.
+# model = <string>
+
 [decisions]
 # Shared settings for the typed decision engine, which runs only while a
 # decision endpoint is active. Endpoints are `[decisions.<name>]` tables in the
@@ -1281,6 +1293,80 @@ version = 5
 # Type: string[].
 # allow_private_networks = []
 
+[serve]
+# More names and page origins `caudra serve` answers, besides localhost and the
+# addresses it listens on. The web server needs `serve = true` under
+# [experimental]. Only the global caudra.toml may hold this table, and a change
+# applies when the server starts.
+
+# More host names the web server answers to on any port, besides localhost and
+# the addresses it listens on, such as a Tailscale MagicDNS name
+# `"box.tailnet.ts.net"`. Any other name gets 421.
+# Type: string[].
+# allowed_hosts = []
+
+# Origins of pages that may send the web server requests that change something
+# and open its sockets, besides the server's own, such as a TLS proxy at
+# `"https://box.tailnet.ts.net"`. Any other origin gets 403.
+# Type: string[].
+# allowed_origins = []
+
+[link]
+# What a hub this process links to may do here: `caudra node` on a machine of
+# its own, or the TUI. A session a hub starts, the files it reads, and the
+# terminals it opens stay inside `roots`. Only the global caudra.toml may hold
+# this table, and a change applies when the process starts.
+
+# The hubs paired with `caudra link` that this process links to, each by the id
+# or label `caudra link list` shows. Empty links to every hub not revoked.
+# Type: string[].
+# hubs = []
+
+# Lets a hub start sessions here, each in one of `roots`. Off, a hub only
+# reaches sessions this process already runs.
+# Type: bool. Default: `true` for `caudra node`, `false` for the TUI.
+# allow_new_sessions = <bool>
+
+# Absolute paths of the directories a hub may start sessions in and reach
+# files, searches, terminals, and browser file URLs under. A symlink that leads
+# out of them is refused. `caudra node --root` replaces them.
+# Type: string[]. Default: the directory the process starts in.
+# roots = <string[]>
+
+# The highest permission mode a session a hub starts or changes runs in. A hub
+# asking for more is refused, and `caudra serve --yolo` or `--auto` never
+# raises it.
+# Type: string.
+# max_permission_mode = "auto"
+
+# What a hub reaches besides sessions: `workbench` for files, changes, and
+# search, `terminal`, and `browser`. A hub asking for one left out gets 403.
+# Type: string[].
+# services = ["workbench", "terminal", "browser"]
+
+# Links `caudra node` and the TUI to a `caudra serve` of the same state on this
+# machine, through that server's socket.
+# Type: bool.
+# auto_local = true
+
+[browser]
+# The browser `caudra serve` runs for each project. Only the global caudra.toml
+# may hold this table, because it names a program Caudra runs, and a change
+# applies when the server starts.
+
+# Chrome or Chromium executable the built-in browser of `caudra serve` runs. A
+# full build includes DevTools; `chrome-headless-shell` does not.
+# Type: string. Default: the first Chrome, Chromium, Edge or Brave found on
+# this machine, then Chrome for Testing in Caudra's cache, then Playwright's.
+# executable = <string>
+
+# Start the built-in browser without Chromium's sandbox when the sandbox cannot
+# run here: as root, or where AppArmor or a container forbids unprivileged user
+# namespaces. A page that exploits the browser then runs with the server user's
+# rights.
+# Type: bool.
+# allow_unsandboxed = false
+
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
 # table and its backend tables, because they hold credentials and decide where
@@ -1534,7 +1620,7 @@ version = 2
 # [mcp.filesystem]
 # Each [mcp.NAME] table is one server, and a stdio server like this one runs
 # `command`. NAME is 1 to 64 ASCII letters, digits, and hyphens, and cannot be
-# the name of a built-in tool. In the `code` tool the server is a Python
+# the name of a built-in tool. In the `code` tool the server is a JavaScript
 # namespace, and its tools are that namespace's async functions.
 
 # Start the server. `/mcp` sets this key when it turns a server on or off.
@@ -1854,12 +1940,12 @@ version = 1
 # When Auto moves a session from one account of my-provider to another. It
 # applies once the provider has two or more accounts and its selection is Auto.
 
-# How Auto picks an account. `ordered` takes the first usable account in
-# `accounts` order and returns to it after its quota resets. `paced` takes the
-# account furthest ahead of its quota schedule, so capacity that is about to
-# reset gets used first.
+# How Auto picks an account. `drain` takes the account whose quota resets
+# soonest, so quota that would expire gets used first. `ordered` takes the
+# first usable account in `accounts` order and returns to it after its quota
+# resets. `paced` takes the account furthest ahead of its quota schedule.
 # Type: string.
-# strategy = "ordered"
+# strategy = "drain"
 
 # The quota left in a watched window, in percent, below which a session moves
 # to another account at its next request, even when that loses a warm prompt
@@ -1973,6 +2059,36 @@ version = 1
 # protection you control, such as a trusted encrypted tunnel.
 # Type: boolean.
 # allow_http = false
+
+# [images.my-images]
+# One image endpoint, named my-images here. Its models show on the Images page
+# of `/model` as `my-images/MODEL`.
+
+# The API the endpoint speaks. `openai` covers any server with OpenAI's
+# `/images/generations` and `/images/edits`, such as Together, DeepInfra, Z.AI,
+# Alibaba Model Studio's compatible mode, LocalAI or stable-diffusion.cpp.
+# Type: string. Required.
+# wire = "openai"
+
+# API base URL, such as `https://api.together.xyz/v1`. HTTPS is required,
+# except for numeric loopback HTTP or with `allow_http`.
+# Type: string. Required.
+# base_url = "https://api.together.xyz/v1"
+
+# Environment variable holding the key when none is saved for this endpoint,
+# never the key itself. A keyless endpoint, such as a local server, leaves it
+# unset.
+# Type: string. Default: unset.
+# api_key_env = <string>
+
+# Opt-in for plain HTTP to a non-loopback host.
+# Type: boolean.
+# allow_http = false
+
+# Model ids the Images page of `/model` offers for this endpoint, its default
+# first.
+# Type: string[]. Default: unset.
+# models = <string[]>
 
 # [switching]
 # Lets Auto move a conversation to another provider's subscription when its own

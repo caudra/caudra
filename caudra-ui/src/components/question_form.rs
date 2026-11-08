@@ -274,6 +274,7 @@ pub struct QuestionForm {
     autopilot_note: Option<AutopilotNote>,
     /// The tool call that asked, which keys its draft and autopilot's claim.
     call_id: Option<String>,
+    request_id: String,
     delivery: QuestionDelivery,
     /// Where a deferred form stands among the open ones, as `(n, of)`.
     place: Option<(usize, usize)>,
@@ -377,6 +378,7 @@ impl QuestionForm {
             mouse_down: None,
             autopilot_note: None,
             call_id: None,
+            request_id: String::new(),
             delivery: QuestionDelivery::Blocking,
             place: None,
             touched: false,
@@ -391,18 +393,24 @@ impl QuestionForm {
     pub(crate) fn ask(&mut self, event: QuestionEvent) {
         self.open(event.questions, event.source);
         self.call_id = event.call_id;
+        self.request_id = event.request_id;
         self.delivery = event.delivery;
     }
 
     /// The same question asked again under a new delivery, as when the user
     /// deferred it: the draft stays.
-    pub(crate) fn redeliver(&mut self, delivery: QuestionDelivery) {
+    pub(crate) fn redeliver(&mut self, request_id: String, delivery: QuestionDelivery) {
+        self.request_id = request_id;
         self.delivery = delivery;
         self.place = None;
     }
 
     pub(crate) fn call_id(&self) -> Option<&str> {
         self.call_id.as_deref()
+    }
+
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request_id
     }
 
     /// The job a deferred form answers, `None` for one an agent waits on.
@@ -430,6 +438,7 @@ impl QuestionForm {
     pub fn open(&mut self, questions: Vec<AskedQuestion>, source: Option<QuestionSource>) {
         self.autopilot_note = None;
         self.call_id = None;
+        self.request_id.clear();
         self.delivery = QuestionDelivery::Blocking;
         self.place = None;
         self.touched = false;
@@ -1787,6 +1796,7 @@ fn caret_spans(
         base: styles.text,
         fill: None,
         overlays: &overlays,
+        note: None,
     }
     .paint(0, UNCLIPPED)
     .spans
@@ -3600,7 +3610,7 @@ mod tests {
         press(&mut form, KeyCode::Down);
         form.touch();
 
-        form.redeliver(deferred());
+        form.redeliver(String::new(), deferred());
 
         assert_eq!(form.cursor, 1);
         assert!(form.touched());

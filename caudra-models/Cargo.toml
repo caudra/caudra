@@ -10,7 +10,7 @@ rust-version.workspace = true
 
 [features]
 schema = ["dep:schemars"]
-cli = ["schema", "dep:caudra-automation", "dep:clap", "dep:color-eyre"]
+cli = ["schema", "dep:caudra-automation", "dep:clap", "dep:color-eyre", "dep:smol"]
 
 [[bin]]
 name = "caudra-models"
@@ -29,6 +29,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
 sha2 = { workspace = true }
+smol = { workspace = true, optional = true }
 thiserror = { workspace = true }
 url = { workspace = true }
 workspace-hack.workspace = true

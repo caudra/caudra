@@ -1,0 +1,27 @@
+=== before
+class Inventory:
+    def __init__(self):
+        self.items = {}
+
+<~    def clear(self):
+        self.items.clear()
+
+~>    def add(self, name, quantity=1):
+        current = self.items.get(name, 0)
+        if quantity <= 0:
+            raise ValueError("quantity must be positive")
+        self.items[name] = current + quantity
+=== after
+class Inventory:
+    def __init__(self):
+        self.items = {}
+
+    def add(self, name, quantity=1):
+        current = self.items.get(name, 0)
+        if quantity <= 0:
+            raise ValueError("quantity must be positive")
+        self.items[name] = current + quantity
+<~
+    def clear(self):
+        self.items.clear()
+~>

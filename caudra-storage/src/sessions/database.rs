@@ -19,6 +19,8 @@
 
 use std::array;
 use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, c_int};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -53,21 +55,35 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// Undoes schema 52, for the tests here and in the modules below that
+/// start from an older schema.
+#[cfg(test)]
+macro_rules! session_arrangement_downgrade {
+    () => {
+        "ALTER TABLE sessions DROP COLUMN archived_at; ALTER TABLE sessions DROP COLUMN pin_order;"
+    };
+}
+
+#[path = "fresh_database.rs"]
+mod fresh_database;
 #[path = "media_payloads.rs"]
 mod media_payloads;
+#[path = "runtime_pool.rs"]
+mod runtime_pool;
 #[path = "source_code_rename.rs"]
 mod source_code_rename;
 
+pub use runtime_pool::RuntimeDatabase;
 pub use source_code_rename::SOURCE_CODE_TOOL_RENAMES;
 
 use super::change_stores::{ChangeStores, registered_change_stores, release_everywhere};
-use super::lease::{SessionLease, held_sessions};
+use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
-    ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session, SessionError, SessionListing,
-    SessionLocation, SessionMeta, SessionRelocation, SessionRelocationResult, SessionSummary,
-    StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage,
-    StoredToolUsage, next_epoch,
+    ListingKey, Pin, ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session,
+    SessionArrangement, SessionError, SessionListing, SessionLocation, SessionMeta,
+    SessionRelocation, SessionRelocationResult, SessionSummary, StoredSubagent,
+    StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage, StoredToolUsage, next_epoch,
 };
 use crate::automation::{
     SESSION_AUTOMATION_BYTES, automation_running, automation_totals, relocate_automations,
@@ -78,6 +94,7 @@ use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::id::CaudraId;
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
+use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
 use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
@@ -98,7 +115,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 46;
+const SCHEMA_VERSION: i64 = 52;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -123,6 +140,9 @@ const SESSION_OPEN_READ: &str = "loading session transcript";
 const SESSION_OPEN_MARK: &str = "recording session open";
 const SESSION_OPEN_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const RUNTIME_CONNECTION_SETUP: &str = "connection setup";
+const USAGE_SAVEPOINT: &str = "SAVEPOINT usage_riders";
+const USAGE_SAVEPOINT_ROLLBACK: &str = "ROLLBACK TO usage_riders";
+const USAGE_SAVEPOINT_RELEASE: &str = "RELEASE usage_riders";
 const RUNTIME_OWNER_CHECKPOINT: &str = "job owner checkpoint";
 const INITIALIZATION_LOCKED: &str = "session database initialization is locked";
 const WAL_AUTO_CHECKPOINT_PAGES: i64 = 1000;
@@ -134,6 +154,8 @@ pub const WAL_RETENTION_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
+pub const MAX_TITLE_BYTES: usize = 1024;
+const TITLE_FIELD: &str = "session title";
 const MAX_OWNER_CHECKPOINTS: usize = 128;
 const MAX_OWNER_CHECKPOINT_MESSAGES: usize = 16_384;
 const MAX_OWNER_CHECKPOINT_SESSION_BYTES: usize = 64 * 1024 * 1024;
@@ -214,6 +236,8 @@ const INVALID_PERMISSION_REPAIR: &str =
 const NO_NAMED_HOLDERS: &str =
     "another Caudra process, a storage command, or a reader has it open; close it and start again";
 const NAMED_HOLDERS: &str = "close these open sessions and start again:";
+const STOP_SERVER: &str = "stop the Caudra server";
+const START_AGAIN: &str = "and start again";
 const UNKNOWN_SESSION_TITLE: &str = "<untitled>";
 const UNKNOWN_PROJECT: &str = "-";
 const HOME_TILDE: &str = "~";
@@ -481,6 +505,20 @@ CREATE TABLE session_purpose_usage (
     subscription_cost REAL,
     PRIMARY KEY(session_id, purpose)
 ) STRICT, WITHOUT ROWID;
+"#;
+
+/// Where the user placed each session among the others. Columns of their
+/// own because no save of a session writes them, so a process that holds a
+/// session open never undoes a pin or an archive another one made. Sessions
+/// pinned before the order existed keep their pins, newest first.
+const SESSION_ARRANGEMENT_COLUMNS: &str = r#"
+ALTER TABLE sessions ADD COLUMN pin_order INTEGER;
+ALTER TABLE sessions ADD COLUMN archived_at INTEGER;
+UPDATE sessions SET pin_order = (
+    SELECT count(*) FROM sessions AS newer
+    WHERE newer.pinned = 1 AND (newer.updated_at > sessions.updated_at
+        OR (newer.updated_at = sessions.updated_at AND newer.id > sessions.id))
+) WHERE pinned = 1;
 "#;
 
 const USAGE_NO_COST_ESTIMATE_COLUMNS: &str = r#"
@@ -995,6 +1033,36 @@ const MIGRATIONS: &[Migration] = &[
         to: 46,
         sql: crate::memory_nudges::TABLES,
     },
+    Migration {
+        from: 46,
+        to: 47,
+        sql: crate::script_runs::TABLES,
+    },
+    Migration {
+        from: 47,
+        to: 48,
+        sql: crate::script_runs::STORE_COLUMNS,
+    },
+    Migration {
+        from: 48,
+        to: 49,
+        sql: crate::workflow::DROP_RHAI_RUNS,
+    },
+    Migration {
+        from: 49,
+        to: 50,
+        sql: crate::automation::DROP_RHAI_AUTOMATIONS,
+    },
+    Migration {
+        from: 50,
+        to: 51,
+        sql: crate::script_runs::REPORTS_TABLE,
+    },
+    Migration {
+        from: 51,
+        to: 52,
+        sql: SESSION_ARRANGEMENT_COLUMNS,
+    },
 ];
 
 /// Which automation sent a message for its session, a stamp ordering every
@@ -1273,7 +1341,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1297,7 +1365,10 @@ fn full_schema() -> String {
         crate::engine_decisions::SCREENING_COLUMN,
         crate::tool_outputs::SAVED_OUTPUTS_SCHEMA,
         crate::shell_runs::HOST_COLUMN,
-        crate::memory_nudges::TABLES
+        crate::memory_nudges::TABLES,
+        crate::script_runs::TABLES,
+        crate::script_runs::STORE_COLUMNS,
+        crate::script_runs::REPORTS_TABLE
     )
 }
 
@@ -1446,6 +1517,14 @@ struct RewriteTargets {
 struct RowDigests {
     task_specs: HashMap<String, Option<RowDigest>>,
     auxiliary: Option<RowDigest>,
+}
+
+/// Where a stored session works, and whether that is a remote workspace,
+/// whose cwd is not a path on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCwd {
+    pub cwd: String,
+    pub remote: bool,
 }
 
 #[derive(Debug)]
@@ -2030,6 +2109,9 @@ impl SessionDatabase {
             }
         }
         let state_dir = &self.state_dir;
+        if let Err(error) = fresh_database::remove_abandoned_builds(state_dir.path()) {
+            warn!(%error, "abandoned database build removal deferred");
+        }
         if let Err(error) = crate::tool_outputs::retire_legacy_outputs(state_dir) {
             warn!(%error, "legacy tool output removal deferred");
         }
@@ -2690,10 +2772,46 @@ impl SessionDatabase {
         retry.run(SESSION_OPEN_MARK, || self.mark_opened(id))
     }
 
+    /// `caudra storage pin` and `unpin`: a pin keeps the place it has.
     pub fn set_pinned(&self, id: CaudraId, pinned: bool) -> Result<(), SessionError> {
+        self.set_pin(id, if pinned { Pin::Pinned } else { Pin::Unpinned })
+    }
+
+    /// Writes `pinned` and `pin_order` together, so the one is set exactly
+    /// while the other is.
+    pub fn set_pin(&self, id: CaudraId, pin: Pin) -> Result<(), SessionError> {
+        let id_bytes = id.as_bytes().as_slice();
+        let changed = match pin {
+            Pin::Unpinned => self.connection.execute(
+                "UPDATE sessions SET pinned = 0, pin_order = NULL WHERE id = ?1",
+                params![id_bytes],
+            )?,
+            Pin::Pinned => self.connection.execute(
+                "UPDATE sessions SET pinned = 1, pin_order = coalesce(pin_order, \
+                 (SELECT coalesce(max(pin_order) + 1, 0) FROM sessions)) WHERE id = ?1",
+                params![id_bytes],
+            )?,
+            Pin::At(order) => self.connection.execute(
+                "UPDATE sessions SET pinned = 1, pin_order = ?2 WHERE id = ?1",
+                params![id_bytes, order],
+            )?,
+        };
+        if changed == 0 {
+            return Err(StorageError::NotFound(id.to_string()).into());
+        }
+        Ok(())
+    }
+
+    /// Retitles the session `lease` holds as a save of the new title would,
+    /// without reading its transcript. Holding the lease is what keeps any
+    /// process from saving its own title back over this one.
+    pub fn rename(&self, lease: &SessionLease, title: &str) -> Result<(), SessionError> {
+        let id = lease.id();
+        lease.validate(&self.state_dir, id)?;
+        validate_len(TITLE_FIELD, title.len(), MAX_TITLE_BYTES)?;
         let changed = self.connection.execute(
-            "UPDATE sessions SET pinned = ?2 WHERE id = ?1",
-            params![id.as_bytes().as_slice(), i64::from(pinned)],
+            "UPDATE sessions SET title = ?2, write_version = write_version + 1 WHERE id = ?1",
+            params![id.as_bytes().as_slice(), title],
         )?;
         if changed == 0 {
             return Err(StorageError::NotFound(id.to_string()).into());
@@ -2701,48 +2819,50 @@ impl SessionDatabase {
         Ok(())
     }
 
+    /// Archiving an archived session keeps when it was first archived.
+    pub fn set_archived(&self, id: CaudraId, archived: bool) -> Result<(), SessionError> {
+        let changed = self.connection.execute(
+            "UPDATE sessions SET archived_at = \
+             CASE WHEN ?2 THEN coalesce(archived_at, unixepoch()) END WHERE id = ?1",
+            params![id.as_bytes().as_slice(), archived],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(id.to_string()).into());
+        }
+        Ok(())
+    }
+
+    /// Every session pinned or archived. Read whole, since few ever are; any
+    /// other session has the default arrangement.
+    pub fn arrangements(&self) -> Result<HashMap<CaudraId, SessionArrangement>, SessionError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, pin_order, archived_at FROM sessions \
+             WHERE pin_order IS NOT NULL OR archived_at IS NOT NULL",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut arrangements = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let archived_at = row
+                .get::<_, Option<i64>>(2)?
+                .map(|at| from_i64(at, "sessions.archived_at"))
+                .transpose()?;
+            arrangements.insert(
+                id_from_row(row, 0)?,
+                SessionArrangement {
+                    pin_order: row.get(1)?,
+                    archived_at,
+                },
+            );
+        }
+        Ok(arrangements)
+    }
+
     /// Folds one turn into its hourly bucket. Accumulating rather than
     /// inserting keeps the table bounded by time instead of by turn count.
     pub fn record_usage(&self, entry: &LedgerEntry) -> Result<(), SessionError> {
-        let (cost, priced, unpriced) = match entry.cost {
-            Some(cost) => (cost, 1, 0),
-            None => (0.0, 0, 1),
-        };
         // RAISE(FAIL) can retain statement changes; a failed contribution must be safe to retry.
         let transaction = self.connection.unchecked_transaction()?;
-        transaction.execute(
-            "INSERT INTO usage_ledger (bucket_start, provider, account, model, cwd, purpose, \
-                 ephemeral, subscription, input_tokens, output_tokens, cache_creation, \
-                 cache_read, cost, priced_turns, unpriced_turns) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
-             ON CONFLICT(bucket_start, provider, account, model, cwd, purpose, ephemeral, \
-                 subscription) \
-             DO UPDATE SET \
-                 input_tokens = input_tokens + excluded.input_tokens, \
-                 output_tokens = output_tokens + excluded.output_tokens, \
-                 cache_creation = cache_creation + excluded.cache_creation, \
-                 cache_read = cache_read + excluded.cache_read, \
-                 cost = cost + excluded.cost, \
-                 priced_turns = priced_turns + excluded.priced_turns, \
-                 unpriced_turns = unpriced_turns + excluded.unpriced_turns",
-            params![
-                entry.bucket_start,
-                entry.provider,
-                entry.account,
-                entry.model,
-                entry.cwd,
-                entry.purpose.storage_name(),
-                i64::from(entry.ephemeral),
-                i64::from(entry.subscription),
-                i64::from(entry.usage.input),
-                i64::from(entry.usage.output),
-                i64::from(entry.usage.cache_creation),
-                i64::from(entry.usage.cache_read),
-                cost,
-                priced,
-                unpriced,
-            ],
-        )?;
+        insert_usage(&transaction, entry)?;
         transaction.commit()?;
         Ok(())
     }
@@ -2846,7 +2966,7 @@ impl SessionDatabase {
         let mut statement = self.connection.prepare(&format!(
             "SELECT id, title, cwd, created_at, updated_at, last_opened_at, pinned, trimmed_at,\
                     logical_bytes + {SESSION_WORKFLOW_BYTES} + {SESSION_AUTOMATION_BYTES} \
-                    + {SESSION_OWNER_CHECKPOINT_BYTES} + {} + {}, \
+                    + {SESSION_SCRIPT_BYTES} + {SESSION_OWNER_CHECKPOINT_BYTES} + {} + {}, \
                     json_extract(metadata, '$.pending_revert') IS NOT NULL \
              FROM sessions WHERE ?1 IS NULL OR cwd = ?1 \
              ORDER BY max(updated_at, coalesce(last_opened_at, 0)) DESC, id DESC",
@@ -2878,6 +2998,21 @@ impl SessionDatabase {
         Ok(facts)
     }
 
+    /// What session `id` holds uncompressed, read without loading it: the
+    /// figure its next load weighs itself against.
+    pub fn logical_bytes(&self, id: CaudraId) -> Result<usize, SessionError> {
+        let bytes = self
+            .connection
+            .query_row(
+                "SELECT logical_bytes FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(id.to_string()))?;
+        from_i64_usize(bytes, "sessions.logical_bytes")
+    }
+
     /// Demotes a session to the transcript tier. The lease proves nobody has
     /// the session open, so the counters this rewrites cannot race a writer.
     pub fn trim(&mut self, lease: &SessionLease) -> Result<TrimReport, SessionError> {
@@ -2904,6 +3039,7 @@ impl SessionDatabase {
         )?;
         let workflow = trim_workflow_runs(&transaction, id)?;
         let automation = trim_automations(&transaction, id)?;
+        trim_script_runs(&transaction, id)?;
         let (saved_output_rows, saved_output_bytes) = delete_session_outputs(&transaction, id)?;
         let removed_rows = from_i64_usize(rows, "trimmed tool output rows")?;
         let removed_bytes = from_i64_usize(bytes, "trimmed tool output bytes")?;
@@ -3336,6 +3472,24 @@ impl SessionDatabase {
         U: Serialize,
         T: Serialize,
     {
+        self.save_with_usage(session, cursor, &[])
+            .map(|(cursor, _)| cursor)
+    }
+
+    /// [`SessionDatabase::save`], committing `usage` with the snapshot so one
+    /// commit carries both. The inner result says whether the entries were
+    /// written; the snapshot commits either way.
+    pub fn save_with_usage<M, U, T>(
+        &mut self,
+        session: &Session<M, U, T>,
+        cursor: Option<&SessionCursor>,
+        usage: &[LedgerEntry<'_>],
+    ) -> Result<(SessionCursor, Result<(), SessionError>), SessionError>
+    where
+        M: Serialize,
+        U: Serialize,
+        T: Serialize,
+    {
         if session
             .workspace_binding
             .as_deref()
@@ -3365,9 +3519,9 @@ impl SessionDatabase {
         if let Some(cursor) = cursor
             && let Some(targets) = RewriteTargets::since(session, cursor)
         {
-            return self.save_changes(session, cursor, &targets);
+            return self.save_changes(session, cursor, &targets, usage);
         }
-        self.save_full(session, cursor.map(SessionCursor::write_version))
+        self.save_full(session, cursor.map(SessionCursor::write_version), usage)
     }
 
     pub fn recreate<M, U, T>(
@@ -3499,6 +3653,31 @@ impl SessionDatabase {
         Ok(loaded)
     }
 
+    /// One rich tool output, read without the session around it. An output
+    /// this build cannot read is none, as a load leaves it out.
+    pub fn tool_output<T: DeserializeOwned>(
+        &self,
+        session: CaudraId,
+        tool_id: &str,
+    ) -> Result<Option<T>, SessionError> {
+        let Some(stored) = self
+            .connection
+            .query_row(
+                "SELECT payload FROM tool_outputs WHERE session_id = ?1 AND tool_id = ?2",
+                params![session.as_bytes().as_slice(), tool_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        Ok(decode_readable_payload(&stored, "payload")?
+            .inspect_err(|error| {
+                warn!(session_id = %session, tool_id, error, "skipping a stored tool output this build cannot read");
+            })
+            .ok())
+    }
+
     pub fn load_with_cursor_for_session<M, U, T>(
         &self,
         id: CaudraId,
@@ -3563,30 +3742,38 @@ impl SessionDatabase {
         local_session_locations_on(&self.connection, None)
     }
 
-    /// Up to `limit` local sessions, newest first, optionally only those in
-    /// `cwd`, starting after the `(updated_at, id)` key a previous page ended on.
+    /// Up to `limit` local sessions, optionally only those in `cwd`, the
+    /// archived ones alone or the others, starting after the key a previous
+    /// page ended on. The pinned ones come first by their place, then the
+    /// rest newest first, as the projects listing orders them.
     pub fn local_session_page(
         &self,
         cwd: Option<&str>,
-        after: Option<(u64, CaudraId)>,
+        archived: bool,
+        after: Option<&ListingKey>,
         limit: usize,
     ) -> Result<Vec<SessionListing>, SessionError> {
         let local = StoredWorkspaceBinding::local_from_cwd("");
         let after_updated = after
-            .map(|(updated_at, _)| to_i64(updated_at, "sessions.updated_at"))
+            .map(|key| to_i64(key.updated_at, "sessions.updated_at"))
             .transpose()?;
-        let after_id = after.map(|(_, id)| id.as_bytes().to_vec());
         let mut statement = self.connection.prepare(
-            "SELECT id, title, cwd, model, updated_at FROM sessions \
+            "SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
              WHERE workspace_source IN ('', ?1) AND (?2 IS NULL OR cwd = ?2) \
-             AND (?3 IS NULL OR updated_at < ?3 OR (updated_at = ?3 AND id < ?4)) \
-             ORDER BY updated_at DESC, id DESC LIMIT ?5",
+             AND (archived_at IS NOT NULL) = ?3 \
+             AND (?5 IS NULL OR (pin_order IS NULL) > (?4 IS NULL) \
+              OR ((pin_order IS NULL) = (?4 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?4, 0) \
+               OR (coalesce(pin_order, 0) = coalesce(?4, 0) \
+                AND (updated_at < ?5 OR (updated_at = ?5 AND id < ?6)))))) \
+             ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?7",
         )?;
         let mut rows = statement.query(params![
             local.trust_anchor().as_str(),
             cwd,
+            archived,
+            after.and_then(|key| key.pin_order),
             after_updated,
-            after_id,
+            after.map(|key| key.id.as_bytes().to_vec()),
             to_i64(limit, "session page limit")?,
         ])?;
         let mut listings = Vec::new();
@@ -3597,6 +3784,13 @@ impl SessionDatabase {
                 cwd: row.get(2)?,
                 model: row.get(3)?,
                 updated_at: from_i64(row.get(4)?, "sessions.updated_at")?,
+                arrangement: SessionArrangement {
+                    pin_order: row.get(5)?,
+                    archived_at: row
+                        .get::<_, Option<i64>>(6)?
+                        .map(|at| from_i64(at, "sessions.archived_at"))
+                        .transpose()?,
+                },
             });
         }
         Ok(listings)
@@ -3649,9 +3843,6 @@ impl SessionDatabase {
         request: &SessionRelocation,
         destination_tabs: &Option<WorkspaceTabs>,
     ) -> Result<SessionRelocationResult, SessionError> {
-        if self.state_dir.is_ephemeral() {
-            return Err(SessionError::RelocationUnavailable);
-        }
         validate_relocation_paths(request.source_cwd.as_deref(), &request.destination)?;
         if request.include_project_usage && request.source_cwd.is_none() {
             return Err(SessionError::ProjectUsageRequiresSource);
@@ -3809,6 +4000,23 @@ impl SessionDatabase {
             })?)
     }
 
+    /// The sessions among `ids` that were saved.
+    pub fn saved_among(
+        &self,
+        ids: impl IntoIterator<Item = CaudraId>,
+    ) -> Result<HashSet<CaudraId>, SessionError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)")?;
+        let mut saved = HashSet::new();
+        for id in ids {
+            if statement.query_row(params![id.as_bytes().as_slice()], |row| row.get(0))? {
+                saved.insert(id);
+            }
+        }
+        Ok(saved)
+    }
+
     pub fn latest_id(&self, cwd: &str) -> Result<Option<CaudraId>, SessionError> {
         self.connection
             .query_row(
@@ -3904,6 +4112,15 @@ impl SessionDatabase {
         Ok(summaries)
     }
 
+    /// SQLite's `data_version`: it changes whenever another connection
+    /// commits to the database, so a reader polls it to learn of a write
+    /// without reading what changed.
+    pub fn data_version(&self) -> Result<i64, SessionError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     pub fn write_version(&self, id: CaudraId) -> Result<Option<i64>, SessionError> {
         Ok(self
             .connection
@@ -3918,13 +4135,27 @@ impl SessionDatabase {
     /// Where a local session works. `None` for a session bound to a remote
     /// workspace, whose cwd is not a path on this machine, or for no session.
     pub fn local_session_cwd(&self, id: CaudraId) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .session_cwd(id)?
+            .filter(|stored| !stored.remote)
+            .map(|stored| stored.cwd))
+    }
+
+    /// Where a session works, and whether that is in a remote workspace.
+    /// `None` for no session.
+    pub fn session_cwd(&self, id: CaudraId) -> Result<Option<StoredCwd>, SessionError> {
         let local = StoredWorkspaceBinding::local_from_cwd("");
         Ok(self
             .connection
             .query_row(
-                "SELECT cwd FROM sessions WHERE id = ?1 AND workspace_source IN ('', ?2)",
+                "SELECT cwd, workspace_source NOT IN ('', ?2) FROM sessions WHERE id = ?1",
                 params![id.as_bytes().as_slice(), local.trust_anchor().as_str()],
-                |row| row.get(0),
+                |row| {
+                    Ok(StoredCwd {
+                        cwd: row.get(0)?,
+                        remote: row.get(1)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -4236,7 +4467,8 @@ impl SessionDatabase {
         &mut self,
         session: &Session<M, U, T>,
         expected_write_version: Option<i64>,
-    ) -> Result<SessionCursor, SessionError>
+        usage: &[LedgerEntry<'_>],
+    ) -> Result<(SessionCursor, Result<(), SessionError>), SessionError>
     where
         M: Serialize,
         U: Serialize,
@@ -4297,6 +4529,7 @@ impl SessionDatabase {
         if let Some(archive) = &archive {
             register_archive(&transaction, archive)?;
         }
+        let usage_written = insert_usage_riding(&transaction, usage)?;
         timing.committing();
         transaction.commit()?;
         drop(timing);
@@ -4309,14 +4542,15 @@ impl SessionDatabase {
         session
             .write_version
             .store(write_version, Ordering::Release);
-        Ok(SessionCursor::new(
+        let cursor = SessionCursor::new(
             session,
             write_version,
             serialized.logical_bytes,
             serialized.root_bytes(),
             serialized.task_spec_bytes(),
             RowDigests::new(session, &serialized.task_specs),
-        ))
+        );
+        Ok((cursor, usage_written))
     }
 
     /// Appends what is new since `cursor` and replaces only what `targets`
@@ -4326,7 +4560,8 @@ impl SessionDatabase {
         session: &Session<M, U, T>,
         cursor: &SessionCursor,
         targets: &RewriteTargets,
-    ) -> Result<SessionCursor, SessionError>
+        usage: &[LedgerEntry<'_>],
+    ) -> Result<(SessionCursor, Result<(), SessionError>), SessionError>
     where
         M: Serialize,
         U: Serialize,
@@ -4424,6 +4659,7 @@ impl SessionDatabase {
         if let Some(archive) = &archive {
             register_archive(&transaction, archive)?;
         }
+        let usage_written = insert_usage_riding(&transaction, usage)?;
         timing.committing();
         transaction.commit()?;
         drop(timing);
@@ -4437,14 +4673,15 @@ impl SessionDatabase {
         session
             .write_version
             .store(write_version, Ordering::Release);
-        Ok(SessionCursor::new(
+        let cursor = SessionCursor::new(
             session,
             write_version,
             logical_bytes,
             root.bytes(),
             task_specs.values().map(String::len).sum(),
             digests,
-        ))
+        );
+        Ok((cursor, usage_written))
     }
 
     /// The archive's row committed with the rewrite, so its pending file is
@@ -5644,7 +5881,7 @@ fn open_writable_connection(
     ensure_real_directory(state_dir.path(), false).map_err(StorageError::from)?;
     let path = state_dir.path().join(SESSIONS_DB_FILE);
     if create {
-        create_owner_only(&path)?;
+        fresh_database::create_database(&path)?;
     } else {
         validate_owner_only_existing(&path)?;
     }
@@ -5840,6 +6077,68 @@ fn archive_directory(
     Ok(Some(path))
 }
 
+fn insert_usage(connection: &Connection, entry: &LedgerEntry) -> Result<(), SessionError> {
+    let (cost, priced, unpriced) = match entry.cost {
+        Some(cost) => (cost, 1, 0),
+        None => (0.0, 0, 1),
+    };
+    connection.execute(
+        "INSERT INTO usage_ledger (bucket_start, provider, account, model, cwd, purpose, \
+             ephemeral, subscription, input_tokens, output_tokens, cache_creation, \
+             cache_read, cost, priced_turns, unpriced_turns) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+         ON CONFLICT(bucket_start, provider, account, model, cwd, purpose, ephemeral, \
+             subscription) \
+         DO UPDATE SET \
+             input_tokens = input_tokens + excluded.input_tokens, \
+             output_tokens = output_tokens + excluded.output_tokens, \
+             cache_creation = cache_creation + excluded.cache_creation, \
+             cache_read = cache_read + excluded.cache_read, \
+             cost = cost + excluded.cost, \
+             priced_turns = priced_turns + excluded.priced_turns, \
+             unpriced_turns = unpriced_turns + excluded.unpriced_turns",
+        params![
+            entry.bucket_start,
+            entry.provider,
+            entry.account,
+            entry.model,
+            entry.cwd,
+            entry.purpose.storage_name(),
+            i64::from(entry.ephemeral),
+            i64::from(entry.subscription),
+            i64::from(entry.usage.input),
+            i64::from(entry.usage.output),
+            i64::from(entry.usage.cache_creation),
+            i64::from(entry.usage.cache_read),
+            cost,
+            priced,
+            unpriced,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Writes `usage` under a savepoint inside a save's transaction. The outer
+/// error fails the save. The inner one rolled back only the entries, which
+/// stay queued for a write of their own.
+fn insert_usage_riding(
+    transaction: &Transaction<'_>,
+    usage: &[LedgerEntry<'_>],
+) -> Result<Result<(), SessionError>, SessionError> {
+    if usage.is_empty() {
+        return Ok(Ok(()));
+    }
+    transaction.execute_batch(USAGE_SAVEPOINT)?;
+    let written = usage
+        .iter()
+        .try_for_each(|entry| insert_usage(transaction, entry));
+    if written.is_err() {
+        transaction.execute_batch(USAGE_SAVEPOINT_ROLLBACK)?;
+    }
+    transaction.execute_batch(USAGE_SAVEPOINT_RELEASE)?;
+    Ok(written)
+}
+
 fn ensure_real_directory(path: &Path, create: bool) -> io::Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -6012,11 +6311,25 @@ fn home_relative(cwd: String, home: Option<&Path>) -> String {
 
 /// [`describe_migration_holders`] for whatever holds the instance lock on the
 /// persistent database of `state_dir`, for a command that refuses to rewrite
-/// a shared file while another Caudra runs.
+/// a shared file while another Caudra runs. A running `caudra serve` holds
+/// that lock without a session, so it is named first.
 pub fn describe_open_sessions(state_dir: &StateDir) -> String {
     let persistent = state_dir.for_class(StateClass::Persistent);
     let path = persistent.path().join(SESSIONS_DB_FILE);
-    describe_migration_holders(&persistent, &path)
+    let Some(server) = held_server(&persistent) else {
+        return describe_migration_holders(&persistent, &path);
+    };
+    let pid = server
+        .pid
+        .map_or_else(|| UNKNOWN_PID.to_owned(), |pid| pid.to_string());
+    if held_sessions(&persistent).is_empty() {
+        format!("{STOP_SERVER} (PID {pid}) {START_AGAIN}")
+    } else {
+        format!(
+            "{STOP_SERVER} (PID {pid}), then {}",
+            describe_migration_holders(&persistent, &path)
+        )
+    }
 }
 
 /// The title of every session in the persistent database of `state_dir`,
@@ -6373,12 +6686,21 @@ fn backfill_workspace_bindings(transaction: &Transaction<'_>) -> Result<(), Sess
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once a creator lets go of the database it created, where a
+    /// reader that opens it then lands.
+    static CREATOR_LET_GO: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
 fn initialize(
     connection: &mut Connection,
     state_dir: &StateDir,
     retry: Option<&RuntimeRetry<'_>>,
 ) -> Result<(), SessionError> {
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let setup = retry.map_or(ConnectionRetry::Ordinary, ConnectionRetry::Runtime);
+    let version: i64 =
+        setup.run(|| Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?))?;
     if version == SCHEMA_VERSION {
         return configure_current_schema(connection);
     }
@@ -6386,12 +6708,17 @@ fn initialize(
 
     // Caudra initializers serialize on the existing artifact lock, while the
     // SQLite exclusive mode below also excludes non-cooperating connections.
+    // A runtime opener reports the held lock as the busy database it stands
+    // for, so it waits out the initializer like any other SQLite writer.
     let _initialization_lock = if retry.is_some() {
-        lock_session_artifacts_within(state_dir, Duration::ZERO)?.ok_or_else(|| {
-            StorageError::Io(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                INITIALIZATION_LOCKED,
-            ))
+        setup.run(|| {
+            lock_session_artifacts_within(state_dir, Duration::ZERO)?.ok_or_else(|| {
+                SqliteError::SqliteFailure(
+                    SqliteErrorCode::new(ffi::SQLITE_BUSY),
+                    Some(INITIALIZATION_LOCKED.to_owned()),
+                )
+                .into()
+            })
         })?
     } else {
         lock_session_artifacts(state_dir)?
@@ -6443,20 +6770,31 @@ fn initialize(
         locked_version
     };
     if locked_version == 0 {
-        connection.pragma_update(None, "page_size", PAGE_SIZE)?;
-        connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-        // The validation read initialized the empty header, so persist the
-        // auto-vacuum pointer map before creating any tables.
-        connection.execute_batch("VACUUM")?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-        verify_empty_database(&transaction)?;
-        transaction.execute_batch(&full_schema())?;
-        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        transaction.commit()?;
+        create_schema(connection)?;
     }
     connection.pragma_update(None, "locking_mode", "NORMAL")?;
+    // The first access in normal mode lets the exclusive lock go. Entering WAL
+    // with it leaves nothing for which the creator must lock the file again,
+    // so a reader that opens the moment it is released cannot fail creation.
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    #[cfg(test)]
+    CREATOR_LET_GO.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook()));
     configure_current_schema(connection)
+}
+
+fn create_schema(connection: &mut Connection) -> Result<(), SessionError> {
+    connection.pragma_update(None, "page_size", PAGE_SIZE)?;
+    connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    // A read may already have initialized the empty header, so persist the
+    // auto-vacuum pointer map before creating any tables.
+    connection.execute_batch("VACUUM")?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    verify_empty_database(&transaction)?;
+    transaction.execute_batch(&full_schema())?;
+    transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 fn configure_current_schema(connection: &Connection) -> Result<(), SessionError> {
@@ -6483,7 +6821,7 @@ fn verify_auto_vacuum(connection: &Connection) -> Result<(), SessionError> {
 }
 
 fn validate_scalars<M, U, T>(session: &Session<M, U, T>) -> Result<(), SessionError> {
-    validate_len("session title", session.title.len(), 1024)?;
+    validate_len(TITLE_FIELD, session.title.len(), MAX_TITLE_BYTES)?;
     validate_len("session cwd", session.cwd.len(), MAX_PATH_BYTES)?;
     validate_identifier("session model", &session.model)?;
     for id in session
@@ -7503,7 +7841,10 @@ fn tool_bucket_from_row(row: &rusqlite::Row<'_>) -> Result<ToolBucket, SessionEr
 /// counters on conflict but cannot add two histograms, so the existing one is
 /// read and merged here, and the caller supplies the transaction that makes the
 /// pair atomic.
-fn merge_tool_bucket(connection: &Connection, entry: &ToolLedgerEntry) -> Result<(), SessionError> {
+pub(crate) fn merge_tool_bucket(
+    connection: &Connection,
+    entry: &ToolLedgerEntry,
+) -> Result<(), SessionError> {
     let outcome = entry.outcome.storage_name();
     let stored: Option<Vec<u8>> = connection
         .query_row(
@@ -7711,6 +8052,7 @@ mod tests {
     #[cfg(unix)]
     use std::process;
     use std::ptr::null_mut;
+    use std::rc::Rc;
     use std::sync::{Barrier, mpsc};
 
     use super::*;
@@ -7727,6 +8069,8 @@ mod tests {
     use crate::secrets::session_secrets_dir;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
     use crate::sessions::sweep::LEGACY_SNAPSHOT_DIRS;
+    #[cfg(unix)]
+    use crate::sessions::try_serve_lock;
     use crate::sessions::{
         PermissionMode, RecordCoverage, Session, StoredSubagentOutcome, TitleSource,
     };
@@ -7772,9 +8116,17 @@ mod tests {
     const EAGER_LOAD_CONFIG_KEY: &str = "storage.max_eager_load_mb";
     const CEILING_REFUSED_AT_OR_BELOW: &str = "a session at or below the ceiling must still load";
     const CEILING_ADMITTED_ABOVE: &str = "a session above the ceiling must be refused";
+    /// Repeats [`ARTIFACT_NAME`] into a message zstd stores in far less.
+    const COMPRESSIBLE_REPEATS: usize = 64 * 1024;
     const REMEDY_MISSING: &str = "the refusal must name a way out of it";
     const FOREIGN_APPLICATION_ID: i64 = 1;
     const INITIALIZER_COUNT: usize = 2;
+    const CREATOR_NEVER_LET_GO: &str = "the creator never let go of the database it created";
+    /// The checks a runtime `initialize` makes right after its first refusal:
+    /// it checks before the version read, the artifact lock and `BEGIN`, in
+    /// that order, and again once an attempt is refused.
+    const CHECK_AFTER_LOCK_REFUSAL: usize = 3;
+    const CHECK_AFTER_WRITER_REFUSAL: usize = 4;
     const PERMISSION_PREVIOUS_SCHEMA: i64 = 7;
     const SMALL_OUTPUT_ID: &str = "small";
     const TOMBSTONES_TABLE: &str = "session_tombstones";
@@ -7872,9 +8224,50 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    const SESSION_ARRANGEMENT_DOWNGRADE: &str = session_arrangement_downgrade!();
+    const SESSION_ARRANGEMENT_PREVIOUS_SCHEMA: i64 = 51;
+    const RENAMED: &str = "renamed";
+    const PINS_KEPT_NEWEST_FIRST: &str =
+        "schema 52 must keep every pin, ordering the existing ones newest first";
+    const RHAI_RUNS_PREVIOUS_SCHEMA: i64 = 48;
+    const RHAI_LANGUAGE_VERSION: u32 = 1;
+    const SCRIPT_LANGUAGE_VERSION: u32 = 2;
+    const MIGRATED_RUN: &str = "run-before-49";
+    const MIGRATED_LOG: &str = "logged before 49";
+    const WORKFLOW_CHILD_TABLES: [&str; 3] =
+        ["workflow_calls", "workflow_run_events", "workflow_receipts"];
+    const RHAI_AUTOMATIONS_PREVIOUS_SCHEMA: i64 = 49;
+    const SCRIPT_REPORTS_PREVIOUS_SCHEMA: i64 = 50;
+    const SCRIPT_REPORTS_DOWNGRADE: &str = concat!(
+        session_arrangement_downgrade!(),
+        "DROP TABLE script_reports;"
+    );
+    const RHAI_AUTOMATION: &str = "rhai-automation";
+    const AUTOMATION_TABLES: [&str; 4] = [
+        "automation_bindings",
+        "automation_sources",
+        "automation_firings",
+        "automation_actions",
+    ];
+    const RHAI_AUTOMATIONS_DROPPED: &str = "schema 50 must drop every Rhai-era automation row";
+    const SCRIPT_RUN_STORES_PREVIOUS_SCHEMA: i64 = 47;
+    const SCRIPT_RUN_STORE_COLUMNS: [&str; 2] = ["tool_use_id", "end_store"];
+    const RUNNING_SCRIPT_RUN: &str = "running-before-48";
+    const SCRIPT_RUN_START: &str = r#"{"seed":1}"#;
+    macro_rules! script_runs_downgrade {
+        () => {
+            concat!(
+                session_arrangement_downgrade!(),
+                "DROP TABLE script_calls; DROP TABLE script_runs;"
+            )
+        };
+    }
+    const SCRIPT_RUNS_DOWNGRADE: &str = script_runs_downgrade!();
+    const SCRIPT_RUNS_PREVIOUS_SCHEMA: i64 = 46;
+    const SCRIPT_TABLES: [&str; 2] = ["script_runs", "script_calls"];
     macro_rules! memory_nudges_downgrade {
         () => {
-            "DROP TABLE memory_nudges;"
+            concat!(script_runs_downgrade!(), "DROP TABLE memory_nudges;")
         };
     }
     const MEMORY_NUDGES_DOWNGRADE: &str = memory_nudges_downgrade!();
@@ -8985,15 +9378,42 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(!artifact.exists());
     }
 
-    #[test]
-    fn runtime_initialization_refuses_held_artifact_lock_without_retry() {
-        let (_temp, state_dir) = state_dir();
-        let _lock = lock_session_artifacts(&state_dir).unwrap();
-        let retry = RuntimeRetry::new(None, &|| false);
-        assert!(
-            matches!(SessionDatabase::open_runtime(&state_dir, &retry), Err(SessionError::Storage(StorageError::Io(error))) if error.kind() == io::ErrorKind::WouldBlock && error.to_string() == INITIALIZATION_LOCKED)
-        );
-        assert_eq!(retry.retries.get(), 0);
+    /// Another opener initializing the database holds the artifact lock until
+    /// the schema is current; a runtime opener waits for it to let go.
+    #[test_case(true; "initializer_lets_go")]
+    #[test_case(false; "cancelled_while_initializer_holds_on")]
+    fn runtime_initialization_waits_for_concurrent_initializer(initializer_lets_go: bool) {
+        let (_temp, state) = state_dir();
+        let mut connection = Connection::open(state.path().join(SESSIONS_DB_FILE)).unwrap();
+        connection.busy_timeout(Duration::ZERO).unwrap();
+        let initializer = RefCell::new(Some(lock_session_artifacts(&state).unwrap()));
+        let checks = Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            let refused = checks.get() == CHECK_AFTER_LOCK_REFUSAL;
+            if refused && initializer_lets_go {
+                initializer.borrow_mut().take().unwrap();
+            }
+            refused && !initializer_lets_go
+        };
+        let retry = RuntimeRetry::new(None, &cancelled);
+
+        let initialized = initialize(&mut connection, &state, Some(&retry));
+
+        assert_eq!(retry.retries.get(), 1);
+        if initializer_lets_go {
+            initialized.unwrap();
+            verify_current_schema(&connection).unwrap();
+        } else {
+            assert!(matches!(
+                initialized,
+                Err(SessionError::RuntimeCancelled { .. })
+            ));
+            let version: i64 = connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 0);
+        }
     }
 
     #[test]
@@ -9009,7 +9429,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let checks = Cell::new(0);
         let cancelled = || {
             checks.set(checks.get() + 1);
-            if checks.get() == 2 {
+            if checks.get() == CHECK_AFTER_WRITER_REFUSAL {
                 writer.borrow_mut().take().unwrap().rollback().unwrap();
             }
             false
@@ -9019,6 +9439,39 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(writer.borrow().is_none());
         assert_eq!(retry.retries.get(), 1);
         verify_current_schema(&connection).unwrap();
+    }
+
+    /// A reader that opens the database the moment its creator lets go of it,
+    /// and stays, leaves the creator nothing to wait for or fail on.
+    #[test_case(Duration::ZERO ; "runtime_creator")]
+    #[test_case(BUSY_TIMEOUT ; "ordinary_creator")]
+    fn a_reader_arriving_as_the_creator_lets_go_cannot_fail_creation(busy: Duration) {
+        let (_temp, state) = state_dir();
+        let path = state.path().join(SESSIONS_DB_FILE);
+        let mut creator = Connection::open(&path).unwrap();
+        creator.busy_timeout(busy).unwrap();
+        let reader = Rc::new(RefCell::new(None));
+        CREATOR_LET_GO.set(Some(Box::new({
+            let reader = Rc::clone(&reader);
+            move || {
+                let opened = Connection::open(&path).unwrap();
+                opened.execute_batch("BEGIN").unwrap();
+                opened
+                    .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap();
+                *reader.borrow_mut() = Some(opened);
+            }
+        })));
+        let retry = RuntimeRetry::new(None, &|| false);
+
+        let created = initialize(&mut creator, &state, busy.is_zero().then_some(&retry));
+
+        assert!(reader.borrow().is_some(), "{CREATOR_NEVER_LET_GO}");
+        created.unwrap();
+        verify_current_schema(&creator).unwrap();
+        CREATOR_LET_GO.take();
     }
 
     #[test]
@@ -10720,8 +11173,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, source_kind, \
              source_digest, language_version, abi_version, source, args, launch_mode, status, \
              agent_budget, usage, roster, result, error, created_at, updated_at) \
-             VALUES (?1, ?2, ?1, ?1, 'project', ?1, 1, 1, ?4, '{}', 'build', ?3, 1, '{}', '[]', '{}', ?5, 0, 0)",
-            params![RELOCATION_RUN, session_id.as_bytes().as_slice(), status.as_str(), RELOCATION_PLAN, RELOCATION_FAILURE],
+             VALUES (?1, ?2, ?1, ?1, 'project', ?1, ?6, 1, ?4, '{}', 'build', ?3, 1, '{}', '[]', '{}', ?5, 0, 0)",
+            params![RELOCATION_RUN, session_id.as_bytes().as_slice(), status.as_str(), RELOCATION_PLAN, RELOCATION_FAILURE, SCRIPT_LANGUAGE_VERSION],
         ).unwrap();
         database.connection.execute(
             "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, result, started_at) \
@@ -11965,6 +12418,36 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn session_cwd_tells_a_remote_session_from_a_local_one() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let local = TestSession::new(MODEL, CWD);
+        let remote = TestSession::new_with_workspace(
+            MODEL,
+            REMOTE_CWD,
+            remote_binding("origin-a", "principal-a", "project", "root"),
+        );
+        database.save(&local, None).unwrap();
+        database.save(&remote, None).unwrap();
+
+        assert_eq!(
+            database.session_cwd(local.id).unwrap(),
+            Some(StoredCwd {
+                cwd: CWD.to_owned(),
+                remote: false
+            })
+        );
+        assert_eq!(
+            database.session_cwd(remote.id).unwrap(),
+            Some(StoredCwd {
+                cwd: REMOTE_CWD.to_owned(),
+                remote: true
+            })
+        );
+        assert_eq!(database.session_cwd(CaudraId::generate()).unwrap(), None);
+    }
+
+    #[test]
     fn local_session_pages_run_newest_first_and_skip_remote_sessions() {
         const OTHER_CWD: &str = "/elsewhere";
         const PAGE: usize = 2;
@@ -11994,9 +12477,13 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .collect();
         expected.sort_unstable_by(|left, right| right.cmp(left));
 
-        let first = database.local_session_page(Some(CWD), None, PAGE).unwrap();
-        let last = first.last().map(|row| (row.updated_at, row.id));
-        let second = database.local_session_page(Some(CWD), last, PAGE).unwrap();
+        let first = database
+            .local_session_page(Some(CWD), false, None, PAGE)
+            .unwrap();
+        let last = first.last().map(SessionListing::key);
+        let second = database
+            .local_session_page(Some(CWD), false, last.as_ref(), PAGE)
+            .unwrap();
         let paged: Vec<_> = first
             .iter()
             .chain(&second)
@@ -12007,11 +12494,72 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(first.iter().chain(&second).all(|row| row.model == MODEL));
         assert_eq!(
             database
-                .local_session_page(None, None, saved.len() + 1)
+                .local_session_page(None, false, None, saved.len() + 1)
                 .unwrap()
                 .len(),
             saved.len()
         );
+    }
+
+    /// Paging one row at a time visits the pinned sessions first in their
+    /// place, ties newest first, then the rest newest first; archived ones
+    /// only page on their own.
+    #[test]
+    fn local_session_pages_list_pins_first_and_archived_apart() {
+        const PINS_FIRST: &str = "pinned sessions lead in their place";
+        const ARCHIVED_APART: &str = "archived sessions page on their own";
+        const KEY_ORDER_AGREES: &str = "the query pages in the order ListingKey sorts in";
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let placed: [(u64, Option<i64>, bool); 7] = [
+            (9, None, false),
+            (1, Some(1), false),
+            (2, Some(0), false),
+            (5, None, false),
+            (3, Some(1), false),
+            (7, None, true),
+            (8, Some(0), true),
+        ];
+        for (updated_at, pin_order, archived) in placed {
+            let mut session = TestSession::new(MODEL, CWD);
+            session.updated_at = updated_at;
+            database.save(&session, None).unwrap();
+            if let Some(order) = pin_order {
+                database.set_pin(session.id, Pin::At(order)).unwrap();
+            }
+            database.set_archived(session.id, archived).unwrap();
+        }
+        let walk = |archived: bool| {
+            let mut visited = Vec::new();
+            let mut after = None;
+            loop {
+                let page = database
+                    .local_session_page(None, archived, after.as_ref(), 1)
+                    .unwrap();
+                let Some(row) = page.first() else {
+                    assert!(visited.is_sorted(), "{KEY_ORDER_AGREES}");
+                    break visited
+                        .iter()
+                        .map(|key: &ListingKey| (key.updated_at, key.pin_order))
+                        .collect::<Vec<_>>();
+                };
+                after = Some(row.key());
+                visited.push(row.key());
+            }
+        };
+
+        assert_eq!(
+            walk(false),
+            [
+                (2, Some(0)),
+                (3, Some(1)),
+                (1, Some(1)),
+                (9, None),
+                (5, None)
+            ],
+            "{PINS_FIRST}"
+        );
+        assert_eq!(walk(true), [(8, Some(0)), (7, None)], "{ARCHIVED_APART}");
     }
 
     #[test]
@@ -12902,6 +13450,48 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             validate_json_depth(&nested),
             Err(SessionError::LimitExceeded { .. })
         ));
+    }
+
+    /// A session's stored size reads, without loading it, as the
+    /// uncompressed figure its load weighs itself against, not the
+    /// compressed bytes its rows hold.
+    #[test]
+    fn logical_bytes_reads_what_a_load_weighs_not_the_compressed_rows() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let message = ARTIFACT_NAME.repeat(COMPRESSIBLE_REPEATS);
+        session.push_message(TestMessage(message.clone()));
+        database.save(&session, None).unwrap();
+        let compressed: i64 = database
+            .connection
+            .query_row(
+                "SELECT sum(length(payload)) FROM main_history_items WHERE session_id = ?1",
+                params![session.id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let weighed = root_on(&database.connection, session.id)
+            .unwrap()
+            .logical_bytes;
+
+        let read = database.logical_bytes(session.id).unwrap();
+
+        assert_eq!(read, weighed);
+        assert!(read > message.len() && usize::try_from(compressed).unwrap() < message.len());
+    }
+
+    #[test]
+    fn logical_bytes_of_a_session_never_stored_is_not_found() {
+        let (_temp, state_dir) = state_dir();
+        let database = SessionDatabase::open(&state_dir).unwrap();
+        let missing = CaudraId::generate();
+
+        let read = database.logical_bytes(missing);
+
+        let not_found = matches!(&read, Err(SessionError::Storage(StorageError::NotFound(id)))
+            if *id == missing.to_string());
+        assert!(not_found, "{read:?}");
     }
 
     /// A session only grows through saves, which carry no budget of their own,
@@ -14700,7 +15290,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
-    fn bundled_scope_migrates_from_schema_thirty_six_keeping_bindings() {
+    fn bundled_scope_rebuild_keeps_bindings_and_migrates_to_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
@@ -14728,18 +15318,22 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let bindings = database.load_automation_bindings(session.id).unwrap();
         database
             .connection
-            .pragma_update(None, "user_version", BUNDLED_SCOPE_PREVIOUS_SCHEMA)
+            .execute_batch(crate::automation::BUNDLED_SCOPE_MIGRATION)
+            .unwrap();
+        assert_eq!(
+            database.load_automation_bindings(session.id).unwrap(),
+            bindings,
+            "{MIGRATION_KEEPS_BINDINGS}"
+        );
+        database
+            .connection
+            .pragma_update(None, "user_version", BUNDLED_SCOPE_PREVIOUS_SCHEMA + 1)
             .unwrap();
         drop(database);
 
         let migrated = SessionDatabase::open_state(&state).unwrap();
 
         assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
-        assert_eq!(
-            migrated.load_automation_bindings(session.id).unwrap(),
-            bindings,
-            "{MIGRATION_KEEPS_BINDINGS}"
-        );
         migrated
             .upsert_automation_binding(&AutomationArming {
                 session_id: session.id,
@@ -14761,7 +15355,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test_case((); "version_44")]
-    fn session_scope_migration_preserves_bindings_actions_and_backup(_: ()) {
+    fn session_scope_rebuild_preserves_bindings_and_actions(_: ()) {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
@@ -14828,23 +15422,19 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let firing = database.load_automation_firing(RELOCATION_FIRING).unwrap();
         database
             .connection
-            .pragma_update(None, "user_version", SESSION_SCOPE_PREVIOUS_SCHEMA)
+            .execute_batch(crate::automation::SESSION_SCOPE_MIGRATION)
             .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
         assert_eq!(
-            migrated.load_automation_bindings(session.id).unwrap(),
+            database.load_automation_bindings(session.id).unwrap(),
             bindings
         );
         assert_eq!(
-            migrated.load_automation_firing(RELOCATION_FIRING).unwrap(),
+            database.load_automation_firing(RELOCATION_FIRING).unwrap(),
             firing
         );
-        migrated.upsert_automation_binding(&arming).unwrap();
+        database.upsert_automation_binding(&arming).unwrap();
         assert_eq!(
-            migrated
+            database
                 .load_automation_binding(session.id, SESSION_AUTOMATION)
                 .unwrap()
                 .unwrap()
@@ -14852,12 +15442,21 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             AutomationScope::Session
         );
         assert_eq!(
-            migrated
+            database
                 .connection
                 .execute(change_kind, params![DONE_ACTION, RELOCATION_FIRING])
                 .unwrap(),
             1
         );
+        let rebuilt_schema = SESSION_SCOPE_PREVIOUS_SCHEMA + 1;
+        database
+            .connection
+            .pragma_update(None, "user_version", rebuilt_schema)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
         let (_fresh_temp, fresh_state) = state_dir();
         let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
         assert_eq!(
@@ -14865,21 +15464,19 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
-        let backup_path = state.path().join(BACKUPS_DIR).join(format!(
-            "{SESSIONS_DB_FILE}.v{SESSION_SCOPE_PREVIOUS_SCHEMA}.bak"
-        ));
-        assert!(backup_path.is_file());
-        let backup = Connection::open(backup_path).unwrap();
+        let backup = Connection::open(
+            state
+                .path()
+                .join(BACKUPS_DIR)
+                .join(format!("{SESSIONS_DB_FILE}.v{rebuilt_schema}.bak")),
+        )
+        .unwrap();
         assert_eq!(
             backup
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            SESSION_SCOPE_PREVIOUS_SCHEMA
-        );
-        assert!(
-            backup
-                .execute(change_kind, params![DONE_ACTION, RELOCATION_FIRING])
-                .is_err()
+            rebuilt_schema,
+            "{BACKUP_KEEPS_ORIGIN}"
         );
     }
 
@@ -14910,6 +15507,469 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
+    }
+
+    #[test]
+    fn script_run_stores_migration_adds_the_columns_and_keeps_running_runs() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .execute_batch(crate::script_runs::DROP_STORE_COLUMNS)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO script_runs (run_id, session_id, surface, start, status, \
+                     created_at, updated_at) VALUES (?1, ?2, 'code', ?3, 'running', 0, 0)",
+                params![
+                    RUNNING_SCRIPT_RUN,
+                    session.id.as_bytes().as_slice(),
+                    SCRIPT_RUN_START
+                ],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_RUN_STORES_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept = migrated
+            .load_script_run(RUNNING_SCRIPT_RUN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (kept.start.as_str(), kept.tool_use_id),
+            (SCRIPT_RUN_START, None)
+        );
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{SCRIPT_RUN_STORES_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            backup
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCRIPT_RUN_STORES_PREVIOUS_SCHEMA,
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        for column in SCRIPT_RUN_STORE_COLUMNS {
+            let present: bool = backup
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('script_runs') WHERE name = ?1)",
+                    params![column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!present, "{BACKUP_KEEPS_ORIGIN}");
+        }
+    }
+
+    fn rows_for_run(connection: &Connection, table: &str) -> u32 {
+        connection
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE run_id = ?1"),
+                params![MIGRATED_RUN],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Run row, then one count per `WORKFLOW_CHILD_TABLES` entry.
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Paused => (false, [0, 0, 0]); "unfinished_rhai_run_goes_whole")]
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Failed => (false, [0, 0, 0]); "failed_rhai_run_goes_whole")]
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Completed => (true, [0, 1, 1]); "completed_rhai_run_keeps_all_but_its_journal")]
+    #[test_case(SCRIPT_LANGUAGE_VERSION, WorkflowRunStatus::Paused => (true, [1, 1, 1]); "script_run_is_untouched")]
+    fn rhai_runs_migration_drops_the_rhai_journal(
+        language_version: u32,
+        status: WorkflowRunStatus,
+    ) -> (bool, [u32; 3]) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let session_id = session.id.as_bytes();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, \
+                 source_kind, source_digest, language_version, abi_version, source, args, \
+                 launch_mode, status, agent_budget, usage, roster, created_at, updated_at) \
+                 VALUES (?1, ?2, ?1, ?1, 'user', ?1, ?3, 1, '', '{}', 'build', ?4, 1, '{}', '[]', 0, 0)",
+                params![
+                    MIGRATED_RUN,
+                    session_id.as_slice(),
+                    language_version,
+                    status.as_str()
+                ],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, \
+                 result, started_at) VALUES (?1, 1, 'agent', ?1, '{}', 'completed', '{}', 0)",
+                params![MIGRATED_RUN],
+            )
+            .unwrap();
+        database
+            .append_workflow_event(MIGRATED_RUN, WorkflowEventKind::Log, MIGRATED_LOG)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_receipts (session_id, run_id, revision) VALUES (?1, ?2, 0)",
+                params![session_id.as_slice(), MIGRATED_RUN],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", RHAI_RUNS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{RHAI_RUNS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&backup, table)),
+            [1, 1, 1],
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        (
+            migrated.load_workflow_run(MIGRATED_RUN).unwrap().is_some(),
+            WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&migrated.connection, table)),
+        )
+    }
+
+    fn automation_rows(connection: &Connection) -> [u32; 4] {
+        AUTOMATION_TABLES.map(|table| {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn rhai_automations_migration_drops_every_automation_row() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        for insert in [
+            "INSERT INTO automation_bindings (session_id, automation, scope, origin, armed, \
+             created_ms, updated_ms, args, state, limiter, schedule, work_cursor) \
+             VALUES (?1, ?2, 'user', 'manual', 1, 0, 0, '{}', '{}', '{}', '{}', '{}')",
+            "INSERT INTO automation_sources (session_id, digest, created_ms, source) \
+             VALUES (?1, ?2, 0, 'let meta = #{};')",
+            "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
+             trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
+             VALUES (?2, ?1, ?2, ?2, 'idle', 0, 0, 'queued', 0, 0, '{}')",
+        ] {
+            database
+                .connection
+                .execute(
+                    insert,
+                    params![session.id.as_bytes().as_slice(), RHAI_AUTOMATION],
+                )
+                .unwrap();
+        }
+        database
+            .connection
+            .execute(
+                "INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
+                 status, started_ms, request) VALUES (?1, 0, 'message', '', 0, 'queued', 0, '{}')",
+                params![RHAI_AUTOMATION],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", RHAI_AUTOMATIONS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        assert_eq!(
+            automation_rows(&migrated.connection),
+            [0; 4],
+            "{RHAI_AUTOMATIONS_DROPPED}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{RHAI_AUTOMATIONS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(automation_rows(&backup), [1; 4], "{BACKUP_KEEPS_ORIGIN}");
+    }
+
+    #[test]
+    fn script_reports_migration_adds_the_table() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SCRIPT_REPORTS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_REPORTS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(schema_objects(&migrated), schema_objects(&fresh));
+    }
+
+    #[test]
+    fn script_runs_migration_adds_the_tables_and_keeps_a_readable_backup() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SCRIPT_RUNS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_RUNS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{SCRIPT_RUNS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            backup
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCRIPT_RUNS_PREVIOUS_SCHEMA,
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        for table in SCRIPT_TABLES {
+            let present: bool = backup
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!present, "{BACKUP_KEEPS_ORIGIN}");
+        }
+    }
+
+    #[test]
+    fn session_arrangement_migration_keeps_pins_and_backs_up_the_old_schema() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let [older, newer, unpinned] = [1, 2, 3].map(|updated_at| {
+            let mut session = TestSession::new(MODEL, CWD);
+            session.updated_at = updated_at;
+            database.save(&session, None).unwrap();
+            session.id
+        });
+        database
+            .connection
+            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
+            .unwrap();
+        for id in [older, newer] {
+            database
+                .connection
+                .execute(
+                    "UPDATE sessions SET pinned = 1 WHERE id = ?1",
+                    params![id.as_bytes().as_slice()],
+                )
+                .unwrap();
+        }
+        database
+            .connection
+            .pragma_update(None, "user_version", SESSION_ARRANGEMENT_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let arrangements = migrated.arrangements().unwrap();
+        assert_eq!(
+            [newer, older, unpinned].map(|id| arrangements.get(&id).cloned()),
+            [
+                Some(SessionArrangement {
+                    pin_order: Some(0),
+                    archived_at: None
+                }),
+                Some(SessionArrangement {
+                    pin_order: Some(1),
+                    archived_at: None
+                }),
+                None,
+            ],
+            "{PINS_KEPT_NEWEST_FIRST}"
+        );
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{SESSION_ARRANGEMENT_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert!(
+            backup.prepare("SELECT pin_order FROM sessions").is_err(),
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+    }
+
+    #[test_case(&[Pin::Pinned], Some(0) ; "first_pin_takes_the_first_place")]
+    #[test_case(&[Pin::At(5), Pin::Pinned], Some(5) ; "pinning_again_keeps_the_place")]
+    #[test_case(&[Pin::Pinned, Pin::At(-2)], Some(-2) ; "an_explicit_place_moves_it")]
+    #[test_case(&[Pin::At(3), Pin::Unpinned], None ; "unpinning_drops_the_place")]
+    fn set_pin_keeps_pinned_and_its_place_together(pins: &[Pin], expected: Option<i64>) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+
+        for pin in pins {
+            database.set_pin(session.id, *pin).unwrap();
+        }
+
+        let pinned = database
+            .session_facts(None)
+            .unwrap()
+            .into_iter()
+            .any(|facts| facts.pinned);
+        let place = database
+            .arrangements()
+            .unwrap()
+            .get(&session.id)
+            .and_then(|arrangement| arrangement.pin_order);
+        assert_eq!((pinned, place), (expected.is_some(), expected));
+    }
+
+    #[test]
+    fn a_new_pin_goes_after_every_other() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let [first, second] = [(); 2].map(|()| {
+            let session = TestSession::new(MODEL, CWD);
+            database.save(&session, None).unwrap();
+            session.id
+        });
+
+        database.set_pin(first, Pin::At(7)).unwrap();
+        database.set_pin(second, Pin::Pinned).unwrap();
+
+        assert_eq!(database.arrangements().unwrap()[&second].pin_order, Some(8));
+    }
+
+    #[test]
+    fn archiving_twice_keeps_the_first_time_and_saves_leave_it() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database.set_archived(session.id, true).unwrap();
+        database
+            .connection
+            .execute("UPDATE sessions SET archived_at = 1", [])
+            .unwrap();
+
+        database.set_archived(session.id, true).unwrap();
+        session.set_title(RENAMED.into());
+        database.save(&session, None).unwrap();
+
+        assert_eq!(
+            database.arrangements().unwrap()[&session.id].archived_at,
+            Some(1)
+        );
+        database.set_archived(session.id, false).unwrap();
+        assert!(database.arrangements().unwrap().is_empty());
+        assert!(matches!(
+            database.set_archived(CaudraId::generate(), true),
+            Err(SessionError::Storage(StorageError::NotFound(_)))
+        ));
+    }
+
+    #[test]
+    fn rename_writes_the_title_a_load_reads() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let lease = SessionLease::acquire(&state, session.id).unwrap();
+
+        database.rename(&lease, RENAMED).unwrap();
+
+        let loaded: TestSession = database.load(session.id).unwrap();
+        assert_eq!(loaded.title, RENAMED);
+        assert!(matches!(
+            database.rename(&lease, &"t".repeat(MAX_TITLE_BYTES + 1)),
+            Err(SessionError::LimitExceeded { .. })
+        ));
     }
 
     #[test_case(false; "missing_root")]
@@ -15692,11 +16752,13 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(SESSION_ARRANGEMENT_COLUMNS, "")
                     .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
                     .replace(crate::tool_outputs::SAVED_OUTPUTS_SCHEMA, "")
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
                     .replace(crate::background::TRANSCRIPTS, "")
                     .replace(crate::shell_runs::HOST_COLUMN, "")
+                    .replace(crate::script_runs::STORE_COLUMNS, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
@@ -15812,11 +16874,13 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(SESSION_ARRANGEMENT_COLUMNS, "")
                     .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
                     .replace(crate::tool_outputs::SAVED_OUTPUTS_SCHEMA, "")
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
                     .replace(crate::background::TRANSCRIPTS, "")
                     .replace(crate::shell_runs::HOST_COLUMN, "")
+                    .replace(crate::script_runs::STORE_COLUMNS, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
@@ -16286,6 +17350,18 @@ CREATE TABLE subagents (
 
         assert_eq!(table, expected);
         assert!(table.lines().all(|line| line == line.trim_end()), "{table}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_sessions_name_a_running_server_by_pid() {
+        let (_temp, state_dir) = state_dir();
+        let _server = try_serve_lock(&state_dir).unwrap().unwrap();
+
+        assert_eq!(
+            describe_open_sessions(&state_dir),
+            format!("{STOP_SERVER} (PID {}) {START_AGAIN}", process::id())
+        );
     }
 
     #[cfg(unix)]

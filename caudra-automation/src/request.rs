@@ -328,7 +328,7 @@ mod tests {
     const NAME: &str = "goal-chain";
     const FIRE_ID: &str = "fire-1";
     const DIGEST: &str = "abc123";
-    const PATH: &str = "/project/.caudra/automations/goal-chain.rhai";
+    const PATH: &str = "/project/.caudra/automations/goal-chain.ts";
     const GOAL: &str = "the tests pass";
     const TOOL: &str = "shell";
     const STORAGE_DETAIL: &str = "database is locked";
@@ -336,7 +336,7 @@ mod tests {
     const LIMITED_UNTIL: i64 = AT + 60_000;
     const RUNS_SUMMARY: &str = "GET https://api.example.com/v1/runs";
     const UNKNOWN_PREFIX: &str = "unknown automation \"goal-chain\"; ";
-    const TRUST_PREFIX: &str = "automation \"goal-chain\" at /project/.caudra/automations/goal-chain.rhai is not trusted (digest abc123); ";
+    const TRUST_PREFIX: &str = "automation \"goal-chain\" at /project/.caudra/automations/goal-chain.ts is not trusted (digest abc123); ";
     const NOT_REPLAYABLE_PREFIX: &str = "automation firing \"fire-1\" cannot be replayed: ";
     const CONFLICT_MESSAGE: &str = "automation \"goal-chain\" state is at revision 4; a firing or another edit changed it since it was loaded; reload it and edit again";
     const FIRING_NOT_WAITING: &str = "automation firing \"fire-1\" is no longer waiting: it already ran, was delivered or was dropped";
@@ -444,7 +444,7 @@ mod tests {
                     error: None,
                     repeats: 1,
                     attempts: 0,
-                    operations: 12,
+                    polls: 12,
                     state_outcome: None,
                     queued_at: AT,
                     deferred_until: None,
@@ -479,7 +479,7 @@ mod tests {
                 }],
                 error_source: None,
             },
-            answers: vec![Answer::Cut],
+            answers: vec![Answer::Stubbed],
             limited: Some(LimitRefusal {
                 reason: LimitReason::Cooldown,
                 until: LIMITED_UNTIL,
@@ -509,7 +509,7 @@ mod tests {
                             "error": null,
                             "repeats": 1,
                             "attempts": 0,
-                            "operations": 12,
+                            "polls": 12,
                             "state_outcome": null,
                             "queued_at": AT,
                             "deferred_until": null,
@@ -544,7 +544,7 @@ mod tests {
                         }],
                         "error_source": null
                     },
-                    "answers": ["cut"],
+                    "answers": ["stubbed"],
                     "limited": {"reason": "cooldown", "until": LIMITED_UNTIL},
                     "state_revision": 4
                 }

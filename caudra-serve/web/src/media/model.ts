@@ -1,0 +1,262 @@
+import type { ContentBlock } from "@agentclientprotocol/sdk"
+import { z } from "zod"
+
+import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
+import type { ChatItem } from "@/chat/types"
+import { documentSchema, mediaHashSchema, storedMediaSchema, type StoredMedia } from "./schema"
+import { nodePrefix, type NodeId } from "@/lib/node"
+
+export type StoredSource = StoredMedia & { type: "media" }
+export type FileSource = {
+  type: "file"
+  path: string
+  worktreeId?: string
+  includeIgnored?: boolean
+}
+export type MediaSource = StoredSource | FileSource
+export type ImageSource =
+  StoredSource | { type: "base64"; data: string; media_type: string } | FileSource
+export type ImageMedia = { kind: "image"; title: string; source: ImageSource }
+export type PdfMedia = { kind: "pdf"; title: string; source: MediaSource | null; pages: number }
+export type HtmlMedia = { kind: "html"; title: string; source: StoredSource }
+export type FileMedia = {
+  kind: "csv" | "tsv" | "svg" | "markdown" | "audio" | "video"
+  title: string
+  source: MediaSource
+}
+export type MediaItem = ImageMedia | PdfMedia | HtmlMedia | FileMedia
+export type PreviewKind = MediaItem["kind"]
+const EXTENSIONS: Record<string, PreviewKind> = {
+  csv: "csv",
+  tsv: "tsv",
+  svg: "svg",
+  md: "markdown",
+  markdown: "markdown",
+  mdx: "markdown",
+  mp3: "audio",
+  wav: "audio",
+  ogg: "audio",
+  oga: "audio",
+  m4a: "audio",
+  flac: "audio",
+  aac: "audio",
+  opus: "audio",
+  mp4: "video",
+  webm: "video",
+  mov: "video",
+  ogv: "video",
+  m4v: "video",
+  png: "image",
+  jpg: "image",
+  jpeg: "image",
+  gif: "image",
+  webp: "image",
+  avif: "image",
+  bmp: "image",
+  pdf: "pdf"
+}
+const CONTENT_TYPES: Record<string, PreviewKind> = {
+  "text/csv": "csv",
+  "text/tab-separated-values": "tsv",
+  "image/svg+xml": "svg",
+  "text/markdown": "markdown",
+  "text/x-markdown": "markdown",
+  "application/pdf": "pdf",
+  "text/html": "html"
+}
+const URL_SCHEME = /^[a-z][a-z\d+.-]*:/i
+const mediaMetaSchema = z.object({
+  caudra: z.object({ media: z.unknown().optional(), documents: z.unknown().optional() })
+})
+
+export function previewKind({
+  declared,
+  filename,
+  contentType
+}: {
+  declared?: PreviewKind
+  filename?: string
+  contentType?: string | null
+}): PreviewKind | null {
+  if (declared === "html") return "html"
+  const type = contentType?.split(";")[0].trim().toLowerCase()
+  const extension = filename?.split(/[?#]/)[0].split(".").at(-1)?.toLowerCase() ?? ""
+  if (type && Object.hasOwn(CONTENT_TYPES, type)) return CONTENT_TYPES[type]
+  if (type?.startsWith("audio/")) return "audio"
+  if (type?.startsWith("video/")) return "video"
+  if (type?.startsWith("image/")) return "image"
+  if (Object.hasOwn(EXTENSIONS, extension)) return EXTENSIONS[extension]
+  return declared ?? null
+}
+
+export function fileMedia(
+  path: string,
+  {
+    contentType,
+    worktreeId,
+    includeIgnored
+  }: Omit<FileSource, "type" | "path"> & { contentType?: string } = {}
+): MediaItem | null {
+  const kind = previewKind({ filename: path, contentType })
+  if (!kind || kind === "html") return null
+  const source: FileSource = { type: "file", path, worktreeId, includeIgnored }
+  const title = path.split("/").at(-1) || path
+  return kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
+}
+
+export function mediaKey(item: MediaItem): string {
+  const source = item.source
+  if (!source) return item.title
+  switch (source.type) {
+    case "media":
+      return source.sha256
+    case "file":
+      return `${source.worktreeId ?? ""}:${source.includeIgnored ?? false}:${source.path}`
+    case "base64":
+      return source.data
+  }
+}
+
+export function outputMedia(output: ToolOutput, depth = 0): MediaItem[] {
+  if (depth > 8) return []
+  if ("Image" in output) {
+    const { source, text } = output.Image
+    const kind = previewKind({ declared: "image", contentType: source.media_type })
+    if (kind === "svg" && source.type === "media") return [{ kind, title: text || "SVG", source }]
+    return [{ kind: "image", title: text || "Image", source }]
+  }
+  if ("WriteCode" in output || "ReadCode" in output) {
+    const item = fileMedia("WriteCode" in output ? output.WriteCode.path : output.ReadCode.path)
+    return item ? [item] : []
+  }
+  if ("SavedImage" in output) {
+    const { media, path, text } = output.SavedImage
+    return [
+      {
+        kind: previewKind({ filename: path, declared: "image" }) === "svg" ? "svg" : "image",
+        title: text || path,
+        source: media ? { type: "media", ...media } : { type: "file", path }
+      }
+    ]
+  }
+  if ("HtmlRender" in output)
+    return [
+      {
+        kind: "html",
+        title: output.HtmlRender.title || "HTML preview",
+        source: { type: "media", ...output.HtmlRender.media }
+      }
+    ]
+  const children =
+    "Code" in output
+      ? output.Code.calls?.map((call) => call.hosted?.output)
+      : "Batch" in output
+        ? output.Batch.entries.map((entry) => entry.output)
+        : []
+  return (children ?? []).flatMap((value) => {
+    const parsed = toolOutputSchema.safeParse(value)
+    return parsed.success ? outputMedia(parsed.data, depth + 1) : []
+  })
+}
+
+export function documentMedia(value: unknown): PdfMedia[] {
+  const parsed = z.array(documentSchema).safeParse(value)
+  return parsed.success
+    ? parsed.data.map((doc) => ({
+        kind: "pdf",
+        title: doc.filename || "PDF document",
+        source: doc.stored ? { type: "media", ...doc.stored } : null,
+        pages: doc.page_count
+      }))
+    : []
+}
+
+export function promptMedia(block: ContentBlock, meta?: unknown): MediaItem[] {
+  const metadata = mediaMetaSchema.safeParse(block._meta).data?.caudra
+  const documents = documentMedia(
+    metadata?.documents ?? mediaMetaSchema.safeParse(meta).data?.caudra.documents
+  )
+  if (block.type !== "image" && block.type !== "audio") return documents
+  const stored = storedMediaSchema.safeParse(metadata?.media)
+  const kind =
+    block.type === "audio" ? "audio" : block.mimeType === "image/svg+xml" ? "svg" : "image"
+  if (stored.success)
+    return [
+      { kind, title: `Attached ${kind}`, source: { type: "media", ...stored.data } },
+      ...documents
+    ]
+  if (block.type === "audio") return documents
+  return block.data
+    ? [
+        {
+          kind: "image",
+          title: "Attached image",
+          source: { type: "base64", data: block.data, media_type: block.mimeType }
+        },
+        ...documents
+      ]
+    : documents
+}
+
+export function sessionMedia(items: ChatItem[]): MediaItem[] {
+  const unique = new Map<string, MediaItem>()
+  for (const item of items) {
+    const media =
+      item.type === "message"
+        ? (item.media ?? [])
+        : item.type === "tool"
+          ? [
+              ...(item.call.structured?.output && !("deferred" in item.call.structured.output)
+                ? outputMedia(item.call.structured.output)
+                : []),
+              ...documentMedia(item.call.structured?.documents)
+            ]
+          : []
+    for (const entry of media) unique.set(mediaKey(entry), entry)
+  }
+  return [...unique.values()]
+}
+
+export function previewLink(pathname: string, hash: string): string {
+  return `${pathname}?${new URLSearchParams({ panel: "preview", media: mediaHashSchema.parse(hash) })}`
+}
+
+/** The absolute path a Markdown image `src` names, relative ones resolved
+ * against `cwd`. URLs, and paths that climb above the filesystem root, name none. */
+export function markdownImagePath(src: string, cwd: string | null): string | null {
+  if (!src || URL_SCHEME.test(src) || src.startsWith("//")) return null
+  let path: string
+  try {
+    path = decodeURIComponent(src.split(/[?#]/)[0])
+  } catch {
+    return null
+  }
+  if (!path.startsWith("/")) {
+    if (!cwd) return null
+    path = `${cwd}/${path}`
+  }
+  const parts: string[] = []
+  for (const part of path.split("/")) {
+    if (part === "..") {
+      if (parts.pop() === undefined) return null
+    } else if (part && part !== ".") parts.push(part)
+  }
+  return parts.length > 0 ? `/${parts.join("/")}` : null
+}
+
+export function worktreeImageUrl(
+  path: string,
+  tree: { id: string; root: string } | null,
+  node?: NodeId
+): string | null {
+  if (!tree) return null
+  const relative =
+    tree.root && path.startsWith(`${tree.root}/`) ? path.slice(tree.root.length + 1) : path
+  if (
+    relative.startsWith("/") ||
+    relative.includes("\\") ||
+    relative.split("/").some((part) => part === "..")
+  )
+    return null
+  return `${nodePrefix(node)}/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`
+}

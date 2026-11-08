@@ -2,6 +2,7 @@ mod owned_jobs_tests {
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::future::Future;
+    use std::path::Path;
     use std::pin::{Pin, pin};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -96,7 +97,7 @@ mod owned_jobs_tests {
     }
 
     impl ToolInvocation for OutputShell {
-        fn start_header(&self) -> HeaderFuture {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(COMMAND.into()))
         }
 

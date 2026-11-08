@@ -1,13 +1,14 @@
 use std::borrow::Cow;
+use std::path::Path;
 
 use caudra_storage::background::{BackgroundCursor, JobOwner, MAX_HISTORY_PAGE};
 use serde_json::{Value, json};
 
 use crate::{
-    AgentEvent, TaskCard, ToolOutput,
-    background::{MAX_REQUEST_BYTES, guidance_text},
+    GuidanceOrigin, TaskCard, ToolOutput,
+    background::{GuidanceAttachments, MAX_REQUEST_BYTES, guidance_queued},
     tools::{
-        DescriptionContext, ToolAudience, ToolContext,
+        DescriptionContext, ToolContext,
         registry::{
             ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolEffect, ToolError,
             ToolExecResult, ToolFailure, ToolInvocation,
@@ -78,9 +79,6 @@ impl Tool for TaskControl {
     }
     fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
         Cow::Owned(main_description())
-    }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::MAIN | ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB
     }
     fn schema(&self) -> Value {
         schema(true)
@@ -158,7 +156,7 @@ impl Tool for TaskControl {
 }
 
 impl ToolInvocation for ControlCall {
-    fn start_header(&self) -> HeaderFuture {
+    fn start_header(&self, _root: &Path) -> HeaderFuture {
         let verb = match self.interrupt {
             true => REPLACE,
             false => &self.action,
@@ -202,14 +200,22 @@ impl ToolInvocation for ControlCall {
                     let id = self.task_id.as_deref().unwrap_or_default();
                     let message = self.message.as_deref().unwrap_or_default();
                     tasks.status_async(id).await.map_err(invisible)?;
-                    let (card, queued) = tasks.guide(id, message, self.interrupt).await?;
-                    ctx.event_tx.try_send(AgentEvent::TaskGuidanceQueued {
-                        task_id: card.task_id.clone(),
-                        id: queued.id,
-                        text: guidance_text(message),
-                        interrupt: self.interrupt,
-                        superseded: queued.superseded,
-                    });
+                    let (card, queued) = tasks
+                        .guide(
+                            id,
+                            message,
+                            GuidanceAttachments::default(),
+                            self.interrupt,
+                            GuidanceOrigin::Agent,
+                        )
+                        .await?;
+                    ctx.event_tx.try_send(guidance_queued(
+                        card.task_id.clone(),
+                        queued,
+                        message,
+                        self.interrupt,
+                        GuidanceOrigin::Agent,
+                    ));
                     let guidance = match self.interrupt {
                         true => GUIDANCE_REPLACING,
                         false => GUIDANCE_QUEUED,

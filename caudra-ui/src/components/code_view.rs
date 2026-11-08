@@ -1,12 +1,15 @@
+pub use caudra_agent::card::{CardPolicy, ScrollWindow};
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::animation::live_elapsed;
-use crate::highlight::{fallback_span, highlight_line};
+use crate::highlight::{TAB_SPACES, fallback_span, highlight_line};
 use crate::inline_image::{self, ImageRef, ImageSpan};
 use crate::markdown::{
     LinkMap, expand_notice, should_truncate, text_to_wrapped, truncation_notice,
@@ -16,23 +19,22 @@ use crate::selection::wrap_breaks;
 use crate::theme;
 
 use super::card_decisions::{self, ChildDecisions};
+use super::list_picker::truncate_label;
 use super::mcp_card::McpCall;
 use super::tool_display::{
     ACTIVITY_BODY_PAD, ScrollTail, TREE_BRANCH, TREE_GAP, TREE_LAST, TREE_TRUNK, annotation_spans,
-    append_annotation, batch_sigil_style, compact_args_for, header_spans, header_timeout,
-    header_workdir, inflected_header, keeps_clock, label_spans, names_tool, progress_lines,
-    raw_toggle_label, repeats_tool, report_header, report_markdown, report_message,
-    scroll_footer_text, subagent_annotation, title,
+    append_annotation, batch_sigil_style, call_header, compact_args_for, header_spans,
+    header_timeout, header_workdir, inflected_header, keeps_clock, label_spans, names_job,
+    progress_lines, raw_toggle_label, repeats_tool, report_markdown, report_message,
+    returned_result, returned_result_size, scroll_footer_text, subagent_annotation, title,
 };
 use super::{
     ToolProgress, code_card, environment_card, is_collapsible, json_text, json_tree, mcp_card,
     memory_card, peer_card, task_card, workflow_card,
 };
 use caudra_agent::code::output::CodeOutput;
-use caudra_agent::tools::{
-    CODE_TOOL_NAME, PYTHON_EXECUTION_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
-    VIEW_IMAGE_TOOL_NAME, timeout_annotation,
-};
+use caudra_agent::tools::native::html_render;
+use caudra_agent::tools::timeout_annotation;
 use caudra_agent::types::{AnswerSheet, TodoItem, TodoStatus};
 use caudra_agent::{
     BatchToolEntry, BatchToolStatus, GrepFileEntry, INDEX_TRUNCATED, IndexDirectoryEntryKind,
@@ -41,17 +43,22 @@ use caudra_agent::{
     SubagentProgress, ToolInput, ToolOutput, format_live_duration, format_settled_duration,
     pretty_json,
 };
-use caudra_config::{READ_ENTRIES, ToolOutputLines};
-use caudra_diff::{DiffHunk, DiffLine, DiffSpan, compute_hunks};
+use caudra_config::ToolOutputLines;
+use caudra_diff::{
+    ChangeKind, Diff, DiffHunk, DiffLine, DiffSpan, MovePair, SpanKind, counterpart, diff,
+    is_moved_line, reformatted,
+};
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
 use caudra_providers::TokenScale;
-use ratatui::style::Style;
+use lru::LruCache;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use syntect::parsing::SyntaxReference;
 use syntect::util::LinesWithEndings;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use url::Url;
 
 pub(crate) const MAX_INSTRUCTION_LINES: usize = 15;
 /// The child a card that is not a batch answers its own clicks as, so its trees fold by the same
@@ -78,10 +85,6 @@ const CHILD_ACTIVITY_SEPARATOR: &str = " · ";
 /// one whose body was hidden.
 const BATCH_FOLDED_MARK: &str = " \u{2026}";
 pub(crate) const IMAGE_MISSING_PREFIX: &str = "[image missing: ";
-/// The tools whose card is a row with its picture under it, folded and opened
-/// from that row the way a read's is, rather than a card that rests open with
-/// no row to fold back to.
-const PICTURE_ROW_TOOLS: &[&str] = &[VIEW_IMAGE_TOOL_NAME];
 const QUEUED_ANNOTATION: &str = "queued";
 /// What the markdown renderer calls a width it should not wrap to.
 pub(super) const UNCONSTRAINED_WIDTH: u16 = 0;
@@ -95,12 +98,18 @@ const PATCH_TRUNCATED: &str = "\u{2026} patch shortened";
 /// as a floor under the budget rather than in place of it, so a reader who
 /// raises `ui.tool_output_lines.write` past it still gets what they asked for.
 const DIFF_CARD_LINES: usize = 60;
+const GAP_MARK: &str = "...";
+const GAP_PAD: &str = "  ";
 const GREP_SUMMARY_INDENT: &str = "  ";
 /// Past this many lines in one hunk, diffing its two sides again costs more
 /// than the grouping it buys, so the wire's own order is drawn instead. A card
 /// is rebuilt on every resize and theme change, so that cost is paid again
 /// each time.
 const MAX_REDIFF_LINES: usize = 4096;
+/// A card is drawn plain and then highlighted, and rebuilt on every resize and
+/// theme change, so each change keeps its syntax diff for the next draw
+/// instead of matching its two sides again.
+const DIFF_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 /// Opens a hunk, numbered or not: a patch streamed before it ran marks its
 /// chunks without saying where in the file they land.
 const HUNK_MARKER: &str = "@@";
@@ -130,6 +139,11 @@ const MARK_ADDED: char = '+';
 /// A line the alignment matched whose whitespace moved. Neither side of it is
 /// new, so neither `-` nor `+` describes it.
 const MARK_REINDENTED: char = '~';
+/// A line whose block moved elsewhere in the file, on either end of the move.
+const MARK_MOVED: char = '>';
+/// The least room between a moved line's code and the note naming the other
+/// end of its move.
+const MOVE_NOTE_GAP: usize = 2;
 /// Parts a card's source blocks by the blank row drawn between them, so a
 /// selection spanning both copies the gap it saw rather than closing it.
 const BLOCK_GAP: &str = "\n\n";
@@ -174,8 +188,25 @@ fn gutter(nr_str: &str) -> Span<'static> {
 
 fn gap_ellipsis() -> Line<'static> {
     Line::from(vec![
-        Span::styled("...".to_owned(), theme::current().tool_dim),
-        Span::raw("  ".to_owned()),
+        Span::styled(GAP_MARK.to_owned(), theme::current().tool_dim),
+        Span::raw(GAP_PAD.to_owned()),
+    ])
+}
+
+/// The row above a hunk whose enclosing definition is out of view, naming it.
+fn hunk_separator(scope: &str, width: u16) -> Line<'static> {
+    let label = match width {
+        UNCONSTRAINED_WIDTH => scope.to_owned(),
+        width => truncate_label(
+            scope,
+            usize::from(width).saturating_sub(GAP_MARK.width() + GAP_PAD.width()),
+        ),
+    };
+    let dim = theme::current().tool_dim;
+    Line::from(vec![
+        Span::styled(GAP_MARK.to_owned(), dim),
+        Span::raw(GAP_PAD.to_owned()),
+        Span::styled(label, dim),
     ])
 }
 
@@ -492,6 +523,10 @@ fn render_code(
 struct FileWalker<'a> {
     lines: LinesWithEndings<'a>,
     pos: usize,
+    /// Lines stepped over that the parser has not read yet. Reading them is
+    /// the cost of a file, and a side that never colours a row after them,
+    /// as the old side of a pure addition does not, never pays it.
+    unread: usize,
     hl: caudra_highlight::Highlighter,
 }
 
@@ -500,27 +535,31 @@ impl<'a> FileWalker<'a> {
         Self {
             lines: LinesWithEndings::from(content),
             pos: 1,
+            unread: 0,
             hl: caudra_highlight::Highlighter::for_syntax(syntax),
         }
     }
 
-    /// Advances the parser without keeping styled output (for lines we
-    /// skip over in the diff). Debug-asserts if we run past EOF.
-    fn skip(&mut self) -> bool {
-        let Some(line) = self.lines.next() else {
-            debug_assert!(
-                false,
-                "FileWalker::skip called past EOF at pos {}",
-                self.pos
-            );
-            return false;
-        };
-        self.hl.advance(line);
+    /// Steps over a line the diff does not colour. The parser reads it only
+    /// when a later line needs the state it leaves behind.
+    fn skip(&mut self) {
         self.pos += 1;
-        true
+        self.unread += 1;
     }
 
+    /// Debug-asserts if we run past EOF.
     fn highlight_next(&mut self) -> Option<Vec<Span<'static>>> {
+        for _ in 0..std::mem::take(&mut self.unread) {
+            let Some(line) = self.lines.next() else {
+                debug_assert!(
+                    false,
+                    "FileWalker::skip stepped past EOF at pos {}",
+                    self.pos
+                );
+                return None;
+            };
+            self.hl.advance(line);
+        }
         let Some(line) = self.lines.next() else {
             debug_assert!(
                 false,
@@ -536,9 +575,7 @@ impl<'a> FileWalker<'a> {
 
     fn skip_to(&mut self, target: usize) {
         while self.pos < target {
-            if !self.skip() {
-                return;
-            }
+            self.skip();
         }
         debug_assert_eq!(
             self.pos, target,
@@ -620,55 +657,143 @@ fn hunk_extents(hunks: &[DiffHunk]) -> (usize, usize) {
     })
 }
 
+static SYNTAX_DIFFS: LazyLock<Mutex<LruCache<u64, Arc<Diff>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(DIFF_CACHE_ENTRIES)));
+
+fn syntax_diffs() -> MutexGuard<'static, LruCache<u64, Arc<Diff>>> {
+    SYNTAX_DIFFS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a change's syntax diff is cached under.
+pub(crate) fn diff_key(path: &Path, before: &str, after: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (path, before, after).hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(crate) fn has_syntax_diff(key: u64) -> bool {
+    syntax_diffs().contains(&key)
+}
+
+pub(crate) fn store_syntax_diff(key: u64, diff: Diff) {
+    syntax_diffs().put(key, Arc::new(diff));
+}
+
+/// The syntax diff once [`store_syntax_diff`] has it, and the line engine's
+/// until then. Matching syntax can take half a second, which a card drawn on
+/// the UI thread cannot wait for.
+fn shown_diff(path: &Path, before: &str, after: &str) -> Arc<Diff> {
+    let cached = syntax_diffs()
+        .get(&diff_key(path, before, after))
+        .map(Arc::clone);
+    cached.unwrap_or_else(|| Arc::new(diff(None, before, after)))
+}
+
+/// The rows of a diff, what a click on each of them toggles, and the badge its
+/// card's header carries. A run of formatting-only lines draws as one summary
+/// row until `views` holds it open, and a click on either form toggles it.
+///
+/// Syntax colour is spent only on the first `coloured_rows` rows: the card
+/// keeps no more than that, and colouring a row means parsing the whole file
+/// above it on both sides, which for a large rewrite is seconds of work for
+/// rows nobody sees.
 fn render_diff(
     syntax: Option<&'static SyntaxReference>,
+    path: &Path,
     before: &str,
     after: &str,
     width: u16,
-) -> Vec<Line<'static>> {
-    let hunks = compute_hunks(before, after);
+    views: &BatchViews,
+    coloured_rows: usize,
+) -> (
+    Vec<Line<'static>>,
+    Vec<Option<RowTarget>>,
+    Option<&'static str>,
+) {
+    let shown = shown_diff(path, before, after);
+    let badge = shown.badge();
+    let folds = shown.folds();
+    let Diff { hunks, moves, .. } = shown.as_ref();
     if hunks.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new(), badge);
     }
-    let (before_max, after_max) = hunk_extents(&hunks);
+    let (before_max, after_max) = hunk_extents(hunks);
     let gutter = DiffGutter::new(before_max, after_max, width);
 
     let mut walkers = syntax.map(|s| (FileWalker::new(before, s), FileWalker::new(after, s)));
 
     let mut lines = Vec::new();
-    for (i, hunk) in hunks.iter().enumerate() {
-        if i > 0 {
-            lines.push(gap_ellipsis());
+    let mut rows = Vec::new();
+    let mut first_fold = 0;
+    for (i, (hunk, runs)) in hunks.iter().zip(&folds).enumerate() {
+        match hunk.scope.as_deref() {
+            Some(scope) => lines.push(hunk_separator(scope, width)),
+            None if i > 0 => lines.push(gap_ellipsis()),
+            None => {}
         }
-        if let Some((before, after)) = walkers.as_mut() {
-            before.skip_to(hunk.before_start);
-            after.skip_to(hunk.after_start);
-        }
+        rows.resize(lines.len(), None);
 
         let mut cursor = (hunk.before_start, hunk.after_start);
-        for dl in &hunk.lines {
+        for (index, dl) in hunk.lines.iter().enumerate() {
+            let fold = runs
+                .iter()
+                .position(|run| run.contains(&index))
+                .map(|at| (&runs[at], first_fold + at));
+            if let Some((run, id)) = fold
+                && !views.is_open(id)
+            {
+                if index == run.start {
+                    lines.push(folded_row(run.len(), gutter));
+                    rows.push(Some(RowTarget::Item(id)));
+                }
+                let (on_before, on_after) = dl.sides();
+                cursor.0 += usize::from(on_before);
+                cursor.1 += usize::from(on_after);
+                continue;
+            }
+            if lines.len() > coloured_rows {
+                walkers = None;
+            }
+            if let Some((before, after)) = walkers.as_mut() {
+                before.skip_to(cursor.0);
+                after.skip_to(cursor.1);
+            }
             lines.push(render_hunk_line(
                 dl,
                 walkers.as_mut(),
                 Some(&mut cursor),
                 gutter,
                 width,
+                moves,
             ));
+            rows.push(fold.map(|(_, id)| RowTarget::Item(id)));
         }
+        first_fold += runs.len();
     }
 
-    lines
+    (lines, rows, badge)
+}
+
+/// The one row a run of formatting-only lines draws as until it is opened.
+fn folded_row(hidden: usize, gutter: DiffGutter) -> Line<'static> {
+    let theme = theme::current();
+    Line::from(vec![
+        gutter.span(None, None, MARK_REINDENTED, theme.diff_new),
+        Span::styled(reformatted(hidden), theme.tool_dim),
+    ])
 }
 
 /// Unchanged and re-indented lines step both walkers but take spans from
 /// `after`. Removed and added lines only step their own side. A hunk with no
 /// `cursor` does not know where it sits in its file, and numbers nothing.
+/// `moves` is numbered the way `cursor` is.
 fn render_hunk_line(
     dl: &DiffLine,
     walkers: Option<&mut (FileWalker<'_>, FileWalker<'_>)>,
     cursor: Option<&mut (usize, usize)>,
     gutter: DiffGutter,
     width: u16,
+    moves: &[MovePair],
 ) -> Line<'static> {
     let theme = theme::current();
     let (on_before, on_after) = dl.sides();
@@ -702,26 +827,56 @@ fn render_hunk_line(
         }
         DiffLine::Removed(ds) => {
             let syntax = walkers.and_then(|(before, _)| before.highlight_next());
+            let (mark, base) = change_look(ds, MARK_REMOVED, theme.diff_old);
             (
-                MARK_REMOVED,
-                theme.diff_old,
-                diff_change_spans(ds, syntax, theme.diff_old, theme.diff_old_emphasis),
+                mark,
+                base,
+                diff_change_spans(ds, syntax, base, theme.diff_old_emphasis),
             )
         }
         DiffLine::Added(ds) => {
             let syntax = walkers.and_then(|(_, after)| after.highlight_next());
+            let (mark, base) = change_look(ds, MARK_ADDED, theme.diff_new);
             (
-                MARK_ADDED,
-                theme.diff_new,
-                diff_change_spans(ds, syntax, theme.diff_new, theme.diff_new_emphasis),
+                mark,
+                base,
+                diff_change_spans(ds, syntax, base, theme.diff_new_emphasis),
             )
         }
     };
 
     let mut row = vec![gutter.span(numbers.0, numbers.1, mark, base)];
     row.extend(spans);
+    if let Some(other_end) = counterpart(moves, numbers.0, numbers.1) {
+        push_move_note(&mut row, other_end.to_string(), width, base, theme.tool_dim);
+    }
     fill_row(&mut row, width, base);
     Line::from(row)
+}
+
+/// A line of a moved block is marked and banded as moved on whichever side
+/// it sits, so the move reads apart from an ordinary removal or addition.
+fn change_look(spans: &[DiffSpan], mark: char, base: Style) -> (char, Style) {
+    match is_moved_line(spans) {
+        true => (MARK_MOVED, theme::current().diff_moved),
+        false => (mark, base),
+    }
+}
+
+/// Names the other end of a move at the card's right edge, or after the code
+/// when the card has no edge. Left out where it would crowd the code, since a
+/// row that wrapped for it would cost more than the note says.
+fn push_move_note(row: &mut Vec<Span<'static>>, note: String, width: u16, base: Style, dim: Style) {
+    let drawn: usize = row.iter().map(|span| span.content.width()).sum();
+    let padding = match width {
+        UNCONSTRAINED_WIDTH => MOVE_NOTE_GAP,
+        width => match usize::from(width).checked_sub(drawn + note.width()) {
+            Some(padding) if padding >= MOVE_NOTE_GAP => padding,
+            _ => return,
+        },
+    };
+    row.push(Span::styled(" ".repeat(padding), base));
+    row.push(Span::styled(note, base.patch(dim)));
 }
 
 /// Runs a changed row's tint out to the edge of the card, so a diff reads as
@@ -846,13 +1001,32 @@ impl PatchHunk<'_> {
         (before, after)
     }
 
+    /// Moves found within the hunk's own sides, renumbered to the file lines
+    /// its gutter counts. A hunk that does not say where it lands numbers
+    /// nothing, so the moves keep the hunk's own numbering.
+    fn placed(&self, moves: Vec<MovePair>) -> Vec<MovePair> {
+        let Some((before, after)) = self.start else {
+            return moves;
+        };
+        let place =
+            |lines: Range<usize>, start: usize| start + lines.start - 1..start + lines.end - 1;
+        moves
+            .into_iter()
+            .map(|pair| MovePair {
+                before_lines: place(pair.before_lines, before),
+                after_lines: place(pair.after_lines, after),
+                ..pair
+            })
+            .collect()
+    }
+
     /// The hunk in the order the wire wrote it, for one too large to diff
     /// again.
     fn wire_lines(&self) -> Vec<DiffLine> {
         let change = |text: &str| {
             vec![DiffSpan {
                 text: text.to_owned(),
-                emphasized: false,
+                kind: SpanKind::Plain,
             }]
         };
         self.body
@@ -921,14 +1095,18 @@ fn render_unified_patch(
         // line either way.
         let (before, after) = hunk.sides();
         let mut walkers = syntax.map(|s| (FileWalker::new(&before, s), FileWalker::new(&after, s)));
-        let groups = if hunk.body.len() > MAX_REDIFF_LINES {
-            vec![DiffHunk {
+        let (groups, moves) = if hunk.body.len() > MAX_REDIFF_LINES {
+            let wire = DiffHunk {
                 before_start: 1,
                 after_start: 1,
                 lines: hunk.wire_lines(),
-            }]
+                kind: ChangeKind::Edited,
+                scope: None,
+            };
+            (vec![wire], Vec::new())
         } else {
-            compute_hunks(&before, &after)
+            let Diff { hunks, moves, .. } = diff(None, &before, &after);
+            (hunks, hunk.placed(moves))
         };
         for group in groups {
             if !lines.is_empty() {
@@ -953,6 +1131,7 @@ fn render_unified_patch(
                     cursor.as_mut(),
                     gutter,
                     width,
+                    &moves,
                 ));
             }
         }
@@ -1172,13 +1351,13 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
         };
         let body_indent = format!("{continuation}{body_pad}");
         let (sigil, label, tense) = title(&entry.tool, entry.status.into(), entry.status.stage());
-        let report_title = report_header(&entry.tool, &entry.summary, entry.raw_input.as_ref());
-        let inflected = inflected_header(&entry.tool, &report_title, tense);
+        let call_title = call_header(&entry.tool, &entry.summary, entry.raw_input.as_ref());
+        let inflected = inflected_header(&entry.tool, &call_title, tense);
         // Once the body carries the script, the row keeps only what the body
         // does not say. The same trade a card's header makes, and for the same
         // reason: the body's copy is the numbered, highlighted one.
         let summary = match has_output
-            && (body_repeats_summary(entry) || matches!(entry.output, Some(ToolOutput::Tasks(_))))
+            && (body_repeats_summary(entry) || names_job(&entry.tool, entry.output.as_ref()))
         {
             true => "",
             false => &inflected,
@@ -1224,7 +1403,7 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
             child_annotation(
                 entry,
                 limits.progress.get(&index),
-                limits.models.get(&index).map(String::as_str),
+                limits.models.get(&index),
                 limits.token_scale,
             )
             .as_deref(),
@@ -1312,7 +1491,10 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
                 spans_out.push(span.shifted(lines.len(), Some(index)));
             }
             images.extend(shifted_images(body.images, lines.len()));
-            let draws_card = matches!(entry.output, Some(ToolOutput::Code(_)));
+            let draws_card = matches!(
+                entry.output,
+                Some(ToolOutput::Code(_) | ToolOutput::Diff { .. })
+            );
             rows.extend((0..body.lines.len()).map(|row| {
                 if draws_card
                     && let Some(Some(inner)) = body.rows.get(row)
@@ -1571,6 +1753,7 @@ pub struct ChildChips {
 fn holds_a_body(entry: &BatchToolEntry) -> bool {
     entry.input.is_some()
         || report_message(&entry.tool, entry.raw_input.as_ref()).is_some()
+        || returned_result(&entry.tool, entry.raw_input.as_ref()).is_some()
         || entry
             .output
             .as_ref()
@@ -1588,21 +1771,25 @@ fn holds_a_body(entry: &BatchToolEntry) -> bool {
 /// otherwise: both are drawn in the plain tense, so with nothing to separate
 /// them a batch cut short looks like a batch that went wrong.
 ///
-/// A dispatching child's tally leads, so a row reads the way its own card's
-/// header does: what the run did, then what the call has to say about it. It
-/// rides the row running as well as settled, because hung off the child as a
-/// node it would be a branch of the tree holding nothing but a clock, with the
-/// child's own body drawn to the left of it. A subagent child's model follows
-/// the tally, as on a standalone card.
+/// A subagent child's model and thinking level lead, then its tally, so a row
+/// reads the way its own card's header does: what the run is on, what it did,
+/// then what the call has to say about it. The tally rides the row running as
+/// well as settled, because hung off the child as a node it would be a branch
+/// of the tree holding nothing but a clock, with the child's own body drawn to
+/// the left of it.
 fn child_annotation(
     entry: &BatchToolEntry,
     progress: Option<&ToolProgress>,
-    model: Option<&str>,
+    model: Option<&SubagentModel>,
     scale: TokenScale,
 ) -> Option<String> {
-    let own = match entry.output.as_ref() {
-        Some(ToolOutput::Peers(output)) => Some(output.annotation()),
-        _ => entry.annotation.clone(),
+    let own = match (
+        returned_result(&entry.tool, entry.raw_input.as_ref()),
+        entry.output.as_ref(),
+    ) {
+        (Some(result), _) => returned_result_size(result, scale),
+        (None, Some(ToolOutput::Peers(output))) => Some(output.annotation()),
+        (None, _) => entry.annotation.clone(),
     }
     .or_else(|| match entry.status {
         BatchToolStatus::Pending => Some(QUEUED_ANNOTATION.to_owned()),
@@ -1683,6 +1870,32 @@ fn child_body(
             truncation: false,
             span: None,
             images: Vec::new(),
+        };
+    }
+    if let Some(result) = returned_result(&entry.tool, entry.raw_input.as_ref()) {
+        let tree = ChildBody::from(render_tree_content(result, &folds, limits));
+        let Some(output) = output else {
+            return tree;
+        };
+        let (mut lines, source) = plain_body(&output.as_text(), limits.width);
+        let mut trace = SourceTrace::default();
+        trace.record(0, source);
+        match tree.source {
+            Some(source) => trace.record(lines.len(), source),
+            None => trace.abandon(),
+        }
+        let mut rows = vec![None; lines.len()];
+        rows.extend(tree.rows);
+        let mut links = LinkMap::none_for(&lines);
+        links.rows.extend(tree.links.rows);
+        lines.extend(tree.lines);
+        let source = trace.finish(&lines);
+        return ChildBody {
+            rows,
+            links,
+            source,
+            lines,
+            ..tree
         };
     }
     if entry.status != BatchToolStatus::Error
@@ -2000,7 +2213,7 @@ fn picture_body(output: &ToolOutput, width: u16) -> Option<ChildBody> {
 }
 
 /// Whether an opened child's body prints its summary row again. A shell or
-/// python call's summary is its script's first line, so the row and the script
+/// code call's summary is its script's first line, so the row and the script
 /// say the same thing.
 ///
 /// Compared rather than assumed from the tool name, because a `task` child's
@@ -2251,7 +2464,7 @@ pub(super) fn json_body(text: &str, width: u16) -> (Vec<Line<'static>>, BodySour
 }
 
 /// `value` as a tree with the nodes in `folded` closed, broken to `width`, copying as the text it
-/// shows, with the node each drawn row folds or opens. `None` for anything but a dict or a list.
+/// shows, with the node each drawn row folds or opens. `None` for anything but an object or an array.
 pub(super) fn tree_body(
     value: &Value,
     folded: &HashSet<usize>,
@@ -3536,18 +3749,22 @@ pub(crate) fn nested_child_rests_open(
 }
 
 /// Whether a child rests whole: a recognised server's answer, which Caudra
-/// draws to be read and three rows of which say next to nothing, or a picture,
-/// which is what the call was for. Unlike [`always_whole`] a click still folds
-/// it, and compact and the always-collapsed list fold it the way they fold its
-/// own card.
+/// draws to be read and three rows of which say next to nothing, a picture,
+/// which is what the call was for, or a returned result, whose tree is all the
+/// call said. Unlike [`always_whole`] a click still folds it, and compact and
+/// the always-collapsed list fold it the way they fold its own card.
 pub(crate) fn rests_open(policy: &CardPolicy, entry: &BatchToolEntry) -> bool {
-    !policy.compact
-        && !policy.stays_collapsed(&entry.tool, entry.effect)
-        && match &entry.output {
+    if policy.compact || policy.stays_collapsed(&entry.tool, entry.effect) {
+        return false;
+    }
+    returned_result(&entry.tool, entry.raw_input.as_ref()).is_some()
+        || match &entry.output {
             Some(ToolOutput::Mcp(McpOutput { kind: Some(_), .. })) => true,
-            Some(ToolOutput::Image { .. } | ToolOutput::SavedImage { .. }) => {
-                entry.status == BatchToolStatus::Success
-            }
+            Some(
+                ToolOutput::Image { .. }
+                | ToolOutput::SavedImage { .. }
+                | ToolOutput::HtmlRender { .. },
+            ) => entry.status == BatchToolStatus::Success,
             _ => false,
         }
 }
@@ -3590,44 +3807,25 @@ pub type ChildLive = Arc<HashMap<usize, String>>;
 /// only those draw a clock worth counting up.
 pub type ChildStarted = Arc<HashMap<usize, Instant>>;
 
+/// The model a subagent runs on, and its thinking level when it set one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentModel {
+    pub model: String,
+    pub thinking: Option<String>,
+}
+
 /// The model each subagent child of one batch runs on, by index in the
 /// roster.
-pub type ChildModels = Arc<HashMap<usize, String>>;
+pub type ChildModels = Arc<HashMap<usize, SubagentModel>>;
 
 /// The model the subagent behind each call runs on. Kept apart from the
 /// annotation, which live usage and the call's answer both rewrite.
 #[derive(Default)]
 pub struct SubagentModels {
     /// A call drawn as its own card, by its id.
-    pub cards: HashMap<String, String>,
+    pub cards: HashMap<String, SubagentModel>,
     /// A batch child, on its batch's roster, by the batch's id.
     pub children: HashMap<String, ChildModels>,
-}
-
-/// A fixed-height window onto a body that may be longer than it. `follow`
-/// pins the window to the tail, so a body still arriving keeps its newest
-/// lines on screen; scrolling up drops the pin and `offset` takes over.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ScrollWindow {
-    pub height: usize,
-    pub offset: usize,
-    pub follow: bool,
-}
-
-impl ScrollWindow {
-    /// The half-open range of `total` lines this window shows. Following
-    /// takes the tail; a paused window is clamped so a body that shrank
-    /// cannot leave it pointing past the end.
-    pub fn range(self, total: usize) -> (usize, usize) {
-        let height = self.height.min(total);
-        let max_start = total - height;
-        let start = if self.follow {
-            max_start
-        } else {
-            self.offset.min(max_start)
-        };
-        (start, start + height)
-    }
 }
 
 /// The rows a window shows, with the counts it hides above and below. `None`
@@ -3648,81 +3846,6 @@ pub(crate) fn window_rows<T>(
     let (start, end) = window.range(total);
     rows.truncate(end);
     (rows.split_off(start), Some((start, total - end)))
-}
-
-/// The tools whose body reports on work rather than being the work, and is
-/// long, arrives over time, or both. They are drawn in a fixed window that
-/// follows the tail rather than abridged with a notice offering the rest.
-///
-/// A write is deliberately absent. Its body is the file it wrote, so a window
-/// on the tail hides the head of what it just did, which is the part worth
-/// reading.
-///
-/// `python_execution` is no longer offered and stays only for the cards of
-/// restored sessions, which drew its output in a window too.
-const SCROLL_CARD_TOOLS: &[&str] = &[
-    SHELL_TOOL_NAME,
-    CODE_TOOL_NAME,
-    PYTHON_EXECUTION_TOOL_NAME,
-    TASK_TOOL_NAME,
-];
-
-/// What the reader's configuration and view mode say about a tool. Carried
-/// with the limits rather than looked up at the card, because a batch child is
-/// the same call without a card of its own and has to answer these the same
-/// way or the two drift.
-#[derive(Clone, Default)]
-pub struct CardPolicy {
-    pub always_collapsed: Arc<[String]>,
-    pub scroll_card_lines: u32,
-    /// Whether the reader asked for one row per call. Held here so a child
-    /// folds by the same answer its own card would give.
-    pub compact: bool,
-    /// Whether the reader asked for the whole transcript open. A card small
-    /// enough to draw entire answers to it the way it answers a click.
-    pub expanded: bool,
-}
-
-impl CardPolicy {
-    /// Whether no view mode opens this call's body. An entry names a tool,
-    /// except one of [`READ_ENTRIES`], which names only the calls of a tool
-    /// that read, so the effect the call ran with is asked as well.
-    pub fn stays_collapsed(&self, tool: &str, effect: ToolEffect) -> bool {
-        let reads = effect.is_collapsible();
-        self.always_collapsed.iter().any(|pattern| {
-            match READ_ENTRIES.iter().find(|(entry, _)| pattern == entry) {
-                Some((_, of)) => reads && names_tool(of, tool),
-                None => names_tool(pattern, tool),
-            }
-        })
-    }
-
-    /// Whether this call's card is drawn as a row in every view: one no mode
-    /// opens, or a picture's, which rests open under its row so a click there
-    /// can fold it.
-    pub fn draws_as_row(&self, tool: &str, effect: ToolEffect) -> bool {
-        self.stays_collapsed(tool, effect)
-            || PICTURE_ROW_TOOLS
-                .iter()
-                .any(|known| names_tool(known, tool))
-    }
-
-    /// Whether this tool's body is drawn in a fixed window rather than
-    /// abridged to a budget.
-    pub fn scrolls(&self, tool: &str) -> bool {
-        self.scroll_card_lines > 0
-            && SCROLL_CARD_TOOLS
-                .iter()
-                .any(|known| names_tool(known, tool))
-    }
-
-    pub fn window(&self, tool: &str, offset: usize, follow: bool) -> Option<ScrollWindow> {
-        self.scrolls(tool).then_some(ScrollWindow {
-            height: self.scroll_card_lines as usize,
-            offset,
-            follow,
-        })
-    }
 }
 
 #[derive(Clone, Default)]
@@ -4080,6 +4203,7 @@ impl HighlightRegion {
             limits: RenderLimits {
                 budget,
                 width: limits.width,
+                views: limits.views.clone(),
                 ..RenderLimits::default()
             },
             transforms: Vec::new(),
@@ -4179,6 +4303,8 @@ pub struct ToolContent {
     pub source: Option<BodySource>,
     pub chips: Vec<ChildChips>,
     pub(crate) images: Vec<ImageSpan>,
+    /// What every hunk of a diff body amounts to, for the card's header.
+    pub badge: Option<&'static str>,
 }
 
 /// Where one window sits in a body, and how far into that body it sits, so a
@@ -4274,6 +4400,7 @@ pub fn render_tool_content(
     let mut output_links = LinkMap::default();
     let mut output_chips = Vec::new();
     let mut output_images = Vec::new();
+    let mut badge = None;
     let drawn_script = input.map(|i| match i {
         ToolInput::Script { language, code } | ToolInput::Code { language, code } => {
             (language, code)
@@ -4329,15 +4456,21 @@ pub fn render_tool_content(
             before,
             after,
             ..
-        }) => capped(
-            render_diff(
+        }) => {
+            let diff_rows_kept = limits.budget.max(DIFF_CARD_LINES);
+            let (diff_lines, diff_rows, diff_badge) = render_diff(
                 highlight.then(|| caudra_highlight::syntax_for_path(path)),
+                Path::new(path),
                 before,
                 after,
                 limits.width,
-            ),
-            limits.budget.max(DIFF_CARD_LINES),
-        ),
+                &limits.views,
+                diff_rows_kept,
+            );
+            output_rows = diff_rows;
+            badge = diff_badge;
+            capped(diff_lines, diff_rows_kept)
+        }
         Some(ToolOutput::Patch { files }) => capped(
             render_patch(files, highlight, limits.width),
             limits.budget.max(DIFF_CARD_LINES),
@@ -4406,6 +4539,40 @@ pub fn render_tool_content(
             limits.width,
         ),
         Some(ToolOutput::TodoList(items)) => (render_todos(items), false),
+        Some(ToolOutput::HtmlRender {
+            media,
+            title,
+            bytes,
+        }) => {
+            let (mut lines, _) = plain_body(
+                &format!(
+                    "{}\n{bytes} bytes",
+                    title.as_deref().unwrap_or(html_render::DEFAULT_TITLE)
+                ),
+                limits.width,
+            );
+            output_links = LinkMap::none_for(&lines);
+            let link = html_render::local_preview(media).and_then(|path| {
+                Url::from_file_path(path)
+                    .map_err(|()| "The preview path cannot be opened".to_owned())
+            });
+            match link {
+                Ok(url) => {
+                    lines.push(Line::from(Span::styled(
+                        "Open sandboxed preview",
+                        theme::current().tool_dim.add_modifier(Modifier::UNDERLINED),
+                    )));
+                    output_links.rows.push(vec![Some(Arc::from(url.as_str()))]);
+                }
+                Err(error) => {
+                    let (notice, _) =
+                        plain_body(&format!("Preview unavailable. {error}"), limits.width);
+                    output_links.rows.extend(LinkMap::none_for(&notice).rows);
+                    lines.extend(notice);
+                }
+            }
+            (lines, false)
+        }
         Some(ToolOutput::Answers(sheet)) => render_answers(sheet, limits.bounded_budget()),
         Some(ToolOutput::WorkflowRun(card)) => {
             let (card_lines, rows) = workflow_card::render(card, limits.width);
@@ -4533,6 +4700,7 @@ pub fn render_tool_content(
             source,
             chips,
             images: shifted_images(output_images, body_start).collect(),
+            badge,
         },
         limits.width,
     )
@@ -4594,10 +4762,46 @@ pub(crate) fn render_mcp_content(
             source,
             chips: Vec::new(),
             images: Vec::new(),
+            badge: None,
         },
         limits.width,
     );
     (content, card.has_raw_view)
+}
+
+/// `value` as one tree that rests whole, each row the node a click on it folds or opens.
+pub(crate) fn render_tree_content(
+    value: &Value,
+    folds: &TreeFolds,
+    limits: &RenderLimits,
+) -> ToolContent {
+    let (lines, source, nodes) =
+        tree_body(value, &folds.folded(0, false), limits.width).unwrap_or_default();
+    let rows = nodes
+        .into_iter()
+        .map(|node| {
+            node.map(|node| RowTarget::Node {
+                child: STANDALONE_CHILD,
+                tree: 0,
+                node,
+            })
+        })
+        .collect();
+    wrapped_content(
+        ToolContent {
+            highlights: Vec::new(),
+            links: LinkMap::none_for(&lines),
+            rows,
+            truncation: false,
+            scroll_spans: Vec::new(),
+            source: Some(source),
+            chips: Vec::new(),
+            images: Vec::new(),
+            badge: None,
+            lines,
+        },
+        limits.width,
+    )
 }
 
 /// Rows that all stand for `text` as a whole, so a selection touching any of them copies all of it,
@@ -4651,6 +4855,7 @@ fn wrapped_content(content: ToolContent, width: u16) -> ToolContent {
             .into_iter()
             .map(|span| wrapped.scroll_span(span))
             .collect(),
+        badge: content.badge,
         source: content.source.map(|source| wrapped.body(source)),
         chips: content
             .chips
@@ -4678,14 +4883,25 @@ fn merge_syntax_with_diff(
     emphasis: Style,
 ) -> Vec<Span<'static>> {
     let mut result = Vec::new();
+    let moved = theme::current().diff_moved;
 
     let syn_iter = syntax_spans
         .iter()
         .flat_map(|span| span.content.chars().map(move |c| (c, span.style)));
 
     let mut diff_iter = diff_spans.iter().flat_map(|ds| {
-        let bg = if ds.emphasized { emphasis } else { base };
-        ds.text.chars().map(move |_| bg)
+        let bg = match ds.kind {
+            SpanKind::Plain => base,
+            SpanKind::Changed | SpanKind::Whitespace => emphasis,
+            SpanKind::Moved(_) => moved,
+        };
+        ds.text.chars().flat_map(move |c| {
+            let columns = match c {
+                '\t' => TAB_SPACES.len(),
+                _ => 1,
+            };
+            iter::repeat_n(bg, columns)
+        })
     });
 
     let mut current_text = String::new();
@@ -4725,16 +4941,20 @@ mod tests {
     use crate::components::command_text::tests::{
         assert_command_coloured, coloured, styled_characters,
     };
-    use crate::components::tool_display::{AWAITING_APPROVAL, WRITING_COMMAND};
+    use crate::components::tool_display::{AWAITING_APPROVAL, HighlightRequest, WRITING_COMMAND};
+    use crate::diff_worker::SyntaxDiffs;
     use crate::markdown::{EXPAND_AFFORDANCE, TRUNCATION_PREFIX};
     use crate::provenance::Provenance;
+    use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
+    use caudra_agent::code::CODE_LANGUAGE;
     use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutput, HostedResult};
     use caudra_agent::tools::native::peers::{LIST_NAME, READ_NAME};
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
     use caudra_agent::tools::{
-        AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME,
+        AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, CODE_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME,
         FILE_GREP_TOOL_NAME, FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SKILL_TOOL_NAME,
-        TOOL_OUTPUT_TOOL_NAME, ToolEffect, WORKFLOW_TOOL_NAME,
+        TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
+        WORKFLOW_TOOL_NAME,
     };
     use caudra_agent::types::{Answer, Answerer, QuestionOption};
     use caudra_agent::{
@@ -4742,6 +4962,8 @@ mod tests {
         TextOutput,
     };
     use caudra_config::UiConfig;
+    use caudra_diff::Counterpart;
+    use caudra_storage::media::{MediaHash, StoredMedia};
     use serde_json::json;
     use std::{slice::from_ref, time::Duration};
     use test_case::test_case;
@@ -4749,21 +4971,54 @@ mod tests {
     fn plain(text: &str) -> DiffSpan {
         DiffSpan {
             text: text.into(),
-            emphasized: false,
+            kind: SpanKind::Plain,
         }
     }
 
-    use ratatui::style::Color;
+    use ratatui::style::{Color, Modifier};
 
     const READ_MAX_LINES: usize = 5;
+    const TEST_RS: &str = "test.rs";
+    const TAB_DRIFT: &str = "emphasis after a tab must stay on the characters that changed";
+    const DIFF_RECOMPUTED: &str = "a redraw of the same change must reuse its diff";
+    const LINE_ENGINE_FIRST: &str = "a card drawn before its syntax diff lands shows the line diff";
+    const SYNTAX_DIFF_LANDS: &str = "a card drawn after its syntax diff lands shows it";
+    const LANDING_CARD: &str = "landing";
+    const HTML_PREVIEW_TITLE: &str = "Preview title";
+    const HTML_PREVIEW_BYTES: u64 = 27;
     const TASK_CONTROL_TOOL: &str = "task_control";
     const HISTORY_ROW_FOLDS: &str = "a history row rests folded";
     const HISTORY_ROW_OPENS_WHOLE: &str = "a click opens a history row whole";
-    const DUMP_TARGET_MSG: &str = "a printed dict rests as a root row that a click opens";
-    const RHAI_PATH: &str = "automation.rhai";
+    const DUMP_TARGET_MSG: &str = "a printed object rests as a root row that a click opens";
+    const RHAI_PATH: &str = "checkout.rhai";
     const RHAI_CODE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"é\";";
     const RHAI_BEFORE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"old\";";
     const RHAI_PATCH: &str = "@@ -1,4 +1,4 @@\n /* comment\n let hidden = true;\n */\n-let message = \"old\";\n+let message = \"é\";\n";
+
+    /// Runs the job a diff card queues for its syntax diff, as the panel's
+    /// worker would, and caches what it found.
+    fn land_syntax_diff(path: &str, before: &str, after: &str) {
+        let output = Arc::new(ToolOutput::Diff {
+            path: path.to_owned(),
+            before: before.to_owned(),
+            after: after.to_owned(),
+            summary: String::new(),
+        });
+        let requests: Vec<HighlightRequest> =
+            render_tool_content(None, Some(&output), false, RenderLimits::default())
+                .highlights
+                .into_iter()
+                .map(|region| HighlightRequest {
+                    region,
+                    input: None,
+                    output: Some(Arc::clone(&output)),
+                })
+                .collect();
+        let mut diffs = SyntaxDiffs::manual();
+        diffs.request(LANDING_CARD, &requests);
+        diffs.finish_next();
+        diffs.landed();
+    }
 
     fn assert_rhai_code_content(input: Option<&ToolInput>, output: Option<&ToolOutput>) {
         let syntax = caudra_highlight::syntax_set()
@@ -4798,6 +5053,53 @@ mod tests {
                 styled_characters(&Line::from(fallback_span(code)))
             );
         }
+    }
+
+    #[test_case((); "html_preview_card")]
+    fn html_render_card_has_a_title_size_and_open_state(_: ()) {
+        let media = StoredMedia {
+            sha256: MediaHash::of(b"missing HTML preview fixture"),
+            bytes: HTML_PREVIEW_BYTES,
+            width: None,
+            height: None,
+        };
+        let output = ToolOutput::HtmlRender {
+            media,
+            title: Some(HTML_PREVIEW_TITLE.into()),
+            bytes: HTML_PREVIEW_BYTES,
+        };
+        let content = render_tool_content(
+            None,
+            Some(&output),
+            false,
+            RenderLimits {
+                width: 100,
+                ..RenderLimits::default()
+            },
+        );
+        let text = content
+            .lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(HTML_PREVIEW_TITLE));
+        assert!(text.contains(&format!("{HTML_PREVIEW_BYTES} bytes")));
+        assert!(text.contains("Preview unavailable."));
+        let entry = BatchToolEntry {
+            effect: ToolEffect::Isolated,
+            output: Some(output),
+            ..batch_entry(html_render::NAME, 0)
+        };
+        assert!(rests_open(&CardPolicy::default(), &entry));
+    }
+
+    #[test]
+    fn a_code_snippet_is_highlighted_as_typescript() {
+        assert_eq!(
+            caudra_highlight::syntax_for_token(CODE_LANGUAGE).name,
+            "TypeScript"
+        );
     }
 
     #[test_case(false; "code")]
@@ -5111,6 +5413,7 @@ mod tests {
             source: None,
             chips: Vec::new(),
             images: Vec::new(),
+            badge: None,
         };
 
         let wrapped = wrapped_content(content, CODE_CARD_WIDTH);
@@ -5446,7 +5749,16 @@ mod tests {
     #[test_case(76 ; "wide")]
     #[test_case(44 ; "narrow")]
     fn a_changed_row_fills_the_body_without_overflowing_it(body: u16) {
-        let lines = render_diff(None, "keep\nold\n", "keep\nnew\n", body);
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            "keep\nold\n",
+            "keep\nnew\n",
+            body,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
         let widths: Vec<usize> = lines.iter().map(line_width).collect();
 
         assert_eq!(
@@ -5462,7 +5774,16 @@ mod tests {
 
     #[test]
     fn an_unchanged_row_is_not_filled() {
-        let lines = render_diff(None, "keep\nold\n", "keep\nnew\n", 80);
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            "keep\nold\n",
+            "keep\nnew\n",
+            80,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
         let context = &lines[0];
 
         assert!(line_width(context) < 80, "{NO_TINT}");
@@ -5477,10 +5798,14 @@ mod tests {
     fn the_gutter_answers_to_the_room_it_has(width: u16, gutter: &str) {
         let lines = render_diff(
             None,
+            Path::new(TEST_RS),
             "fn f() {\nbody\n}\n",
             "fn f() {\n    body\n}\n",
             width,
-        );
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
         let reindented = lines
             .iter()
             .find(|line| line.spans[0].content.contains(MARK_REINDENTED))
@@ -5500,10 +5825,19 @@ mod tests {
     fn a_wrapped_block_draws_one_row_per_line() {
         let before = "fn f() {\n    work();\n}\n";
         let after = "fn f() {\n    if c {\n        work();\n    }\n}\n";
-        let rows: Vec<String> = render_diff(None, before, after, UNCONSTRAINED_WIDTH)
-            .iter()
-            .map(line_text)
-            .collect();
+        let rows: Vec<String> = render_diff(
+            None,
+            Path::new(TEST_RS),
+            before,
+            after,
+            UNCONSTRAINED_WIDTH,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0
+        .iter()
+        .map(line_text)
+        .collect();
 
         assert!(
             !rows.iter().any(|row| row.contains(MARK_REMOVED)),
@@ -5513,6 +5847,100 @@ mod tests {
             rows.iter()
                 .any(|row| row.contains(MARK_REINDENTED) && row.ends_with("        work();")),
             "{MARGIN_ONLY}: {rows:?}"
+        );
+    }
+
+    const SCOPE_ROW: &str = "a hunk whose definition is out of view is headed by its first line";
+    const SCOPED_BEFORE: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
+    const NARROW_SCOPE_WIDTH: u16 = 16;
+
+    const SCOPE_HEADER: &str = "...  fn area(&self) -> u32 {";
+
+    #[test_case(UNCONSTRAINED_WIDTH, SCOPE_HEADER ; "whole")]
+    #[test_case(NARROW_SCOPE_WIDTH, "...  fn area(&s\u{2026}" ; "cut_to_the_body")]
+    fn a_hunk_names_the_definition_it_sits_in(width: u16, expected: &str) {
+        let after = SCOPED_BEFORE.replace("a + b", "a + c");
+        land_syntax_diff(TEST_RS, SCOPED_BEFORE, &after);
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            SCOPED_BEFORE,
+            &after,
+            width,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
+
+        assert_eq!(line_text(&lines[0]), expected, "{SCOPE_ROW}: {lines:?}");
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .all(|span| span.content.trim().is_empty()
+                    || span.style == theme::current().tool_dim),
+            "{SCOPE_ROW}: {lines:?}"
+        );
+    }
+
+    const MOVE_DRAWN: &str = "a moved block is marked, banded as moved, and names its other end";
+    const MOVED_BEFORE: &str =
+        "fn moved() {\n    work();\n}\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n";
+    const MOVED_AFTER: &str =
+        "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nfn moved() {\n    work();\n}\n";
+    const MOVED_WIDTH: u16 = 60;
+
+    #[test]
+    fn a_moved_block_names_its_other_end() {
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            MOVED_BEFORE,
+            MOVED_AFTER,
+            MOVED_WIDTH,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
+        let moved: Vec<&Line> = lines
+            .iter()
+            .filter(|line| line.spans[0].content.contains(MARK_MOVED))
+            .collect();
+        let rows: Vec<String> = moved.iter().map(|line| line_text(line)).collect();
+        let band = theme::current().diff_moved.bg;
+
+        assert!(band.is_some(), "{MOVE_DRAWN}");
+        assert_eq!(moved.len(), 6, "{MOVE_DRAWN}: {rows:?}");
+        assert!(
+            rows[0].ends_with(&Counterpart::To(5).to_string()),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            rows[3].ends_with(&Counterpart::From(1).to_string()),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            moved.iter().all(|line| line.spans[1].style.bg == band
+                && line_width(line) == usize::from(MOVED_WIDTH)),
+            "{MOVE_DRAWN}: {moved:?}"
+        );
+    }
+
+    /// A patch's moves are found within its hunk, but named by file line.
+    #[test]
+    fn a_patch_hunk_names_moves_by_file_line() {
+        let patch = "@@ -10,7 +10,7 @@\n-fn moved() {\n-    work();\n-}\n let a = 1;\n let b = 2;\n let c = 3;\n let d = 4;\n+fn moved() {\n+    work();\n+}\n";
+        let rows = patch_text(&one_file(patch));
+
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with(&Counterpart::To(14).to_string())),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with(&Counterpart::From(10).to_string())),
+            "{MOVE_DRAWN}: {rows:?}"
         );
     }
 
@@ -5617,11 +6045,15 @@ mod tests {
         let after = "/*\nalpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\nNEW\ngolf\n*/\n";
 
         let lines = render_diff(
-            Some(caudra_highlight::syntax_for_path("test.rs")),
+            Some(caudra_highlight::syntax_for_path(TEST_RS)),
+            Path::new(TEST_RS),
             before,
             after,
             UNCONSTRAINED_WIDTH,
-        );
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
 
         let expected = fg_in_context("test.rs", "/*\nalpha\nbravo\ncharlie\n", "delta", "delta");
         assert_eq!(diff_fg(&lines, "delta"), expected);
@@ -5635,15 +6067,58 @@ mod tests {
         let after = "/*\ndoc\nfn x() {}\n";
 
         let lines = render_diff(
-            Some(caudra_highlight::syntax_for_path("test.rs")),
+            Some(caudra_highlight::syntax_for_path(TEST_RS)),
+            Path::new(TEST_RS),
             before,
             after,
             UNCONSTRAINED_WIDTH,
-        );
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
 
         let expected = fg_in_context("test.rs", "/*\ndoc\n", "fn x() {}", "fn");
         assert_eq!(diff_fg(&lines, "fn x() {}"), expected);
     }
+
+    #[test]
+    fn a_diff_card_spends_colour_only_on_the_rows_it_keeps() {
+        let before = "fn a() { let x = 1; }\nfn b() { let x = 1; }\nfn c() { let x = 1; }\n";
+        let after = before.replace("= 1", "= 2");
+        let draw = |syntax, coloured_rows| {
+            render_diff(
+                syntax,
+                Path::new(TEST_RS),
+                before,
+                &after,
+                UNCONSTRAINED_WIDTH,
+                &BatchViews::default(),
+                coloured_rows,
+            )
+            .0
+        };
+        let syntax = Some(caudra_highlight::syntax_for_path(TEST_RS));
+        let plain = draw(None, usize::MAX);
+        let whole = draw(syntax, usize::MAX);
+        let kept = draw(syntax, KEPT_ROWS);
+
+        assert_eq!(plain.len(), kept.len(), "{COLOUR_BUDGET}");
+        assert_ne!(
+            whole[KEPT_ROWS + 1],
+            plain[KEPT_ROWS + 1],
+            "{COLOUR_BUDGET}"
+        );
+        assert_eq!(kept[..=KEPT_ROWS], whole[..=KEPT_ROWS], "{COLOUR_BUDGET}");
+        assert_eq!(
+            kept[KEPT_ROWS + 1..],
+            plain[KEPT_ROWS + 1..],
+            "{COLOUR_BUDGET}"
+        );
+    }
+
+    const KEPT_ROWS: usize = 1;
+    const COLOUR_BUDGET: &str =
+        "rows past the kept ones must be drawn plain, the rest as if the budget were not there";
 
     const RUST_PATCH: &str = "@@ -1,2 +1,2 @@\n fn f() {}\n-let old = 1;\n+let new = 2;\n";
     const CONTEXT: &str = "fn f() {}";
@@ -5793,7 +6268,7 @@ mod tests {
             plain("abc"),
             DiffSpan {
                 text: "de".into(),
-                emphasized: true,
+                kind: SpanKind::Changed,
             },
         ];
         let result = merge_syntax_with_diff(&syn, &diff, base, emph);
@@ -5803,6 +6278,131 @@ mod tests {
         assert_eq!(result[0].style.bg, Some(Color::Red));
         assert_eq!(result[1].content.as_ref(), "de");
         assert_eq!(result[1].style.bg, Some(Color::Green));
+    }
+
+    #[test]
+    fn merge_syntax_with_diff_counts_a_tab_as_its_expanded_columns() {
+        let base = Style::new().bg(Color::Red);
+        let emph = Style::new().bg(Color::Green);
+        let syn = vec![Span::styled(format!("{TAB_SPACES}ab"), Style::new())];
+        let diff = vec![
+            plain("\ta"),
+            DiffSpan {
+                text: "b".into(),
+                kind: SpanKind::Changed,
+            },
+        ];
+        let result = merge_syntax_with_diff(&syn, &diff, base, emph);
+        let emphasized: String = result
+            .iter()
+            .filter(|span| span.style.bg == Some(Color::Green))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(emphasized, "b", "{TAB_DRIFT}");
+    }
+
+    #[test]
+    fn a_diff_card_reuses_the_diff_of_an_unchanged_change() {
+        let (path, before, after) = ("cached.rs", "fn a() {}\n", "fn b() {}\n");
+        land_syntax_diff(path, before, after);
+        let first = shown_diff(Path::new(path), before, after);
+        let again = shown_diff(Path::new(path), before, after);
+        assert!(Arc::ptr_eq(&first, &again), "{DIFF_RECOMPUTED}");
+    }
+
+    #[test]
+    fn a_diff_card_draws_the_line_engine_until_its_syntax_diff_lands() {
+        let path = "landing.rs";
+        let after = SCOPED_BEFORE.replace("a + b", "a + d");
+        let first_row = || {
+            line_text(
+                &render_diff(
+                    None,
+                    Path::new(path),
+                    SCOPED_BEFORE,
+                    &after,
+                    UNCONSTRAINED_WIDTH,
+                    &BatchViews::default(),
+                    usize::MAX,
+                )
+                .0[0],
+            )
+        };
+
+        assert_ne!(first_row(), SCOPE_HEADER, "{LINE_ENGINE_FIRST}");
+        land_syntax_diff(path, SCOPED_BEFORE, &after);
+        assert_eq!(first_row(), SCOPE_HEADER, "{SYNTAX_DIFF_LANDS}");
+    }
+
+    const REFLOW_BEFORE: &str = "fn f() {\n    g(1, 2, 3, 4)\n}\n";
+    const REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n";
+    const SHORT_REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2, 3, 4\n    )\n}\n";
+    const PYTHON_BEFORE: &str = "def f():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n";
+    const PYTHON_AFTER: &str =
+        "def f():\n    if x:\n        a = 1\n        b = 2\n        c = 3\n        d = 4\n";
+    const FOLDED_SUMMARY: &str = "~ 4 lines reformatted";
+    const REFORMATTED_WORDS: &str = "reformatted";
+    const FOLDED: &str = "a long run of reflowed lines draws as one summary row a click opens";
+    const NOT_FOLDED: &str = "a short run, and a reindent where margins carry meaning, draw whole";
+
+    #[test]
+    fn a_long_reflow_folds_to_one_row_until_opened() {
+        let path = "reflow.rs";
+        land_syntax_diff(path, REFLOW_BEFORE, REFLOW_AFTER);
+        let drawn = |views: &BatchViews| {
+            let (lines, rows, _) = render_diff(
+                None,
+                Path::new(path),
+                REFLOW_BEFORE,
+                REFLOW_AFTER,
+                UNCONSTRAINED_WIDTH,
+                views,
+                usize::MAX,
+            );
+            let texts: Vec<String> = lines.iter().map(line_text).collect();
+            (texts, rows)
+        };
+
+        let (folded, rows) = drawn(&BatchViews::default());
+        let summary = folded
+            .iter()
+            .position(|row| row.ends_with(FOLDED_SUMMARY))
+            .unwrap_or_else(|| panic!("{FOLDED}: {folded:?}"));
+        assert_eq!(folded.len(), 3, "{FOLDED}: {folded:?}");
+        assert_eq!(rows[summary], Some(RowTarget::Item(0)), "{FOLDED}");
+
+        let (opened, rows) = drawn(&BatchViews::default().toggled(0, false));
+        assert_eq!(opened.len(), 6, "{FOLDED}: {opened:?}");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| **row == Some(RowTarget::Item(0)))
+                .count(),
+            4,
+            "{FOLDED}"
+        );
+    }
+
+    #[test_case("short.rs", REFLOW_BEFORE, SHORT_REFLOW_AFTER; "short run")]
+    #[test_case("reindent.py", PYTHON_BEFORE, PYTHON_AFTER; "python reindent")]
+    fn a_run_that_must_not_fold_draws_whole(path: &str, before: &str, after: &str) {
+        land_syntax_diff(path, before, after);
+        let (lines, rows, _) = render_diff(
+            None,
+            Path::new(path),
+            before,
+            after,
+            UNCONSTRAINED_WIDTH,
+            &BatchViews::default(),
+            usize::MAX,
+        );
+
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line_text(line).contains(REFORMATTED_WORDS)),
+            "{NOT_FOLDED}: {lines:?}"
+        );
+        assert!(rows.iter().all(Option::is_none), "{NOT_FOLDED}");
     }
 
     #[test]
@@ -6336,7 +6936,10 @@ mod tests {
             .enumerate()
             .map(|(i, &t)| DiffSpan {
                 text: t.into(),
-                emphasized: i == 0,
+                kind: match i == 0 {
+                    true => SpanKind::Changed,
+                    false => SpanKind::Plain,
+                },
             })
             .collect();
         let result = merge_syntax_with_diff(&syn, &diff, base, emph);
@@ -6380,6 +6983,45 @@ mod tests {
 
     fn limits(views: BatchViews) -> RenderLimits {
         RenderLimits::new(false, PARENT_BUDGET, views, TOOL_LINES)
+    }
+
+    const RESULT_SUMMARY: &str = "Writer lock found";
+    const RESULT_ACK: &str = "Output recorded.";
+    const RESULT_REJECTED: &str = "Input does not match the required schema.";
+
+    #[test_case(BatchToolStatus::Success, RESULT_ACK; "accepted")]
+    #[test_case(BatchToolStatus::Error, RESULT_REJECTED; "rejected")]
+    fn a_returned_result_child_rests_open_as_its_tree(status: BatchToolStatus, reply: &str) {
+        let result = serde_json::json!({ "summary": RESULT_SUMMARY });
+        let output = ToolOutput::Plain(reply.into());
+        let reply_size = output.annotation(TokenScale::UNIT).unwrap();
+        let entry = BatchToolEntry {
+            summary: STRUCTURED_OUTPUT_TOOL.into(),
+            status,
+            annotation: Some(reply_size.clone()),
+            output: Some(output),
+            raw_input: Some(result.clone()),
+            ..batch_entry(STRUCTURED_OUTPUT_TOOL, 0)
+        };
+        let limits = limits(BatchViews::default()).with_width(200);
+        assert!(rests_open(&limits.policy, &entry));
+        let card = render_batch(from_ref(&entry), false, &limits);
+        let header = line_text(&card.lines[0]);
+        let text: String = card.lines.iter().map(line_text).collect();
+        let result_size = returned_result_size(&result, TokenScale::UNIT).unwrap();
+        assert!(header.contains(&result_size), "{header}");
+        assert!(!header.contains(&reply_size), "{header}");
+        assert!(!text.contains(STRUCTURED_OUTPUT_TOOL), "{text}");
+        let reply = text.find(reply);
+        let tree = text.find(RESULT_SUMMARY);
+        assert!(reply.is_some() && tree > reply, "{text}");
+        assert!(card.rows.contains(&Some(RowTarget::Node {
+            child: 0,
+            tree: 0,
+            node: json_tree::ROOT,
+        })));
+        assert_eq!(card.rows.len(), card.lines.len());
+        assert_eq!(card.links.rows.len(), card.lines.len());
     }
 
     const REPORT_TOOL: &str = "report_to_parent";
@@ -7996,6 +8638,58 @@ mod tests {
             assert_eq!(row.spans[0], SpanSource::Chrome, "{ADMITTED_METADATA_MSG}");
             assert_eq!(links[0], None, "{ADMITTED_METADATA_MSG}");
         }
+    }
+
+    const TASK_ROW_MODEL: &str = "anthropic/claude-opus-5-5";
+    const TASK_ROW_THINKING: &str = "xhigh";
+    const TASK_ROW_MSG: &str = "a batched task's row names its job in italics, then its model, \
+                                thinking level and tally, while it runs and once it settles";
+
+    #[test_case(BatchToolStatus::Running, NESTED_RUNNING ; "running")]
+    #[test_case(BatchToolStatus::Success, NESTED_SETTLED ; "settled")]
+    fn a_batched_task_row_names_its_job_and_what_it_runs_on(status: BatchToolStatus, verb: &str) {
+        let _clock = FrozenClock::at(Duration::ZERO);
+        let mut entries = admitted_task_entries(false, ADMITTED_RUNNING);
+        entries[ADMITTED_CHILD].status = status;
+        let title = entries[ADMITTED_CHILD].summary.clone();
+        let progress = retained_progress();
+        let tally = SubagentProgress::tally(progress.report.tools, progress.elapsed());
+        let limits = limits(BatchViews::default())
+            .with_width(ADMITTED_WIDE_WIDTH)
+            .with_progress(
+                Arc::new(HashMap::from([(ADMITTED_CHILD, progress)])),
+                Arc::default(),
+                Arc::default(),
+            )
+            .with_models(Arc::new(HashMap::from([(
+                ADMITTED_CHILD,
+                SubagentModel {
+                    model: TASK_ROW_MODEL.to_owned(),
+                    thinking: Some(TASK_ROW_THINKING.to_owned()),
+                },
+            )])));
+
+        let card = render_batch(&entries, false, &limits);
+
+        let row = card
+            .lines
+            .iter()
+            .find(|line| line_text(line).contains(verb))
+            .expect(TASK_ROW_MSG);
+        assert!(
+            line_text(row).contains(&format!(
+                "{verb} {title} ({TASK_ROW_MODEL} · {TASK_ROW_THINKING} · {tally}"
+            )),
+            "{TASK_ROW_MSG}: {}",
+            line_text(row)
+        );
+        assert!(
+            row.spans
+                .iter()
+                .any(|span| span.content == title
+                    && span.style.add_modifier.contains(Modifier::ITALIC)),
+            "{TASK_ROW_MSG}"
+        );
     }
 
     #[test]
