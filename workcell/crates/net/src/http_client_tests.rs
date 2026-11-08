@@ -1285,6 +1285,7 @@ async fn accept_and_a_custom_api_key_header_are_sent() {
     let options = with_headers(&[
         (http::header::ACCEPT, "application/json"),
         (HeaderName::from_static("x-api-key"), "api-secret"),
+        (http::header::USER_AGENT, CALLER_AGENT),
     ]);
     client
         .get_url(Url::parse(API_URL).unwrap(), options.clone())
@@ -1479,4 +1480,47 @@ async fn a_proxied_special_use_name_stays_refused_under_networks_alone() {
         .unwrap_err();
     assert_eq!(error.to_string(), public_refusal(LAN_URL));
     assert!(transport.requests.lock().unwrap().is_empty());
+}
+
+const CLIENT_AGENT: &str = "host/1.0";
+const CALLER_AGENT: &str = "caller/2.0";
+
+#[test_case(None, None, crate::user_agent() ; "workcells own by default")]
+#[test_case(Some(CLIENT_AGENT), None, CLIENT_AGENT ; "the clients when set")]
+#[test_case(Some(CLIENT_AGENT), Some(CALLER_AGENT), CALLER_AGENT ; "the callers over the clients")]
+#[tokio::test]
+async fn a_request_carries_one_user_agent(
+    client_agent: Option<&'static str>,
+    caller_agent: Option<&'static str>,
+    expected: &str,
+) {
+    let (client, transport) = fixture(
+        public_dns(&[API_HOST]),
+        vec![response(StatusCode::OK, HeaderMap::new(), &[])],
+    );
+    let client = match client_agent {
+        Some(agent) => client.with_user_agent(HeaderValue::from_static(agent)),
+        None => client,
+    };
+    let mut headers = HeaderMap::new();
+    if let Some(agent) = caller_agent {
+        headers.insert(http::header::USER_AGENT, HeaderValue::from_static(agent));
+    }
+    client
+        .get(
+            API_URL,
+            FetchOptions {
+                headers,
+                ..FetchOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let requests = transport.requests.lock().unwrap();
+    let sent = requests[0]
+        .headers
+        .get_all(http::header::USER_AGENT)
+        .iter()
+        .collect::<Vec<_>>();
+    assert_eq!(sent, [expected]);
 }

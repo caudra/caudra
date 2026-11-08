@@ -7,14 +7,15 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::common::{
-    MAX_NORMALIZED_ROWS, MAX_RESPONSE_BYTES, ProviderError, ProviderResults, USER_AGENT, limit,
-    timeout, transport_error,
+    MAX_NORMALIZED_ROWS, MAX_RESPONSE_BYTES, ProviderError, ProviderResults, limit, send, timeout,
+    transport_error,
 };
 use super::normalize::{MAX_QUERY_CHARS, collapse_whitespace_bounded, normalized_basic_result};
 use super::provider::{ProviderCatalogContract, WebsearchProvider};
 use crate::config::{Secret, SerpApiEngine};
 use crate::dependencies::{WebHttpRequest, WebHttpRequestKind};
 use crate::types::{TimeRange, WebsearchInput};
+use crate::user_agent::WebToolUserAgent;
 use crate::{WebToolDependencies, WebsearchBackend, WebsearchResult};
 
 const ENDPOINT: &str = "https://serpapi.com/search.json";
@@ -106,6 +107,7 @@ impl WebsearchProvider for SerpApiProvider {
         input: &WebsearchInput,
         query: &str,
         dependencies: &WebToolDependencies,
+        agent: &WebToolUserAgent,
         cancellation: CancellationToken,
     ) -> Result<ProviderResults, ProviderError> {
         let max = if self.engine == SerpApiEngine::Google {
@@ -123,17 +125,14 @@ impl WebsearchProvider for SerpApiProvider {
         );
         let mut headers = HeaderMap::new();
         headers.insert(
-            http::header::USER_AGENT,
-            HeaderValue::from_static(USER_AGENT),
-        );
-        headers.insert(
             http::header::ACCEPT,
             HeaderValue::from_static("application/json"),
         );
         let seconds = timeout(input);
-        let response = dependencies
-            .http
-            .execute(WebHttpRequest {
+        let response = send(
+            dependencies,
+            agent,
+            WebHttpRequest {
                 kind: WebHttpRequestKind::PinnedProvider,
                 method: Method::GET,
                 url,
@@ -144,14 +143,15 @@ impl WebsearchProvider for SerpApiProvider {
                 max_body_bytes: MAX_RESPONSE_BYTES,
                 cancellation,
                 private: Arc::default(),
-            })
-            .await
-            .map_err(|e| match transport_error(e, seconds) {
-                ProviderError::Cancelled => ProviderError::Cancelled,
-                ProviderError::Message(m) => {
-                    ProviderError::Message(format!("Failed to search SerpApi: {m}"))
-                }
-            })?;
+            },
+        )
+        .await
+        .map_err(|e| match transport_error(e, seconds) {
+            ProviderError::Cancelled => ProviderError::Cancelled,
+            ProviderError::Message(m) => {
+                ProviderError::Message(format!("Failed to search SerpApi: {m}"))
+            }
+        })?;
         if !response.status.is_success() {
             return Err(ProviderError::Message(format!(
                 "Failed to search SerpApi: SerpApi returned HTTP {}.",

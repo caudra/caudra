@@ -20,6 +20,7 @@ mod proxy;
 mod redirect;
 mod retry;
 mod transport;
+mod user_agent;
 
 #[cfg(test)]
 mod classification_property_tests;
@@ -44,9 +45,7 @@ pub use transport::{
     BodyStream, HttpTransport, ReqwestTransport, TransportError, TransportRequest,
     TransportResponse, TransportRoute,
 };
+pub use user_agent::user_agent;
 // Requests and responses are built from these crates' types, so a host names
 // them at exactly the version this client links instead of adding its own.
 pub use {bytes, http};
-
-/// The user agent used by generic Workcell network operations.
-pub const NETWORK_USER_AGENT: &str = "Workcell-Net/0.1";

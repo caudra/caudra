@@ -11,14 +11,15 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::common::{
-    MAX_NORMALIZED_ROWS, ProviderError, ProviderResults, USER_AGENT, blocking_error, limit,
-    timeout, transport_error,
+    MAX_NORMALIZED_ROWS, ProviderError, ProviderResults, blocking_error, limit, send, timeout,
+    transport_error,
 };
 use super::normalize::{MAX_QUERY_CHARS, collapse_whitespace_bounded, normalized_basic_result};
 use super::provider::{ProviderCatalogContract, WebsearchProvider};
 use crate::blocking;
 use crate::dependencies::{WebHttpRequest, WebHttpRequestKind};
 use crate::types::WebsearchInput;
+use crate::user_agent::WebToolUserAgent;
 use crate::{WebToolDependencies, WebsearchBackend, WebsearchResult};
 
 const ENDPOINT: &str = "https://mcp.exa.ai/mcp";
@@ -84,9 +85,10 @@ impl WebsearchProvider for ExaMcpProvider {
         input: &WebsearchInput,
         query: &str,
         dependencies: &WebToolDependencies,
+        agent: &WebToolUserAgent,
         cancellation: CancellationToken,
     ) -> Result<ProviderResults, ProviderError> {
-        search(input, query, dependencies, cancellation).await
+        search(input, query, dependencies, agent, cancellation).await
     }
 }
 
@@ -94,14 +96,16 @@ async fn search(
     input: &WebsearchInput,
     query: &str,
     dependencies: &WebToolDependencies,
+    agent: &WebToolUserAgent,
     cancellation: CancellationToken,
 ) -> Result<ProviderResults, ProviderError> {
     let limit = limit(input);
     let timeout = timeout(input);
     let deadline = Instant::now() + Duration::from_secs(timeout);
-    let response = dependencies
-        .http
-        .execute(WebHttpRequest {
+    let response = send(
+        dependencies,
+        agent,
+        WebHttpRequest {
             kind: WebHttpRequestKind::PinnedProvider,
             method: Method::POST,
             url: Url::parse(ENDPOINT).expect("fixed Exa MCP endpoint"),
@@ -126,14 +130,15 @@ async fn search(
             max_body_bytes: MAX_MCP_RESPONSE_BYTES,
             cancellation: cancellation.clone(),
             private: Arc::default(),
-        })
-        .await
-        .map_err(|error| match transport_error(error, timeout) {
-            ProviderError::Cancelled => ProviderError::Cancelled,
-            ProviderError::Message(message) => {
-                ProviderError::Message(format!("Failed to search Exa MCP: {message}"))
-            }
-        })?;
+        },
+    )
+    .await
+    .map_err(|error| match transport_error(error, timeout) {
+        ProviderError::Cancelled => ProviderError::Cancelled,
+        ProviderError::Message(message) => {
+            ProviderError::Message(format!("Failed to search Exa MCP: {message}"))
+        }
+    })?;
     if !response.status.is_success() {
         let hint = if response.status.as_u16() == 429 {
             " The credential-free Exa MCP service may be rate limited; retry later or configure another backend."
@@ -184,10 +189,6 @@ async fn search(
 
 fn headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::USER_AGENT,
-        HeaderValue::from_static(USER_AGENT),
-    );
     headers.insert(
         http::header::ACCEPT,
         HeaderValue::from_static("application/json, text/event-stream"),

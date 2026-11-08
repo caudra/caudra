@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::common::{
-    MAX_NORMALIZED_ROWS, MAX_RESPONSE_BYTES, ProviderError, ProviderResults, USER_AGENT,
-    blocking_error, limit, timeout, transport_error,
+    MAX_NORMALIZED_ROWS, MAX_RESPONSE_BYTES, ProviderError, ProviderResults, blocking_error, limit,
+    send, timeout, transport_error,
 };
 use super::normalize::{MAX_QUERY_CHARS, collapse_whitespace_bounded, normalized_basic_result};
 use super::provider::{ProviderCatalogContract, WebsearchProvider};
@@ -20,6 +20,7 @@ use crate::blocking;
 use crate::config::Secret;
 use crate::dependencies::{WebHttpRequest, WebHttpRequestKind};
 use crate::types::{TimeRange, WebsearchInput};
+use crate::user_agent::WebToolUserAgent;
 use crate::{WebToolDependencies, WebsearchBackend, WebsearchResult};
 
 const ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
@@ -113,6 +114,7 @@ impl WebsearchProvider for BraveProvider {
         input: &WebsearchInput,
         query: &str,
         dependencies: &WebToolDependencies,
+        agent: &WebToolUserAgent,
         cancellation: CancellationToken,
     ) -> Result<ProviderResults, ProviderError> {
         let result_limit = limit(input).min(20);
@@ -124,9 +126,10 @@ impl WebsearchProvider for BraveProvider {
         })?;
         let timeout = timeout(input);
         let deadline = Instant::now() + Duration::from_secs(timeout);
-        let response = dependencies
-            .http
-            .execute(WebHttpRequest {
+        let response = send(
+            dependencies,
+            agent,
+            WebHttpRequest {
                 kind: WebHttpRequestKind::PinnedProvider,
                 method: Method::GET,
                 url,
@@ -137,14 +140,15 @@ impl WebsearchProvider for BraveProvider {
                 max_body_bytes: MAX_RESPONSE_BYTES,
                 cancellation: cancellation.clone(),
                 private: Arc::default(),
-            })
-            .await
-            .map_err(|error| match transport_error(error, timeout) {
-                ProviderError::Cancelled => ProviderError::Cancelled,
-                ProviderError::Message(message) => {
-                    ProviderError::Message(format!("Failed to search Brave: {message}"))
-                }
-            })?;
+            },
+        )
+        .await
+        .map_err(|error| match transport_error(error, timeout) {
+            ProviderError::Cancelled => ProviderError::Cancelled,
+            ProviderError::Message(message) => {
+                ProviderError::Message(format!("Failed to search Brave: {message}"))
+            }
+        })?;
         if !response.status.is_success() {
             let hint = if matches!(response.status.as_u16(), 401 | 403) {
                 " Check the configured Brave API key."
@@ -248,10 +252,6 @@ fn lower_query(input: &WebsearchInput, query: &str, limit: usize) -> Url {
 
 fn headers(api_key: &str) -> Option<HeaderMap> {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::USER_AGENT,
-        HeaderValue::from_static(USER_AGENT),
-    );
     headers.insert(
         http::header::ACCEPT,
         HeaderValue::from_static("application/json"),

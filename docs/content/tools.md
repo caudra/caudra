@@ -394,7 +394,7 @@ Fetch content from a URL and return model-facing text.
 
 Every URL is checked before a connection opens. A private, loopback, link-local, or carrier-grade NAT address is refused, including an IPv6 form that maps to one, and so is a special-use name such as `localhost`, `.local`, or `home.arpa`. Every address a name resolves to must pass, and the connection goes only to those checked addresses. Up to 5 redirects are followed, each checked the same way, and a redirect to another origin carries only the `Accept`, `Accept-Language`, `Cache-Control`, `Pragma`, `Range`, and `User-Agent` headers. With a proxy configured, the proxy resolves the name and the URL checks still run locally. To let `webfetch` reach a local or tailnet server in local sessions, list it under [`[web]`](/docs/configuration/#web).
 
-Local sessions send a desktop browser's `User-Agent` and retry once with Caudra's own when Cloudflare answers with a bot challenge. Set `user_agent` under [`[web]`](/docs/configuration/#web) to send another.
+Local sessions send a desktop browser's `User-Agent` and retry once with Caudra's own when Cloudflare answers with a bot challenge. Set `user_agent` under [`[web]`](/docs/configuration/#web) to send another. `websearch` sends the same.
 
 Text is decoded in the character set the response declares through a byte-order mark, the `Content-Type` header, or an HTML `<meta>` tag, and as UTF-8 otherwise. Up to 5 MiB of a response is read, and the model receives at most 2,000 lines or 50 KiB. Cut text ends with a line that names the limit, such as `[truncated: showing 1999 of 2105 lines]`.
 

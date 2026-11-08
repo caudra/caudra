@@ -1,9 +1,13 @@
-use crate::WebsearchBackend;
-use crate::blocking::BlockingError;
-use crate::dependencies::WebHttpError;
-use crate::types::{WebsearchInput, WebsearchResult};
+use std::time::Instant;
 
-pub(super) const USER_AGENT: &str = "Workcell-ToolRuntime/0.1";
+use http::header::USER_AGENT;
+
+use crate::blocking::BlockingError;
+use crate::dependencies::{WebHttpError, WebHttpRequest, WebHttpResponse};
+use crate::types::{WebsearchInput, WebsearchResult};
+use crate::user_agent::{WebToolUserAgent, is_challenge};
+use crate::{WebToolDependencies, WebsearchBackend};
+
 pub(super) const MAX_SNIPPET_CHARS: usize = 320;
 pub(super) const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 pub(super) const MAX_NORMALIZED_ROWS: usize = 100;
@@ -38,6 +42,31 @@ pub(super) fn timeout(input: &WebsearchInput) -> u64 {
         .timeout_sec
         .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
         .min(MAX_TIMEOUT_SECONDS)
+}
+
+/// Send `request` as `agent`, and once more as its challenge-retry agent within
+/// the time left when a bot challenge refuses the first.
+pub(super) async fn send(
+    dependencies: &WebToolDependencies,
+    agent: &WebToolUserAgent,
+    mut request: WebHttpRequest,
+) -> Result<WebHttpResponse, WebHttpError> {
+    let deadline = Instant::now() + request.timeout;
+    request.headers.insert(USER_AGENT, agent.primary());
+    let Some(retry) = agent.challenge_retry() else {
+        return dependencies.http.execute(request).await;
+    };
+    let response = dependencies.http.execute(request.clone()).await?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !is_challenge(response.status, &response.headers)
+        || request.cancellation.is_cancelled()
+        || remaining.is_zero()
+    {
+        return Ok(response);
+    }
+    request.headers.insert(USER_AGENT, retry);
+    request.timeout = remaining;
+    dependencies.http.execute(request).await
 }
 
 pub(super) fn safe_transport_error(error: WebHttpError, timeout: u64) -> String {

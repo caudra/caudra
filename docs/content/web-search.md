@@ -63,7 +63,7 @@ Fallback can send a query to a backend you did not mean as your main one. When t
 
 `/settings` opens on the Web tab. It lists every backend with whether it is ready and where its settings come from: the config, the environment, or nowhere. Check a backend with `Space` to use it, move it up or down with `[` and `]` to change its place in the order, and click a mode or press `m` to switch to it. `d` clears your list so the default applies again. Opening a backend with `Enter` shows a form for its settings. Credentials stay masked, and saving one as plain text asks first, as `/env` does. Caudra writes the global `caudra.toml` and keeps your comments.
 
-Below the backends, the tab lists the [`[web]`](/docs/configuration/#web) keys for `webfetch`: `user_agent` and the private targets it may reach. `Enter` edits one and `d` resets it.
+Below the backends, the tab lists the [`[web]`](/docs/configuration/#web) keys for `webfetch`: `user_agent` and the private targets it may reach. `Enter` edits one and `d` resets it. Requests to the backends carry the same `User-Agent` as `webfetch`.
 
 When Caudra runs its tools on a remote Workcell, the backends and the mode are read-only, since web tools run there.
 

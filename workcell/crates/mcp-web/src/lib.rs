@@ -24,6 +24,7 @@ mod html;
 mod pdf;
 mod search;
 mod types;
+mod user_agent;
 
 #[cfg(feature = "mcp")]
 pub use catalog::catalog;
@@ -44,7 +45,7 @@ pub use environment::{
     WEB_CONFIGURATION_VARIABLES, WEBSEARCH_BACKEND_VARIABLE, WEBSEARCH_MODE_VARIABLE,
     resolve_web_configuration_with,
 };
-pub use fetch::{InvalidUserAgent, SharedWebfetchUserAgent, WebfetchError, WebfetchUserAgent};
+pub use fetch::WebfetchError;
 pub use group::{
     BACKEND_OUTSIDE_ALL_MODE_ERROR, PreparedWebOperation, PreparedWebfetch,
     PreparedWebfetchOperation, PreparedWebsearch, PreparedWebsearchOperation,
@@ -56,6 +57,7 @@ pub use types::{
     TimeRange, WebExecution, WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfAttachment,
     WebfetchPdfMode, WebsearchFallback, WebsearchInput, WebsearchOutput, WebsearchResult,
 };
+pub use user_agent::{InvalidUserAgent, SharedWebToolUserAgent, WebToolUserAgent};
 // Re-exported so a host configuring outbound egress needs only this crate.
 pub use workcell_net::{
     OperatorConfiguredPolicy, PrivateAllowlist, PrivateHost, PrivateNetwork, ProxyConfiguration,

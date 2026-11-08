@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::HeaderName;
-use http::{HeaderMap, Method, StatusCode};
+use http::header::{HeaderName, USER_AGENT};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -12,7 +12,7 @@ use url::Url;
 use crate::deadline::sleep_until_or_cancel;
 use crate::{
     DnsResolver, HttpTransport, NetError, PrivateAllowlist, ProxyConfiguration, ReqwestTransport,
-    RetryPolicy, TokioDnsResolver, UrlPolicy,
+    RetryPolicy, TokioDnsResolver, UrlPolicy, user_agent,
 };
 
 /// Largest request body [`HttpClient::request`] will send.
@@ -147,6 +147,7 @@ pub struct HttpClient {
     pub(crate) resolver: Arc<dyn DnsResolver>,
     pub(crate) transport: Arc<dyn HttpTransport>,
     pub(crate) proxy: ProxyConfiguration,
+    pub(crate) user_agent: HeaderValue,
 }
 
 impl Default for HttpClient {
@@ -179,6 +180,7 @@ impl HttpClient {
             resolver,
             transport,
             proxy: ProxyConfiguration::direct(),
+            user_agent: HeaderValue::from_static(user_agent()),
         }
     }
 
@@ -199,6 +201,14 @@ impl HttpClient {
     #[must_use]
     pub fn with_proxy(mut self, proxy: ProxyConfiguration) -> Self {
         self.proxy = proxy;
+        self
+    }
+
+    /// Send `user_agent` on every request whose headers name none, in place of
+    /// Workcell's own.
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: HeaderValue) -> Self {
+        self.user_agent = user_agent;
         self
     }
 
@@ -247,8 +257,9 @@ impl HttpClient {
     /// 308, re-sending its method and body, whatever the scope. A redirect that
     /// is not followed is returned as the final response, and one that would be
     /// followed past `max_redirects` is an error. Only idempotent methods are
-    /// retried.
-    pub async fn request(&self, request: RequestSpec) -> Result<BoundedResponse, NetError> {
+    /// retried. A request whose headers name no `User-Agent` sends the
+    /// client's.
+    pub async fn request(&self, mut request: RequestSpec) -> Result<BoundedResponse, NetError> {
         self.allowlist.validate_url(self.policy, &request.url)?;
         if let Some(length) = request
             .body
@@ -268,6 +279,11 @@ impl HttpClient {
                 name: name.as_str().to_owned(),
             });
         }
+        request
+            .options
+            .headers
+            .entry(USER_AGENT)
+            .or_insert_with(|| self.user_agent.clone());
         let options = &request.options;
         let deadline = Instant::now() + options.timeout;
         // Neither a transport failure nor a retry status proves the server did

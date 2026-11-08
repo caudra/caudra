@@ -77,7 +77,7 @@
         "redirect": "error",
         "headers": {
           "accept": "application/json",
-          "user-agent": "Workcell-ToolRuntime/0.1",
+          "user-agent": "workcell-conformance/1",
           "x-subscription-token": "brave-secret"
         }
       }

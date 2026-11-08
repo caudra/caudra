@@ -50,7 +50,8 @@ optional sections:
   is compared after UTF-8 loading.
 - `expected.requests`: exact request order when source/tests establish it.
 - `expected.requestIncludes` and `expected.requestExcludes`: request assertions for deliberately
-  concurrent or fallback discovery.
+  concurrent or fallback discovery. Runners send `User-Agent: workcell-conformance/1`, so request
+  assertions do not change with each release.
 - `expected.invariants`: allowlisted assertions where native image output is not byte-stable.
 - `normalization`: explicitly allowlisted unstable fields.
 

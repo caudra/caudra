@@ -127,7 +127,7 @@ impl WebConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "The `User-Agent` header `webfetch` sends. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires",
+            description: "The `User-Agent` header `webfetch` and `websearch` send. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires",
         },
     ];
 

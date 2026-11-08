@@ -55,7 +55,7 @@
         "headers": {
           "accept": "application/json, text/event-stream",
           "content-type": "application/json",
-          "user-agent": "Workcell-ToolRuntime/0.1"
+          "user-agent": "workcell-conformance/1"
         },
         "jsonBody": {
           "jsonrpc": "2.0",

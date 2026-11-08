@@ -4,7 +4,6 @@ mod input;
 mod output;
 mod pdf_response;
 mod sites;
-mod user_agent;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +24,6 @@ use crate::types::{WebfetchFormat, WebfetchOutput};
 pub(crate) use input::{NormalizedWebfetchInput, normalize_input};
 pub(crate) use output::utf8_prefix;
 use sites::{Fallback, Render, RenderContext, SiteAttempt, SitePage, SiteRenderError};
-pub use user_agent::{InvalidUserAgent, SharedWebfetchUserAgent, WebfetchUserAgent};
 
 const MIB: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 5 * MIB;

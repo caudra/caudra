@@ -77,6 +77,7 @@ pub(crate) async fn execute(
         ..input
     };
     let current_year = DateTime::<Utc>::from(dependencies.clock.now()).year();
+    let agent = dependencies.user_agent.current();
 
     let mut failures = Vec::new();
     for (index, provider) in candidates.iter().enumerate() {
@@ -94,7 +95,7 @@ pub(crate) async fn execute(
             adapted
         };
         match provider
-            .search(&attempt, &query, dependencies, cancellation.clone())
+            .search(&attempt, &query, dependencies, &agent, cancellation.clone())
             .await
         {
             Ok(found) => {

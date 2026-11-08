@@ -13,12 +13,15 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell_mcp_web::{
     Clock, IconProvider, IconRequest, PdfExtraction, PdfExtractionError, PdfExtractor,
-    WebHttpError, WebHttpRequest, WebHttpResponse, WebHttpTransport, WebToolDependencies,
-    WebToolGroup,
+    SharedWebToolUserAgent, WebHttpError, WebHttpRequest, WebHttpResponse, WebHttpTransport,
+    WebToolDependencies, WebToolGroup, WebToolUserAgent,
 };
 use workcell_source_icons::{
     ResolvedSourceIcon, SourceIconCacheInfo, SourceIconError, SourceIconSource,
 };
+
+/// The agent conformance fixtures expect, so they do not change with each release.
+pub(crate) const FIXTURE_USER_AGENT: &str = "workcell-conformance/1";
 
 pub(crate) const PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
@@ -165,6 +168,9 @@ pub(crate) fn dependencies(
         .with_timezone(&Utc);
     WebToolDependencies::new(http, icons, Arc::new(FixedClock(now.into())), pdf)
         .with_fixture_hostnames()
+        .with_user_agent(SharedWebToolUserAgent::new(
+            WebToolUserAgent::fixed(FIXTURE_USER_AGENT).expect("fixture user agent"),
+        ))
 }
 
 pub(crate) fn default_pdf() -> Arc<dyn PdfExtractor> {

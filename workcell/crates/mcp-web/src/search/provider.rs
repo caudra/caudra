@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::common::{ProviderError, ProviderResults};
 use crate::types::WebsearchInput;
+use crate::user_agent::WebToolUserAgent;
 use crate::{WebToolDependencies, WebsearchBackend};
 
 pub(crate) struct ProviderCatalogContract {
@@ -26,6 +27,7 @@ pub(crate) trait WebsearchProvider: Send + Sync + fmt::Debug {
         input: &WebsearchInput,
         query: &str,
         dependencies: &WebToolDependencies,
+        agent: &WebToolUserAgent,
         cancellation: CancellationToken,
     ) -> Result<ProviderResults, ProviderError>;
 }

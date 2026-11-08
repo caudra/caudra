@@ -66,7 +66,7 @@
         "url": "https://search.example.test/search?q=workcell&format=json&results_on_new_tab=0&pageno=1&categories=general%2Cnews&language=en&time_range=month&safesearch=1",
         "headers": {
           "accept": "application/json",
-          "user-agent": "Workcell-ToolRuntime/0.1"
+          "user-agent": "workcell-conformance/1"
         }
       }
     ]

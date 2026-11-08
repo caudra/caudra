@@ -7,7 +7,6 @@ use workcell_net::{BoundedResponse, FetchOptions, NetError, RetryPolicy};
 use crate::budget::ResolutionBudget;
 use crate::resolver::{ResolveSourceIconOptions, SourceIconError, SourceIconResolver};
 
-const USER_AGENT: &str = "Workcell-SourceIcons/0.1";
 const MAX_REDIRECTS: usize = 2;
 
 pub(crate) enum FetchOutcome {
@@ -76,10 +75,6 @@ impl SourceIconResolver {
         headers.insert(
             http::header::ACCEPT,
             HeaderValue::from_str(spec.accept).expect("static Accept value"),
-        );
-        headers.insert(
-            http::header::USER_AGENT,
-            HeaderValue::from_static(USER_AGENT),
         );
         if let Some(range) = spec
             .range

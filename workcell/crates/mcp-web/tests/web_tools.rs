@@ -18,11 +18,12 @@ use workcell_mcp_web::{
     BACKEND_OUTSIDE_ALL_MODE_ERROR, NativePdfExtractor, OperatorConfiguredPolicy, PdfExtraction,
     PdfExtractionError, PdfExtractor, PreparedWebOperation, PrivateAllowlist, PrivateHost,
     PrivateNetwork, STALE_WEBSEARCH_CONFIGURATION_ERROR, SerpApiEngine, SharedAllowlist,
-    SharedWebfetchUserAgent, UrlPolicy, WebExecution, WebHttpError, WebHttpRequestKind,
-    WebOperationError, WebOperationExecution, WebToolGroup, WebfetchError, WebfetchFormat,
-    WebfetchInput, WebfetchOutput, WebfetchPdfMode, WebfetchUserAgent, WebsearchBackend,
-    WebsearchConfigurationIssue, WebsearchConfigurationSource, WebsearchExecutionConfiguration,
-    WebsearchInput, WebsearchMode, catalog, resolve_web_configuration_with, specs,
+    SharedWebToolUserAgent, SystemClock, UrlPolicy, WebExecution, WebHttpError, WebHttpRequestKind,
+    WebOperationError, WebOperationExecution, WebToolDependencies, WebToolGroup, WebToolUserAgent,
+    WebfetchError, WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfMode,
+    WebsearchBackend, WebsearchConfigurationIssue, WebsearchConfigurationSource,
+    WebsearchExecutionConfiguration, WebsearchInput, WebsearchMode, catalog,
+    resolve_web_configuration_with, specs,
 };
 
 use support::*;
@@ -2904,14 +2905,14 @@ const CF_MITIGATED: &str = "cf-mitigated";
 const CF_CHALLENGE: &str = "challenge";
 
 fn agent_group(
-    user_agent: WebfetchUserAgent,
+    user_agent: WebToolUserAgent,
     responses: Vec<Result<workcell_mcp_web::WebHttpResponse, WebHttpError>>,
 ) -> (WebToolGroup, Arc<FakeHttp>) {
     let http = Arc::new(FakeHttp::with_responses(responses));
     let group = WebToolGroup::with_dependencies(
         WebsearchExecutionConfiguration::unconfigured(),
         dependencies(http.clone(), Arc::new(FakeIcons::default()), default_pdf())
-            .with_webfetch_user_agent(SharedWebfetchUserAgent::new(user_agent)),
+            .with_user_agent(SharedWebToolUserAgent::new(user_agent)),
     );
     (group, http)
 }
@@ -2972,7 +2973,7 @@ fn sent_agents(http: &FakeHttp) -> Vec<String> {
 #[tokio::test]
 async fn auto_retries_a_bot_challenge_as_its_identity() {
     let (group, http) = agent_group(
-        WebfetchUserAgent::auto(IDENTITY_AGENT).unwrap(),
+        WebToolUserAgent::auto(IDENTITY_AGENT).unwrap(),
         vec![refused_page(true), agent_page()],
     );
     let execution = fetch_as(&group, AGENT_PAGE_URL)
@@ -2988,7 +2989,7 @@ async fn auto_retries_a_bot_challenge_as_its_identity() {
 #[tokio::test]
 async fn auto_fails_a_plain_refusal_without_retrying() {
     let (group, http) = agent_group(
-        WebfetchUserAgent::auto(IDENTITY_AGENT).unwrap(),
+        WebToolUserAgent::auto(IDENTITY_AGENT).unwrap(),
         vec![refused_page(false)],
     );
     let error = fetch_as(&group, AGENT_PAGE_URL).await.unwrap_err();
@@ -2999,7 +3000,7 @@ async fn auto_fails_a_plain_refusal_without_retrying() {
 #[tokio::test]
 async fn a_fixed_agent_is_sent_once_even_when_challenged() {
     let (group, http) = agent_group(
-        WebfetchUserAgent::fixed(CUSTOM_AGENT).unwrap(),
+        WebToolUserAgent::fixed(CUSTOM_AGENT).unwrap(),
         vec![refused_page(true)],
     );
     let error = fetch_as(&group, AGENT_PAGE_URL).await.unwrap_err();
@@ -3010,7 +3011,7 @@ async fn a_fixed_agent_is_sent_once_even_when_challenged() {
 #[tokio::test]
 async fn a_site_rule_keeps_its_own_agent() {
     let (group, http) = agent_group(
-        WebfetchUserAgent::fixed(CUSTOM_AGENT).unwrap(),
+        WebToolUserAgent::fixed(CUSTOM_AGENT).unwrap(),
         vec![Ok(response(
             REDDIT_THREAD_RSS_URL,
             StatusCode::OK,
@@ -3024,4 +3025,124 @@ async fn a_site_rule_keeps_its_own_agent() {
     let agents = sent_agents(&http);
     assert_eq!(agents.len(), 1);
     assert!(agents[0].starts_with(REDDIT_USER_AGENT_PREFIX));
+}
+
+const SEARCH_URL: &str = "https://search.example.test/search";
+const SEARCH_RESULT_TITLE: &str = "Found as asked";
+const BRAVE_URL: &str = "https://api.search.brave.com/res/v1/web/search";
+const SEARXNG_FORBIDDEN_ERROR: &str = "Failed to search SearXNG: SearXNG returned HTTP 403.";
+
+fn search_group(
+    configuration: WebsearchExecutionConfiguration,
+    dependencies: WebToolDependencies,
+) -> WebToolGroup {
+    WebToolGroup::with_dependencies(configuration, dependencies)
+}
+
+fn agent_dependencies(
+    user_agent: WebToolUserAgent,
+    responses: Vec<Result<workcell_mcp_web::WebHttpResponse, WebHttpError>>,
+) -> (WebToolDependencies, Arc<FakeHttp>) {
+    let http = Arc::new(FakeHttp::with_responses(responses));
+    let dependencies = dependencies(http.clone(), Arc::new(FakeIcons::default()), default_pdf())
+        .with_user_agent(SharedWebToolUserAgent::new(user_agent));
+    (dependencies, http)
+}
+
+fn search_results(url: &str) -> Result<workcell_mcp_web::WebHttpResponse, WebHttpError> {
+    let body =
+        json!({"results": [{"title": SEARCH_RESULT_TITLE, "url": "https://result.example.test/"}]});
+    Ok(response(
+        url,
+        StatusCode::OK,
+        Some("application/json"),
+        Bytes::from(serde_json::to_vec(&body).expect("json")),
+    ))
+}
+
+fn refused_search(challenged: bool) -> Result<workcell_mcp_web::WebHttpResponse, WebHttpError> {
+    let mut refusal = response(
+        SEARCH_URL,
+        StatusCode::FORBIDDEN,
+        Some("text/html"),
+        Bytes::from_static(b"<p>blocked</p>"),
+    );
+    if challenged {
+        refusal
+            .headers
+            .insert(CF_MITIGATED, HeaderValue::from_static(CF_CHALLENGE));
+    }
+    Ok(refusal)
+}
+
+#[tokio::test]
+async fn websearch_retries_a_bot_challenge_as_its_identity() {
+    let (dependencies, http) = agent_dependencies(
+        WebToolUserAgent::auto(IDENTITY_AGENT).unwrap(),
+        vec![refused_search(true), search_results(SEARCH_URL)],
+    );
+    let group = search_group(
+        WebsearchExecutionConfiguration::searxng(SEARCH_URL),
+        dependencies,
+    );
+    let result = call(&group, "websearch", json!({"query": "agents"})).await;
+    assert_eq!(
+        result.structured_content.expect("structured")["results"][0]["title"],
+        SEARCH_RESULT_TITLE
+    );
+    let agents = sent_agents(&http);
+    assert_eq!(agents.len(), 2);
+    assert!(agents[0].starts_with(BROWSER_AGENT_PREFIX));
+    assert_eq!(agents[1], IDENTITY_AGENT);
+}
+
+#[tokio::test]
+async fn websearch_fails_a_plain_refusal_without_retrying() {
+    let (dependencies, http) = agent_dependencies(
+        WebToolUserAgent::auto(IDENTITY_AGENT).unwrap(),
+        vec![refused_search(false)],
+    );
+    let group = search_group(
+        WebsearchExecutionConfiguration::searxng(SEARCH_URL),
+        dependencies,
+    );
+    let result = call(&group, "websearch", json!({"query": "agents"})).await;
+    assert!(text(&result).contains(SEARXNG_FORBIDDEN_ERROR));
+    assert_eq!(http.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn websearch_sends_a_fixed_agent_as_written() {
+    let (dependencies, http) = agent_dependencies(
+        WebToolUserAgent::fixed(CUSTOM_AGENT).unwrap(),
+        vec![Ok(response(
+            BRAVE_URL,
+            StatusCode::OK,
+            Some("application/json"),
+            Bytes::from_static(b"{\"web\":{\"results\":[]}}"),
+        ))],
+    );
+    let group = search_group(
+        WebsearchExecutionConfiguration::brave("brave-secret"),
+        dependencies,
+    );
+    call(&group, "websearch", json!({"query": "agents"})).await;
+    assert_eq!(sent_agents(&http), [CUSTOM_AGENT]);
+}
+
+#[tokio::test]
+async fn websearch_sends_workcells_own_agent_by_default() {
+    let http = Arc::new(FakeHttp::with_responses(vec![search_results(SEARCH_URL)]));
+    let group = search_group(
+        WebsearchExecutionConfiguration::searxng(SEARCH_URL),
+        WebToolDependencies::new(
+            http.clone(),
+            Arc::new(FakeIcons::default()),
+            Arc::new(SystemClock),
+            default_pdf(),
+        )
+        .with_fixture_hostnames(),
+    );
+    call(&group, "websearch", json!({"query": "agents"})).await;
+    assert_eq!(sent_agents(&http), [workcell_net::user_agent()]);
 }

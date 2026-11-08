@@ -10,10 +10,9 @@ use url::Url;
 
 use super::content;
 use crate::types::WebfetchFormat;
+use crate::user_agent::is_challenge;
 
 const RULES: &[&dyn SiteRule] = &[&reddit::Reddit];
-const CF_MITIGATED: &str = "cf-mitigated";
-const CF_CHALLENGE: &str = "challenge";
 
 pub(crate) trait SiteRule: Sync {
     /// The attempts that read `url`, or `None` to fetch it unchanged.
@@ -49,13 +48,7 @@ impl Fallback {
         match self {
             Self::Never => false,
             Self::Statuses(statuses) => statuses.contains(&status),
-            Self::Challenge => {
-                status == StatusCode::FORBIDDEN
-                    && headers
-                        .get(CF_MITIGATED)
-                        .and_then(|value| value.to_str().ok())
-                        .is_some_and(|value| value.contains(CF_CHALLENGE))
-            }
+            Self::Challenge => is_challenge(status, headers),
         }
     }
 }
@@ -108,37 +101,4 @@ fn site_headers(
     let mut headers = content::headers(format, HeaderValue::from_static(user_agent));
     headers.insert(http::header::ACCEPT, HeaderValue::from_static(accept));
     headers
-}
-
-#[cfg(test)]
-mod tests {
-    use test_case::test_case;
-
-    use super::*;
-
-    const CHALLENGED: &str = "challenge";
-    const MANAGED: &str = "managed";
-
-    fn mitigated(value: Option<&'static str>) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        if let Some(value) = value {
-            headers.insert(CF_MITIGATED, HeaderValue::from_static(value));
-        }
-        headers
-    }
-
-    #[test_case(StatusCode::FORBIDDEN, Some(CHALLENGED), true; "a_challenge")]
-    #[test_case(StatusCode::FORBIDDEN, None, false; "a_plain_refusal")]
-    #[test_case(StatusCode::FORBIDDEN, Some(MANAGED), false; "another_mitigation")]
-    #[test_case(StatusCode::TOO_MANY_REQUESTS, Some(CHALLENGED), false; "another_status")]
-    fn a_challenge_falls_back_only_on_cloudflares_answer(
-        status: StatusCode,
-        header: Option<&'static str>,
-        expected: bool,
-    ) {
-        assert_eq!(
-            Fallback::Challenge.applies(status, &mitigated(header)),
-            expected
-        );
-    }
 }

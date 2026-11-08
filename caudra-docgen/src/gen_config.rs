@@ -647,13 +647,13 @@ fn write_web_section(out: &mut String) {
          allow_private_hosts = [\"100.64.0.2:8787\", \"localhost:3000\", \"[fd7a::1]:80\"]\n\
          allow_private_networks = [\"tailscale\", \"10.20.0.0/16\"]\n\
          ```\n\n\
-         With `user_agent = \"auto\"`, `webfetch` sends the `User-Agent` of a current desktop \
-         Chrome. When Cloudflare answers with status 403 and a `cf-mitigated: challenge` header, \
-         it retries the page once with Caudra's own, such as \
+         With `user_agent = \"auto\"`, `webfetch` and `websearch` send the `User-Agent` of a \
+         current desktop Chrome. When Cloudflare answers with status 403 and a `cf-mitigated: challenge` header, \
+         they retry the request once with Caudra's own, such as \
          `caudra/0.2.0 (linux; x86_64; abc1234)`. Any other value is sent as written, with no \
          retry. The value must be printable ASCII. Sites with their own rule, such as Reddit, \
-         keep the `User-Agent` that site requires. A remote workspace or a sandbox sends its own \
-         Workcell's `User-Agent`.\n\n\
+         keep the `User-Agent` that site requires. A remote workspace or a sandbox sends \
+         Workcell's, such as `workcell/0.2.0 (linux; x86_64)`.\n\n\
          An `allow_private_hosts` entry admits one host name or address on one port, whatever \
          the name resolves to. An `allow_private_networks` entry admits any port, and a name \
          only when every address it resolves to is public or inside a listed network. It takes \

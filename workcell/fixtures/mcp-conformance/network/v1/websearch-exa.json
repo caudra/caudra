@@ -67,7 +67,7 @@
         "redirect": "error",
         "headers": {
           "content-type": "application/json",
-          "user-agent": "Workcell-ToolRuntime/0.1",
+          "user-agent": "workcell-conformance/1",
           "x-api-key": "exa-secret"
         },
         "jsonBody": {

@@ -13,7 +13,7 @@ use url::Url;
 
 use super::common::{
     MAX_NORMALIZED_ROWS, MAX_RESPONSE_BYTES, MAX_SNIPPET_CHARS, ProviderError, ProviderResults,
-    USER_AGENT, blocking_error, limit, timeout, transport_error,
+    blocking_error, limit, send, timeout, transport_error,
 };
 use super::normalize::{
     MAX_QUERY_CHARS, bounded_highlights, collapse_whitespace_bounded, normalized_basic_result,
@@ -23,6 +23,7 @@ use crate::blocking;
 use crate::config::Secret;
 use crate::dependencies::{WebHttpRequest, WebHttpRequestKind};
 use crate::types::{TimeRange, WebsearchInput};
+use crate::user_agent::WebToolUserAgent;
 use crate::{WebToolDependencies, WebsearchBackend};
 
 const ENDPOINT: &str = "https://api.exa.ai/search";
@@ -92,6 +93,7 @@ impl WebsearchProvider for ExaProvider {
         input: &WebsearchInput,
         query: &str,
         dependencies: &WebToolDependencies,
+        agent: &WebToolUserAgent,
         cancellation: CancellationToken,
     ) -> Result<ProviderResults, ProviderError> {
         search(
@@ -99,6 +101,7 @@ impl WebsearchProvider for ExaProvider {
             query,
             self.api_key.expose(),
             dependencies,
+            agent,
             cancellation,
         )
         .await
@@ -110,6 +113,7 @@ async fn search(
     query: &str,
     api_key: &str,
     dependencies: &WebToolDependencies,
+    agent: &WebToolUserAgent,
     cancellation: CancellationToken,
 ) -> Result<ProviderResults, ProviderError> {
     let limit = limit(input);
@@ -120,9 +124,10 @@ async fn search(
     let timeout = timeout(input);
     // Provider transfer and bounded JSON parsing share one deadline.
     let deadline = Instant::now() + Duration::from_secs(timeout);
-    let response = dependencies
-        .http
-        .execute(WebHttpRequest {
+    let response = send(
+        dependencies,
+        agent,
+        WebHttpRequest {
             kind: WebHttpRequestKind::PinnedProvider,
             method: Method::POST,
             url: Url::parse(ENDPOINT).expect("fixed Exa endpoint"),
@@ -133,14 +138,15 @@ async fn search(
             max_body_bytes: MAX_RESPONSE_BYTES,
             cancellation: cancellation.clone(),
             private: Arc::default(),
-        })
-        .await
-        .map_err(|error| match transport_error(error, timeout) {
-            ProviderError::Cancelled => ProviderError::Cancelled,
-            ProviderError::Message(message) => {
-                ProviderError::Message(format!("Failed to search Exa: {message}"))
-            }
-        })?;
+        },
+    )
+    .await
+    .map_err(|error| match transport_error(error, timeout) {
+        ProviderError::Cancelled => ProviderError::Cancelled,
+        ProviderError::Message(message) => {
+            ProviderError::Message(format!("Failed to search Exa: {message}"))
+        }
+    })?;
     if !response.status.is_success() {
         let hint = if matches!(response.status.as_u16(), 401 | 403) {
             " Check the configured Exa API key."
@@ -226,10 +232,6 @@ fn lower_body(
 
 fn headers(api_key: &str) -> Option<HeaderMap> {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::USER_AGENT,
-        HeaderValue::from_static(USER_AGENT),
-    );
     headers.insert(
         http::header::ACCEPT,
         HeaderValue::from_static("application/json"),
