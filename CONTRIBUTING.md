@@ -88,6 +88,12 @@ export WORKCELL_JS_GUEST_WASM="$PWD/target/js-guest/js-guest.wasm"
 export WORKCELL_TYPESCRIPT_JS_GZ="$PWD/target/js-guest/typescript.js.gz"
 ```
 
+Make targets that run Cargo share one jobserver with every other checkout on the machine, so two worktrees building at once split the CPUs instead of each starting one job per CPU. The first of them starts a keeper process that holds `BUILD_JOBS` tokens, the CPU count by default. `make jobserver-status` shows how many tokens are free. A Cargo killed with `SIGKILL` never returns its tokens, and `make jobserver-reset` replaces the keeper, which also applies a changed `BUILD_JOBS`. `JOBSERVER=` turns the shared limit off for one command, and so does setting `CARGO_MAKEFLAGS` yourself. Windows has no shared limit. Cargo run directly ignores it unless you export the flags in your shell:
+
+```sh
+export CARGO_MAKEFLAGS="$(python3 scripts/host-jobserver.py ensure)"
+```
+
 Run tests with nextest rather than `cargo test`. nextest gives every test its own process, and some UI tests share global state that a single process would mix up.
 
 Debug builds leave out debug info for dependencies and vendored C code, which keeps linking fast. Caudra's own crates keep it. To step into one dependency in a debugger, add `[profile.dev.package.<name>] debug = true` to `Cargo.toml`.

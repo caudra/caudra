@@ -57,6 +57,8 @@ SWEEP = "sweep"
 WEB_UI = ["--features", "caudra-serve/web-ui"]
 NEXTEST_RUN = ["nextest", "run", "--workspace"]
 FULL_SUITE = "running the full suite"
+JOBSERVER = "jobserver"
+JOBSERVER_FLAGS = "-j --jobserver-auth=fifo:/fixture/jobserver.fifo"
 PROBE = f"""import json, os, subprocess, sys, tempfile
 from pathlib import Path
 kind, *args = sys.argv[1:]
@@ -64,13 +66,17 @@ guest = os.environ.get('WORKCELL_JS_GUEST_WASM')
 is_guest = kind == 'python' and args == ['scripts/build-js-guest.py']
 is_guest_lint = kind == 'python' and args == ['scripts/build-js-guest.py', '--lint']
 is_sweep = kind == 'python' and args == ['scripts/sweep-incremental.py']
+is_jobserver = kind == 'python' and args == ['scripts/host-jobserver.py', 'ensure']
 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
         dir=os.environ['TEST_RECORDS'], suffix='.json', delete=False) as record:
     json.dump({{'kind': 'guest' if is_guest
-        else 'guest-lint' if is_guest_lint else 'sweep' if is_sweep else kind,
-        'args': args, 'guest': guest,
+        else 'guest-lint' if is_guest_lint else 'sweep' if is_sweep
+        else {JOBSERVER!r} if is_jobserver else kind,
+        'args': args, 'guest': guest, 'jobserver': os.environ.get('CARGO_MAKEFLAGS'),
         'env': {{name: os.environ.get(name) for name in {CACHE_VARIABLES!r}}}}}, record)
-if is_guest:
+if is_jobserver:
+    print({JOBSERVER_FLAGS!r})
+elif is_guest:
     if os.environ.get('TEST_FAIL_GUEST'):
         sys.exit(7)
     Path(guest).parent.mkdir(parents=True, exist_ok=True)
@@ -102,6 +108,7 @@ class MakeTests(unittest.TestCase):
             "GIT_CEILING_DIRECTORIES": str(self.root.parent),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
+            "JOBSERVER": "",
         }
         for key in (
             "MAKEFLAGS",
@@ -111,6 +118,7 @@ class MakeTests(unittest.TestCase):
             "ARGS",
             "SCCACHE",
             "TEST_BASE",
+            "CARGO_MAKEFLAGS",
             *CACHE_VARIABLES,
             *WRAPPER_VARIABLES,
         ):
@@ -428,6 +436,29 @@ class MakeTests(unittest.TestCase):
         [script] = self.records()
         self.assertEqual(script["kind"], "python")
         self.assertEqual(script["args"], ["scripts/feature-parity.py"])
+
+    def jobserver_runs(self, caller_flags: str | None = None):
+        if caller_flags is not None:
+            self.env["CARGO_MAKEFLAGS"] = caller_flags
+        result = self.run_make("build", "check")
+        self.env.pop("CARGO_MAKEFLAGS", None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = self.all_records()
+        return (
+            sum(record["kind"] == JOBSERVER for record in records),
+            {record["jobserver"] for record in records if record["kind"] == "cargo"},
+        )
+
+    def test_cargo_targets_share_one_host_jobserver_unless_opted_out(self):
+        self.assertEqual(self.jobserver_runs(), (0, {None}))
+        del self.env["JOBSERVER"]
+        self.assertEqual(self.jobserver_runs(), (1, {JOBSERVER_FLAGS}))
+        self.assertEqual(self.jobserver_runs("-j8"), (0, {"-j8"}))
+
+    def test_help_starts_no_jobserver(self):
+        del self.env["JOBSERVER"]
+        self.assertEqual(self.run_make().returncode, 0)
+        self.assertEqual(self.all_records(), [])
 
     def cache_environments(self, *arguments: str):
         result = self.run_make(*arguments)

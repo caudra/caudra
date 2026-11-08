@@ -55,6 +55,8 @@ Every member depends on the hakari-managed `workspace-hack` so `-p` and `--works
 
 Make uses `sccache` when it is installed (`scripts/cargo-cache.mk`); `SCCACHE=` opts out. Never share `CARGO_TARGET_DIR` between worktrees.
 
+Make's Cargo targets share one jobserver across every checkout on the host (`scripts/host-jobserver.py`, `BUILD_JOBS` tokens, default the CPU count). `JOBSERVER=` opts out, `make jobserver-status` shows free tokens, and `make jobserver-reset` restarts it after a killed build. Plain Cargo ignores it unless you export `CARGO_MAKEFLAGS="$(python3 scripts/host-jobserver.py ensure)"`.
+
 For long, serial mutation campaigns, measure speed and disk use, and clean up campaign-created caches. Test narrowly and fail fast, but run remaining relevant tests before declaring survivors.
 
 ## Nix
