@@ -15,19 +15,20 @@ use caudra_agent::automation::catalog::{Frontend, UNAVAILABLE_IN_SDK};
 use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
 use caudra_agent::prompt::WORKING_DIRECTORY_LABEL;
 use caudra_agent::remote_project_context::load_remote_project_context;
-use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
+use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores, fetch_index, holder_of};
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::{AgentMode, StoredSession};
 use caudra_automation::request::{AutomationRequest, AutomationResponse, ProfileArming};
 use caudra_automation::snapshot::{ArmOrigin, AutomationSnapshot, Availability};
-use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags};
+use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, SnapshotsConfig};
 use caudra_providers::model::Model;
 use caudra_providers::provider::Provider;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
-use caudra_storage::sessions::SessionLease;
+use caudra_storage::sessions::{PermissionMode, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, paths};
+use caudra_workcell::WorkcellHost;
 use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, ByteContent, CollectionRevision, CwdHandle,
     ListPage, ListRequest, OperationId, ProjectAsset, ProjectAssetContent, ProjectAssetKind,
@@ -84,6 +85,10 @@ const RESUMED_CWD: &str = "resumed";
 const LEGACY_PLAN_OWNER: &str = "legacy-session";
 const LEGACY_PLAN: &str = "# The plan the session was stored with";
 const PLAN_EXTENSION: &str = "md";
+const WRITE_CALL: &str = "write-1";
+const WRITTEN: &str = "notes.txt";
+const WRITTEN_CONTENT: &str = "ship it\n";
+const RECORDED_WHILE_OFF: &str = "a tab session records its writes only while snapshots are on";
 
 /// A sandbox whose project holds one instruction file, saying `rule`.
 struct Sandbox {
@@ -643,6 +648,70 @@ fn a_tab_session_records_its_changes_in_the_tabs_stores() {
 
         let asked = locked(&asked);
         assert!(asked.contains(&cwd), "{asked:?}");
+    });
+}
+
+/// A tab session whose turn writes a file records the write in the tab's stores only while
+/// snapshots are on.
+#[test_case(true; "on")]
+#[test_case(false; "off")]
+fn a_tab_session_records_its_changes_only_while_snapshots_are_on(enabled: bool) {
+    isolated(|| {
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            let mut params = params(SELECTED_SPEC, models);
+            let resolve = Arc::clone(&params.runtime_resolver);
+            params.runtime_resolver = Arc::new(move |cwd, stored| {
+                let runtime = resolve(cwd.clone(), stored)?;
+                WorkcellHost::new(&cwd)
+                    .map_err(|error| error.to_string())?
+                    .register(&runtime.registry)
+                    .map_err(|error| error.to_string())?;
+                Ok(AcpRuntime {
+                    seed_permission_mode: Some(PermissionMode::Yolo),
+                    snapshots: SnapshotsConfig {
+                        enabled,
+                        ..runtime.snapshots
+                    },
+                    ..runtime
+                })
+            });
+            params
+        });
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let service = WorkcellHost::new(&cwd)
+            .unwrap()
+            .change_service(&cwd, &StateDir::resolve().unwrap());
+        let store = Arc::clone(&service);
+        let factory: ChangeServiceFactory = Arc::new(move |_: &Path| Some(Arc::clone(&store)));
+        let tab = TabParams {
+            change_stores: Some(ChangeStores::new(Some(factory))),
+            ..TabParams::default()
+        };
+        script.reply(Reply::FileWrite {
+            id: WRITE_CALL,
+            path: WRITTEN,
+            content: WRITTEN_CONTENT,
+        });
+        script.reply(Reply::Text(REPLY));
+
+        let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+        let id = attachment.events.snapshot.session_id.unwrap();
+        queue(&attachment, PROMPT, AgentMode::Build);
+        let mut heard = attachment.events.snapshot.sequence;
+        texts_until_reply(&attachment.events, &mut heard);
+        host.shutdown();
+        let index = smol::block_on(fetch_index(service.as_ref(), &holder_of(id).unwrap()));
+
+        assert_eq!(
+            fs::read_to_string(cwd.join(WRITTEN)).unwrap(),
+            WRITTEN_CONTENT
+        );
+        assert_eq!(
+            index.map(|index| !index.marks.is_empty()),
+            Ok(enabled),
+            "{RECORDED_WHILE_OFF}"
+        );
     });
 }
 
