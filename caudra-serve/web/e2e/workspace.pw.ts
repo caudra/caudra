@@ -81,22 +81,20 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
     await tabs.getByRole("button", { name: label, exact: true }).click()
     await expect(page.getByTestId("workbench-unavailable")).toContainText("Choose a session in a Git worktree")
   }
-  for (const label of ["Browser"]) {
-    await tabs.getByRole("button", { name: label, exact: true }).click()
-    await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
-    await expect(page.getByRole("button", { name: "New browser tab" })).toBeEnabled()
-  }
   if (phone) {
-    await expect(page.getByRole("heading", { name: "Browser", exact: true })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "Changes", exact: true })).toBeVisible()
     await page.goto(`${new URL(page.url()).pathname}?panel=preview`)
   } else await tabs.getByRole("button", { name: "Preview", exact: true }).click()
   await expect(page.getByText("Open media from the conversation to preview it here.")).toBeVisible()
   await page.getByRole("button", { name: "Close panel", exact: true }).click()
   await page.getByRole("button", { name: "Undo", exact: true }).click()
   await expect(page.getByText("Open media from the conversation to preview it here.")).toBeVisible()
-  await tabs.getByRole("button", { name: "Terminal", exact: true }).click()
+  if (phone) await tabs.getByRole("button", { name: "Chat", exact: true }).click()
+  const newTab = page.getByRole("button", { name: "New tab", exact: true })
+  await newTab.click()
   await expect(page.getByTestId("new-terminal")).toBeVisible()
-  await expect(page).toHaveURL(/panel=terminal/)
+  await expect(page.getByTestId("new-browser-tab")).toBeEnabled()
+  await page.keyboard.press("Escape")
   let rightWidth: number | undefined
   if (!phone) {
     const right = page.locator('#right[data-panel]')
@@ -109,11 +107,12 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   }
   const deepLink = page.url()
   await page.reload()
-  await expect(page.getByTestId("new-terminal")).toBeVisible()
+  await expect(newTab).toBeVisible()
   await expect(page).toHaveURL(deepLink)
   if (rightWidth !== undefined) {
     await expect.poll(async () => Math.abs((await page.locator('#right[data-panel]').boundingBox())!.width - rightWidth!)).toBeLessThan(2)
   }
+  await newTab.click()
   await page.getByTestId("new-terminal").click()
   const terminalInput = page.locator(".xterm-helper-textarea")
   await expect(terminalInput).toBeFocused()

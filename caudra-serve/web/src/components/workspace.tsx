@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
-import { FileIcon, GitBranchIcon, GlobeIcon, ListTreeIcon, MessageSquareIcon, PanelRightIcon, SquareTerminalIcon, ViewIcon, XIcon } from "lucide-react"
+import { FileIcon, GitBranchIcon, ListTreeIcon, MessageSquareIcon, PanelRightIcon, ViewIcon, XIcon } from "lucide-react"
 import type { GroupImperativeHandle } from "react-resizable-panels"
 
+import { CenterArea } from "@/center/center-area"
 import { AppSidebar } from "@/components/app-sidebar"
-import { MainPane } from "@/components/main-pane"
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { useSidebar } from "@/components/ui/sidebar"
@@ -12,23 +12,18 @@ import { isEdgeSwipe, type Point } from "@/lib/edge-swipe"
 import { PANEL_IDS, readLayout, saveLayout, type PanelSelection } from "@/lib/layout"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
-import { useApp } from "@/store"
 
-const TerminalTabs = lazy(() => import("@/terminal/terminal-tabs").then((module) => ({ default: module.TerminalTabs })))
 const WorkbenchPanel = lazy(() => import("@/workbench/panel"))
 const PreviewPanel = lazy(() => import("@/media/preview-panel"))
-const BrowserPanel = lazy(() => import("@/browser/panel"))
 const OrchestrationPanel = lazy(() => import("@/orchestration/panel"))
 export const PANELS = {
   chat: { label: "Chat", icon: MessageSquareIcon },
   files: { label: "Files", icon: FileIcon },
   changes: { label: "Changes", icon: GitBranchIcon },
-  browser: { label: "Browser", icon: GlobeIcon },
-  terminal: { label: "Terminal", icon: SquareTerminalIcon },
   preview: { label: "Preview", icon: ViewIcon },
   tasks: { label: "Tasks", icon: ListTreeIcon },
 } as const
-const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "browser", "terminal", "tasks"]
+const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "tasks"]
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
 
 export function PanelToggle() {
@@ -64,10 +59,7 @@ function PanelTab({ id, phone, current, select }: { id: PanelSelection; phone: b
 
 function RightPanel({ phone = false }: { phone?: boolean }) {
   const { panel, setPanel } = usePanel()
-  const online = useApp((state) => state.connection === "online")
-  const [terminalLoaded, setTerminalLoaded] = useState(panel === "terminal")
   const [workbenchLoaded, setWorkbenchLoaded] = useState(panel === "files" || panel === "changes")
-  useEffect(() => { if (panel === "terminal") setTerminalLoaded(true) }, [panel])
   useEffect(() => { if (panel === "files" || panel === "changes") setWorkbenchLoaded(true) }, [panel])
   const close = () => {
     setPanel("chat")
@@ -82,13 +74,7 @@ function RightPanel({ phone = false }: { phone?: boolean }) {
       <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
     </div>}
     {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading preview…</p>}><PreviewPanel /></Suspense>}
-    {panel === "browser" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading browser…</p>}><BrowserPanel /></Suspense>}
     {panel === "tasks" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading tasks…</p>}><OrchestrationPanel /></Suspense>}
-    {terminalLoaded && <div className={panel === "terminal" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-      {online ? <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading terminal…</p>}>
-        <TerminalTabs shown={panel === "terminal"} />
-      </Suspense> : <p className="p-6 text-sm text-muted-foreground">Sign in to open a terminal.</p>}
-    </div>}
   </section>
 }
 
@@ -117,7 +103,7 @@ function DesktopWorkspace() {
       <AppSidebar collapsible="none" className="w-full" />
     </ResizablePanel>
     <ResizableHandle aria-label="Resize sidebar" disabled={!open} />
-    <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize="45%" className="flex min-h-0 flex-col"><MainPane /></ResizablePanel>
+    <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize="45%" className="flex min-h-0 flex-col"><CenterArea /></ResizablePanel>
     <ResizableHandle aria-label="Resize right panel" disabled={!rightOpen} />
     <ResizablePanel id="right" defaultSize="35%" minSize="240px" maxSize="65%" collapsible inert={!rightOpen}><RightPanel /></ResizablePanel>
   </ResizablePanelGroup>
@@ -150,19 +136,13 @@ function useSwipeBack(enabled: boolean, back: () => void) {
 export function Workspace() {
   const { isMobile, setOpenMobile } = useSidebar()
   const { panel, setPanel, sessionId } = usePanel()
-  const view = useApp((state) => state.view)
-  const previousView = useRef(view)
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
-  useEffect(() => {
-    if (view !== previousView.current && view.kind === "terminal") setPanel("terminal")
-    previousView.current = view
-  }, [view, setPanel])
   useEffect(() => { setOpenMobile(false) }, [sessionId, setOpenMobile])
   useSwipeBack(isMobile, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))
   if (!isMobile) return <div className="min-h-0 flex-1"><DesktopWorkspace /></div>
   return <>
     <AppSidebar />
-    <div className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><MainPane /></div>
+    <div className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat /></div>
     <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone /></div>
     <PanelNavigation phone />
   </>

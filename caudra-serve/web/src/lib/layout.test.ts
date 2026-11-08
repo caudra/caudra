@@ -3,9 +3,13 @@ import { expect, test } from "bun:test"
 import { DEFAULT_LAYOUT, panelSearch, readLayout, saveLayout } from "@/lib/layout"
 
 test("deep links accept only known panels and bounded string selections", () => {
-  expect(panelSearch({ panel: "terminal", file: "src/main.ts", diff: "working", browser: "tab-1", cwd: "/untrusted" }))
-    .toEqual({ panel: "terminal", file: "src/main.ts", diff: "working", browser: "tab-1" })
+  expect(panelSearch({ panel: "files", file: "src/main.ts", diff: "working", browser: "tab-1", cwd: "/untrusted" }))
+    .toEqual({ panel: "files", file: "src/main.ts", diff: "working", browser: "tab-1" })
   expect(panelSearch({ panel: "unknown", file: {}, diff: "x".repeat(4097) })).toEqual({})
+})
+
+test.each(["terminal", "browser"] as const)("an older %s panel link names the center tab it opens", (panel) => {
+  expect(panelSearch({ panel })).toEqual({ center: panel })
 })
 
 test("preview links accept only lowercase SHA-256 selections", () => {
@@ -32,8 +36,8 @@ test("layout preferences are isolated by session and partial writes retain width
   const entries = new Map<string, string>()
   const storage = { getItem: (key: string) => entries.get(key) ?? null, setItem: (key: string, value: string) => { entries.set(key, value) }, removeItem: (key: string) => { entries.delete(key) } }
   saveLayout(storage, "first", { right: 42, sidebar: 18 })
-  saveLayout(storage, "first", { panel: "terminal" })
-  expect(readLayout(storage, "first")).toEqual({ panel: "terminal", right: 42, sidebar: 18 })
+  saveLayout(storage, "first", { panel: "tasks" })
+  expect(readLayout(storage, "first")).toEqual({ panel: "tasks", right: 42, sidebar: 18 })
   expect(readLayout(storage, "second")).toEqual(DEFAULT_LAYOUT)
 })
 

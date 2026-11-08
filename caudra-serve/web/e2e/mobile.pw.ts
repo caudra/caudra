@@ -156,7 +156,10 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await expect.soft(page.getByTestId("workbench-changes").getByRole("button", { name: "Split", exact: true })).toHaveCount(phone ? 0 : 1)
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot("changes")
-  await tabs.getByRole("button", { name: "Browser", exact: true }).click()
+  if (phoneLayout) await tabs.getByRole("button", { name: "Chat", exact: true }).click()
+  const newTab = page.getByRole("button", { name: "New tab", exact: true })
+  await newTab.click()
+  await page.getByTestId("new-browser-tab").click()
   await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
   await shot("browser")
 
@@ -164,7 +167,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   page.on("websocket", (socket) => {
     if (socket.url().includes("/api/n/self/terminals/")) socket.on("framesent", ({ payload }) => { if (typeof payload !== "string") sent.push(payload) })
   })
-  await tabs.getByRole("button", { name: "Terminal", exact: true }).click()
+  await newTab.click()
   await page.getByTestId("new-terminal").click()
   await expect(page.getByTestId("terminal-screen").filter({ visible: true })).toBeVisible()
   const keys = page.getByRole("group", { name: "Terminal keys" }).filter({ visible: true })

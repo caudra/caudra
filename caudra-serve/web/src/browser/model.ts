@@ -59,11 +59,3 @@ export function startable(status: BrowserStatus | null) {
   return !!status?.executable && !status.refused
 }
 
-export function selectTab(tabs: Tab[], preferred: string | null, active: string | null) {
-  return (
-    tabs.find((tab) => tab.id === preferred)?.id ??
-    tabs.find((tab) => tab.id === active)?.id ??
-    tabs[0]?.id ??
-    null
-  )
-}

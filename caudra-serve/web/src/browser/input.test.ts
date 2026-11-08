@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { panelSearch } from "@/lib/layout"
 import { keyMessage, modifiers, point, resizeMessage, touchPoints, wheelDelta } from "./input"
-import { ownership, selectedProject, selectTab } from "./model"
+import { ownership, selectedProject } from "./model"
 import type { ClientMessage, Tab } from "./schema"
 
 const RECT = { left: 30, top: 60, width: 640, height: 400 }
@@ -85,11 +85,11 @@ describe("browser input coordinates", () => {
 describe("server-owned browser state", () => {
   test("browser tab deep links keep only bounded string IDs", () => {
     expect(panelSearch({ panel: "browser", tab: TAB.id })).toEqual({
-      panel: "browser",
+      center: "browser",
       tab: TAB.id
     })
-    expect(panelSearch({ panel: "browser", tab: "x".repeat(4097) })).toEqual({ panel: "browser" })
-    expect(panelSearch({ panel: "browser", tab: { id: TAB.id } })).toEqual({ panel: "browser" })
+    expect(panelSearch({ panel: "browser", tab: "x".repeat(4097) })).toEqual({ center: "browser" })
+    expect(panelSearch({ panel: "browser", tab: { id: TAB.id } })).toEqual({ center: "browser" })
   })
   test.each(["user", "unclaimed"] as const)(
     "allows input on a %s tab without optimistic ownership",
@@ -112,12 +112,6 @@ describe("server-owned browser state", () => {
       expect(ownership("agent", message)).toBe(expected)
     }
   )
-  test("keeps the watched tab when the agent opens another, then falls back after close", () => {
-    const second = { ...TAB, id: "second" }
-    expect(selectTab([TAB, second], TAB.id, second.id)).toBe(TAB.id)
-    expect(selectTab([second], TAB.id, second.id)).toBe(second.id)
-    expect(selectTab([], TAB.id, null)).toBeNull()
-  })
   test("uses one project browser across linked worktrees, without prefix collisions", () => {
     const project = {
       id: "project",

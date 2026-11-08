@@ -1,5 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
+import { tabId, type CenterTab } from "@/center/model"
 import type { ChatSession } from "@/chat/types"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { isRevoked, linkedMachines, machineReachable, remoteMachines, servesTerminals, type AppState } from "@/store"
@@ -15,12 +16,6 @@ import {
   type TerminalSocket,
 } from "@/terminal/link"
 
-/** Which terminal the tab shows, so a reload shows it again. */
-export const SHOWN_TERMINAL = "caudra-shown-terminal"
-
-/** The chat, or a terminal of a node, the server's own when `node` is absent. */
-export type MainView = { kind: "chat" } | { kind: "terminal"; id: number; node?: NodeId }
-
 /** Opens the socket of `node`'s terminal `id` with a ticket, asking for output from `cursor`. */
 export type OpenNodeTerminalSocket = (
   id: number,
@@ -35,24 +30,19 @@ export interface TerminalDeps {
   storage: TokenStorage
   setTimeout: (run: () => void, ms: number) => () => void
   openTerminalSocket?: OpenNodeTerminalSocket
-  /** Keeps the shown terminal across a reload of this tab. */
-  tabStorage?: TokenStorage
 }
 
 export interface TerminalsState {
   /** The terminals of the server's own node and of every linked machine
    * that runs them for this server. */
   terminals: TerminalInfo[]
-  view: MainView
   terminalError: string | null
   refreshTerminals: () => Promise<void>
   /** Starts a terminal in `cwd` on `node`, the server's own unless given,
    * running the server's Caudra on session `resume` when there is one, and
-   * shows it. */
+   * shows it in a tab. */
   openTerminal: (cwd: string, resume?: string, node?: NodeId) => Promise<void>
   closeTerminal: (id: number, node?: NodeId) => Promise<void>
-  showTerminal: (id: number, node?: NodeId) => void
-  showChat: () => void
   /** Opens the session in Caudra's terminal UI in a new terminal, once the
    * chat here let go of it. */
   openInTerminal: (sessionId: string) => Promise<void>
@@ -63,11 +53,6 @@ export interface TerminalsState {
 
 export const NOT_LINKED_REFUSAL = "This machine is not linked now."
 export const NO_TERMINALS_REFUSAL = "This machine runs no terminals for this server."
-
-/** Names a terminal among every node's: its tab, and what a reload shows again. */
-export function terminalKey({ id, node }: Pick<TerminalInfo, "id" | "node">): string {
-  return node === undefined || node === SELF_NODE ? String(id) : `${node}/${id}`
-}
 
 /** The terminals the tabs show: every node's but a revoked one's, which
  * the page cannot reach again. */
@@ -130,9 +115,8 @@ function message(error: unknown): string {
 const defaultSocket: OpenNodeTerminalSocket = (id, cursor, ticket, events, node) =>
   openTerminalSocket(terminalSocketUrl(location, id, cursor, node), ticket, events)
 
-/** The view of `node`'s terminal `id`, which names no node for the server's own. */
-function terminalView(id: number, node: NodeId): MainView {
-  return node === SELF_NODE ? { kind: "terminal", id } : { kind: "terminal", id, node }
+export function terminalTab(id: number, node: NodeId): CenterTab {
+  return { kind: "terminal", id, node }
 }
 
 function isTerminal(terminal: TerminalInfo, id: number, node: NodeId): boolean {
@@ -143,23 +127,10 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
   return (set, get) => {
     const api = (node: NodeId) => terminalsApi(deps.fetch, deps.storage, node)
     const openSocket = deps.openTerminalSocket ?? defaultSocket
-    let restored = false
-
-    function show(view: MainView) {
-      set({ view })
-      if (view.kind === "terminal") {
-        deps.tabStorage?.setItem(SHOWN_TERMINAL, terminalKey(view))
-      } else {
-        deps.tabStorage?.removeItem(SHOWN_TERMINAL)
-      }
-    }
 
     function remove(id: number, node: NodeId) {
       set({ terminals: get().terminals.filter((terminal) => !isTerminal(terminal, id, node)) })
-      const { view } = get()
-      if (view.kind === "terminal" && view.id === id && nodeOf(view) === node) {
-        show({ kind: "chat" })
-      }
+      get().dropCenterTab(tabId(terminalTab(id, node)))
     }
 
     function ended(id: number, node: NodeId) {
@@ -171,8 +142,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
     }
 
     /** Lists the terminals of the server's own node and of every linked
-     * machine that runs them. A node that does not answer keeps what it
-     * listed before; the server's own says why. */
+     * machine that runs them, and gives each its tab. A node that does not
+     * answer keeps what it listed before; the server's own says why. */
     async function refreshTerminals() {
       const nodes = [SELF_NODE, ...linkedMachines(get()).filter(servesTerminals).map((node) => node.id)]
       const lists = await Promise.allSettled(nodes.map((node) => api(node).list()))
@@ -185,30 +156,26 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       const terminals = [...listed.flat(), ...unasked]
       const own = lists[0]!
       set({ terminals, terminalError: own.status === "rejected" ? message(own.reason) : null })
-      if (own.status === "rejected") return
-      const { view } = get()
-      if (view.kind === "terminal" && !terminals.some((terminal) => isTerminal(terminal, view.id, nodeOf(view)))) {
-        show({ kind: "chat" })
-      }
-      if (!restored) {
-        restored = true
-        const shown = terminals.find((terminal) => terminalKey(terminal) === deps.tabStorage?.getItem(SHOWN_TERMINAL))
-        if (shown !== undefined) {
-          show(terminalView(shown.id, nodeOf(shown)))
-        }
-      }
+      const answered = nodes.filter((_, index) => lists[index]!.status === "fulfilled")
+      const shown = shownTerminals(get())
+      get().reconcileCenterTabs(
+        (tab) =>
+          tab.kind === "terminal" &&
+          (answered.includes(tab.node) || isRevoked(get(), tab.node)) &&
+          !shown.some((terminal) => isTerminal(terminal, tab.id, tab.node)),
+        shown.map((terminal) => terminalTab(terminal.id, nodeOf(terminal)))
+      )
     }
 
     return {
       terminals: [],
-      view: { kind: "chat" },
       terminalError: null,
       refreshTerminals,
       openTerminal: async (cwd, resume, node = SELF_NODE) => {
         try {
           const terminal = await api(node).open(cwd, resume)
           set({ terminals: [...get().terminals, terminal], terminalError: null })
-          show(terminalView(terminal.id, node))
+          get().openCenterTab(terminalTab(terminal.id, node), { focus: true })
         } catch (error) {
           set({ terminalError: message(error) })
         }
@@ -224,8 +191,6 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
         }
         remove(id, node)
       },
-      showTerminal: (id, node = SELF_NODE) => show(terminalView(id, node)),
-      showChat: () => show({ kind: "chat" }),
       openInTerminal: async (sessionId) => {
         const session = get().sessions[sessionId]
         if (session === undefined || session.cwd === null || terminalRefusal(get(), session) !== null) {

@@ -62,7 +62,6 @@
   box-shadow: inset 0 -2px var(--primary);
 }
 .browser-button:focus-visible,
-.browser-tab button:focus-visible,
 .browser-port:focus-visible,
 .browser-address input:focus-visible {
   outline: 2px solid var(--ring);
@@ -70,7 +69,6 @@
 }
 @media (hover: hover) {
   .browser-button:not(:disabled, [aria-disabled="true"]):hover,
-  .browser-tab button:hover,
   .browser-port:not(:disabled, [aria-disabled="true"]):hover {
     background: var(--accent);
   }
@@ -78,37 +76,6 @@
 .browser-button:not(:disabled, [aria-disabled="true"]):active {
   background: var(--accent);
 }
-.browser-tabs {
-  display: flex;
-  overflow-x: auto;
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--border);
-}
-.browser-tab {
-  display: flex;
-  flex-shrink: 0;
-  border-right: 1px solid var(--border);
-  max-width: 18rem;
-}
-.browser-tab > [role="tab"] {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  min-height: 44px;
-  min-width: 0;
-  padding: 0.5rem;
-}
-.browser-tab > [aria-selected="true"] {
-  background: var(--accent);
-  box-shadow: inset 0 -2px var(--primary);
-}
-.browser-owner {
-  font-size: 0.65rem;
-  border: 1px solid var(--border);
-  border-radius: 0.25rem;
-  padding: 0.125rem 0.25rem;
-}
-.browser-tab[data-owner="agent"] .browser-owner,
 .browser-ownership[data-owner="agent"] {
   color: var(--foreground);
   background: var(--muted);

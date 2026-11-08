@@ -16,6 +16,7 @@ import {
   TURN_ENDED,
   TURN_STARTED,
 } from "@/acp/wire"
+import { activeTab, tabId } from "@/center/model"
 import { PermissionCard } from "@/chat/ask-card"
 import { ChatPane } from "@/chat/chat-pane"
 import { RESUMED_TITLE, interruptedDetail } from "@/chat/interrupted-banner"
@@ -31,6 +32,7 @@ import {
   RETRY_FIRST_MS,
   StoreContext,
   terminalRefusal,
+  terminalTab,
   type AppStore,
   type StoreDeps,
   type TokenStorage,
@@ -610,7 +612,7 @@ test("open in terminal closes the session the chat holds, then runs Caudra on it
   expect(agent.requests(SESSION_CLOSE)).toEqual([{ sessionId: SESSION }])
   expect(store.getState().sessions[SESSION]).toBeUndefined()
   expect(store.getState().activeSessionId).toBeNull()
-  expect(store.getState().view).toEqual({ kind: "terminal", id: OPENED_TERMINAL })
+  expect(activeTab(store.getState().center)).toBe(tabId(terminalTab(OPENED_TERMINAL, SELF_NODE)))
 })
 
 test("a session the chat holds opens in no terminal while the chat reconnects", async () => {
@@ -1689,13 +1691,13 @@ test("a session the server closed says why and takes no prompt until reopened", 
 test("a session the server closed opens in no terminal until reopened", async () => {
   const agent = new ScriptedAgent()
   const { store } = await closedStart(agent)
-  const view = store.getState().view
+  const layout = store.getState().center
 
   const refusal = terminalRefusal(store.getState(), closedSession(store))
   await store.getState().openInTerminal(SESSION)
 
   expect(refusal).toBe(CLOSED_REFUSAL)
-  expect(store.getState().view).toEqual(view)
+  expect(store.getState().center).toBe(layout)
   expect(store.getState().terminalError).toBeNull()
   expect(agent.requests(SESSION_CLOSE)).toEqual([])
 })

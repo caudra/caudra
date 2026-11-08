@@ -1,0 +1,178 @@
+import { Fragment, lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef } from "react"
+import { createPortal } from "react-dom"
+import { useShallow } from "zustand/react/shallow"
+
+import { useBrowserDiscovery, useSessionBrowserProject } from "@/browser/discovery"
+import type { BrowserTab } from "@/browser/page"
+import { CenterContext, useCenter } from "@/center/context"
+import { activeTab, flatTabs, groupOf, type CenterTab, type LayoutNode, type TabId } from "@/center/model"
+import { TabGroupView } from "@/center/tab-group"
+import { MainPane } from "@/components/main-pane"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import { nodeOf } from "@/lib/node"
+import { usePanel } from "@/router"
+import { linkedMachines, servesTerminals, useApp } from "@/store"
+
+const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
+const BrowserPage = lazy(() => import("@/browser/page"))
+const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
+const MIN_PANE = "160px"
+const LOADING = "p-6 text-sm text-muted-foreground"
+
+function LayoutView({ node }: { node: LayoutNode }) {
+  const resize = useApp((state) => state.resizeCenterSplit)
+  if (node.kind === "group") return <TabGroupView group={node.id} />
+  const ids = node.children.map((child) => child.id)
+  return (
+    <ResizablePanelGroup
+      key={ids.join(" ")}
+      id={node.id}
+      orientation={node.orientation}
+      defaultLayout={Object.fromEntries(ids.map((id, index) => [id, node.sizes[index]!]))}
+      onLayoutChanged={(layout, meta) => {
+        if (meta.isUserInteraction) resize(node.id, ids.map((id) => layout[id] ?? 0))
+      }}
+    >
+      {node.children.map((child, index) => (
+        <Fragment key={child.id}>
+          {index > 0 && <ResizableHandle aria-label="Resize pane" />}
+          <ResizablePanel id={child.id} minSize={MIN_PANE} className="flex min-h-0 min-w-0 flex-col">
+            <LayoutView node={child} />
+          </ResizablePanel>
+        </Fragment>
+      ))}
+    </ResizablePanelGroup>
+  )
+}
+
+/** Whether `id` is the tab its pane shows, and whether that pane has the
+ * keyboard. On a narrow screen only the one shown tab is either. */
+function useTabShown(id: TabId): { shown: boolean; focused: boolean } {
+  const { flat } = useCenter()
+  return useApp(
+    useShallow((state) => {
+      if (flat) {
+        const shown = activeTab(state.center) === id
+        return { shown, focused: shown }
+      }
+      const group = groupOf(state.center, id)
+      const shown = group !== undefined && state.center.groups[group]!.active === id
+      return { shown, focused: shown && state.center.activeGroup === group }
+    })
+  )
+}
+
+function TerminalContent({ tab, focused }: { tab: Extract<CenterTab, { kind: "terminal" }>; focused: boolean }) {
+  const online = useApp((state) => state.connection === "online")
+  const listed = useApp((state) => state.terminals.some((terminal) => terminal.id === tab.id && nodeOf(terminal) === tab.node))
+  if (!online) return <p className={LOADING}>Sign in to open a terminal.</p>
+  if (!listed) return <p className={LOADING}>Connecting to the terminal…</p>
+  return (
+    <Suspense fallback={<p className={LOADING}>Loading terminal…</p>}>
+      <TerminalView id={tab.id} node={tab.node} shown={focused} />
+    </Suspense>
+  )
+}
+
+function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
+  const online = useApp((state) => state.connection === "online")
+  if (!online) return <p className={LOADING}>Sign in to open the browser.</p>
+  return (
+    <Suspense fallback={<p className={LOADING}>Loading browser…</p>}>
+      <BrowserPage id={id} tab={tab} />
+    </Suspense>
+  )
+}
+
+/** A tab's content. A browser page streams only while its pane shows it,
+ * except a new one, which stays until the page it asked for exists. */
+function TabContent({ id }: { id: TabId }) {
+  const tab = useApp((state) => state.center.tabs[id])
+  const { shown, focused } = useTabShown(id)
+  if (tab === undefined) return null
+  switch (tab.kind) {
+    case "chat":
+      return <MainPane />
+    case "terminal":
+      return <TerminalContent tab={tab} focused={focused} />
+    case "browser":
+      return shown ? <BrowserContent id={id} tab={tab} /> : null
+    case "browser-new":
+      return <BrowserContent id={id} tab={tab} />
+  }
+}
+
+/** Opens the tab an older `?panel=terminal` or `?panel=browser&tab=` link
+ * names, then drops the link's panel. */
+function useCenterLink() {
+  const { search, panel, setPanel } = usePanel()
+  const { node, project } = useSessionBrowserProject()
+  const focusTab = useApp((state) => state.focusCenterTab)
+  const openTab = useApp((state) => state.openCenterTab)
+  const layout = useApp((state) => state.center)
+  const follow = useEffectEvent(() => {
+    if (search.center === undefined) return
+    if (search.center === "terminal") {
+      const terminal = flatTabs(layout).find((id) => layout.tabs[id]?.kind === "terminal")
+      if (terminal !== undefined) focusTab(terminal)
+    } else if (search.tab !== undefined) {
+      if (project === null) return
+      openTab({ kind: "browser", node, project, page: search.tab }, { focus: true })
+    }
+    setPanel(panel, { tab: undefined })
+  })
+  useEffect(() => follow(), [search.center, search.tab, project])
+}
+
+/** The tabs beside the chat: terminals, browser pages and the chat itself,
+ * in panes split and sized as this browser last left them. On a narrow
+ * screen, `flat` shows every pane's tabs in one. */
+export function CenterArea({ flat = false }: { flat?: boolean }) {
+  const online = useApp((state) => state.connection === "online")
+  const root = useApp((state) => state.center.root)
+  const ids = useApp(useShallow((state) => Object.keys(state.center.tabs)))
+  const error = useApp((state) => state.terminalError)
+  const refreshTerminals = useApp((state) => state.refreshTerminals)
+  const serving = useApp((state) =>
+    linkedMachines(state)
+      .filter(servesTerminals)
+      .map((machine) => machine.id)
+      .join(" ")
+  )
+  const hosts = useRef(new Map<TabId, HTMLElement>())
+  const host = useCallback((id: TabId) => {
+    let element = hosts.current.get(id)
+    if (element === undefined) {
+      element = document.createElement("div")
+      element.className = HOST_CLASS
+      hosts.current.set(id, element)
+    }
+    return element
+  }, [])
+  const context = useMemo(() => ({ flat, host }), [flat, host])
+  useEffect(() => {
+    if (online) void refreshTerminals()
+  }, [online, refreshTerminals, serving])
+  useEffect(() => {
+    for (const [id, element] of hosts.current) {
+      if (ids.includes(id)) continue
+      element.remove()
+      hosts.current.delete(id)
+    }
+  }, [ids])
+  useBrowserDiscovery()
+  useCenterLink()
+  return (
+    <CenterContext.Provider value={context}>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {error && (
+          <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground" data-testid="terminal-status">
+            {error}
+          </p>
+        )}
+        {flat ? <TabGroupView group={null} /> : <LayoutView node={root} />}
+      </div>
+      {ids.map((id) => createPortal(<TabContent id={id} />, host(id), id))}
+    </CenterContext.Provider>
+  )
+}

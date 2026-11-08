@@ -200,8 +200,9 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
 
     await test.step("4. a Terminal on the node runs pwd inside its root", async () => {
       const socket = page.waitForEvent("websocket", (socket) => socket.url().includes(`/api/n/${id}/terminals/`))
-      await showPanel("Terminal")
-      await page.getByTestId("new-terminal").filter({ visible: true }).click()
+      if (phone) await panels.getByRole("button", { name: "Chat", exact: true }).click()
+      await page.getByRole("button", { name: "New tab", exact: true }).filter({ visible: true }).click()
+      await page.getByTestId("new-terminal").click()
       await socket
       await expect(page.locator(`[data-testid="terminal-tab"][data-node="${id}"]`).filter({ visible: true })).toBeVisible()
       const input = page.locator(".xterm-helper-textarea").filter({ visible: true })

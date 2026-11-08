@@ -5,6 +5,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
 import { createBtwSlice, type BtwState } from "@/store/btw"
+import { createCenterSlice, type CenterState } from "@/store/center"
 import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createControlsSlice, type ControlsState } from "@/store/controls"
@@ -19,6 +20,7 @@ import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/
 export * from "@/store/chat"
 export * from "@/store/browser"
 export * from "@/store/btw"
+export * from "@/store/center"
 export * from "@/store/changes"
 export * from "@/store/composer"
 export * from "@/store/controls"
@@ -37,6 +39,7 @@ export * from "@/store/terminals"
 export type AppState = ShellState &
   BrowserState &
   BtwState &
+  CenterState &
   ChangesState &
   ComposerState &
   ControlsState &
@@ -48,13 +51,14 @@ export type AppState = ShellState &
   DevicesState &
   NodesState
 export type AppStore = StoreApi<AppState>
-export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket" | "tabStorage">>
+export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket">>
 
 export function createAppStore(deps: StoreDeps): AppStore {
   const store = createStore<AppState>()((...slice) => ({
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
     ...createBtwSlice()(...slice),
+    ...createCenterSlice(deps.storage)(...slice),
     ...createChangesSlice()(...slice),
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage)(...slice),

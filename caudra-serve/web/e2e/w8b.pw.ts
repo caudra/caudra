@@ -9,7 +9,7 @@ import { W8B_PROMPT, W8B_REPLY } from "./model"
 const exec = promisify(execFile)
 const SEARCH_TOKEN = "DeepLinkNeedle"
 const DESKTOP_SIZES = [{ width: 1440, height: 900 }, { width: 1024, height: 768 }]
-const TAB_LABELS = ["Files", "Changes", "Browser", "Terminal", "Preview", "Tasks"]
+const TAB_LABELS = ["Files", "Changes", "Preview", "Tasks"]
 
 async function chartPng(page: Page, label: string, color: string) {
   const data = await page.evaluate(([label, color]) => {
