@@ -1563,6 +1563,8 @@ mod tests {
     const TAB_SAVED_AT_EXIT: &str =
         "a tab exiting for a relocation saved a session its runtime writes itself";
     const CD_NOT_STORED: &str = "a session a local cd moved must be stored where it moved";
+    const DRAFT_NOT_STORED: &str =
+        "the save a workspace change waits on must store the tab's draft";
     const TAB_SAVED_ITSELF: &str =
         "a workspace change saved a session its runtime writes through the tab's own writer";
     const TURN_TAKEN_WHILE_STORING: &str =
@@ -3194,13 +3196,16 @@ mod tests {
 
     #[test]
     fn a_relocation_saves_a_tab_through_the_runtime_writing_it() {
-        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (mut runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        runtime.app.input_box.set_input(GUARDED_DRAFT.into());
+        let id = runtime.id();
         let (stored, watchdog) = release_after(ctx.storage_writer.pause());
         let mut terminal = undrawn_terminal();
         let destination = tempfile::tempdir().unwrap();
         let mut event_loop = relocating_loop(&mut terminal, runtime, ctx, destination.path());
 
         land_tab_saves(&mut event_loop);
+        let recorded = crate::load_app_session(id, &event_loop.ctx.storage).unwrap();
         let _ = stored.send(());
 
         assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
@@ -3208,6 +3213,11 @@ mod tests {
             event_loop.relocation.is_some(),
             "{:?}",
             event_loop.sessions[0].app.status_bar.flash_text()
+        );
+        assert_eq!(
+            recorded.meta.input_draft.as_deref(),
+            Some(GUARDED_DRAFT),
+            "{DRAFT_NOT_STORED}"
         );
         event_loop.relocation = None;
         event_loop.sessions.remove(0).handles.cancel();
