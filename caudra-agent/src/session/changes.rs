@@ -221,6 +221,17 @@ pub struct ConversationMove {
     pub draft: Option<(String, Vec<ImageSource>)>,
 }
 
+/// What a restore the runtime ran left for the tab that asked for it to follow: where the
+/// conversation stands, the revert it stands in, and what the user is told.
+pub struct RestoreReport {
+    pub notice: Option<String>,
+    pub files_moved: bool,
+    pub history_head: Option<CaudraId>,
+    pub pending_revert: Option<PendingConversationRevert>,
+    /// Where the conversation went, `None` when it stayed.
+    pub conversation: Option<ConversationMove>,
+}
+
 impl RestoreStep {
     fn answered(outcome: RestoreOutcome, notice: Option<String>) -> Self {
         Self {

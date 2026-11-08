@@ -80,7 +80,7 @@ use caudra_workspace::{
     OperationState, OperationStatus, WorkspaceError, WorkspaceSession,
 };
 use event_listener::Event;
-use flume::{Receiver, SendError, TrySendError};
+use flume::{Receiver, SendError, Sender, TrySendError};
 use serde::Deserialize;
 use serde_json::Value;
 use smol::Timer;
@@ -127,7 +127,9 @@ use crate::restart::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::session::BtwPrompt;
-use crate::session::changes::{ChangeStores, RestoreStep, SessionChanges};
+use crate::session::changes::{
+    ChangeStores, ConversationMove, RestoreReport, RestoreStep, SessionChanges,
+};
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
@@ -1076,7 +1078,7 @@ impl SessionStore {
         history: &History,
         message: Option<CaudraId>,
         saving: Saving<'_>,
-    ) -> Result<(BeforePrompt, History), RewindError> {
+    ) -> Result<(BeforePrompt, History, RestoreReport), RewindError> {
         let message = message
             .or_else(|| last_prompt(history.active_items()))
             .ok_or(RewindError::NoPrompt)?;
@@ -1088,8 +1090,16 @@ impl SessionStore {
             target_head: before.head,
             file_status: kept_revert.and_then(|pending| pending.file_status.clone()),
         };
-        let rewound = self.restore_at(before.head, Some(pending), saving).await?;
-        Ok((before, rewound))
+        let rewound = self
+            .restore_at(before.head, Some(pending.clone()), saving)
+            .await?;
+        let moved = ConversationMove {
+            head: before.head,
+            pending: Some(pending),
+            draft: Some((before.text.clone(), before.images.clone())),
+        };
+        let report = self.restore_report(None, false, Some(moved));
+        Ok((before, rewound, report))
     }
 
     /// [`Self::restore`] of the stored conversation at `head`, with `pending`
@@ -1202,20 +1212,43 @@ impl SessionStore {
         step: RestoreStep,
         saving: Saving<'_>,
     ) -> Result<Reverted, RewindError> {
-        if step.files_moved {
+        let RestoreStep {
+            outcome,
+            notice,
+            files_moved,
+            conversation,
+        } = step;
+        if files_moved {
             self.save_file_state().await;
         }
-        if let Some(notice) = &step.notice {
-            info!(%notice, outcome = ?step.outcome, "revert answered");
+        if let Some(notice) = &notice {
+            info!(%notice, ?outcome, "revert answered");
         }
-        let restored = match step.conversation {
-            Some(conversation) => Some(
-                self.restore_at(conversation.head, conversation.pending, saving)
+        let restored = match &conversation {
+            Some(moved) => Some(
+                self.restore_at(moved.head, moved.pending.clone(), saving)
                     .await?,
             ),
             None => None,
         };
-        Ok((step.outcome, restored))
+        let report = self.restore_report(notice, files_moved, conversation);
+        Ok((outcome, restored, report))
+    }
+
+    /// What the restore just stored left the conversation at, for the tab that asked for it.
+    fn restore_report(
+        &self,
+        notice: Option<String>,
+        files_moved: bool,
+        conversation: Option<ConversationMove>,
+    ) -> RestoreReport {
+        RestoreReport {
+            notice,
+            files_moved,
+            history_head: self.session.meta.history_head,
+            pending_revert: self.session.meta.pending_revert.clone(),
+            conversation,
+        }
     }
 
     /// A cancelled turn never delivers the `ToolDone` that resolves a running
@@ -2432,6 +2465,9 @@ pub struct TabRuntime {
     /// refuses as busy while one of them works. A host running several sessions over one
     /// workspace supplies it.
     pub restore_guard: Option<Arc<dyn RestoreGuard>>,
+    /// Where each rewind, revert or unrevert the runtime stored reports what it left, before
+    /// it answers: a tab follows the conversation there and shows the notice.
+    pub restore_reports: Option<Sender<RestoreReport>>,
     /// The plan the session plans in as the client holds it, which a run nobody prompted names
     /// instead of the plan the record binds: the client names the plan in every input it
     /// sends, and sends none for such a run. Strangler step: RT5-10 deletes it with
@@ -4256,8 +4292,8 @@ impl SessionShares {
 }
 
 /// What a revert or unrevert answers, with the conversation the session
-/// starts again from when it moved.
-type Reverted = (RestoreOutcome, Option<History>);
+/// starts again from when it moved, and what it left for the tab to follow.
+type Reverted = (RestoreOutcome, Option<History>, RestoreReport);
 
 enum RevertAction {
     Revert {
@@ -6021,6 +6057,13 @@ async fn hold_siblings(
             .map(Some)
             .ok_or(RewindError::Busy),
         None => Ok(None),
+    }
+}
+
+/// Hands the tab that asked for a restore what it left, before the restore answers.
+fn report_restore(reports: Option<&Sender<RestoreReport>>, report: RestoreReport) {
+    if let Some(reports) = reports {
+        let _ = reports.send(report);
     }
 }
 
@@ -8582,12 +8625,13 @@ async fn spawn_prepared_session(
                                     Err(RewindError::Unstored)
                                 };
                                 let rewound = match rewound {
-                                    Ok((before, history)) => {
+                                    Ok((before, history, report)) => {
                                         live.transition(Swap::History {
                                             history,
                                             model: None,
                                         })
                                         .await;
+                                        report_restore(params.tab.restore_reports.as_ref(), report);
                                         Ok(before)
                                     }
                                     Err(error) => Err(error),
@@ -8621,15 +8665,17 @@ async fn spawn_prepared_session(
                                     Err(RewindError::Unstored)
                                 };
                                 let restored = match restored {
-                                    Ok((outcome, Some(history))) => {
-                                        live.transition(Swap::History {
-                                            history,
-                                            model: None,
-                                        })
-                                        .await;
+                                    Ok((outcome, history, report)) => {
+                                        if let Some(history) = history {
+                                            live.transition(Swap::History {
+                                                history,
+                                                model: None,
+                                            })
+                                            .await;
+                                        }
+                                        report_restore(params.tab.restore_reports.as_ref(), report);
                                         Ok(outcome)
                                     }
-                                    Ok((outcome, None)) => Ok(outcome),
                                     Err(error) => Err(error),
                                 };
                                 let _ = response.send(restored);
@@ -9376,6 +9422,7 @@ async fn spawn_prepared_session(
             // interrupted and their agents drained before the session is saved, so nothing
             // writes to it afterwards.
             let stopped = work.shutdown(|| subagent_cancels.cancel_all()).await;
+            changes.release_preview().await;
             if let Some(relay) = host_relay {
                 relay.await;
             }
