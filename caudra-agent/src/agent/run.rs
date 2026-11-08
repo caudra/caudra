@@ -5812,6 +5812,10 @@ mod tests {
     const RANKED_SECOND: &str = "alpha-helper";
     const EFFECT_TEST_TIMEOUT: Duration = Duration::from_secs(10);
     const RETRY_STATUS: u16 = 429;
+    /// Retryable but no outage, so the transport gives up once its attempts are spent.
+    const BUDGETED_STATUS: u16 = 500;
+    const BUDGETED_BODY: &str =
+        r#"{"error":{"type":"api_error","message":"internal server error"}}"#;
     const LONG_RETRY_AFTER: Duration = Duration::from_secs(13 * 60 * 60);
     const WEEKLY_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     const RETRY_BODY: &str =
@@ -12850,6 +12854,14 @@ mod tests {
         }
     }
 
+    fn budgeted_error() -> AgentError {
+        AgentError::Api {
+            status: BUDGETED_STATUS,
+            message: BUDGETED_BODY.into(),
+            retry_after: Some(Duration::ZERO),
+        }
+    }
+
     #[test_case(false; "without_tools")]
     #[test_case(true; "completed_tool_is_not_replayed")]
     fn an_immediately_ready_retry_timer_resumes_the_request(completed_tool: bool) {
@@ -12911,8 +12923,8 @@ mod tests {
     fn retry_budget_exhaustion_returns_the_provider_error() {
         smol::block_on(async {
             let provider = StubStreamProvider {
-                fail_status: Some(RETRY_STATUS),
-                fail_body: Some(RETRY_BODY),
+                fail_status: Some(BUDGETED_STATUS),
+                fail_body: Some(BUDGETED_BODY),
                 fail_retry_after: Some(Duration::ZERO),
                 ..Default::default()
             };
@@ -12923,8 +12935,8 @@ mod tests {
             let error = agent.run(default_input()).await.unwrap_err();
             assert!(matches!(
                 error,
-                AgentError::Api { status: RETRY_STATUS, message, retry_after: Some(Duration::ZERO) }
-                    if message == RETRY_BODY
+                AgentError::Api { status: BUDGETED_STATUS, message, retry_after: Some(Duration::ZERO) }
+                    if message == BUDGETED_BODY
             ));
             drop(agent);
 
@@ -12942,7 +12954,7 @@ mod tests {
             assert_eq!(
                 retries,
                 (1..=EXPECTED_RETRY_BUDGET)
-                    .map(|attempt| (attempt, RETRY_REASON.into(), 0))
+                    .map(|attempt| (attempt, budgeted_error().retry_message(), 0))
                     .collect::<Vec<_>>()
             );
             assert_eq!(
@@ -13034,7 +13046,7 @@ mod tests {
     fn partial_stream_retries_share_the_transport_budget(mixed: bool) {
         smol::block_on(async {
             let responses = (0..=EXPECTED_RETRY_BUDGET)
-                .map(|attempt| (!mixed || attempt % 2 == 1, Err(retry_error(Duration::ZERO))))
+                .map(|attempt| (!mixed || attempt % 2 == 1, Err(budgeted_error())))
                 .collect();
             let provider = PartialStreamProvider::new(responses, false);
             let requests = Arc::clone(&provider.requests);
@@ -13045,7 +13057,7 @@ mod tests {
             assert!(matches!(
                 agent.run(default_input()).await,
                 Err(AgentError::Api {
-                    status: RETRY_STATUS,
+                    status: BUDGETED_STATUS,
                     ..
                 })
             ));
@@ -13128,16 +13140,14 @@ mod tests {
     fn partial_stream_retry_budget_resets_at_recovery_boundaries(new_invocation: bool) {
         smol::block_on(async {
             let mut responses: Vec<_> = (0..EXPECTED_RETRY_BUDGET)
-                .map(|_| (true, Err(retry_error(Duration::ZERO))))
+                .map(|_| (true, Err(budgeted_error())))
                 .collect();
             responses.push(if new_invocation {
-                (false, Err(retry_error(Duration::ZERO)))
+                (false, Err(budgeted_error()))
             } else {
                 (false, Ok(tool_use_response(TEST_TOOL, json!({}))))
             });
-            responses.extend(
-                (0..EXPECTED_RETRY_BUDGET).map(|_| (true, Err(retry_error(Duration::ZERO)))),
-            );
+            responses.extend((0..EXPECTED_RETRY_BUDGET).map(|_| (true, Err(budgeted_error()))));
             responses.push((false, Ok(text_response(StopReason::EndTurn))));
             let provider = PartialStreamProvider::new(responses, false);
             let requests = Arc::clone(&provider.requests);
@@ -13149,7 +13159,7 @@ mod tests {
                 assert!(matches!(
                     agent.run(default_input()).await,
                     Err(AgentError::Api {
-                        status: RETRY_STATUS,
+                        status: BUDGETED_STATUS,
                         ..
                     })
                 ));

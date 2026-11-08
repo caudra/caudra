@@ -2056,7 +2056,7 @@ mod autopilot_tests {
     /// Every request `attempts` runs make before the transport gives up.
     fn failed_attempts(attempts: u32) -> Vec<Result<StreamResponse, AgentError>> {
         (0..attempts as usize * ATTEMPT_REQUESTS)
-            .map(|_| Err(retry_error(Duration::ZERO)))
+            .map(|_| Err(budgeted_error()))
             .collect()
     }
 
@@ -2140,7 +2140,7 @@ mod autopilot_tests {
             drop(agent);
 
             assert_eq!(result.unwrap(), DoneReason::EndTurn);
-            let reason = retry_error(Duration::ZERO).user_message_without_wait();
+            let reason = budgeted_error().user_message_without_wait();
             assert_eq!(
                 retries(&seen),
                 (1..)
@@ -2285,7 +2285,7 @@ mod autopilot_tests {
             let (result, seen) = drive(&mut agent, &events, |delay| clock.advance(delay)).await;
             drop(agent);
 
-            assert!(failed_with(&result, RETRY_STATUS), "{RETRIES_END}");
+            assert!(failed_with(&result, BUDGETED_STATUS), "{RETRIES_END}");
             assert_eq!(
                 requests.lock().unwrap().len(),
                 (error_retries as usize + 1) * ATTEMPT_REQUESTS,
@@ -2299,7 +2299,7 @@ mod autopilot_tests {
             assert_eq!(
                 ends(&seen),
                 [AutopilotEnd::Error {
-                    message: retry_error(Duration::ZERO).to_string(),
+                    message: budgeted_error().to_string(),
                 }],
                 "{RETRIES_END}"
             );
@@ -2366,7 +2366,7 @@ mod autopilot_tests {
             let (result, seen) = drive(&mut agent, &events, |delay| clock.advance(delay)).await;
             drop(agent);
 
-            assert!(failed_with(&result, RETRY_STATUS), "{AS_TODAY}");
+            assert!(failed_with(&result, BUDGETED_STATUS), "{AS_TODAY}");
             assert!(retries(&seen).is_empty(), "{AS_TODAY}");
             assert_eq!(
                 requests.lock().unwrap().len(),
@@ -2402,7 +2402,7 @@ mod autopilot_tests {
             let (result, seen) = drive(&mut agent, &events, |delay| clock.advance(delay)).await;
             drop(agent);
 
-            assert!(failed_with(&result, RETRY_STATUS), "{BUDGET_ENDS}");
+            assert!(failed_with(&result, BUDGETED_STATUS), "{BUDGET_ENDS}");
             assert!(retries(&seen).is_empty(), "{BUDGET_ENDS}");
             assert_eq!(
                 ends(&seen),

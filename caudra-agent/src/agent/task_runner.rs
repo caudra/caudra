@@ -1032,7 +1032,8 @@ mod tests {
     const ORDINARY_TOOL_ROUNDS: u32 = 4;
     const SCRIPT_EXHAUSTED: &str = "script exhausted";
     const EAGER_PROBE: &str = "eager_probe";
-    const TRANSIENT_STATUS: u16 = 503;
+    /// Retryable but no outage, so the transport gives up once its attempts are spent.
+    const BUDGETED_STATUS: u16 = 500;
     const PROVIDER_RETRIES: usize = 8;
     const COMPACTED_SUMMARY: &str = "Earlier investigation was compacted.";
     const COMPACTION_HISTORY_MESSAGES: usize = 32;
@@ -1930,7 +1931,7 @@ mod tests {
                     .unwrap();
                 self.started.recv_async().await.unwrap();
                 Err(AgentError::Api {
-                    status: TRANSIENT_STATUS,
+                    status: BUDGETED_STATUS,
                     message: BOOM.into(),
                     retry_after: Some(Duration::ZERO),
                 })
@@ -1989,7 +1990,7 @@ mod tests {
                     outcome.error,
                     Some(format!(
                         "{ERROR_PREFIX}{}",
-                        AgentError::api(TRANSIENT_STATUS, BOOM)
+                        AgentError::api(BUDGETED_STATUS, BOOM)
                     ))
                 );
             }
