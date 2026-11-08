@@ -4529,6 +4529,35 @@ mod tests {
         runtime.handles.cancel();
     }
 
+    /// A kill the tab asked for before it stopped the session must not reach a task the stop
+    /// left behind.
+    #[test]
+    fn a_tab_task_request_goes_stale_once_the_tab_stops_the_session() {
+        let (mut runtime, _ctx) = idle_runtime_with_context();
+        let tasks = smol::block_on(BackgroundTasks::spawn(
+            runtime.app.storage.clone(),
+            runtime.app.state.session.id,
+        ))
+        .unwrap();
+        runtime.app.background = Some(tasks.clone());
+        let future = runtime.app.task_operation(
+            TaskTarget {
+                task_id: LIVE_TASK.into(),
+                invocation_id: LIVE_TASK.into(),
+                generation: tasks.generation(),
+            },
+            TaskOperation::Kill,
+        );
+        runtime.handles.cancels.cancel(CancelTarget::Current);
+
+        assert!(matches!(
+            smol::block_on(future),
+            Err(ControlError::StaleTask)
+        ));
+        smol::block_on(tasks.shutdown()).unwrap();
+        runtime.handles.cancel();
+    }
+
     /// A launch, an archive or a save holds the task runtime's gate, and a kill waits for it.
     /// The task is of a newer generation, so the runtime refuses the kill once it takes it up.
     #[test]
