@@ -214,11 +214,18 @@ impl SessionControls<'_> {
             .sessions
             .iter()
             .position(|runtime| runtime.id() == session)?;
-        let restoring = self.sessions[index]
+        let mut restoring = self.sessions[index]
             .app
             .step
             .take_if(|step| matches!(step, Step::RuntimeRestore { .. }));
         let held = self.hold_workspace(index);
+        if let (
+            Some(Step::RuntimeRestore { refused_by, .. }),
+            Err(ControlError::Busy { session_id }),
+        ) = (&mut restoring, &held)
+        {
+            *refused_by = Some(*session_id);
+        }
         if restoring.is_some() {
             self.sessions[index].app.step = restoring;
         }
@@ -1545,7 +1552,7 @@ mod tests {
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
         idle_runtime_tripwired, idle_runtime_with_context, idle_runtime_written, quiet_event_loop,
-        stored_runtime_prepared, tripwire_writer, undrawn_terminal,
+        stored_runtime_prepared, stored_runtime_written, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
         EventLoop, Handoff, PendingRelocation, SessionRuntime, SessionTransition, SpawnCtx, Wake,
@@ -2455,7 +2462,6 @@ mod tests {
     }
 
     fn history_runtime() -> (SessionRuntime, SpawnCtx, Vec<HistoryItem>) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
         let items = crate::history_items(&[
             Message::user(INPUT_TEXT.into()),
             Message {
@@ -2467,12 +2473,9 @@ mod tests {
             },
             Message::user(LOCAL_PROMPT.into()),
         ]);
-        runtime.app.shared_history = None;
-        runtime
-            .app
-            .state
-            .session_mut()
-            .replace_messages(items.clone());
+        let (runtime, ctx) = stored_runtime_written(|app, _| {
+            app.state.session_mut().replace_messages(items.clone());
+        });
         (runtime, ctx, items)
     }
 
@@ -2481,7 +2484,7 @@ mod tests {
     fn history_control_refuses_busy_workspace_sibling_without_partial_restore(native: bool) {
         let (runtime, ctx, items) = history_runtime();
         let mut sessions = vec![runtime];
-        sessions.push(idle_runtime_with_context().0);
+        sessions.push(idle_runtime_written().0);
         sessions[1].app.status = Status::Streaming;
         let blocker = sessions[1].id();
         let before = sessions[0].app.run_id;
@@ -2576,7 +2579,7 @@ mod tests {
     fn history_control_drains_sibling_fifo_before_reserving_workspace() {
         let (runtime, ctx, items) = history_runtime();
         let mut sessions = vec![runtime];
-        sessions.push(idle_runtime_with_context().0);
+        sessions.push(idle_runtime_written().0);
         let (queue, receiver) = shared_queue::queue();
         sessions[1].app.queue.set_shared(queue.clone());
         sessions[1].handles.queue = queue;

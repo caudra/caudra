@@ -54,6 +54,9 @@ pub(crate) enum Step {
         unrevert: bool,
         finish: Finish,
         answered: Receiver<Result<RestoreOutcome, ControlError>>,
+        /// The tab sharing the workspace that worked when the runtime asked to hold it, which
+        /// the busy refusal names as a restore the tab runs names it.
+        refused_by: Option<CaudraId>,
     },
 }
 

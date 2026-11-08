@@ -1754,6 +1754,7 @@ impl App {
             unrevert,
             finish,
             answered,
+            refused_by: None,
         });
         None
     }
@@ -1769,6 +1770,7 @@ impl App {
             previous_head,
             unrevert,
             finish,
+            refused_by,
             ..
         }) = self
             .step
@@ -1776,6 +1778,14 @@ impl App {
         else {
             return None;
         };
+        if let (Ok(RestoreOutcome::Refused(RestoreRefusal::Busy)), None, Some(session_id)) =
+            (&answered, &report, refused_by)
+        {
+            return Some(Restoring {
+                finish,
+                ended: Err(ControlError::Busy { session_id }),
+            });
+        }
         let ended = answered.map(|outcome| match report {
             Some(report) => {
                 self.state
