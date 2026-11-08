@@ -2068,11 +2068,7 @@ mod tests {
         } else {
             [" 120.646", "   0.002", "1000.000"]
         };
-        let expected_tokens = [
-            "18446744073.71b",
-            "          7m   ",
-            "          0    ",
-        ];
+        let expected_tokens = ["18446744073.71b", "          7m   ", "          0    "];
         let expected_turns = [
             "18446744073709551615",
             "                   1",
