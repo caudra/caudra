@@ -7807,9 +7807,11 @@ async fn spawn_prepared_session(
                     .as_ref()
                     .is_none_or(|mode| mode.load().is_some())
             };
-            let run_refusal = || match run_gate.as_deref() {
-                Some(gate) => gate.admission_error(),
-                None => work_stop.latch.refusal(),
+            let run_refusal = || {
+                run_gate
+                    .as_deref()
+                    .and_then(RunGate::admission_error)
+                    .or_else(|| work_stop.latch.refusal())
             };
             let mut run_id: u64 = 0;
             let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
@@ -23897,10 +23899,14 @@ return { report: first.output };
         });
     }
 
-    #[test]
-    fn a_failed_stop_refuses_the_next_run() {
+    #[test_case(false ; "headless")]
+    #[test_case(true ; "behind_a_client_gate_that_admits_it")]
+    fn a_failed_stop_refuses_the_next_run(gated: bool) {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let session = tab_session(TabRuntime {
+                run_gate: gated.then(|| client_gate(None).0 as Arc<dyn RunGate>),
+                ..TabRuntime::default()
+            });
             let handle = session.spawn(true).await;
             handle.runtimes().retire_workflow().await;
             handle.cancel_tx.send(()).unwrap();
