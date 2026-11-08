@@ -108,7 +108,7 @@ export function staysPut(sessionId: string): ChatStep {
 }
 
 /** The side effects a load that shows asks of other slices. */
-export const LOAD_SIDE_EFFECTS = ["ReceiveSessionMeta", "RefreshQueue", "RefreshProjects", "ScheduleFlush"] as const
+export const LOAD_SIDE_EFFECTS = ["ReceiveSessionMeta", "RefreshQueue", "RefreshProjects"] as const
 
 /** Opens `sessionId`, the first on the server's own node, and loads it to ready. */
 export function selfReady(sessionId: string = SESSION): ChatStep[] {

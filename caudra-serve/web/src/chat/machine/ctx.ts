@@ -93,7 +93,6 @@ export function supports(ctx: Ctx, sessionId: string, feature: string): boolean 
 
 export function enqueue(ctx: Ctx, sessionId: string, event: ChatEvent) {
   if (event.type === "turn-ended") ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
-  if (ctx.m.queued === null) emit(ctx, { type: "ScheduleFlush" })
   ctx.m.queued = { sessionId, event, next: ctx.m.queued }
 }
 

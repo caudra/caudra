@@ -2,7 +2,7 @@ import type { Effect } from "@/chat/machine/effects"
 import { NO_EFFECTS } from "@/chat/machine/effects"
 import type { Msg } from "@/chat/machine/messages"
 import type { ChatModel, World } from "@/chat/machine/model"
-import { flush, type Ctx } from "@/chat/machine/ctx"
+import { emit, flush, type Ctx } from "@/chat/machine/ctx"
 import { handleAsk } from "@/chat/machine/asks"
 import { handleInbound } from "@/chat/machine/inbound"
 import { handleLink } from "@/chat/machine/links"
@@ -46,5 +46,6 @@ export function update(model: ChatModel, msg: Msg, world: World): Updated {
   else if (msg.type === "WorldChanged") routeOwner(ctx)
   else handleLink(ctx, msg) || handleAsk(ctx, msg) || handleLoad(ctx, msg) || handlePrompt(ctx, msg) || handleInbound(ctx, msg)
   if (mayChangeSockets(model, ctx.m, msg)) reconcileSockets(ctx)
+  if (model.queued === null && ctx.m.queued !== null) emit(ctx, { type: "ScheduleFlush" })
   return { model: ctx.m, effects: ctx.fx.length === 0 ? NO_EFFECTS : ctx.fx }
 }
