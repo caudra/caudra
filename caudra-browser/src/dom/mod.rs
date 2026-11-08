@@ -26,8 +26,8 @@ use crate::cdp::Event;
 use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, CAPTURE_DEADLINE, ViewerSession};
 use crate::viewer::{
-    self, BLANK, IME_EVENT, INSERT_TEXT, KEY_EVENT, MOUSE_EVENT, Outgoing, TOUCH_EVENT, Viewport,
-    clipped, key_params,
+    self, BLANK, GRAB_FAILED, IME_EVENT, INSERT_TEXT, KEY_EVENT, MOUSE_EVENT, Outgoing,
+    TOUCH_EVENT, Viewport, clipped, key_params,
 };
 use crate::wire::{
     ClientMessage, DomFallbackReason, DomInputError, DomInputKind, DomTarget, FRAME_FORMAT_VERSION,
@@ -67,6 +67,8 @@ const DRAG_INTERCEPTED: &str = "Input.dragIntercepted";
 const INTERCEPT_DRAGS: &str = "Input.setInterceptDrags";
 const DRAG_EVENT: &str = "Input.dispatchDragEvent";
 const NOT_FOR_DOM: &str = "the DOM viewer takes its input as domInput";
+/// A picked element the page no longer has as the copy showed it.
+pub const GRAB_CHANGED: &str = "The element changed before it was read. Pick it again.";
 
 /// 128 random bits as hex.
 fn random_name() -> Result<String, BrowserError> {
@@ -680,12 +682,43 @@ impl DomViewer {
                     let _ = self.browser.unless_dialog(tab, snapshot).await;
                 }
             }
+            ClientMessage::DomGrab { target } => {
+                let tab = self.tab().unwrap_or_default();
+                let picked = self.browser.unless_dialog(tab, self.grab(&target)).await;
+                self.send(&picked.unwrap_or_else(|| viewer::grab_error(GRAB_FAILED.to_owned())));
+            }
             ClientMessage::Ack { .. } => {}
             _ => self.send(&ServerMessage::Error {
                 message: NOT_FOR_DOM.to_owned(),
             }),
         }
         Ok(())
+    }
+
+    /// Finds the page's element behind `target` and reads it as the screencast's grab does.
+    async fn grab(&self, target: &DomTarget) -> ServerMessage {
+        let (Some(caller), Some(attached)) = (self.caller(), &self.attached) else {
+            return viewer::grab_error(GRAB_CHANGED.to_owned());
+        };
+        let session = &attached.session;
+        let object = match caller.element(target).await {
+            Ok(object) => object,
+            Err(
+                DomInputError::Document
+                | DomInputError::Generation
+                | DomInputError::Stale
+                | DomInputError::Detached,
+            ) => return viewer::grab_error(GRAB_CHANGED.to_owned()),
+            Err(_) => return viewer::grab_error(GRAB_FAILED.to_owned()),
+        };
+        let described = session
+            .call("DOM.describeNode", json!({ "objectId": object }))
+            .await;
+        session.notify("Runtime.releaseObject", json!({ "objectId": object }));
+        match described.map(|reply| reply["node"]["backendNodeId"].as_i64()) {
+            Ok(Some(node)) => viewer::grab_node(session, node).await,
+            _ => viewer::grab_error(GRAB_FAILED.to_owned()),
+        }
     }
 
     fn caller(&self) -> Option<Caller> {

@@ -13,6 +13,7 @@ use caudra_browser::agent::{
 };
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
+use caudra_browser::dom::GRAB_CHANGED;
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::render::{Frame, Theme};
 use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
@@ -59,6 +60,11 @@ const NULL_ORIGIN: &str = "null";
 const BOGUS_TICKET: &str = "not-a-ticket";
 const PAGE: &str = "data:text/html,<title>Fixture</title><button>Go</button>";
 const PAGE_TITLE: &str = "Fixture";
+const GRAB_PAGE: &str =
+    "data:text/html,<title>Fixture</title><p>Draft</p><button id=\"save\">Save</button>";
+const GRAB_TAG: &str = "button";
+const GRAB_ID: &str = "save";
+const GRAB_SELECTOR: &str = "#save";
 const SOCKET_DEADLINE: Duration = Duration::from_secs(30);
 const NO_MESSAGE: &str = "the viewer socket sent no such message in time";
 const SOCKET_ENDED: &str = "the viewer socket ended";
@@ -778,6 +784,90 @@ fn the_dom_frame_and_resources_open_only_for_a_live_viewer() {
     assert_eq!(frame_ticket(&capability).status, StatusCode::NOT_FOUND);
 }
 
+/// The id rrweb gave the first element named `tag` with `id`, in a serialized node tree.
+fn node_id(node: &Value, tag: &str, id: &str) -> Option<u64> {
+    if node["tagName"] == tag && node["attributes"]["id"] == id {
+        return node["id"].as_u64();
+    }
+    node["childNodes"]
+        .as_array()?
+        .iter()
+        .find_map(|child| node_id(child, tag, id))
+}
+
+#[test]
+fn a_dom_viewer_grabs_an_element_of_a_tab_the_agent_drives() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
+        url: GRAB_PAGE.to_owned(),
+    })) else {
+        panic!("the agent could not open a page");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let ticket = fixture.viewer_ticket(ViewerKind::Dom);
+    let origin = fixture.server.origin();
+
+    let (picked, changed) = fixture.server.block_on(async {
+        let (mut socket, _) = connect_async(fixture.viewer_request(&ticket, &origin, ViewerKind::Dom))
+            .await
+            .unwrap();
+        let send = |message: ClientMessage| Message::Text(serde_json::to_string(&message).unwrap().into());
+        socket.send(send(ClientMessage::Attach { id: Some(tab.clone()) })).await.unwrap();
+        let ServerMessage::DomBatch { doc, generation, events } = until(&mut socket, |message| {
+            matches!(message, ServerMessage::DomBatch { events, .. } if events.iter().any(|event| event["type"] == FULL_SNAPSHOT))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let snapshot = events.iter().find(|event| event["type"] == FULL_SNAPSHOT).unwrap();
+        let node = node_id(&snapshot["data"]["node"], GRAB_TAG, GRAB_ID).unwrap() as u32;
+        let target = DomTarget { doc, generation, node, fx: 0.5, fy: 0.5 };
+        let mut grab = async |target: DomTarget| {
+            socket.send(send(ClientMessage::DomGrab { target })).await.unwrap();
+            until(&mut socket, |message| matches!(message, ServerMessage::Grab { .. })).await
+        };
+        let picked = grab(target.clone()).await;
+        let changed = grab(DomTarget { generation: target.generation + 1, ..target }).await;
+        (picked, changed)
+    });
+
+    let ServerMessage::Grab {
+        payload: Some(payload),
+        error: None,
+    } = picked
+    else {
+        panic!("{picked:?}");
+    };
+    assert_eq!(
+        (payload["tag"].as_str(), payload["selector"].as_str()),
+        (Some(GRAB_TAG), Some(GRAB_SELECTOR))
+    );
+    assert_eq!(
+        changed,
+        ServerMessage::Grab {
+            payload: None,
+            error: Some(GRAB_CHANGED.to_owned())
+        }
+    );
+    let status: BrowserStatus = serde_json::from_str(
+        &fixture
+            .device(Method::GET, &fixture.path("status"), None)
+            .body,
+    )
+    .unwrap();
+    assert_eq!(
+        status
+            .tabs
+            .iter()
+            .find(|summary| summary.id == tab)
+            .map(|summary| summary.owner),
+        Some(Owner::Agent)
+    );
+}
+
 fn tab_summary() -> TabSummary {
     TabSummary {
         id: "8A1F".to_owned(),
@@ -1086,6 +1176,9 @@ fn client_messages() -> Vec<ClientMessage> {
             nodes: vec![12, 14],
         },
         ClientMessage::DomSnapshot,
+        ClientMessage::DomGrab {
+            target: dom_target(14),
+        },
     ])
     .collect()
 }

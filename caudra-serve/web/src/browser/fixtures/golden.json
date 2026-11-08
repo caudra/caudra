@@ -511,6 +511,16 @@
     },
     {
       "type": "domSnapshot"
+    },
+    {
+      "type": "domGrab",
+      "target": {
+        "doc": "d1",
+        "generation": 2,
+        "node": 14,
+        "fx": 0.25,
+        "fy": 0.75
+      }
     }
   ],
   "frameHeader": {

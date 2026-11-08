@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::random_name;
 use crate::BrowserError;
 use crate::tabs::{Browser, ViewerSession};
-use crate::wire::DomInputError;
+use crate::wire::{DomInputError, DomTarget};
 
 const RRWEB: &str = include_str!("../../assets/rrweb-record.js");
 const RECORDER: &str = include_str!("../../assets/dom-recorder.js");
@@ -17,6 +17,8 @@ const RRWEB_PLACEHOLDER: &str = "__RRWEB_RECORD__";
 const RECORDER_CONFIG: &str = "__DOM_RECORDER_CONFIG__";
 const SHIM_CONFIG: &str = "__DOM_SHIM_CONFIG__";
 const CALL: &str = "function (key, method, args) { return globalThis[key][method](...args); }";
+const CALL_ELEMENT: &str = "function (key, args) { const found = globalThis[key].element(...args); return found.error ?? found; }";
+const NODE_SUBTYPE: &str = "node";
 const STOP: &str = "stop";
 const ADD_SCRIPT: &str = "Page.addScriptToEvaluateOnNewDocument";
 pub(super) const CALL_FUNCTION_ON: &str = "Runtime.callFunctionOn";
@@ -72,6 +74,32 @@ impl Caller {
             }
             None => Ok(value),
         }
+    }
+
+    /// The remote object id of `target`'s element in the recorder's world, for the caller to
+    /// release.
+    pub(crate) async fn element(&self, target: &DomTarget) -> Result<String, DomInputError> {
+        let args = json!([target.doc, target.generation, target.node]);
+        let reply = self
+            .browser
+            .cdp
+            .call(
+                CALL_FUNCTION_ON,
+                json!({ "functionDeclaration": CALL_ELEMENT, "executionContextId": self.context, "arguments": [{ "value": self.key }, { "value": args }] }),
+                Some(&self.session),
+            )
+            .await
+            .map_err(|_| DomInputError::Failed)?;
+        if reply.get("exceptionDetails").is_some() {
+            return Err(DomInputError::Failed);
+        }
+        let result = &reply["result"];
+        if result["subtype"] == NODE_SUBTYPE
+            && let Some(object) = result["objectId"].as_str()
+        {
+            return Ok(object.to_owned());
+        }
+        Err(serde_json::from_value(result["value"].clone()).unwrap_or(DomInputError::Failed))
     }
 }
 

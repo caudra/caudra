@@ -141,6 +141,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("domInput"), seq: natural, input: domInputSchema }),
   z.strictObject({ type: z.literal("domRegions"), nodes: z.array(natural).max(MAX_DOM_REGIONS) }),
   z.strictObject({ type: z.literal("domSnapshot") }),
+  z.strictObject({ type: z.literal("domGrab"), target: domTargetSchema }),
 ])
 
 export const frameHeaderSchema = z.strictObject({

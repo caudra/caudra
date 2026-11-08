@@ -581,6 +581,11 @@ pub enum ClientMessage {
     },
     /// Asks a DOM viewer for a fresh full snapshot.
     DomSnapshot,
+    /// The element a DOM viewer's user picked, answered by a [`ServerMessage::Grab`]. Reading it
+    /// sends the page no input, so it needs no control of the tab.
+    DomGrab {
+        target: DomTarget,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -751,6 +756,7 @@ mod tests {
     #[test_case(json!({"type": "domInput", "seq": 4, "input": {"kind": "mouse", "target": {"doc": "d", "generation": 1, "node": 7}, "event": "mousePressed", "button": "left"}}), ClientMessage::DomInput { seq: 4, input: DomInputKind::Mouse { target: DomTarget { doc: "d".to_owned(), generation: 1, node: 7, fx: 0.5, fy: 0.5 }, event: MouseEvent::Pressed, button: MouseButton::Left, buttons: 0, click_count: 0, modifiers: 0 } } ; "dom_mouse_aims_at_the_middle")]
     #[test_case(json!({"type": "domInput", "seq": 5, "input": {"kind": "touch", "event": "touchEnd", "points": []}}), ClientMessage::DomInput { seq: 5, input: DomInputKind::Touch { event: TouchEvent::TouchEnd, points: Vec::new() } } ; "dom_touch_end")]
     #[test_case(json!({"type": "domSnapshot"}), ClientMessage::DomSnapshot ; "dom_snapshot")]
+    #[test_case(json!({"type": "domGrab", "target": {"doc": "d", "generation": 2, "node": 9}}), ClientMessage::DomGrab { target: DomTarget { doc: "d".to_owned(), generation: 2, node: 9, fx: 0.5, fy: 0.5 } } ; "dom_grab")]
     fn dom_messages_parse(value: Value, expected: ClientMessage) {
         assert_eq!(
             serde_json::from_value::<ClientMessage>(value).unwrap(),
