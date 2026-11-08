@@ -62,7 +62,8 @@ The `Makefile` holds the commands that CI runs:
 
 ```sh
 make check      # type-check every crate, without codegen
-make lint       # clippy over every crate, warnings are errors
+make lint       # clippy over the crates your changes touch, warnings are errors
+make lint-all   # clippy over every crate
 make test       # build every test, run the ones your changes reach
 make test-all   # every test, under nextest
 make fmt        # format the Rust, Lua, and Python sources
@@ -72,7 +73,7 @@ make ci         # most application CI checks in one go
 
 Pass extra Cargo flags with `ARGS='...'`, such as `make build ARGS='--release'`, `make check ARGS='--all-targets'`, or `make test ARGS='--no-fail-fast'`.
 
-`make check` and `make lint` always cover the whole workspace, even if you add `-p` through `ARGS`. `make test` builds every test binary, then runs the tests of the crates your branch changed and of every crate that depends on them. It compares against the merge base with the branch's upstream, else `main`, and counts uncommitted and untracked files. Set `TEST_BASE` to compare against another branch, as in `make test TEST_BASE=origin/main`. A change to `Cargo.lock`, a `Cargo.toml`, a `build.rs`, `.config/`, `scripts/`, or `workcell/crates/js-guest/` runs every test, and so does a branch with no changes. The selection follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that start the binary. `make test-all` runs every test, as CI does. The full suite takes a while, so run Cargo directly while you work on one crate:
+`make check` always covers the whole workspace, even if you add `-p` through `ARGS`. `make lint` runs Clippy on the crates that own your changed files, not on the crates that depend on them. If a change breaks a dependent, the `make test` build fails. It finds changed files the way `make test` does, and lints the whole workspace in the cases that run every test. `make lint-all` lints every crate, as CI does. `make test` builds every test binary, then runs the tests of the crates your branch changed and of every crate that depends on them. It compares against the merge base with the branch's upstream, else `main`, and counts uncommitted and untracked files. Set `TEST_BASE` to compare against another branch, as in `make test TEST_BASE=origin/main`. A change to `Cargo.lock`, a `Cargo.toml`, a `build.rs`, `.config/`, `scripts/`, or `workcell/crates/js-guest/` runs every test, and so does a branch with no changes. The selection follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that start the binary. `make test-all` runs every test, as CI does. The full suite takes a while, so run Cargo directly while you work on one crate:
 
 ```sh
 cargo check -p caudra-ui --tests

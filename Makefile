@@ -17,7 +17,7 @@ export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-.PHONY: help hooks js-guest incremental-sweep install install-fast build check run test test-all test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest incremental-sweep install install-fast build check run test test-all test-mcp-servers lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -30,7 +30,8 @@ help:
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
 		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 10G)' \
 		'  make check          Type-check workspace tests' \
-		'  make lint           Run workspace Clippy with warnings denied' \
+		'  make lint           Run Clippy with warnings denied on the packages a change touches' \
+		'  make lint-all       Run workspace Clippy with warnings denied' \
 		'  make lint-fix       Apply Clippy fixes' \
 		'  make test           Build every test, then run those of changed crates and their dependents' \
 		'  make test-all       Run every workspace test with nextest' \
@@ -99,7 +100,12 @@ test-mcp-servers: export CARGO := $(CARGO)
 test-mcp-servers: js-guest incremental-sweep
 	$(PYTHON) scripts/mcp-servers.py test $(ARGS)
 
+lint: export CARGO := $(CARGO)
 lint: js-guest incremental-sweep
+	$(PYTHON) scripts/build-js-guest.py --lint
+	$(PYTHON) scripts/changed-lint.py $(WEB_UI_FEATURES)
+
+lint-all: js-guest incremental-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(CARGO) clippy --all --tests $(WEB_UI_FEATURES) -- -D warnings
 
@@ -128,6 +134,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
 	$(PYTHON) scripts/test-changed-tests.py
+	$(PYTHON) scripts/test-changed-lint.py
 	$(PYTHON) scripts/test-build-js-guest.py
 	$(PYTHON) scripts/test-build-attribution.py
 	$(PYTHON) scripts/test-install.py
@@ -193,4 +200,4 @@ web-dev:
 web-e2e:
 	cd $(WEB_DIR) && $(BUN) run build && $(BUN) e2e/run.ts
 
-ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint
+ci: fmt-check lint-all pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint

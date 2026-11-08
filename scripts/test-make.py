@@ -17,6 +17,7 @@ COMPILING_TARGETS = (
     "run",
     "test-all",
     "lint",
+    "lint-all",
     "lint-fix",
     "install",
     "install-fast",
@@ -28,7 +29,9 @@ COMPILING_TARGETS = (
     "workcell-doc-test",
     "workcell-check-native",
 )
-LINT_TARGETS = ("lint",)
+LINT_TARGETS = ("lint", "lint-all")
+CHANGED_SCRIPT_TARGETS = ("lint",)
+CLIPPY_TAIL = ["--", "-D", "warnings"]
 CACHE_VARIABLES = (
     "RUSTC_WRAPPER",
     "SCCACHE_CACHE_SIZE",
@@ -72,7 +75,7 @@ if is_guest:
         sys.exit(7)
     Path(guest).parent.mkdir(parents=True, exist_ok=True)
     Path(guest).write_text('fixture guest')
-elif kind == 'python' and args[:1] == ['scripts/changed-tests.py']:
+elif kind == 'python' and args[:1] in (['scripts/changed-tests.py'], ['scripts/changed-lint.py']):
     sys.exit(subprocess.run([sys.executable, *args]).returncode)
 elif kind == 'cargo' and args[0] == 'metadata':
     sys.stdout.write(Path(os.environ['TEST_METADATA']).read_text())
@@ -90,7 +93,7 @@ class MakeTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         shutil.copyfile(ROOT / "Makefile", self.root / "Makefile")
         (self.root / "scripts").mkdir()
-        for script in ("cargo-cache.mk", "changed-tests.py"):
+        for script in ("cargo-cache.mk", "changed-tests.py", "changed-lint.py"):
             shutil.copyfile(ROOT / "scripts" / script, self.root / "scripts" / script)
         self.probe = self.root / "probe.py"
         self.probe.write_text(PROBE)
@@ -189,8 +192,9 @@ class MakeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 records = self.records()
                 lint = ["guest-lint"] if target in LINT_TARGETS else []
+                script = ["python"] if target in CHANGED_SCRIPT_TARGETS else []
                 self.assertCountEqual(
-                    [r["kind"] for r in records], ["guest", "cargo", *lint]
+                    [r["kind"] for r in records], ["guest", "cargo", *lint, *script]
                 )
                 for record in records:
                     self.assertEqual(
@@ -240,8 +244,7 @@ class MakeTests(unittest.TestCase):
             ],
         )
 
-    @unittest.skipUnless(shutil.which("git"), "git required")
-    def test_test_runs_the_changed_crate_and_its_reverse_dependencies(self):
+    def changed_leaf(self):
         metadata = self.root / "metadata.json"
         metadata.write_text(
             json.dumps(
@@ -250,10 +253,12 @@ class MakeTests(unittest.TestCase):
                         {
                             "name": "caudra",
                             "manifest_path": str(self.root / "Cargo.toml"),
+                            "dependencies": [{"name": "leaf"}],
                         },
                         {
                             "name": "leaf",
                             "manifest_path": str(self.root / "leaf/Cargo.toml"),
+                            "dependencies": [],
                         },
                     ]
                 }
@@ -270,6 +275,10 @@ class MakeTests(unittest.TestCase):
         (self.root / "leaf/src").mkdir(parents=True)
         (self.root / "leaf/src/lib.rs").touch()
         self.env |= {"TEST_BASE": "HEAD", "TEST_METADATA": str(metadata)}
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_test_runs_the_changed_crate_and_its_reverse_dependencies(self):
+        self.changed_leaf()
         result = self.run_make("test")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(FULL_SUITE, result.stderr)
@@ -280,6 +289,28 @@ class MakeTests(unittest.TestCase):
                 ["metadata", "--no-deps", "--format-version", "1"],
                 [*NEXTEST_RUN, "-E", "rdeps(leaf)", *WEB_UI],
             ],
+        )
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_lint_checks_only_the_changed_crate_and_lint_all_the_workspace(self):
+        self.changed_leaf()
+        result = self.run_make("lint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            ["clippy", "--tests", "-p", "leaf", *CLIPPY_TAIL], self.cargo_args()
+        )
+        result = self.run_make("lint-all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.cargo_args(), [["clippy", "--all", "--tests", *WEB_UI, *CLIPPY_TAIL]]
+        )
+
+    def test_lint_without_git_checks_the_whole_workspace(self):
+        result = self.run_make("lint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.cargo_args(),
+            [["clippy", "--tests", "--workspace", *WEB_UI, *CLIPPY_TAIL]],
         )
 
     def test_parallel_probe_records_preserve_unique_payloads_across_invocations(self):

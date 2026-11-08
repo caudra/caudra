@@ -36,7 +36,7 @@ Caudra is the complete coding agent: steerable subagents, built-in token savings
 Cheapest first, and scope to the crate you touched while iterating:
 
 - `make check` (or `cargo check -p <crate> --tests`)
-- `make lint` - `cargo clippy --all --tests -- -D warnings`
+- `make lint` - Clippy with warnings denied on the crates that own changed files; `make lint-all` runs `cargo clippy --all --tests -- -D warnings`
 - `cargo nextest run -p <crate> -E 'test(/<pattern>/)'` while iterating
 - `make test` before handoff. It builds every test binary, then runs the tests of the crates you changed and of every crate that depends on them
 - `make test-all` - `cargo nextest run --workspace`, for CI and integration gates
