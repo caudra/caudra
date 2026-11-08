@@ -308,6 +308,7 @@ async fn source_code_graph_group(cwd: &Path) -> Result<Arc<SourceCodeGraphToolGr
 async fn shell_group(cwd: &Path) -> Result<ShellToolGroup, String> {
     ShellToolGroup::new_unconfined(cwd)
         .await
+        .map(ShellToolGroup::with_host_admission)
         .map_err(|error| error.to_string())
 }
 

@@ -384,6 +384,13 @@ version = 6
 # Type: u64, at least 1.
 # shell_foreground_limit_secs = 600
 
+# Most foreground shell commands this Caudra process runs at once, across every
+# session, subagent, and workflow. Another call waits, and its card says so,
+# until one finishes or moves to the background. Background commands do not
+# count.
+# Type: usize, at least 1.
+# shell_max_concurrent = 32
+
 # Show an ETA on a shell card and in `/shells`, from a small model trained on
 # this machine's past shell runs. It only labels the command: timeouts and
 # delivery never change. When off, nothing is predicted or recorded.
