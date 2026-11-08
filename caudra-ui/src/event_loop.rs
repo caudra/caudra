@@ -29,6 +29,7 @@ mod peers;
 mod restore_hold;
 mod root_mcp;
 mod tab_saves;
+mod vacate_hook;
 mod worktree_removal;
 
 pub use config_reload::SettingsReloader;
@@ -39,6 +40,7 @@ use linked::{LinkedFork, TabLink, TabRequest};
 use restore_hold::{RestoreHoldRequest, RestoreHolds, TabRestoreGuard};
 use root_mcp::{RootMcp, RootMcps};
 use tab_saves::{CdSaves, Landing, TabSaves};
+use vacate_hook::{TabVacateHook, VacateAsk, VacateAsks};
 use worktree_removal::{
     LocalRemoval, Progress as RemovalProgress, REMOVAL_UNDER_WAY, refuse_open_elsewhere, works_in,
 };
@@ -1553,6 +1555,7 @@ struct SpawnCtx {
     local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
     releases: Releases,
     restore_holds: RestoreHolds,
+    vacates: VacateAsks,
 }
 
 impl SpawnCtx {
@@ -1742,6 +1745,10 @@ impl SpawnCtx {
                 restore_guard: Some(Arc::new(TabRestoreGuard {
                     session: app.state.session.id,
                     requests: self.restore_holds.requests.clone(),
+                })),
+                vacate_hook: Some(Arc::new(TabVacateHook {
+                    session: app.state.session.id,
+                    requests: self.vacates.requests.clone(),
                 })),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
@@ -2448,6 +2455,7 @@ enum Wake {
     Config(ConfigChange),
     Release(ReleaseRequest),
     RestoreHold(RestoreHoldRequest),
+    Vacate(VacateAsk),
 }
 
 /// What an engagement of session `id` runs without, as its autopilot events.
@@ -2808,6 +2816,7 @@ impl<'t> EventLoop<'t> {
             local_documents,
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
+            vacates: VacateAsks::default(),
         };
 
         let provider_ms = lap();
@@ -3214,6 +3223,7 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(self.config_reload.changes(), |res| {
                 res.ok().map(Wake::Config)
             });
+            sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
         }
         for (i, rt) in self.sessions.iter().enumerate() {
             if !holding {
@@ -3303,6 +3313,7 @@ impl<'t> EventLoop<'t> {
                 let _ = reply.send(self.hold_for_runtime_restore(session));
             }
             Wake::RestoreHold(RestoreHoldRequest::Released) => {}
+            Wake::Vacate(ask) => self.hear_vacate(ask),
         }
         Ok(())
     }
@@ -7026,6 +7037,7 @@ mod tests {
             local_documents: None,
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
+            vacates: VacateAsks::default(),
         }
     }
 

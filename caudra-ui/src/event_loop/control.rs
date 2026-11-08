@@ -1598,6 +1598,8 @@ mod tests {
     #[cfg(unix)]
     const NEVER_AGREED: &str = "a tab leaving its worktree never agreed";
     #[cfg(unix)]
+    const NEVER_HANDED_BACK: &str = "the tab's runtime never handed the removal back to the loop";
+    #[cfg(unix)]
     const LEFT_MID_STEP: &str = "a tab was taken away while its step was pending";
     const CD_STALLED: &str = "a remote cd must not wait on the session's runtime";
     #[cfg(unix)]
@@ -3868,6 +3870,54 @@ mod tests {
         advance_departures(event_loop);
         assert!(matches!(agreed.try_recv(), Ok(Ok(()))), "{NEVER_AGREED}");
         order
+    }
+
+    /// A removal asking a tab's runtime to leave, as a host serving the tab asks, reaches the
+    /// loop, which decides as for a removal the tab hears itself: told to go, the only tab
+    /// moves to the main checkout.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_asking_a_tabs_runtime_moves_the_tab_as_the_tab_decides() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let main = tempfile::tempdir().unwrap();
+        let destination = main.path().to_path_buf();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (order, leave) = Leave::pair();
+        let (reply, agreed) = ControlReply::channel();
+        event_loop.sessions[0]
+            .handles
+            .forward(SessionCommand::Vacate {
+                root: PathBuf::from(REMOVED_ROOT),
+                destination: Some(destination.clone()),
+                deadline: Instant::now() + CLOSING_WITHIN,
+                leave,
+                reply,
+            });
+
+        let ask = loop {
+            match event_loop
+                .next_wake(REPLY_DEADLINE)
+                .expect(NEVER_HANDED_BACK)
+            {
+                Wake::Vacate(ask) => break ask,
+                wake => event_loop.handle_wake(wake).unwrap(),
+            }
+        };
+        event_loop.handle_wake(Wake::Vacate(ask)).unwrap();
+        advance_departures(&mut event_loop);
+        let agreed = agreed.try_recv();
+        let gone = order.go();
+        let _ = event_loop.advance_vacates();
+        let gone = within_deadline(gone);
+
+        assert!(matches!(agreed, Ok(Ok(()))), "{NEVER_AGREED}");
+        assert!(
+            matches!(&gone, Some(Ok(Departed::Moved(cwd))) if *cwd == destination),
+            "{gone:?}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
     }
 
     /// A take-over of the first tab another process asks for now, answered on the receiver.

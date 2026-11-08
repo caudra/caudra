@@ -14,7 +14,8 @@ use caudra_agent::peers::{
     literal,
 };
 use caudra_agent::session::control::{
-    ControlError, ControlReply, Departed, Leave, Verdict, WorkspaceRebindTarget,
+    ControlError, ControlReply, Departed, Leave, SessionCommand, VacateRequest, Verdict,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::PeerNotice;
 use caudra_agent::session::persist::SaveAcknowledgment;
@@ -31,8 +32,8 @@ use smol::Task;
 use tracing::{debug, warn};
 
 use super::{
-    EventLoop, SessionRuntime, SessionStatus, SpawnCtx, cwd_change_blocker, let_go_off_loop,
-    remove_tab,
+    EventLoop, SessionRuntime, SessionStatus, SpawnCtx, VacateAsk, cwd_change_blocker,
+    let_go_off_loop, remove_tab,
 };
 use crate::AppSession;
 use crate::app::{App, ResetReservation};
@@ -1937,6 +1938,35 @@ impl EventLoop<'_> {
             format!("{TAKEN_OVER} “{label}”"),
         ));
         Ok(())
+    }
+
+    /// Takes in a removal's request that a tab's runtime handed back, as the tab takes one it
+    /// hears itself. A tab gone since answers as a closed one.
+    pub(super) fn hear_vacate(
+        &mut self,
+        VacateAsk {
+            session,
+            request:
+                VacateRequest {
+                    root,
+                    destination,
+                    deadline,
+                    leave,
+                    reply,
+                },
+        }: VacateAsk,
+    ) {
+        let Some(index) = self.position(session) else {
+            return reply.send(Err(ControlError::Closed));
+        };
+        let vacate = SessionCommand::Vacate {
+            root,
+            destination,
+            deadline,
+            leave,
+            reply,
+        };
+        self.apply_session_control(index, vacate.into());
     }
 
     /// Moves each session leaving a worktree being removed one step, as
