@@ -6,6 +6,7 @@ use crate::components::Status;
 use crate::components::status_bar::ModeLabel;
 use crate::theme;
 use caudra_agent::mentions;
+use caudra_agent::session::SelectedMode;
 pub(super) use caudra_agent::session_fork::PLAN_COPY_FAILED;
 use caudra_agent::session_fork::PLAN_STORE_UNAVAILABLE;
 use caudra_agent::tools::native::plan::{PlanTarget, PlanWriteResult};
@@ -38,6 +39,18 @@ const PLAN_EMPTY: &str = "The plan has not been written yet";
 pub(crate) enum Mode {
     Build,
     Plan,
+}
+
+/// A tab plans in any mode its runtime runs read-only, a plan's own or none.
+impl From<&SelectedMode> for Mode {
+    fn from(mode: &SelectedMode) -> Self {
+        match mode {
+            SelectedMode::Build => Self::Build,
+            SelectedMode::ReadOnly
+            | SelectedMode::Plan { .. }
+            | SelectedMode::RemotePlan { .. } => Self::Plan,
+        }
+    }
 }
 
 pub(crate) enum PlanTrigger {
@@ -575,6 +588,7 @@ mod tests {
     use arc_swap::ArcSwap;
     use caudra_agent::session::control::EMPTY_PROMPT_ERR;
     use caudra_agent::session::goal as goal_admission;
+    use caudra_agent::session::{SelectedMode, SessionSelection};
     use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use caudra_agent::{AgentEvent, PromptAdmission, ToolDoneEvent};
     use caudra_automation::event::StartedBy;
@@ -921,6 +935,51 @@ mod tests {
         assert!(app.cancelling_run.is_none());
         assert!(app.queue.is_empty());
         assert!(!app.mode_submission.is_open());
+    }
+
+    fn selection_in(mode: SelectedMode) -> SessionSelection {
+        SessionSelection {
+            mode: Some(mode),
+            ..SessionSelection::default()
+        }
+    }
+
+    #[test_case(Mode::Build, Mode::Plan, SelectedMode::Build, Mode::Build; "build_over_a_plan_pick")]
+    #[test_case(Mode::Plan, Mode::Build, SelectedMode::ReadOnly, Mode::Plan; "read_only_over_a_build_pick")]
+    #[test_case(Mode::Build, Mode::Plan, SelectedMode::ReadOnly, Mode::Plan; "read_only_as_the_tab_picked")]
+    #[test_case(Mode::Build, Mode::Build, SelectedMode::ReadOnly, Mode::Plan; "read_only_with_no_pick")]
+    fn a_mode_the_runtime_reports_replaces_the_tabs_unapplied_pick(
+        applied: Mode,
+        picked: Mode,
+        reported: SelectedMode,
+        expected: Mode,
+    ) {
+        let mut app = app_in_mode(applied);
+        app.state.mode = picked;
+
+        app.mirror_selection(&selection_in(reported));
+
+        assert_eq!(
+            (app.state.mode, app.state.applied_mode),
+            (expected, expected)
+        );
+        assert_eq!(app.client_state().mode, None);
+    }
+
+    #[test]
+    fn a_runtime_repeating_its_mode_leaves_the_tabs_later_pick_alone() {
+        let mut app = app_in_mode(Mode::Build);
+        let selection = selection_in(SelectedMode::Build);
+        app.mirror_selection(&selection);
+        app.state.mode = Mode::Plan;
+
+        app.mirror_selection(&selection);
+
+        assert_eq!(
+            (app.state.mode, app.state.applied_mode),
+            (Mode::Plan, Mode::Build)
+        );
+        assert_eq!(app.client_state().mode, Some(StoredMode::Plan));
     }
 
     fn route_in_force(app: &mut App, model_id: Option<&str>) {
