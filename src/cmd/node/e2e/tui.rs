@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use caudra_config::config_file::CONFIG_VERSION;
+use caudra_config::config_file::{CONFIG_VERSION, project_init_lua_path};
 use caudra_config::providers::PROVIDERS_FORMAT;
+use caudra_lua::MANIFEST_FORMAT;
 use caudra_serve::{LinkStore, hub_status, pair_hub};
 use caudra_storage::StateDir;
+use caudra_storage::sessions::SessionDatabase;
 use clap::Parser;
 use flume::{Receiver, Sender};
 use futures_util::{SinkExt, StreamExt};
@@ -59,6 +61,12 @@ const REVOKED_CODE: u16 = 4003;
 const TIMEOUT: &str = "the native TUI link acceptance test exceeded its deadline";
 const NO_PTY: &str = "SKIP native TUI link acceptance: PTYs are unavailable";
 const BROWSER_WRAPPER: &str = "#!/bin/sh\nexport CAUDRA_TUI_LINK_TEST_ROLE=browser\nexec \"$CAUDRA_TUI_LINK_TEST_EXE\" --exact \"$CAUDRA_TUI_LINK_TEST_NAME\" --nocapture\n";
+const TURN_LOG: &str = "turns.log";
+const TURN_START: &str = "TurnStart";
+const TURN_END: &str = "TurnEnd";
+const PROMPTS: usize = 2;
+const FIRED_ONCE_PER_PROMPT: &str =
+    "a project init.lua autocmd fires once per prompt, for the tab's own session";
 
 fn mkdir(path: &Path) {
     DirBuilder::new()
@@ -201,12 +209,25 @@ fn configure(
     browser: &Path,
     provider: &str,
     broad: bool,
+    init_lua: Option<&str>,
 ) -> (PathBuf, PathBuf) {
     let config = root.join(name);
     let directory = config.join(NAMESPACE);
     let cwd = root.join(format!("project-{name}"));
     mkdir(&directory);
     mkdir(&cwd);
+    let lua = init_lua.is_some();
+    if let Some(source) = init_lua {
+        let init = project_init_lua_path(&cwd);
+        let project = init.parent().unwrap();
+        mkdir(project);
+        fs::write(&init, source).unwrap();
+        fs::write(
+            project.join(MANIFEST_FORMAT.file),
+            format!("version = {}\n", MANIFEST_FORMAT.latest),
+        )
+        .unwrap();
+    }
     let mode = if broad { "auto" } else { "ask" };
     let services = if broad {
         r#"["workbench", "terminal", "browser"]"#
@@ -219,6 +240,7 @@ fn configure(
             r#"version = {CONFIG_VERSION}
 [experimental]
 serve = true
+lua_plugins = {lua}
 [models]
 refresh = false
 [ui]
@@ -472,8 +494,10 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     fs::write(&browser, BROWSER_WRAPPER).unwrap();
     fs::set_permissions(&browser, Permissions::from_mode(PRIVATE_MODE)).unwrap();
     let provider = fake_provider(&runtime);
-    let (first_config, first_cwd) = configure(home.path(), "first", &browser, &provider, true);
-    let (second_config, second_cwd) = configure(home.path(), "second", &browser, &provider, false);
+    let (first_config, first_cwd) =
+        configure(home.path(), "first", &browser, &provider, true, None);
+    let (second_config, second_cwd) =
+        configure(home.path(), "second", &browser, &provider, false, None);
     let hub_root = private_dir();
     let hub_state = StateDir::from_path(hub_root.path().to_owned());
     super::keep_server_log();
@@ -746,6 +770,104 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     });
     assert!(instance(&hub, &node, first.pid()).is_none());
     assert!(instance(&hub, &node, second.pid()).is_none());
+}
+
+/// A project `init.lua` that logs each turn's start and end with the session it is about, in
+/// that session's directory. Writes take turns, so the log ends up holding every line.
+fn turn_recorder() -> String {
+    format!(
+        r#"
+local recorded = {{}}
+local writes = caudra.async.semaphore(1)
+caudra.api.create_autocmd({{ "{TURN_START}", "{TURN_END}" }}, {{
+    callback = function(ev)
+        table.insert(recorded, ev.event .. " " .. ev.data.session_id)
+        local log = caudra.fs.abspath("{TURN_LOG}")
+        caudra.async.run(function()
+            local permit = writes:acquire()
+            caudra.fs.atomic_write(log, table.concat(recorded, "\n"))
+            permit:release()
+        end)
+    end,
+}})
+"#
+    )
+}
+
+#[test]
+fn a_prompt_submit_autocmd_fires_once_in_the_tabs_session() {
+    if env::var(ROLE).as_deref() == Ok("tui") {
+        let cli = Cli::try_parse_from([
+            "caudra",
+            "--model",
+            MODEL,
+            "--no-commands",
+            "--prompt",
+            PROMPT,
+        ])
+        .unwrap();
+        cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
+        return;
+    }
+    let Ok(pair) = native_pty_system().openpty(PtySize {
+        rows: 40,
+        cols: 140,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) else {
+        eprintln!("{NO_PTY}");
+        return;
+    };
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = private_dir();
+    for directory in ["home", "state", "data", "cache", "tmp"] {
+        mkdir(&home.path().join(directory));
+    }
+    let provider = fake_provider(&runtime);
+    let (config, cwd) = configure(
+        home.path(),
+        "autocmd",
+        &home.path().join("browser"),
+        &provider,
+        false,
+        Some(&turn_recorder()),
+    );
+    let (wake, changed) = flume::bounded(1);
+    let check = Check {
+        until: Instant::now() + TEST_BUDGET,
+        wake: changed,
+    };
+    let mut tui = Tui::spawn(pair, home.path(), &config, &cwd, wake);
+    let log = cwd.join(TURN_LOG);
+    let ended = |turns: usize| {
+        let text = fs::read_to_string(&log).ok()?;
+        let ends = text.lines().filter(|line| line.starts_with(TURN_END));
+        (ends.count() >= turns).then_some(text)
+    };
+    check.wait("the startup prompt's turn ended", || ended(1));
+    tui.command(PROMPT);
+    let recorded = check.wait("the typed prompt's turn ended", || ended(PROMPTS));
+    let state = StateDir::from_path(home.path().join("state").join(NAMESPACE));
+    let session = check.wait("the tab's session saved", || {
+        let sessions = SessionDatabase::open_read_only(&state)
+            .ok()?
+            .local_session_locations()
+            .ok()?;
+        (sessions.len() == 1).then(|| sessions[0].id.to_string())
+    });
+    let expected: Vec<_> = (0..PROMPTS)
+        .flat_map(|_| [TURN_START, TURN_END])
+        .map(|event| format!("{event} {session}"))
+        .collect();
+    assert_eq!(
+        recorded.lines().collect::<Vec<_>>(),
+        expected,
+        "{FIRED_ONCE_PER_PROMPT}"
+    );
 }
 
 #[test_case(&[b"\x1b[c"], 1 ; "whole_request")]
