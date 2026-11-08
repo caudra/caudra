@@ -20,6 +20,7 @@ use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::{ControlError, Departed, Leave, SessionCommand};
 use caudra_agent::session::persist::SessionWriter;
+use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_automation::request::ProfileArming;
@@ -175,6 +176,12 @@ pub(crate) enum Incoming {
         session: SessionId,
         opener: ConnectionId,
         reply: Sender<bool>,
+    },
+    /// Holds the other sessions sharing `session`'s workspace still for its restore, answering
+    /// `None` while one of them starts or works.
+    HoldSiblings {
+        session: SessionId,
+        reply: Sender<Option<SiblingHold>>,
     },
     /// The host's owner stopped it.
     Shutdown,
@@ -1185,6 +1192,9 @@ impl Server {
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Sessions(reply) => self.answer_sessions(&reply),
             Incoming::Activity { sessions, reply } => self.answer_activity(&sessions, &reply),
+            Incoming::HoldSiblings { session, reply } => {
+                let _ = reply.send(self.hold_siblings(&session));
+            }
             Incoming::Claim(root, reply) => {
                 let _ = reply.send(self.claims.insert(root, self.events.clone()));
             }
@@ -2027,6 +2037,26 @@ impl Server {
             })
             .collect();
         let _ = reply.send(activity);
+    }
+
+    fn hold_siblings(&self, session: &SessionId) -> Option<SiblingHold> {
+        let Some(SessionSlot::Active(target)) = self.sessions.get(session) else {
+            return None;
+        };
+        let holds = self
+            .sessions
+            .iter()
+            .filter(|(id, _)| *id != session)
+            .filter_map(|(_, slot)| match slot {
+                // A session still starting there counts as working.
+                SessionSlot::Starting { cwd, .. } => (*cwd == target.cwd).then_some(None),
+                SessionSlot::Active(sibling) if target.shares_workspace(sibling) => {
+                    Some(sibling.hold_still())
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Box::new(holds))
     }
 
     /// Every session whose lease this host holds: those starting, running,

@@ -21,6 +21,7 @@ use caudra_agent::session::control::{
     AgentCommand, AutomationControl, CancelOutcome, CancelTarget, ControlReply, QueueRequest,
     SessionCommand, SessionControl,
 };
+use caudra_agent::session::restore_guard::TurnHold;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
     NativeSubscription, RunCancels, SessionEvent, SessionResourceSlot, SessionSnapshot,
@@ -48,6 +49,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
+use caudra_workspace::ProjectIdentity;
 use flume::{Receiver, WeakSender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -534,6 +536,37 @@ impl SessionState {
     pub(crate) fn busy(&self) -> bool {
         let pending = locked(&self.pending);
         pending.turns.busy() || !pending.asks.is_empty()
+    }
+
+    /// Whether `other` works on the files this session works on.
+    pub(crate) fn shares_workspace(&self, other: &Self) -> bool {
+        self.remote == other.remote
+            && self.project() == other.project()
+            && (self.cwd == other.cwd
+                || !self.remote
+                    && self
+                        .cwd
+                        .canonicalize()
+                        .is_ok_and(|cwd| other.cwd.canonicalize().is_ok_and(|other| cwd == other)))
+    }
+
+    fn project(&self) -> Option<&ProjectIdentity> {
+        self.runtime
+            .workspace_session
+            .as_ref()
+            .map(|workspace| workspace.binding().project())
+    }
+
+    /// Holds the session still while a session sharing its workspace restores. `None` while it
+    /// works or waits on its client. The owner of an adopted session holds it itself.
+    pub(crate) fn hold_still(&self) -> Option<Option<TurnHold>> {
+        if self.busy() {
+            return None;
+        }
+        match self.owner.spawned() {
+            Some(handle) => handle.hold_for_sibling_restore().map(Some),
+            None => Some(None),
+        }
     }
 
     /// Whether `caller` is a `session/prompt` this session still owes an

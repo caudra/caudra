@@ -43,6 +43,8 @@ const FILES: &str = "files";
 const PREVIEW: &str = "preview";
 const APPLIED: &str = "applied";
 const REFUSED: &str = "refused";
+const BUSY: &str = "busy";
+const ELSEWHERE: &str = "elsewhere";
 const ALLOW_ONCE: &str = "allow_once";
 const LIMITS: RecordLimits = RecordLimits {
     max_files: 1_000,
@@ -318,4 +320,57 @@ fn only_a_loaded_session_adopts_a_revert_cut_off_before_the_conversation(attache
 
         assert_eq!(adopted, !attached);
     });
+}
+
+/// A revert waits for no session but one working in the same directory, which it refuses as
+/// busy beside, files and conversation kept, until that one is done.
+#[test_case(true; "sibling")]
+#[test_case(false; "elsewhere")]
+fn a_revert_beside_a_working_session_in_its_directory_is_refused_as_busy(sibling: bool) {
+    isolated(|| {
+        let stores = Stores::default();
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            recording(stores.clone(), models)
+        });
+        let changed = Changed::new(&host, &stores);
+        let mut client = host.connect();
+        client.load(&changed.sid, &changed.cwd);
+        let mut worker = host.connect();
+        let elsewhere = worker.project(ELSEWHERE);
+        let (cwd, script) = if sibling {
+            (&changed.cwd, &changed.script)
+        } else {
+            (&elsewhere.0, &elsewhere.1)
+        };
+        let (other, _) = worker.open(cwd);
+        script.reply(Reply::Hang);
+        let working = worker.prompt(&other, NEW_WORK);
+        script.requested();
+
+        let beside = answer(&mut client, &changed);
+        let file = changed.file();
+        worker.cancel(&other);
+        worker.response(working);
+        let after = changed.revert(&mut client, BOTH);
+        host.shutdown();
+
+        if sibling {
+            assert_eq!(
+                beside,
+                json!({"status": REFUSED, "reason": BUSY, "detail": null})
+            );
+            assert_eq!(file, AFTER);
+            assert_eq!(after, PREVIEW);
+        } else {
+            assert_eq!(beside, json!({"status": PREVIEW}));
+        }
+    });
+}
+
+fn answer(client: &mut Client, changed: &Changed) -> Value {
+    let id = client.request(
+        SESSION_REVERT,
+        json!({"sessionId": changed.sid, "itemId": changed.prompt, "mode": BOTH}),
+    );
+    client.response(id)["result"].take()
 }

@@ -1,8 +1,10 @@
 use std::any::Any;
+use std::future::Future;
 use std::io;
 use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -20,6 +22,7 @@ use caudra_agent::headless::{
 use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::session::control::{ForkInto, ForkPlace};
+use caudra_agent::session::restore_guard::{RestoreGuard, SiblingHold};
 use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::session_fork::{
     ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
@@ -36,7 +39,7 @@ use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease, private_sessions};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
-use flume::{SendError, Sender};
+use flume::{SendError, Sender, WeakSender};
 use serde_json::{Map, Value, json};
 use smol::{Task, Timer, future};
 use tracing::error;
@@ -1476,6 +1479,29 @@ async fn spawn_agent(
         .map_err(|e| agent_failure(&e.to_string()))
 }
 
+/// Holds the sessions the host runs in a session's workspace still while it restores.
+struct WorkspaceSiblings {
+    events: WeakSender<Incoming>,
+    session: SessionId,
+}
+
+impl RestoreGuard for WorkspaceSiblings {
+    fn hold_siblings(&self) -> Pin<Box<dyn Future<Output = Option<SiblingHold>> + Send + '_>> {
+        Box::pin(async move {
+            let (reply, held) = flume::bounded(1);
+            self.events
+                .upgrade()?
+                .send_async(Incoming::HoldSiblings {
+                    session: self.session.clone(),
+                    reply,
+                })
+                .await
+                .ok()?;
+            held.recv_async().await.ok().flatten()
+        })
+    }
+}
+
 fn interactive_params(
     ctx: &StartContext,
     runtime: &AcpRuntime,
@@ -1504,6 +1530,10 @@ fn interactive_params(
                 elicitors,
                 TabRuntime {
                     task_host: true,
+                    restore_guard: Some(Arc::new(WorkspaceSiblings {
+                        events: ctx.events.downgrade(),
+                        session: SessionId::from(start.session.to_string()),
+                    })),
                     ..TabRuntime::default()
                 },
             )
