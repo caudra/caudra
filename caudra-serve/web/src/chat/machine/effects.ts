@@ -6,7 +6,7 @@ import type { RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
-import type { Msg } from "@/chat/machine/messages"
+import type { Failure, Msg } from "@/chat/machine/messages"
 
 /** Names the socket an effect runs over. */
 interface Over {
@@ -40,9 +40,9 @@ export type Effect =
   | { type: "AnswerAsk"; requestId: RequestId; answer: AskAnswer }
   | (Over & { type: "NewSession"; request: string; cwd: string; model?: string })
   | (Over & { type: "CloseSession"; request: string; sessionId: string })
-  | (Over & { type: "SetOption"; sessionId: string; configId: string; value: string })
+  | (Over & { type: "SetOption"; request: string; sessionId: string; configId: string; value: string })
   | { type: "LeaseReady"; lease: string; channel: number }
-  | { type: "LeaseFailed"; lease: string; error: string }
+  | { type: "LeaseFailed"; lease: string; error: Failure }
   | { type: "Done"; request: string; error?: string }
   | { type: "Held"; sessionId: string; count: number }
   | { type: "ReceiveSessionMeta"; sessionId: string; meta: unknown }

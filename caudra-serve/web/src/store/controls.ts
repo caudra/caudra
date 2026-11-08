@@ -12,7 +12,6 @@ import {
   WORKFLOW_CONTROL,
   applyRuntimeEvent,
   autopilotReceiptSchema,
-  cancelText,
   controlResultSchema,
   forkOffer,
   goalClearedSchema,
@@ -89,9 +88,6 @@ export interface ControlsState {
   /** Sends `change` at the listed revision. False when the owner did not
    * apply it, which then shows why in one line. */
   changeOwnerQueue: (sessionId: string, change: OwnerQueueChange) => Promise<boolean>
-  /** Stops the run the page last saw, and says why nothing stopped when
-   * that run had already ended. */
-  cancelRun: (sessionId: string) => Promise<string | null>
   workflowControl: (sessionId: string, request: WorkflowRequest) => Promise<ControlResult>
   automationControl: (sessionId: string, request: AutomationRequest) => Promise<ControlResult>
   setGoal: (sessionId: string, condition: string) => Promise<string>
@@ -160,11 +156,6 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         const queueNotice = queueOutcomeText(outcome)
         patch(sessionId, { queueNotice })
         return queueNotice === null
-      },
-      cancelRun: async (sessionId) => {
-        const { runId } = controlsOf(get(), sessionId)
-        const outcome = await explained(get().readyChannel(sessionId).cancelRun(sessionId, runId))
-        return outcome === null ? null : cancelText(outcome)
       },
       workflowControl: async (sessionId, request) =>
         controlResultSchema.parse(await control(sessionId, WORKFLOW_CONTROL, { request })),

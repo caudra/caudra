@@ -56,6 +56,16 @@ test.each([
   expect(actionLogEnabled({ getItem: (key) => (key === ACTION_LOG_FLAG ? flag : null) }, dev)).toBe(kept)
 })
 
+test("storage that refuses keeps no log", () => {
+  const refusing = {
+    getItem: (): string | null => {
+      throw new Error("storage is off")
+    },
+  }
+
+  expect(actionLogEnabled(refusing, false)).toBe(false)
+})
+
 test("an exposed log reads the entries as they come", () => {
   const log = new ActionLog()
   const host: Record<string, unknown> = {}

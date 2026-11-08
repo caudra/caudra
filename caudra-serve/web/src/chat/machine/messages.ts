@@ -46,7 +46,7 @@ export type Intent =
   | { type: "PickedDirectory"; cwd: string }
   | { type: "ClickedReconnectNode"; target: InstanceTarget }
   | { type: "ReleasedSession"; request: string; sessionId: string }
-  | { type: "ChangedOption"; sessionId: string; configId: string; value: string }
+  | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
   | { type: "TookLease"; lease: string; target: InstanceTarget }
   | { type: "ReleasedLease"; lease: string }
   | { type: "WorldChanged" }
@@ -102,8 +102,8 @@ export type Result =
   | { type: "NewSessionRetry"; request: string }
   | { type: "CloseAnswered"; request: string; sessionId: string }
   | { type: "CloseFailed"; request: string; error: string }
-  | { type: "OptionAnswered"; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }
-  | { type: "OptionFailed"; error: Failure }
+  | { type: "OptionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }
+  | { type: "OptionFailed"; request: string; error: Failure }
   | { type: "ReopenPlaced"; sessionId: string; cwd: string | null }
   | { type: "ReopenFailed"; sessionId: string; error: Failure }
 
