@@ -2937,7 +2937,7 @@ mod background_runtime {
 
         app.on_goal_panel(PanelAction::Command(PanelCommand::Limit(GOAL_LIMIT)));
 
-        app.storage_writer.flushed().recv().unwrap().unwrap();
+        app.save_answered().recv().unwrap().unwrap();
         let stored = AppSession::load(app.state.session.id, &app.storage).unwrap();
         assert_eq!(
             stored.meta.goal_continuation_limit,
@@ -3085,7 +3085,7 @@ mod background_runtime {
         let (mut app, mut handles, _history, requests, _tab) =
             live_app_with(false, |tab| tab.persistence = Duty::Runtime, |_| {});
         if stalled {
-            handles.bound(&STALL_LIMITS);
+            handles.bound_with_cut(&STALL_LIMITS);
         }
         let healthy = handles.events.subscribe_envelopes();
         let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
@@ -34072,8 +34072,7 @@ pub(crate) mod automation_runtime {
     impl LinkedAutomations {
         /// The session's record goes first: arming waits on it.
         fn new(app: &mut App, fixture: AutomationFixture, launch: &[&str]) -> Self {
-            let storage = app.storage.clone();
-            app.state.session_mut().save(&storage).unwrap();
+            app.save_answered().recv().unwrap().unwrap();
             Self::spawn(app, fixture, launch)
         }
 

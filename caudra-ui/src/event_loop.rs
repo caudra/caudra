@@ -2825,7 +2825,7 @@ impl<'t> EventLoop<'t> {
             websearch,
             local_documents,
             releases: Releases::default(),
-            persistence: Duty::Client,
+            persistence: Duty::Runtime,
             restore_holds: RestoreHolds::default(),
         };
 
@@ -6786,6 +6786,7 @@ mod tests {
     pub(super) const TRANSITION_NOT_HELD: &str = "a second workspace transition must be refused";
     const MISSING_PLAN_PROFILE: &str = "missing-plan-handoff-profile";
     const PLAN_TRANSACTION_BLOCKED: &str = "plan handoff did not fail at its admission boundary";
+    const PLAN_ADMISSION_SAVE_FAILED: &str = "the new session's runtime could not store it";
     const PLANNED_PROMPT: &str = "Plan the change.";
     const STATUS_ERROR: &str = "provider stopped";
     const STATUS_RUN_ID: u64 = 7;
@@ -7046,7 +7047,7 @@ mod tests {
             remote_platform: None,
             local_documents: None,
             releases: Releases::default(),
-            persistence: Duty::Client,
+            persistence: Duty::Runtime,
             restore_holds: RestoreHolds::default(),
         }
     }
@@ -7073,13 +7074,13 @@ mod tests {
         let temp = private_tempdir();
         let blocked = temp.path().join("not-a-directory");
         fs::write(&blocked, b"blocked").unwrap();
+        let runtime_writer = SessionWriter::shared(&ctx.storage);
         if reservation {
             ctx.storage = StateDir::from_path(blocked);
         } else if admission {
-            ctx.storage_writer = Arc::new(SessionWriter::new(
-                StateDir::from_path(blocked),
-                flume::unbounded().0,
-            ));
+            runtime_writer.fail_next_save_sync(SessionError::Storage(StorageError::Io(
+                io::Error::other(PLAN_ADMISSION_SAVE_FAILED),
+            )));
         } else {
             ctx.prompt_profile_override = Some(MISSING_PLAN_PROFILE.into());
         }
@@ -7089,7 +7090,9 @@ mod tests {
             .expect(PLAN_TRANSACTION_BLOCKED);
         if reservation {
             assert!(error.starts_with("Failed to reserve new session:"));
-        } else if !admission {
+        } else if admission {
+            assert!(error.contains(PLAN_ADMISSION_SAVE_FAILED), "{error}");
+        } else {
             assert!(error.contains(MISSING_PLAN_PROFILE));
         }
         assert_eq!(source.state.session.id, id);
@@ -8881,7 +8884,7 @@ mod tests {
         let tab = &event_loop.sessions[0];
         let before_gap = tab_state(tab);
         if stalled {
-            tab.handles.bound(&STALL_LIMITS);
+            tab.handles.bound_with_cut(&STALL_LIMITS);
         }
         publish(tab, AgentEvent::ThinkingBoundary);
         gap(tab);
@@ -8943,10 +8946,11 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
-    /// Until the session's runtime writes it, a reload would lose what only the tab keeps.
-    #[test]
-    fn a_tab_that_saves_its_session_is_flagged_but_never_cut_past_its_ceiling() {
-        let (mut tab, _ctx) = idle_runtime_saved_by(Duty::Client);
+    /// A reload would lose what only the tab keeps, until a tab replays every run it missed.
+    #[test_case(Duty::Client; "client_writes")]
+    #[test_case(Duty::Runtime; "runtime_writes")]
+    fn a_tab_is_flagged_but_never_cut_past_its_ceiling(persistence: Duty) {
+        let (mut tab, _ctx) = idle_runtime_saved_by(persistence);
         tab.handles.bound(&STALL_LIMITS);
         let published = STALL_LIMITS.ceiling + 2;
         for _ in 0..published {

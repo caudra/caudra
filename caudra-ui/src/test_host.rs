@@ -152,7 +152,7 @@ impl Tab {
                 armings: Vec::new(),
                 user_config_dir: None,
             },
-            persistence: Duty::Client,
+            persistence: Duty::Runtime,
             pick_hold: None,
             stop_guards: None,
         }

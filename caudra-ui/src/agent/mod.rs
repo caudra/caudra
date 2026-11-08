@@ -99,8 +99,8 @@ pub(crate) struct AgentHandles {
     pub(crate) control_rx: flume::Receiver<SessionRequest>,
     pub(crate) agent_rx: NativeSubscription,
     /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
-    /// from the session. Only a session its runtime writes may: a tab whose client writes the
-    /// session keeps every event. RT5-10 deletes this along with [`Duty::Client`].
+    /// from the session. Off for every tab until a tab replays more than one run from its
+    /// session, and a tab whose client writes the session keeps every event.
     cut_at_ceiling: bool,
     /// See [`App::runtime_records_events`].
     runtime_records_events: bool,
@@ -238,7 +238,7 @@ impl AgentHandles {
             let current = Arc::clone(&submission_refusal);
             Arc::new(move || current.lock().ok()?.as_ref()?())
         });
-        let cut_at_ceiling = tab.runtime.persistence == Duty::Runtime;
+        let cut_at_ceiling = false;
         let runtime_records_events = tab.runtime.persistence == Duty::Runtime;
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
@@ -341,6 +341,12 @@ impl AgentHandles {
                 usize::MAX
             },
         });
+    }
+
+    /// Holds the tab's events to `limits`, ceiling included, as a tab the session may cut is.
+    #[cfg(test)]
+    pub(crate) fn bound_with_cut(&self, limits: &BacklogLimits) {
+        self.agent_rx.bound(limits);
     }
 
     pub(crate) fn workflow_handle(&self) -> Option<WorkflowHandle> {
