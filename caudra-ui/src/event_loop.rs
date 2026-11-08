@@ -145,7 +145,9 @@ use tracing::{info, warn};
 use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
 use crate::app::background_delivery::DeliveryReply;
 use crate::app::decisions::feature_saved;
-use crate::app::permission_editor::{ConversationPermissions, attach_session_permissions};
+use crate::app::permission_editor::{
+    ConversationPermissions, GrantRow, attach_session_permissions,
+};
 use crate::app::prefs::{self, Prefs};
 use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
@@ -1950,12 +1952,18 @@ impl SpawnCtx {
         progress.phase(LoadPhase::Permissions);
         let permissions = Arc::new(self.session_permissions(&session));
         // Publishing writes the session out so a conversation grant has a row
-        // to be fenced against. A session holding nothing has nothing to keep,
-        // so it earns its row at its first run instead of at startup.
+        // to be fenced against, or leaves that to the runtime that writes it.
+        // A session holding nothing has nothing to keep, so it earns its row at
+        // its first run instead of at startup.
         let conversation_permissions = if restore_session {
+            let row = match self.persistence {
+                Duty::Client => GrantRow::Tab,
+                Duty::Runtime => GrantRow::Runtime,
+            };
             ConversationPermissions::Published(attach_session_permissions(
                 &self.storage,
                 &self.storage_writer,
+                row,
                 &mut session,
                 &permissions,
             )?)
@@ -8290,7 +8298,7 @@ mod tests {
     }
 
     /// A tab over the session `prepare` leaves in the app, stored first, as a runtime that
-    /// writes the session opens it from the store.
+    /// writes the session opens it from the store. The tab's own writer has written nothing.
     pub(super) fn stored_runtime_prepared(
         prepare: impl FnOnce(&mut App, &mut SpawnCtx),
     ) -> (SessionRuntime, SpawnCtx) {
@@ -8299,7 +8307,7 @@ mod tests {
         let mut ctx = plan_spawn_context(&mut source);
         prepare(&mut source, &mut ctx);
         let session = AppSession::clone(&source.state.session);
-        ctx.storage_writer
+        SessionWriter::new(ctx.storage.clone(), flume::unbounded().0)
             .save_sync(Arc::new(session.clone()))
             .unwrap();
         let lease = SessionLease::acquire(&ctx.storage, session.id).unwrap();

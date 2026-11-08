@@ -34,9 +34,14 @@ impl App {
     /// Points recording at the current session and its workspace: load, a
     /// new session, and every directory or workspace change come here.
     /// Answers whether this process records for the session for the first
-    /// time.
+    /// time. A runtime that writes the session claims its records itself as it opens it.
     pub(crate) fn bind_change_recorder(&mut self) -> bool {
-        self.changes = SessionChanges::open(
+        let bind = if self.runtime_records_events {
+            SessionChanges::attach
+        } else {
+            SessionChanges::open
+        };
+        self.changes = bind(
             self.state.session_mut(),
             self.workspace_session.as_ref(),
             &self.change_stores,
@@ -1282,6 +1287,36 @@ pub(crate) mod tests {
 
         assert_eq!(changes.calls().last(), Some(&Call::Acknowledge));
         assert!(app.state.session.meta.pending_revert.is_none());
+    }
+
+    /// The runtime that writes a session loaded into the tab claims and reconciles its records
+    /// as it opens it, so the tab does neither.
+    #[test]
+    fn a_session_loaded_for_a_runtime_that_writes_it_is_left_to_that_runtime() {
+        let turns = two_turns();
+        let (mut app, changes) = scripted_app(&turns);
+        changes.left_unsettled(&turns);
+        let service: Arc<dyn WorkspaceChangeService> = changes.clone();
+        app.change_stores =
+            ChangeStores::new(Some(Arc::new(move |_: &Path| Some(Arc::clone(&service)))));
+        app.runtime_records_events = true;
+        let mut loaded = AppSession::new(MODEL, &app.state.session.cwd);
+        loaded.replace_messages(turns.items.clone());
+        loaded.meta.record_coverage = everything();
+        let model = app.state.model.clone();
+
+        app.apply_loaded_session(loaded, &model).unwrap();
+
+        let mut runtime_copy = AppSession::clone(&app.state.session);
+        let runtime_claims = SessionChanges::open(
+            &mut runtime_copy,
+            None,
+            &app.change_stores,
+            &SnapshotsConfig::default(),
+        )
+        .first;
+        assert!(app.state.session.meta.pending_revert.is_none());
+        assert!(runtime_claims);
     }
 
     /// The runtime that writes the session settles the reverted files as its run starts, so the

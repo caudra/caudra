@@ -16,7 +16,7 @@ use caudra_agent::permissions::{
     PermissionResourceAccess, PermissionResourceKind, PermissionRuleRecord,
     VerifiedLocalSourceLocator,
 };
-use caudra_agent::session::persist::{PermissionMutationWriter, SessionWriter};
+use caudra_agent::session::persist::{PermissionMutationWriter, SaveAcknowledgment, SessionWriter};
 use caudra_agent::tools::ToolFilter;
 use caudra_config::PermissionReviewCandidate;
 use caudra_providers::Model;
@@ -41,6 +41,7 @@ use crate::repaint::Dirty;
 use crate::{AppSession, PermissionAuthorityBinding, PermissionAuthoritySession};
 
 use super::App;
+use super::session::SAVE_ACK_LOST;
 use super::workbench_styles;
 
 const PERMISSION_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -146,9 +147,20 @@ impl ConversationPermissions {
     }
 }
 
+/// Who stores the row a session's conversation grants are fenced against.
+pub(crate) enum GrantRow {
+    /// The tab's own writer saves the session.
+    Tab,
+    /// A save the tab asked for, answered once the session is stored.
+    Saved(SaveAcknowledgment),
+    /// The runtime that writes the session stores it as it starts, before the tab takes input.
+    Runtime,
+}
+
 pub(crate) fn attach_session_permissions(
     storage: &StateDir,
     writer: &Arc<SessionWriter>,
+    row: GrantRow,
     session: &mut AppSession,
     manager: &Arc<PermissionManager>,
 ) -> Result<Arc<ArcSwap<PermissionSnapshot>>, String> {
@@ -160,9 +172,12 @@ pub(crate) fn attach_session_permissions(
     let clone_ms = started.elapsed().as_millis() as u64;
     let (snapshot, save_ms, read_ms, attach_ms) = smol::block_on(smol::unblock(move || {
         let saving = Instant::now();
-        writer
-            .save_sync(Arc::clone(&initial))
-            .map_err(|error| error.to_string())?;
+        match row {
+            GrantRow::Tab => writer.save_sync(Arc::clone(&initial)),
+            GrantRow::Saved(saved) => saved.recv().map_err(|_| SAVE_ACK_LOST.to_owned())?,
+            GrantRow::Runtime => Ok(()),
+        }
+        .map_err(|error| error.to_string())?;
         let save_ms = saving.elapsed().as_millis() as u64;
         let reading = Instant::now();
         let current = SessionDatabase::open_read_only(&storage)
@@ -431,8 +446,14 @@ impl App {
         let storage = self.storage.clone();
         let writer = Arc::clone(&self.storage_writer);
         let permissions = Arc::clone(&self.permissions);
-        let snapshot =
-            attach_session_permissions(&storage, &writer, self.state.session_mut(), &permissions)?;
+        let row = GrantRow::Saved(self.save_answered());
+        let snapshot = attach_session_permissions(
+            &storage,
+            &writer,
+            row,
+            self.state.session_mut(),
+            &permissions,
+        )?;
         self.conversation_permissions = ConversationPermissions::Published(snapshot);
         Ok(())
     }

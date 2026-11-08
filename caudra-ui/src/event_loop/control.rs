@@ -1546,6 +1546,10 @@ mod tests {
     const RESTORE_HELD_AMISS: &str = "a tab's session must be held from its next turn by \
         the restore its runtime runs for the tab, and by no hold the tab took itself";
     const PREVIEW_KEPT: &str = "a runtime closed with a file revert previewed must let it go";
+    const TAB_STORED_GRANT_ROW: &str =
+        "a tab stored the row of a session its runtime writes to publish its permissions";
+    const TAB_WROTE_AT_OPEN: &str =
+        "a tab opened on a session its runtime writes wrote the session itself";
     const TAB_STORED_RESTORE: &str =
         "a tab stored a restore that the runtime writing its session already stored";
     const TAB_RELOADED_RESTORE: &str =
@@ -3074,6 +3078,23 @@ mod tests {
     }
 
     #[test]
+    fn a_first_run_publishes_permissions_on_the_row_the_runtime_writes() {
+        let (mut runtime, ctx) = idle_runtime_saved_by(Duty::Runtime);
+        let stored = ctx.storage_writer.generation();
+
+        let published = runtime.app.publish_conversation_permissions();
+
+        assert_eq!(published, Ok(()));
+        assert!(runtime.app.conversation_permissions.is_published());
+        assert_eq!(
+            ctx.storage_writer.generation(),
+            stored,
+            "{TAB_STORED_GRANT_ROW}"
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
     fn a_remote_cd_resolved_behind_another_sees_the_cursor_it_moved() {
         let (mut runtime, mut ctx) = idle_runtime_with_context();
         let target = remote_rebind_target(&mut runtime, &mut ctx);
@@ -3121,19 +3142,19 @@ mod tests {
         if persistence == Duty::Client {
             return scripted_runtime(idle_runtime_with_context());
         }
-        runtime_scripted_tab(|_, _| {})
+        runtime_scripted_tab(|_, _, _| {})
     }
 
     /// The tab [`scripted_tab`] opens for a runtime that writes its session, over a store
-    /// `leave` leaves as it was found.
+    /// `leave` leaves as it was found, before the tab opens with `ctx`.
     fn runtime_scripted_tab(
-        leave: impl FnOnce(&ScriptedChanges, &Turns),
+        leave: impl FnOnce(&ScriptedChanges, &Turns, &SpawnCtx),
     ) -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
         let turns = two_turns();
         let mut scripted = None;
         let (runtime, ctx) = stored_runtime_prepared(|app, ctx| {
             let changes = script(app, &turns);
-            leave(&changes, &turns);
+            leave(&changes, &turns, ctx);
             let session = app.state.session_mut();
             session.meta.record_coverage = Some(RecordCoverage {
                 store: workspace_key(Path::new(&session.cwd)).unwrap(),
@@ -3384,16 +3405,24 @@ mod tests {
     #[test]
     fn a_runtime_that_writes_a_tab_reconciles_its_reverts_and_the_tab_takes_them_up() {
         let mut interrupted = None;
-        let (runtime, ctx, _, changes) = runtime_scripted_tab(|changes, turns| {
+        let mut opening = None;
+        let (runtime, ctx, _, changes) = runtime_scripted_tab(|changes, turns, ctx| {
             interrupted = Some(changes.left_unsettled(turns));
+            opening = Some(release_after(ctx.storage_writer.pause()));
         });
+        let (opened, watchdog) = opening.unwrap();
+        let _ = opened.send(());
+        let stalled = watchdog.join().unwrap();
         let stored = AppSession::load(runtime.id(), &ctx.storage).unwrap();
+        ctx.storage_writer.flushed().recv().unwrap().unwrap();
+        let wrote = ctx.storage_writer.generation();
         let flashed = runtime.app.status_bar.flash_text().map(str::to_owned);
         let shown = runtime.app.state.session.meta.clone();
         runtime.handles.cancel();
         let gaps =
             |meta: &SessionMeta| meta.unrecorded.iter().map(|gap| gap.at).collect::<Vec<_>>();
 
+        assert!(!stalled && wrote == 0, "{TAB_WROTE_AT_OPEN}");
         assert_eq!(changes.calls(), [Call::AbandonOpen]);
         assert!(stored.meta.pending_revert.is_some());
         assert_eq!(gaps(&stored.meta), [interrupted.unwrap()]);

@@ -652,6 +652,7 @@ fn benchmark_stored_session_restore() {
     let snapshot = super::permission_editor::attach_session_permissions(
         &dir,
         &writer,
+        super::permission_editor::GrantRow::Tab,
         &mut session,
         &app.permissions,
     )
