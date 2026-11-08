@@ -9,6 +9,7 @@ pub mod peer_steward;
 pub mod persist;
 pub mod queue;
 mod resources;
+pub mod restore_guard;
 pub mod scheduler;
 mod sender;
 pub mod session_queue;

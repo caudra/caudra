@@ -151,6 +151,7 @@ use crate::session::persist::{
     acknowledged, answered, file_tool_call, tool_calls, turn_usage,
 };
 use crate::session::queue::{QueueReceiver, queue};
+use crate::session::restore_guard::{RestoreGuard, SiblingHold, TurnHold};
 use crate::session::scheduler::{
     AutomaticInput, DeliveryRetry, RunGate, SESSION_STOP, STOP_FAILED_REFUSAL, SessionFacts,
     Verdict, WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
@@ -2427,6 +2428,10 @@ pub struct TabRuntime {
     /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-10
     /// deletes it with the tab's delivery fence, once the runtime stops the tab's work.
     pub run_gate: Option<Arc<dyn RunGate>>,
+    /// Holds the session's workspace siblings still for a rewind, revert or unrevert, which
+    /// refuses as busy while one of them works. A host running several sessions over one
+    /// workspace supplies it.
+    pub restore_guard: Option<Arc<dyn RestoreGuard>>,
     /// The plan the session plans in as the client holds it, which a run nobody prompted names
     /// instead of the plan the record binds: the client names the plan in every input it
     /// sends, and sends none for such a run. Strangler step: RT5-10 deletes it with
@@ -2591,6 +2596,8 @@ pub struct InteractiveHandle {
     persistence: Duty,
     /// See [`TabRuntime::run_gate`].
     run_gate: Option<Arc<dyn RunGate>>,
+    /// See [`TabRuntime::restore_guard`].
+    restore_guard: Option<Arc<dyn RestoreGuard>>,
     /// See [`TabRuntime::submission_refusal`].
     submission_refusal: Option<SubmissionRefusal>,
     mode_route: Arc<InteractiveModeRoute>,
@@ -5034,6 +5041,7 @@ impl InteractiveHandle {
             writer: Weak::new(),
             persistence: Duty::default(),
             run_gate: None,
+            restore_guard: None,
             submission_refusal: None,
             mode_route: Arc::default(),
             transition_tx,
@@ -5930,10 +5938,12 @@ impl InteractiveHandle {
     ) -> impl Future<Output = Result<BeforePrompt, RewindError>> + Send + 'static + use<> {
         let transitions = self.transition_tx.clone();
         let busy = self.cancels.current().is_some();
+        let guard = self.restore_guard.clone();
         async move {
             if busy {
                 return Err(RewindError::Busy);
             }
+            let _siblings = hold_siblings(guard.as_deref()).await?;
             let (response, received) = flume::bounded(1);
             transitions
                 .send_async(TransitionRequest::Rewind { message, response })
@@ -5954,10 +5964,12 @@ impl InteractiveHandle {
     ) -> impl Future<Output = Result<RestoreOutcome, RewindError>> + Send + 'static + use<> {
         let transitions = self.transition_tx.clone();
         let busy = self.cancels.current().is_some();
+        let guard = self.restore_guard.clone();
         async move {
             if busy {
                 return Err(RewindError::Busy);
             }
+            let _siblings = hold_siblings(guard.as_deref()).await?;
             let (response, received) = flume::bounded(1);
             transitions
                 .send_async(TransitionRequest::Revert { action, response })
@@ -5970,11 +5982,45 @@ impl InteractiveHandle {
         }
     }
 
+    /// Holds the session still while a session sharing its workspace restores: no queued turn
+    /// and no run nobody prompted starts until the hold drops. `None` while the session works
+    /// or has prompts waiting, as the TUI refuses a restore beside a tab that is not quiet.
+    pub fn hold_for_sibling_restore(&self) -> Option<TurnHold> {
+        let hold = TurnHold::new(&self.queue);
+        let sender = self.queue.sender();
+        let workflow = self.workflow();
+        let works = self.cancels.current().is_some()
+            || sender.is_processing()
+            || !sender.is_empty()
+            || SessionWork::capture(
+                self.background.as_ref(),
+                workflow.as_ref(),
+                self.subagent_cancels.active_count(),
+            )
+            .pending();
+        (!works).then_some(hold)
+    }
+
     pub async fn remote_control(&self, args: &str) -> Result<String, String> {
         let workspace = self
             .remote_workspace_session()
             .ok_or_else(|| "Remote workspace control is unavailable".to_owned())?;
         caudra_workspace::execute_workspace_control(&workspace, args).await
+    }
+}
+
+/// The hold `guard` keeps on the session's workspace siblings until the restore it was taken for
+/// has answered, its boundary landed. Busy while a sibling works.
+async fn hold_siblings(
+    guard: Option<&dyn RestoreGuard>,
+) -> Result<Option<SiblingHold>, RewindError> {
+    match guard {
+        Some(guard) => guard
+            .hold_siblings()
+            .await
+            .map(Some)
+            .ok_or(RewindError::Busy),
+        None => Ok(None),
     }
 }
 
@@ -9412,6 +9458,7 @@ async fn spawn_prepared_session(
         writer: host_writer,
         persistence: host_persistence,
         run_gate: host_run_gate,
+        restore_guard: params.tab.restore_guard.clone(),
         submission_refusal: host_submission_refusal,
         mode_route,
         transition_tx,
@@ -17799,6 +17846,227 @@ return { report: first.output };
                 Some(message),
                 "{RESTORE_BUSY}"
             );
+        });
+    }
+
+    const RESTORE_BESIDE_WORK: &str =
+        "a restore while a session sharing the workspace works is refused as busy, never applied";
+    const SIBLINGS_LET_GO_EARLY: &str =
+        "a restore holds its workspace siblings still until its conversation is stored";
+
+    #[derive(Clone, Copy)]
+    enum RestoreKind {
+        Rewind,
+        Revert,
+        Unrevert,
+    }
+
+    async fn restore_now(
+        handle: &InteractiveHandle,
+        kind: RestoreKind,
+        item_id: CaudraId,
+    ) -> Result<RestoreOutcome, ControlError> {
+        within(
+            NO_CONTROL_REPLY,
+            command(handle, |reply| match kind {
+                RestoreKind::Rewind => SessionCommand::Rewind {
+                    message: None,
+                    reply,
+                },
+                RestoreKind::Revert => SessionCommand::Revert {
+                    item_id,
+                    mode: RestoreMode::Conversation,
+                    reply,
+                },
+                RestoreKind::Unrevert => SessionCommand::Unrevert { reply },
+            }),
+        )
+        .await
+    }
+
+    /// The host of a session whose workspace sibling works.
+    struct SiblingWorks;
+
+    impl RestoreGuard for SiblingWorks {
+        fn hold_siblings(&self) -> Pin<Box<dyn Future<Output = Option<SiblingHold>> + Send + '_>> {
+            Box::pin(async { None })
+        }
+    }
+
+    /// The host of a session whose workspace siblings are quiet. Each hold notes, as it lets
+    /// go, the last prompt of the conversation stored then.
+    struct SiblingsQuiet {
+        state_dir: StateDir,
+        stored_at_release: Arc<StdMutex<Vec<Option<CaudraId>>>>,
+    }
+
+    struct NotesStoredAtRelease {
+        state_dir: StateDir,
+        stored_at_release: Arc<StdMutex<Vec<Option<CaudraId>>>>,
+    }
+
+    impl Drop for NotesStoredAtRelease {
+        fn drop(&mut self) {
+            self.stored_at_release
+                .lock()
+                .unwrap()
+                .push(stored_last_prompt(&self.state_dir));
+        }
+    }
+
+    /// The item that holds the stored prompt `message`.
+    fn stored_prompt_item(state_dir: &StateDir, message: CaudraId) -> CaudraId {
+        let saved = crate::load_stored_session(session_id(), state_dir).unwrap();
+        saved
+            .messages()
+            .iter()
+            .find(|item| {
+                item.group_id == message && matches!(item.kind, HistoryItemKind::User { .. })
+            })
+            .unwrap()
+            .id
+    }
+
+    /// The last prompt of the conversation stored as a resume would restore it.
+    fn stored_last_prompt(state_dir: &StateDir) -> Option<CaudraId> {
+        let saved = crate::load_stored_session(session_id(), state_dir).unwrap();
+        let head = resolve_history_head(
+            saved.messages(),
+            saved.meta.history_head,
+            saved.meta.pending_revert.is_some(),
+        );
+        last_prompt(&active_history_items(saved.messages(), head).unwrap())
+    }
+
+    impl RestoreGuard for SiblingsQuiet {
+        fn hold_siblings(&self) -> Pin<Box<dyn Future<Output = Option<SiblingHold>> + Send + '_>> {
+            Box::pin(async {
+                Some(Box::new(NotesStoredAtRelease {
+                    state_dir: self.state_dir.clone(),
+                    stored_at_release: Arc::clone(&self.stored_at_release),
+                }) as SiblingHold)
+            })
+        }
+    }
+
+    /// A session after a turn on the prompt it hands back the ID of.
+    async fn spawn_after_a_prompt(session: &WorkflowSession) -> (InteractiveHandle, CaudraId) {
+        let handle = session.spawn(false).await;
+        let message = CaudraId::generate();
+        handle
+            .queue
+            .prompt(AgentInput {
+                message_id: Some(message),
+                ..prompt(PROMPT)
+            })
+            .unwrap();
+        within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+        (handle, message)
+    }
+
+    #[test_case(RestoreKind::Rewind; "rewind")]
+    #[test_case(RestoreKind::Revert; "revert")]
+    #[test_case(RestoreKind::Unrevert; "unrevert")]
+    fn a_restore_while_a_workspace_sibling_works_is_refused_as_busy(kind: RestoreKind) {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.tab.restore_guard = Some(Arc::new(SiblingWorks));
+            let (handle, message) = spawn_after_a_prompt(&session).await;
+            let item = stored_prompt_item(&session.state_dir, message);
+
+            let outcome = restore_now(&handle, kind, item).await;
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(outcome, Ok(RestoreOutcome::Refused(RestoreRefusal::Busy))),
+                "{RESTORE_BESIDE_WORK}: {outcome:?}"
+            );
+            assert_eq!(
+                stored_last_prompt(&session.state_dir),
+                Some(message),
+                "{RESTORE_BESIDE_WORK}"
+            );
+        });
+    }
+
+    #[test_case(RestoreKind::Rewind; "rewind")]
+    #[test_case(RestoreKind::Revert; "revert")]
+    fn a_restore_holds_its_workspace_siblings_until_it_is_stored(kind: RestoreKind) {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            let stored_at_release = Arc::default();
+            session.tab.restore_guard = Some(Arc::new(SiblingsQuiet {
+                state_dir: session.state_dir.clone(),
+                stored_at_release: Arc::clone(&stored_at_release),
+            }));
+            let (handle, message) = spawn_after_a_prompt(&session).await;
+            let item = stored_prompt_item(&session.state_dir, message);
+
+            let outcome = restore_now(&handle, kind, item).await;
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(RestoreOutcome::Rewound(_) | RestoreOutcome::Applied)
+                ),
+                "{SIBLINGS_LET_GO_EARLY}: {outcome:?}"
+            );
+            assert_eq!(
+                *stored_at_release.lock().unwrap(),
+                [None],
+                "{SIBLINGS_LET_GO_EARLY}"
+            );
+        });
+    }
+
+    const SIBLING_HOLD_IGNORED: &str =
+        "a session held for a sibling's restore starts nothing until the hold lets go";
+    const HELD_WHILE_WORKING: &str = "a session that works is never held for a sibling's restore";
+
+    #[test_case(true; "prompted")]
+    #[test_case(false; "nobody_prompted")]
+    fn a_session_held_for_a_siblings_restore_starts_nothing_until_let_go(prompted: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let hold = handle
+                .hold_for_sibling_restore()
+                .expect(SIBLING_HOLD_IGNORED);
+            if prompted {
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
+            } else {
+                SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
+            }
+            // The loop answers a rewind only once nothing it may claim waits.
+            for _ in 0..2 {
+                let _ = handle.rewind(None).await;
+            }
+            let held = handle.run_rx.try_iter().count();
+            drop(hold);
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let released = handle.run_rx.try_iter().count();
+            shutdown_interactive(handle).await;
+
+            assert_eq!((held, released), (0, 1), "{SIBLING_HOLD_IGNORED}");
+        });
+    }
+
+    #[test]
+    fn a_session_that_works_is_not_held_for_a_siblings_restore() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let responses = hold_requests(&session);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+
+            let held = handle.hold_for_sibling_restore().is_some();
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert!(!held, "{HELD_WHILE_WORKING}");
         });
     }
 
