@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 
+import { activeTab, CHAT_TAB, CENTER_LAYOUT_KEY, DEFAULT_LAYOUT, openTab, tabId } from "@/center/model"
 import { emptySession } from "@/chat/reducer"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
@@ -8,8 +9,8 @@ import {
   newTerminalRefusal,
   NO_TERMINALS_REFUSAL,
   NOT_LINKED_REFUSAL,
-  SHOWN_TERMINAL,
   shownTerminals,
+  terminalTab,
   type AppStore,
   type TokenStorage,
 } from "@/store"
@@ -62,8 +63,10 @@ function memoryStorage(): TokenStorage {
   }
 }
 
+const tabOf = (id: number, node: NodeId = SELF_NODE) => tabId(terminalTab(id, node))
+
 /** A store over a server that runs `running`, recording every request. */
-function rig(running: TerminalInfo[], tabStorage = memoryStorage()) {
+function rig(running: TerminalInfo[], storage = memoryStorage()) {
   const requests: { method: string; path: string; body: unknown }[] = []
   const store: AppStore = createAppStore({
     fetch: (async (path: string, init?: RequestInit) => {
@@ -75,48 +78,59 @@ function rig(running: TerminalInfo[], tabStorage = memoryStorage()) {
       const known = running.some((info) => path.startsWith(terminalPath(info.id)))
       return new Response(null, { status: known ? NO_CONTENT : NOT_FOUND })
     }) as typeof globalThis.fetch,
-    storage: memoryStorage(),
-    tabStorage,
+    storage,
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
     schedule: (flush) => queueMicrotask(flush),
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  return { store, requests, tabStorage }
+  return { store, requests, storage }
 }
 
-test("a reload shows the terminal the tab showed, while the server still runs it", async () => {
-  const tabStorage = memoryStorage()
-  tabStorage.setItem(SHOWN_TERMINAL, String(SHOWN))
-  const { store } = rig([terminal(1), terminal(SHOWN)], tabStorage)
+test("a reload keeps the terminal tab it showed, while the server still runs it", async () => {
+  const storage = memoryStorage()
+  storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify(openTab(DEFAULT_LAYOUT, terminalTab(SHOWN, SELF_NODE), { focus: true })))
+  const { store } = rig([terminal(1), terminal(SHOWN)], storage)
 
   await store.getState().refreshTerminals()
 
-  expect(store.getState().view).toEqual({ kind: "terminal", id: SHOWN })
+  expect(activeTab(store.getState().center)).toBe(tabOf(SHOWN))
+  expect(store.getState().center.groups.main!.tabs).toEqual([CHAT_TAB, tabOf(SHOWN), tabOf(1)])
 })
 
-test("a reload shows the chat when the terminal the tab showed is gone", async () => {
-  const tabStorage = memoryStorage()
-  tabStorage.setItem(SHOWN_TERMINAL, String(GONE))
-  const { store } = rig([terminal(1)], tabStorage)
+test("a reload shows the chat when the terminal it showed is gone", async () => {
+  const storage = memoryStorage()
+  storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify(openTab(DEFAULT_LAYOUT, terminalTab(GONE, SELF_NODE), { focus: true })))
+  const { store } = rig([terminal(1)], storage)
 
   await store.getState().refreshTerminals()
 
-  expect(store.getState().view).toEqual({ kind: "chat" })
+  expect(activeTab(store.getState().center)).toBe(CHAT_TAB)
+  expect(store.getState().center.tabs[tabOf(GONE)]).toBeUndefined()
 })
 
 test("closing the shown terminal deletes it and shows the chat", async () => {
-  const { store, requests, tabStorage } = rig([terminal(SHOWN)])
+  const { store, requests, storage } = rig([terminal(SHOWN)])
   await store.getState().refreshTerminals()
-  store.getState().showTerminal(SHOWN)
+  store.getState().focusCenterTab(tabOf(SHOWN))
 
   await store.getState().closeTerminal(SHOWN)
 
   expect(requests.at(-1)).toEqual({ method: "DELETE", path: terminalPath(SHOWN), body: null })
   expect(store.getState().terminals).toEqual([])
-  expect(store.getState().view).toEqual({ kind: "chat" })
-  expect(tabStorage.getItem(SHOWN_TERMINAL)).toBeNull()
+  expect(activeTab(store.getState().center)).toBe(CHAT_TAB)
+  expect(JSON.parse(storage.getItem(CENTER_LAYOUT_KEY)!)).toEqual(store.getState().center)
+})
+
+test("a terminal a node that did not answer listed keeps its tab", async () => {
+  const storage = memoryStorage()
+  storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify(openTab(DEFAULT_LAYOUT, terminalTab(1, NODE))))
+  const { store } = rig([], storage)
+
+  await store.getState().refreshTerminals()
+
+  expect(store.getState().center.tabs[tabOf(1, NODE)]).toEqual(terminalTab(1, NODE))
 })
 
 test("closing a terminal the server already let go of still drops its tab", async () => {
@@ -184,13 +198,13 @@ test("a linked machine's terminals list beside the server's own, and one closes 
   const { store, requests } = await twoMachines()
 
   expect(store.getState().terminals).toEqual([terminal(1), { ...terminal(1), cwd: REMOTE_ROOT, node: NODE }])
-  store.getState().showTerminal(1, NODE)
-  expect(store.getState().view).toEqual({ kind: "terminal", id: 1, node: NODE })
+  store.getState().focusCenterTab(tabOf(1, NODE))
+  expect(activeTab(store.getState().center)).toBe(tabOf(1, NODE))
   await store.getState().closeTerminal(1, NODE)
 
   expect(requests.at(-1)).toEqual({ method: "DELETE", path: terminalPath(1, NODE) })
   expect(store.getState().terminals).toEqual([terminal(1)])
-  expect(store.getState().view).toEqual({ kind: "chat" })
+  expect(Object.keys(store.getState().center.tabs)).toEqual([CHAT_TAB, tabOf(1)])
 })
 
 test("a machine that runs no terminals for this server is not asked for any", async () => {

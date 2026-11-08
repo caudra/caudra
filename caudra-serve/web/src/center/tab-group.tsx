@@ -1,0 +1,431 @@
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { cn } from "cn"
+import {
+  EllipsisIcon,
+  GlobeIcon,
+  LoaderCircleIcon,
+  MessageSquareIcon,
+  PlusIcon,
+  SquareTerminalIcon,
+  XIcon,
+} from "lucide-react"
+import { useShallow } from "zustand/react/shallow"
+
+import { closeBrowserPage, sessionBrowserProject, useSessionBrowserProject } from "@/browser/discovery"
+import { Favicon } from "@/browser/favicon"
+import { useCenter } from "@/center/context"
+import { draggedTab, dropZone, endTabDrag, insertionIndex, startTabDrag, useDraggedTab, type DropZone } from "@/center/dnd"
+import {
+  activeTab,
+  browserProjectKey,
+  flatTabs,
+  groupOrder,
+  MAX_GROUPS,
+  type CenterTab,
+  type Edge,
+  type GroupId,
+  type TabId,
+} from "@/center/model"
+import { Button } from "@/components/ui/button"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { nodeOf, SELF_NODE } from "@/lib/node"
+import { baseName } from "@/lib/paths"
+import { randomId } from "@/lib/random-id"
+import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
+import { usePanel } from "@/router"
+import { newTerminalRefusal, nodeLabel, StoreContext, useApp } from "@/store"
+import type { TerminalInfo } from "@/terminal/api"
+
+export const EXITED = "Exited"
+export const NO_DIRECTORY = "Pick a project or open a session first, so the terminal knows where to start."
+export const NO_BROWSER_PROJECT = "Pick a project or open a session first, so the browser knows which project it serves."
+export const ADDS_PROJECT = "Adds this directory as a project first."
+const SPLITS: { edge: Edge; label: string }[] = [
+  { edge: "right", label: "Split right" },
+  { edge: "bottom", label: "Split down" },
+  { edge: "left", label: "Split left" },
+  { edge: "top", label: "Split up" },
+]
+const ZONE_CLASS: Record<DropZone, string> = {
+  left: "inset-y-0 left-0 w-1/2",
+  right: "inset-y-0 right-0 w-1/2",
+  top: "inset-x-0 top-0 h-1/2",
+  bottom: "inset-x-0 bottom-0 h-1/2",
+  center: "inset-0",
+}
+const COARSE_POINTER = "(pointer: coarse)"
+const AT_END = Infinity
+const FOCUS_STEP: Record<string, (index: number, count: number) => number> = {
+  ArrowLeft: (index, count) => (index - 1 + count) % count,
+  ArrowRight: (index, count) => (index + 1) % count,
+  Home: () => 0,
+  End: (_, count) => count - 1,
+}
+
+export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "command">): string {
+  return command ?? baseName(cwd)
+}
+
+function moveTabFocus(event: KeyboardEvent<HTMLElement>) {
+  const step = FOCUS_STEP[event.key]
+  const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')]
+  const index = tabs.indexOf(document.activeElement as HTMLElement)
+  if (step === undefined || index < 0) return
+  event.preventDefault()
+  tabs[step(index, tabs.length)]?.focus()
+}
+
+interface TabFace {
+  icon: ReactNode
+  label: string
+  extra?: ReactNode
+  data?: Record<string, string | boolean | undefined>
+}
+
+/** What a tab shows of itself: an icon, a name, and a note on its state. */
+function useTabFace(tab: CenterTab): TabFace {
+  const terminal = useApp((state) =>
+    tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
+  )
+  const machine = useApp((state) => (tab.kind === "terminal" && tab.node !== SELF_NODE ? nodeLabel(state, tab.node) : null))
+  const page = useApp((state) =>
+    tab.kind === "browser" ? state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page) : undefined
+  )
+  switch (tab.kind) {
+    case "chat":
+      return { icon: <MessageSquareIcon aria-hidden />, label: "Chat" }
+    case "terminal":
+      return {
+        icon: <SquareTerminalIcon aria-hidden />,
+        label: terminal ? terminalLabel(terminal) : "Terminal",
+        extra: (
+          <>
+            {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}
+            {terminal?.exited && <span className="text-xs text-muted-foreground">{EXITED}</span>}
+          </>
+        ),
+        data: { "data-testid": "terminal-tab", "data-exited": terminal?.exited ?? false, "data-node": tab.node },
+      }
+    case "browser":
+      return {
+        icon: page?.loading ? (
+          <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" />
+        ) : page ? (
+          <Favicon source={page.favicon} />
+        ) : (
+          <GlobeIcon aria-hidden />
+        ),
+        label: page?.title || "New tab",
+        extra: page?.owner === "agent" && <span className="rounded border px-1 text-[0.65rem] text-muted-foreground">Agent</span>,
+        data: { "data-testid": "browser-tab", "data-owner": page?.owner },
+      }
+    case "browser-new":
+      return { icon: <GlobeIcon aria-hidden />, label: "New tab", data: { "data-testid": "browser-tab" } }
+  }
+}
+
+function useCloseTab(): (id: TabId, tab: CenterTab) => void {
+  const closeTerminal = useApp((state) => state.closeTerminal)
+  const drop = useApp((state) => state.dropCenterTab)
+  return (id, tab) => {
+    switch (tab.kind) {
+      case "chat":
+        return
+      case "terminal":
+        void closeTerminal(tab.id, tab.node)
+        return
+      case "browser":
+        closeBrowserPage(tab.project, tab.node, tab.page)
+        drop(id)
+        return
+      case "browser-new":
+        drop(id)
+    }
+  }
+}
+
+type MenuKind = "context" | "dropdown"
+
+/** Split, move and close, for the tab menu and the pane's actions menu:
+ * the keyboard's way to do what dragging does. */
+function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: MenuKind }) {
+  const { flat } = useCenter()
+  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const Separator = kind === "context" ? ContextMenuSeparator : DropdownMenuSeparator
+  const tab = useApp((state) => state.center.tabs[id])
+  const lone = useApp((state) => state.center.groups[group]?.tabs.length === 1)
+  const others = useApp(useShallow((state) => groupOrder(state.center.root)))
+  const split = useApp((state) => state.splitCenterTab)
+  const move = useApp((state) => state.moveCenterTab)
+  const close = useCloseTab()
+  if (tab === undefined) return null
+  const full = others.length >= MAX_GROUPS
+  return (
+    <>
+      {!flat &&
+        SPLITS.map(({ edge, label }) => (
+          <Item key={edge} disabled={lone || full} onSelect={() => split(id, group, edge)}>
+            {label}
+          </Item>
+        ))}
+      {!flat &&
+        others.map(
+          (other, index) =>
+            other !== group && (
+              <Item key={other} onSelect={() => move(id, other, AT_END)}>
+                Move to pane {index + 1}
+              </Item>
+            )
+        )}
+      {tab.kind !== "chat" && (
+        <>
+          {!flat && <Separator />}
+          <Item onSelect={() => close(id, tab)}>Close tab</Item>
+        </>
+      )}
+    </>
+  )
+}
+
+function NewTabMenu({ group }: { group: GroupId }) {
+  const directory = useApp(newTerminalDirectory)
+  const terminalNode = useApp(newTerminalNode)
+  const refusal = useApp((state) => newTerminalRefusal(state, terminalNode))
+  const openTerminal = useApp((state) => state.openTerminal)
+  const openTab = useApp((state) => state.openCenterTab)
+  const addProject = useApp((state) => state.addProject)
+  const online = useApp((state) => state.connection === "online")
+  const store = useContext(StoreContext)!
+  const { sessionId } = usePanel()
+  const { node, cwd, project } = useSessionBrowserProject()
+  const terminalReason = refusal ?? (directory === null ? NO_DIRECTORY : null)
+  const openBrowser = async () => {
+    let target = project
+    if (target === null && cwd !== null && (await addProject(cwd, node))) {
+      target = sessionBrowserProject(store.getState(), sessionId).project
+    }
+    if (target !== null) openTab({ kind: "browser-new", node, project: target, nonce: randomId() }, { group, focus: true })
+  }
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button className="min-h-9 min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11" variant="ghost" size="icon-sm" aria-label="New tab" disabled={!online}>
+          <PlusIcon />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-w-72">
+        <DropdownMenuItem
+          disabled={terminalReason !== null}
+          onSelect={() => directory !== null && void openTerminal(directory, undefined, terminalNode)}
+          data-testid="new-terminal"
+        >
+          <SquareTerminalIcon />
+          New terminal
+        </DropdownMenuItem>
+        {terminalReason && <p className="px-2 pb-1 text-xs text-muted-foreground">{terminalReason}</p>}
+        <DropdownMenuItem disabled={project === null && cwd === null} onSelect={() => void openBrowser()} data-testid="new-browser-tab">
+          <GlobeIcon />
+          New browser tab
+        </DropdownMenuItem>
+        {project === null && (
+          <p className="px-2 pb-1 text-xs text-muted-foreground">{cwd === null ? NO_BROWSER_PROJECT : ADDS_PROJECT}</p>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: GroupId; shown: boolean; insertBefore: boolean }) {
+  const { flat } = useCenter()
+  const tab = useApp((state) => state.center.tabs[id])!
+  const face = useTabFace(tab)
+  const focus = useApp((state) => state.focusCenterTab)
+  const close = useCloseTab()
+  const [coarse] = useState(() => matchMedia(COARSE_POINTER).matches)
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div
+          data-tab-id={id}
+          className={cn(
+            "flex max-w-60 shrink-0 items-center border-b-2 border-r",
+            shown ? "border-b-primary bg-accent text-foreground" : "border-b-transparent text-muted-foreground",
+            insertBefore && "shadow-[inset_2px_0_0_0_var(--primary)]"
+          )}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={shown}
+            tabIndex={shown ? 0 : -1}
+            draggable={!flat && !coarse}
+            onDragStart={(event) => startTabDrag(event.dataTransfer, id)}
+            onDragEnd={endTabDrag}
+            onClick={() => focus(id)}
+            className="flex min-h-9 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
+            {...face.data}
+          >
+            {face.icon}
+            <span className="truncate">{face.label}</span>
+            {face.extra}
+          </button>
+          {tab.kind !== "chat" && (
+            <button
+              type="button"
+              aria-label={`Close ${face.label}`}
+              title={`Close ${face.label}`}
+              onClick={() => close(id, tab)}
+              data-testid={tab.kind === "terminal" ? "close-terminal" : "close-tab"}
+              className="flex min-h-9 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"
+            >
+              <XIcon />
+            </button>
+          )}
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <TabActionItems id={id} group={group} kind="context" />
+      </ContextMenuContent>
+    </ContextMenu>
+  )
+}
+
+/** A pane: its tab bar, and the slot its tabs' contents move into. Without
+ * a `group`, every tab of every pane in one, for a narrow screen. */
+export function TabGroupView({ group }: { group: GroupId | null }) {
+  const { host } = useCenter()
+  const tabs = useApp(useShallow((state) => (group === null ? flatTabs(state.center) : (state.center.groups[group]?.tabs ?? []))))
+  const shown = useApp((state) => (group === null ? activeTab(state.center) : state.center.groups[group]?.active))
+  const ownGroup = useApp((state) => group ?? state.center.activeGroup)
+  const panes = useApp(useShallow((state) => groupOrder(state.center.root)))
+  const focused = useApp((state) => group !== null && state.center.activeGroup === group && Object.keys(state.center.groups).length > 1)
+  const focusGroup = useApp((state) => state.focusCenterGroup)
+  const moveTab = useApp((state) => state.moveCenterTab)
+  const splitTab = useApp((state) => state.splitCenterTab)
+  const dragging = useDraggedTab()
+  const section = useRef<HTMLElement>(null)
+  const slot = useRef<HTMLDivElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+  const [insertAt, setInsertAt] = useState<number | null>(null)
+  const [zone, setZone] = useState<DropZone | null>(null)
+
+  useLayoutEffect(() => {
+    const element = slot.current
+    if (element === null) return
+    for (const id of tabs) {
+      const content = host(id)
+      if (content.parentElement !== element) element.appendChild(content)
+      content.hidden = id !== shown
+    }
+  }, [tabs, shown, host])
+
+  useEffect(() => {
+    const element = section.current
+    if (element === null || group === null) return
+    const activate = () => focusGroup(group)
+    element.addEventListener("pointerdown", activate)
+    element.addEventListener("focusin", activate)
+    return () => {
+      element.removeEventListener("pointerdown", activate)
+      element.removeEventListener("focusin", activate)
+    }
+  }, [group, focusGroup])
+
+  useEffect(() => {
+    if (dragging === null) {
+      setInsertAt(null)
+      setZone(null)
+    }
+  }, [dragging])
+
+  const tabBoxes = () => [...(list.current?.querySelectorAll<HTMLElement>("[data-tab-id]") ?? [])].map((element) => element.getBoundingClientRect())
+  const index = panes.indexOf(ownGroup)
+  return (
+    <section
+      ref={section}
+      aria-label={group !== null && panes.length > 1 ? `Pane ${index + 1}` : "Tabs"}
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
+      data-testid="center-pane"
+    >
+      <div
+        className={cn("flex shrink-0 items-center border-b", focused && "shadow-[inset_0_2px_0_0_var(--primary)]")}
+        onDragOver={(event) => {
+          if (draggedTab(event.dataTransfer) === null) return
+          event.preventDefault()
+          event.dataTransfer.dropEffect = "move"
+          setInsertAt(insertionIndex(tabBoxes(), event.clientX))
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setInsertAt(null)
+        }}
+        onDrop={(event) => {
+          const id = draggedTab(event.dataTransfer)
+          if (id === null || group === null) return
+          event.preventDefault()
+          moveTab(id, group, insertionIndex(tabBoxes(), event.clientX))
+          endTabDrag()
+        }}
+      >
+        <div
+          ref={list}
+          role="tablist"
+          aria-label="Open tabs"
+          onKeyDown={moveTabFocus}
+          className={cn("flex min-w-0 flex-1 overflow-x-auto", insertAt === tabs.length && "shadow-[inset_-2px_0_0_0_var(--primary)]")}
+          data-testid="main-tabs"
+        >
+          {tabs.map((id, position) => (
+            <TabButton key={id} id={id} group={ownGroup} shown={id === shown} insertBefore={insertAt === position} />
+          ))}
+        </div>
+        <NewTabMenu group={ownGroup} />
+        {shown !== undefined && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button className="min-h-9 min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11" variant="ghost" size="icon-sm" aria-label="Tab actions">
+                <EllipsisIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <TabActionItems id={shown} group={ownGroup} kind="dropdown" />
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+      </div>
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div ref={slot} className="flex min-h-0 min-w-0 flex-1 flex-col" />
+        {dragging !== null && group !== null && (
+          <div
+            className="absolute inset-0 z-20"
+            data-testid="pane-drop-target"
+            onDragOver={(event) => {
+              if (draggedTab(event.dataTransfer) === null) return
+              event.preventDefault()
+              event.dataTransfer.dropEffect = "move"
+              setZone(dropZone(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY))
+            }}
+            onDragLeave={() => setZone(null)}
+            onDrop={(event) => {
+              const id = draggedTab(event.dataTransfer)
+              if (id === null) return
+              event.preventDefault()
+              const target = dropZone(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY)
+              if (target !== "center") splitTab(id, group, target)
+              else if (!tabs.includes(id)) moveTab(id, group, tabs.length)
+              endTabDrag()
+            }}
+          >
+            {zone !== null && <div className={cn("pointer-events-none absolute rounded-sm border-2 border-primary/60 bg-primary/15", ZONE_CLASS[zone])} />}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}

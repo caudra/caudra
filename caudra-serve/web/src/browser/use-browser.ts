@@ -7,15 +7,15 @@ import {
   useRef,
   useState
 } from "react"
-import { signedIn } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
 import { errorMessage } from "@/workbench/model"
-import { browserClient, type Frame, type Viewer } from "./client"
+import type { Frame, Viewer } from "./client"
 import { connectViewer, type ConnectionState } from "./connection"
 import { EMPTY_CONSOLE, consoleLog } from "./console"
+import { browserFor, holdDiscovery } from "./discovery"
 import type { DomMessage } from "./dom-messages"
-import { installing, ownership, selectTab, startable } from "./model"
+import { installing, ownership, startable } from "./model"
 import type { BrowserStatus, ClientMessage, ServerMessage, Tab, ViewerKind } from "./schema"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
@@ -24,13 +24,16 @@ const MAX_DOWNLOADS = 30
 const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
 
-export function useBrowser(
+/** One page of `project`'s browser, or, while `page` is null, the page it
+ * opens once the browser can start, which `onCreated` names. */
+export function useBrowserPage(
   project: string,
   node: NodeId,
-  requested: string | undefined,
-  onGrab: (payload: unknown, error: string | null) => void
+  page: string | null,
+  onGrab: (payload: unknown, error: string | null) => void,
+  onCreated: (page: string) => void
 ) {
-  const client = useMemo(() => browserClient(project, signedIn(fetch, localStorage), location, node), [project, node])
+  const client = useMemo(() => browserFor(project, node), [project, node])
   const [visible, setVisible] = useState(!document.hidden)
   const [status, setStatus] = useState<BrowserStatus | null>(null)
   const [connection, setConnection] = useState<ConnectionState>("connecting")
@@ -38,10 +41,10 @@ export function useBrowser(
   const fallbacks = useApp((state) => state.browserFallbacks)
   const chooseView = useApp((state) => state.chooseBrowserView)
   const recordFallback = useApp((state) => state.fallbackBrowserView)
+  const reportPages = useApp((state) => state.reportBrowserPages)
   const [capability, setCapability] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [tabs, setTabs] = useState<Tab[]>([])
-  const [selected, setSelected] = useState<string | null>(requested ?? null)
   const [downloads, setDownloads] = useState<Download[]>([])
   const [cursor, setCursor] = useState<Extract<ServerMessage, { type: "agentCursor" }> | null>(null)
   const [picker, setPicker] = useState<Extract<ServerMessage, { type: "picker" }> | null>(null)
@@ -50,14 +53,16 @@ export function useBrowser(
   const [grabbing, setGrabbing] = useState(false)
   const [consoleState, dispatchConsole] = useReducer(consoleLog, EMPTY_CONSOLE)
   const grabbed = useEffectEvent(onGrab)
+  const created = useEffectEvent(onCreated)
   const viewer = useRef<Viewer | null>(null)
   const frameListener = useRef<((frame: Frame) => void) | null>(null)
   const domListener = useRef<((message: DomMessage) => void) | null>(null)
   const waitingForNewTab = useRef<Set<string> | null>(null)
+  const askedForPage = useRef(false)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
-  const current = tabs.find((tab) => tab.id === selected) ?? null
-  const tabKey = selected ? tabKeyOf(project, selected) : null
+  const current = tabs.find((tab) => tab.id === page) ?? null
+  const tabKey = page ? tabKeyOf(project, page) : null
   const fallback = tabKey ? fallbacks[tabKey] : undefined
   const kind: ViewerKind = fallback ? "screencast" : preferredKind
   const currentRef = useRef(current)
@@ -107,9 +112,6 @@ export function useBrowser(
     return () => document.removeEventListener("visibilitychange", change)
   }, [])
   useEffect(() => {
-    if (requested) setSelected(requested)
-  }, [requested])
-  useEffect(() => {
     if (!visible) return
     let disposed = false
     let timer: ReturnType<typeof setTimeout>
@@ -139,6 +141,7 @@ export function useBrowser(
   useEffect(() => {
     if (!available || !visible) return
     setCapability(null)
+    const release = holdDiscovery(node, project)
     const socket = connectViewer((events) => client.connect(kind, events), {
       state: (state, reason) => {
         setConnection(state)
@@ -162,22 +165,20 @@ export function useBrowser(
             failDom(message.reason)
             break
           case "tabs": {
-            const created =
+            const opened =
               waitingForNewTab.current &&
               message.tabs.find(
                 (tab) => !waitingForNewTab.current!.has(tab.id) && tab.owner === "user"
               )
+            if (opened) {
+              waitingForNewTab.current = null
+              created(opened.id)
+            }
             setTabs(message.tabs)
             dispatchConsole({ type: "keep", tabs: message.tabs.map((tab) => tab.id) })
-            setSelected((previous) =>
-              selectTab(message.tabs, created?.id ?? previous, message.active)
-            )
-            if (created) waitingForNewTab.current = null
+            reportPages(node, project, message.tabs)
             break
           }
-          case "needSwitch":
-            setSelected(message.id)
-            break
           case "agentCursor":
             setCursor(message)
             break
@@ -221,17 +222,22 @@ export function useBrowser(
     viewer.current = socket
     return () => {
       socket.close()
+      release()
       viewer.current = null
       waitingForNewTab.current = null
     }
-  }, [client, available, visible, retry, kind, failDom])
+  }, [client, available, visible, retry, kind, failDom, node, project, reportPages])
   useEffect(() => {
-    if (connection === "live" && selected) rawSend({ type: "attach", id: selected })
+    if (connection === "live" && page) rawSend({ type: "attach", id: page })
+    else if (connection === "live" && !askedForPage.current) {
+      askedForPage.current = true
+      send({ type: "newTab" })
+    }
     setPicker(null)
     setCursor(null)
     setSelection("")
     setGrabbing(false)
-  }, [selected, connection, rawSend, visible])
+  }, [page, connection, rawSend, send, visible])
   const agentOwned = current?.owner === "agent"
   useEffect(() => {
     if (!agentOwned || !grabbing) return
@@ -248,7 +254,6 @@ export function useBrowser(
     fallback,
     dom: { capability, frameTicket: client.domFrame, subscribe: subscribeDom, fallback: failDom },
     error,
-    tabs,
     current,
     downloads,
     cursor,
@@ -266,7 +271,6 @@ export function useBrowser(
     send,
     rawSend,
     subscribe,
-    select: setSelected,
     setError,
     dismissPicker: () => setPicker(null),
     refresh: () => setRetry((value) => value + 1),
@@ -274,4 +278,4 @@ export function useBrowser(
   }
 }
 
-export type BrowserSession = ReturnType<typeof useBrowser>
+export type BrowserSession = ReturnType<typeof useBrowserPage>

@@ -54,7 +54,7 @@ export function usePanel() {
   const panel = search.panel ?? readLayout(localStorage, sessionId).panel
   const setPanel = (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => {
     saveLayout(localStorage, sessionId, { panel })
-    const next = { ...search, ...details, panel }
+    const next = { ...search, ...details, panel, center: undefined }
     if (sessionId === null) {
       void router.navigate({ to: "/", search: next, replace: true })
     } else {

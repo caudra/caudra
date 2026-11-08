@@ -1,9 +1,12 @@
 import type { TokenStorage } from "@/store/shell"
 import { mediaHashSchema } from "@/media/schema"
 
-export const PANEL_IDS = ["files", "changes", "browser", "terminal", "preview", "tasks"] as const
+export const PANEL_IDS = ["files", "changes", "preview", "tasks"] as const
 export type PanelId = (typeof PANEL_IDS)[number]
 export type PanelSelection = PanelId | "chat"
+/** Panels that moved into the center tabs, which older links still name. */
+const CENTER_PANELS = ["terminal", "browser"] as const
+export type CenterLink = (typeof CENTER_PANELS)[number]
 const SEARCH_FLAGS = ["regex", "case", "word", "ignored"] as const
 type SearchFlag = (typeof SEARCH_FLAGS)[number]
 export interface SearchLink extends Partial<Record<SearchFlag, true>> {
@@ -22,6 +25,8 @@ export const CLEARED_SEARCH_LINK: Record<keyof SearchLink, undefined> = {
 }
 export interface PanelSearch extends SearchLink {
   panel?: PanelSelection
+  /** An older link's terminal or browser panel, which opens a center tab. */
+  center?: CenterLink
   file?: string
   diff?: string
   browser?: string
@@ -46,6 +51,8 @@ export function isPanel(value: unknown): value is PanelSelection {
 export function panelSearch(search: Record<string, unknown>): PanelSearch {
   const result: PanelSearch = {}
   if (isPanel(search.panel)) result.panel = search.panel
+  const center = CENTER_PANELS.find((panel) => panel === search.panel)
+  if (center !== undefined) result.center = center
   const media = mediaHashSchema.safeParse(search.media)
   if (media.success) result.media = media.data
   for (const key of ["file", "diff", "browser", "tab", "task"] as const) {

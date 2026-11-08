@@ -1,0 +1,129 @@
+import { afterEach, expect, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { CenterArea } from "@/center/center-area"
+import { tabId } from "@/center/model"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { SELF_NODE } from "@/lib/node"
+import { appRouter } from "@/router"
+import { createAppStore, StoreContext, terminalTab, type AppStore } from "@/store"
+
+const FIRST = terminalTab(1, SELF_NODE)
+const SECOND = terminalTab(2, SELF_NODE)
+const PANE = '[data-testid="center-pane"]'
+const TAB = '[role="tab"]'
+const SIGN_IN = '[data-testid="sign-in"]'
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+function signedOutStore(): AppStore {
+  const store = createAppStore({
+    fetch: async () => Response.json([]),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  store.setState({ connection: "signed-out" })
+  store.getState().openCenterTab(FIRST)
+  store.getState().openCenterTab(SECOND)
+  return store
+}
+
+async function mount(store: AppStore, flat = false) {
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  await router.load()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <StoreContext.Provider value={store}>
+          <TooltipProvider>
+            <CenterArea flat={flat} />
+          </TooltipProvider>
+        </StoreContext.Provider>
+      </RouterContextProvider>
+    )
+  )
+}
+
+const tabNames = (pane: Element) => [...pane.querySelectorAll(TAB)].map((tab) => tab.textContent)
+
+test("one pane shows its tabs, and only the chosen one's content", async () => {
+  await mount(signedOutStore())
+
+  const panes = document.querySelectorAll(PANE)
+  expect(panes).toHaveLength(1)
+  expect(tabNames(panes[0]!)).toEqual(["Chat", "Terminal", "Terminal"])
+  expect(document.querySelector(SIGN_IN)!.closest("[hidden]")).toBeNull()
+})
+
+test("choosing a tab hides the chat without unmounting it", async () => {
+  await mount(signedOutStore())
+  const chat = document.querySelector(SIGN_IN)
+
+  await act(async () => document.querySelectorAll<HTMLElement>(TAB)[1]!.click())
+
+  expect(document.querySelector(SIGN_IN)).toBe(chat)
+  expect(chat!.closest("[hidden]")).not.toBeNull()
+})
+
+test("a split shows two panes and moves the content without remounting it", async () => {
+  const store = signedOutStore()
+  await mount(store)
+  const chat = document.querySelector(SIGN_IN)
+
+  await act(async () => store.getState().splitCenterTab("chat", "main", "right"))
+
+  const panes = document.querySelectorAll(PANE)
+  expect(panes).toHaveLength(2)
+  expect(tabNames(panes[0]!)).toEqual(["Terminal", "Terminal"])
+  expect(tabNames(panes[1]!)).toEqual(["Chat"])
+  expect(panes[1]!.getAttribute("aria-label")).toBe("Pane 2")
+  expect(document.querySelector(SIGN_IN)).toBe(chat)
+  expect(panes[1]!.contains(chat)).toBe(true)
+})
+
+test.each([
+  ["ArrowRight", 1],
+  ["ArrowLeft", 2],
+  ["End", 2],
+  ["Home", 0],
+])("%s moves the keyboard between tabs without choosing one", async (key, focused) => {
+  await mount(signedOutStore())
+  const tabs = [...document.querySelectorAll<HTMLElement>(TAB)]
+  expect(tabs.map((tab) => tab.tabIndex)).toEqual([0, -1, -1])
+  tabs[0]!.focus()
+
+  await act(async () => tabs[0]!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })))
+
+  expect(document.activeElement).toBe(tabs[focused]!)
+  expect(tabs[0]!.getAttribute("aria-selected")).toBe("true")
+})
+
+test("a narrow screen shows every pane's tabs in one", async () => {
+  const store = signedOutStore()
+  store.getState().splitCenterTab(tabId(FIRST), "main", "bottom")
+  await mount(store, true)
+
+  const panes = document.querySelectorAll(PANE)
+  expect(panes).toHaveLength(1)
+  expect(tabNames(panes[0]!)).toEqual(["Chat", "Terminal", "Terminal"])
+})

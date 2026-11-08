@@ -1,10 +1,12 @@
 import { createContext, useContext } from "react"
 import { useStore } from "zustand"
+import { devtools } from "zustand/middleware"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
 import { createBtwSlice, type BtwState } from "@/store/btw"
+import { createCenterSlice, type CenterState } from "@/store/center"
 import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createControlsSlice, type ControlsState } from "@/store/controls"
@@ -16,9 +18,12 @@ import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
 
+const DEVTOOLS_NAME = "caudra"
+
 export * from "@/store/chat"
 export * from "@/store/browser"
 export * from "@/store/btw"
+export * from "@/store/center"
 export * from "@/store/changes"
 export * from "@/store/composer"
 export * from "@/store/controls"
@@ -37,6 +42,7 @@ export * from "@/store/terminals"
 export type AppState = ShellState &
   BrowserState &
   BtwState &
+  CenterState &
   ChangesState &
   ComposerState &
   ControlsState &
@@ -48,13 +54,14 @@ export type AppState = ShellState &
   DevicesState &
   NodesState
 export type AppStore = StoreApi<AppState>
-export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket" | "tabStorage">>
+export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket">>
 
 export function createAppStore(deps: StoreDeps): AppStore {
-  const store = createStore<AppState>()((...slice) => ({
+  const store = createStore<AppState>()(devtools((...slice) => ({
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
     ...createBtwSlice()(...slice),
+    ...createCenterSlice(deps.storage)(...slice),
     ...createChangesSlice()(...slice),
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage)(...slice),
@@ -65,7 +72,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
-  }))
+  }), { enabled: import.meta.env?.DEV ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()

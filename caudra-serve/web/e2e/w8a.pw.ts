@@ -70,11 +70,8 @@ test("browser grabs an element into the composer and shows the page console", as
     const input = page.getByTestId("prompt")
     await expect(input).toBeVisible()
 
-    if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Browser", exact: true }).click()
-    else {
-      await page.getByRole("button", { name: "Open right panel" }).click()
-      await page.getByRole("navigation", { name: "Right panel", exact: true }).getByRole("button", { name: "Browser", exact: true }).click()
-    }
+    await page.getByRole("button", { name: "New tab", exact: true }).click()
+    await page.getByTestId("new-browser-tab").click()
     const grab = page.getByRole("button", { name: "Grab", exact: true })
     const address = page.getByRole("textbox", { name: "Browser address" })
     await expect(address).toBeEnabled()
@@ -125,7 +122,7 @@ test("browser grabs an element into the composer and shows the page console", as
     await page.emulateMedia({ colorScheme: "dark" })
     await shot(page, `${info.project.name}-w8a-grabbed-dark`)
     await page.emulateMedia({ colorScheme: "light" })
-    if (phone) await added.getByRole("button", { name: "Open chat" }).click()
+    await added.getByRole("button", { name: "Open chat" }).click()
 
     const chips = page.getByTestId("context-chip")
     await expect(chips).toHaveCount(2)

@@ -1,6 +1,8 @@
 import type { StateCreator } from "zustand/vanilla"
 import type { AppState, TokenStorage } from "@/store"
-import type { DomFallbackReason, ViewerKind } from "@/browser/schema"
+import type { DomFallbackReason, Tab, ViewerKind } from "@/browser/schema"
+import { browserProjectKey } from "@/center/model"
+import type { NodeId } from "@/lib/node"
 
 const VIEW_KEY = "caudra-browser-view"
 export type BrowserFallback = DomFallbackReason | "frameFailed"
@@ -8,8 +10,13 @@ export type BrowserFallback = DomFallbackReason | "frameFailed"
 export interface BrowserState {
   browserView: ViewerKind
   browserFallbacks: Record<string, BrowserFallback>
+  /** The pages each project's browser has open, by `browserProjectKey`. */
+  browserPages: Record<string, Tab[]>
   chooseBrowserView: (kind: ViewerKind, tab: string | null) => void
   fallbackBrowserView: (tab: string, reason: BrowserFallback) => void
+  /** Records the pages `project`'s browser has open. A page new to the
+   * layout opens behind the shown tab, and a page gone closes its tab. */
+  reportBrowserPages: (node: NodeId, project: string, pages: Tab[]) => void
 }
 
 export function createBrowserSlice(
@@ -19,9 +26,10 @@ export function createBrowserSlice(
   try {
     if (storage.getItem(VIEW_KEY) === "dom") browserView = "dom"
   } catch {}
-  return (set) => ({
+  return (set, get) => ({
     browserView,
     browserFallbacks: {},
+    browserPages: {},
     chooseBrowserView: (kind, tab) => {
       try {
         storage.setItem(VIEW_KEY, kind)
@@ -35,6 +43,17 @@ export function createBrowserSlice(
     fallbackBrowserView: (tab, reason) =>
       set((state) => ({
         browserFallbacks: { ...state.browserFallbacks, [tab]: reason }
-      }))
+      })),
+    reportBrowserPages: (node, project, pages) => {
+      set((state) => ({ browserPages: { ...state.browserPages, [browserProjectKey(node, project)]: pages } }))
+      get().reconcileCenterTabs(
+        (tab) =>
+          tab.kind === "browser" &&
+          tab.node === node &&
+          tab.project === project &&
+          !pages.some((page) => page.id === tab.page),
+        pages.map((page) => ({ kind: "browser", node, project, page: page.id }))
+      )
+    }
   })
 }

@@ -31,24 +31,23 @@ async function signIn(page: Page, runtime: Runtime) {
   await expect(page.getByTestId("prompt")).toBeVisible()
 }
 
-async function browserPanel(page: Page, phone: boolean) {
+/** Opens a new browser tab beside the chat, adding the session's directory
+ * as a project when it is none yet. */
+async function newBrowserTab(page: Page, phone: boolean) {
   if (phone)
     await page
       .getByRole("navigation", { name: "Workspace", exact: true })
-      .getByRole("button", { name: "Browser", exact: true })
+      .getByRole("button", { name: "Chat", exact: true })
       .click()
-  else {
-    if (!(await page.getByRole("navigation", { name: "Right panel", exact: true }).isVisible()))
-      await page.getByRole("button", { name: "Open right panel" }).click()
-    await page
-      .getByRole("navigation", { name: "Right panel", exact: true })
-      .getByRole("button", { name: "Browser", exact: true })
-      .click()
-  }
+  await page.getByRole("button", { name: "New tab", exact: true }).click()
+  await page.getByTestId("new-browser-tab").click()
   await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
-  await page.getByRole("button", { name: "Use current directory" }).evaluateAll((buttons) => {
-    if (buttons[0] instanceof HTMLButtonElement) buttons[0].click()
-  })
+}
+
+/** Shows the chat tab, which lets the browser tab's viewer go. */
+async function showChat(page: Page) {
+  await page.getByRole("tab", { name: "Chat", exact: true }).click()
+  await expect(page.getByRole("region", { name: "Built-in browser" })).toHaveCount(0)
 }
 
 async function fixture() {
@@ -160,7 +159,7 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
         )
       })
     )
-    await browserPanel(page, phone)
+    await newBrowserTab(page, phone)
     const address = page.getByRole("textbox", { name: "Browser address" })
     await expect(address).toBeEnabled()
     await address.fill(app.url)
@@ -238,7 +237,7 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     const agentTab = page.getByRole("tab", { name: /Browser fixture.*Agent/ })
     await expect(agentTab).toBeVisible()
     await agentTab.click()
-    await expect(page).toHaveURL(new RegExp(`tab=${opened.tab}`))
+    await expect(agentTab).toHaveAttribute("aria-selected", "true")
     await expect(page.getByText("Agent is using this tab", { exact: true })).toBeVisible()
     await expect(address).toBeDisabled()
     await page.getByRole("button", { name: "Take over", exact: true }).click()
@@ -263,20 +262,10 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     await expect(canvas).toHaveAttribute("data-frame", /\d+/)
     await expect(page).toHaveURL(deepLink)
     const activeViewer = viewers.at(-1)!
-    await page.getByRole("button", { name: "Close panel", exact: true }).click()
+    const changedTab = page.getByRole("tab", { name: /Agent changed title/ })
+    await showChat(page)
     await expect.poll(() => activeViewer.closed).toBe(true)
-    if (phone) {
-      const nav = (await page
-        .getByRole("navigation", { name: "Workspace", exact: true })
-        .boundingBox())!
-      await expect
-        .poll(async () => {
-          const toast = await page.locator("[data-sonner-toast]").boundingBox()
-          return toast ? toast.y + toast.height : Number.POSITIVE_INFINITY
-        })
-        .toBeLessThanOrEqual(nav.y)
-    }
-    await browserPanel(page, phone)
+    await changedTab.click()
     await expect(canvas).toHaveAttribute("data-frame", /\d+/)
     await expect
       .poll(() => viewers.at(-1)!.sent.some((value) => JSON.parse(value).type === "ack"))
@@ -298,8 +287,8 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
         }
       })
     })
-    await page.getByRole("button", { name: "Close panel", exact: true }).click()
-    await browserPanel(page, phone)
+    await showChat(page)
+    await changedTab.click()
     const devtools = page.getByRole("button", { name: "DevTools", exact: true })
     await expect(devtools).toBeDisabled()
     await expect(devtools).toHaveAccessibleDescription(/DevTools is unavailable with headless shell/)
@@ -308,6 +297,8 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
       page.locator("[data-sonner-toast]").filter({ hasText: "DevTools is unavailable with headless shell" })
     ).toBeVisible()
     await expect(page.getByTitle("Browser DevTools")).toHaveCount(0)
+    await page.mouse.move(0, 0)
+    await expect(page.locator("[data-sonner-toast]")).toHaveCount(0)
     await page.getByRole("button", { name: "Close Agent changed title", exact: true }).click()
     const closeFixture = page.getByRole("button", { name: "Close Browser fixture", exact: true })
     for (let count = await closeFixture.count(); count > 0; count--) {
@@ -322,7 +313,7 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
 test("full browser DevTools loads inside its opaque sandbox", async ({ page }, info) => {
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   await signIn(page, runtime)
-  await browserPanel(page, info.project.name === "phone")
+  await newBrowserTab(page, info.project.name === "phone")
   const address = page.getByRole("textbox", { name: "Browser address" })
   await expect(address).toBeEnabled()
   await address.fill("data:text/html,<title>DevTools fixture</title>")
@@ -360,7 +351,7 @@ test("a browser running without Chromium's sandbox keeps a warning in the panel"
   const status = page.waitForResponse((response) =>
     /^\/api\/n\/self\/browser\/[^/]+\/status$/.test(new URL(response.url()).pathname)
   )
-  await browserPanel(page, info.project.name === "phone")
+  await newBrowserTab(page, info.project.name === "phone")
   const { unsandboxed } = await (await status).json()
   test.skip(!unsandboxed, "Chromium's sandbox runs on this host")
   const panel = page.getByRole("region", { name: "Built-in browser" })
@@ -393,12 +384,14 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
   })
   try {
     await signIn(page, runtime)
-    await browserPanel(page, phone)
+    await newBrowserTab(page, phone)
     const address = page.getByRole("textbox", { name: "Browser address" })
     await expect(address).toBeEnabled()
     await address.fill(app.url)
     await address.press("Enter")
-    await expect(page.getByRole("tab", { name: /Browser fixture/, selected: true })).toBeVisible()
+    const fixtureTab = page.getByRole("tab", { name: /Browser fixture/, selected: true })
+    await expect(fixtureTab).toBeVisible()
+    const fixtureId = await fixtureTab.locator("..").getAttribute("data-tab-id")
     await page.getByRole("tab", { name: "DOM (experimental)", exact: true }).click()
     const iframe = page.getByTitle("DOM browser page")
     await expect(iframe).toHaveAttribute("sandbox", "allow-scripts")
@@ -442,8 +435,8 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
     await expect(copy.getByRole("dialog")).toBeVisible()
     await copy.getByRole("button", { name: "Close modal", exact: true }).click()
     await expect(copy.getByRole("dialog")).toBeHidden()
-    await page.getByRole("button", { name: "Close panel", exact: true }).click()
-    await browserPanel(page, phone)
+    await showChat(page)
+    await page.locator(`[data-tab-id="${fixtureId}"] [role="tab"]`).click()
     await expect(copy.getByRole("button", { name: "Clicked 1", exact: true })).toBeVisible()
     await expect(page.getByRole("tab", { name: "DOM (experimental)", exact: true })).toHaveAttribute("aria-selected", "true")
     await address.fill(`${app.url}/not-html`)
@@ -484,7 +477,7 @@ test("browser download asks for consent and shows progress without downloading",
     return route.fulfill({ status: 202, json: { state: "resolving" } })
   })
   await signIn(page, runtime)
-  await browserPanel(page, info.project.name === "phone")
+  await newBrowserTab(page, info.project.name === "phone")
   await expect(page.getByRole("heading", { name: "No browser found" })).toBeVisible()
   expect(consent).toBeNull()
   await page.getByRole("radio", { name: "Full Chrome, includes DevTools" }).check()
