@@ -408,8 +408,9 @@ impl App {
                     }
                 };
             let actual_work_added = added && !sanitizer_only;
-            let settles_file_revert =
-                actual_work_added && meta.pending_revert.as_ref().is_some_and(files_pending);
+            let settles_file_revert = actual_work_added
+                && !self.runtime_records_events
+                && meta.pending_revert.as_ref().is_some_and(files_pending);
             if settles_file_revert && let Err(error) = self.acknowledge_reverts() {
                 self.status_bar.flash(format!("{SETTLE_FAILED}: {error}"));
                 return false;

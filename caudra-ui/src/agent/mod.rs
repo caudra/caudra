@@ -17,7 +17,7 @@ use caudra_agent::headless::{
     ClientImplement, Duty, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
 };
 use caudra_agent::restart::RestoredInterruption;
-use caudra_agent::session::changes::RestoreReport;
+use caudra_agent::session::changes::{ReconcileReport, RestoreReport};
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlCapabilities, ControlError, ControlReply,
@@ -149,6 +149,8 @@ pub(crate) struct AgentHandles {
     closing: Option<(smol::Task<()>, StopFence)>,
     /// What each restore the session's runtime stored left, for the tab to follow.
     restore_reports: flume::Receiver<RestoreReport>,
+    /// What the session's runtime left reconciling the record at start, for the tab to take up.
+    reconcile_reports: flume::Receiver<ReconcileReport>,
     /// What the tab last put in force for the runs it prompts, once it did.
     committed_selection: Option<SessionModel>,
 }
@@ -242,6 +244,8 @@ impl AgentHandles {
         let run_starts = tab.runtime.run_starts.subscribe();
         let (reports, restore_reports) = flume::unbounded();
         tab.runtime.restore_reports = Some(reports);
+        let (reconciled, reconcile_reports) = flume::bounded(1);
+        tab.runtime.reconcile_reports = Some(reconciled);
         let NativeAttachment {
             control,
             events: agent_rx,
@@ -320,6 +324,7 @@ impl AgentHandles {
             background_wake,
             closing: None,
             restore_reports,
+            reconcile_reports,
             committed_selection: None,
         };
         handles.bound(&TAB_BACKLOG);
@@ -542,6 +547,9 @@ impl AgentHandles {
         self.apply_to_app(app);
         if self.autopilot.is_some() {
             app.leave_resumed_check_to_runtime();
+        }
+        if let Ok(report) = self.reconcile_reports.try_recv() {
+            app.adopt_reconciled(report);
         }
     }
 

@@ -1927,7 +1927,11 @@ impl SpawnCtx {
                 return Err("Remote session belongs to a different workspace cursor".into());
             }
         }
-        let changes = SessionChanges::open(
+        let bind = match self.persistence {
+            Duty::Client => SessionChanges::open,
+            Duty::Runtime => SessionChanges::attach,
+        };
+        let changes = bind(
             &mut session,
             workspace_session.as_ref(),
             &self.change_stores,
@@ -2035,7 +2039,9 @@ impl SpawnCtx {
         app.changes = changes;
         app.change_recorder = change_recorder;
         // Publishing already saved the coverage of a session worth saving.
-        app.reconcile_loaded_session(first, false);
+        if self.persistence == Duty::Client {
+            app.reconcile_loaded_session(first, false);
+        }
         app.refresh_record_index();
         app.live_sessions = Arc::clone(&self.live_sessions);
         app.update_notice = Arc::clone(&self.update_notice);

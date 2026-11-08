@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use caudra_agent::session::changes::{
-    NO_CHANGE_RECORDS, RECORDING_OFF, RecordIndex, SessionChanges, boundary_item, fetch_index,
-    holder_of, resolve_revert_target, select,
+    NO_CHANGE_RECORDS, RECORDING_OFF, ReconcileReport, RecordIndex, SessionChanges, boundary_item,
+    fetch_index, holder_of, resolve_revert_target, select,
 };
 use caudra_storage::id::CaudraId;
 use caudra_workspace::WorkspaceChangeService;
@@ -67,6 +67,16 @@ impl App {
         self.state
             .warnings
             .extend(reconciled.notices.into_iter().map(str::to_owned));
+    }
+
+    /// Takes up what the runtime that writes the session left reconciling it at start.
+    pub(crate) fn adopt_reconciled(&mut self, report: ReconcileReport) {
+        let meta = &mut self.state.session_mut().meta;
+        meta.pending_revert = report.pending_revert;
+        meta.unrecorded = report.unrecorded;
+        self.state
+            .warnings
+            .extend(report.notices.into_iter().map(str::to_owned));
     }
 
     /// Re-reads the session's records for the message menu, off the UI
@@ -363,6 +373,20 @@ pub(crate) mod tests {
 
         pub(crate) fn calls(&self) -> Vec<Call> {
             self.calls.lock().unwrap().clone()
+        }
+
+        /// Leaves what a process that stopped mid-revert leaves: a revert the session does not
+        /// know of, and the record of the second call of `turns` still open. Answers when that
+        /// call ran.
+        pub(crate) fn left_unsettled(&self, turns: &Turns) -> CaudraId {
+            let mut script = self.script();
+            script.pending = vec![pending_revert(RevertState::Completed)];
+            script.open = vec![OpenRecord {
+                ticket: RecordTicket::new(TICKET).unwrap(),
+                client: client(turns.made[1]),
+                opened_at_unix_ms: 0,
+            }];
+            turns.made[1]
         }
 
         fn call(&self, call: Call) {
@@ -1257,6 +1281,32 @@ pub(crate) mod tests {
         app.checkpoint();
 
         assert_eq!(changes.calls().last(), Some(&Call::Acknowledge));
+        assert!(app.state.session.meta.pending_revert.is_none());
+    }
+
+    /// The runtime that writes the session settles the reverted files as its run starts, so the
+    /// tab only lets the revert go.
+    #[test]
+    fn new_work_leaves_settling_to_a_runtime_that_writes_the_session() {
+        let turns = two_turns();
+        let (mut app, changes) = scripted_app(&turns);
+        for _ in 0..2 {
+            app.revert_to(turns.second_prompt, RestoreMode::Files);
+            app.restored_actions();
+        }
+        let mirror: SharedHistory = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
+        let mut history =
+            History::restored(crate::active_session_history(&app.state.session).unwrap())
+                .unwrap()
+                .with_mirror(Arc::clone(&mirror));
+        app.shared_history = Some(mirror);
+        app.checkpoint();
+        app.runtime_records_events = true;
+
+        history.push(Message::user(NEW_WORK.into()));
+        app.checkpoint();
+
+        assert!(!changes.calls().contains(&Call::Acknowledge));
         assert!(app.state.session.meta.pending_revert.is_none());
     }
 

@@ -1450,7 +1450,7 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
-    use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM};
+    use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM, REVERT_ADOPTED};
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
@@ -1483,7 +1483,9 @@ mod tests {
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::projects::workspace_key;
-    use caudra_storage::sessions::{MAX_TITLE_BYTES, RecordCoverage, SessionLease, StoredMode};
+    use caudra_storage::sessions::{
+        MAX_TITLE_BYTES, RecordCoverage, SessionLease, SessionMeta, StoredMode,
+    };
     use caudra_storage::thinking::{self, StoredThinking};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_storage::{StateDir, model, state};
@@ -3119,10 +3121,19 @@ mod tests {
         if persistence == Duty::Client {
             return scripted_runtime(idle_runtime_with_context());
         }
+        runtime_scripted_tab(|_, _| {})
+    }
+
+    /// The tab [`scripted_tab`] opens for a runtime that writes its session, over a store
+    /// `leave` leaves as it was found.
+    fn runtime_scripted_tab(
+        leave: impl FnOnce(&ScriptedChanges, &Turns),
+    ) -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
         let turns = two_turns();
         let mut scripted = None;
         let (runtime, ctx) = stored_runtime_prepared(|app, ctx| {
             let changes = script(app, &turns);
+            leave(&changes, &turns);
             let session = app.state.session_mut();
             session.meta.record_coverage = Some(RecordCoverage {
                 store: workspace_key(Path::new(&session.cwd)).unwrap(),
@@ -3368,6 +3379,27 @@ mod tests {
             "{RUNTIME_RESTORE_UNHELD}: {rewound:?}"
         );
         runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_runtime_that_writes_a_tab_reconciles_its_reverts_and_the_tab_takes_them_up() {
+        let mut interrupted = None;
+        let (runtime, ctx, _, changes) = runtime_scripted_tab(|changes, turns| {
+            interrupted = Some(changes.left_unsettled(turns));
+        });
+        let stored = AppSession::load(runtime.id(), &ctx.storage).unwrap();
+        let flashed = runtime.app.status_bar.flash_text().map(str::to_owned);
+        let shown = runtime.app.state.session.meta.clone();
+        runtime.handles.cancel();
+        let gaps =
+            |meta: &SessionMeta| meta.unrecorded.iter().map(|gap| gap.at).collect::<Vec<_>>();
+
+        assert_eq!(changes.calls(), [Call::AbandonOpen]);
+        assert!(stored.meta.pending_revert.is_some());
+        assert_eq!(gaps(&stored.meta), [interrupted.unwrap()]);
+        assert_eq!(shown.pending_revert, stored.meta.pending_revert);
+        assert_eq!(gaps(&shown), gaps(&stored.meta));
+        assert_eq!(flashed.as_deref(), Some(REVERT_ADOPTED));
     }
 
     /// How many items of the conversation the tab's session runs on, and how many the tab shows.
