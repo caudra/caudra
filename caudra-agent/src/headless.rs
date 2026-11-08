@@ -1445,7 +1445,11 @@ impl SessionStore {
             AgentEvent::Autopilot(AutopilotEvent::Engaged { engagement, goal })
                 if self.autopilot.is_some() =>
             {
+                // The engagement's row references the session's, which a tab that never ran has
+                // not stored: its save goes ahead of the row so the writer stores it first.
+                self.submit()?;
                 self.begin_autopilot_engagement(*engagement, goal.clone());
+                return Ok(());
             }
             AgentEvent::Autopilot(AutopilotEvent::Ended {
                 reason,
