@@ -4462,8 +4462,8 @@ mod tests {
     }
 
     #[test_case(999 => "999" ; "units")]
-    #[test_case(41_250 => "41k" ; "thousands")]
-    #[test_case(1_250_000 => "1.2M" ; "millions")]
+    #[test_case(41_250 => "41K" ; "thousands")]
+    #[test_case(1_250_000 => "1.3M" ; "millions")]
     fn counts_compact(value: u64) -> String {
         format_compact(value)
     }

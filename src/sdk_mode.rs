@@ -3943,7 +3943,7 @@ mod tests {
     const CAUDRA_REQUEST_ID: &str = "caudra-permission-1";
     const SECOND_CAUDRA_REQUEST_ID: &str = "caudra-permission-2";
     const REPAIR_COST: f64 = 0.25;
-    const REPAIR_INPUT: u32 = 17;
+    const REPAIR_INPUT: u64 = 17;
     const REPAIR_PARENT: &str = "repair-parent";
     const REPAIR_FAILURE: &str = "transport failed";
     const RETRY_PARENT: &str = "toolu_task_1";

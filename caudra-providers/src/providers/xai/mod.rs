@@ -66,7 +66,7 @@ mod tests {
     fn xai_doubles_every_rate_from_200k(prompt_tokens: u32, input_rate: f64) {
         let model = Model::from_spec(&format!("{XAI_SLUG}/{GROK_4_6}")).unwrap();
         let usage = TokenUsage {
-            input: prompt_tokens,
+            input: u64::from(prompt_tokens),
             ..Default::default()
         };
         let cost = model.billed_cost(&usage, false).unwrap();

@@ -139,7 +139,7 @@ At each cold point, a moved conversation goes back to the model you chose once t
 Every move rebuilds the prompt cache on the new provider. The transcript records the move with its cause and cost:
 
 ```text
-Switched to OpenAI gpt-6-astra: every Anthropic subscription is spent (5h 97% used). Prompt cache rebuilds (~84k tokens).
+Switched to OpenAI gpt-6-astra: every Anthropic subscription is spent (5h 97% used). Prompt cache rebuilds (~84K tokens).
 ```
 
 In the TUI, a move changes the model of every session, as choosing a model does, and choosing a model yourself ends the move. `--print` reports a move on stderr, and SDK mode as a `system` event with the subtype `model_rerouted`.
@@ -171,7 +171,7 @@ With two or more accounts, the status bar shows the account the conversation use
 Every switch adds a row to the transcript with its cause and its cost:
 
 ```text
-Switched Anthropic account personal → work: personal weekly 96% used. Prompt cache rebuilds (~84k tokens).
+Switched Anthropic account personal → work: personal weekly 96% used. Prompt cache rebuilds (~84K tokens).
 ```
 
 When the pinned account is spent, or every account is spent on Auto, a card asks what to do:

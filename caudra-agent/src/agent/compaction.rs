@@ -533,7 +533,7 @@ fn finish_compact(
         cost: model.billed_cost(&response.usage, false),
         billing: response.billing(model),
         account: response.account_name(),
-        context_size: Some(response.usage.output),
+        context_size: Some(u32::try_from(response.usage.output).unwrap_or(u32::MAX)),
         context_window: model.context_window,
     };
 
@@ -727,7 +727,7 @@ pub(super) fn is_overflow(
     let usable = model
         .context_window
         .saturating_sub(compaction_reserve(model, buffer));
-    usage.context_tokens() >= usable
+    usage.context_tokens() >= u64::from(usable)
 }
 
 /// Whether `usage` is within a [`NEAR_OVERFLOW_DIVISOR`]th of the window of
@@ -741,7 +741,7 @@ pub(super) fn nears_overflow(
         .context_window
         .saturating_sub(compaction_reserve(model, buffer));
     let near = usable.saturating_sub(model.context_window / NEAR_OVERFLOW_DIVISOR);
-    usage.context_tokens() >= near
+    usage.context_tokens() >= u64::from(near)
 }
 
 fn strip_images(messages: &mut [Message]) {
@@ -1885,10 +1885,10 @@ mod tests {
     #[test_case(51_199,  0,       0,       0,      64_000,  false ; "small_window_below_scaled_threshold")]
     #[test_case(51_200,  0,       0,       0,      64_000,  true  ; "small_window_at_scaled_threshold")]
     fn overflow_detection(
-        input: u32,
-        cache_read: u32,
-        cache_creation: u32,
-        output: u32,
+        input: u64,
+        cache_read: u64,
+        cache_creation: u64,
+        output: u64,
         ctx_window: u32,
         expected: bool,
     ) {
@@ -1910,7 +1910,7 @@ mod tests {
     #[test_case(297_600, false ; "below_total_window_reserve")]
     #[test_case(334_799, false ; "below_scaled_threshold")]
     #[test_case(334_800, true  ; "at_scaled_threshold")]
-    fn overflow_reserves_less_when_window_excludes_output(input: u32, expected: bool) {
+    fn overflow_reserves_less_when_window_excludes_output(input: u64, expected: bool) {
         let model = input_budget_model(372_000);
         let usage = TokenUsage {
             input,
@@ -1922,7 +1922,7 @@ mod tests {
     #[test_case(CompactionBuffer::Tokens(10_000), 53_999, false ; "explicit_tokens_below")]
     #[test_case(CompactionBuffer::Tokens(10_000), 54_000, true  ; "explicit_tokens_honored")]
     #[test_case(CompactionBuffer::Percent(50),    32_000, true  ; "explicit_percent_at_threshold")]
-    fn overflow_with_explicit_buffer(buffer: CompactionBuffer, input: u32, expected: bool) {
+    fn overflow_with_explicit_buffer(buffer: CompactionBuffer, input: u64, expected: bool) {
         let model = small_context_model(64_000);
         let usage = TokenUsage {
             input,
@@ -1963,7 +1963,7 @@ mod tests {
     #[test_case(CompactionBuffer::Percent(50), 186_000, true  ; "explicit_percent_overrides_default")]
     fn explicit_buffer_overrides_input_budget_default(
         buffer: CompactionBuffer,
-        input: u32,
+        input: u64,
         expected: bool,
     ) {
         let model = input_budget_model(372_000);

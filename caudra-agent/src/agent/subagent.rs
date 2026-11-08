@@ -674,8 +674,8 @@ impl TurnSettings {
 pub struct PromptResult {
     pub text: String,
     pub duration: std::time::Duration,
-    pub input_tokens: u32,
-    pub output_tokens: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 /// A run that did not finish. `partial` carries whatever the subagent had
@@ -2749,7 +2749,7 @@ mod tests {
     const SWITCHED_LEVEL: &str = "low";
     const STALE_STAMP: &str = "the parent must read the model the task runs on now";
 
-    const fn tokens(input: u32, output: u32) -> TokenUsage {
+    const fn tokens(input: u64, output: u64) -> TokenUsage {
         TokenUsage {
             input,
             output,

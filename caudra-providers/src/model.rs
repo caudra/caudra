@@ -5,7 +5,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::ops::AddAssign;
+use std::ops::{AddAssign, Range};
 use std::sync::Arc;
 
 use caudra_config::ModelPolicy;
@@ -32,9 +32,23 @@ const DOCUMENT_PAGE_LIMIT: usize = 100;
 /// Attached PDFs may fill at most this fraction of the context window.
 const DOCUMENT_WINDOW_DIVISOR: usize = 4;
 const PER_MILLION: f64 = 1_000_000.0;
-const TOKEN_THOUSAND: u64 = 1_000;
-const TOKEN_MILLION: u64 = 1_000_000;
-const TOKEN_TENTHS: u128 = 10;
+/// Thousands, millions and billions, the units a compact count steps through.
+const COUNT_UNITS: [u128; 3] = [1_000, 1_000_000, 1_000_000_000];
+const COUNT_UNIT_STEP: u128 = 1_000;
+const DECIMAL_BASE: u128 = 10;
+const PERCENT: u128 = 100;
+/// A remainder in this band of percents of a unit reads as a half: `999.5K`.
+const HALF_BAND_PERCENT: Range<u128> = 45..55;
+/// A remainder under this percent of a unit leaves hundreds whole: `600K`.
+const SLIVER_PERCENT: u128 = 5;
+/// Past this percent of the next unit a count shows two decimals.
+const CROWDED_PERCENT: u128 = 90;
+/// Past this percent of the next unit, or under [`FEW_UNITS`], it shows one.
+const PAST_HALF_PERCENT: u128 = 50;
+const FEW_UNITS: u128 = 10;
+const MANY_UNITS: u128 = 100;
+const TOKEN_SUFFIXES: CountSuffixes = ["k", "m", "b"];
+pub const COUNT_SUFFIXES: CountSuffixes = ["K", "M", "B"];
 const GPT_PREFIX: &str = "gpt-";
 const GPT_4_PREFIX: &str = "gpt-4";
 const OPEN_WEIGHTS_PREFIX: &str = "gpt-oss";
@@ -79,6 +93,8 @@ pub enum ModelError {
 
 /// Input, output, cache write and cache read, per million tokens.
 type Rates = (f64, f64, f64, f64);
+/// The suffixes for [`COUNT_UNITS`], smallest first.
+pub type CountSuffixes = [&'static str; 3];
 
 /// Rates that replace the base ones once a prompt crosses `above` tokens.
 /// OpenAI, Anthropic and Grok all bill long prompts this way, and a single
@@ -205,11 +221,11 @@ impl ModelPricing {
     /// crosses, else the base rates. Tiers are ascending, so the last match
     /// wins. In fast mode a crossed tier's own fast rates win, and a tier that
     /// states none leaves fast mode on its flat rates.
-    fn rates_at(&self, prompt_tokens: u32, fast: bool) -> Rates {
+    fn rates_at(&self, prompt_tokens: u64, fast: bool) -> Rates {
         let crossed = self
             .tiers
             .iter()
-            .take_while(|tier| prompt_tokens > tier.above)
+            .take_while(|tier| prompt_tokens > u64::from(tier.above))
             .last();
         let Some(tier) = crossed else {
             return self.base_rates(fast);
@@ -1162,13 +1178,13 @@ impl Model {
 pub struct TokenUsage {
     /// Non-cached input tokens. Total input = `input + cache_read + cache_creation`.
     #[serde(rename = "input_tokens")]
-    pub input: u32,
+    pub input: u64,
     #[serde(rename = "output_tokens")]
-    pub output: u32,
+    pub output: u64,
     #[serde(rename = "cache_creation_input_tokens")]
-    pub cache_creation: u32,
+    pub cache_creation: u64,
     #[serde(rename = "cache_read_input_tokens")]
-    pub cache_read: u32,
+    pub cache_read: u64,
 }
 
 impl From<StoredTokenUsage> for TokenUsage {
@@ -1207,19 +1223,19 @@ impl TokenUsage {
         }
     }
 
-    pub fn total_input(&self) -> u32 {
+    pub fn total_input(&self) -> u64 {
         self.input
             .saturating_add(self.cache_read)
             .saturating_add(self.cache_creation)
     }
 
-    pub fn context_tokens(&self) -> u32 {
+    pub fn context_tokens(&self) -> u64 {
         self.total_input().saturating_add(self.output)
     }
 
     /// See [`caudra_storage::sessions::cache_hit_rate`].
     pub fn cache_hit_rate(&self) -> Option<f64> {
-        cache_hit_rate(u64::from(self.cache_read), u64::from(self.total_input()))
+        cache_hit_rate(self.cache_read, self.total_input())
     }
 
     pub fn format(&self, cost: Option<f64>) -> String {
@@ -1252,41 +1268,63 @@ impl TokenUsage {
     }
 
     fn cost_at(&self, (input, output, cache_write, cache_read): Rates) -> f64 {
-        f64::from(self.input) * input / PER_MILLION
-            + f64::from(self.output) * output / PER_MILLION
-            + f64::from(self.cache_creation) * cache_write / PER_MILLION
-            + f64::from(self.cache_read) * cache_read / PER_MILLION
+        self.input as f64 * input / PER_MILLION
+            + self.output as f64 * output / PER_MILLION
+            + self.cache_creation as f64 * cache_write / PER_MILLION
+            + self.cache_read as f64 * cache_read / PER_MILLION
     }
 }
 
-pub fn format_tokens(tokens: u32) -> String {
-    format_tokens_wide(u64::from(tokens))
+pub fn format_tokens(tokens: u64) -> String {
+    compact_count(tokens, &TOKEN_SUFFIXES)
 }
 
-pub(crate) fn format_tokens_wide(tokens: u64) -> String {
-    if tokens < TOKEN_THOUSAND {
-        return tokens.to_string();
+/// A count at the width a table cell or a chip can spare: `999`, `1.2k`,
+/// `584k`, `999.5k`, `4.3b`. Decimals grow as the count nears the next unit,
+/// and a fraction near a half reads as `.5`.
+pub fn compact_count(value: u64, suffixes: &CountSuffixes) -> String {
+    let value = u128::from(value);
+    match COUNT_UNITS.iter().rposition(|&unit| value >= unit) {
+        Some(scale) => scaled_count(value, scale, suffixes),
+        None => value.to_string(),
     }
-    let thousand_tenths = rounded_tenths(tokens, TOKEN_THOUSAND);
-    if tokens < TOKEN_MILLION && thousand_tenths < u128::from(TOKEN_THOUSAND) * TOKEN_TENTHS {
-        return compact_tenths(thousand_tenths, "k");
+}
+
+fn scaled_count(value: u128, scale: usize, suffixes: &CountSuffixes) -> String {
+    let unit = COUNT_UNITS[scale];
+    let suffix = suffixes[scale];
+    let whole = value / unit;
+    let remainder = value % unit;
+    let percent = remainder * PERCENT / unit;
+    if remainder == 0 || (percent < SLIVER_PERCENT && whole >= MANY_UNITS) {
+        return format!("{whole}{suffix}");
     }
-    compact_tenths(rounded_tenths(tokens, TOKEN_MILLION), "m")
-}
-
-fn rounded_tenths(value: u64, unit: u64) -> u128 {
-    (u128::from(value) * TOKEN_TENTHS + u128::from(unit) / 2) / u128::from(unit)
-}
-
-fn compact_tenths(tenths: u128, suffix: &str) -> String {
-    if tenths.is_multiple_of(TOKEN_TENTHS) {
-        format!("{}{suffix}", tenths / TOKEN_TENTHS)
+    if HALF_BAND_PERCENT.contains(&percent) {
+        return format!("{whole}.5{suffix}");
+    }
+    let next = unit * COUNT_UNIT_STEP;
+    let decimals = if value * PERCENT > next * CROWDED_PERCENT {
+        2
+    } else if value * PERCENT > next * PAST_HALF_PERCENT || whole < FEW_UNITS {
+        1
     } else {
-        format!(
-            "{}.{:01}{suffix}",
-            tenths / TOKEN_TENTHS,
-            tenths % TOKEN_TENTHS
-        )
+        0
+    };
+    let precision = DECIMAL_BASE.pow(decimals);
+    let rounded = (value * precision + unit / 2) / unit;
+    if let Some(larger) = suffixes.get(scale + 1)
+        && rounded >= COUNT_UNIT_STEP * precision
+    {
+        return format!("1{larger}");
+    }
+    match decimals {
+        0 => format!("{rounded}{suffix}"),
+        _ => format!(
+            "{}.{:0width$}{suffix}",
+            rounded / precision,
+            rounded % precision,
+            width = decimals as usize
+        ),
     }
 }
 
@@ -1413,7 +1451,7 @@ mod tests {
     const SCHEDULED_PROVIDERS: [&str; 1] = ["deepseek"];
     const DEEPSEEK_SPEC: &str = "deepseek/deepseek-v4-pro";
     const UNPRICED_DEEPSEEK_SPEC: &str = "deepseek/my-custom-model";
-    const MILLION: u32 = 1_000_000;
+    const MILLION: u64 = 1_000_000;
     const INPUT_ONLY: TokenUsage = TokenUsage {
         input: MILLION,
         output: 0,
@@ -1438,27 +1476,65 @@ mod tests {
         tiers: ModelPricing::UNTIERED,
     };
 
-    #[test_case(999, "999"         ; "under_thousand")]
-    #[test_case(1_000, "1k"        ; "thousand")]
-    #[test_case(1_049, "1k"        ; "rounds_down")]
-    #[test_case(1_050, "1.1k"      ; "rounds_up")]
-    #[test_case(12_300, "12.3k"    ; "keeps_a_useful_tenth")]
-    #[test_case(372_000, "372k"    ; "drops_an_empty_tenth")]
-    #[test_case(999_949, "999.9k"  ; "below_unit_promotion")]
-    #[test_case(999_950, "1m"      ; "promotes_after_rounding")]
-    #[test_case(999_999, "1m"      ; "just_under_million")]
-    #[test_case(1_000_000, "1m"    ; "million")]
-    #[test_case(1_050_000, "1.1m"  ; "million_keeps_a_tenth")]
-    #[test_case(u32::MAX, "4295m"  ; "largest_session_count")]
-    fn format_tokens_display(tokens: u32, expected: &str) {
+    #[test_case(0, "0" ; "zero")]
+    #[test_case(1, "1" ; "one")]
+    #[test_case(42, "42" ; "two_digits")]
+    #[test_case(999, "999" ; "under_thousand")]
+    #[test_case(1_000, "1K" ; "thousand")]
+    #[test_case(584_000, "584K" ; "whole_thousands")]
+    #[test_case(1_500, "1.5K" ; "half_thousand")]
+    #[test_case(10_000, "10K" ; "ten_thousand")]
+    #[test_case(10_500, "10.5K" ; "half_past_ten_thousand")]
+    #[test_case(999_499, "999.5K" ; "near_half_reads_as_half")]
+    #[test_case(1_000_000, "1M" ; "million")]
+    #[test_case(1_500_000, "1.5M" ; "half_million")]
+    #[test_case(10_000_000, "10M" ; "ten_million")]
+    #[test_case(999_500_000, "999.5M" ; "half_below_billion")]
+    #[test_case(1_000_000_000, "1B" ; "billion")]
+    #[test_case(1_500_000_000, "1.5B" ; "half_billion")]
+    #[test_case(10_000_000_000, "10B" ; "ten_billion")]
+    #[test_case(5_000, "5K" ; "five_thousand")]
+    #[test_case(5_000_000, "5M" ; "five_million")]
+    #[test_case(30_450, "30.5K" ; "lower_edge_of_half")]
+    #[test_case(600_000, "600K" ; "past_half_the_next_unit")]
+    #[test_case(600_000_000, "600M" ; "past_half_a_billion")]
+    #[test_case(950_000, "950K" ; "near_the_next_unit")]
+    #[test_case(990_000, "990K" ; "nearer_the_next_unit")]
+    #[test_case(990_000_000, "990M" ; "near_a_billion")]
+    #[test_case(1_234, "1.2K" ; "one_decimal_below_ten_units")]
+    fn compact_counts_match_the_web_formatter(value: u64, expected: &str) {
+        assert_eq!(compact_count(value, &COUNT_SUFFIXES), expected);
+    }
+
+    #[test_case(12_345, "12k" ; "no_decimal_between_ten_and_half_the_next_unit")]
+    #[test_case(523_456, "523.5k" ; "near_half_reads_as_half")]
+    #[test_case(600_040, "600k" ; "a_sliver_past_hundreds_reads_whole")]
+    #[test_case(999_950, "999.95k" ; "two_decimals_near_the_next_unit")]
+    #[test_case(999_999, "1m" ; "rounding_into_the_next_unit_promotes")]
+    #[test_case(999_999_999, "1b" ; "rounding_into_billions_promotes")]
+    #[test_case(1_000_050, "1.0m" ; "keeps_the_rounded_decimal")]
+    #[test_case(u64::from(u32::MAX), "4.3b" ; "past_the_old_session_cap")]
+    #[test_case(u64::MAX, "18446744073.71b" ; "largest_count")]
+    fn format_tokens_display(tokens: u64, expected: &str) {
         assert_eq!(format_tokens(tokens), expected);
     }
 
-    #[test_case(TokenUsage { input: 12_000, output: 456, cache_creation: 200, cache_read: 100 }, None, "12.3k↑ 456↓" ; "without_cost")]
+    #[test_case(TokenUsage { input: 12_000, output: 456, cache_creation: 200, cache_read: 100 }, None, "12k↑ 456↓" ; "without_cost")]
     #[test_case(TokenUsage { input: 1_000_000, output: 100_000, cache_creation: 200_000, cache_read: 500_000 }, Some(5.4), "1.7m↑ 100k↓ $5.400" ; "with_cost")]
-    #[test_case(TokenUsage { input: u32::MAX, output: 1, cache_creation: 1, cache_read: 1 }, None, "4295m↑ 1↓" ; "input_saturates")]
+    #[test_case(TokenUsage { input: u64::from(u32::MAX), output: 1, cache_creation: 1, cache_read: 1 }, None, "4.3b↑ 1↓" ; "input_counts_past_u32")]
     fn usage_formatting(usage: TokenUsage, cost: Option<f64>, expected: &str) {
         assert_eq!(usage.format(cost), expected);
+    }
+
+    #[test]
+    fn session_totals_keep_counting_past_u32() {
+        let turn = TokenUsage {
+            input: u64::from(u32::MAX),
+            ..Default::default()
+        };
+        let mut total = turn;
+        total += turn;
+        assert_eq!(total.input, 2 * u64::from(u32::MAX));
     }
 
     #[test]
@@ -1469,7 +1545,7 @@ mod tests {
             cache_creation: 200,
             cache_read: 100,
         };
-        assert_eq!(usage.format_sum_cost(Some(1.5)), "12.3k↑ 456↓ Σ$1.500");
+        assert_eq!(usage.format_sum_cost(Some(1.5)), "12k↑ 456↓ Σ$1.500");
         assert_eq!(usage.format_sum_cost(None), usage.format(None));
     }
 
@@ -1796,13 +1872,13 @@ mod tests {
         fast: bool,
         expected: Rates,
     ) {
-        assert_eq!(pricing.rates_at(prompt_tokens, fast), expected);
+        assert_eq!(pricing.rates_at(u64::from(prompt_tokens), fast), expected);
     }
 
     /// The threshold is on everything the model read, so a prompt served
     /// mostly from cache crosses it as surely as a fresh one.
-    #[test_case(TokenUsage { input: 1, output: 0, cache_creation: 0, cache_read: LONG_PROMPT } ; "cache_reads")]
-    #[test_case(TokenUsage { input: 1, output: 0, cache_creation: LONG_PROMPT, cache_read: 0 } ; "cache_writes")]
+    #[test_case(TokenUsage { input: 1, output: 0, cache_creation: 0, cache_read: u64::from(LONG_PROMPT) } ; "cache_reads")]
+    #[test_case(TokenUsage { input: 1, output: 0, cache_creation: u64::from(LONG_PROMPT), cache_read: 0 } ; "cache_writes")]
     fn cached_prompt_tokens_count_toward_the_threshold(usage: TokenUsage) {
         assert_eq!(usage.cost(&FAST_RISES, false), usage.cost_at(LONG_RATES));
     }
@@ -1810,8 +1886,8 @@ mod tests {
     #[test]
     fn output_never_counts_toward_the_threshold() {
         let usage = TokenUsage {
-            input: LONG_PROMPT,
-            output: LONG_PROMPT,
+            input: u64::from(LONG_PROMPT),
+            output: u64::from(LONG_PROMPT),
             ..Default::default()
         };
         assert_eq!(usage.cost(&FAST_RISES, false), usage.cost_at(BASE_RATES));
@@ -1839,7 +1915,7 @@ mod tests {
             input: 1,
             output: 1_000,
             cache_creation: 0,
-            cache_read: prompt_tokens - 1,
+            cache_read: u64::from(prompt_tokens) - 1,
         };
         assert_eq!(usage.cost(&model.pricing, false), usage.cost_at(expected));
     }
@@ -2502,7 +2578,7 @@ mod tests {
     const RETIRED_ON: &str = "2026-11-16T00:00:00Z";
     /// Copilot's Opus 5 rates for [`ONE_MILLION_TOKENS`] input and output.
     const RETIRED_LIST_PRICE: f64 = 5.00 + 25.00;
-    const ONE_MILLION_TOKENS: u32 = 1_000_000;
+    const ONE_MILLION_TOKENS: u64 = 1_000_000;
     const RETIRED_STILL_RESOLVES: &str =
         "a retired model leaves lists only: an explicit id keeps its entry and its price";
 
@@ -2556,7 +2632,7 @@ mod tests {
             .expect("deepseek bills by the clock");
 
         let list = model.list_cost(&INPUT_ONLY, false).unwrap();
-        let table_price = f64::from(INPUT_ONLY.input) * model.pricing.input / PER_MILLION;
+        let table_price = INPUT_ONLY.input as f64 * model.pricing.input / PER_MILLION;
         assert!(
             (list - table_price).abs() < EPSILON,
             "list_cost {list} must be the table price {table_price}, surcharge free"

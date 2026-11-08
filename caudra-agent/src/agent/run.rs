@@ -2837,7 +2837,7 @@ impl<'h> Agent<'h> {
 
         if interrupted.is_none() {
             let measured = MeasuredContext {
-                reported: response.usage.total_input(),
+                reported: u32::try_from(response.usage.total_input()).unwrap_or(u32::MAX),
                 history_len: sent_at_history_len,
                 sent: Some(sent),
             };
@@ -3446,7 +3446,7 @@ impl<'h> Agent<'h> {
                     &goal,
                     evaluation,
                     started_at_ms,
-                    failure,
+                    *failure,
                     false,
                     announce,
                 )?;
@@ -3474,7 +3474,7 @@ impl<'h> Agent<'h> {
                     &goal,
                     evaluation,
                     started_at_ms,
-                    failure,
+                    *failure,
                     applied,
                     true,
                 )?;
@@ -3873,7 +3873,7 @@ impl<'h> Agent<'h> {
             && self.context_size().is_some_and(|input| {
                 compaction::nears_overflow(
                     &TokenUsage {
-                        input,
+                        input: u64::from(input),
                         ..Default::default()
                     },
                     &self.model,
@@ -4718,7 +4718,7 @@ impl<'h> Agent<'h> {
         let compacted = self.auto_compact
             && compaction::is_overflow(
                 &TokenUsage {
-                    input,
+                    input: u64::from(input),
                     ..Default::default()
                 },
                 &self.model,
@@ -4758,7 +4758,7 @@ impl<'h> Agent<'h> {
         };
         if !compaction::is_overflow(
             &TokenUsage {
-                input: context_size,
+                input: u64::from(context_size),
                 ..Default::default()
             },
             &self.model,
@@ -6005,7 +6005,7 @@ mod tests {
             };
             assert_eq!(provider, DecisionProtocol::TypeSafe.as_str());
             assert_eq!(model, DecisionProtocol::TypeSafe.default_model());
-            assert_eq!(u64::from(usage.input), FEATURE_INPUT_TOKENS);
+            assert_eq!(usage.input, FEATURE_INPUT_TOKENS);
             assert!((cost - expected).abs() < COST_TOLERANCE);
             let goal_cost = agent.goal.snapshot().unwrap().cost.unwrap();
             assert!((goal_cost - expected).abs() < COST_TOLERANCE);
@@ -7133,7 +7133,7 @@ mod tests {
     const TRUNCATION_ATTEMPTS: u32 = 3;
     const RECOVERY_BUDGET: u32 = 32;
     const TOOL_ROUNDS: u32 = 5;
-    const OUTPUT_TOKENS: u32 = 7;
+    const OUTPUT_TOKENS: u64 = 7;
     const TEST_TOOL: &str = "test_tool";
     const MCP_FETCH_ISSUE: &str = "stub.fetch_issue";
     const MCP_FETCH_ISSUE_DESCRIPTION: &str = "Fetch a GitHub issue";
@@ -7163,7 +7163,7 @@ mod tests {
         cache_creation: 0,
         cache_read: 0,
     };
-    const LARGE_CONTEXT: u32 = 170_000;
+    const LARGE_CONTEXT: u64 = 170_000;
     const AUTH_ERROR_MESSAGE: &str = "expired";
     const EXPECTED_AUTH_ERROR: &str = "expected terminal authentication error";
     /// Distinctive so `adjust_model` is provably what set it, but wide enough
@@ -7305,7 +7305,7 @@ mod tests {
                 }];
             }
             let mut main = text_response(StopReason::EndTurn);
-            main.usage.input = u32::MAX;
+            main.usage.input = u64::from(u32::MAX);
             let provider = MockProvider::new(vec![summary, main]);
             let captured = Arc::clone(&provider.captured_messages);
             let (mut agent, events) = make_agent(provider, &mut history);
@@ -7322,7 +7322,7 @@ mod tests {
             });
             assert!(!compaction::is_overflow(
                 &TokenUsage {
-                    input: before,
+                    input: u64::from(before),
                     ..Default::default()
                 },
                 &agent.model,
@@ -7380,7 +7380,7 @@ mod tests {
                 text: GO.repeat(PREFLIGHT_SUMMARY_REPEATS),
             }];
             let mut main = text_response(StopReason::EndTurn);
-            main.usage.input = u32::MAX;
+            main.usage.input = u64::from(u32::MAX);
             let provider = MockProvider::new(vec![summary, main]);
             let captured = Arc::clone(&provider.captured_messages);
             let (mut agent, events) = make_agent(provider, &mut history);
@@ -7475,7 +7475,7 @@ mod tests {
             let sent_len = agent.history.len();
             assert!(compaction::is_overflow(
                 &TokenUsage {
-                    input: before,
+                    input: u64::from(before),
                     ..Default::default()
                 },
                 &agent.model,
@@ -8461,7 +8461,7 @@ mod tests {
         response
     }
 
-    fn goal_response_with_output_usage(reason: &str, output: u32) -> StreamResponse {
+    fn goal_response_with_output_usage(reason: &str, output: u64) -> StreamResponse {
         let mut response = goal_response(true, false, reason);
         response.usage.output = output;
         response
@@ -8489,7 +8489,7 @@ mod tests {
             let chat = Arc::clone(&agent.chat_model);
             let home = agent.home_model.clone();
             agent.measured = Some(MeasuredContext {
-                reported: MAIN_REQUEST_USAGE.total_input(),
+                reported: u32::try_from(MAIN_REQUEST_USAGE.total_input()).unwrap(),
                 history_len: agent.history.len(),
                 sent: None,
             });
@@ -8502,7 +8502,7 @@ mod tests {
                 assert!(Arc::ptr_eq(&home, agent.home_model.as_ref().unwrap()));
             }
             assert_eq!(
-                agent.measured.as_ref().unwrap().reported,
+                u64::from(agent.measured.as_ref().unwrap().reported),
                 MAIN_REQUEST_USAGE.total_input()
             );
         });
@@ -8850,7 +8850,7 @@ mod tests {
             assert_eq!(agent.usage(), expected_usage);
             assert_eq!(agent.goal.snapshot().unwrap().usage, expected_usage);
             assert_eq!(
-                agent.measured.unwrap().reported,
+                u64::from(agent.measured.unwrap().reported),
                 MAIN_REQUEST_USAGE.total_input()
             );
             assert_eq!(agent.num_turns, 1);
@@ -8901,7 +8901,7 @@ mod tests {
             let (mut agent, event_rx) =
                 make_agent(MockProvider::new(vec![repair_reply(reply)]), &mut history);
             agent.measured = Some(MeasuredContext {
-                reported: MAIN_REQUEST_USAGE.total_input(),
+                reported: u32::try_from(MAIN_REQUEST_USAGE.total_input()).unwrap(),
                 history_len: agent.history.len(),
                 sent: None,
             });
@@ -9487,7 +9487,7 @@ mod tests {
     #[test_case(false; "unmet_verdict_cannot_continue_ahead_of_next")]
     #[test_case(true; "met_verdict_cannot_finish_a_superseded_goal_check")]
     fn queued_input_supersedes_an_in_flight_goal_check(met: bool) {
-        const EVALUATOR_OUTPUT_TOKENS: u32 = 7;
+        const EVALUATOR_OUTPUT_TOKENS: u64 = 7;
         smol::block_on(async {
             let (started_tx, started_rx) = flume::bounded(1);
             let (response_tx, response_rx) = flume::bounded(1);
@@ -11698,7 +11698,10 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::SeqCst), TOOL_ROUNDS as usize);
             assert_eq!(agent.num_turns, TOOL_ROUNDS + attempts + 1);
-            assert_eq!(agent.usage().output, agent.num_turns * OUTPUT_TOKENS);
+            assert_eq!(
+                agent.usage().output,
+                u64::from(agent.num_turns) * OUTPUT_TOKENS
+            );
             assert_eq!(
                 agent.response_text(),
                 (!empty)
@@ -13946,7 +13949,10 @@ mod tests {
                 );
             }
             assert_eq!(agent.num_turns, attempts + 1);
-            assert_eq!(agent.usage().output, (attempts + 1) * OUTPUT_TOKENS);
+            assert_eq!(
+                agent.usage().output,
+                u64::from(attempts + 1) * OUTPUT_TOKENS
+            );
             assert_eq!(
                 agent.response_text(),
                 Some(VISIBLE_RESPONSE.repeat((attempts + 1) as usize).as_str())

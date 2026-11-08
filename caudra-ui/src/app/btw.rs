@@ -106,8 +106,8 @@ pub(super) fn fork_header(fork: &ForkPoint, state: ForkState) -> Vec<String> {
     if let Some((used, window)) = fork.context {
         where_from.push_str(&format!(
             "{HEADER_SEPARATOR}{}/{} ({}%)",
-            format_tokens(used),
-            format_tokens(window),
+            format_tokens(u64::from(used)),
+            format_tokens(u64::from(window)),
             context_share(used, window)
         ));
     }
@@ -1675,8 +1675,8 @@ mod tests {
         for part in [
             format!(
                 "{}/{}",
-                format_tokens(CONTEXT_USED),
-                format_tokens(CONTEXT_WINDOW)
+                format_tokens(u64::from(CONTEXT_USED)),
+                format_tokens(u64::from(CONTEXT_WINDOW))
             ),
             format!("({}%)", context_share(CONTEXT_USED, CONTEXT_WINDOW)),
             test_model().id,

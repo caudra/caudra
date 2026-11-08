@@ -87,9 +87,9 @@ impl RunBudget {
     fn fresh_tokens(&self, usage: TokenUsage) -> u64 {
         let input = match self.requests {
             0 => 0,
-            _ => u64::from(usage.input) + u64::from(usage.cache_creation),
+            _ => usage.input + usage.cache_creation,
         };
-        input + u64::from(usage.output)
+        input + usage.output
     }
 
     pub fn overrun(&self) -> Option<Overrun> {
@@ -179,12 +179,12 @@ mod tests {
 
     const MAX_CALLS: usize = 2;
     const MAX_TOKENS: u64 = 100;
-    const UNDER_TOKENS: u32 = 40;
-    const OVER_TOKENS: u32 = 70;
-    const PAST_CAP: u32 = 150;
+    const UNDER_TOKENS: u64 = 40;
+    const OVER_TOKENS: u64 = 70;
+    const PAST_CAP: u64 = 150;
     const CODE_CALL: &str = "code-1";
 
-    fn usage(input: u32, output: u32) -> TokenUsage {
+    fn usage(input: u64, output: u64) -> TokenUsage {
         TokenUsage {
             input,
             output,
@@ -192,14 +192,14 @@ mod tests {
         }
     }
 
-    fn written(cache_creation: u32) -> TokenUsage {
+    fn written(cache_creation: u64) -> TokenUsage {
         TokenUsage {
             cache_creation,
             ..TokenUsage::default()
         }
     }
 
-    fn read(cache_read: u32) -> TokenUsage {
+    fn read(cache_read: u64) -> TokenUsage {
         TokenUsage {
             cache_read,
             ..TokenUsage::default()

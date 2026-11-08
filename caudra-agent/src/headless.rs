@@ -877,9 +877,7 @@ impl SessionStore {
                 if let AgentEvent::TurnComplete(turn) = event
                     && envelope.subagent.is_none()
                 {
-                    self.session.meta.context_size = turn
-                        .context_size
-                        .unwrap_or_else(|| turn.usage.context_tokens());
+                    self.session.meta.context_size = turn.context_used();
                 }
                 true
             }
@@ -13860,7 +13858,7 @@ return { report: first.output };
     /// the turn's spend in the ledger once and its answer saved.
     #[test]
     fn a_turn_whose_client_stream_drops_is_ledgered_once_and_saved() {
-        const INPUT_TOKENS: u32 = 120;
+        const INPUT_TOKENS: u64 = 120;
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let (responses, scripted) = flume::unbounded();
@@ -13898,7 +13896,7 @@ return { report: first.output };
                 .into_iter()
                 .find(|slice| slice.label == LedgerPurpose::Chat.storage_name())
                 .unwrap();
-            assert_eq!((chat.turns, chat.input), (1, u64::from(INPUT_TOKENS)));
+            assert_eq!((chat.turns, chat.input), (1, INPUT_TOKENS));
             let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
             assert!(stored.messages().iter().any(|item| matches!(
                 &item.kind,
@@ -16886,7 +16884,7 @@ return { report: first.output };
         const COUNTED: &str = "a side question's spend must count toward the goal and autopilot";
         /// USD per million tokens.
         const PRICE: f64 = 3.0;
-        const ASIDE_TOKENS: u32 = 2_000;
+        const ASIDE_TOKENS: u64 = 2_000;
         smol::block_on(async {
             let mut session = WorkflowSession::new(false);
             session.model.pricing = ModelPricing {
@@ -18432,7 +18430,7 @@ return { report: first.output };
         const PAID: &str = "a compaction while autopilot is engaged must count toward its cost";
         /// USD per million tokens.
         const PRICE: f64 = 3.0;
-        const SUMMARY_TOKENS: u32 = 1_000;
+        const SUMMARY_TOKENS: u64 = 1_000;
         smol::block_on(async {
             let mut session = WorkflowSession::new(false);
             session.model.pricing = ModelPricing {

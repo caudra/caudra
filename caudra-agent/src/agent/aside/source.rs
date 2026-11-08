@@ -161,7 +161,7 @@ mod tests {
 
     const BTW_MODEL: &str = "btw-model";
     const BTW_PROVIDER: &str = "btw-provider";
-    const BTW_INPUT: u32 = 120;
+    const BTW_INPUT: u64 = 120;
     const BTW_COST: f64 = 0.25;
     const PROJECT: &str = "/work/project";
     const SPEND_UNHEARD: &str = "the session must hear the spend once";
@@ -263,7 +263,7 @@ mod tests {
             assert!(billed.is_empty());
             let ledgered = ledgered.unwrap();
             assert_eq!(ledgered.turns, 1);
-            assert_eq!(ledgered.input, u64::from(BTW_INPUT));
+            assert_eq!(ledgered.input, BTW_INPUT);
             assert_eq!(ledger.cost, BTW_COST);
         } else {
             assert!(ledgered.is_none());

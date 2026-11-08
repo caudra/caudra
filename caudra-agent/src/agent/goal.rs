@@ -949,7 +949,7 @@ pub(crate) struct Evaluator<'a> {
 }
 
 impl Evaluator<'_> {
-    pub async fn run(&self) -> Result<EvaluationResult, EvaluationError> {
+    pub async fn run(&self) -> Result<EvaluationResult, Box<EvaluationError>> {
         let model = self.model;
 
         let mut percent = INITIAL_TRANSCRIPT_PERCENT;
@@ -986,13 +986,13 @@ impl Evaluator<'_> {
                     continue;
                 }
                 Err(error) => {
-                    return Err(EvaluationError {
+                    return Err(Box::new(EvaluationError {
                         error,
                         usage,
                         cost,
                         billing: model.billing,
                         model: model.spec(),
-                    });
+                    }));
                 }
             };
             usage += response.usage;
@@ -1023,7 +1023,7 @@ impl Evaluator<'_> {
             };
             validation_attempt += 1;
             if validation_attempt >= MAX_VALIDATION_ATTEMPTS {
-                return Err(EvaluationError {
+                return Err(Box::new(EvaluationError {
                     error: AgentError::Tool {
                         tool: "goal_evaluator".into(),
                         message: format!(
@@ -1034,7 +1034,7 @@ impl Evaluator<'_> {
                     cost,
                     billing: model.billing,
                     model: model.spec(),
-                });
+                }));
             }
             previous_error = Some(error);
             previous_output = output.as_deref().map(truncate_output);

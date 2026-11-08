@@ -1344,7 +1344,7 @@ mod tests {
                 .filter(|row| row.purpose == LedgerPurpose::Memory.storage_name() && row.cwd == CWD)
                 .map(|row| row.input)
                 .sum();
-            assert_eq!(recorded, 2 * u64::from(USAGE.input));
+            assert_eq!(recorded, 2 * USAGE.input);
         });
     }
 

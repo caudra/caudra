@@ -108,10 +108,10 @@ pub struct TurnUsage {
     pub model: String,
     pub cwd: String,
     pub purpose: LedgerPurpose,
-    pub input: u32,
-    pub output: u32,
-    pub cache_creation: u32,
-    pub cache_read: u32,
+    pub input: u64,
+    pub output: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
     /// `None` when the model has no price. Counted as an unpriced turn so a
     /// lifetime total can say how much of itself is missing.
     pub cost: Option<f64>,

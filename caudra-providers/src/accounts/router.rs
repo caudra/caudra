@@ -839,7 +839,8 @@ impl Provider for RoutedProvider {
             if let Some(key) = key
                 && let Some(lineage) = self.state.lineages.lock().unwrap().map.get_mut(key)
             {
-                lineage.prompt_tokens = response.usage.total_input();
+                lineage.prompt_tokens =
+                    u32::try_from(response.usage.total_input()).unwrap_or(u32::MAX);
                 lineage.used_at = Instant::now();
             }
             let after = self.routed_account(&snapshot, routed.index, &model.id, now_ms);

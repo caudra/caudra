@@ -3,7 +3,7 @@ use caudra_agent::context::{
 };
 use caudra_agent::format_settled_duration;
 use caudra_grab::grab_scope;
-use caudra_providers::{format_tokens_u64, token_label};
+use caudra_providers::{format_tokens, token_label};
 use caudra_storage::tool_ledger::{ToolOutcome, ToolSlice, ToolStats};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -601,7 +601,7 @@ fn stats_row(slice: &ToolSlice, stats: &ToolStats, tool_w: usize, theme: &Theme)
         (slice.calls.to_string(), COUNT_COL),
         (rate(slice.error_rate()), RATE_COL),
         (rate(share(slice.calls, stats.calls)), RATE_COL),
-        (format_tokens_u64(slice.tokens), TOKENS_COL),
+        (format_tokens(slice.tokens), TOKENS_COL),
         (rate(share(slice.tokens, stats.tokens)), RATE_COL),
         (duration_label(slice.duration_ms), TIME_COL),
         (rate(share(slice.duration_ms, stats.duration_ms)), RATE_COL),
@@ -670,7 +670,7 @@ fn rate(value: Option<f64>) -> String {
 }
 
 fn estimated(tokens: u64) -> String {
-    format!("{ESTIMATE_MARKER}{}", format_tokens_u64(tokens))
+    format!("{ESTIMATE_MARKER}{}", format_tokens(tokens))
 }
 
 fn duration_label(millis: u64) -> String {

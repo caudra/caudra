@@ -232,8 +232,8 @@ pub(crate) enum SideAction {
 #[derive(Default)]
 struct RunSpend {
     requests: usize,
-    context: u32,
-    output: u32,
+    context: u64,
+    output: u64,
     billed: Option<f64>,
     covered: Option<f64>,
 }
@@ -1078,9 +1078,9 @@ mod tests {
     const TINY: u16 = 20;
     const HEIGHT: u16 = 24;
     const FILLER_ROWS: usize = 60;
-    const INPUT_TOKENS: u32 = 1_200;
-    const PROMPT_TOKENS: u32 = 143_500;
-    const OUTPUT_TOKENS: u32 = 340;
+    const INPUT_TOKENS: u64 = 1_200;
+    const PROMPT_TOKENS: u64 = 143_500;
+    const OUTPUT_TOKENS: u64 = 340;
     const REQUEST_COST: f64 = 0.02;
     const HEADER_TOP: &str = "Side conversation";
     const HEADER_FORK: &str = "Forked from main";
@@ -1364,7 +1364,7 @@ mod tests {
         );
     }
 
-    fn request(prompt: u32) -> TokenUsage {
+    fn request(prompt: u64) -> TokenUsage {
         TokenUsage {
             input: INPUT_TOKENS,
             cache_read: prompt - INPUT_TOKENS,
@@ -1380,7 +1380,7 @@ mod tests {
     #[test_case(3, Billing::Api, "3 requests", "$0.06" ; "three_billed_requests")]
     #[test_case(2, Billing::Subscription, "2 requests", "$0.04" ; "covered_requests")]
     fn finishing_a_run_says_what_it_cost(
-        requests: u32,
+        requests: u64,
         billing: Billing,
         shown_requests: &str,
         cost: &str,

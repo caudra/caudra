@@ -366,7 +366,7 @@ impl PreparedTask {
             Err(cancelled_failure().into())
         };
         let usage = session.0.usage();
-        let tokens_used = u64::from(usage.total_input()) + u64::from(usage.output);
+        let tokens_used = usage.total_input() + usage.output;
         if let Err(error) = session.0.drain_jobs().await {
             verdict = Err(error.into());
         }
@@ -1039,7 +1039,7 @@ mod tests {
     const COMPACTION_HISTORY_MESSAGES: usize = 32;
     const COMPACTION_HISTORY_REPEATS: usize = 512;
     const COMPACTION_CONTEXT_WINDOW: u32 = 200_000;
-    const COMPACTION_INPUT_TOKENS: u32 = 190_000;
+    const COMPACTION_INPUT_TOKENS: u64 = 190_000;
     const CURRENT_CHAT_ID: &str = "current-chat";
     const SWITCHED_SPEC: &str = "anthropic/claude-haiku-4-5";
     const STALE_RAN_ON: &str = "the outcome must name the model the task ended on";
@@ -2131,7 +2131,7 @@ mod tests {
                 + FIRST_TURN.output
                 + SECOND_TURN.total_input()
                 + SECOND_TURN.output;
-            assert_eq!(outcome.tokens_used, u64::from(expected_tokens));
+            assert_eq!(outcome.tokens_used, expected_tokens);
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
         });
     }
@@ -2172,7 +2172,7 @@ mod tests {
             assert_eq!(observed.lock().unwrap().len(), requests);
             assert_eq!(
                 outcome.tokens_used,
-                requests as u64 * u64::from(FIRST_TURN.total_input() + FIRST_TURN.output)
+                requests as u64 * (FIRST_TURN.total_input() + FIRST_TURN.output)
             );
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
         });
@@ -2230,11 +2230,9 @@ mod tests {
             assert_eq!(observed.lock().unwrap().len(), attempts as usize + 1);
             assert_eq!(
                 outcome.tokens_used,
-                u64::from(
-                    attempts * (FIRST_TURN.total_input() + FIRST_TURN.output)
-                        + SECOND_TURN.total_input()
-                        + SECOND_TURN.output
-                )
+                u64::from(attempts) * (FIRST_TURN.total_input() + FIRST_TURN.output)
+                    + SECOND_TURN.total_input()
+                    + SECOND_TURN.output
             );
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
         });
@@ -2281,7 +2279,7 @@ mod tests {
             assert_eq!(observed.lock().unwrap().len(), 1);
             assert_eq!(
                 outcome.tokens_used,
-                u64::from(FIRST_TURN.total_input() + FIRST_TURN.output)
+                FIRST_TURN.total_input() + FIRST_TURN.output
             );
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
         });
@@ -2331,7 +2329,7 @@ mod tests {
             assert_eq!(observed.lock().unwrap().len(), responses as usize);
             assert_eq!(
                 outcome.tokens_used,
-                u64::from(responses * (FIRST_TURN.total_input() + FIRST_TURN.output))
+                u64::from(responses) * (FIRST_TURN.total_input() + FIRST_TURN.output)
             );
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
         });
@@ -2380,11 +2378,9 @@ mod tests {
             );
             assert_eq!(
                 outcome.tokens_used,
-                u64::from(
-                    initial_responses * (FIRST_TURN.total_input() + FIRST_TURN.output)
-                        + SECOND_TURN.total_input()
-                        + SECOND_TURN.output
-                )
+                u64::from(initial_responses) * (FIRST_TURN.total_input() + FIRST_TURN.output)
+                    + SECOND_TURN.total_input()
+                    + SECOND_TURN.output
             );
         });
     }
@@ -2438,8 +2434,9 @@ mod tests {
             assert_eq!(observed.lock().unwrap().len(), requests);
             assert_eq!(
                 outcome.tokens_used,
-                (requests as u64 - 1) * u64::from(FIRST_TURN.total_input() + FIRST_TURN.output)
-                    + u64::from(SECOND_TURN.total_input() + SECOND_TURN.output)
+                (requests as u64 - 1) * (FIRST_TURN.total_input() + FIRST_TURN.output)
+                    + SECOND_TURN.total_input()
+                    + SECOND_TURN.output
             );
         });
     }
@@ -2620,10 +2617,7 @@ mod tests {
             if empty_tail {
                 usage += SECOND_TURN;
             }
-            assert_eq!(
-                outcome.tokens_used,
-                u64::from(usage.total_input() + usage.output)
-            );
+            assert_eq!(outcome.tokens_used, usage.total_input() + usage.output);
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
         });
     }
@@ -2656,7 +2650,7 @@ mod tests {
             assert!(!outcome.error.as_deref().unwrap().contains(SCRIPT_EXHAUSTED));
             assert_eq!(
                 outcome.tokens_used,
-                2 * u64::from(FIRST_TURN.total_input() + FIRST_TURN.output)
+                2 * (FIRST_TURN.total_input() + FIRST_TURN.output)
             );
         });
     }
@@ -3238,7 +3232,7 @@ mod tests {
             }
             assert_eq!(
                 outcome.tokens_used,
-                u64::from(expected_usage.total_input() + expected_usage.output)
+                expected_usage.total_input() + expected_usage.output
             );
             assert_eq!(observed.lock().unwrap().len(), 2);
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
@@ -3425,7 +3419,7 @@ mod tests {
             assert_eq!(observed.lock().unwrap().len(), 2);
             assert_eq!(
                 outcome.tokens_used,
-                u64::from(FIRST_TURN.total_input() + FIRST_TURN.output)
+                FIRST_TURN.total_input() + FIRST_TURN.output
             );
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
         });

@@ -257,13 +257,13 @@ impl SessionError {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StoredTokenUsage {
     #[serde(default)]
-    pub input: u32,
+    pub input: u64,
     #[serde(default)]
-    pub output: u32,
+    pub output: u64,
     #[serde(default)]
-    pub cache_creation: u32,
+    pub cache_creation: u64,
     #[serde(default)]
-    pub cache_read: u32,
+    pub cache_read: u64,
     /// What the turns billed, in USD. Prices move (some providers by the hour),
     /// so re-pricing these counters later would be fiction. `None` on unpriced
     /// models, and on entries written before we recorded it until the next load
@@ -293,13 +293,13 @@ pub struct StoredToolUsage {
 }
 
 impl StoredTokenUsage {
-    pub fn total_input(&self) -> u32 {
+    pub fn total_input(&self) -> u64 {
         self.input
             .saturating_add(self.cache_read)
             .saturating_add(self.cache_creation)
     }
 
-    pub fn total(&self) -> u32 {
+    pub fn total(&self) -> u64 {
         self.total_input().saturating_add(self.output)
     }
 
@@ -308,7 +308,7 @@ impl StoredTokenUsage {
     /// reads as unknown rather than as a perfect miss. A cache write is a miss:
     /// it is a token that had to be sent.
     pub fn cache_hit_rate(&self) -> Option<f64> {
-        cache_hit_rate(u64::from(self.cache_read), u64::from(self.total_input()))
+        cache_hit_rate(self.cache_read, self.total_input())
     }
 }
 
@@ -2952,10 +2952,10 @@ mod tests {
         assert_eq!(
             resumed.usage_by_model()[OPENAI_DECISION_MODEL],
             StoredTokenUsage {
-                input: 30 * calls,
-                output: 10 * calls,
-                cache_creation: 2 * calls,
-                cache_read: 15 * calls,
+                input: 30 * u64::from(calls),
+                output: 10 * u64::from(calls),
+                cache_creation: 2 * u64::from(calls),
+                cache_read: 15 * u64::from(calls),
                 cost: Some(0.125 * f64::from(calls)),
                 subscription_cost: None,
                 no_cost_estimate: true,
@@ -2965,10 +2965,10 @@ mod tests {
         assert_eq!(
             resumed.usage_by_purpose()[LedgerPurpose::Decision.storage_name()],
             StoredTokenUsage {
-                input: 100 + 30 * calls,
-                output: 20 + 10 * calls,
-                cache_creation: 5 + 2 * calls,
-                cache_read: 40 + 15 * calls,
+                input: 100 + 30 * u64::from(calls),
+                output: 20 + 10 * u64::from(calls),
+                cache_creation: 5 + 2 * u64::from(calls),
+                cache_read: 40 + 15 * u64::from(calls),
                 cost: Some(0.25 + 0.125 * f64::from(calls)),
                 subscription_cost: None,
                 no_cost_estimate: true,
@@ -3083,7 +3083,7 @@ mod tests {
         assert_eq!(total, expected);
     }
 
-    fn usage(input: u32, cost: Option<f64>) -> StoredTokenUsage {
+    fn usage(input: u64, cost: Option<f64>) -> StoredTokenUsage {
         StoredTokenUsage {
             input,
             cost,
@@ -3099,9 +3099,9 @@ mod tests {
     #[test_case(0, 100, 100, Some(0.5) ; "a_cache_write_counts_as_a_miss")]
     #[test_case(50, 50, 100, Some(0.5) ; "hits_over_every_prompt_token")]
     fn cache_hit_rate_scores_prompt_tokens(
-        input: u32,
-        cache_creation: u32,
-        cache_read: u32,
+        input: u64,
+        cache_creation: u64,
+        cache_read: u64,
         expected: Option<f64>,
     ) {
         let usage = StoredTokenUsage {
