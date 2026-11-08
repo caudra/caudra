@@ -9,7 +9,9 @@ use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -155,8 +157,8 @@ use crate::session::persist::{
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold, TurnHold};
 use crate::session::scheduler::{
-    AutomaticInput, DeliveryRetry, RunGate, SESSION_STOP, STOP_FAILED_REFUSAL, SessionFacts,
-    Verdict, WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
+    AutomaticInput, DeliveryRetry, RunGate, SESSION_STOP, SessionFacts, StopLatch, Verdict,
+    WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
     suppression_after_done,
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
@@ -4426,6 +4428,9 @@ pub struct SessionShares {
     settings: LiveSettings,
     /// Stopped by a model change, which leaves the warmed prefix behind.
     cache_warmer: WarmerRef,
+    /// Whether the session's work failed to stop, which refuses its runs until a stop goes
+    /// through.
+    pub stop_latch: Arc<StopLatch>,
     /// The session's side conversations, for a front end's tests to read.
     #[cfg(debug_assertions)]
     pub asides: Option<SessionAsides>,
@@ -5173,6 +5178,7 @@ impl InteractiveHandle {
             peer: PeerSlot::default(),
             settings: LiveSettings::default(),
             cache_warmer: WarmerRef::default(),
+            stop_latch: Arc::default(),
             asides: None,
         };
         let resources = SessionResourceSlot::new(SessionReadResources {
@@ -7608,6 +7614,7 @@ async fn spawn_prepared_session(
         peer: peer.clone(),
         settings,
         cache_warmer: sidecars.warmer_ref(),
+        stop_latch: Arc::default(),
         #[cfg(debug_assertions)]
         asides: Some(aside.clone()),
     };
@@ -7673,6 +7680,9 @@ async fn spawn_prepared_session(
         let run_notice = interrupted.clone();
         let held_resume = restored_interruption.clone();
         let swap_ledger = Arc::clone(&shares.swaps.ledger);
+        let work_stop = WorkStop {
+            latch: Arc::clone(&shares.stop_latch),
+        };
         async move {
             let _answers = CloseAnswers(Arc::clone(&answer_rx));
             let _swaps_ended = SwapsEnded(Arc::clone(&swap_ledger));
@@ -7776,7 +7786,6 @@ async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
-            let stop_latch = StopLatch::default();
             let run_gate = params.tab.run_gate.clone();
             let client_plan = params.tab.client_plan.clone();
             let client_mode = params.tab.client_mode.clone();
@@ -7796,7 +7805,7 @@ async fn spawn_prepared_session(
             };
             let run_refusal = || match run_gate.as_deref() {
                 Some(gate) => gate.admission_error(),
-                None => stop_latch.refusal(),
+                None => work_stop.latch.refusal(),
             };
             let mut run_id: u64 = 0;
             let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
@@ -8430,9 +8439,7 @@ async fn spawn_prepared_session(
                                     message: format!("{PERSIST_FAILED}: {error}"),
                                 });
                         }
-                        stop_latch
-                            .stop(background.as_ref(), workflow.as_ref())
-                            .await;
+                        work_stop.stop(background.as_ref(), workflow.as_ref()).await;
                         if let Some(steward) = peer.steward() {
                             steward.rest(&session_title(&store).await, true);
                         }
@@ -8466,7 +8473,7 @@ async fn spawn_prepared_session(
                                     &owed_workflow,
                                     &mut retry,
                                     &EventSender::new(raw_tx.clone(), owed_run),
-                                    &stop_latch,
+                                    &work_stop,
                                 )
                                 .await;
                             }
@@ -8592,9 +8599,7 @@ async fn spawn_prepared_session(
                                 });
                             }
                             cancel_rx.drain();
-                            stop_latch
-                                .stop(background.as_ref(), workflow.as_ref())
-                                .await;
+                            work_stop.stop(background.as_ref(), workflow.as_ref()).await;
                             continue;
                         }
                         sidecars.after_compaction(&assembler, &history);
@@ -9215,7 +9220,7 @@ async fn spawn_prepared_session(
                         Err(message) => {
                             let _ = EventSender::new(agent_tx.clone(), run_id)
                                 .send(AgentEvent::Error { message });
-                            stop_latch.stop(background.as_ref(), Some(workflow)).await;
+                            work_stop.stop(background.as_ref(), Some(workflow)).await;
                             if let Some(run) = armed {
                                 run.finish();
                             }
@@ -9436,9 +9441,7 @@ async fn spawn_prepared_session(
                         stop.cancel().await;
                         run.finish();
                         cancel_rx.drain();
-                        stop_latch
-                            .stop(background.as_ref(), workflow.as_ref())
-                            .await;
+                        work_stop.stop(background.as_ref(), workflow.as_ref()).await;
                         last_run = Some(run_id);
                         run_id += 1;
                         continue;
@@ -9488,9 +9491,7 @@ async fn spawn_prepared_session(
                 if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
                     cancels.bump_epoch();
                     cancel_rx.drain();
-                    stop_latch
-                        .stop(background.as_ref(), workflow.as_ref())
-                        .await;
+                    work_stop.stop(background.as_ref(), workflow.as_ref()).await;
                 }
 
                 if let Err(ref e) = result {
@@ -9564,7 +9565,7 @@ async fn spawn_prepared_session(
                             &claimed,
                             &mut retry,
                             &error_tx,
-                            &stop_latch,
+                            &work_stop,
                         )
                         .await;
                     }
@@ -9585,16 +9586,14 @@ async fn spawn_prepared_session(
                             let _ = error_tx.send(AgentEvent::Error {
                                 message: SESSION_DATABASE_UNAVAILABLE.to_owned(),
                             });
-                            stop_latch
-                                .stop(background.as_ref(), workflow.as_ref())
-                                .await;
+                            work_stop.stop(background.as_ref(), workflow.as_ref()).await;
                         }
                         if let Some(workflow) = &workflow
                             && let Err(message) =
                                 acknowledge_workflow_messages(workflow, &workflow_delivery).await
                         {
                             let _ = error_tx.send(AgentEvent::Error { message });
-                            stop_latch.stop(background.as_ref(), Some(workflow)).await;
+                            work_stop.stop(background.as_ref(), Some(workflow)).await;
                         }
                     }
                 }
@@ -9969,21 +9968,15 @@ pub(crate) async fn stop_session_work(
         .is_ok()
 }
 
-/// Refuses the session's runs once its work failed to stop, until a later stop goes through,
-/// as the TUI's delivery fence does.
-#[derive(Default)]
-struct StopLatch(AtomicBool);
+/// Stops the session's work for its loop, latching its runs while a stop failed.
+struct WorkStop {
+    latch: Arc<StopLatch>,
+}
 
-impl StopLatch {
+impl WorkStop {
     async fn stop(&self, background: Option<&BackgroundTasks>, workflow: Option<&WorkflowHandle>) {
         let stopped = stop_session_work(background, workflow).await;
-        self.0.store(!stopped, Ordering::Release);
-    }
-
-    fn refusal(&self) -> Option<&'static str> {
-        self.0
-            .load(Ordering::Acquire)
-            .then_some(STOP_FAILED_REFUSAL)
+        self.latch.settle(stopped);
     }
 }
 
@@ -10013,7 +10006,7 @@ async fn finalize_background_history(
 /// Settles what runs delivered once a save holding them went through: the background
 /// reports and peer messages `history` carries are accepted, the workflow completions
 /// `claimed` names are acknowledged, and a retrying delivery recovers. Work whose state
-/// cannot be settled stops through `stop_latch`.
+/// cannot be settled stops through `work_stop`.
 #[allow(clippy::too_many_arguments)]
 async fn settle_saved_delivery(
     background: Option<&BackgroundTasks>,
@@ -10023,7 +10016,7 @@ async fn settle_saved_delivery(
     claimed: &[Message],
     retry: &mut DeliveryRetry,
     events: &EventSender,
-    stop_latch: &StopLatch,
+    work_stop: &WorkStop,
 ) {
     if let Some(recovered) = retry.recover() {
         info!(
@@ -10038,13 +10031,13 @@ async fn settle_saved_delivery(
         && let Err(message) = finalize_background_history(tasks, history.as_slice()).await
     {
         let _ = events.send(AgentEvent::Error { message });
-        stop_latch.stop(background, workflow).await;
+        work_stop.stop(background, workflow).await;
     }
     if let Some(runs) = workflow
         && let Err(message) = acknowledge_workflow_messages(runs, claimed).await
     {
         let _ = events.send(AgentEvent::Error { message });
-        stop_latch.stop(background, workflow).await;
+        work_stop.stop(background, workflow).await;
     }
 }
 
@@ -10268,7 +10261,7 @@ mod tests {
         TaskGuideState,
     };
     use crate::session::control::{Controller, RecoveredQueue, SessionSettings};
-    use crate::session::scheduler::RunPass;
+    use crate::session::scheduler::{RunPass, STOP_FAILED_REFUSAL};
     use crate::session::transition::SwapRuntimes;
     use crate::session::turn::refreshed_environment;
     use crate::session_fork::last_prompt;
@@ -23910,14 +23903,16 @@ return { report: first.output };
                     Ok(WorkflowResponse::Runs(Vec::new()))
                 }
             });
-            let latch = StopLatch::default();
-            latch.stop(None, Some(&workflow)).await;
-            let failed = latch.refusal();
+            let work_stop = WorkStop {
+                latch: Arc::default(),
+            };
+            work_stop.stop(None, Some(&workflow)).await;
+            let failed = work_stop.latch.refusal();
             fails.store(false, Ordering::Release);
-            latch.stop(None, Some(&workflow)).await;
+            work_stop.stop(None, Some(&workflow)).await;
 
             assert_eq!(
-                (failed, latch.refusal()),
+                (failed, work_stop.latch.refusal()),
                 (Some(STOP_FAILED_REFUSAL), None),
                 "{STOP_LATCH_IGNORED}"
             );

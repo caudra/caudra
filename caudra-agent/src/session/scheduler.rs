@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use caudra_storage::sessions::SessionMeta;
@@ -32,6 +33,24 @@ pub const SESSION_STOP: &str = "session_stop";
 /// Why a session refuses its runs after its work failed to stop, until a stop goes through.
 pub const STOP_FAILED_REFUSAL: &str =
     "Session work did not stop cleanly; retry Stop before submitting more work";
+
+/// Refuses a session's runs once its work failed to stop, until a later stop goes through. Its
+/// front end reads it too, to refuse what a person submits meanwhile.
+#[derive(Debug, Default)]
+pub struct StopLatch(AtomicBool);
+
+impl StopLatch {
+    /// Why no run may start, while the last stop failed.
+    pub fn refusal(&self) -> Option<&'static str> {
+        self.0
+            .load(Ordering::Acquire)
+            .then_some(STOP_FAILED_REFUSAL)
+    }
+
+    pub(crate) fn settle(&self, stopped: bool) {
+        self.0.store(!stopped, Ordering::Release);
+    }
+}
 
 /// What a run holds from the moment its [`RunGate`] lets it start until it ends.
 pub type RunPass<'a> = Box<dyn Send + 'a>;
