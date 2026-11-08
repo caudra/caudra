@@ -232,6 +232,14 @@ pub struct RestoreReport {
     pub conversation: Option<ConversationMove>,
 }
 
+/// What reconciling a session's file reverts at start left in its record, for a tab that shows
+/// the session and leaves the reconcile to the runtime that writes the record.
+pub struct ReconcileReport {
+    pub notices: Vec<&'static str>,
+    pub pending_revert: Option<PendingConversationRevert>,
+    pub unrecorded: Vec<UnrecordedCall>,
+}
+
 impl RestoreStep {
     fn answered(outcome: RestoreOutcome, notice: Option<String>) -> Self {
         Self {

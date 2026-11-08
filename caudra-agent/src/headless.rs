@@ -128,7 +128,7 @@ use crate::restart::{
 #[cfg(any(test, feature = "test-support"))]
 use crate::session::BtwPrompt;
 use crate::session::changes::{
-    ChangeStores, ConversationMove, RestoreReport, RestoreStep, SessionChanges,
+    ChangeStores, ConversationMove, ReconcileReport, RestoreReport, RestoreStep, SessionChanges,
 };
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
@@ -2468,6 +2468,9 @@ pub struct TabRuntime {
     /// Where each rewind, revert or unrevert the runtime stored reports what it left, before
     /// it answers: a tab follows the conversation there and shows the notice.
     pub restore_reports: Option<Sender<RestoreReport>>,
+    /// Where a runtime that writes the tab's record reports what reconciling it at start
+    /// left, since such a tab reconciles nothing itself.
+    pub reconcile_reports: Option<Sender<ReconcileReport>>,
     /// The plan the session plans in as the client holds it, which a run nobody prompted names
     /// instead of the plan the record binds: the client names the plan in every input it
     /// sends, and sends none for such a run. Strangler step: RT5-10 deletes it with
@@ -6373,7 +6376,7 @@ pub async fn prepare_interactive(
     };
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let session_id = params.session_id.id();
-    let reconciles = params.prepared_session.is_none();
+    let reconciles = params.prepared_session.is_none() || params.tab.persistence == Duty::Runtime;
     let mut store = if let Some(handed) = params.prepared_session.take() {
         prepared_store(&params, handed)?
     } else if let Some(workspace) = params.workspace_session.clone() {
@@ -6468,8 +6471,16 @@ pub async fn prepare_interactive(
                 &params.snapshots,
             )
             .await;
-        for notice in reconciled.notices {
+        for notice in &reconciled.notices {
             warn!(%session_id, notice, "file revert reconciled at start");
+        }
+        if let Some(reports) = &params.tab.reconcile_reports {
+            let meta = &store.session.meta;
+            let _ = reports.send(ReconcileReport {
+                notices: reconciled.notices,
+                pending_revert: meta.pending_revert.clone(),
+                unrecorded: meta.unrecorded.clone(),
+            });
         }
     }
     store

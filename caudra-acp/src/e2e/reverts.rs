@@ -283,11 +283,11 @@ fn a_revert_cut_off_before_the_conversation_is_reconciled_on_reopen() {
     });
 }
 
-/// A tab reconciles the session it attaches itself, so the host leaves a revert cut off before
-/// the conversation for the tab, where a load adopts it.
+/// A revert cut off before the conversation is adopted whether a tab attaches the session or a
+/// client loads it: a tab's runtime reconciles the session it attaches as a load does.
 #[test_case(true; "attached")]
 #[test_case(false; "loaded")]
-fn only_a_loaded_session_adopts_a_revert_cut_off_before_the_conversation(attached: bool) {
+fn a_revert_cut_off_before_the_conversation_is_adopted_however_the_session_opens(attached: bool) {
     isolated(|| {
         let stores = Stores::default();
         let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
@@ -318,7 +318,7 @@ fn only_a_loaded_session_adopts_a_revert_cut_off_before_the_conversation(attache
         }
         host.shutdown();
 
-        assert_eq!(adopted, !attached);
+        assert!(adopted);
     });
 }
 
