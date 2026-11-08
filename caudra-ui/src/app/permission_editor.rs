@@ -153,7 +153,8 @@ pub(crate) enum GrantRow {
     Tab,
     /// A save the tab asked for, answered once the session is stored.
     Saved(SaveAcknowledgment),
-    /// The runtime that writes the session stores it as it starts, before the tab takes input.
+    /// The runtime that writes the session stores it. One it has not stored yet publishes at
+    /// its first run, like a session with nothing to keep.
     Runtime,
 }
 
@@ -163,15 +164,16 @@ pub(crate) fn attach_session_permissions(
     row: GrantRow,
     session: &mut AppSession,
     manager: &Arc<PermissionManager>,
-) -> Result<Arc<ArcSwap<PermissionSnapshot>>, String> {
+) -> Result<ConversationPermissions, String> {
     let started = Instant::now();
     let storage = storage.clone();
     let writer = Arc::clone(writer);
     let manager = Arc::clone(manager);
     let initial = Arc::new(session.clone());
     let clone_ms = started.elapsed().as_millis() as u64;
-    let (snapshot, save_ms, read_ms, attach_ms) = smol::block_on(smol::unblock(move || {
+    let Some((snapshot, save_ms, read_ms, attach_ms)) = smol::block_on(smol::unblock(move || {
         let saving = Instant::now();
+        let runtime_stores = matches!(row, GrantRow::Runtime);
         match row {
             GrantRow::Tab => writer.save_sync(Arc::clone(&initial)),
             GrantRow::Saved(saved) => saved.recv().map_err(|_| SAVE_ACK_LOST.to_owned())?,
@@ -185,6 +187,9 @@ pub(crate) fn attach_session_permissions(
             .permission_snapshot(PermissionOwner::Conversation(initial.id))
             .map_err(|error| error.to_string())?;
         let read_ms = reading.elapsed().as_millis() as u64;
+        if runtime_stores && !current.revision.row_present {
+            return Ok(None);
+        }
         let attaching = Instant::now();
         let snapshot = Arc::new(ArcSwap::from_pointee(current));
         let publication = Arc::new(SessionPermissionPublication {
@@ -196,13 +201,21 @@ pub(crate) fn attach_session_permissions(
         manager
             .attach_permission_publication(publication)
             .map_err(|error| error.to_string())?;
-        Ok::<_, String>((
+        Ok::<_, String>(Some((
             snapshot,
             save_ms,
             read_ms,
             attaching.elapsed().as_millis() as u64,
-        ))
-    }))?;
+        )))
+    }))?
+    else {
+        tracing::info!(
+            session_id = %session.id,
+            total_ms = started.elapsed().as_millis() as u64,
+            "session permissions wait for the runtime to store the session"
+        );
+        return Ok(ConversationPermissions::Pending);
+    };
     let applying = Instant::now();
     snapshot
         .load()
@@ -218,7 +231,7 @@ pub(crate) fn attach_session_permissions(
         total_ms = started.elapsed().as_millis() as u64,
         "session permissions attached"
     );
-    Ok(snapshot)
+    Ok(ConversationPermissions::Published(snapshot))
 }
 
 #[derive(Clone)]
@@ -447,14 +460,13 @@ impl App {
         let writer = Arc::clone(&self.storage_writer);
         let permissions = Arc::clone(&self.permissions);
         let row = GrantRow::Saved(self.save_answered());
-        let snapshot = attach_session_permissions(
+        self.conversation_permissions = attach_session_permissions(
             &storage,
             &writer,
             row,
             self.state.session_mut(),
             &permissions,
         )?;
-        self.conversation_permissions = ConversationPermissions::Published(snapshot);
         Ok(())
     }
 

@@ -649,7 +649,7 @@ fn benchmark_stored_session_restore() {
     let read_ms = started.elapsed().as_millis();
     writer.adopt_cursor(cursor);
     let started = Instant::now();
-    let snapshot = super::permission_editor::attach_session_permissions(
+    let published = super::permission_editor::attach_session_permissions(
         &dir,
         &writer,
         super::permission_editor::GrantRow::Tab,
@@ -658,8 +658,7 @@ fn benchmark_stored_session_restore() {
     )
     .unwrap();
     app.state.session = Arc::new(session);
-    app.conversation_permissions =
-        super::permission_editor::ConversationPermissions::Published(snapshot);
+    app.conversation_permissions = published;
     let permissions_ms = started.elapsed().as_millis();
     let started = Instant::now();
     app.restore_display();

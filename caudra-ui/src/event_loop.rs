@@ -1965,13 +1965,13 @@ impl SpawnCtx {
                 Duty::Client => GrantRow::Tab,
                 Duty::Runtime => GrantRow::Runtime,
             };
-            ConversationPermissions::Published(attach_session_permissions(
+            attach_session_permissions(
                 &self.storage,
                 &self.storage_writer,
                 row,
                 &mut session,
                 &permissions,
-            )?)
+            )?
         } else {
             ConversationPermissions::Pending
         };

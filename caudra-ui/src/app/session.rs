@@ -1391,9 +1391,7 @@ impl App {
                 &mut prepared.session,
                 &prepared.permissions,
             ) {
-                Ok(snapshot) => {
-                    prepared.conversation_permissions = ConversationPermissions::Published(snapshot)
-                }
+                Ok(published) => prepared.conversation_permissions = published,
                 Err(error) => {
                     self.discard_unstarted_session(prepared.session.id);
                     return Err(error);
@@ -2278,13 +2276,13 @@ impl App {
             ConversationPermissions::Pending
                 if session_has_content(&session, self.ui_config.default_mode) =>
             {
-                ConversationPermissions::Published(attach_session_permissions(
+                attach_session_permissions(
                     &self.storage,
                     &self.storage_writer,
                     GrantRow::Tab,
                     &mut session,
                     &permissions,
-                )?)
+                )?
             }
             deferred => {
                 permissions.load_structured_conversation_rules(
