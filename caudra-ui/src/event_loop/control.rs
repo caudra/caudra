@@ -1458,6 +1458,7 @@ mod tests {
     use std::env;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::slice;
     use std::sync::{Arc, Barrier};
     use std::thread;
     #[cfg(unix)]
@@ -1546,13 +1547,12 @@ mod tests {
     use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, DisplaySource, Status, key};
     use crate::event_loop::config_reload::tests::tab_roots_only;
-    #[cfg(unix)]
-    use crate::event_loop::peers::RELEASE_TRANSITION;
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        idle_runtime_tripwired, idle_runtime_with_context, idle_runtime_written, quiet_event_loop,
-        stored_runtime_prepared, stored_runtime_written, tripwire_writer, undrawn_terminal,
+        idle_runtime_saved_by, idle_runtime_tripwired, idle_runtime_with_context,
+        idle_runtime_written, quiet_event_loop, stored_runtime_prepared, stored_runtime_written,
+        tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
         EventLoop, Handoff, PendingRelocation, SessionRuntime, SessionTransition, SpawnCtx, Wake,
@@ -2919,7 +2919,7 @@ mod tests {
     fn a_remote_rebind_never_waits_on_the_shared_writer() {
         const REBIND_STALLED: &str =
             "the tab's runtime must move the workspace without waiting on the shared writer";
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let (mut runtime, mut ctx) = idle_runtime_saved_by(Duty::Client);
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         let paused = SessionWriter::shared(&runtime.app.storage).pause();
         let (rebound, done) = flume::bounded(1);
@@ -3073,7 +3073,7 @@ mod tests {
     #[test]
     fn a_remote_cd_never_waits_on_the_session_save() {
         const CD_STALLED: &str = "a remote cd must not wait on the shared writer";
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let (mut runtime, mut ctx) = idle_runtime_written();
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         let paused = ctx.storage_writer.pause();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
@@ -3086,17 +3086,9 @@ mod tests {
             stalled
         });
 
+        // The runtime stores the moved session before it answers the move, so the tab waits
+        // on the paused writer in its first stage.
         event_loop.handle_wake(resolved(&target)).unwrap();
-        let deadline = Instant::now() + REPLY_DEADLINE;
-        while matches!(
-            event_loop.sessions[0].app.step,
-            Some(Step::RemoteCdMoving { .. })
-        ) {
-            let wake = event_loop
-                .next_wake(deadline.saturating_duration_since(Instant::now()))
-                .expect(STEP_NEVER_LANDED);
-            event_loop.handle_wake(wake).unwrap();
-        }
         let held = event_loop.sessions[0].stepping();
         let _ = saving.send(());
 
@@ -3460,7 +3452,7 @@ mod tests {
     /// it restores the session through the scripted store itself.
     fn scripted_tab(persistence: Duty) -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
         if persistence == Duty::Client {
-            return scripted_runtime(idle_runtime_with_context());
+            return scripted_runtime(idle_runtime_saved_by(Duty::Client));
         }
         runtime_scripted_tab(|_, _, _| {})
     }
@@ -3531,15 +3523,16 @@ mod tests {
     impl Asked {
         /// Leaves the tab where the change service is asked something for this restore: a
         /// revert previewed for a rewind to let go, and one applied for an unrevert to undo.
-        fn prepare(self, app: &mut App, turns: &Turns) {
+        fn prepare(self, event_loop: &mut EventLoop<'_>, turns: &Turns) {
             let reverts = match self {
                 Self::Revert => 0,
                 Self::Rewind => 1,
                 Self::Unrevert => 2,
             };
             for _ in 0..reverts {
-                app.revert_to(turns.second_prompt, RestoreMode::Files);
-                app.restored_actions();
+                let item_id = turns.second_prompt;
+                let mode = RestoreMode::Files;
+                restore_first(event_loop, Restore::Revert { item_id, mode });
             }
         }
 
@@ -3571,13 +3564,13 @@ mod tests {
     #[test_case(Asked::Unrevert ; "unrevert")]
     #[test_case(Asked::Rewind ; "rewind")]
     fn a_controller_revert_never_waits_on_the_change_service(asked: Asked) {
-        let (mut runtime, ctx, turns, changes) = scripted_runtime(idle_runtime_with_context());
-        asked.prepare(&mut runtime.app, &turns);
+        let (runtime, ctx, turns, changes) = scripted_tab(Duty::Runtime);
         let (reply, answer) = ControlReply::channel();
         let request = asked.request(&turns, reply).into();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        asked.prepare(&mut event_loop, &turns);
         let (returned, watchdog) = release_after(changes.hold.hold());
 
         event_loop
@@ -3872,9 +3865,8 @@ mod tests {
 
     #[test]
     fn a_prompt_sent_during_a_restore_runs_after_it() {
-        let (mut runtime, ctx, _receiver) = queue_runtime();
-        runtime.app.status = Status::Idle;
-        let (runtime, ctx, turns, changes) = scripted_runtime((runtime, ctx));
+        let (mut runtime, ctx, turns, changes) = scripted_tab(Duty::Runtime);
+        let _receiver = own_queue(&mut runtime);
         let (reply, reverted) = ControlReply::channel();
         let revert = Asked::Revert.request(&turns, reply).into();
         let (reply, prompted) = ControlReply::channel();
@@ -3956,13 +3948,13 @@ mod tests {
         }))
     }
 
-    /// A take-over finds the restore's workspace change still under way once it lands, as
-    /// before the restore ran off the loop, while a removal waits for it and then closes the tab.
+    /// A take-over or a removal waits for the restore, which the runtime stores before it
+    /// answers, and then closes the tab.
     #[cfg(unix)]
     #[test_case(Peer::TakeOver ; "take_over")]
     #[test_case(Peer::Removal ; "removal")]
     fn a_tab_restoring_stays_until_its_restore_lands(peer: Peer) {
-        let (runtime, ctx, turns, changes) = scripted_runtime(idle_runtime_with_context());
+        let (runtime, ctx, turns, changes) = scripted_tab(Duty::Runtime);
         let other = ctx
             .spawn_fresh_runtime(&runtime.app.state.session, None)
             .unwrap();
@@ -3992,8 +3984,11 @@ mod tests {
         );
         advance_departures(&mut event_loop);
         if let Some(taken) = taken {
-            assert_eq!(taken.try_recv(), Ok(Err(RELEASE_TRANSITION.into())));
-            assert_eq!(event_loop.sessions.len(), 2);
+            assert!(matches!(
+                within_deadline(taken.recv_async()),
+                Some(Ok(Ok(_)))
+            ));
+            assert_eq!(event_loop.sessions.len(), 1, "{NEVER_LEFT}");
         }
         if let Some(gone) = gone {
             assert_eq!(event_loop.sessions.len(), 1, "{NEVER_LEFT}");
@@ -4478,17 +4473,23 @@ mod tests {
     #[test_case(false; "guide_unknown_task")]
     #[test_case(true; "interrupt_unknown_task")]
     fn task_guidance_refusal_does_not_enqueue_main_input(interrupt: bool) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (mut runtime, ctx) = idle_runtime_written();
+        let (reply, guided) = ControlReply::channel();
+        let guide = SessionCommand::GuideTask {
+            task_id: LIVE_TASK.into(),
+            message: queued_message(REMOTE_PROMPT),
+            interrupt,
+            reply,
+        };
+        runtime.handles.request(guide.into()).unwrap();
+        SessionControls {
+            sessions: slice::from_mut(&mut runtime),
+            ctx: &ctx,
+        }
+        .drain_pending(0)
+        .unwrap();
         assert!(matches!(
-            runtime.control(
-                |reply| SessionCommand::GuideTask {
-                    task_id: LIVE_TASK.into(),
-                    message: queued_message(REMOTE_PROMPT),
-                    interrupt,
-                    reply,
-                },
-                &ctx
-            ),
+            guided.recv_timeout(REPLY_DEADLINE).unwrap(),
             Err(ControlError::Guide(GuideError::UnknownTask(task))) if task == LIVE_TASK
         ));
         assert!(runtime.handles.queue.sender().is_empty());
@@ -4643,11 +4644,17 @@ mod tests {
 
     fn queue_runtime() -> (SessionRuntime, SpawnCtx, shared_queue::QueueReceiver) {
         let (mut runtime, ctx) = idle_runtime_with_context();
+        let receiver = own_queue(&mut runtime);
+        runtime.app.status = Status::Streaming;
+        (runtime, ctx, receiver)
+    }
+
+    /// Gives `runtime` a queue of the test's own in place of its runtime's.
+    fn own_queue(runtime: &mut SessionRuntime) -> shared_queue::QueueReceiver {
         let (queue, receiver) = shared_queue::queue();
         runtime.app.queue.set_shared(queue.clone());
         runtime.handles.queue = queue;
-        runtime.app.status = Status::Streaming;
-        (runtime, ctx, receiver)
+        receiver
     }
 
     #[test_case(false; "claim")]
@@ -4776,8 +4783,8 @@ mod tests {
         use super::{
             EDITED_PROMPT, LIVE_TASK, LOCAL_PROMPT, LoadProgress, Mode, Msg, NO_REPLACEMENT,
             QueueItem, REMOTE_PROMPT, REPLY_DEADLINE, SessionRuntime, SessionTab, SpawnCtx, Status,
-            history_runtime, idle_runtime_with_context, key, queue_runtime, queue_submit,
-            queued_message,
+            history_runtime, idle_runtime_with_context, idle_runtime_written, key, own_queue,
+            queue_runtime, queue_submit, queued_message,
         };
 
         const INITIALIZE: u64 = 1;
@@ -5132,7 +5139,13 @@ mod tests {
         }
 
         fn scripted_runtime() -> (Box<SessionRuntime>, SpawnCtx, BtwScript) {
-            let (runtime, mut ctx) = idle_runtime_with_context();
+            scripted_runtime_on(idle_runtime_with_context())
+        }
+
+        /// [`scripted_runtime`] over the tab `(runtime, ctx)`.
+        fn scripted_runtime_on(
+            (runtime, mut ctx): (SessionRuntime, SpawnCtx),
+        ) -> (Box<SessionRuntime>, SpawnCtx, BtwScript) {
             let mut runtime = Box::new(runtime);
             let (provider, script) = gated_provider();
             runtime.handles.model_slot.store(Arc::new(ModelSlot {
@@ -6180,11 +6193,10 @@ mod tests {
         #[test]
         fn an_adopted_owner_lists_workflows_started_by_a_replacement_runtime() {
             smol::block_on(Box::pin(async {
-                let (runtime, mut ctx, _) = queue_runtime();
+                let (mut runtime, mut ctx) = idle_runtime_written();
+                let _receiver = own_queue(&mut runtime);
+                runtime.app.status = Status::Streaming;
                 let mut runtime = Box::new(runtime);
-                Arc::make_mut(&mut runtime.app.state.session)
-                    .save(&runtime.app.storage)
-                    .unwrap();
                 let host = host_for(&runtime, &ctx);
                 let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
                 assert!(runtime.handles.read_resources.load().workflow.is_none());
@@ -6222,10 +6234,7 @@ mod tests {
         #[test]
         fn a_local_cd_restarts_workflows_where_the_session_now_is() {
             smol::block_on(Box::pin(async {
-                let (mut runtime, mut ctx, script) = scripted_runtime();
-                Arc::make_mut(&mut runtime.app.state.session)
-                    .save(&runtime.app.storage)
-                    .unwrap();
+                let (mut runtime, mut ctx, script) = scripted_runtime_on(idle_runtime_written());
                 enable_workflows(&mut runtime, &mut ctx);
                 runtime
                     .app
