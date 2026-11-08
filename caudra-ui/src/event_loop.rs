@@ -1750,6 +1750,7 @@ impl SpawnCtx {
                     session: app.state.session.id,
                     requests: self.vacates.requests.clone(),
                 })),
+                drops_empty: Some(app.ui_config.default_mode),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
                 ..TabRuntime::default()
@@ -8998,6 +8999,89 @@ mod tests {
         assert_eq!(reply_rx.recv().unwrap().unwrap(), json!(true));
         assert_eq!(load_app_session(id, &storage).unwrap().title, STORED_TITLE);
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const EMPTY_SAVE_DEADLINE: Duration = Duration::from_secs(10);
+    const DRAFT_WORTH_A_ROW: &str = "a draft the tab keeps";
+    const EMPTY_TAB_LISTED: &str = "a tab with nothing in it must leave no session to resume";
+    const DRAFTED_TAB_UNLISTED: &str = "a tab holding a draft must be listed";
+    const PUBLISHED_TAB_DROPPED: &str = "a published session keeps the row its permissions use";
+
+    /// The sessions stored in `runtime`'s directory once its runtime took the state the tab's
+    /// checkpoint offers.
+    fn sessions_once_stored(runtime: &mut SessionRuntime, storage: &StateDir) -> usize {
+        let saved = runtime
+            .app
+            .offer_answered()
+            .recv_timeout(EMPTY_SAVE_DEADLINE);
+        assert!(matches!(saved, Ok(Ok(()))), "{saved:?}");
+        AppSession::list(&runtime.app.state.session.cwd, storage)
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn an_untouched_tab_leaves_no_session() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            0,
+            "{EMPTY_TAB_LISTED}"
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_tab_whose_draft_is_cleared_leaves_no_session() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.input_box.set_input(DRAFT_WORTH_A_ROW.into());
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            1,
+            "{DRAFTED_TAB_UNLISTED}"
+        );
+
+        runtime.app.input_box.set_input(String::new());
+
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            0,
+            "{EMPTY_TAB_LISTED}"
+        );
+        runtime.handles.cancel();
+    }
+
+    /// A tab that resumed a published session attaches its permissions without its runtime
+    /// hearing of it, so the tab's own state keeps the row they are fenced against.
+    #[test]
+    fn a_published_tab_whose_draft_is_cleared_keeps_its_session() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.input_box.set_input(DRAFT_WORTH_A_ROW.into());
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            1,
+            "{DRAFTED_TAB_UNLISTED}"
+        );
+        let mut session = runtime.app.state.session.as_ref().clone();
+        runtime.app.conversation_permissions = attach_session_permissions(
+            &ctx.storage,
+            &ctx.storage_writer,
+            GrantRow::Runtime,
+            &mut session,
+            &runtime.app.permissions,
+        )
+        .unwrap();
+        assert!(runtime.app.conversation_permissions.is_published());
+
+        runtime.app.input_box.set_input(String::new());
+
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            1,
+            "{PUBLISHED_TAB_DROPPED}"
+        );
+        runtime.handles.cancel();
     }
 
     const TITLE_READ_DEADLINE: Duration = Duration::from_secs(5);

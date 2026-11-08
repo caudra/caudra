@@ -178,6 +178,7 @@ impl Tab {
                 peer_checkpoint: true,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
+                drops_empty: Some(app.ui_config.default_mode),
                 without_background: self.without_background,
                 plan_entry: PlanEntry::Keep,
                 pick_hold: self.pick_hold.clone(),

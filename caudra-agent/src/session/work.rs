@@ -927,6 +927,7 @@ await message("late");"#;
                     mode: Arc::new(|| AgentMode::Build),
                     subagent_cancels: Arc::new(CancelMap::new()),
                     features: FeatureFlags::all(),
+                    keep_record: None,
                 },
                 decisions: None,
             }

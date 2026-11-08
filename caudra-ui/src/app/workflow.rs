@@ -1046,6 +1046,7 @@ mod tests {
                 mode: Arc::new(AgentMode::default),
                 subagent_cancels: Arc::new(CancelMap::default()),
                 features: FeatureFlags::NONE.with(Feature::Workflows),
+                keep_record: None,
             },
             None,
         ))

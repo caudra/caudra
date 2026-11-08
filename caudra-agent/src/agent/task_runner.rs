@@ -1237,6 +1237,7 @@ mod tests {
                     mode,
                     subagent_cancels: cancels,
                     features: FeatureFlags::NONE.with(Feature::Workflows),
+                    keep_record: None,
                 },
                 None,
             )

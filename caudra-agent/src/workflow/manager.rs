@@ -30,7 +30,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use super::catalog::Catalog;
-use super::handle::{Progress, Reply, RuntimeRequest, WorkflowHandle, WorkspaceRebind};
+use super::handle::{KeepRecord, Progress, Reply, RuntimeRequest, WorkflowHandle, WorkspaceRebind};
 use super::run::{ActiveRun, RunEnv, RunSpec, launch};
 use super::state::{
     Published, publish, restore_timeline, run_event, run_status, snapshot_from_row,
@@ -84,6 +84,9 @@ pub struct RuntimeDeps {
     /// through the run's own root token; `cancel_all` fires only at shutdown.
     pub subagent_cancels: Arc<CancelMap<String>>,
     pub features: FeatureFlags,
+    /// Keeps the session's record before a run starts, for a session that drops an empty
+    /// record. `None` for a session whose record is always kept.
+    pub keep_record: Option<KeepRecord>,
 }
 
 pub struct WorkflowRuntime {
@@ -127,7 +130,8 @@ impl WorkflowRuntime {
         }
         let published = Published::new(WorkflowState { runs });
         let (requests, inbox) = flume::unbounded();
-        let handle = WorkflowHandle::new(requests, published.clone());
+        let mut handle = WorkflowHandle::new(requests, published.clone());
+        handle.keep_record = deps.keep_record;
         #[cfg(test)]
         let test_store = store.clone();
         let (root_trigger, root) = CancelToken::new();
@@ -1960,6 +1964,7 @@ return result;
                     mode: Arc::new(|| AgentMode::Build),
                     subagent_cancels: Arc::new(CancelMap::new()),
                     features,
+                    keep_record: None,
                 },
                 decisions,
             )
@@ -2426,6 +2431,7 @@ return result;
                     mode: Arc::new(|| AgentMode::Build),
                     subagent_cancels: Arc::new(CancelMap::new()),
                     features: FeatureFlags::all(),
+                    keep_record: None,
                 },
                 None,
             )
@@ -3627,6 +3633,7 @@ return result;
                     mode: Arc::new(|| AgentMode::Build),
                     subagent_cancels: Arc::new(CancelMap::new()),
                     features: FeatureFlags::all().without(Feature::Workflows),
+                    keep_record: None,
                 },
                 None,
             )

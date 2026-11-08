@@ -957,6 +957,10 @@ pub struct ClientState {
     pub recovered_queue: Option<RecoveredQueue>,
     pub mode: Option<StoredMode>,
     pub held: Vec<StoredQueuedPrompt>,
+    /// The controller needs the session's row, whatever the session holds: it published the
+    /// session's permissions against it, or waits on this save to move or hand the session
+    /// off. A runtime that drops an empty record stores and keeps this one from now on.
+    pub keeps_record: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

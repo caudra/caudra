@@ -150,7 +150,7 @@ use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::{PeerHold, PeerRegistrar, PeerSlot};
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, Spend, WarmingWrite,
-    acknowledged, answered, file_tool_call, tool_calls, turn_usage,
+    acknowledged, answered, file_tool_call, session_has_content, tool_calls, turn_usage,
 };
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold, TurnHold};
@@ -187,7 +187,7 @@ use crate::types::{
     AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, CompactOutcome, HOST_EVENT_RUN_ID,
     TodoItem,
 };
-use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
+use crate::workflow::{KeepRecord, RuntimeDeps, WorkflowHandle, WorkspaceRebind};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, ConversationControl,
     DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, GuidanceOrigin, HistorySnapshot,
@@ -221,6 +221,7 @@ const TEST_SUPPORT_MODEL: &str = "anthropic/claude-test";
 #[cfg(debug_assertions)]
 const UNBOUND_PROVIDER: &str = "a test handle binds no provider";
 const PERSIST_UNAVAILABLE: &str = "Session persistence unavailable";
+const SESSION_CLOSED: &str = "Session closed";
 const MILLIS_PER_SECOND: i64 = 1_000;
 /// The facts' `status_since`, which the session's tally stamps.
 const UNSTAMPED_STATUS: i64 = 0;
@@ -339,6 +340,13 @@ struct SessionStore {
     /// What the runtime serving the session holds live, which every save keeps; `None` leaves
     /// the stored permission mode, modes and peer controls as they are.
     live: Option<LiveMeta>,
+    /// See [`TabRuntime::drops_empty`]. `None` from the moment something needs the row.
+    drops_empty: Option<StoredMode>,
+    /// Whether this store wrote the record since it opened, the only one an emptied session
+    /// deletes.
+    wrote: bool,
+    /// The session's runs: an emptied record stays while one goes.
+    cancels: Option<Arc<RunCancels>>,
 }
 
 /// The session's permission mode, the mode it is in and runs in, and its peer's controls, as
@@ -520,6 +528,9 @@ impl SessionStore {
             client: None,
             selection: Arc::default(),
             live: None,
+            drops_empty: None,
+            wrote: false,
+            cancels: None,
         }
     }
 
@@ -578,10 +589,56 @@ impl SessionStore {
             })
             .map_err(|error| StorageError::Io(io::Error::other(error)))?;
         self.settle_answered();
+        if let Some(default_mode) = self.drops_empty
+            && !session_has_content(&self.session, default_mode)
+        {
+            self.drop_empty();
+            return Ok(());
+        }
+        self.wrote = true;
         self.unacked
             .push(self.writer.save_acked(Arc::new(self.session.clone())));
         self.write_goal_log();
         Ok(())
+    }
+
+    /// Writes nothing for a session with nothing in it, and deletes the record this store
+    /// wrote once nothing runs, waits or was claimed: a prompt leaves the draft empty before
+    /// its run takes it in, and the queue is empty from its claim until its run starts, and
+    /// neither gap is an emptied session. The delete supersedes every save queued before it.
+    fn drop_empty(&mut self) {
+        let Some(queue) = self.queue.as_ref().filter(|_| self.wrote) else {
+            return;
+        };
+        let sender = queue.sender();
+        let dispatch = sender.lock_dispatch();
+        let busy = !sender.is_empty()
+            || sender.is_processing()
+            || self
+                .cancels
+                .as_ref()
+                .is_none_or(|cancels| cancels.current().is_some());
+        drop(dispatch);
+        if busy {
+            return;
+        }
+        self.wrote = false;
+        let (deleted, ack) = flume::bounded(1);
+        self.writer.delete(self.session.id, move |result| {
+            let _ = deleted.send(result);
+        });
+        self.unacked = vec![ack.into()];
+    }
+
+    /// Keeps the record from now on, whatever it holds: its permissions are published against
+    /// the row, or its automations bind to it.
+    fn keep_record(&mut self) {
+        self.drops_empty = None;
+    }
+
+    /// [`Self::keep_record`], and the barrier that stores the record when it was dropping it.
+    fn keep_stored(&mut self) -> Option<Barrier> {
+        self.drops_empty.take().map(|_| self.barrier())
     }
 
     /// Keeps the first failure among the saves that answered, and drops them.
@@ -645,6 +702,7 @@ impl SessionStore {
         self.lease
             .validate(&self.dir, self.session.id)
             .map_err(|error| PermissionEditError::Storage(error.to_string()))?;
+        self.keep_record();
         self.save()
             .map_err(|error| PermissionEditError::Storage(error.to_string()))?;
         self.stored_permission_publication()
@@ -2473,6 +2531,12 @@ pub struct TabRuntime {
     /// that a session told to go closes: a tab moves in place, and only the front end knows
     /// whether another tab stays open.
     pub vacate_hook: Option<Arc<dyn VacateHook>>,
+    /// Keeps the session's record only while it holds more than a session opening in this mode
+    /// does, as a tab keeps it: a new session writes nothing until it has content, and a record
+    /// the session wrote is deleted once it holds none while nothing runs or waits, unless its
+    /// permissions were published against the row or its automations asked for it. `None`
+    /// keeps every record, as headless and ACP sessions do.
+    pub drops_empty: Option<StoredMode>,
     /// Where each rewind, revert or unrevert the runtime stored reports what it left, before
     /// it answers: a tab follows the conversation there and shows the notice.
     pub restore_reports: Option<Sender<RestoreReport>>,
@@ -4005,7 +4069,10 @@ fn session_save(store: &Arc<Mutex<Option<SessionStore>>>, errors: EnvelopeSender
             let Some(store) = store.upgrade() else {
                 return false;
             };
-            let Some(barrier) = store.lock().await.as_mut().map(SessionStore::barrier) else {
+            let Some(barrier) = store.lock().await.as_mut().map(|store| {
+                store.keep_record();
+                store.barrier()
+            }) else {
                 return false;
             };
             let Err(error) = barrier.acked().await else {
@@ -4015,6 +4082,31 @@ fn session_save(store: &Arc<Mutex<Option<SessionStore>>>, errors: EnvelopeSender
                 message: format!("{PERSIST_FAILED}: {error}"),
             });
             false
+        })
+    })
+}
+
+/// The session's answer to a workflow start: a run's row refers to the session's, so the record
+/// is kept from then on. It holds the store weakly, as [`session_save`] does.
+fn record_keeper(store: &Arc<Mutex<Option<SessionStore>>>) -> KeepRecord {
+    let store = Arc::downgrade(store);
+    Arc::new(move || {
+        let store = store.clone();
+        Box::pin(async move {
+            let store = store.upgrade().ok_or(SESSION_CLOSED)?;
+            let Some(barrier) = store
+                .lock()
+                .await
+                .as_mut()
+                .ok_or(SESSION_CLOSED)?
+                .keep_stored()
+            else {
+                return Ok(());
+            };
+            barrier
+                .acked()
+                .await
+                .map_err(|error| format!("{PERSIST_FAILED}: {error}"))
         })
     })
 }
@@ -5687,7 +5779,12 @@ impl InteractiveHandle {
         state: ClientState,
     ) -> impl Future<Output = Result<(), ControlError>> + Send + 'static + use<> {
         let swapped = self.shares.swaps.ledger.caught_up();
-        let saving = self.save_with(move |store| store.client = Some(state));
+        let saving = self.save_with(move |store| {
+            if state.keeps_record {
+                store.keep_record();
+            }
+            store.client = Some(state);
+        });
         async move {
             swapped.await;
             saving.await
@@ -6510,6 +6607,7 @@ pub async fn prepare_interactive(
         )
         .map_err(|error| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}")))?
     };
+    store.drops_empty = params.tab.drops_empty;
     store
         .verify_start_version(params.expected_write_version)
         .map_err(|error| {
@@ -6999,6 +7097,7 @@ async fn spawn_prepared_session(
     });
     session_queue.restore(&store.session.meta);
     store.queue = Some(session_queue.clone());
+    store.cancels = Some(Arc::clone(&cancels));
     let (limits, autopilot_fallback) = params
         .autopilot
         .take()
@@ -7239,6 +7338,7 @@ async fn spawn_prepared_session(
         let events = agent_tx.downgrade();
         let permissions = Arc::clone(&permissions);
         let live_resolver = live_resolver.clone();
+        let keep_record = record_keeper(&store);
         move |assembler: &TurnAssembler, cwd: PathBuf| {
             let features = assembler.base().config.features;
             if !features.enabled(Feature::Workflows) {
@@ -7276,6 +7376,7 @@ async fn spawn_prepared_session(
                     mode,
                     subagent_cancels,
                     features,
+                    keep_record: Some(Arc::clone(&keep_record)),
                 },
                 decisions: permissions.decisions(),
             })
@@ -9642,12 +9743,10 @@ async fn publish_stored_permissions(
     store: &Mutex<Option<SessionStore>>,
     permissions: &PermissionManager,
 ) {
-    let Some(publication) = store
-        .lock()
-        .await
-        .as_ref()
-        .map(SessionStore::stored_permission_publication)
-    else {
+    let Some(publication) = store.lock().await.as_mut().map(|store| {
+        store.keep_record();
+        store.stored_permission_publication()
+    }) else {
         return;
     };
     if let Err(error) =
@@ -12518,6 +12617,145 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].summary, QUEUED_PROMPT);
         assert_eq!(entries[0].controller, None);
+    }
+
+    const EMPTY_TAB_DRAFT: &str = "a draft worth a row";
+    const EMPTY_RUN_ID: u64 = 3;
+    const EMPTY_RECORD_KEPT: &str = "a session's record is kept as headless and ACP keep it";
+    const EMPTY_RECORD_DROPPED: &str = "a tab's record with nothing in it must not be stored";
+
+    /// A new session's store, which has written nothing yet.
+    fn unwritten_store(tmp: &TempDir, drops_empty: Option<StoredMode>) -> SessionStore {
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let lease = Arc::new(SessionLease::acquire(&dir, session_id()).unwrap());
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.id = session_id();
+        let mut store = SessionStore::from_session(dir, session, true, lease);
+        store.drops_empty = drops_empty;
+        store
+    }
+
+    fn stored(tmp: &TempDir) -> bool {
+        StoredSession::load(session_id(), &StateDir::from_path(tmp.path().to_path_buf())).is_ok()
+    }
+
+    #[test_case(None, true; "headless_stores_it")]
+    #[test_case(Some(StoredMode::Build), false; "a_tab_stores_nothing")]
+    fn an_empty_session_is_stored_unless_its_tab_drops_it(
+        drops_empty: Option<StoredMode>,
+        kept: bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = unwritten_store(&tmp, drops_empty);
+
+        store.save().unwrap();
+
+        let message = if kept {
+            EMPTY_RECORD_KEPT
+        } else {
+            EMPTY_RECORD_DROPPED
+        };
+        assert_eq!(stored(&tmp), kept, "{message}");
+    }
+
+    /// What the session is doing when its tab empties it.
+    enum Activity {
+        Idle,
+        Running,
+        /// A prompt the tab shows waits in the queue, outside the record.
+        Waiting,
+        /// The runtime claimed a prompt and has not started its run: the queue is empty.
+        Claimed,
+    }
+
+    /// A prompt empties the draft before the run that takes it in shows in the history, so a
+    /// record emptied while a prompt waits, is claimed, or runs is no abandoned session.
+    #[test_case(Activity::Idle; "idle")]
+    #[test_case(Activity::Running; "while_a_run_goes")]
+    #[test_case(Activity::Waiting; "while_a_prompt_waits")]
+    #[test_case(Activity::Claimed; "while_a_claimed_prompt_waits_for_its_run")]
+    fn a_tab_deletes_the_record_it_emptied_only_while_idle(activity: Activity) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = unwritten_store(&tmp, Some(StoredMode::Build));
+        let (queue, receiver) = detached_queue();
+        if matches!(activity, Activity::Waiting | Activity::Claimed) {
+            queue
+                .sender()
+                .push(displayed(prompt(QUEUED_PROMPT), EMPTY_RUN_ID));
+        }
+        if matches!(activity, Activity::Claimed) {
+            assert!(!receiver.claim_idle(EMPTY_RUN_ID).is_empty());
+        }
+        store.queue = Some(queue);
+        let cancels = Arc::new(RunCancels::default());
+        store.cancels = Some(Arc::clone(&cancels));
+        store.session.meta.input_draft = Some(EMPTY_TAB_DRAFT.into());
+        store.save().unwrap();
+        assert!(stored(&tmp), "{EMPTY_RECORD_KEPT}");
+        let _run = matches!(activity, Activity::Running).then(|| cancels.arm(EMPTY_RUN_ID));
+
+        store.session.meta.input_draft = None;
+        store.save().unwrap();
+
+        let kept = !matches!(activity, Activity::Idle);
+        assert_eq!(stored(&tmp), kept, "{EMPTY_RECORD_DROPPED}");
+    }
+
+    /// Conversation grants are fenced against the session's row, so publishing them stores an
+    /// empty session, and its row outlives whatever empties it next.
+    #[test]
+    fn publishing_permissions_keeps_an_empty_tab_on_disk() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = unwritten_store(&tmp, Some(StoredMode::Build));
+        let (queue, _receiver) = detached_queue();
+        store.queue = Some(queue);
+        store.cancels = Some(Arc::default());
+
+        let publication = store.permission_publication().unwrap();
+        store.save().unwrap();
+
+        assert!(publication.snapshot().unwrap().revision.row_present);
+        assert!(stored(&tmp), "{EMPTY_RECORD_KEPT}");
+    }
+
+    /// The runtime publishes a tab's permissions on the row its first run stored, so that row
+    /// outlives whatever empties the session next.
+    #[test]
+    fn a_runtime_publication_keeps_its_tab_on_disk() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = unwritten_store(&tmp, Some(StoredMode::Build));
+        let (queue, _receiver) = detached_queue();
+        store.queue = Some(queue);
+        store.cancels = Some(Arc::default());
+        store.session.meta.input_draft = Some(EMPTY_TAB_DRAFT.into());
+        store.save().unwrap();
+        let store = Mutex::new(Some(store));
+        let permissions = permission_manager();
+
+        smol::block_on(publish_stored_permissions(&store, &permissions));
+        let mut store = store.into_inner().unwrap();
+        store.session.meta.input_draft = None;
+        store.save().unwrap();
+
+        assert!(permissions.is_published());
+        assert!(stored(&tmp), "{EMPTY_RECORD_KEPT}");
+    }
+
+    /// A record the tab opened rather than wrote may be all that is left of what another
+    /// writer kept, so emptying the tab leaves it alone.
+    #[test]
+    fn a_tab_keeps_an_empty_record_it_did_not_write() {
+        let tmp = TempDir::new().unwrap();
+        store_in(&tmp).save().unwrap();
+        let mut store = store_in(&tmp);
+        store.drops_empty = Some(StoredMode::Build);
+        let (queue, _receiver) = detached_queue();
+        store.queue = Some(queue);
+        store.cancels = Some(Arc::default());
+
+        store.save().unwrap();
+
+        assert!(stored(&tmp), "{EMPTY_RECORD_KEPT}");
     }
 
     #[test]
@@ -19046,6 +19284,7 @@ return { report: first.output };
                     images: Vec::new(),
                     paste_ranges: Vec::new(),
                 }],
+                keeps_record: false,
             };
 
             command(&handle, |reply| SessionCommand::SetMode {
@@ -21876,8 +22115,13 @@ return { report: first.output };
         });
     }
 
-    #[test]
-    fn a_save_request_saves_the_session_before_its_arming_binds_and_a_resume_rearms_it() {
+    /// A tab writes nothing for a session with nothing in it, so its first arming is what
+    /// asks for the row, and the row stays once the arming binds to it.
+    #[test_case(None; "headless")]
+    #[test_case(Some(StoredMode::Build); "a_tab_dropping_empty_sessions")]
+    fn a_save_request_saves_the_session_before_its_arming_binds_and_a_resume_rearms_it(
+        drops_empty: Option<StoredMode>,
+    ) {
         smol::block_on(async {
             let fixture = AutomationFixture::default();
             write_script(
@@ -21890,12 +22134,13 @@ return { report: first.output };
             let unsaved = StoredSession::new(MODEL_SPEC, &fixture.project().to_string_lossy());
             let session = unsaved.id;
             let lease = Arc::new(SessionLease::acquire(fixture.state_dir(), session).unwrap());
-            let store =
+            let mut store =
                 SessionStore::from_session(fixture.state_dir().clone(), unsaved, true, lease);
+            store.drops_empty = drops_empty;
             let (work, automations, host, store) = served(&fixture, store).await;
 
             automations.handle().request(arm(GREETER)).await.unwrap();
-            firing(&host, GREETER, FiringStatus::Completed).await;
+            within(SAVED_FIRST, firing(&host, GREETER, FiringStatus::Completed)).await;
             assert!(
                 StoredSession::load(session, fixture.state_dir()).is_ok(),
                 "{SAVED_FIRST}"
