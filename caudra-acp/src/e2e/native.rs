@@ -21,7 +21,7 @@ use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::session::{
     NativeSubscription, SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
 };
-use caudra_agent::types::AgentEvent;
+use caudra_agent::types::{AgentEvent, Answerer};
 use caudra_agent::{AgentConfig, AgentInput, AgentMode, StoredSession};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
@@ -35,8 +35,12 @@ use serde_json::{Value, json};
 use smol::{Timer, future};
 use test_case::test_case;
 
-use super::{Host, PRIVATE_DIR_MODE, Reply, is_response, methods, params, update_kind, updates};
+use super::{
+    Host, PRIVATE_DIR_MODE, REQUEST_PERMISSION, Reply, is_response, methods, params, update_kind,
+    updates,
+};
 use crate::AcpParams;
+use crate::asks::NATIVE_PERMISSION_RESOLVED;
 use crate::locked;
 use crate::owner::{AdoptedSession, NativeAttachment, SessionResources, SessionView};
 use crate::server::{
@@ -61,6 +65,8 @@ const ADOPTED: &str = "the tab's adoption registers the session it attached";
 const HELD_PROMPT: &str = "the tab still holds this";
 const HELD_REPLY: &str = "Held.";
 const STORED_PROMPT: &str = "storage holds only this";
+const GUARDED_CALL: &str = "toolu_guarded";
+const ALLOW_ONCE: &str = "allow_once";
 const HELD_ONLY: &str =
     "an attached session runs on the conversation its tab holds, never on what storage holds";
 
@@ -654,5 +660,37 @@ fn a_tab_session_registers_with_the_tabs_peer_host() {
 
         assert!(while_running.is_err(), "the session holds its registration");
         assert!(once_stopped.is_ok(), "{:?}", once_stopped.err());
+    });
+}
+
+/// A tab's agent asks its own questions and permissions, so an ACP client attached to the tab's
+/// session is told who settled each, even one it answered itself.
+#[test]
+fn a_tab_session_tells_its_clients_who_answered_a_permission() {
+    super::isolated(|| {
+        let host = Host::start();
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, TabParams::default());
+        let sid = json!(attachment.events.snapshot.session_id.unwrap().to_string());
+        client.reopen(methods::SESSION_RESUME, &sid, &cwd);
+        script.reply(Reply::Tool { id: GUARDED_CALL });
+        script.reply(Reply::Text(REPLY));
+        let prompt = client.prompt(&sid, PROMPT);
+        let frames = client.turn(prompt, ALLOW_ONCE);
+        host.shutdown();
+
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["method"] == REQUEST_PERMISSION),
+            "{frames:#?}"
+        );
+        let resolved = &frames
+            .iter()
+            .find(|frame| frame["method"] == NATIVE_PERMISSION_RESOLVED)
+            .unwrap_or_else(|| panic!("{frames:#?}"))["params"];
+        assert_eq!(resolved["sessionId"], sid);
+        assert_eq!(resolved["by"], json!(Answerer::User));
     });
 }

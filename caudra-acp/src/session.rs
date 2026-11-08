@@ -141,6 +141,8 @@ pub(crate) struct SessionState {
     pub(crate) mcp: Live<McpHandle>,
     /// The servers in `mcp` are a native tab's, which its front end shuts down.
     pub(crate) shares_mcp: bool,
+    /// A native tab opened the session, so its agent asks its questions itself.
+    pub(crate) tab: bool,
     pub(crate) current_mode: LiveMode,
     /// Outlives mode switches, so each return to Plan revises the same plan.
     pub(crate) plan: Option<PlanTarget>,
@@ -181,6 +183,7 @@ impl SessionState {
             ),
             mcp: Live::from(session.mcp),
             shares_mcp: false,
+            tab: false,
             current_mode: LiveMode::new(session.mode),
             plan: None,
             model: session.model,
@@ -609,6 +612,7 @@ impl SessionState {
                 cancels: Arc::clone(&handle.cancels),
                 queue: handle.queue.clone(),
                 media: MediaStore::new(&handle.state_dir),
+                tab: self.tab,
             },
             Owner::Adopted {
                 control, resources, ..
@@ -699,6 +703,7 @@ pub(crate) enum PumpSource {
         queue: SessionQueue,
         /// Where the echo of a prompt a run took keeps its images.
         media: MediaStore,
+        tab: bool,
     },
     Adopted {
         control: Arc<dyn SessionControl>,
@@ -708,6 +713,12 @@ pub(crate) enum PumpSource {
 }
 
 impl PumpSource {
+    /// Whether the agent asks its questions itself rather than through the client's question
+    /// tools, so the pump shows them to the session's clients and tells them who settled each.
+    fn shows_native_questions(&self) -> bool {
+        matches!(self, Self::Adopted { .. } | Self::Spawned { tab: true, .. })
+    }
+
     async fn announced(&self) -> Wake {
         match self {
             Self::Spawned { runs, .. } => runs
@@ -1046,7 +1057,7 @@ impl EventPump {
             if let AgentEvent::SessionState(_) | AgentEvent::AsideStep(_) = &event {
                 continue;
             }
-            if matches!(source, PumpSource::Adopted { .. }) {
+            if source.shows_native_questions() {
                 match &event {
                     AgentEvent::Question(question) => {
                         present_native_question(
@@ -1704,11 +1715,13 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
+    use caudra_agent::session::control::SessionRequest;
     use caudra_agent::session::{
         SelectedMode, SessionEvents, SessionGoal, SessionReadResources, SessionSelection,
         SessionStateChange,
     };
-    use caudra_agent::tools::{ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
+    use caudra_agent::tools::test_support::stub_ctx;
+    use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{
         AnswerKind, Answerer, AskedQuestion, QuestionDelivery, QuestionEvent, QuestionSource,
         ToolDoneEvent, ToolStartEvent, TurnCompleteEvent,
@@ -1735,12 +1748,12 @@ mod tests {
 
     use super::*;
     use crate::activity::{ActivityChange, ActivitySink, SessionActivity};
-    use crate::asks::{NATIVE_QUESTION, permission_scope_summary};
+    use crate::asks::{ClientProfile, NATIVE_QUESTION, permission_scope_summary};
     use crate::child_work::SUBAGENT_FINISHED;
     use crate::errors::DATA_DETAILS;
     use crate::lifecycle::{STOP_WITHIN, close_session};
     use crate::outbound::{
-        AskKind, BOUNDARY_METHOD, CANCEL_REQUEST_METHOD, ConnectionId, Frame,
+        AskCaps, AskKind, BOUNDARY_METHOD, CANCEL_REQUEST_METHOD, ConnectionId, Frame,
         REQUEST_RESOLVED_METHOD,
     };
     use crate::restore::{restored_mode, restored_plan};
@@ -1800,6 +1813,8 @@ mod tests {
     const PRIVATE_ANSWER: &str = "private-native-answer-never-broadcast";
     const SECRET_NAME: &str = "DEPLOY_TOKEN";
     const NATIVE_QUESTION_FRAME: &str = "native question frame";
+    const ELICITATION_METHOD: &str = "elicitation/create";
+    const ASKED_ONCE: &str = "a native client is asked each question once, by its question tool";
     const BACKGROUND_SWAP: &str = "replacement background task completion";
     const SHELL_TIMEOUT_MS: u64 = 5_000;
     const SHELL_MODE: &str = "build";
@@ -1861,6 +1876,7 @@ mod tests {
                 cancels: Arc::default(),
                 queue: AgentQueue::detached().queue,
                 media: MediaStore::new(&state_dir()),
+                tab: false,
             },
             drain_timeout: DRAIN_TIMEOUT,
             outbound,
@@ -2065,6 +2081,43 @@ mod tests {
         }
     }
 
+    /// Who owns a session whose agent asks its questions itself.
+    #[derive(Clone, Copy)]
+    enum NativeAsker {
+        Adopted,
+        Tab,
+    }
+
+    impl NativeAsker {
+        /// Who `connection`'s answer is credited to. A Spawned owner credits the user, as it
+        /// does for every native session.
+        fn credits(self, connection: ConnectionId) -> Answerer {
+            match self {
+                Self::Adopted => Answerer::Controller {
+                    label: format!("ACP {connection}"),
+                },
+                Self::Tab => Answerer::User,
+            }
+        }
+
+        /// Whether the connection that answered first is told the question was resolved too.
+        fn dismisses_winner(self) -> bool {
+            matches!(self, Self::Adopted)
+        }
+    }
+
+    /// Hands the test session to `asker`. An adopted owner's control stays open while the
+    /// returned receiver lives.
+    fn asked_by(test: &mut TestServer, asker: NativeAsker) -> Option<Receiver<SessionRequest>> {
+        match asker {
+            NativeAsker::Adopted => Some(test.adopt_session_control()),
+            NativeAsker::Tab => {
+                test.session_mut().tab = true;
+                None
+            }
+        }
+    }
+
     #[test_case(false, false, QuestionDelivery::Blocking; "acp_answers_blocking")]
     #[test_case(true, false, QuestionDelivery::Blocking; "native_answers_blocking")]
     #[test_case(false, false, QuestionDelivery::Deferrable; "acp_answers_deferrable")]
@@ -2076,9 +2129,32 @@ mod tests {
         subagent: bool,
         delivery: QuestionDelivery,
     ) {
+        native_questions_replay_and_resolve(NativeAsker::Adopted, native_wins, subagent, delivery);
+    }
+
+    #[test_case(false, false, QuestionDelivery::Blocking; "acp_answers_blocking")]
+    #[test_case(true, false, QuestionDelivery::Blocking; "native_answers_blocking")]
+    #[test_case(false, false, QuestionDelivery::Deferrable; "acp_answers_deferrable")]
+    #[test_case(true, false, QuestionDelivery::Deferred { task_id: TASK_CALL.into(), docked: true }; "native_answers_deferred")]
+    #[test_case(false, true, QuestionDelivery::Blocking; "acp_answers_subagent")]
+    #[test_case(true, true, QuestionDelivery::Blocking; "native_answers_subagent")]
+    fn tab_native_questions_replay_and_resolve_without_broadcasting_answers(
+        native_wins: bool,
+        subagent: bool,
+        delivery: QuestionDelivery,
+    ) {
+        native_questions_replay_and_resolve(NativeAsker::Tab, native_wins, subagent, delivery);
+    }
+
+    fn native_questions_replay_and_resolve(
+        asker: NativeAsker,
+        native_wins: bool,
+        subagent: bool,
+        delivery: QuestionDelivery,
+    ) {
         smol::block_on(async {
             let mut test = Box::new(TestServer::with_session());
-            let _requests = test.adopt_session_control();
+            let _control = asked_by(&mut test, asker);
             let (publisher, _, events) = SessionEvents::channel(Default::default());
             let pump = EventPump {
                 events,
@@ -2130,14 +2206,12 @@ mod tests {
             assert!(locked(&test.session().pending).asks.contains_key(&id));
 
             let raw = json!({"id": id, "result": {"reply": PRIVATE_ANSWER}});
-            let by = if native_wins {
+            let (by, first_response) = if native_wins {
                 assert!(broker.answer(answer.request_id(), PRIVATE_ANSWER.into()));
-                Answerer::User
+                (Answerer::User, ConnectionId::TEST)
             } else {
                 test.server.server.handle_response(other, &raw);
-                Answerer::Controller {
-                    label: format!("ACP {other}"),
-                }
+                (asker.credits(other), other)
             };
             test.server.handle_response(&raw);
             test.server.server.handle_response(other, &raw);
@@ -2151,11 +2225,15 @@ mod tests {
             resolved.subagent = child;
             publisher.send(resolved).unwrap();
 
-            for frames in [&test.frames, &other_frames] {
-                let dismissal = native_question_frame(frames).await;
-                // An ACP response may dismiss the cards before the native winner's event is pumped.
-                assert_eq!(dismissal["method"], REQUEST_RESOLVED_METHOD);
-                assert_eq!(dismissal["params"]["requestId"], id);
+            for (connection, frames) in [(ConnectionId::TEST, &test.frames), (other, &other_frames)]
+            {
+                if asker.dismisses_winner() || connection != first_response {
+                    let dismissal = native_question_frame(frames).await;
+                    // An ACP response may dismiss the cards before the native winner's event is pumped.
+                    assert_eq!(dismissal["method"], REQUEST_RESOLVED_METHOD);
+                    assert_eq!(dismissal["params"]["requestId"], id);
+                    assert!(!dismissal.to_string().contains(PRIVATE_ANSWER));
+                }
                 let resolved = native_question_frame(frames).await;
                 assert_eq!(resolved["method"], NATIVE_QUESTION_RESOLVED);
                 assert_eq!(
@@ -2167,7 +2245,6 @@ mod tests {
                         "by": by,
                     })
                 );
-                assert!(!dismissal.to_string().contains(PRIVATE_ANSWER));
                 assert!(!resolved.to_string().contains(PRIVATE_ANSWER));
                 assert!(frames.is_empty());
             }
@@ -2190,9 +2267,19 @@ mod tests {
     #[test_case(true; "answered_natively")]
     #[test_case(false; "withdrawn_natively")]
     fn adopted_native_questions_dismiss_cards_without_an_acp_response(answered: bool) {
+        native_questions_dismiss_cards(NativeAsker::Adopted, answered);
+    }
+
+    #[test_case(true; "answered_natively")]
+    #[test_case(false; "withdrawn_natively")]
+    fn tab_native_questions_dismiss_cards_without_an_acp_response(answered: bool) {
+        native_questions_dismiss_cards(NativeAsker::Tab, answered);
+    }
+
+    fn native_questions_dismiss_cards(asker: NativeAsker, answered: bool) {
         smol::block_on(async {
             let mut test = Box::new(TestServer::with_session());
-            let _requests = test.adopt_session_control();
+            let _control = asked_by(&mut test, asker);
             let (other, other_frames) = test.connect();
             assert!(
                 test.session()
@@ -2240,6 +2327,62 @@ mod tests {
             }
             assert!(locked(&test.session().pending).asks.is_empty());
             drop(sender);
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+        });
+    }
+
+    /// A native client asks through its own question tool, so it never hears the agent's
+    /// question event a second time.
+    #[test]
+    fn a_native_session_asks_each_question_once_through_the_client_tool() {
+        smol::block_on(async {
+            let mut test = Box::new(TestServer::with_session());
+            test.session().outbound.renders(&AskCaps {
+                form: true,
+                ..AskCaps::default()
+            });
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let pump = smol::spawn(
+                EventPump {
+                    events,
+                    ..test.session_mut().event_pump(no_server(), None)
+                }
+                .run(),
+            );
+            let client = ClientProfile {
+                elicits_form: true,
+                ..ClientProfile::default()
+            };
+            let (_, tools) =
+                client.question_tools(&test.session().outbound, &test.session().pending);
+            let mut ctx = stub_ctx(&AgentMode::Build);
+            ctx.session_id = Some(test.session().owner.session().clone());
+            ctx.answers = Some(test.session().owner.answers());
+            ctx.event_tx = EventSender::new(publisher.clone(), PROMPTED_RUN);
+            let input = json!({"questions": [{"question": TITLE}]});
+            let (_, asked) = future::zip(tools[QUESTION_TOOL_NAME].call(input, ctx), async {
+                let mut asked = vec![native_question_frame(&test.frames).await];
+                publisher
+                    .send(envelope(AgentEvent::TextDelta {
+                        text: END_MARKER.into(),
+                    }))
+                    .unwrap();
+                loop {
+                    let frame = native_question_frame(&test.frames).await;
+                    if frame["params"]["update"]["content"]["text"] == END_MARKER {
+                        break;
+                    }
+                    asked.push(frame);
+                }
+                test.server.handle_response(
+                    &json!({"id": asked[0]["id"], "result": {"action": "cancel"}}),
+                );
+                asked
+            })
+            .await;
+            let methods: Vec<_> = asked.iter().map(|frame| &frame["method"]).collect();
+            assert_eq!(methods, [ELICITATION_METHOD], "{ASKED_ONCE}");
+            drop(publisher);
             settled(PUMP_DID_NOT_CLOSE, pump).await;
         });
     }

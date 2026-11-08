@@ -763,6 +763,7 @@ impl TestServer {
             owner: crate::owner::Owner::sharing(handle),
             mcp: Live::default(),
             shares_mcp: false,
+            tab: false,
             current_mode: LiveMode::default(),
             plan: None,
             model: Model::from_spec(SELECTED_SPEC).unwrap(),

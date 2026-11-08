@@ -1304,6 +1304,7 @@ impl Starter<'_> {
             owner: Owner::sharing(handle),
             mcp,
             shares_mcp,
+            tab: self.ctx.tab.is_some(),
             current_mode: mode,
             plan: None,
             model,
