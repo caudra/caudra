@@ -193,8 +193,11 @@ impl AgentError {
     /// A failure that waiting cures without anyone's help: the path to the
     /// provider is down, or the provider named an outage or a limit that
     /// lifts. A 500 is left out because a request that crashes the provider
-    /// crashes it again.
+    /// crashes it again, and a missing model because waiting never brings it.
     pub fn is_outage(&self) -> bool {
+        if self.is_model_unavailable() {
+            return false;
+        }
         match self {
             Self::Io(_) | Self::Http(_) | Self::Timeout { .. } => true,
             Self::Api {
@@ -622,6 +625,9 @@ mod tests {
         r#"{"code":"subscription:free-usage-exhausted","message":"Please try again later."}"#;
     const NESTED_FREE_USAGE_EXHAUSTED_BODY: &str =
         r#"{"error":{"code":"subscription:free-usage-exhausted"}}"#;
+    const MODEL_GONE_TEXT: &str = "The model does not exist";
+    const MODEL_GONE_BODY: &str =
+        r#"{"error":{"code":"model_not_found","message":"model 'qwen' not found"}}"#;
 
     #[test_case(AgentError::api(401, BODY), Some(UserFailure::Auth) ; "rejected_credentials")]
     #[test_case(AgentError::api(401, GATEWAY_HTML), Some(UserFailure::Auth) ; "gateway_rejected_credentials")]
@@ -967,6 +973,14 @@ mod tests {
     #[test_case(400, false ; "bad_request")]
     fn outage_statuses_retry_until_cancelled(status: u16, expected: bool) {
         assert_eq!(api(status).is_outage(), expected);
+    }
+
+    #[test_case(503, MODEL_GONE_TEXT ; "unavailable_text")]
+    #[test_case(503, MODEL_GONE_BODY ; "unavailable_structured")]
+    fn a_missing_model_keeps_the_retry_budget(status: u16, message: &str) {
+        let error = api_msg(status, message);
+        assert!(error.is_retryable());
+        assert!(!error.is_outage());
     }
 
     #[test]
