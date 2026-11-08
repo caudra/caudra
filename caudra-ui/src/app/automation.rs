@@ -24,7 +24,6 @@ use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::peers::{AssignedWork, WorkPause, WorkReported, WorkState};
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::session::control::AutomationControl;
-use caudra_agent::session::persist::Barrier;
 use caudra_agent::session::{ObservedSession, SessionAutomations};
 use caudra_automation::event::{
     GoalView, HeldWork, InputKind, PausedWork, SessionStatus, SessionView, StartedBy, TurnOutcome,
@@ -43,7 +42,6 @@ use caudra_storage::id::CaudraId;
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use super::permission_editor::ConversationPermissions;
 use super::{AUTOMATION_NOTICE_PREFIX, App, PendingInput};
 use crate::components::automation_inspector::AutomationAction;
 use crate::components::command::words::{ARM_ARG, DISARM_ARG};
@@ -52,7 +50,6 @@ use crate::components::status_bar::AutomationChip;
 use crate::components::{Action, Overlay, Status, escape_terminal_controls};
 use crate::repaint::{Cadence, Dirty};
 
-pub(super) const SAVE_FAILED: &str = "Automations need this session saved, and saving it failed";
 pub(super) const UNAVAILABLE_MSG: &str = "Automations are unavailable in this session";
 pub(super) const AUTOMATIONS_USAGE: &str = "Usage: /automations [arm NAME [{json}] | disarm NAME]";
 pub(super) const ARGS_NOT_JSON: &str = "Automation args are not valid JSON: ";
@@ -73,8 +70,6 @@ const REPLY_MISSING: &str = "the automation runtime must answer a request in fli
 #[derive(Default)]
 pub(crate) struct AutomationLink {
     automations: Option<Arc<SessionAutomations>>,
-    /// The save a `SaveSession` asked for, on its way to disk.
-    saving: Option<AutomationSave>,
     /// The consumer groups the session takes work from, as its peer registration last had them.
     groups: Vec<String>,
     /// The item a run took in, and the paused items the history last answered with, both moved
@@ -85,13 +80,6 @@ pub(crate) struct AutomationLink {
     unseen_failures: usize,
     /// When each automation's failure last flashed.
     failure_flashes: HashMap<String, Instant>,
-}
-
-/// A save for the automations that asked for it: they hear `Saved` once it and the rows queued
-/// before it are on disk.
-struct AutomationSave {
-    automations: Arc<SessionAutomations>,
-    barrier: Barrier,
 }
 
 /// Where an answer lands: in the inspector, or as a flash for the command that asked.
@@ -286,7 +274,8 @@ impl App {
     /// chip follows it.
     pub(crate) fn handle_automation_event(&mut self, event: AutomationEvent) -> Dirty {
         match event {
-            AutomationEvent::SaveSession => self.save_for_automations(),
+            // The session's runtime answers it, having saved the record itself.
+            AutomationEvent::SaveSession => {}
             AutomationEvent::Notice {
                 automation, text, ..
             } => self.flash(format!(
@@ -354,7 +343,7 @@ impl App {
     /// keeps the chip on the mirror: a session change replaces the runtime without an event to
     /// say so.
     pub(super) fn poll_automations(&mut self) -> Dirty {
-        let mut dirty = self.land_automation_save() | self.open_booted_inspector();
+        let mut dirty = self.open_booted_inspector();
         while let Ok(reply) = self.automation.replies.rx.try_recv() {
             self.land_automation_reply(reply);
             dirty = Dirty::YES;
@@ -388,13 +377,11 @@ impl App {
         }
     }
 
-    /// A request or a save in flight is looked at on the pending frame, so its answer lands
-    /// promptly rather than on the inspector's one-second clock.
+    /// A request in flight is looked at on the pending frame, so its answer lands promptly
+    /// rather than on the inspector's one-second clock.
     pub(super) fn automation_cadence(&self) -> Cadence {
         Cadence::when(
-            self.automation.replies.awaited()
-                || self.automation.saving.is_some()
-                || self.automation_inspector.awaits_boot(),
+            self.automation.replies.awaited() || self.automation_inspector.awaits_boot(),
             Cadence::PENDING,
         )
     }
@@ -538,56 +525,6 @@ impl App {
                 self.open_workflow_inspector(Some(&run_id));
             }
         }
-    }
-
-    /// The runtime writes nothing until the session has its row, so it hears `Saved` only once
-    /// a save went through, behind a barrier as headless answers it. Publishing a session's
-    /// permissions saves it first; any other session saves its record as it stands now, its
-    /// automation controls included, and the answer lands on a later tick.
-    fn save_for_automations(&mut self) {
-        let Some(automations) = self.session_automations().cloned() else {
-            return;
-        };
-        let publishing = !self.runtime_records_events()
-            && matches!(
-                self.conversation_permissions,
-                ConversationPermissions::Pending
-            );
-        if let Err(error) = self.publish_conversation_permissions() {
-            self.flash(format!("{SAVE_FAILED}: {error}"));
-            return;
-        }
-        if publishing {
-            automations.handle().signal(SessionSignal::Saved);
-            return;
-        }
-        self.update_record();
-        let ack = self.save_answered();
-        let barrier = self.storage_writer.barrier(vec![ack], None);
-        self.automation.saving = Some(AutomationSave {
-            automations,
-            barrier,
-        });
-    }
-
-    /// Tells the automations that asked for a save once it is on disk, or says it failed.
-    fn land_automation_save(&mut self) -> Dirty {
-        let Some(result) = self
-            .automation
-            .saving
-            .as_mut()
-            .and_then(|saving| saving.barrier.answered())
-        else {
-            return Dirty::NO;
-        };
-        let Some(AutomationSave { automations, .. }) = self.automation.saving.take() else {
-            return Dirty::NO;
-        };
-        match result {
-            Ok(()) => automations.handle().signal(SessionSignal::Saved),
-            Err(error) => self.flash(format!("{SAVE_FAILED}: {error}")),
-        }
-        Dirty::YES
     }
 
     /// Brings the runtime up to date with what the event loop sees each tick: the facts its

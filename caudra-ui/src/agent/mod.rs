@@ -1100,6 +1100,7 @@ mod tests {
     const AUTOMATION_EVENTS_STOPPED: &str = "the automation runtime stopped publishing";
     const ONE_ACTION: &str = "the firing made one call";
     const RUN_REACHED: &str = "the start reached the session's workflow runtime";
+    const EMPTY_TAB_STORED: &str = "an arming must store the empty session it binds to";
     const NO_FIRING_FOR_TEARDOWN: &str =
         "a run interrupted by the shutdown must not reach automations that are going away";
     const PLAN_KEEPS_WORK: &str = "a TUI session entering plan must keep its workflow runs going";
@@ -2647,6 +2648,26 @@ mod tests {
                 .iter()
                 .any(|run| run.run_id == run_id),
             "{RUN_REACHED}"
+        );
+        handles.close();
+    }
+
+    /// A tab writes nothing for a session with nothing in it, so the arming it opens with asks
+    /// for the row, and the session's runtime stores it before the arming fires.
+    #[test]
+    fn an_empty_tabs_arming_fires_once_its_runtime_stored_the_session() {
+        let (mut app, mut tab) = stub_tab();
+        app.features = FeatureFlags::all();
+        tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
+        let fixture = AutomationFixture::default();
+        fixture.script(&fixture.user_scripts(), STARTER, STARTER_FIELDS, START_BODY);
+
+        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER, true);
+        only_action(&handles, STARTER);
+
+        assert!(
+            AppSession::load(app.state.session.id, &app.storage).is_ok(),
+            "{EMPTY_TAB_STORED}"
         );
         handles.close();
     }
