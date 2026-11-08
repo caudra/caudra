@@ -67,6 +67,7 @@ use caudra_agent::context::{
     ContextUsage, ContextWindow, RequestPrefix,
 };
 use caudra_agent::decisions::Decisions;
+use caudra_agent::headless::Submitting;
 use caudra_agent::mcp::config::{McpConfigSource, McpReviewSummary};
 use caudra_agent::permissions::pattern_recognition::{
     CandidateEvidence, InvocationOutcome, ObservationProvenance, PatternCandidate, SupportCount,
@@ -1339,9 +1340,9 @@ mod background_runtime {
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
         ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, QueueControl,
-        QueueRefusal, RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl,
-        TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, WorkflowControl,
-        WorkflowFuture,
+        QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl, SessionCommand,
+        SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
+        TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
     };
     use caudra_agent::session::transition::Swap;
     use caudra_agent::session::{
@@ -2781,6 +2782,8 @@ mod background_runtime {
     const SAVED_AT_ONCE: &str = "a limit the goal panel sets is saved as it is set";
     const REFUSED_AS_THE_TAB_REFUSES: &str =
         "the runtime refuses a goal for as long as the tab refuses submissions";
+    const QUEUED_BEHIND_THE_CHOICE: &str =
+        "a controller's prompt queues behind a plan choice, which refuses only a goal";
 
     fn autopilot_tab(engaged: bool) -> (Box<App>, AgentHandles, Tab) {
         let (app, handles, _history, _requests, tab) = live_app_with(
@@ -3012,6 +3015,53 @@ mod background_runtime {
                 "{REFUSED_AS_THE_TAB_REFUSES}"
             );
             assert!(app.state.goal.snapshot().is_none());
+        }));
+    }
+
+    #[test]
+    fn the_runtime_queues_a_controller_prompt_while_the_tab_waits_on_a_plan_choice() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) = live_app(true);
+            in_force_build(&mut app, &handles);
+            app.status = Status::Streaming;
+            app.enter_plan();
+            let outcome = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            });
+            assert!(matches!(outcome, SubmitOutcome::NeedsModeDecision(_)));
+            app.handle_submit_outcome(outcome);
+
+            let (reply, answer) = ControlReply::channel();
+            app.session_runtime
+                .as_ref()
+                .unwrap()
+                .request(
+                    SessionCommand::Queue(QueueRequest::Submit {
+                        prompt: QueuePrompt::Draft(QueuedMessage {
+                            text: RUNTIME_GOAL.into(),
+                            images: Vec::new(),
+                            mentions: Vec::new(),
+                            commits: Vec::new(),
+                            paste_ranges: Vec::new(),
+                        }),
+                        admission: PromptAdmission::Queue,
+                        controller: None,
+                        reply,
+                    })
+                    .into(),
+                )
+                .unwrap();
+            let admitted = answer.recv_async().await.unwrap().unwrap();
+
+            assert!(
+                matches!(admitted.outcome, QueueOutcome::Queued(_)),
+                "{QUEUED_BEHIND_THE_CHOICE}: {:?}",
+                admitted.outcome
+            );
         }));
     }
 
@@ -14509,8 +14559,8 @@ fn attached_at_startup() -> App {
     app
 }
 
-/// The refusal the tab hands its session runtime refuses a goal while the saved-network gate
-/// holds the session's sandbox, as the tab refuses a submission then.
+/// The refusal the tab hands its session runtime refuses a prompt and a goal while the
+/// saved-network gate holds the session's sandbox, as the tab refuses a submission then.
 #[test_case(0, None ; "open")]
 #[test_case(1, Some(NETWORK_PENDING) ; "pending")]
 fn a_sandbox_network_gate_refuses_what_the_runtime_admits(pending: usize, refused: Option<&str>) {
@@ -14519,7 +14569,9 @@ fn a_sandbox_network_gate_refuses_what_the_runtime_admits(pending: usize, refuse
 
     app.sandbox_live.network_gate.lock().unwrap().pending = pending;
 
-    assert_eq!(refusal(), refused);
+    for submitting in [Submitting::Prompt, Submitting::Goal] {
+        assert_eq!(refusal(submitting), refused, "{submitting:?}");
+    }
     assert_eq!(app.sandbox_network_dispatch_blocker(), refused);
 }
 

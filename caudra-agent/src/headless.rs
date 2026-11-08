@@ -146,9 +146,9 @@ use crate::session::control::{
     WorkspaceRebindTarget,
 };
 use crate::session::control::{
-    EMPTY_PROMPT_ERR, GoalAdmission, PLAN_TARGET_ERR, QueueAdmission, QueueControl, QueueItem,
-    QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRemoval, QueueRequest,
-    QueuedMessage, TASK_UNAVAILABLE,
+    EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, GoalAdmission, PLAN_TARGET_ERR, QueueAdmission,
+    QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRemoval,
+    QueueRequest, QueuedMessage, TASK_UNAVAILABLE,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::{PeerHold, PeerRegistrar, PeerSlot};
@@ -163,7 +163,7 @@ use crate::session::scheduler::{
     WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
     suppression_after_done,
 };
-use crate::session::session_queue::{QueueGenerations, SessionQueue};
+use crate::session::session_queue::{QueueGenerations, SessionQueue, drafted_input};
 use crate::session::sidecars::{slot_resolver, task_context, task_host};
 use crate::session::transition::{BoundarySwap, LiveSession, Swap, WorkspaceReservation};
 use crate::session::turn::{
@@ -2560,8 +2560,8 @@ pub struct TabRuntime {
     /// The client that observes what the session's automations see itself, and says when a
     /// `next` delivery may take a turn.
     pub client_automations: Option<Arc<ClientAutomations>>,
-    /// Why the front end refuses what a person submits now, such as a choice it still waits on
-    /// or a network change its sandbox is making. A goal set meanwhile is refused with it.
+    /// Why the front end refuses what a person submits now, such as a network change its
+    /// sandbox is making, or a goal while a choice waits on a person.
     pub submission_refusal: Option<SubmissionRefusal>,
     /// Starts the session without background tasks, as a front end that exits once its work
     /// is done asks.
@@ -2583,7 +2583,15 @@ pub struct ClientImplement {
 }
 
 /// Why the front end refuses what a person submits now, `None` while it refuses nothing.
-pub type SubmissionRefusal = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
+pub type SubmissionRefusal = Arc<dyn Fn(Submitting) -> Option<&'static str> + Send + Sync>;
+
+/// What a person submits, which a front end may refuse apart: a prompt waits in the queue
+/// for what a goal may not start under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submitting {
+    Prompt,
+    Goal,
+}
 
 /// What a session's autopilot needs from its host.
 pub struct AutopilotParams {
@@ -3701,25 +3709,6 @@ fn detached_queue() -> (SessionQueue, QueueReceiver) {
         SessionQueue::new(sender, Arc::default(), Arc::new(|| None)),
         receiver,
     )
-}
-
-/// A prompt a host drafted, in the settings a run takes when it claims it.
-fn drafted_input(message: QueuedMessage) -> AgentInput {
-    AgentInput {
-        message: message.text,
-        mode: AgentMode::Build,
-        plan: None,
-        thinking: ThinkingConfig::Off,
-        fast: false,
-        images: message.images,
-        documents: Vec::new(),
-        mentions: message.mentions,
-        commits: message.commits,
-        preamble: Vec::new(),
-        prompt: None,
-        resume: false,
-        message_id: None,
-    }
 }
 
 /// A goal's first run, which takes its condition as the prompt.
@@ -5095,7 +5084,10 @@ impl InteractiveHandle {
                 let refusal = if input.is_blank() && !input.resume {
                     Some(EMPTY_PROMPT_ERR)
                 } else {
-                    queue.misses_plan_target(&input).then_some(PLAN_TARGET_ERR)
+                    queue
+                        .misses_plan_target(&input)
+                        .then_some(PLAN_TARGET_ERR)
+                        .or_else(|| self.front_end_refusal(Submitting::Prompt))
                 };
                 if let Some(refusal) = refusal {
                     let refused = QueueRefusal::AdmissionBlocked(refusal.into());
@@ -5720,6 +5712,13 @@ impl InteractiveHandle {
         }
     }
 
+    /// Why the front end refuses `submitting` now. A tab's refusal reads its stop latch.
+    fn front_end_refusal(&self, submitting: Submitting) -> Option<&'static str> {
+        self.submission_refusal
+            .as_ref()
+            .and_then(|refusal| refusal(submitting))
+    }
+
     /// Admits a goal as the TUI does. Idle, its kickoff is the prompt the session starts next.
     /// Busy, the goal is set at once and its kickoff waits, unqueued, for the work in hand to
     /// settle. Admissions take turns under the queue's dispatch lock, so of two at once the
@@ -5732,11 +5731,7 @@ impl InteractiveHandle {
         if sender.controller_paused() {
             return GoalAdmission::Refused(QueueRefusal::Held);
         }
-        if let Some(refusal) = self
-            .submission_refusal
-            .as_ref()
-            .and_then(|refusal| refusal())
-        {
+        if let Some(refusal) = self.front_end_refusal(Submitting::Goal) {
             return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal.into()));
         }
         let workflow = self.workflow();
@@ -5925,7 +5920,8 @@ impl InteractiveHandle {
     /// Forks the conversation as the session holds it, whole or as far as
     /// the prompt committed as `before`, into the session `into` names, else
     /// a new one under a lease of its own, as the TUI forks. A fork while a run
-    /// goes leaves that run behind and drafts the prompt that started it. What
+    /// goes leaves that run behind and drafts the prompt that started it, and
+    /// one while a cancelled run is still ending is refused, as the TUI refuses it. What
     /// the session queued to storage is stored first. The fork keeps the
     /// session's mode, profile, plan and permission mode, and its directory
     /// and workspace unless `into` places it elsewhere.
@@ -5935,6 +5931,7 @@ impl InteractiveHandle {
         into: Option<Box<ForkInto>>,
     ) -> impl Future<Output = Result<ForkedSession, ControlError>> + Send + 'static + use<> {
         let store = self.store.clone();
+        let draining = self.cancels.draining();
         let fork = ForkRequest {
             before,
             into,
@@ -5951,6 +5948,9 @@ impl InteractiveHandle {
                 .zip(self.remote_workspace_session()),
         };
         async move {
+            if draining {
+                return Err(ControlError::Failed(FORK_WHILE_CANCELLING.into()));
+            }
             let store = store.upgrade().ok_or(ControlError::Closed)?;
             let (dir, source, saved) = {
                 let mut store = store.lock().await;
@@ -18580,6 +18580,28 @@ return { report: first.output };
     }
 
     #[test]
+    fn a_fork_while_a_cancel_drains_is_refused() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let run = handle.cancels.arm(handle.cancels.min_run_id());
+            handle.cancels.cancel(CancelTarget::Current);
+
+            let refused = fork_now(&handle, None).await;
+            drop(run);
+            let forked = fork_now(&handle, None).await;
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(&refused, Err(ControlError::Failed(error)) if error == FORK_WHILE_CANCELLING),
+                "{FORK_LIKE_THE_TUI}: {:?}",
+                refused.map(|forked| forked.session.title)
+            );
+            assert!(forked.is_ok(), "{FORK_LIKE_THE_TUI}");
+        });
+    }
+
+    #[test]
     fn a_fork_never_holds_the_record_while_the_writer_stalls() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
@@ -23635,11 +23657,22 @@ return { report: first.output };
     const PICKED_THINKING: &str = "high";
     const STALE_PICK: &str = "a tab holding the model slot drops a pick still pending as a run starts, and any other session applies it";
 
-    #[test]
-    fn a_tab_refuses_a_goal_as_its_client_does() {
+    #[test_case(true ; "while_a_person_chooses")]
+    #[test_case(false ; "while_its_stop_failed")]
+    fn a_tab_refuses_a_goal_as_its_client_does(choosing: bool) {
         smol::block_on(async {
-            let refusal = CHOICE_PENDING;
-            let choice: SubmissionRefusal = Arc::new(|| Some(CHOICE_PENDING));
+            let (refusal, choice): (_, SubmissionRefusal) = if choosing {
+                (
+                    CHOICE_PENDING,
+                    Arc::new(|submitting| {
+                        (submitting == Submitting::Goal).then_some(CHOICE_PENDING)
+                    }),
+                )
+            } else {
+                let latch = StopLatch::default();
+                latch.settle_for_test(false);
+                (STOP_FAILED_REFUSAL, Arc::new(move |_| latch.refusal()))
+            };
             let session = tab_session(TabRuntime {
                 submission_refusal: Some(choice),
                 ..TabRuntime::default()
@@ -23667,6 +23700,38 @@ return { report: first.output };
             );
             assert_eq!(active.as_deref(), Some(GOAL), "{REFUSED_AS_THE_TUI_DOES}");
         });
+    }
+
+    #[test_case(Submitting::Prompt => true ; "refusing_prompts_refuses_one")]
+    #[test_case(Submitting::Goal => false ; "refusing_only_goals_queues_one")]
+    fn a_tab_refuses_a_prompt_as_its_client_does(refused: Submitting) -> bool {
+        smol::block_on(async {
+            let refusal: SubmissionRefusal = Arc::new(move |submitting| {
+                (refused == Submitting::Prompt || submitting == Submitting::Goal)
+                    .then_some(CHOICE_PENDING)
+            });
+            let session = tab_session(TabRuntime {
+                submission_refusal: Some(refusal),
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+
+            let admitted = queue_request(&handle, |reply| QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(Box::new(prompt(PROMPT))),
+                admission: PromptAdmission::Queue,
+                controller: None,
+                reply,
+            })
+            .unwrap()
+            .outcome;
+            shutdown_interactive(handle).await;
+
+            matches!(
+                admitted,
+                QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(ref message))
+                    if message == CHOICE_PENDING
+            )
+        })
     }
 
     /// The TUI saves a continuation limit as it is set, so the session is saved before the

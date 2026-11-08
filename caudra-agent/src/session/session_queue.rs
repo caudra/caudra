@@ -16,7 +16,7 @@ use crate::session::control::{
     QueueItem, QueueLane, QueueListing, QueueRemoval, QueueWithdrawal, QueuedMessage,
 };
 use crate::session::queue::{QueueReceiver, QueueSender};
-use crate::{AgentInput, AgentMode, PromptAdmission, QueueDelivery, QueueItemId};
+use crate::{AgentInput, AgentMode, PromptAdmission, QueueDelivery, QueueItemId, ThinkingConfig};
 
 #[derive(Default)]
 pub struct QueueGenerations {
@@ -101,6 +101,25 @@ impl AutomaticGates {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A prompt a host drafted, in the settings a run takes when it claims it.
+pub(crate) fn drafted_input(message: QueuedMessage) -> AgentInput {
+    AgentInput {
+        message: message.text,
+        mode: AgentMode::Build,
+        plan: None,
+        thinking: ThinkingConfig::Off,
+        fast: false,
+        images: message.images,
+        documents: Vec::new(),
+        mentions: message.mentions,
+        commits: message.commits,
+        preamble: Vec::new(),
+        prompt: None,
+        resume: false,
+        message_id: None,
+    }
 }
 
 impl SessionQueue {
@@ -628,6 +647,30 @@ impl SessionQueue {
         true
     }
 
+    /// Sends the held prompt `id` on as a prompt queued now, in the mode the session routes
+    /// prompts to. One a reopened session restored is drafted from what it saved. A prompt
+    /// being edited stays held. Answers the id it waits under, `None` when nothing was sent.
+    pub fn release(&self, id: QueueItemId) -> Result<Option<QueueItemId>, ControlError> {
+        self.ensure_open()?;
+        let mut held = lock(&self.held);
+        let Some(index) = held.iter().position(|held| held.id == id && !held.editing) else {
+            return Ok(None);
+        };
+        let HeldPrompt { prompt, input, .. } = held.remove(index);
+        drop(held);
+        let input = input.unwrap_or_else(|| {
+            drafted_input(QueuedMessage {
+                text: prompt.text,
+                images: prompt.images,
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: prompt.paste_ranges,
+            })
+        });
+        self.submit(input, PromptAdmission::Queue, prompt.controller)
+            .map(Some)
+    }
+
     pub fn entries(&self) -> Vec<QueueEntrySnapshot> {
         let mut entries = self.sender.snapshot_entries();
         entries.extend(lock(&self.held).iter().map(|held| QueueEntrySnapshot {
@@ -720,6 +763,7 @@ mod tests {
     const IMAGE_DATA: &str = "aGVsbG8=";
     const ROUTED_PLAN: &str = "routed-plan.md";
     const DRAFTED: &str = "a held prompt being edited must hand out its draft";
+    const RELEASED: &str = "a released held prompt must wait in the queue as one queued now";
     const UNTOUCHED: &str = "a refused edit must leave the prompt and the revision as they were";
 
     fn input() -> AgentInput {
@@ -920,6 +964,43 @@ mod tests {
             .map(|held| held.text.as_str())
             .collect();
         assert_eq!(saved, [EDITED]);
+    }
+
+    #[test_case(false ; "a_prompt_a_host_held")]
+    #[test_case(true ; "a_prompt_a_reopened_session_restored")]
+    fn a_released_prompt_waits_its_turn(restored: bool) {
+        let (queue, receiver, _) = announcing();
+        let mut id = held(&queue, prompt(PROMPT));
+        if restored {
+            let mut meta = SessionMeta::default();
+            queue.save(&mut meta);
+            queue.remove(id);
+            queue.restore(&meta);
+            id = queue.entries()[0].id;
+        }
+        let revision = queue.sender().revision().get();
+
+        let released = queue.release(id).unwrap().expect(RELEASED);
+
+        assert!(queue.sender().revision().get() > revision, "{RELEASED}");
+        let listed = entry(&queue, released);
+        assert_eq!(
+            (listed.lane, listed.summary.as_str()),
+            (QueueLane::Queue, PROMPT)
+        );
+        assert_eq!(claimed_ids(&receiver), [released], "{RELEASED}");
+    }
+
+    #[test]
+    fn a_held_prompt_being_edited_stays_held() {
+        let (queue, _receiver, _) = announcing();
+        let id = held(&queue, prompt(PROMPT));
+        queue.begin_edit(id).expect(DRAFTED);
+
+        let released = queue.release(id).unwrap();
+
+        assert!(released.is_none());
+        assert_eq!(entry(&queue, id).lane, QueueLane::Held);
     }
 
     #[test]

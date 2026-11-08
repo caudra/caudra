@@ -48,6 +48,9 @@ pub const BEING_REMOVED: &str = "The worktree this session works in is being rem
 pub const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 /// Why a prompt is refused that plans for another target than the session's.
 pub const PLAN_TARGET_ERR: &str = "Plan target is unavailable; select Plan again before submitting";
+/// Why a fork is refused while a cancelled run is still ending. The TUI refuses a revert with
+/// the same text.
+pub const FORK_WHILE_CANCELLING: &str = "Wait for the session to become idle before reverting";
 /// Why a task control fails in a session that runs no background tasks.
 pub const TASK_UNAVAILABLE: &str = "Background tasks are unavailable in this session";
 

@@ -235,6 +235,15 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
             .is_some_and(|entry| entry.cancelled && entry.registrations.is_empty())
     }
 
+    /// Whether a cancel reached {id}, which [`Self::cancel_all`] does by forgetting it.
+    pub fn cancelled(&self, id: &K) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_none_or(|entry| entry.cancelled)
+    }
+
     pub fn cancel_all(&self) {
         self.entries
             .lock()

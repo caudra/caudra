@@ -186,6 +186,16 @@ impl RunCancels {
         self.lock().current
     }
 
+    /// Whether a cancel reached the running run and it has yet to end. The run's registration
+    /// is there from its arming until it ends, under the same lock, unless a cancel of every
+    /// run forgot it.
+    pub fn draining(&self) -> bool {
+        let state = self.lock();
+        state
+            .current
+            .is_some_and(|run_id| self.runs.cancelled(&run_id))
+    }
+
     /// Whether a cancel names `run_id` before it started, so it starts cancelled.
     pub fn cancel_waits(&self, run_id: u64) -> bool {
         self.runs.precancelled(&run_id)
@@ -369,6 +379,48 @@ mod tests {
 
         assert_eq!(outcome, CancelOutcome::Cancelled { run_id: RUN });
         assert!(run.token().is_cancelled());
+    }
+
+    /// What reached the session's runs before it asks whether a cancel drains one.
+    #[derive(Debug)]
+    enum Reached {
+        Nothing,
+        Armed,
+        CancelOfIt,
+        CancelOfEvery,
+        Boundary,
+        EndAfterCancel,
+    }
+
+    #[test_case(Reached::Nothing => false ; "an_idle_session")]
+    #[test_case(Reached::Armed => false ; "a_run_going")]
+    #[test_case(Reached::CancelOfIt => true ; "a_cancelled_run")]
+    #[test_case(Reached::CancelOfEvery => true ; "a_run_every_cancel_stopped")]
+    #[test_case(Reached::Boundary => true ; "a_run_a_boundary_stopped")]
+    #[test_case(Reached::EndAfterCancel => false ; "a_cancelled_run_that_ended")]
+    fn a_cancel_drains_from_reaching_the_run_until_it_ends(reached: Reached) -> bool {
+        let cancels = cancels();
+        let mut run = match reached {
+            Reached::Nothing => None,
+            _ => Some(cancels.arm(RUN)),
+        };
+        match reached {
+            Reached::Nothing | Reached::Armed => {}
+            Reached::CancelOfIt => {
+                cancels.cancel(CancelTarget::Current);
+            }
+            Reached::CancelOfEvery => cancels.cancel_all(),
+            Reached::Boundary => {
+                cancels.open_boundary();
+            }
+            Reached::EndAfterCancel => {
+                cancels.cancel(CancelTarget::Current);
+                drop(run.take());
+            }
+        }
+        let draining = cancels.draining();
+        drop(run);
+        draining
     }
 
     #[test_case(None ; "while_idle")]

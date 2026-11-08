@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use caudra_agent::autopilot::ActionName;
-use caudra_agent::headless::SubmissionRefusal;
+use caudra_agent::headless::{SubmissionRefusal, Submitting};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, PLAN_TARGET_ERR, QueueControl,
     QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval,
@@ -1456,8 +1456,9 @@ impl App {
         mem::replace(&mut self.pending_plan_submission, pending)
     }
 
-    /// Why the app refuses any submission now, as [`Self::submission_error`] checks it ahead of
-    /// what the submission holds, so the session's runtime refuses a goal alike.
+    /// Why the app refuses a submission now, as [`Self::submission_error`] checks it ahead of
+    /// what the submission holds, so the session's runtime refuses alike. A pending plan choice
+    /// refuses only a goal: a controller's prompt queues behind the choice.
     pub(crate) fn submission_refusal(&self) -> SubmissionRefusal {
         let choosing = Arc::clone(&self.plan_choice_pending);
         let sandbox = self
@@ -1467,8 +1468,8 @@ impl App {
             .and_then(|binding| binding.sandbox_record());
         let gate = Arc::clone(&self.sandbox_live.network_gate);
         let stop_latch = Arc::clone(&self.background_delivery.stop_latch);
-        Arc::new(move || {
-            if choosing.load(Ordering::Relaxed) {
+        Arc::new(move |submitting| {
+            if submitting == Submitting::Goal && choosing.load(Ordering::Relaxed) {
                 return Some(MODE_DECISION_PENDING);
             }
             stop_latch
@@ -2329,7 +2330,7 @@ mod tests {
     use caudra_storage::sessions::StoredMode;
     use test_case::test_case;
 
-    use super::{PendingPrompt, QueueItem, QueuedMessage, SubmitOutcome};
+    use super::{PendingPrompt, QueueItem, QueuedMessage, SubmitOutcome, Submitting};
     use crate::agent::shared_queue;
     use crate::app::session::ClientStateSink;
     use crate::app::tests::test_app;
@@ -2369,7 +2370,8 @@ mod tests {
         }
 
         let outcome = app.submit_prompt(typed(TEXT));
-        let goal_refusal = app.submission_refusal()();
+        let refusal = app.submission_refusal();
+        let runtime_refusals = [Submitting::Goal, Submitting::Prompt].map(|kind| refusal(kind));
         let shown = app.run_id;
         let cancelled = app.handle_cancel();
 
@@ -2388,8 +2390,8 @@ mod tests {
         };
         assert_eq!(refused, latched, "{RUNTIME_LATCH_IGNORED}");
         assert_eq!(
-            goal_refusal,
-            latched.then_some(STOP_FAILED_REFUSAL),
+            runtime_refusals,
+            [latched.then_some(STOP_FAILED_REFUSAL); 2],
             "{RUNTIME_LATCH_IGNORED}"
         );
         assert_eq!(stop_targets, [stop_aimed_at], "{RUNTIME_LATCH_IGNORED}");

@@ -122,7 +122,7 @@ pub(crate) struct AgentHandles {
     pub(crate) goal: caudra_agent::GoalHandle,
     autopilot: Option<AutopilotHandle>,
     /// Why the app refuses what a person submits, as it last handed it over, which the session
-    /// refuses a goal with.
+    /// refuses a prompt or a goal with.
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     subagent_cancels: Arc<CancelMap<String>>,
     /// The automation events the session held for the tab since its runtimes started.
@@ -233,7 +233,7 @@ impl AgentHandles {
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
         tab.runtime.submission_refusal = Some({
             let current = Arc::clone(&submission_refusal);
-            Arc::new(move || current.lock().ok()?.as_ref()?())
+            Arc::new(move |submitting| current.lock().ok()?.as_ref()?(submitting))
         });
         let cut_at_ceiling = false;
         tab.runtime.run_starts = RunStarts::default();

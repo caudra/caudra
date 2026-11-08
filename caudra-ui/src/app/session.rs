@@ -38,8 +38,9 @@ use caudra_agent::session::changes::{
     RestoreReport, RestoreStep, files_pending, resolve_revert_target,
 };
 use caudra_agent::session::control::{
-    BEING_REMOVED, ClientState, ControlError, ControlReply, ForkInto, RecoveredQueue,
-    RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
+    BEING_REMOVED, ClientState, ControlError, ControlReply, FORK_WHILE_CANCELLING, ForkInto,
+    RecoveredQueue, RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl,
+    TransitionReceipt,
 };
 pub(crate) use caudra_agent::session::persist::session_has_content;
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionRecord};
@@ -81,7 +82,7 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 /// Below this many restored subagents a resume never pays for a thread.
 const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
-pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
+pub(crate) const REVERT_BUSY_MSG: &str = FORK_WHILE_CANCELLING;
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
 const REWIND_UNAVAILABLE: &str = "Selected turn is no longer available";
 
