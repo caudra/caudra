@@ -6758,7 +6758,10 @@ mod tests {
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
     use caudra_agent::session::BacklogLimits;
-    use caudra_agent::session::control::{ControlReply, SessionControl};
+    use caudra_agent::session::control::{
+        CancelTarget, ControlReply, SessionCommand, SessionControl,
+    };
+    use caudra_agent::session::scheduler::{STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_FAILED};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
     use caudra_agent::{AgentMode, McpSnapshotReader, QueueItemId, SubagentInfo, ToolDoneEvent};
@@ -6773,6 +6776,7 @@ mod tests {
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
+    use caudra_workflow::WorkflowError;
     use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
@@ -7261,6 +7265,63 @@ mod tests {
         let moved = format!("cd {}", cwd.display());
         assert_eq!(app.status_bar.flash_text(), Some(moved.as_str()));
         assert_eq!(app.state.session.cwd, cwd.to_string_lossy());
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// A stop the session's runtime fails reaches its tab, which flashes why, holds its wakes
+    /// as a failed stop, and reads the runtime's refusal.
+    #[test]
+    fn a_failed_runtime_stop_reaches_the_tab() {
+        const STOP_FAILURE_UNSHOWN: &str = "the tab never heard that its runtime's stop failed";
+        const STOP_DEADLINE: Duration = Duration::from_secs(5);
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        assert!(
+            runtime.handles.workflow_handle().is_some(),
+            "{STOP_FAILURE_UNSHOWN}"
+        );
+        runtime.handles.quiesce();
+        let control = runtime
+            .app
+            .session_runtime
+            .clone()
+            .expect(STOP_FAILURE_UNSHOWN);
+        let (reply, _answer) = ControlReply::channel();
+        control
+            .request(
+                SessionCommand::CancelRun {
+                    target: CancelTarget::Current,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let deadline = Instant::now() + STOP_DEADLINE;
+        while event_loop.sessions[0]
+            .app
+            .wakes_suppressed_reason
+            .as_deref()
+            != Some(WAKES_SUPPRESSED_STOP_FAILED)
+        {
+            let wake = event_loop
+                .next_wake(deadline.saturating_duration_since(Instant::now()))
+                .expect(STOP_FAILURE_UNSHOWN);
+            event_loop.handle_wake(wake).unwrap();
+        }
+
+        let app = &event_loop.sessions[0].app;
+        let error = WorkflowError::Unavailable.to_string();
+        assert_eq!(app.status_bar.flash_text(), Some(error.as_str()));
+        assert_eq!(
+            app.background_delivery.stop_latch.refusal(),
+            Some(STOP_FAILED_REFUSAL)
+        );
         event_loop.sessions.remove(0).handles.cancel();
     }
 

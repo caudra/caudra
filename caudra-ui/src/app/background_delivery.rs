@@ -8,7 +8,7 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session::scheduler::{
-    DeliveryReport, DeliveryRetry, RunGate, RunPass, STOP_FAILED_REFUSAL, ScheduledRetry,
+    DeliveryReport, DeliveryRetry, RunGate, RunPass, STOP_FAILED_REFUSAL, ScheduledRetry, StopLatch,
 };
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{AgentEvent, Nudge};
@@ -34,7 +34,7 @@ pub(crate) const DELIVERY_HALTED_NOTICE: &str = "Background tasks stopped";
 pub(crate) const DELIVERY_HALTED_RECOVERY: &str = "Restart Caudra to recover.";
 const SAVE_ACK_LOST: &str = "the session save ended without reporting its commit";
 const HALTED_CLAIM_SITE: &str = "background_claim";
-const RUNTIME_SAVE_SITE: &str = "runtime_save";
+const RUNTIME_REPORT_SITE: &str = "runtime_report";
 
 /// Why background results did not reach the session. A failed stop leaves
 /// work whose state is unknown, so it stays fail-closed until the user acts;
@@ -136,6 +136,8 @@ pub(crate) struct DeliveryReply {
 
 pub(crate) struct BackgroundDelivery {
     pub(crate) fence: Arc<DeliveryFence>,
+    /// Refuses the session's runs while its runtime's last stop failed.
+    pub(crate) stop_latch: Arc<StopLatch>,
     pub(crate) replies: flume::Receiver<DeliveryReply>,
     sender: flume::Sender<DeliveryReply>,
     task: Option<smol::Task<()>>,
@@ -159,6 +161,7 @@ impl Default for BackgroundDelivery {
         let (sender, replies) = flume::unbounded();
         Self {
             fence: Arc::default(),
+            stop_latch: Arc::default(),
             replies,
             sender,
             task: None,
@@ -527,16 +530,17 @@ impl App {
         }
     }
 
-    /// Shows what the session's runtime reported of its deliveries as the tab's own show, on
-    /// the one backoff, so a save both fail on is told once.
+    /// Shows what the session's runtime reported of its deliveries and stops as the tab's own
+    /// show, on the one backoff, so a save both fail on is told once.
     pub(crate) fn delivery_reported(&mut self, report: DeliveryReport, now: Instant) {
         match report {
             DeliveryReport::Retrying { error, .. } => {
-                self.delivery_failed(RUNTIME_SAVE_SITE, DeliveryFailure::Save(error), now);
+                self.delivery_failed(RUNTIME_REPORT_SITE, DeliveryFailure::Save(error), now);
             }
             DeliveryReport::Recovered(_) => self.delivery_recovered(),
-            // The tab still stops its work itself, and reports that stop's failure.
-            DeliveryReport::StopFailed(_) => {}
+            DeliveryReport::StopFailed(error) => {
+                self.delivery_failed(RUNTIME_REPORT_SITE, DeliveryFailure::Stop(error), now);
+            }
         }
     }
 

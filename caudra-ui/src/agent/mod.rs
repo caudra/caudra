@@ -625,6 +625,7 @@ impl AgentHandles {
         app.session_runtime = Some(Arc::clone(&self.control));
         app.background_delivery.invalidate();
         app.background_delivery.fence = Arc::clone(&self.delivery_fence);
+        app.background_delivery.stop_latch = Arc::clone(&self.shares.stop_latch);
         *self
             .submission_refusal
             .lock()
