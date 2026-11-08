@@ -1,0 +1,16 @@
+=== before
+def average(values):
+    if not values:
+        return 0.0
+    [-acc-] = 0.0
+    for value in values:
+        [-acc-] += value
+    return [-acc-] / len(values)
+=== after
+def average(values):
+    if not values:
+        return 0.0
+    {+running+} = 0.0
+    for value in values:
+        {+running+} += value
+    return {+running+} / len(values)

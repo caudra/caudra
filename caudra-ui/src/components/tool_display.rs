@@ -353,6 +353,9 @@ pub const CARD_AFFORDANCE: &str = "click for the card";
 const RAW_VIEW_LABEL: &str = "raw";
 const COMPACT_LOAD_PREFIX: &str = "↳ Loaded ";
 const COMPACT_FALLBACK_SIGIL: char = '⚙';
+/// What reasoning opens on where a tool would open on its sigil: the chat's
+/// thought header and a subagent's thinking row.
+pub(crate) const THINKING_SIGIL: char = '✻';
 const COMPACT_ARG_LIMIT: usize = 3;
 /// Short enough that three of them still leave the header readable, and that a
 /// payload argument cannot become the row.
@@ -506,11 +509,13 @@ pub(super) fn activity_detail(activity: &SubagentActivity) -> Option<String> {
 }
 
 /// The sigil an activity row opens on, so it reads like the row above it and
-/// the rows below it. A phase that is not a call has no tool to name, and
-/// falling back to the unknown-tool sigil would assert one that never ran.
+/// the rows below it. Reasoning has its own; any other phase that is not a
+/// call has no tool to name, and falling back to the unknown-tool sigil would
+/// assert one that never ran.
 pub(super) fn activity_sigil(activity: &SubagentActivity, tense: Tense) -> Option<char> {
     match activity {
         SubagentActivity::Tool { name, .. } => Some(compact_sigil_label(name, tense).0),
+        SubagentActivity::Thinking { .. } => Some(THINKING_SIGIL),
         _ => None,
     }
 }
@@ -1317,6 +1322,7 @@ impl HighlightRequest {
             && self.region.role == other.region.role
             && self.region.limits.width == other.region.limits.width
             && self.region.limits.budget == other.region.limits.budget
+            && self.region.limits.views == other.region.limits.views
             && self.region.transforms == other.region.transforms
     }
 
@@ -1760,6 +1766,9 @@ struct ToolLineBuilder {
     images: Vec<ImageSpan>,
     /// The spans of row 0 the decision chips took, empty without any.
     chip_spans: Range<usize>,
+    /// Where row 0's annotation ends, counted past the head, which a body's
+    /// badge joins. `None` on a compact row, which has no body to report one.
+    annotation_end: Option<usize>,
     child_chips: Vec<ChildChips>,
 }
 
@@ -1790,6 +1799,7 @@ impl ToolLineBuilder {
             indicator,
             head: 0,
             chip_spans: 0..0,
+            annotation_end: None,
             child_chips: Vec::new(),
         }
     }
@@ -1846,6 +1856,7 @@ impl ToolLineBuilder {
             spans.push(Span::styled(args, theme::current().tool_dim));
         }
         push_annotation(&mut spans, &mut copy, annotation);
+        self.annotation_end = Some(spans.len());
         self.lines.push(Line::from(spans));
         self.search_text = copy;
     }
@@ -1944,6 +1955,24 @@ impl ToolLineBuilder {
         line.spans.extend(chips.spans);
         self.chip_spans = start..line.spans.len();
         self.search_text.push_str(&chips.text);
+    }
+
+    /// Row 0, straight after the annotation, so the badge reads beside the
+    /// change's size rather than after the chips and the clock.
+    fn insert_badge(&mut self, badge: &str) {
+        let (Some(line), Some(at)) = (self.lines.first_mut(), self.annotation_end) else {
+            return;
+        };
+        line.spans.insert(
+            self.head + at,
+            Span::styled(
+                format!("{ACTIVITY_SEPARATOR}{badge}"),
+                theme::current().tool_dim,
+            ),
+        );
+        if !self.chip_spans.is_empty() {
+            self.chip_spans = self.chip_spans.start + 1..self.chip_spans.end + 1;
+        }
     }
 
     fn push_search_text(&mut self, text: &str) {
@@ -2162,6 +2191,9 @@ impl ToolLineBuilder {
 
     fn push_content(&mut self, content: ToolContent) {
         self.truncation |= content.truncation;
+        if let Some(badge) = content.badge {
+            self.insert_badge(badge);
+        }
         let start = self.lines.len();
         match content.source {
             Some(source) => self.source.record(start, source.indented()),
@@ -3811,6 +3843,39 @@ mod tests {
             byte_count: HEADING_SOURCE.len(),
             lines: vec![HEADING_SOURCE.into()],
         }
+    }
+
+    const BADGE_MSG: &str = "an edit that only reindents says so on its header, beside its size";
+    const BADGE_SIZE: &str = "+1 -1";
+    const WHITESPACE_BADGE: &str = "whitespace only";
+
+    #[test]
+    fn a_whitespace_only_edit_badges_its_header() {
+        let mut msg = write_msg(
+            SOURCE_PATH,
+            None,
+            Some(ToolOutput::Diff {
+                path: SOURCE_PATH.into(),
+                before: "fn f() {\nwork();\n}\n".into(),
+                after: "fn f() {\n    work();\n}\n".into(),
+                summary: String::new(),
+            }),
+        );
+        msg.annotation = Some(BADGE_SIZE.into());
+        let tl = build_tool_lines(
+            &msg,
+            ToolStatus::Success,
+            &test_rctx(80),
+            Some(Disclosure::default()),
+        );
+        let header = line_text(&tl.lines[0]);
+
+        assert!(
+            header.ends_with(&format!(
+                "{ANNOTATION_OPEN}{BADGE_SIZE}{ANNOTATION_CLOSE}{ACTIVITY_SEPARATOR}{WHITESPACE_BADGE}"
+            )),
+            "{BADGE_MSG}: {header}"
+        );
     }
 
     const PATCH_BEFORE: &str = "fn old() {}";
@@ -7345,10 +7410,10 @@ mod tests {
                 format!("{continuation}{TREE_TRUNK}{TREE_BRANCH}→ Reading {HISTORY_READ}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_BRANCH}$ Run {HISTORY_RUN}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_LAST}⌕ Grep {HISTORY_GREP}"),
-                format!("{continuation}{TREE_BRANCH}{HISTORY_THOUGHT}"),
+                format!("{continuation}{TREE_BRANCH}{THINKING_SIGIL} {HISTORY_THOUGHT}"),
                 format!("{continuation}{TREE_BRANCH}⇶ Batched {HISTORY_SECOND}"),
                 format!("{continuation}{TREE_TRUNK}{TREE_LAST}$ Running {LONG_SUMMARY}"),
-                format!("{continuation}{TREE_LAST}{HISTORY_THINKING}"),
+                format!("{continuation}{TREE_LAST}{THINKING_SIGIL} {HISTORY_THINKING}"),
             ],
             "{HISTORY_TREE_MSG}"
         );
@@ -7933,6 +7998,8 @@ mod tests {
         }
         let fallback = UnicodeWidthStr::width(COMPACT_FALLBACK_SIGIL.to_string().as_str());
         assert_eq!(fallback, 1, "{SIGIL_WIDTH_MSG}: the unknown-tool sigil");
+        let thinking = UnicodeWidthStr::width(THINKING_SIGIL.to_string().as_str());
+        assert_eq!(thinking, 1, "{SIGIL_WIDTH_MSG}: the reasoning sigil");
     }
 
     /// The table used to hand `task` and `batch` one glyph and `shell` and
@@ -7941,6 +8008,10 @@ mod tests {
     #[test]
     fn no_two_tools_share_a_sigil_outside_a_declared_family() {
         for (index, (tool, entry)) in COMPACT_TOOLS.iter().enumerate() {
+            assert_ne!(
+                entry.sigil, THINKING_SIGIL,
+                "{SIGIL_CLASH_MSG}: {tool} reads as reasoning"
+            );
             if SHARED_SIGILS.contains(&entry.sigil) {
                 continue;
             }

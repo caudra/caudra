@@ -1,0 +1,33 @@
+=== before
+use std::str::FromStr;
+
+<~fn is_blank(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
+~>pub fn parse_entries(text: &str) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if let Ok(entry) = Entry::from_str(line) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+=== after
+use std::str::FromStr;
+
+pub fn parse_entries(text: &str) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if let Ok(entry) = Entry::from_str(line) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+<~
+fn is_blank(line: &str) -> bool {
+    line.trim().is_empty()
+}
+~>

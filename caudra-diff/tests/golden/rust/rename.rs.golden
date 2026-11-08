@@ -1,0 +1,20 @@
+=== before
+fn tally(words: &[&str]) -> usize {
+    let mut [-count-] = 0;
+    for word in words {
+        if !word.is_empty() {
+            [-count-] += 1;
+        }
+    }
+    [-count-]
+}
+=== after
+fn tally(words: &[&str]) -> usize {
+    let mut {+total+} = 0;
+    for word in words {
+        if !word.is_empty() {
+            {+total+} += 1;
+        }
+    }
+    {+total+}
+}

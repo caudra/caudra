@@ -1,0 +1,24 @@
+=== before
+<~clean() {
+  rm -rf build
+}
+
+~>build() {
+  mkdir -p build
+  cc -O2 -o build/app main.c
+  strip build/app
+}
+
+build
+=== after
+build() {
+  mkdir -p build
+  cc -O2 -o build/app main.c
+  strip build/app
+}
+<~
+clean() {
+  rm -rf build
+}
+~>
+build

@@ -151,13 +151,9 @@ impl FileToolGroup {
         check_cancelled(token)?;
         let input = validate_read(input)?;
         let offset = input.offset.unwrap_or(1);
-        let limit = input.limit.unwrap_or(self.core.limits.max_read_lines);
-        if limit > self.core.limits.max_read_lines {
-            return Err(FilesystemError::invalid(format!(
-                "limit must be an integer between 0 and {}",
-                self.core.limits.max_read_lines
-            )));
-        }
+        let max_lines = self.core.limits.max_read_lines;
+        let requested = input.limit.unwrap_or(max_lines);
+        let limit = requested.min(max_lines);
         let path = self.core.policy.resolve(&input.file_path).await?;
         let metadata = inspect_existing(&path, &input.file_path).await?;
         let access = if metadata.is_dir() {
@@ -182,6 +178,7 @@ impl FileToolGroup {
             relative_paths: [relative_path],
             offset,
             limit,
+            limit_clamped: requested > limit,
         })
     }
 
@@ -197,12 +194,21 @@ impl FileToolGroup {
             relative_paths: [relative_path],
             offset,
             limit,
+            limit_clamped,
             ..
         } = prepared;
         self.core.revalidate_resource(&resource).await?;
-        self.core
+        let mut output = self
+            .core
             .file_read_prepared(resource, relative_path, offset, limit, token)
-            .await
+            .await?;
+        if let FileReadOutput::File {
+            limit_clamped_to, ..
+        } = &mut output
+        {
+            *limit_clamped_to = limit_clamped.then_some(limit);
+        }
+        Ok(output)
     }
 
     pub async fn execute_prepared_directory_read(

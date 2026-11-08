@@ -109,7 +109,7 @@ use workcell::files::{
     FileResource, FileResourceAccess, FileToolGroup, FileWriteInput, FileWriteOutput,
     FilesystemError, IndexDirectoryEntryKind, IndexExecutionConfiguration, IndexInput, IndexLimits,
     IndexLineSemantic, IndexOutput as WorkcellIndexOutput, ModelText, PreparedFilePatch,
-    PreparedFileRead,
+    PreparedFileRead, limit_clamped_notice,
 };
 use workcell::output_filter::RowRenderer;
 use workcell::shell::bash::{BashCommandContexts, BashProgram};
@@ -2533,6 +2533,7 @@ fn remote_file_read_result(output: FileReadOutput, model_output: &str) -> ToolEx
             line_end,
             total_lines,
             truncated,
+            limit_clamped_to,
             ..
         } => FileReadOutput::File {
             path,
@@ -2543,6 +2544,7 @@ fn remote_file_read_result(output: FileReadOutput, model_output: &str) -> ToolEx
             line_end,
             total_lines,
             truncated,
+            limit_clamped_to,
         },
     };
     file_read_result(output)
@@ -3936,6 +3938,12 @@ fn text_result(
 /// into a JSON string, and dropped the line numbers on the way.
 fn file_read_result(output: FileReadOutput) -> ToolExecResult {
     let state = serde_json::to_value(&output).expect("file read output serializes");
+    let clamp_notice = match &output {
+        FileReadOutput::File {
+            limit_clamped_to, ..
+        } => limit_clamped_to.map(limit_clamped_notice),
+        FileReadOutput::Directory { .. } => None,
+    };
     let tool_output = match output {
         FileReadOutput::Directory {
             entries, truncated, ..
@@ -3963,7 +3971,7 @@ fn file_read_result(output: FileReadOutput) -> ToolExecResult {
             instructions: None,
         },
     };
-    ToolExecResult::from(Ok::<_, String>(tool_output))
+    ToolExecResult::from(Ok::<_, String>(tool_output)).with_model_suffix(clamp_notice)
 }
 
 /// A search reports its own truncation notice, so the rendering Workcell writes
@@ -5593,6 +5601,7 @@ mod tests {
             line_end: 1,
             total_lines: 1,
             truncated: false,
+            limit_clamped_to: None,
         };
         let model_output = output.model_text().into_owned();
         let embedded = file_read_result(output.clone());
@@ -9647,6 +9656,7 @@ mod tests {
             line_end: 1,
             total_lines: 1,
             truncated: false,
+            limit_clamped_to: None,
         })
         .output
         .expect("read output");
@@ -10316,6 +10326,33 @@ mod tests {
         };
         assert_eq!(path, authorized.to_string_lossy());
         assert_eq!(lines, ["authorized"]);
+    }
+
+    #[test]
+    fn a_limit_over_the_line_cap_is_clamped_and_the_model_is_told() {
+        const FILE_LINES: usize = 3_000;
+        const REQUESTED_LIMIT: usize = 100_000;
+        let root = TempDir::new().expect("tempdir");
+        std::fs::write(root.path().join("long.txt"), "x\n".repeat(FILE_LINES)).unwrap();
+        let (_host, registry) = host_and_registry(root.path());
+        let ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        let invocation = registry
+            .get("file_read")
+            .expect("registered file read")
+            .tool
+            .parse(&json!({"filePath": "long.txt", "limit": REQUESTED_LIMIT}))
+            .expect("valid read input");
+
+        smol::block_on(invocation.preflight(&ctx)).expect("read preflight");
+        let result = smol::block_on(invocation.execute(&ctx));
+
+        let model_suffix = result.model_suffix;
+        let ToolOutput::ReadCode { lines, .. } = result.output.expect("clamped, not refused")
+        else {
+            panic!("expected syntax-aware read output");
+        };
+        assert!(lines.len() < FILE_LINES);
+        assert_eq!(model_suffix, Some(limit_clamped_notice(lines.len())));
     }
 
     #[test_case("*.rs"; "basename_glob_is_recursive")]

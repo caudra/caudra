@@ -1,0 +1,14 @@
+=== before
+const GREETING: &str = "Hello, [-world-]!";
+
+fn main() {
+    println!("{GREETING}");
+    eprintln!("[-starting up-]");
+}
+=== after
+const GREETING: &str = "Hello, {+caudra+}!";
+
+fn main() {
+    println!("{GREETING}");
+    eprintln!("{+ready+}");
+}

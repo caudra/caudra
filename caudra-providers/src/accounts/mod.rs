@@ -5,6 +5,7 @@
 pub mod across;
 pub mod credential;
 mod health;
+mod keepalive;
 pub mod login;
 pub mod manage;
 pub mod policy;
@@ -15,6 +16,7 @@ mod router;
 
 pub use across::{CrossRoute, cross_route};
 pub use credential::{AccountCredential, AccountSecret, CredentialSource};
+pub use keepalive::start_account_refresh;
 pub use login::{
     LoginCredential, LoginTarget, SavedLogin, login_target, save_login, suggest_account_name,
 };

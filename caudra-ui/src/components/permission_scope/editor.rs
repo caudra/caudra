@@ -2324,6 +2324,7 @@ impl ScopeEditor {
                     base: styles.text,
                     fill: None,
                     overlays: &overlays,
+                    note: None,
                 }
                 .paint(pan, width)
             })

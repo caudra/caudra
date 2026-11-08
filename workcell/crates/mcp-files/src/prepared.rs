@@ -56,6 +56,7 @@ pub struct PreparedFileRead {
     pub(crate) relative_paths: [String; 1],
     pub(crate) offset: usize,
     pub(crate) limit: usize,
+    pub(crate) limit_clamped: bool,
 }
 
 impl PreparedFileRead {

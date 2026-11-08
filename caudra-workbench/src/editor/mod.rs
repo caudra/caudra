@@ -10,13 +10,14 @@ pub mod text_field;
 mod words;
 
 use std::ffi::OsStr;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use crossterm::event::KeyEvent;
 use tracing::info;
 
-use buffer::Buffer;
+use buffer::{Buffer, Cursor};
 use caudra_highlight::StyledSegment;
 use find::Find;
 use highlight::ViewportHighlighter;
@@ -45,6 +46,9 @@ pub enum DiffKind {
     /// removed, so it is tinted like the side it now reads as and marked apart
     /// from both.
     Reindented,
+    /// Stands for a run of lines whose only change is their layout, until the
+    /// reader opens it.
+    Folded,
     Header,
 }
 
@@ -79,6 +83,9 @@ pub struct Tab {
     /// rather than a buffer of replacement characters.
     notice: Option<ReadOnly>,
     diff_rows: Option<Vec<DiffRow>>,
+    /// The syntax diff a diff tab opened on line rows is waiting for. A tab
+    /// that took over the path, or none at all, leaves its rows unclaimed.
+    awaited_diff: Option<u64>,
     modified: Option<SystemTime>,
     snapshot: Option<String>,
     source: Option<Source>,
@@ -127,6 +134,7 @@ impl Tab {
             trailing_newline: loaded.trailing_newline,
             notice: loaded.read_only,
             diff_rows: None,
+            awaited_diff: None,
             modified: loaded.modified,
             snapshot: None,
             source: None,
@@ -184,6 +192,7 @@ impl Tab {
             trailing_newline: loaded.trailing_newline,
             notice: None,
             diff_rows: None,
+            awaited_diff: None,
             modified: None,
             snapshot: None,
             source: None,
@@ -236,6 +245,7 @@ impl Tab {
             trailing_newline: true,
             notice: None,
             diff_rows: Some(rows),
+            awaited_diff: None,
             modified: None,
             snapshot: None,
             source: None,
@@ -409,6 +419,76 @@ impl Tab {
 
     pub fn diff_rows(&self) -> Option<&[DiffRow]> {
         self.diff_rows.as_deref()
+    }
+
+    pub(crate) fn awaiting_diff(mut self, token: u64) -> Self {
+        self.awaited_diff = Some(token);
+        self
+    }
+
+    pub(crate) fn awaits_diff(&self, token: u64) -> bool {
+        self.awaited_diff == Some(token)
+    }
+
+    /// Swaps in the rows of the diff the tab was waiting for. The scroll and
+    /// the caret stay on the file line they were on, wherever its row moved.
+    pub(crate) fn land_diff(&mut self, title: String, rows: Vec<DiffRow>) {
+        let shown = self.diff_rows.take().unwrap_or_default();
+        let moved = |line: usize| {
+            shown
+                .get(line)
+                .filter(|row| row.before.is_some() || row.after.is_some())
+                .and_then(|row| {
+                    let same =
+                        |landed: &DiffRow| (landed.before, landed.after) == (row.before, row.after);
+                    rows.iter()
+                        .position(|landed| same(landed) || landed.folded.iter().any(same))
+                })
+                .unwrap_or(line)
+        };
+        let cursor = self.buffer.cursor();
+        let (scroll, cursor_line) = (moved(self.scroll), moved(cursor.line));
+        self.buffer = Buffer::new(rows.iter().map(|row| row.text.clone()).collect());
+        self.diff_rows = Some(rows);
+        self.awaited_diff = None;
+        self.title = title;
+        self.changed();
+        self.buffer
+            .set_cursor(Cursor::new(cursor_line, cursor.col), false);
+        self.scroll = scroll.min(self.buffer.line_count().saturating_sub(1));
+        self.scroll_row = 0;
+        self.refresh_find();
+    }
+
+    /// Puts the rows a folded diff row stands for in its place. The caret lands
+    /// on the first of them, and every row below keeps its place on screen
+    /// relative to the scroll. Reports whether `line` was a folded row.
+    pub(crate) fn open_fold(&mut self, line: usize) -> bool {
+        let Some(rows) = self.diff_rows.as_mut() else {
+            return false;
+        };
+        let Some(folded) = rows
+            .get_mut(line)
+            .map(|row| mem::take(&mut row.folded))
+            .filter(|folded| !folded.is_empty())
+        else {
+            return false;
+        };
+        let opened = folded.len() - 1;
+        rows.splice(line..=line, folded);
+        let texts = rows.iter().map(|row| row.text.clone()).collect();
+        let below = |at: usize| match at > line {
+            true => at + opened,
+            false => at,
+        };
+        let cursor = self.buffer.cursor();
+        self.buffer = Buffer::new(texts);
+        self.changed();
+        self.buffer
+            .set_cursor(Cursor::new(below(cursor.line), cursor.col), false);
+        self.scroll = below(self.scroll);
+        self.refresh_find();
+        true
     }
 
     pub fn is_dirty(&self) -> bool {

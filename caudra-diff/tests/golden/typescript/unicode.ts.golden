@@ -1,0 +1,12 @@
+=== before
+export function greet(name: string): string {
+	const [-größe-] = [...name].length;
+	const mood = "[-🙂-] café";
+	return `${mood} ${name} (${[-größe-]})`;
+}
+=== after
+export function greet(name: string): string {
+	const {+länge+} = [...name].length;
+	const mood = "{+🎉+} café{+ au lait+}";
+	return `${mood} ${name} (${{+länge+}})`;
+}

@@ -1,0 +1,16 @@
+=== before
+int count(List<String> words) {
+  var [-total-] = 0;
+  for (final word in words) {
+    if (word.isNotEmpty) [-total-]++;
+  }
+  return [-total-];
+}
+=== after
+int count(List<String> words) {
+  var {+sum+} = 0;
+  for (final word in words) {
+    if (word.isNotEmpty) {+sum+}++;
+  }
+  return {+sum+};
+}

@@ -269,6 +269,9 @@ pub enum FileReadOutput {
         line_end: usize,
         total_lines: usize,
         truncated: bool,
+        /// The line cap that replaced a larger requested `limit`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit_clamped_to: Option<usize>,
     },
 }
 

@@ -1,0 +1,10 @@
+=== before
+<project>
+  <name>tally</name>
+  <description>Counts [-words-] in text</description>
+</project>
+=== after
+<project>
+  <name>tally</name>
+  <description>Counts {+lines+} in text</description>
+</project>

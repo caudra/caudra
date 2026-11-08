@@ -1,0 +1,12 @@
+=== before
+fn greet(name: &str) -> String {
+	let [-größe-] = name.chars().count();
+	let mood = "[-🙂-] café";
+	format!("{mood} {name} ({[-größe-]})")
+}
+=== after
+fn greet(name: &str) -> String {
+	let {+länge+} = name.chars().count();
+	let mood = "{+🎉+} café{+ au lait+}";
+	format!("{mood} {name} ({{+länge+}})")
+}

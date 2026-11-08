@@ -1,0 +1,32 @@
+=== before
+class Stack {
+  public:
+<~    bool empty() const {
+        return items_.empty();
+    }
+
+~>    void push(int item) {
+        items_.push_back(item);
+        ++pushes_;
+    }
+
+  private:
+    std::vector<int> items_;
+    int pushes_ = 0;
+};
+=== after
+class Stack {
+  public:
+    void push(int item) {
+        items_.push_back(item);
+        ++pushes_;
+    }
+<~
+    bool empty() const {
+        return items_.empty();
+    }
+~>
+  private:
+    std::vector<int> items_;
+    int pushes_ = 0;
+};

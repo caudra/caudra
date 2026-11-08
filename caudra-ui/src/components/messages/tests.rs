@@ -10,9 +10,10 @@ use crate::components::command_text::tests::{
 use crate::components::prompt_progress::PROMPT_PROGRESS_LABEL;
 use crate::components::task_card::COMMAND_LABEL;
 use crate::components::tool_display::{
-    AWAITING_APPROVAL, CARD_AFFORDANCE, FOLLOWING, NOTICE_PREFIX, PAUSED, WRITING_PROMPT,
-    scroll_footer_text, task_details,
+    AWAITING_APPROVAL, CARD_AFFORDANCE, FOLLOWING, NOTICE_PREFIX, PAUSED, THINKING_SIGIL,
+    WRITING_PROMPT, scroll_footer_text, task_details,
 };
+use crate::diff_worker::SyntaxDiffs;
 use crate::inline_image::tests::{PIXEL_SYMBOL, decode_queued, png_bytes, png_source};
 use crate::markdown::TRUNCATION_PREFIX;
 use crate::repaint::expect::{OWED, QUIET};
@@ -2467,6 +2468,191 @@ fn search_text_diff_output_includes_hunks() {
     assert!(text.contains("- old") && text.contains("+ new"));
 }
 
+const SCOPED_PATH: &str = "src/shape.rs";
+const SCOPED_BEFORE: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
+/// The row only the syntax engine draws: the definition a hunk sits in.
+const SCOPE_HEADER: &str = "fn area(&self) -> u32 {";
+const SYNTAX_DIFF_QUEUED: &str = "a card drawn from the line engine queues its syntax diff";
+const LINE_ENGINE_FIRST: &str = "a card is drawn from the line engine until its syntax diff lands";
+const SYNTAX_DIFF_DRAWN: &str = "a card is rebuilt with its syntax diff once it lands";
+const ONE_JOB_PER_CHANGE: &str = "cards showing the same change share one syntax diff job";
+const LANDING_QUEUES_NOTHING: &str = "a card rebuilt for a landed diff queues no job of its own";
+const LANDED_DIFF_HIGHLIGHTED: &str = "a card rebuilt with its syntax diff is highlighted, not left plain by the job for its old rows";
+
+fn edit_done(id: &str, after: &str) -> ToolDoneEvent {
+    ToolDoneEvent {
+        id: id.into(),
+        tool: FILE_EDIT_TOOL_NAME.into(),
+        output: ToolOutput::Diff {
+            path: SCOPED_PATH.into(),
+            before: SCOPED_BEFORE.into(),
+            after: after.into(),
+            summary: String::new(),
+        },
+        ..done(id)
+    }
+}
+
+/// A panel whose syntax diffs and highlights only run when the test says.
+fn manual_diff_panel(cards: &[(&str, &str)]) -> MessagesPanel {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.syntax_diffs = SyntaxDiffs::manual();
+    panel.hl_worker = RenderWorker::manual();
+    for (id, after) in cards {
+        panel.tool_start(start(id, FILE_EDIT_TOOL_NAME));
+        panel.tool_done(edit_done(id, after));
+    }
+    rebuild(&mut panel);
+    panel
+}
+
+#[test]
+fn a_diff_card_is_rebuilt_with_its_syntax_diff_once_it_lands() {
+    let after = SCOPED_BEFORE.replace("a + b", "a + b + 1");
+    let mut panel = manual_diff_panel(&[("t1", &after)]);
+
+    assert!(
+        !seg_text(&panel, "t1").contains(SCOPE_HEADER),
+        "{LINE_ENGINE_FIRST}"
+    );
+    assert_eq!(panel.syntax_diffs.queued(), 1, "{SYNTAX_DIFF_QUEUED}");
+
+    panel.syntax_diffs.finish_next();
+    assert_eq!(panel.tick(), Dirty::YES, "{SYNTAX_DIFF_DRAWN}");
+
+    assert!(
+        seg_text(&panel, "t1").contains(SCOPE_HEADER),
+        "{SYNTAX_DIFF_DRAWN}"
+    );
+    assert_eq!(panel.syntax_diffs.queued(), 0, "{LANDING_QUEUES_NOTHING}");
+    assert!(!panel.syntax_diffs.is_pending(), "{LANDING_QUEUES_NOTHING}");
+}
+
+fn deliver_highlights(panel: &mut MessagesPanel) {
+    while panel.hl_worker.queued() > 0 {
+        let result = panel.hl_worker.render_next();
+        if let Some(seg) = panel
+            .cache
+            .segments_mut()
+            .iter_mut()
+            .find(|seg| seg.matches_pending_highlight(result.id))
+        {
+            seg.apply_highlight_result(
+                result.id,
+                result.lines,
+                result.rows,
+                result.source_rows,
+                &panel.hl_worker,
+            );
+        }
+    }
+}
+
+fn spans_on(panel: &MessagesPanel, tool_id: &str, text: &str) -> usize {
+    panel
+        .cache
+        .segments()
+        .iter()
+        .find(|seg| seg.tool_id.as_deref() == Some(tool_id))
+        .unwrap()
+        .lines()
+        .iter()
+        .find(|line| line.to_string().contains(text))
+        .map_or(0, |line| line.spans.len())
+}
+
+#[test_case(false ; "while_the_line_rows_await_their_colours")]
+#[test_case(true ; "after_the_line_rows_were_coloured")]
+fn a_card_rebuilt_with_its_syntax_diff_is_highlighted(line_rows_coloured: bool) {
+    let added = "a + b + 3";
+    let after = SCOPED_BEFORE.replace("a + b", added);
+    let mut panel = manual_diff_panel(&[("t1", &after)]);
+    if line_rows_coloured {
+        deliver_highlights(&mut panel);
+    }
+    panel.syntax_diffs.finish_next();
+    assert_eq!(panel.tick(), Dirty::YES, "{SYNTAX_DIFF_DRAWN}");
+    let plain = spans_on(&panel, "t1", added);
+
+    deliver_highlights(&mut panel);
+
+    assert!(
+        spans_on(&panel, "t1", added) > plain,
+        "{LANDED_DIFF_HIGHLIGHTED}"
+    );
+}
+
+#[test]
+fn cards_showing_one_change_share_its_syntax_diff() {
+    let after = SCOPED_BEFORE.replace("a + b", "a + b + 2");
+    let mut panel = manual_diff_panel(&[("t1", &after), ("t2", &after)]);
+
+    assert_eq!(panel.syntax_diffs.queued(), 1, "{ONE_JOB_PER_CHANGE}");
+    panel.syntax_diffs.finish_next();
+    assert_eq!(panel.tick(), Dirty::YES, "{SYNTAX_DIFF_DRAWN}");
+
+    for id in ["t1", "t2"] {
+        assert!(
+            seg_text(&panel, id).contains(SCOPE_HEADER),
+            "{SYNTAX_DIFF_DRAWN}"
+        );
+    }
+}
+
+const REFLOW_BEFORE: &str = "fn area() -> u32 {\n    total(1, 2, 3, 4, 5, 6)\n}\n";
+const REFLOW_AFTER: &str =
+    "fn area() -> u32 {\n    total(\n        1, 2,\n        3, 4,\n        5, 6\n    )\n}\n";
+const REFLOW_SUMMARY: &str = "5 lines reformatted";
+const REFLOWED_LINE: &str = "        3, 4,";
+const REFLOW_FOLDED: &str = "a reflow the syntax diff matched draws as one summary row";
+const REFLOW_OPENED: &str = "a click on the summary row shows the reflowed lines";
+const REFLOW_REFOLDED: &str = "a second click folds the reflowed lines again";
+
+#[test]
+fn a_reflow_folds_to_one_row_that_a_click_opens_and_folds_again() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.syntax_diffs = SyntaxDiffs::manual();
+    panel.hl_worker = RenderWorker::manual();
+    panel.tool_start(start("t1", FILE_EDIT_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        output: ToolOutput::Diff {
+            path: SCOPED_PATH.into(),
+            before: REFLOW_BEFORE.into(),
+            after: REFLOW_AFTER.into(),
+            summary: String::new(),
+        },
+        ..edit_done("t1", REFLOW_AFTER)
+    });
+    rebuild(&mut panel);
+    panel.syntax_diffs.finish_next();
+    assert_eq!(panel.tick(), Dirty::YES, "{SYNTAX_DIFF_DRAWN}");
+    render(&mut panel, 80, 24);
+    let area = Rect::new(0, 0, 80, 24);
+    let shown = |panel: &MessagesPanel| seg_text(panel, "t1");
+
+    assert!(
+        shown(&panel).contains(REFLOW_SUMMARY) && !shown(&panel).contains(REFLOWED_LINE),
+        "{REFLOW_FOLDED}: {}",
+        shown(&panel)
+    );
+
+    assert!(panel.toggle_expansion_at(batch_row(&panel, RowTarget::Item(0)), area));
+    render(&mut panel, 80, 24);
+    assert!(
+        shown(&panel).contains(REFLOWED_LINE) && !shown(&panel).contains(REFLOW_SUMMARY),
+        "{REFLOW_OPENED}: {}",
+        shown(&panel)
+    );
+
+    assert!(panel.toggle_expansion_at(batch_row(&panel, RowTarget::Item(0)), area));
+    render(&mut panel, 80, 24);
+    assert!(
+        shown(&panel).contains(REFLOW_SUMMARY),
+        "{REFLOW_REFOLDED}: {}",
+        shown(&panel)
+    );
+}
+
 #[test]
 fn search_text_bash_with_code_input() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
@@ -4034,7 +4220,7 @@ fn title_only_open_streaming_thinking_still_copies_its_header() {
 
     assert_eq!(
         panel.extract_selection_text(&selection, area),
-        "Thinking: Solo trace"
+        format!("{THINKING_SIGIL} Thinking: Solo trace")
     );
 }
 
@@ -6838,6 +7024,8 @@ fn streaming_reasoning_panel() -> MessagesPanel {
 
 const THINKING_RAN_FOR: Duration = Duration::from_millis(1_200);
 const THINKING_LIVE_HEADER: &str = "Thinking · 1.2s";
+const SPINNER_TAKES_THE_SLOT: &str =
+    "a running thought's spinner stands where its sigil does, never beside it";
 
 #[test]
 fn streaming_reasoning_shows_a_spinner_and_tenths_timer() {
@@ -6853,6 +7041,10 @@ fn streaming_reasoning_shows_a_spinner_and_tenths_timer() {
 
     assert!(SPINNER_GLYPHS.chars().any(|glyph| text.contains(glyph)));
     assert!(text.contains(THINKING_LIVE_HEADER), "{text}");
+    assert!(
+        !text.contains(THINKING_SIGIL),
+        "{SPINNER_TAKES_THE_SLOT}: {text}"
+    );
 }
 
 /// A collapsed block reveals nothing, so believing its typewriter would pin
@@ -8800,7 +8992,7 @@ fn compact_reasoning_reports_its_summary_and_duration() {
     assert_eq!(panel.segment_heights(), vec![1]);
     assert_eq!(
         first_line_text(&panel, 0),
-        "Thought: Weighing options · 9.7s"
+        format!("{THINKING_SIGIL} Thought: Weighing options · 9.7s")
     );
 }
 
@@ -8823,28 +9015,44 @@ fn reasoning_titles_require_a_leading_standalone_bold_block(
     assert_eq!(summary.body, expected_body);
 }
 
-#[test]
-fn active_and_completed_reasoning_have_distinct_headers() {
-    let line_text = |line: &Line<'_>| {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>()
-    };
-    assert_eq!(
-        line_text(&thought_line(reasoning_summary("**Reviewing**").title, None, false)[0]),
-        "Thinking: Reviewing"
-    );
-    assert_eq!(
-        line_text(
-            &thought_line(
-                reasoning_summary("plain body").title,
-                Some(Duration::from_secs(2)),
-                true
-            )[0]
+const THOUGHT_LEAD_MSG: &str =
+    "a thought opens on its sigil unless a running clock puts the spinner in that slot";
+/// The sigil or spinner frame, then its gap: where every header's label starts.
+const THOUGHT_LABEL_COLUMN: usize = 2;
+
+#[test_case(Some("Reviewing"), None, false, true, "Thinking: Reviewing" ; "live_without_a_clock")]
+#[test_case(Some("Reviewing"), Some(Duration::from_secs(2)), false, false, "Thinking: Reviewing · 2.0s" ; "live_with_a_clock")]
+#[test_case(None, Some(Duration::from_secs(2)), true, true, "Thought · 2.0s" ; "settled")]
+#[test_case(None, None, true, true, "Thought" ; "settled_untimed")]
+fn a_thought_header_opens_on_its_lead_slot(
+    title: Option<&str>,
+    duration: Option<Duration>,
+    done: bool,
+    sigil: bool,
+    label: &str,
+) {
+    let line = &thought_line(title, duration, done)[0];
+    let lead = line.spans[0].content.as_ref();
+    let rest: String = line.spans[1..]
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+
+    match sigil {
+        true => assert_eq!(lead, format!("{THINKING_SIGIL} "), "{THOUGHT_LEAD_MSG}"),
+        false => assert!(
+            lead.chars()
+                .next()
+                .is_some_and(|glyph| SPINNER_GLYPHS.contains(glyph)),
+            "{THOUGHT_LEAD_MSG}: {lead:?}"
         ),
-        "Thought · 2.0s"
+    }
+    assert_eq!(
+        line.spans[0].width(),
+        THOUGHT_LABEL_COLUMN,
+        "{THOUGHT_LEAD_MSG}"
     );
+    assert_eq!(rest, label);
 }
 
 #[test]
@@ -8877,7 +9085,10 @@ fn untimed_reasoning_drops_the_duration_suffix() {
     panel.push(msg);
     rebuild(&mut panel);
 
-    assert_eq!(first_line_text(&panel, 0), "Thought");
+    assert_eq!(
+        first_line_text(&panel, 0),
+        format!("{THINKING_SIGIL} Thought")
+    );
 }
 
 /// Density is a claim about tool calls. Reasoning is how the answer was
@@ -8949,8 +9160,7 @@ fn reasoning_boundary_completes_one_block_and_starts_another() {
 #[test_case(Duration::from_secs(125), "Thought: t · 2m 5s" ; "minutes_split_from_seconds")]
 fn thought_durations_are_formatted_by_magnitude(duration: Duration, expected: &str) {
     let line = &thought_line(Some("t"), Some(duration), true)[0];
-    let text: String = line
-        .spans
+    let text: String = line.spans[1..]
         .iter()
         .map(|span| span.content.as_ref())
         .collect();

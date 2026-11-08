@@ -1,0 +1,10 @@
+=== before
+object Tally {
+  def count(words: Seq[String]): Int =
+    words.count([-word-] => [-word-].nonEmpty)
+}
+=== after
+object Tally {
+  def count(words: Seq[String]): Int =
+    words.count({+entry+} => {+entry+}.nonEmpty)
+}

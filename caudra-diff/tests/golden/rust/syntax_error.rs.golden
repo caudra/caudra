@@ -1,0 +1,18 @@
+=== before
+fn volume(width: u32, height: u32, depth: u32) -> u32 {
+    let base = width * height
+    base * [-height-]
+}
+
+fn label(name: &str) -> String {
+    format!("[-box-] {name}"
+}
+=== after
+fn volume(width: u32, height: u32, depth: u32) -> u32 {
+    let base = width * height{+;+}
+    base * {+depth+}
+}
+
+fn label(name: &str) -> String {
+    format!("{+crate+} {name}"
+}

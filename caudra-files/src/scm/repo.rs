@@ -26,6 +26,9 @@ const ID_LENGTH: usize = 7;
 /// touch thousands, and a tab nobody can scroll to the end of is worse than one
 /// that says where it stopped.
 const COMMIT_DIFF_FILES: usize = 100;
+/// The heads git leaves behind while an operation that can stop on a conflict
+/// is under way, each naming the commit being brought in.
+const MERGING_HEADS: [&str; 3] = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
@@ -90,6 +93,20 @@ pub struct IndexedFile {
     pub kind: IndexKind,
 }
 
+/// What git's merge stages hold for a conflicted path. A side that deleted the
+/// file has no text, and neither has the base of a file both sides added.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictSides {
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+    /// The branch `HEAD` names, or its short hash when detached.
+    pub ours_label: Option<String>,
+    /// The branch being brought in, or its short hash when no branch points
+    /// at it.
+    pub theirs_label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitPath {
     pub relative: String,
@@ -129,15 +146,7 @@ impl Repo {
     }
 
     pub fn head_label(&self) -> Option<String> {
-        let repo = self.open().ok()?;
-        let head = repo.head_ref().ok().flatten();
-        match head {
-            Some(reference) => Some(reference.name().shorten().to_string()),
-            None => repo
-                .head_id()
-                .ok()
-                .map(|id| id.to_hex_with_len(7).to_string()),
-        }
+        head_label(&self.open().ok()?)
     }
 
     pub fn status(&self) -> Result<Vec<Change>, ScmError> {
@@ -310,7 +319,9 @@ impl Repo {
     }
 
     /// The two sides of a change, as text. `staged` picks `HEAD` against the
-    /// index; otherwise it is the index against what is on disk.
+    /// index; otherwise it is the index against what is on disk. A conflicted
+    /// path has no index entry of its own, so what is on disk is read against
+    /// `HEAD`, which is our side of the merge.
     pub fn sides(&self, relative: &str, staged: bool) -> Result<(String, String), ScmError> {
         let repo = self.open()?;
         let path: &BStr = relative.into();
@@ -319,9 +330,43 @@ impl Repo {
             let new = self.index_blob(&repo, path)?.unwrap_or_default();
             return Ok((old, new));
         }
-        let old = self.index_blob(&repo, path)?.unwrap_or_default();
+        let old = match self.index_blob(&repo, path)? {
+            Some(old) => old,
+            None if is_conflicted(&repo, path)? => {
+                self.head_blob(&repo, relative)?.unwrap_or_default()
+            }
+            None => String::new(),
+        };
         let new = fs::read_to_string(self.workdir.join(relative)).unwrap_or_default();
         Ok((old, new))
+    }
+
+    /// What each stage of a conflicted path holds, or `None` when the path is
+    /// not conflicted.
+    pub fn conflict_sides(&self, relative: &str) -> Result<Option<ConflictSides>, ScmError> {
+        let repo = self.open()?;
+        let index = repo
+            .index_or_empty()
+            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let stage = |stage| {
+            index
+                .entry_by_path_and_stage(relative.into(), stage)
+                .map(|entry| text_of(&repo, entry.id))
+                .transpose()
+        };
+        let base = stage(Stage::Base)?;
+        let ours = stage(Stage::Ours)?;
+        let theirs = stage(Stage::Theirs)?;
+        if base.is_none() && ours.is_none() && theirs.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(ConflictSides {
+            base,
+            ours,
+            theirs,
+            ours_label: head_label(&repo),
+            theirs_label: merging_label(&repo),
+        }))
     }
 
     pub fn stage(&self, relative: &str) -> Result<(), ScmError> {
@@ -519,6 +564,42 @@ impl Repo {
         }
     }
 
+    /// Leaves `relative` the way a merge that stopped on it does: no entry of
+    /// its own in the index, and one for each of base, ours and theirs that
+    /// `stages` has text for.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_conflict(
+        &self,
+        relative: &str,
+        stages: [Option<&str>; 3],
+    ) -> Result<(), ScmError> {
+        let repo = self.open()?;
+        let mut index = self.open_index(&repo)?;
+        let name: &BStr = relative.into();
+        index.remove_entries(|_, entry, _| entry == name);
+        for (stage, text) in [Stage::Base, Stage::Ours, Stage::Theirs]
+            .into_iter()
+            .zip(stages)
+        {
+            let Some(text) = text else {
+                continue;
+            };
+            let id = repo
+                .write_blob(text)
+                .map_err(|error| ScmError::Write(error.to_string()))?
+                .detach();
+            index.dangerously_push_entry(
+                Stat::default(),
+                id,
+                Flags::from_stage(stage),
+                Mode::FILE,
+                name,
+            );
+        }
+        index.sort_entries();
+        write_index(&mut index)
+    }
+
     fn open_index(&self, repo: &Repository) -> Result<gix::index::File, ScmError> {
         let path = repo.index_path();
         let mut index = match path.exists() {
@@ -588,6 +669,48 @@ impl Repo {
             .map_err(|error| ScmError::Read(error.to_string()))?;
         Ok(Some(object.data.clone()))
     }
+}
+
+fn head_label(repo: &Repository) -> Option<String> {
+    match repo.head_ref().ok().flatten() {
+        Some(reference) => Some(reference.name().shorten().to_string()),
+        None => repo
+            .head_id()
+            .ok()
+            .map(|id| id.to_hex_with_len(ID_LENGTH).to_string()),
+    }
+}
+
+/// The branch whose tip is the commit a merge, rebase or cherry-pick is
+/// bringing in, or that commit's short hash when no branch points at it.
+fn merging_label(repo: &Repository) -> Option<String> {
+    let id = MERGING_HEADS.iter().find_map(|name| {
+        repo.find_reference(*name)
+            .ok()?
+            .try_id()
+            .map(|id| id.detach())
+    })?;
+    let branch = repo
+        .references()
+        .ok()?
+        .local_branches()
+        .ok()?
+        .flatten()
+        .find(|branch| branch.try_id().is_some_and(|tip| tip == id))
+        .map(|branch| branch.name().shorten().to_string());
+    Some(branch.unwrap_or_else(|| id.to_hex_with_len(ID_LENGTH).to_string()))
+}
+
+/// Whether the index holds `path` only as the stages of an unresolved merge.
+fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
+    let index = repo
+        .index_or_empty()
+        .map_err(|error| ScmError::Read(error.to_string()))?;
+    Ok(index.entry_range(path).is_some_and(|range| {
+        index.entries()[range]
+            .iter()
+            .any(|entry| entry.stage() != Stage::Unconflicted)
+    }))
 }
 
 /// What `relative` points at in `tree`, or nothing where the path is not in it.
@@ -678,11 +801,12 @@ fn worktree_mark(item: &WorktreeItem) -> Option<GitMark> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GitMark, ID_LENGTH, Repo, ScmError};
+    use super::{ConflictSides, GitMark, ID_LENGTH, Repo, ScmError};
     use gix::bstr::BString;
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     const NOT_LISTED: &str = "the change the test made is not in the status";
     const WRONG_SIDE: &str = "the change is filed under the wrong heading";
@@ -697,6 +821,15 @@ mod tests {
     const TRAILER: &str = "Signed-off-by: Ada <ada@example.invalid>";
     /// Comfortably past the 72 characters the log used to clip a subject at.
     const LONG_SUBJECT: usize = 120;
+    const NOT_OURS: &str = "a conflicted file must be read against our side, not as all new";
+    const WRONG_STAGES: &str = "a conflict must read back the stages the merge recorded";
+    const FEATURE: &str = "feature";
+    const FEATURE_REF: &str = "refs/heads/feature";
+    const BASE_TEXT: &str = "one\ntwo\n";
+    const OURS_TEXT: &str = "one\nours\n";
+    const THEIRS_TEXT: &str = "one\ntheirs\n";
+    const MARKED_TEXT: &str = "one\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n";
+    const ALL_STAGES: [Option<&str>; 3] = [Some(BASE_TEXT), Some(OURS_TEXT), Some(THEIRS_TEXT)];
 
     /// A repository with one committed file, so both `HEAD` and the index have
     /// something to say.
@@ -717,6 +850,10 @@ mod tests {
     /// gives: a handle that staged before the index file's mtime moved on
     /// answers `index()` from the snapshot it took beforehand.
     fn commit(workdir: &Path, message: &str) {
+        commit_to(workdir, "HEAD", message);
+    }
+
+    fn commit_to(workdir: &Path, reference: &str, message: &str) {
         let repo = gix::open(workdir).unwrap();
         let index = repo.index_or_empty().unwrap();
         let mut tree = gix::objs::Tree::empty();
@@ -736,8 +873,85 @@ mod tests {
             email: TEST_EMAIL.into(),
             time: TEST_TIME,
         };
-        repo.commit_as(who, who, "HEAD", message, id, repo.head_id().ok())
+        repo.commit_as(who, who, reference, message, id, repo.head_id().ok())
             .unwrap();
+    }
+
+    /// The repository part way through merging `feature` into `HEAD`, both
+    /// having rewritten the line [`repository`] committed second, stopped on
+    /// `tracked.txt` with `stages` in the index and the markers on disk.
+    fn merging(stages: [Option<&str>; 3]) -> (TempDir, Repo) {
+        let (tmp, repo) = repository();
+        let tracked = tmp.path().join("tracked.txt");
+        fs::write(&tracked, THEIRS_TEXT).unwrap();
+        repo.stage("tracked.txt").unwrap();
+        commit_to(tmp.path(), FEATURE_REF, "theirs");
+        fs::write(&tracked, OURS_TEXT).unwrap();
+        repo.stage("tracked.txt").unwrap();
+        commit(tmp.path(), "ours");
+
+        let feature = gix::open(tmp.path())
+            .unwrap()
+            .find_reference(FEATURE_REF)
+            .unwrap()
+            .id()
+            .detach();
+        fs::write(tmp.path().join(".git/MERGE_HEAD"), format!("{feature}\n")).unwrap();
+        repo.record_conflict("tracked.txt", stages).unwrap();
+        fs::write(&tracked, MARKED_TEXT).unwrap();
+        (tmp, repo)
+    }
+
+    #[test]
+    fn a_conflicted_path_is_listed_as_a_conflict() {
+        let (_tmp, repo) = merging(ALL_STAGES);
+        assert_eq!(
+            marks(&repo),
+            vec![("tracked.txt".to_owned(), false, GitMark::Conflicted)],
+            "{NOT_LISTED}"
+        );
+    }
+
+    #[test]
+    fn a_conflicted_worktree_change_is_read_against_head() {
+        let (_tmp, repo) = merging(ALL_STAGES);
+
+        let (old, new) = repo.sides("tracked.txt", false).unwrap();
+
+        assert_eq!(old, OURS_TEXT, "{NOT_OURS}");
+        assert_eq!(new, MARKED_TEXT, "{WRONG_SIDE}");
+    }
+
+    #[test_case(ALL_STAGES ; "both modified")]
+    #[test_case([None, Some(OURS_TEXT), Some(THEIRS_TEXT)] ; "both added")]
+    #[test_case([Some(BASE_TEXT), Some(OURS_TEXT), None] ; "deleted by them")]
+    #[test_case([Some(BASE_TEXT), None, Some(THEIRS_TEXT)] ; "deleted by us")]
+    fn a_conflict_reads_each_stage_git_recorded(stages: [Option<&str>; 3]) {
+        let (_tmp, repo) = merging(stages);
+        let [base, ours, theirs] = stages.map(|text| text.map(str::to_owned));
+
+        assert_eq!(
+            repo.conflict_sides("tracked.txt").unwrap(),
+            Some(ConflictSides {
+                base,
+                ours,
+                theirs,
+                ours_label: repo.head_label(),
+                theirs_label: Some(FEATURE.to_owned()),
+            }),
+            "{WRONG_STAGES}"
+        );
+    }
+
+    #[test]
+    fn an_unconflicted_path_has_no_stages() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), OURS_TEXT).unwrap();
+        assert_eq!(
+            repo.conflict_sides("tracked.txt").unwrap(),
+            None,
+            "{WRONG_STAGES}"
+        );
     }
 
     fn marks(repo: &Repo) -> Vec<(String, bool, GitMark)> {

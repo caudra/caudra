@@ -1,0 +1,18 @@
+=== before
+export function scale(points: Point[], factor: number): Point[] {
+  return points.map((point) => ({
+    x: point.x * factor,
+    y: point.y * [-factor-],
+  });
+}
+
+export const origin: Point = { x: 0, y: 0 };
+=== after
+export function scale(points: Point[], factor: number): Point[] {
+  return points.map((point) => ({
+    x: point.x * factor,
+    y: point.y * {+aspect+},
+  }{+)+});
+}
+
+export const origin: Point = { x: 0, y: 0 };

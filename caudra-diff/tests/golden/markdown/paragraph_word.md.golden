@@ -1,0 +1,14 @@
+=== before
+# Install
+
+Run the installer and restart the [-shell-] before the first session.
+
+- Linux
+- macOS
+=== after
+# Install
+
+Run the installer and restart the {+terminal+} before the first session.
+
+- Linux
+- macOS

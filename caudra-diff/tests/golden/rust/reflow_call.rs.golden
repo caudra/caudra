@@ -1,0 +1,13 @@
+=== before
+fn build() -> Config {
+    Config::new(DEFAULT_HOST,[_ _]DEFAULT_PORT,[_ _]Duration::from_secs(30),[_ _]true)
+}
+=== after
+fn build() -> Config {
+    Config::new(
+[_        _]DEFAULT_HOST,
+[_        _]DEFAULT_PORT,
+[_        _]Duration::from_secs(30),
+[_        _]true{+,+}
+[_    _])
+}

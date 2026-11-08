@@ -1,13 +1,15 @@
 pub use caudra_agent::card::{CardPolicy, ScrollWindow};
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::animation::live_elapsed;
-use crate::highlight::{fallback_span, highlight_line};
+use crate::highlight::{TAB_SPACES, fallback_span, highlight_line};
 use crate::inline_image::{self, ImageRef, ImageSpan};
 use crate::markdown::{
     LinkMap, expand_notice, should_truncate, text_to_wrapped, truncation_notice,
@@ -17,6 +19,7 @@ use crate::selection::wrap_breaks;
 use crate::theme;
 
 use super::card_decisions::{self, ChildDecisions};
+use super::list_picker::truncate_label;
 use super::mcp_card::McpCall;
 use super::tool_display::{
     ACTIVITY_BODY_PAD, ScrollTail, TREE_BRANCH, TREE_GAP, TREE_LAST, TREE_TRUNK, annotation_spans,
@@ -41,10 +44,14 @@ use caudra_agent::{
     pretty_json,
 };
 use caudra_config::ToolOutputLines;
-use caudra_diff::{DiffHunk, DiffLine, DiffSpan, compute_hunks};
+use caudra_diff::{
+    ChangeKind, Diff, DiffHunk, DiffLine, DiffSpan, MovePair, SpanKind, counterpart, diff,
+    is_moved_line, reformatted,
+};
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
 use caudra_providers::TokenScale;
+use lru::LruCache;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -91,12 +98,18 @@ const PATCH_TRUNCATED: &str = "\u{2026} patch shortened";
 /// as a floor under the budget rather than in place of it, so a reader who
 /// raises `ui.tool_output_lines.write` past it still gets what they asked for.
 const DIFF_CARD_LINES: usize = 60;
+const GAP_MARK: &str = "...";
+const GAP_PAD: &str = "  ";
 const GREP_SUMMARY_INDENT: &str = "  ";
 /// Past this many lines in one hunk, diffing its two sides again costs more
 /// than the grouping it buys, so the wire's own order is drawn instead. A card
 /// is rebuilt on every resize and theme change, so that cost is paid again
 /// each time.
 const MAX_REDIFF_LINES: usize = 4096;
+/// A card is drawn plain and then highlighted, and rebuilt on every resize and
+/// theme change, so each change keeps its syntax diff for the next draw
+/// instead of matching its two sides again.
+const DIFF_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 /// Opens a hunk, numbered or not: a patch streamed before it ran marks its
 /// chunks without saying where in the file they land.
 const HUNK_MARKER: &str = "@@";
@@ -126,6 +139,11 @@ const MARK_ADDED: char = '+';
 /// A line the alignment matched whose whitespace moved. Neither side of it is
 /// new, so neither `-` nor `+` describes it.
 const MARK_REINDENTED: char = '~';
+/// A line whose block moved elsewhere in the file, on either end of the move.
+const MARK_MOVED: char = '>';
+/// The least room between a moved line's code and the note naming the other
+/// end of its move.
+const MOVE_NOTE_GAP: usize = 2;
 /// Parts a card's source blocks by the blank row drawn between them, so a
 /// selection spanning both copies the gap it saw rather than closing it.
 const BLOCK_GAP: &str = "\n\n";
@@ -170,8 +188,25 @@ fn gutter(nr_str: &str) -> Span<'static> {
 
 fn gap_ellipsis() -> Line<'static> {
     Line::from(vec![
-        Span::styled("...".to_owned(), theme::current().tool_dim),
-        Span::raw("  ".to_owned()),
+        Span::styled(GAP_MARK.to_owned(), theme::current().tool_dim),
+        Span::raw(GAP_PAD.to_owned()),
+    ])
+}
+
+/// The row above a hunk whose enclosing definition is out of view, naming it.
+fn hunk_separator(scope: &str, width: u16) -> Line<'static> {
+    let label = match width {
+        UNCONSTRAINED_WIDTH => scope.to_owned(),
+        width => truncate_label(
+            scope,
+            usize::from(width).saturating_sub(GAP_MARK.width() + GAP_PAD.width()),
+        ),
+    };
+    let dim = theme::current().tool_dim;
+    Line::from(vec![
+        Span::styled(GAP_MARK.to_owned(), dim),
+        Span::raw(GAP_PAD.to_owned()),
+        Span::styled(label, dim),
     ])
 }
 
@@ -488,6 +523,10 @@ fn render_code(
 struct FileWalker<'a> {
     lines: LinesWithEndings<'a>,
     pos: usize,
+    /// Lines stepped over that the parser has not read yet. Reading them is
+    /// the cost of a file, and a side that never colours a row after them,
+    /// as the old side of a pure addition does not, never pays it.
+    unread: usize,
     hl: caudra_highlight::Highlighter,
 }
 
@@ -496,27 +535,31 @@ impl<'a> FileWalker<'a> {
         Self {
             lines: LinesWithEndings::from(content),
             pos: 1,
+            unread: 0,
             hl: caudra_highlight::Highlighter::for_syntax(syntax),
         }
     }
 
-    /// Advances the parser without keeping styled output (for lines we
-    /// skip over in the diff). Debug-asserts if we run past EOF.
-    fn skip(&mut self) -> bool {
-        let Some(line) = self.lines.next() else {
-            debug_assert!(
-                false,
-                "FileWalker::skip called past EOF at pos {}",
-                self.pos
-            );
-            return false;
-        };
-        self.hl.advance(line);
+    /// Steps over a line the diff does not colour. The parser reads it only
+    /// when a later line needs the state it leaves behind.
+    fn skip(&mut self) {
         self.pos += 1;
-        true
+        self.unread += 1;
     }
 
+    /// Debug-asserts if we run past EOF.
     fn highlight_next(&mut self) -> Option<Vec<Span<'static>>> {
+        for _ in 0..std::mem::take(&mut self.unread) {
+            let Some(line) = self.lines.next() else {
+                debug_assert!(
+                    false,
+                    "FileWalker::skip stepped past EOF at pos {}",
+                    self.pos
+                );
+                return None;
+            };
+            self.hl.advance(line);
+        }
         let Some(line) = self.lines.next() else {
             debug_assert!(
                 false,
@@ -532,9 +575,7 @@ impl<'a> FileWalker<'a> {
 
     fn skip_to(&mut self, target: usize) {
         while self.pos < target {
-            if !self.skip() {
-                return;
-            }
+            self.skip();
         }
         debug_assert_eq!(
             self.pos, target,
@@ -616,55 +657,143 @@ fn hunk_extents(hunks: &[DiffHunk]) -> (usize, usize) {
     })
 }
 
+static SYNTAX_DIFFS: LazyLock<Mutex<LruCache<u64, Arc<Diff>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(DIFF_CACHE_ENTRIES)));
+
+fn syntax_diffs() -> MutexGuard<'static, LruCache<u64, Arc<Diff>>> {
+    SYNTAX_DIFFS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a change's syntax diff is cached under.
+pub(crate) fn diff_key(path: &Path, before: &str, after: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (path, before, after).hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(crate) fn has_syntax_diff(key: u64) -> bool {
+    syntax_diffs().contains(&key)
+}
+
+pub(crate) fn store_syntax_diff(key: u64, diff: Diff) {
+    syntax_diffs().put(key, Arc::new(diff));
+}
+
+/// The syntax diff once [`store_syntax_diff`] has it, and the line engine's
+/// until then. Matching syntax can take half a second, which a card drawn on
+/// the UI thread cannot wait for.
+fn shown_diff(path: &Path, before: &str, after: &str) -> Arc<Diff> {
+    let cached = syntax_diffs()
+        .get(&diff_key(path, before, after))
+        .map(Arc::clone);
+    cached.unwrap_or_else(|| Arc::new(diff(None, before, after)))
+}
+
+/// The rows of a diff, what a click on each of them toggles, and the badge its
+/// card's header carries. A run of formatting-only lines draws as one summary
+/// row until `views` holds it open, and a click on either form toggles it.
+///
+/// Syntax colour is spent only on the first `coloured_rows` rows: the card
+/// keeps no more than that, and colouring a row means parsing the whole file
+/// above it on both sides, which for a large rewrite is seconds of work for
+/// rows nobody sees.
 fn render_diff(
     syntax: Option<&'static SyntaxReference>,
+    path: &Path,
     before: &str,
     after: &str,
     width: u16,
-) -> Vec<Line<'static>> {
-    let hunks = compute_hunks(before, after);
+    views: &BatchViews,
+    coloured_rows: usize,
+) -> (
+    Vec<Line<'static>>,
+    Vec<Option<RowTarget>>,
+    Option<&'static str>,
+) {
+    let shown = shown_diff(path, before, after);
+    let badge = shown.badge();
+    let folds = shown.folds();
+    let Diff { hunks, moves, .. } = shown.as_ref();
     if hunks.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new(), badge);
     }
-    let (before_max, after_max) = hunk_extents(&hunks);
+    let (before_max, after_max) = hunk_extents(hunks);
     let gutter = DiffGutter::new(before_max, after_max, width);
 
     let mut walkers = syntax.map(|s| (FileWalker::new(before, s), FileWalker::new(after, s)));
 
     let mut lines = Vec::new();
-    for (i, hunk) in hunks.iter().enumerate() {
-        if i > 0 {
-            lines.push(gap_ellipsis());
+    let mut rows = Vec::new();
+    let mut first_fold = 0;
+    for (i, (hunk, runs)) in hunks.iter().zip(&folds).enumerate() {
+        match hunk.scope.as_deref() {
+            Some(scope) => lines.push(hunk_separator(scope, width)),
+            None if i > 0 => lines.push(gap_ellipsis()),
+            None => {}
         }
-        if let Some((before, after)) = walkers.as_mut() {
-            before.skip_to(hunk.before_start);
-            after.skip_to(hunk.after_start);
-        }
+        rows.resize(lines.len(), None);
 
         let mut cursor = (hunk.before_start, hunk.after_start);
-        for dl in &hunk.lines {
+        for (index, dl) in hunk.lines.iter().enumerate() {
+            let fold = runs
+                .iter()
+                .position(|run| run.contains(&index))
+                .map(|at| (&runs[at], first_fold + at));
+            if let Some((run, id)) = fold
+                && !views.is_open(id)
+            {
+                if index == run.start {
+                    lines.push(folded_row(run.len(), gutter));
+                    rows.push(Some(RowTarget::Item(id)));
+                }
+                let (on_before, on_after) = dl.sides();
+                cursor.0 += usize::from(on_before);
+                cursor.1 += usize::from(on_after);
+                continue;
+            }
+            if lines.len() > coloured_rows {
+                walkers = None;
+            }
+            if let Some((before, after)) = walkers.as_mut() {
+                before.skip_to(cursor.0);
+                after.skip_to(cursor.1);
+            }
             lines.push(render_hunk_line(
                 dl,
                 walkers.as_mut(),
                 Some(&mut cursor),
                 gutter,
                 width,
+                moves,
             ));
+            rows.push(fold.map(|(_, id)| RowTarget::Item(id)));
         }
+        first_fold += runs.len();
     }
 
-    lines
+    (lines, rows, badge)
+}
+
+/// The one row a run of formatting-only lines draws as until it is opened.
+fn folded_row(hidden: usize, gutter: DiffGutter) -> Line<'static> {
+    let theme = theme::current();
+    Line::from(vec![
+        gutter.span(None, None, MARK_REINDENTED, theme.diff_new),
+        Span::styled(reformatted(hidden), theme.tool_dim),
+    ])
 }
 
 /// Unchanged and re-indented lines step both walkers but take spans from
 /// `after`. Removed and added lines only step their own side. A hunk with no
 /// `cursor` does not know where it sits in its file, and numbers nothing.
+/// `moves` is numbered the way `cursor` is.
 fn render_hunk_line(
     dl: &DiffLine,
     walkers: Option<&mut (FileWalker<'_>, FileWalker<'_>)>,
     cursor: Option<&mut (usize, usize)>,
     gutter: DiffGutter,
     width: u16,
+    moves: &[MovePair],
 ) -> Line<'static> {
     let theme = theme::current();
     let (on_before, on_after) = dl.sides();
@@ -698,26 +827,56 @@ fn render_hunk_line(
         }
         DiffLine::Removed(ds) => {
             let syntax = walkers.and_then(|(before, _)| before.highlight_next());
+            let (mark, base) = change_look(ds, MARK_REMOVED, theme.diff_old);
             (
-                MARK_REMOVED,
-                theme.diff_old,
-                diff_change_spans(ds, syntax, theme.diff_old, theme.diff_old_emphasis),
+                mark,
+                base,
+                diff_change_spans(ds, syntax, base, theme.diff_old_emphasis),
             )
         }
         DiffLine::Added(ds) => {
             let syntax = walkers.and_then(|(_, after)| after.highlight_next());
+            let (mark, base) = change_look(ds, MARK_ADDED, theme.diff_new);
             (
-                MARK_ADDED,
-                theme.diff_new,
-                diff_change_spans(ds, syntax, theme.diff_new, theme.diff_new_emphasis),
+                mark,
+                base,
+                diff_change_spans(ds, syntax, base, theme.diff_new_emphasis),
             )
         }
     };
 
     let mut row = vec![gutter.span(numbers.0, numbers.1, mark, base)];
     row.extend(spans);
+    if let Some(other_end) = counterpart(moves, numbers.0, numbers.1) {
+        push_move_note(&mut row, other_end.to_string(), width, base, theme.tool_dim);
+    }
     fill_row(&mut row, width, base);
     Line::from(row)
+}
+
+/// A line of a moved block is marked and banded as moved on whichever side
+/// it sits, so the move reads apart from an ordinary removal or addition.
+fn change_look(spans: &[DiffSpan], mark: char, base: Style) -> (char, Style) {
+    match is_moved_line(spans) {
+        true => (MARK_MOVED, theme::current().diff_moved),
+        false => (mark, base),
+    }
+}
+
+/// Names the other end of a move at the card's right edge, or after the code
+/// when the card has no edge. Left out where it would crowd the code, since a
+/// row that wrapped for it would cost more than the note says.
+fn push_move_note(row: &mut Vec<Span<'static>>, note: String, width: u16, base: Style, dim: Style) {
+    let drawn: usize = row.iter().map(|span| span.content.width()).sum();
+    let padding = match width {
+        UNCONSTRAINED_WIDTH => MOVE_NOTE_GAP,
+        width => match usize::from(width).checked_sub(drawn + note.width()) {
+            Some(padding) if padding >= MOVE_NOTE_GAP => padding,
+            _ => return,
+        },
+    };
+    row.push(Span::styled(" ".repeat(padding), base));
+    row.push(Span::styled(note, base.patch(dim)));
 }
 
 /// Runs a changed row's tint out to the edge of the card, so a diff reads as
@@ -842,13 +1001,32 @@ impl PatchHunk<'_> {
         (before, after)
     }
 
+    /// Moves found within the hunk's own sides, renumbered to the file lines
+    /// its gutter counts. A hunk that does not say where it lands numbers
+    /// nothing, so the moves keep the hunk's own numbering.
+    fn placed(&self, moves: Vec<MovePair>) -> Vec<MovePair> {
+        let Some((before, after)) = self.start else {
+            return moves;
+        };
+        let place =
+            |lines: Range<usize>, start: usize| start + lines.start - 1..start + lines.end - 1;
+        moves
+            .into_iter()
+            .map(|pair| MovePair {
+                before_lines: place(pair.before_lines, before),
+                after_lines: place(pair.after_lines, after),
+                ..pair
+            })
+            .collect()
+    }
+
     /// The hunk in the order the wire wrote it, for one too large to diff
     /// again.
     fn wire_lines(&self) -> Vec<DiffLine> {
         let change = |text: &str| {
             vec![DiffSpan {
                 text: text.to_owned(),
-                emphasized: false,
+                kind: SpanKind::Plain,
             }]
         };
         self.body
@@ -917,14 +1095,18 @@ fn render_unified_patch(
         // line either way.
         let (before, after) = hunk.sides();
         let mut walkers = syntax.map(|s| (FileWalker::new(&before, s), FileWalker::new(&after, s)));
-        let groups = if hunk.body.len() > MAX_REDIFF_LINES {
-            vec![DiffHunk {
+        let (groups, moves) = if hunk.body.len() > MAX_REDIFF_LINES {
+            let wire = DiffHunk {
                 before_start: 1,
                 after_start: 1,
                 lines: hunk.wire_lines(),
-            }]
+                kind: ChangeKind::Edited,
+                scope: None,
+            };
+            (vec![wire], Vec::new())
         } else {
-            compute_hunks(&before, &after)
+            let Diff { hunks, moves, .. } = diff(None, &before, &after);
+            (hunks, hunk.placed(moves))
         };
         for group in groups {
             if !lines.is_empty() {
@@ -949,6 +1131,7 @@ fn render_unified_patch(
                     cursor.as_mut(),
                     gutter,
                     width,
+                    &moves,
                 ));
             }
         }
@@ -1308,7 +1491,10 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
                 spans_out.push(span.shifted(lines.len(), Some(index)));
             }
             images.extend(shifted_images(body.images, lines.len()));
-            let draws_card = matches!(entry.output, Some(ToolOutput::Code(_)));
+            let draws_card = matches!(
+                entry.output,
+                Some(ToolOutput::Code(_) | ToolOutput::Diff { .. })
+            );
             rows.extend((0..body.lines.len()).map(|row| {
                 if draws_card
                     && let Some(Some(inner)) = body.rows.get(row)
@@ -4017,6 +4203,7 @@ impl HighlightRegion {
             limits: RenderLimits {
                 budget,
                 width: limits.width,
+                views: limits.views.clone(),
                 ..RenderLimits::default()
             },
             transforms: Vec::new(),
@@ -4116,6 +4303,8 @@ pub struct ToolContent {
     pub source: Option<BodySource>,
     pub chips: Vec<ChildChips>,
     pub(crate) images: Vec<ImageSpan>,
+    /// What every hunk of a diff body amounts to, for the card's header.
+    pub badge: Option<&'static str>,
 }
 
 /// Where one window sits in a body, and how far into that body it sits, so a
@@ -4211,6 +4400,7 @@ pub fn render_tool_content(
     let mut output_links = LinkMap::default();
     let mut output_chips = Vec::new();
     let mut output_images = Vec::new();
+    let mut badge = None;
     let drawn_script = input.map(|i| match i {
         ToolInput::Script { language, code } | ToolInput::Code { language, code } => {
             (language, code)
@@ -4266,15 +4456,21 @@ pub fn render_tool_content(
             before,
             after,
             ..
-        }) => capped(
-            render_diff(
+        }) => {
+            let diff_rows_kept = limits.budget.max(DIFF_CARD_LINES);
+            let (diff_lines, diff_rows, diff_badge) = render_diff(
                 highlight.then(|| caudra_highlight::syntax_for_path(path)),
+                Path::new(path),
                 before,
                 after,
                 limits.width,
-            ),
-            limits.budget.max(DIFF_CARD_LINES),
-        ),
+                &limits.views,
+                diff_rows_kept,
+            );
+            output_rows = diff_rows;
+            badge = diff_badge;
+            capped(diff_lines, diff_rows_kept)
+        }
         Some(ToolOutput::Patch { files }) => capped(
             render_patch(files, highlight, limits.width),
             limits.budget.max(DIFF_CARD_LINES),
@@ -4504,6 +4700,7 @@ pub fn render_tool_content(
             source,
             chips,
             images: shifted_images(output_images, body_start).collect(),
+            badge,
         },
         limits.width,
     )
@@ -4565,6 +4762,7 @@ pub(crate) fn render_mcp_content(
             source,
             chips: Vec::new(),
             images: Vec::new(),
+            badge: None,
         },
         limits.width,
     );
@@ -4599,6 +4797,7 @@ pub(crate) fn render_tree_content(
             source: Some(source),
             chips: Vec::new(),
             images: Vec::new(),
+            badge: None,
             lines,
         },
         limits.width,
@@ -4656,6 +4855,7 @@ fn wrapped_content(content: ToolContent, width: u16) -> ToolContent {
             .into_iter()
             .map(|span| wrapped.scroll_span(span))
             .collect(),
+        badge: content.badge,
         source: content.source.map(|source| wrapped.body(source)),
         chips: content
             .chips
@@ -4683,14 +4883,25 @@ fn merge_syntax_with_diff(
     emphasis: Style,
 ) -> Vec<Span<'static>> {
     let mut result = Vec::new();
+    let moved = theme::current().diff_moved;
 
     let syn_iter = syntax_spans
         .iter()
         .flat_map(|span| span.content.chars().map(move |c| (c, span.style)));
 
     let mut diff_iter = diff_spans.iter().flat_map(|ds| {
-        let bg = if ds.emphasized { emphasis } else { base };
-        ds.text.chars().map(move |_| bg)
+        let bg = match ds.kind {
+            SpanKind::Plain => base,
+            SpanKind::Changed | SpanKind::Whitespace => emphasis,
+            SpanKind::Moved(_) => moved,
+        };
+        ds.text.chars().flat_map(move |c| {
+            let columns = match c {
+                '\t' => TAB_SPACES.len(),
+                _ => 1,
+            };
+            iter::repeat_n(bg, columns)
+        })
     });
 
     let mut current_text = String::new();
@@ -4730,7 +4941,8 @@ mod tests {
     use crate::components::command_text::tests::{
         assert_command_coloured, coloured, styled_characters,
     };
-    use crate::components::tool_display::{AWAITING_APPROVAL, WRITING_COMMAND};
+    use crate::components::tool_display::{AWAITING_APPROVAL, HighlightRequest, WRITING_COMMAND};
+    use crate::diff_worker::SyntaxDiffs;
     use crate::markdown::{EXPAND_AFFORDANCE, TRUNCATION_PREFIX};
     use crate::provenance::Provenance;
     use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
@@ -4750,6 +4962,7 @@ mod tests {
         TextOutput,
     };
     use caudra_config::UiConfig;
+    use caudra_diff::Counterpart;
     use caudra_storage::media::{MediaHash, StoredMedia};
     use serde_json::json;
     use std::{slice::from_ref, time::Duration};
@@ -4758,13 +4971,19 @@ mod tests {
     fn plain(text: &str) -> DiffSpan {
         DiffSpan {
             text: text.into(),
-            emphasized: false,
+            kind: SpanKind::Plain,
         }
     }
 
     use ratatui::style::{Color, Modifier};
 
     const READ_MAX_LINES: usize = 5;
+    const TEST_RS: &str = "test.rs";
+    const TAB_DRIFT: &str = "emphasis after a tab must stay on the characters that changed";
+    const DIFF_RECOMPUTED: &str = "a redraw of the same change must reuse its diff";
+    const LINE_ENGINE_FIRST: &str = "a card drawn before its syntax diff lands shows the line diff";
+    const SYNTAX_DIFF_LANDS: &str = "a card drawn after its syntax diff lands shows it";
+    const LANDING_CARD: &str = "landing";
     const HTML_PREVIEW_TITLE: &str = "Preview title";
     const HTML_PREVIEW_BYTES: u64 = 27;
     const TASK_CONTROL_TOOL: &str = "task_control";
@@ -4775,6 +4994,31 @@ mod tests {
     const RHAI_CODE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"é\";";
     const RHAI_BEFORE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"old\";";
     const RHAI_PATCH: &str = "@@ -1,4 +1,4 @@\n /* comment\n let hidden = true;\n */\n-let message = \"old\";\n+let message = \"é\";\n";
+
+    /// Runs the job a diff card queues for its syntax diff, as the panel's
+    /// worker would, and caches what it found.
+    fn land_syntax_diff(path: &str, before: &str, after: &str) {
+        let output = Arc::new(ToolOutput::Diff {
+            path: path.to_owned(),
+            before: before.to_owned(),
+            after: after.to_owned(),
+            summary: String::new(),
+        });
+        let requests: Vec<HighlightRequest> =
+            render_tool_content(None, Some(&output), false, RenderLimits::default())
+                .highlights
+                .into_iter()
+                .map(|region| HighlightRequest {
+                    region,
+                    input: None,
+                    output: Some(Arc::clone(&output)),
+                })
+                .collect();
+        let mut diffs = SyntaxDiffs::manual();
+        diffs.request(LANDING_CARD, &requests);
+        diffs.finish_next();
+        diffs.landed();
+    }
 
     fn assert_rhai_code_content(input: Option<&ToolInput>, output: Option<&ToolOutput>) {
         let syntax = caudra_highlight::syntax_set()
@@ -5169,6 +5413,7 @@ mod tests {
             source: None,
             chips: Vec::new(),
             images: Vec::new(),
+            badge: None,
         };
 
         let wrapped = wrapped_content(content, CODE_CARD_WIDTH);
@@ -5504,7 +5749,16 @@ mod tests {
     #[test_case(76 ; "wide")]
     #[test_case(44 ; "narrow")]
     fn a_changed_row_fills_the_body_without_overflowing_it(body: u16) {
-        let lines = render_diff(None, "keep\nold\n", "keep\nnew\n", body);
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            "keep\nold\n",
+            "keep\nnew\n",
+            body,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
         let widths: Vec<usize> = lines.iter().map(line_width).collect();
 
         assert_eq!(
@@ -5520,7 +5774,16 @@ mod tests {
 
     #[test]
     fn an_unchanged_row_is_not_filled() {
-        let lines = render_diff(None, "keep\nold\n", "keep\nnew\n", 80);
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            "keep\nold\n",
+            "keep\nnew\n",
+            80,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
         let context = &lines[0];
 
         assert!(line_width(context) < 80, "{NO_TINT}");
@@ -5535,10 +5798,14 @@ mod tests {
     fn the_gutter_answers_to_the_room_it_has(width: u16, gutter: &str) {
         let lines = render_diff(
             None,
+            Path::new(TEST_RS),
             "fn f() {\nbody\n}\n",
             "fn f() {\n    body\n}\n",
             width,
-        );
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
         let reindented = lines
             .iter()
             .find(|line| line.spans[0].content.contains(MARK_REINDENTED))
@@ -5558,10 +5825,19 @@ mod tests {
     fn a_wrapped_block_draws_one_row_per_line() {
         let before = "fn f() {\n    work();\n}\n";
         let after = "fn f() {\n    if c {\n        work();\n    }\n}\n";
-        let rows: Vec<String> = render_diff(None, before, after, UNCONSTRAINED_WIDTH)
-            .iter()
-            .map(line_text)
-            .collect();
+        let rows: Vec<String> = render_diff(
+            None,
+            Path::new(TEST_RS),
+            before,
+            after,
+            UNCONSTRAINED_WIDTH,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0
+        .iter()
+        .map(line_text)
+        .collect();
 
         assert!(
             !rows.iter().any(|row| row.contains(MARK_REMOVED)),
@@ -5571,6 +5847,100 @@ mod tests {
             rows.iter()
                 .any(|row| row.contains(MARK_REINDENTED) && row.ends_with("        work();")),
             "{MARGIN_ONLY}: {rows:?}"
+        );
+    }
+
+    const SCOPE_ROW: &str = "a hunk whose definition is out of view is headed by its first line";
+    const SCOPED_BEFORE: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
+    const NARROW_SCOPE_WIDTH: u16 = 16;
+
+    const SCOPE_HEADER: &str = "...  fn area(&self) -> u32 {";
+
+    #[test_case(UNCONSTRAINED_WIDTH, SCOPE_HEADER ; "whole")]
+    #[test_case(NARROW_SCOPE_WIDTH, "...  fn area(&s\u{2026}" ; "cut_to_the_body")]
+    fn a_hunk_names_the_definition_it_sits_in(width: u16, expected: &str) {
+        let after = SCOPED_BEFORE.replace("a + b", "a + c");
+        land_syntax_diff(TEST_RS, SCOPED_BEFORE, &after);
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            SCOPED_BEFORE,
+            &after,
+            width,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
+
+        assert_eq!(line_text(&lines[0]), expected, "{SCOPE_ROW}: {lines:?}");
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .all(|span| span.content.trim().is_empty()
+                    || span.style == theme::current().tool_dim),
+            "{SCOPE_ROW}: {lines:?}"
+        );
+    }
+
+    const MOVE_DRAWN: &str = "a moved block is marked, banded as moved, and names its other end";
+    const MOVED_BEFORE: &str =
+        "fn moved() {\n    work();\n}\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n";
+    const MOVED_AFTER: &str =
+        "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nfn moved() {\n    work();\n}\n";
+    const MOVED_WIDTH: u16 = 60;
+
+    #[test]
+    fn a_moved_block_names_its_other_end() {
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            MOVED_BEFORE,
+            MOVED_AFTER,
+            MOVED_WIDTH,
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
+        let moved: Vec<&Line> = lines
+            .iter()
+            .filter(|line| line.spans[0].content.contains(MARK_MOVED))
+            .collect();
+        let rows: Vec<String> = moved.iter().map(|line| line_text(line)).collect();
+        let band = theme::current().diff_moved.bg;
+
+        assert!(band.is_some(), "{MOVE_DRAWN}");
+        assert_eq!(moved.len(), 6, "{MOVE_DRAWN}: {rows:?}");
+        assert!(
+            rows[0].ends_with(&Counterpart::To(5).to_string()),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            rows[3].ends_with(&Counterpart::From(1).to_string()),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            moved.iter().all(|line| line.spans[1].style.bg == band
+                && line_width(line) == usize::from(MOVED_WIDTH)),
+            "{MOVE_DRAWN}: {moved:?}"
+        );
+    }
+
+    /// A patch's moves are found within its hunk, but named by file line.
+    #[test]
+    fn a_patch_hunk_names_moves_by_file_line() {
+        let patch = "@@ -10,7 +10,7 @@\n-fn moved() {\n-    work();\n-}\n let a = 1;\n let b = 2;\n let c = 3;\n let d = 4;\n+fn moved() {\n+    work();\n+}\n";
+        let rows = patch_text(&one_file(patch));
+
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with(&Counterpart::To(14).to_string())),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with(&Counterpart::From(10).to_string())),
+            "{MOVE_DRAWN}: {rows:?}"
         );
     }
 
@@ -5675,11 +6045,15 @@ mod tests {
         let after = "/*\nalpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\nNEW\ngolf\n*/\n";
 
         let lines = render_diff(
-            Some(caudra_highlight::syntax_for_path("test.rs")),
+            Some(caudra_highlight::syntax_for_path(TEST_RS)),
+            Path::new(TEST_RS),
             before,
             after,
             UNCONSTRAINED_WIDTH,
-        );
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
 
         let expected = fg_in_context("test.rs", "/*\nalpha\nbravo\ncharlie\n", "delta", "delta");
         assert_eq!(diff_fg(&lines, "delta"), expected);
@@ -5693,15 +6067,58 @@ mod tests {
         let after = "/*\ndoc\nfn x() {}\n";
 
         let lines = render_diff(
-            Some(caudra_highlight::syntax_for_path("test.rs")),
+            Some(caudra_highlight::syntax_for_path(TEST_RS)),
+            Path::new(TEST_RS),
             before,
             after,
             UNCONSTRAINED_WIDTH,
-        );
+            &BatchViews::default(),
+            usize::MAX,
+        )
+        .0;
 
         let expected = fg_in_context("test.rs", "/*\ndoc\n", "fn x() {}", "fn");
         assert_eq!(diff_fg(&lines, "fn x() {}"), expected);
     }
+
+    #[test]
+    fn a_diff_card_spends_colour_only_on_the_rows_it_keeps() {
+        let before = "fn a() { let x = 1; }\nfn b() { let x = 1; }\nfn c() { let x = 1; }\n";
+        let after = before.replace("= 1", "= 2");
+        let draw = |syntax, coloured_rows| {
+            render_diff(
+                syntax,
+                Path::new(TEST_RS),
+                before,
+                &after,
+                UNCONSTRAINED_WIDTH,
+                &BatchViews::default(),
+                coloured_rows,
+            )
+            .0
+        };
+        let syntax = Some(caudra_highlight::syntax_for_path(TEST_RS));
+        let plain = draw(None, usize::MAX);
+        let whole = draw(syntax, usize::MAX);
+        let kept = draw(syntax, KEPT_ROWS);
+
+        assert_eq!(plain.len(), kept.len(), "{COLOUR_BUDGET}");
+        assert_ne!(
+            whole[KEPT_ROWS + 1],
+            plain[KEPT_ROWS + 1],
+            "{COLOUR_BUDGET}"
+        );
+        assert_eq!(kept[..=KEPT_ROWS], whole[..=KEPT_ROWS], "{COLOUR_BUDGET}");
+        assert_eq!(
+            kept[KEPT_ROWS + 1..],
+            plain[KEPT_ROWS + 1..],
+            "{COLOUR_BUDGET}"
+        );
+    }
+
+    const KEPT_ROWS: usize = 1;
+    const COLOUR_BUDGET: &str =
+        "rows past the kept ones must be drawn plain, the rest as if the budget were not there";
 
     const RUST_PATCH: &str = "@@ -1,2 +1,2 @@\n fn f() {}\n-let old = 1;\n+let new = 2;\n";
     const CONTEXT: &str = "fn f() {}";
@@ -5851,7 +6268,7 @@ mod tests {
             plain("abc"),
             DiffSpan {
                 text: "de".into(),
-                emphasized: true,
+                kind: SpanKind::Changed,
             },
         ];
         let result = merge_syntax_with_diff(&syn, &diff, base, emph);
@@ -5861,6 +6278,131 @@ mod tests {
         assert_eq!(result[0].style.bg, Some(Color::Red));
         assert_eq!(result[1].content.as_ref(), "de");
         assert_eq!(result[1].style.bg, Some(Color::Green));
+    }
+
+    #[test]
+    fn merge_syntax_with_diff_counts_a_tab_as_its_expanded_columns() {
+        let base = Style::new().bg(Color::Red);
+        let emph = Style::new().bg(Color::Green);
+        let syn = vec![Span::styled(format!("{TAB_SPACES}ab"), Style::new())];
+        let diff = vec![
+            plain("\ta"),
+            DiffSpan {
+                text: "b".into(),
+                kind: SpanKind::Changed,
+            },
+        ];
+        let result = merge_syntax_with_diff(&syn, &diff, base, emph);
+        let emphasized: String = result
+            .iter()
+            .filter(|span| span.style.bg == Some(Color::Green))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(emphasized, "b", "{TAB_DRIFT}");
+    }
+
+    #[test]
+    fn a_diff_card_reuses_the_diff_of_an_unchanged_change() {
+        let (path, before, after) = ("cached.rs", "fn a() {}\n", "fn b() {}\n");
+        land_syntax_diff(path, before, after);
+        let first = shown_diff(Path::new(path), before, after);
+        let again = shown_diff(Path::new(path), before, after);
+        assert!(Arc::ptr_eq(&first, &again), "{DIFF_RECOMPUTED}");
+    }
+
+    #[test]
+    fn a_diff_card_draws_the_line_engine_until_its_syntax_diff_lands() {
+        let path = "landing.rs";
+        let after = SCOPED_BEFORE.replace("a + b", "a + d");
+        let first_row = || {
+            line_text(
+                &render_diff(
+                    None,
+                    Path::new(path),
+                    SCOPED_BEFORE,
+                    &after,
+                    UNCONSTRAINED_WIDTH,
+                    &BatchViews::default(),
+                    usize::MAX,
+                )
+                .0[0],
+            )
+        };
+
+        assert_ne!(first_row(), SCOPE_HEADER, "{LINE_ENGINE_FIRST}");
+        land_syntax_diff(path, SCOPED_BEFORE, &after);
+        assert_eq!(first_row(), SCOPE_HEADER, "{SYNTAX_DIFF_LANDS}");
+    }
+
+    const REFLOW_BEFORE: &str = "fn f() {\n    g(1, 2, 3, 4)\n}\n";
+    const REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n";
+    const SHORT_REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2, 3, 4\n    )\n}\n";
+    const PYTHON_BEFORE: &str = "def f():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n";
+    const PYTHON_AFTER: &str =
+        "def f():\n    if x:\n        a = 1\n        b = 2\n        c = 3\n        d = 4\n";
+    const FOLDED_SUMMARY: &str = "~ 4 lines reformatted";
+    const REFORMATTED_WORDS: &str = "reformatted";
+    const FOLDED: &str = "a long run of reflowed lines draws as one summary row a click opens";
+    const NOT_FOLDED: &str = "a short run, and a reindent where margins carry meaning, draw whole";
+
+    #[test]
+    fn a_long_reflow_folds_to_one_row_until_opened() {
+        let path = "reflow.rs";
+        land_syntax_diff(path, REFLOW_BEFORE, REFLOW_AFTER);
+        let drawn = |views: &BatchViews| {
+            let (lines, rows, _) = render_diff(
+                None,
+                Path::new(path),
+                REFLOW_BEFORE,
+                REFLOW_AFTER,
+                UNCONSTRAINED_WIDTH,
+                views,
+                usize::MAX,
+            );
+            let texts: Vec<String> = lines.iter().map(line_text).collect();
+            (texts, rows)
+        };
+
+        let (folded, rows) = drawn(&BatchViews::default());
+        let summary = folded
+            .iter()
+            .position(|row| row.ends_with(FOLDED_SUMMARY))
+            .unwrap_or_else(|| panic!("{FOLDED}: {folded:?}"));
+        assert_eq!(folded.len(), 3, "{FOLDED}: {folded:?}");
+        assert_eq!(rows[summary], Some(RowTarget::Item(0)), "{FOLDED}");
+
+        let (opened, rows) = drawn(&BatchViews::default().toggled(0, false));
+        assert_eq!(opened.len(), 6, "{FOLDED}: {opened:?}");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| **row == Some(RowTarget::Item(0)))
+                .count(),
+            4,
+            "{FOLDED}"
+        );
+    }
+
+    #[test_case("short.rs", REFLOW_BEFORE, SHORT_REFLOW_AFTER; "short run")]
+    #[test_case("reindent.py", PYTHON_BEFORE, PYTHON_AFTER; "python reindent")]
+    fn a_run_that_must_not_fold_draws_whole(path: &str, before: &str, after: &str) {
+        land_syntax_diff(path, before, after);
+        let (lines, rows, _) = render_diff(
+            None,
+            Path::new(path),
+            before,
+            after,
+            UNCONSTRAINED_WIDTH,
+            &BatchViews::default(),
+            usize::MAX,
+        );
+
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line_text(line).contains(REFORMATTED_WORDS)),
+            "{NOT_FOLDED}: {lines:?}"
+        );
+        assert!(rows.iter().all(Option::is_none), "{NOT_FOLDED}");
     }
 
     #[test]
@@ -6394,7 +6936,10 @@ mod tests {
             .enumerate()
             .map(|(i, &t)| DiffSpan {
                 text: t.into(),
-                emphasized: i == 0,
+                kind: match i == 0 {
+                    true => SpanKind::Changed,
+                    false => SpanKind::Plain,
+                },
             })
             .collect();
         let result = merge_syntax_with_diff(&syn, &diff, base, emph);

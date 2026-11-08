@@ -1,0 +1,18 @@
+=== before
+/**
+ * Splits a path into its segments, dropping [-empty-] ones so that
+ * repeated separators do not produce blank entries.
+ */
+export function segments(path: string): string[] {
+  // Windows paths use the [-other-] separator too.
+  return path.split(/[\\/]/).filter(Boolean);
+}
+=== after
+/**
+ * Splits a path into its segments, dropping {+blank+} ones so that
+ * repeated separators do not produce blank entries.
+ */
+export function segments(path: string): string[] {
+  // Windows paths use the {+backslash+} separator too.
+  return path.split(/[\\/]/).filter(Boolean);
+}

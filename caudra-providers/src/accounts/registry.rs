@@ -28,7 +28,7 @@ use tracing::warn;
 use super::credential::{AccountCredential, AccountSecret, CredentialSource};
 use super::health::{HealthBook, QuotaSource};
 use super::policy::{Strategy, Thresholds, Unusable};
-use super::quota::QuotaWindow;
+use super::quota::{QuotaWindow, WindowKind};
 use super::route::{AccountTier, SelectionMode};
 use crate::AgentError;
 use crate::model::Billing;
@@ -941,6 +941,7 @@ pub struct AccountStatus {
     pub blocked_until: Option<u64>,
     pub tier: AccountTier,
     pub left_percent: Option<u8>,
+    pub tightest_window: Option<WindowKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -1011,6 +1012,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                 blocked_until: health.blocked_until.filter(|until| *until > now_ms),
                 tier: assessment.tier,
                 left_percent: assessment.left.map(percent),
+                tightest_window: assessment.tightest,
             }
         })
         .collect();

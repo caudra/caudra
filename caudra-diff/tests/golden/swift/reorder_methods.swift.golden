@@ -1,0 +1,28 @@
+=== before
+struct Lines {
+<~    func isBlank(_ line: String) -> Bool {
+        line.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+~>    func count(_ text: String) -> Int {
+        var total = 0
+        for line in text.split(separator: "\n") where !isBlank(String(line)) {
+            total += 1
+        }
+        return total
+    }
+}
+=== after
+struct Lines {
+    func count(_ text: String) -> Int {
+        var total = 0
+        for line in text.split(separator: "\n") where !isBlank(String(line)) {
+            total += 1
+        }
+        return total
+    }
+<~
+    func isBlank(_ line: String) -> Bool {
+        line.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+~>}

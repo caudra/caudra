@@ -1,0 +1,16 @@
+=== before
+export function Empty({ query }: { query: string }) {
+  return (
+    <p className="empty">
+      No results [-for-] <strong>{query}</strong>. Try a [-shorter-] search.
+    </p>
+  );
+}
+=== after
+export function Empty({ query }: { query: string }) {
+  return (
+    <p className="empty">
+      No results {+match+} <strong>{query}</strong>. Try a {+broader+} search.
+    </p>
+  );
+}

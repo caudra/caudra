@@ -571,6 +571,7 @@ pub struct App {
     /// Filled once a `/accounts` refresh has asked every subscription for
     /// its quota, with the failures to show.
     accounts_refresh: Arc<ArcSwapOption<Vec<String>>>,
+    last_footer_quota: Option<Instant>,
     /// What `/usage` lists per account, read when it opens and after each
     /// quota fetch.
     pub(super) usage_accounts: Vec<AccountStatus>,
@@ -1019,6 +1020,7 @@ impl App {
             accounts_modal: AccountsModal::new(),
             routed_account: None,
             accounts_refresh: Arc::new(ArcSwapOption::empty()),
+            last_footer_quota: None,
             usage_accounts: Vec::new(),
             prompt_profile_picker: PromptProfilePicker::new(Arc::clone(&prompt_profiles)),
             model_picker: ModelPicker::new(available_models)
@@ -5301,6 +5303,7 @@ impl App {
             self.replacement_item = None;
             if !await_terminal {
                 self.status = Status::Idle;
+                self.settle_open_run();
             }
         }
         self.recoverable_queue.clear();
@@ -5822,6 +5825,9 @@ impl App {
                     } else {
                         Status::Idle
                     };
+                if self.status == Status::Idle {
+                    self.settle_open_run();
+                }
                 self.refresh_record_index();
                 if cancelled_error {
                     self.queue.resume();
@@ -6797,7 +6803,7 @@ impl App {
             "/btw" => {
                 let question = cmd.args.trim().to_string();
                 if question.is_empty() {
-                    self.flash("Usage: /btw <question>".into());
+                    self.open_btw_prompt();
                     vec![]
                 } else {
                     vec![Action::Btw(question)]
@@ -7894,6 +7900,7 @@ impl App {
             | self.poll_prefs()
             | self.thinking_picker.tick()
             | self.poll_accounts_refresh()
+            | self.poll_footer_quota()
             | self.poll_model_list_refresh()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
     }

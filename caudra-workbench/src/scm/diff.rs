@@ -10,23 +10,33 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 
-use caudra_diff::{DiffHunk, DiffLine, compute_hunks, emphasis_ranges, span_text};
+use caudra_diff::{
+    Counterpart, Diff as ComputedDiff, DiffHunk, DiffLine, MovePair, counterpart, diff,
+    emphasis_ranges, is_moved_line, moved_ranges, reformatted, span_text,
+};
 use caudra_highlight::{Highlighter, StyledSegment};
 use caudra_workspace::{ScmDiffLine, ScmDiffLineKind};
 
+use super::conflict;
+use super::repo::ConflictSides;
 use crate::editor::DiffKind;
 use crate::editor::highlight::MAX_LOOKBACK;
 
 const IDENTICAL: &str = "@@ no changes @@";
-const GAP: &str = "@@ \u{2026} @@";
+const GAP: &str = "\u{2026}";
+const SCOPE_OPEN: &str = "@@ ";
+const SCOPE_CLOSE: &str = " @@";
+const BADGE_SEPARATOR: &str = " \u{b7} ";
 /// Past this many lines parsed, colouring costs more than the colour is worth.
 /// Only what the hunks reach is parsed, so this is reached by a change scattered
 /// through a file rather than merely by a large one.
 const MAX_HIGHLIGHT_LINES: usize = 20_000;
 
 /// One row of a rendered diff: the text without any `-`/`+` prefix, which side
-/// or sides it belongs to, and the characters within it that changed.
+/// or sides it belongs to, the characters within it that changed or moved, and
+/// the other end of a move the row opens.
 #[derive(Debug, Default, PartialEq)]
 pub struct DiffRow {
     pub text: String,
@@ -34,12 +44,21 @@ pub struct DiffRow {
     pub before: Option<usize>,
     pub after: Option<usize>,
     pub emphasis: Vec<Range<usize>>,
+    pub moved: Vec<Range<usize>>,
+    /// Whether the whole line moved, so it takes the move mark and band.
+    pub moved_line: bool,
+    pub counterpart: Option<Counterpart>,
     pub segments: Vec<StyledSegment>,
+    /// The rows a [`DiffKind::Folded`] row stands for, which opening it puts
+    /// back in its place.
+    pub folded: Vec<DiffRow>,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Diff {
     pub rows: Vec<DiffRow>,
+    /// What every hunk amounts to, when they agree on something unusual.
+    pub badge: Option<&'static str>,
 }
 
 impl Diff {
@@ -49,6 +68,14 @@ impl Diff {
             kind,
             ..DiffRow::default()
         });
+    }
+
+    /// `title` followed by the badge, for the tab the diff opens in.
+    pub fn titled(&self, title: String) -> String {
+        match self.badge {
+            Some(badge) => format!("{title}{BADGE_SEPARATOR}{badge}"),
+            None => title,
+        }
     }
 
     #[cfg(test)]
@@ -131,9 +158,59 @@ fn colours_at(side: &SideColours, line: usize) -> Vec<StyledSegment> {
 type SideColours = HashMap<usize, Vec<StyledSegment>>;
 type Sides = (SideColours, SideColours);
 
+/// What a diff tab compares: two versions of a file, or the stages a merge
+/// left behind for a conflicted one.
+pub enum DiffSides {
+    Change { old: String, new: String },
+    Conflict(ConflictSides),
+}
+
+impl DiffSides {
+    /// See [`unified`].
+    pub fn unified(&self, path: &str) -> Diff {
+        match self {
+            Self::Change { old, new } => unified(path, old, new),
+            Self::Conflict(sides) => conflict::sections(path, sides, Some(Path::new(path))),
+        }
+    }
+
+    /// See [`line_unified`].
+    pub fn line_unified(&self, path: &str) -> Diff {
+        match self {
+            Self::Change { old, new } => line_unified(path, old, new),
+            Self::Conflict(sides) => conflict::sections(path, sides, None),
+        }
+    }
+}
+
+/// The rows of a change, matched by syntax where the file's language allows.
+/// That can take half a second, so a tab opens on [`line_unified`] and takes
+/// these from a worker.
 pub fn unified(path: &str, old: &str, new: &str) -> Diff {
-    let hunks = compute_hunks(old, new);
-    let mut diff = Diff::default();
+    rendered(path, old, new, diff(Some(Path::new(path)), old, new), &[])
+}
+
+/// The rows of a change matched line by line, which is quick enough to open a
+/// tab on.
+pub fn line_unified(path: &str, old: &str, new: &str) -> Diff {
+    rendered(path, old, new, diff(None, old, new), &[])
+}
+
+/// The rows of `computed`, each hunk's heading followed by the note `notes`
+/// holds at the hunk's index, if any.
+pub(super) fn rendered(
+    path: &str,
+    old: &str,
+    new: &str,
+    computed: ComputedDiff,
+    notes: &[Option<&str>],
+) -> Diff {
+    let mut diff = Diff {
+        badge: computed.badge(),
+        ..Diff::default()
+    };
+    let folds = computed.folds();
+    let hunks = computed.hunks;
     if hunks.is_empty() {
         diff.push(IDENTICAL.to_owned(), DiffKind::Header);
         return diff;
@@ -148,14 +225,40 @@ pub fn unified(path: &str, old: &str, new: &str) -> Diff {
             side_colours(path, new, &after),
         )
     });
-    for (index, hunk) in hunks.iter().enumerate() {
-        if index > 0 {
-            diff.push(GAP.to_owned(), DiffKind::Header);
+    for (index, (hunk, runs)) in hunks.iter().zip(&folds).enumerate() {
+        let heading = match &hunk.scope {
+            Some(scope) => Some(scope.as_str()),
+            None if index > 0 => Some(GAP),
+            None => None,
+        };
+        let heading = match (heading, notes.get(index).copied().flatten()) {
+            (Some(heading), Some(note)) => Some(format!("{heading}{BADGE_SEPARATOR}{note}")),
+            (heading, note) => heading.or(note).map(str::to_owned),
+        };
+        if let Some(heading) = heading {
+            diff.push(
+                format!("{SCOPE_OPEN}{heading}{SCOPE_CLOSE}"),
+                DiffKind::Header,
+            );
         }
         let mut cursor = (hunk.before_start, hunk.after_start);
-        for line in &hunk.lines {
-            diff.rows.push(row(line, &mut cursor, colours.as_ref()));
+        let mut rows = hunk
+            .lines
+            .iter()
+            .map(|line| row(line, &mut cursor, colours.as_ref(), &computed.moves));
+        let mut next = 0;
+        for run in runs {
+            diff.rows.extend(rows.by_ref().take(run.start - next));
+            let folded: Vec<DiffRow> = rows.by_ref().take(run.len()).collect();
+            diff.rows.push(DiffRow {
+                text: reformatted(folded.len()),
+                kind: DiffKind::Folded,
+                folded,
+                ..DiffRow::default()
+            });
+            next = run.end;
         }
+        diff.rows.extend(rows);
     }
     diff
 }
@@ -209,8 +312,8 @@ pub fn structured(
             kind,
             before: line.old_line.map(|line| line as usize),
             after: line.new_line.map(|line| line as usize),
-            emphasis: Vec::new(),
             segments,
+            ..DiffRow::default()
         });
     }
     if incomplete {
@@ -219,46 +322,45 @@ pub fn structured(
     diff
 }
 
-fn row(line: &DiffLine, cursor: &mut (usize, usize), colours: Option<&Sides>) -> DiffRow {
+fn row(
+    line: &DiffLine,
+    cursor: &mut (usize, usize),
+    colours: Option<&Sides>,
+    moves: &[MovePair],
+) -> DiffRow {
     let (before, after) = *cursor;
     let (on_before, on_after) = line.sides();
     cursor.0 += usize::from(on_before);
     cursor.1 += usize::from(on_after);
 
-    let (kind, text, emphasis, from_before) = match line {
-        DiffLine::Unchanged(text) => (DiffKind::Context, text.clone(), Vec::new(), false),
-        DiffLine::Reindented { after, .. } => (
-            DiffKind::Reindented,
-            span_text(after),
-            emphasis_ranges(after),
-            false,
-        ),
-        DiffLine::Added(spans) => (
-            DiffKind::Added,
-            span_text(spans),
-            emphasis_ranges(spans),
-            false,
-        ),
-        DiffLine::Removed(spans) => (
-            DiffKind::Removed,
-            span_text(spans),
-            emphasis_ranges(spans),
-            true,
-        ),
+    let (kind, spans, from_before) = match line {
+        DiffLine::Unchanged(_) => (DiffKind::Context, &[][..], false),
+        DiffLine::Reindented { after, .. } => (DiffKind::Reindented, after.as_slice(), false),
+        DiffLine::Added(spans) => (DiffKind::Added, spans.as_slice(), false),
+        DiffLine::Removed(spans) => (DiffKind::Removed, spans.as_slice(), true),
+    };
+    let text = match line {
+        DiffLine::Unchanged(text) => text.clone(),
+        _ => span_text(spans),
     };
 
     let segments = colours.map_or_else(Vec::new, |(old, new)| match from_before {
         true => colours_at(old, before),
         false => colours_at(new, after),
     });
+    let (before, after) = (on_before.then_some(before), on_after.then_some(after));
 
     DiffRow {
         text,
         kind,
-        before: on_before.then_some(before),
-        after: on_after.then_some(after),
-        emphasis,
+        before,
+        after,
+        emphasis: emphasis_ranges(spans),
+        moved: moved_ranges(spans),
+        moved_line: is_moved_line(spans),
+        counterpart: counterpart(moves, before, after),
         segments,
+        folded: Vec::new(),
     }
 }
 
@@ -267,7 +369,11 @@ mod tests {
     use caudra_workspace::{ScmDiffLine, ScmDiffLineKind, WorkspacePath};
     use test_case::test_case;
 
-    use super::{DiffKind, IDENTICAL, structured, unified, windows};
+    use super::{
+        DiffKind, DiffRow, IDENTICAL, line_unified, reformatted, structured, unified, windows,
+    };
+
+    const MOVE_BAND: &str = "a blank line inside a moved block takes the move mark";
 
     const PATH: &str = "x.rs";
     const LARGE: usize = 5_000;
@@ -281,6 +387,36 @@ mod tests {
     const WINDOW_SPLIT: &str = "hunks within a lookback of each other must be parsed in one pass";
     const WINDOW_MERGED: &str = "hunks a lookback apart must not drag the parse across the gap";
     const STRUCTURE_CHANGED: &str = "structured remote diff rows must be projected exactly";
+    const BADGED: &str = "a tab names the kind of change every hunk shares";
+    const SCOPED: &str = "a hunk whose definition is out of view is headed by its first line";
+    const FOLDED: &str =
+        "only a long syntax-engine formatting run, where margins are layout, folds into one row";
+    const REFLOW_BEFORE: &str = "fn f() {\n    g(1, 2, 3, 4)\n}\n";
+    const REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n";
+    const SHORT_REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2, 3, 4\n    )\n}\n";
+    const PYTHON_BEFORE: &str = "def f():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n";
+    const PYTHON_AFTER: &str =
+        "def f():\n    if x:\n        a = 1\n        b = 2\n        c = 3\n        d = 4\n";
+
+    #[test]
+    fn a_blank_line_inside_a_moved_block_is_marked_moved() {
+        let moved =
+            "fn moved() {\n    let first = compute(1, 2);\n\n    let second = compute(3, 4);\n}\n";
+        let kept = "fn kept() {\n    let value = 10;\n    let doubled = value * 2;\n    let tripled = value * 3;\n    doubled + tripled\n}\n";
+        let diff = unified(
+            PATH,
+            &format!("{moved}\n{kept}"),
+            &format!("{kept}\n{moved}"),
+        );
+        let inner_blanks: Vec<&DiffRow> = diff
+            .rows
+            .windows(3)
+            .filter(|rows| rows[0].moved_line && rows[2].moved_line && rows[1].text.is_empty())
+            .map(|rows| &rows[1])
+            .collect();
+        assert!(!inner_blanks.is_empty(), "{MOVE_BAND}");
+        assert!(inner_blanks.iter().all(|row| row.moved_line), "{MOVE_BAND}");
+    }
 
     #[test]
     fn structured_rows_keep_protocol_kinds_numbers_and_continuation_notice() {
@@ -454,6 +590,58 @@ mod tests {
             .count();
 
         assert_eq!(headers, 1, "{HEADER_FIRST}");
+    }
+
+    #[test]
+    fn a_hunk_is_headed_by_the_definition_it_sits_in() {
+        let old = "fn area(width: u32) -> u32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    a + b\n}\n";
+        let new = old.replace("a + b", "a + c");
+
+        assert_eq!(
+            unified(PATH, old, &new).lines()[0],
+            "@@ fn area(width: u32) -> u32 { @@",
+            "{SCOPED}"
+        );
+    }
+
+    #[test_case("fn f() {\nwork();\n}\n", "fn f() {\n    work();\n}\n", "x.rs \u{b7} whitespace only"; "reindented only")]
+    #[test_case("a\nb\n", "a\nc\n", "x.rs"; "ordinary edit")]
+    fn a_tab_title_names_an_unusual_change(old: &str, new: &str, expected: &str) {
+        assert_eq!(
+            unified(PATH, old, new).titled(PATH.to_owned()),
+            expected,
+            "{BADGED}"
+        );
+    }
+
+    #[test_case(unified, PATH, REFLOW_BEFORE, REFLOW_AFTER, Some(4); "long reflow folds")]
+    #[test_case(unified, PATH, REFLOW_BEFORE, SHORT_REFLOW_AFTER, None; "short run stays whole")]
+    #[test_case(line_unified, PATH, REFLOW_BEFORE, REFLOW_AFTER, None; "line engine never folds")]
+    #[test_case(unified, "x.py", PYTHON_BEFORE, PYTHON_AFTER, None; "python reindent stays whole")]
+    fn a_long_formatting_run_folds_into_one_row(
+        render: fn(&str, &str, &str) -> super::Diff,
+        path: &str,
+        old: &str,
+        new: &str,
+        expected: Option<usize>,
+    ) {
+        let diff = render(path, old, new);
+        let folded: Vec<&DiffRow> = diff
+            .rows
+            .iter()
+            .filter(|row| row.kind == DiffKind::Folded)
+            .collect();
+
+        assert_eq!(
+            folded.first().map(|row| row.folded.len()),
+            expected,
+            "{FOLDED}: {:?}",
+            diff.lines()
+        );
+        assert!(folded.len() <= 1, "{FOLDED}");
+        if let Some(row) = folded.first() {
+            assert_eq!(row.text, reformatted(row.folded.len()), "{FOLDED}");
+        }
     }
 
     #[test_case("a\n", "a\nb\n"; "append")]

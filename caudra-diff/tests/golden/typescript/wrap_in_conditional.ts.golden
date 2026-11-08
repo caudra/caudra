@@ -1,0 +1,16 @@
+=== before
+export async function sync(store: Store): Promise<void> {
+[_  _]const changes = store.pending();
+[_  _]await upload(changes);
+[_  _]store.markSynced(changes);
+  store.notify();
+}
+=== after
+export async function sync(store: Store): Promise<void> {
+{+  if (store.online) {
++}[_    _]const changes = store.pending();
+[_    _]await upload(changes);
+[_    _]store.markSynced(changes);
+{+  }
++}  store.notify();
+}

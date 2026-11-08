@@ -18,11 +18,13 @@ caudra auth status
 
 Each login adds an account. Signing in again as an account Caudra already has refreshes its credential and adds nothing. Caudra recognizes the account by the identity the provider reports, or by the key itself.
 
-A new account is named after who it signs in as: the part of its email address before the `@`, or its organization. Without either, it is `default`, then `account-2`, `account-3`, and so on. When the provider already has accounts, Caudra asks you to confirm the name at a terminal. `--name` sets it, and a name that already exists has its credential replaced. A login without `--name` fills the first account that [`providers.toml`](#configuration) lists as signed out.
+A new account is named after who it signs in as: the part of its email address before the `@`, or its organization. Without either, it is `default`, then `account-2`, `account-3`, and so on. When the provider already has accounts, Caudra asks you to confirm the name at a terminal. `--name` sets it, and a name that already exists has its credential replaced. At a terminal, `caudra auth login` on a provider that has accounts first asks whether to add one or sign in again to a stored or signed-out one, as `/login` does. A login without `--name` that adds an account fills the first account that [`providers.toml`](#configuration) lists as signed out.
 
 Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
 
 `/login` in the TUI offers the same choices. For a provider that already has accounts, it asks first whether to add an account or to sign in again as one of them.
+
+Caudra renews the OAuth token of every signed-in subscription in the background every five minutes, not only the one serving requests. Processes share one renewal through a lock on each credential, so a rotated refresh token is never used twice.
 
 `caudra auth status` lists every provider with its selection and strategy, then each account with its kind, its email or plan, the quota left in each window, and whether it is blocked or signed out. `--refresh` asks each subscription for its quota first.
 

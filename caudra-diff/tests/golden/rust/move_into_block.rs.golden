@@ -1,0 +1,22 @@
+=== before
+fn handle(request: &Request) -> Response {
+    let user = authenticate(request);
+<~[_    _]log_access(&user);
+[_    _]audit(&user, request.path());
+[_    _]metrics.record(request);
+~>    if request.is_admin() {
+        return admin_response(&user);
+    }
+    normal_response(&user)
+}
+=== after
+fn handle(request: &Request) -> Response {
+    let user = authenticate(request);
+    if request.is_admin() {
+<~[_        _]log_access(&user);
+[_        _]audit(&user, request.path());
+[_        _]metrics.record(request);
+~>        return admin_response(&user);
+    }
+    normal_response(&user)
+}

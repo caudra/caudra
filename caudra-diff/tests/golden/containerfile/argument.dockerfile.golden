@@ -1,0 +1,8 @@
+=== before
+FROM debian:bookworm
+RUN apt-get update && apt-get install -y [-curl-] git
+WORKDIR /app
+=== after
+FROM debian:bookworm
+RUN apt-get update && apt-get install -y {+wget+} git
+WORKDIR /app

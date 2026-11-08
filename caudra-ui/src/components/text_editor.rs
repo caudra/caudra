@@ -389,6 +389,7 @@ impl TextEditor {
                     base: styles.text,
                     fill: None,
                     overlays: &overlays,
+                    note: None,
                 }
                 .paint(row.start, row.span)
             })

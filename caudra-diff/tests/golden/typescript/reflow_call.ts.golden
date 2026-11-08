@@ -1,0 +1,12 @@
+=== before
+import { createClient } from "./client";
+
+export const client = createClient({[_ _]baseUrl: BASE_URL,[_ _]timeout: 5000,[_ _]retries: 3[_ _]});
+=== after
+import { createClient } from "./client";
+
+export const client = createClient({
+[_  _]baseUrl: BASE_URL,
+[_  _]timeout: 5000,
+[_  _]retries: 3{+,+}
+});

@@ -29,6 +29,14 @@ pub enum GiveUpReason {
     AttemptsSpent,
 }
 
+/// What bounds the retries of one failure class. A dropped connection says
+/// nothing about the provider, so it is waited out until the user cancels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Budget {
+    Attempts,
+    Unbounded,
+}
+
 impl GiveUpReason {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -63,10 +71,14 @@ impl RetryState {
     }
 
     pub fn decide(&mut self, hint: Option<Duration>) -> RetryDecision {
-        if self.attempt >= MAX_RETRIES {
+        self.decide_within(hint, Budget::Attempts)
+    }
+
+    pub fn decide_within(&mut self, hint: Option<Duration>, budget: Budget) -> RetryDecision {
+        if budget == Budget::Attempts && self.attempt >= MAX_RETRIES {
             return RetryDecision::GiveUp(GiveUpReason::AttemptsSpent);
         }
-        self.attempt += 1;
+        self.attempt = self.attempt.saturating_add(1);
         match hint {
             Some(delay) => RetryDecision::Wait {
                 attempt: self.attempt,
@@ -188,6 +200,18 @@ mod tests {
             RetryDecision::GiveUp(GiveUpReason::AttemptsSpent)
         );
         assert_eq!(state.attempts(), MAX_RETRIES);
+    }
+
+    #[test]
+    fn an_unbounded_budget_outlasts_the_attempt_cap() {
+        let mut state = RetryState::new();
+        for expected in 1..=MAX_RETRIES * 3 {
+            assert!(matches!(
+                state.decide_within(None, Budget::Unbounded),
+                RetryDecision::Wait { attempt, delay, .. }
+                    if attempt == expected && delay <= MAX_DELAY
+            ));
+        }
     }
 
     #[test_case(Duration::from_secs(1) ; "short_hint")]

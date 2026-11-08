@@ -19,7 +19,7 @@ use ratatui::layout::Rect;
 
 use crate::editor::Tab;
 use crate::editor::text_field::{EditCommand, FieldKind, TextCommand, TextField, TextKey};
-use crate::scm::diff;
+use crate::scm::diff::{self, DiffSides};
 use crate::{Drag, Focus, SCROLL_LINES, SidebarView, Workbench, WorkbenchAction, keys, taken};
 use tree::{
     ComparisonTree, MAX_PATH_LENGTH, Note, NoteAction, Row, ancestors, depth, join, name, parent,
@@ -1235,6 +1235,14 @@ impl TransferState {
         }
     }
 
+    /// The diff on screen, for its syntax rows to land in.
+    pub(crate) fn diff_tab_mut(&mut self) -> Option<&mut Tab> {
+        match &mut self.panel {
+            Some(Panel::Diff { tab, .. }) => Some(tab.as_mut()),
+            _ => None,
+        }
+    }
+
     /// Has a diff on screen colour itself again after a palette change, as
     /// the editor's tabs do.
     pub(crate) fn set_theme_generation(&mut self, generation: u64) {
@@ -1523,18 +1531,20 @@ impl Workbench {
             });
         let panel = match readable {
             true => {
-                let rows = diff::unified(
+                let (local, remote) = (local.unwrap_or_default(), remote.unwrap_or_default());
+                let title = name(&preview.path).to_owned();
+                let rows = diff::line_unified(&preview.path, local, remote).rows;
+                let token = self.syntax_diffs.send(
                     &preview.path,
-                    local.unwrap_or_default(),
-                    remote.unwrap_or_default(),
-                )
-                .rows;
-                let tab = Tab::synthetic(
-                    Path::new(&preview.path),
-                    name(&preview.path).to_owned(),
-                    rows,
-                    self.theme_generation,
+                    title.clone(),
+                    DiffSides::Change {
+                        old: local.to_owned(),
+                        new: remote.to_owned(),
+                    },
                 );
+                let tab =
+                    Tab::synthetic(Path::new(&preview.path), title, rows, self.theme_generation)
+                        .awaiting_diff(token);
                 Panel::Diff {
                     truncated: sides
                         .iter()

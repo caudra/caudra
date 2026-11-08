@@ -1,0 +1,32 @@
+=== before
+<~local function is_blank(line)
+  return line:match("^%s*$") ~= nil
+end
+
+~>local function count_lines(lines)
+  local total = 0
+  for _, line in ipairs(lines) do
+    if not is_blank(line) then
+      total = total + 1
+    end
+  end
+  return total
+end
+
+return count_lines
+=== after
+local function count_lines(lines)
+  local total = 0
+  for _, line in ipairs(lines) do
+    if not is_blank(line) then
+      total = total + 1
+    end
+  end
+  return total
+end
+<~
+local function is_blank(line)
+  return line:match("^%s*$") ~= nil
+end
+~>
+return count_lines

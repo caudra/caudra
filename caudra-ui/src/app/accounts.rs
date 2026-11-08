@@ -4,7 +4,7 @@
 //! the card and row a spent account raises so the user can move elsewhere.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_agent::automation::clock::{Clock, SystemClock};
 use caudra_config::providers::{ProvidersConfig, resolve_display_name};
@@ -37,6 +37,8 @@ const NO_SUBSCRIPTION: &str = "No signed-in subscription to ask for its quota.";
 const MIN_POOL_FOR_CHIP: usize = 2;
 /// A reading this fresh is kept when `/accounts` opens, so opening it again
 /// and again stays clear of a provider's usage limit. Ctrl+R asks anyway.
+/// How often the footer's account quota is asked for again while the session runs.
+const FOOTER_QUOTA_REFRESH: Duration = Duration::from_secs(5 * 60);
 const OPEN_REFRESH_AGE: Duration = Duration::from_secs(60);
 
 impl App {
@@ -184,10 +186,35 @@ impl App {
             return Dirty::NO;
         };
         if !self.accounts_modal.is_open() {
-            return Dirty::NO;
+            self.reload_usage_accounts();
+            return Dirty::YES;
         }
+        self.reload_usage_accounts();
         self.reload_accounts((!failures.is_empty()).then(|| failures.join("; ")));
         Dirty::YES
+    }
+
+    /// Asks the routed subscription for its quota once per
+    /// [`FOOTER_QUOTA_REFRESH`], so the footer follows it between requests.
+    pub(super) fn poll_footer_quota(&mut self) -> Dirty {
+        let Some(routed) = self.routed_account.as_ref() else {
+            return Dirty::NO;
+        };
+        if self
+            .last_footer_quota
+            .is_some_and(|last| last.elapsed() < FOOTER_QUOTA_REFRESH)
+        {
+            return Dirty::NO;
+        }
+        let subscription = self.usage_accounts.iter().any(|account| {
+            account.name == routed.name && account.kind == AccountKind::Subscription
+        });
+        if subscription {
+            let target = (routed.provider.clone(), routed.name.clone());
+            self.last_footer_quota = Some(Instant::now());
+            self.fetch_quotas(vec![target]);
+        }
+        Dirty::NO
     }
 
     fn reload_accounts(&mut self, error: Option<String>) {
@@ -245,6 +272,22 @@ impl App {
         self.usage_accounts = pool_status(&model.provider, Some(&model.id))
             .map(|pool| current_first(pool, current))
             .unwrap_or_default();
+        self.sync_routed_quota();
+    }
+
+    fn sync_routed_quota(&mut self) {
+        let Some(routed) = self.routed_account.as_mut() else {
+            return;
+        };
+        if let Some(account) = self
+            .usage_accounts
+            .iter()
+            .find(|account| account.name == routed.name)
+        {
+            routed.left_percent = account.left_percent;
+            routed.tightest_window = account.tightest_window.clone();
+            routed.tier = account.tier;
+        }
     }
 
     /// Cuts the wait of the request a spent account holds up, as the status
@@ -775,6 +818,7 @@ mod tests {
             blocked_until: None,
             tier: AccountTier::Healthy,
             left_percent: None,
+            tightest_window: None,
         }
     }
 

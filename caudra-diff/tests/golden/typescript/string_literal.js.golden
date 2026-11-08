@@ -1,0 +1,10 @@
+=== before
+export function welcome(user) {
+  const title = user.admin ? "[-Administrator-]" : "Member";
+  return `Hello, ${user.name}! You are signed in as [-a-] ${title}.`;
+}
+=== after
+export function welcome(user) {
+  const title = user.admin ? "{+Owner+}" : "Member";
+  return `Hello, ${user.name}! You are signed in as {+the+} ${title}.`;
+}

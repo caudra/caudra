@@ -1,0 +1,12 @@
+=== before
+#include <string.h>
+
+size_t prefix(const char *name) {
+    return [-strlen-](name) - 1;
+}
+=== after
+#include <string.h>
+
+size_t prefix(const char *name) {
+    return {+strnlen+}(name{+, 64+}) - 1;
+}

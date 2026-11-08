@@ -20,6 +20,7 @@ const DIRECTORY_REPLACEMENT_CONTENT: &str = "directory grants must not expose th
 const DIRECTORY_LISTING_LIMIT: usize = 1;
 const INVALID_INPUT_CODE: &str = "invalid_input";
 const INVALID_OPERATION_CODE: &str = "invalid_operation";
+const CLAMPED_READ_TEXT: &str = "1: alpha\n2: beta\n[limit clamped to 2 lines, the most one read returns]\n[truncated: showing lines up to 2 of 4; continue with offset=3]";
 
 struct Fixture {
     _temporary: TempDir,
@@ -196,6 +197,30 @@ async fn protects_sensitive_names_and_omits_them_from_listing_and_search() {
         .await
         .expect("grep");
     assert!(grep.rows.is_empty());
+}
+
+#[tokio::test]
+async fn clamps_a_limit_above_the_maximum_and_says_how_to_continue() {
+    let fixture = fixture();
+    let limits = FilesystemLimits {
+        max_read_lines: 2,
+        ..FilesystemLimits::default()
+    };
+    let files = FileToolGroup::new(&fixture.root, false, Some(limits))
+        .await
+        .expect("tool group");
+    let read = files
+        .file_read(
+            FileReadInput {
+                file_path: "notes.txt".into(),
+                offset: None,
+                limit: Some(4000),
+            },
+            &token(),
+        )
+        .await
+        .expect("an oversized limit is clamped, not refused");
+    assert_eq!(read.model_text(), CLAMPED_READ_TEXT);
 }
 
 #[tokio::test]

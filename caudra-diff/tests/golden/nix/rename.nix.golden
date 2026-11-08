@@ -1,0 +1,12 @@
+=== before
+{ pkgs }:
+pkgs.mkShell {
+  packages = [ pkgs.[-ripgrep-] pkgs.jq ];
+  shellHook = "echo ready";
+}
+=== after
+{ pkgs }:
+pkgs.mkShell {
+  packages = [ pkgs.{+fd+} pkgs.jq ];
+  shellHook = "echo ready";
+}

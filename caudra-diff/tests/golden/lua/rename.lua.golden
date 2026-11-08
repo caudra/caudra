@@ -1,0 +1,20 @@
+=== before
+local function count(words)
+  local [-total-] = 0
+  for _, word in ipairs(words) do
+    if word ~= "" then
+      [-total-] = [-total-] + 1
+    end
+  end
+  return [-total-]
+end
+=== after
+local function count(words)
+  local {+sum+} = 0
+  for _, word in ipairs(words) do
+    if word ~= "" then
+      {+sum+} = {+sum+} + 1
+    end
+  end
+  return {+sum+}
+end

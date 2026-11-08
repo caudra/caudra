@@ -1,0 +1,20 @@
+=== before
+#include <vector>
+
+int sum(const std::vector<int>& [-values-]) {
+    int total = 0;
+    for (int value : [-values-]) {
+        total += value;
+    }
+    return total;
+}
+=== after
+#include <vector>
+
+int sum(const std::vector<int>& {+numbers+}) {
+    int total = 0;
+    for (int value : {+numbers+}) {
+        total += value;
+    }
+    return total;
+}

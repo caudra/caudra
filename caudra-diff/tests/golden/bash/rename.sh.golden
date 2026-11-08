@@ -1,0 +1,10 @@
+=== before
+#!/usr/bin/env bash
+[-target-]="${1:-build}"
+mkdir -p "$[-target-]"
+cp -r src "$[-target-]/"
+=== after
+#!/usr/bin/env bash
+{+output+}="${1:-build}"
+mkdir -p "${+output+}"
+cp -r src "${+output+}/"

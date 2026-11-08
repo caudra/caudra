@@ -1,0 +1,25 @@
+=== before
+export function isEmail(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return EMAIL.test(trimmed);
+}
+=== after
+export function isEmail(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return EMAIL.test(trimmed);
+}
+{+
+export function isPhone(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return PHONE.test(trimmed);
+}
++}

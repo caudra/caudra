@@ -1091,9 +1091,17 @@ dependencies = [
 name = "caudra-diff"
 version = "0.2.0-preview.17"
 dependencies = [
+ "caudra-diff",
+ "criterion",
  "serde",
+ "serde_json",
  "similar",
  "test-case",
+ "tracing",
+ "tree-sitter",
+ "tree-sitter-typescript",
+ "unicode-segmentation",
+ "workcell-source-languages",
  "workspace-hack",
 ]
 

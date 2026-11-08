@@ -1806,6 +1806,16 @@ where
         self.touch_soft();
     }
 
+    /// Not a soft change: a crash that loses it makes a finished run, or a
+    /// clean shutdown, restore as a crash.
+    pub fn set_open_run(&mut self, open_run: Option<StoredOpenRun>) {
+        if self.meta.open_run == open_run {
+            return;
+        }
+        self.meta.open_run = open_run;
+        self.touch();
+    }
+
     pub fn set_workspace_binding(
         &mut self,
         binding: StoredWorkspaceBinding,
@@ -3962,6 +3972,32 @@ mod tests {
         session.push_message(user_message("hello"));
         assert!(session.content_revision() > content);
     }
+
+    #[test_case(None, false; "an_equal_record")]
+    #[test_case(Some(RUN_STARTED_AT), true; "a_changed_record")]
+    fn an_open_run_change_is_written_at_once(started_at: Option<i64>, changed: bool) {
+        let mut session: TestSession = Session::new("m", "/project");
+        let (revision, content) = (session.revision(), session.content_revision());
+
+        session.set_open_run(started_at.map(|started_at| StoredOpenRun {
+            started_at,
+            resume_attempts: 0,
+            shut_down_at: None,
+        }));
+
+        assert_eq!(
+            session.revision() > revision,
+            changed,
+            "{OPEN_RUN_UNWRITTEN}"
+        );
+        assert_eq!(
+            session.content_revision() > content,
+            changed,
+            "{OPEN_RUN_UNWRITTEN}"
+        );
+    }
+
+    const OPEN_RUN_UNWRITTEN: &str = "an open-run change must reach the next save";
 
     const MESSAGES_REVISION_MSG: &str =
         "messages_revision moves with the conversation and with nothing else";
