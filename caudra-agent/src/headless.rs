@@ -10091,7 +10091,7 @@ mod tests {
     };
     use crate::automation::testing::AutomationFixture;
     use crate::autopilot::{ActionName, AutopilotDecision, DecisionKind, StoodDown};
-    use crate::background::TaskDelivery;
+    use crate::background::{TaskDelivery, UNDELIVERED_GUIDANCE_FIELD};
     #[cfg(unix)]
     use crate::code::names::WORKFLOW_MODULE;
     #[cfg(unix)]
@@ -10196,6 +10196,7 @@ mod tests {
     const CONTROL_GOAL_LIMIT: u32 = 3;
     const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
     const NO_CONTROL_REPLY: &str = "session control did not reply";
+    const TASK_NEVER_SETTLED: &str = "the cancelled task never settled";
     const GUIDE_NOT_ANSWERED_AT_ONCE: &str = "a guide must answer before the caller's next step";
     const NO_GUIDANCE_ANNOUNCED: &str = "the session never announced the queued guidance";
     const FAILED_STATE: &str = "failed";
@@ -13689,6 +13690,44 @@ return { report: first.output };
             );
             tasks.stop().await.unwrap();
             shutdown_interactive(handle).await;
+        });
+    }
+
+    /// A user's guidance a running task never read comes back with the task's result, as the
+    /// agent's own does.
+    #[test]
+    fn a_users_guidance_a_task_never_read_comes_back_with_its_result() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
+            within(
+                NO_CONTROL_REPLY,
+                request_guide(&handle, &task_id, false).recv_async(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            tasks.cancel(&task_id).await.unwrap();
+            within(TASK_NEVER_SETTLED, async {
+                loop {
+                    let changed = tasks.listen();
+                    if tasks.active_count() == 0 {
+                        return;
+                    }
+                    changed.await;
+                }
+            })
+            .await;
+            let result = tasks.status(&task_id).unwrap().result.unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                result[UNDELIVERED_GUIDANCE_FIELD],
+                serde_json::json!([CHANGE_PROMPT])
+            );
         });
     }
 

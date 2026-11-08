@@ -133,7 +133,7 @@ const RESUME_NOT_BACKGROUND: &str = "a failed task resumed in the background cam
 const TASK_PROMOTION: &str = "task promotion requires an agent task";
 const OUTCOME_MODEL_FIELD: &str = "model";
 const OUTCOME_THINKING_FIELD: &str = "thinking";
-const UNDELIVERED_GUIDANCE_FIELD: &str = "undelivered_guidance";
+pub(crate) const UNDELIVERED_GUIDANCE_FIELD: &str = "undelivered_guidance";
 const UNDELIVERED_GUIDANCE: &str =
     "Guidance this task never read; resume it with task to deliver it:";
 const GUIDANCE_AGENT_ONLY: &str = "guidance requires an agent task";
