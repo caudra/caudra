@@ -301,6 +301,9 @@ mod tests {
     const MAX_EAGER_LOAD: &str = "max_eager_load_mb";
     const NOT_A_SIZE: &str = "large";
     const SEARXNG_LIST: &str = "backends = [\"searxng\"]";
+    const WEB_TABLE: &[&str] = &["web"];
+    const USER_AGENT: &str = "user_agent";
+    const HEADER_BREAKING_AGENT: &str = "agent\r\nX-Injected: 1";
 
     fn config() -> (TempDir, PathBuf) {
         let dir = TempDir::new().expect("temp dir");
@@ -346,6 +349,23 @@ mod tests {
                 table: STORAGE_TABLE,
                 key: MAX_EAGER_LOAD,
                 value: Some(Value::from(NOT_A_SIZE)),
+            },
+        );
+        assert!(reply.error.is_some());
+        assert!(reply.data.is_ok());
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+    }
+
+    #[test]
+    fn an_unsendable_user_agent_is_refused() {
+        let (_dir, path) = config();
+        let before = fs::read_to_string(&path).expect("read");
+        let reply = edited(
+            &path,
+            SettingsEdit::Key {
+                table: WEB_TABLE,
+                key: USER_AGENT,
+                value: Some(Value::from(HEADER_BREAKING_AGENT)),
             },
         );
         assert!(reply.error.is_some());

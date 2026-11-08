@@ -1278,9 +1278,10 @@ version = 6
 # error_retries = 5
 
 [web]
-# Private targets `webfetch` may reach in local sessions, besides the public
-# internet. A redirect may lead to a listed target only from another one. Only
-# the global caudra.toml may hold this table, and a change applies at once.
+# How `webfetch` reaches the web in local sessions: the private targets it may
+# reach besides the public internet, and the User-Agent it sends. A redirect
+# may lead to a listed target only from another one. Only the global
+# caudra.toml may hold this table, and a change applies at once.
 
 # Exact `HOST:PORT` targets on loopback or private networks that `webfetch` may
 # reach, such as `"localhost:3000"` or `"[fd7a::1]:80"`. The port is required.
@@ -1292,6 +1293,13 @@ version = 6
 # resolves to must be inside one.
 # Type: string[].
 # allow_private_networks = []
+
+# The `User-Agent` header `webfetch` sends. `auto` sends a desktop browser's,
+# and when Cloudflare answers with a bot challenge, retries once with Caudra's
+# own. Any other value is sent as written. A site rule such as Reddit's keeps
+# the one its site requires.
+# Type: string.
+# user_agent = "auto"
 
 [serve]
 # More names and page origins `caudra serve` answers, besides localhost and the

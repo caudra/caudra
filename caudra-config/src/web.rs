@@ -9,6 +9,8 @@ use crate::{ConfigField, ConfigValue};
 
 pub const ALLOW_PRIVATE_HOSTS_FIELD: &str = "allow_private_hosts";
 pub const ALLOW_PRIVATE_NETWORKS_FIELD: &str = "allow_private_networks";
+pub const USER_AGENT_FIELD: &str = "user_agent";
+pub const AUTO_USER_AGENT: &str = "auto";
 const LOOPBACK_CLASS: &str = "loopback";
 const PRIVATE_CLASS: &str = "private";
 const CGNAT_CLASS: &str = "cgnat";
@@ -24,6 +26,8 @@ const NEEDS_BRACKETS: &str = "needs brackets around an IPv6 address, such as \"[
 const NOT_HOST: &str = "is not a valid host name or IP address";
 const NOT_NETWORK: &str =
     "is not loopback, private, cgnat, tailscale, or a CIDR such as \"10.20.0.0/16\"";
+const EMPTY_USER_AGENT: &str = "is empty; write auto or the User-Agent to send";
+const NOT_HEADER_TEXT: &str = "may hold only printable ASCII characters, spaces, and tabs";
 
 /// The `[web]` table as written. Global-only, so a repository cannot open
 /// private networks to the model.
@@ -32,6 +36,7 @@ const NOT_NETWORK: &str =
 pub struct WebFileConfig {
     pub allow_private_hosts: Option<Vec<String>>,
     pub allow_private_networks: Option<Vec<String>>,
+    pub user_agent: Option<String>,
 }
 
 impl WebFileConfig {
@@ -42,15 +47,29 @@ impl WebFileConfig {
         if overlay.allow_private_networks.is_some() {
             self.allow_private_networks = overlay.allow_private_networks;
         }
+        if overlay.user_agent.is_some() {
+            self.user_agent = overlay.user_agent;
+        }
     }
 }
 
-/// Private destinations `webfetch` may reach in local sessions, besides the
-/// public internet.
+/// How `webfetch` reaches the web in local sessions: the private destinations
+/// it may reach besides the public internet, and the user agent it sends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebConfig {
     pub allow_private_hosts: Vec<WebHost>,
     pub allow_private_networks: Vec<WebNetwork>,
+    pub user_agent: WebUserAgent,
+}
+
+/// The `User-Agent` `webfetch` sends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WebUserAgent {
+    /// A desktop browser's, then Caudra's own once when a bot challenge refuses it.
+    #[default]
+    Auto,
+    /// Sent as written.
+    Custom(String),
 }
 
 /// One exact `HOST:PORT`.
@@ -100,6 +119,16 @@ impl WebConfig {
             choices: &[],
             description: "Networks `webfetch` may reach on any port: `loopback`, `private`, `cgnat`, `tailscale`, or a CIDR such as `\"10.20.0.0/16\"`. Every private address a name resolves to must be inside one",
         },
+        ConfigField {
+            name: USER_AGENT_FIELD,
+            ty: "string",
+            default: ConfigValue::Str(AUTO_USER_AGENT),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "The `User-Agent` header `webfetch` sends. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires",
+        },
     ];
 
     pub(crate) fn from_file(file: WebFileConfig) -> Result<Self, WebConfigError> {
@@ -114,7 +143,33 @@ impl WebConfig {
                 file.allow_private_networks,
                 parse_network,
             )?,
+            user_agent: file
+                .user_agent
+                .map(|entry| {
+                    parse_user_agent(entry.trim()).map_err(|reason| WebConfigError {
+                        key: USER_AGENT_FIELD,
+                        entry,
+                        reason,
+                    })
+                })
+                .transpose()?
+                .unwrap_or_default(),
         })
+    }
+}
+
+fn parse_user_agent(entry: &str) -> Result<WebUserAgent, &'static str> {
+    match entry {
+        "" => Err(EMPTY_USER_AGENT),
+        AUTO_USER_AGENT => Ok(WebUserAgent::Auto),
+        custom
+            if custom
+                .chars()
+                .all(|c| c == ' ' || c == '\t' || c.is_ascii_graphic()) =>
+        {
+            Ok(WebUserAgent::Custom(custom.to_owned()))
+        }
+        _ => Err(NOT_HEADER_TEXT),
     }
 }
 
@@ -179,9 +234,10 @@ fn parse_network(entry: &str) -> Result<WebNetwork, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALLOW_PRIVATE_HOSTS_FIELD, ALLOW_PRIVATE_NETWORKS_FIELD, HAS_SCHEME, HAS_WILDCARD,
-        NEEDS_BRACKETS, NEEDS_PORT, NOT_HOST, NOT_NETWORK, NOT_ONLY_HOST, WebConfig,
-        WebConfigError, WebFileConfig, WebHost, WebNetwork,
+        ALLOW_PRIVATE_HOSTS_FIELD, ALLOW_PRIVATE_NETWORKS_FIELD, AUTO_USER_AGENT, EMPTY_USER_AGENT,
+        HAS_SCHEME, HAS_WILDCARD, NEEDS_BRACKETS, NEEDS_PORT, NOT_HEADER_TEXT, NOT_HOST,
+        NOT_NETWORK, NOT_ONLY_HOST, USER_AGENT_FIELD, WebConfig, WebConfigError, WebFileConfig,
+        WebHost, WebNetwork, WebUserAgent,
     };
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use test_case::test_case;
@@ -190,15 +246,56 @@ mod tests {
     fn hosts(entries: &[&str]) -> Result<WebConfig, WebConfigError> {
         WebConfig::from_file(WebFileConfig {
             allow_private_hosts: Some(entries.iter().map(ToString::to_string).collect()),
-            allow_private_networks: None,
+            ..WebFileConfig::default()
         })
     }
 
     fn networks(entries: &[&str]) -> Result<WebConfig, WebConfigError> {
         WebConfig::from_file(WebFileConfig {
-            allow_private_hosts: None,
             allow_private_networks: Some(entries.iter().map(ToString::to_string).collect()),
+            ..WebFileConfig::default()
         })
+    }
+
+    fn user_agent(entry: &str) -> Result<WebUserAgent, WebConfigError> {
+        WebConfig::from_file(WebFileConfig {
+            user_agent: Some(entry.to_owned()),
+            ..WebFileConfig::default()
+        })
+        .map(|config| config.user_agent)
+    }
+
+    const CUSTOM_AGENT: &str = "my-agent/1.0 (+https://example.com)";
+
+    #[test]
+    fn the_user_agent_defaults_to_auto() {
+        assert_eq!(
+            WebConfig::from_file(WebFileConfig::default())
+                .unwrap()
+                .user_agent,
+            WebUserAgent::Auto
+        );
+    }
+
+    #[test_case(AUTO_USER_AGENT, WebUserAgent::Auto; "auto")]
+    #[test_case(" my-agent/1.0 (+https://example.com) ", WebUserAgent::Custom(CUSTOM_AGENT.into()); "custom_trimmed")]
+    fn parses_user_agents(entry: &str, expected: WebUserAgent) {
+        assert_eq!(user_agent(entry).unwrap(), expected);
+    }
+
+    #[test_case("  ", EMPTY_USER_AGENT; "empty")]
+    #[test_case("agent\u{7}/1.0", NOT_HEADER_TEXT; "control_character")]
+    #[test_case("agent\r\nX-Injected: 1", NOT_HEADER_TEXT; "header_injection")]
+    #[test_case("agént/1.0", NOT_HEADER_TEXT; "non_ascii")]
+    fn rejects_bad_user_agents(entry: &str, reason: &'static str) {
+        assert_eq!(
+            user_agent(entry),
+            Err(WebConfigError {
+                key: USER_AGENT_FIELD,
+                entry: entry.to_owned(),
+                reason,
+            })
+        );
     }
 
     #[test]
@@ -275,6 +372,7 @@ mod tests {
         let config = WebConfig::from_file(WebFileConfig {
             allow_private_hosts: Some(vec!["localhost:3000".into(), "LOCALHOST:3000".into()]),
             allow_private_networks: Some(vec!["10.1.2.3/8".into(), "10.0.0.0/8".into()]),
+            user_agent: None,
         })
         .unwrap();
         assert_eq!(config.allow_private_hosts.len(), 1);

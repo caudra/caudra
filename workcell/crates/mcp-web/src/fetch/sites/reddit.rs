@@ -11,7 +11,8 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-    Render, RenderContext, SiteAttempt, SitePage, SitePlan, SiteRenderError, SiteRule, site_headers,
+    Fallback, Render, RenderContext, SiteAttempt, SitePage, SitePlan, SiteRenderError, SiteRule,
+    site_headers,
 };
 use crate::html::html_fragment;
 use crate::types::WebfetchFormat;
@@ -81,13 +82,13 @@ impl SiteRule for Reddit {
                 SiteAttempt {
                     url: endpoint(&path, "rss", &query)?,
                     headers: site_headers(format, USER_AGENT, RSS_ACCEPT),
-                    fallback_on: RSS_FALLBACK_ON,
+                    fallback: Fallback::Statuses(RSS_FALLBACK_ON),
                     render: Some(render_rss),
                 },
                 SiteAttempt {
                     url: endpoint(&path, "json", &json_query)?,
                     headers: site_headers(format, USER_AGENT, JSON_ACCEPT),
-                    fallback_on: &[],
+                    fallback: Fallback::Never,
                     render: Some(render_json),
                 },
             ],
@@ -806,13 +807,16 @@ mod tests {
     fn the_feed_attempt_falls_back_only_on_a_refusal() {
         let url = Url::parse("https://www.reddit.com/r/rust/").unwrap();
         let plan = Reddit.plan(&url, WebfetchFormat::Markdown).unwrap();
-        assert_eq!(plan.attempts[0].fallback_on, RSS_FALLBACK_ON);
+        assert_eq!(
+            plan.attempts[0].fallback,
+            Fallback::Statuses(RSS_FALLBACK_ON)
+        );
         assert_eq!(plan.attempts[0].headers[http::header::ACCEPT], RSS_ACCEPT);
         assert_eq!(
             plan.attempts[0].headers[http::header::USER_AGENT],
             USER_AGENT
         );
-        assert!(plan.attempts[1].fallback_on.is_empty());
+        assert_eq!(plan.attempts[1].fallback, Fallback::Never);
         assert_eq!(plan.attempts[1].headers[http::header::ACCEPT], JSON_ACCEPT);
     }
 

@@ -1,7 +1,7 @@
-//! `/settings`: the `[websearch]` backends with whether each is ready, a tab per group of
-//! plain tables of the global `caudra.toml`, and pstack's model roles while pstack is on. Edits
-//! go to a background thread that writes the file and keeps its comments; the config watcher
-//! puts them in force. pstack's roles live in Caudra's state, which the app writes.
+//! `/settings`: the `[websearch]` backends with whether each is ready, then `[web]`'s keys, a tab
+//! per group of plain tables of the global `caudra.toml`, and pstack's model roles while pstack is
+//! on. Edits go to a background thread that writes the file and keeps its comments; the config
+//! watcher puts them in force. pstack's roles live in Caudra's state, which the app writes.
 
 mod fields;
 mod form;
@@ -22,7 +22,7 @@ use caudra_config::websearch::{
 use caudra_config::{
     AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, MessagingConfig, ProviderConfig,
     RetentionConfig, SKILL_OPTIONS, SnapshotsConfig, StorageConfig, TOP_LEVEL_FIELDS, UiConfig,
-    WorktreesConfig,
+    WebConfig, WorktreesConfig,
 };
 use caudra_grab::grab_scope;
 use caudra_workcell::BackendStatus;
@@ -94,6 +94,7 @@ const RETENTION_TABLE: &[&str] = &["storage", "retention"];
 const WORKTREES_TABLE: &[&str] = &["worktrees"];
 const AUTOPILOT_TABLE: &[&str] = &["autopilot"];
 const AUTOMATIONS_TABLE: &[&str] = &["automations"];
+const WEB_TABLE: &[&str] = &["web"];
 const ROOT_LEAD: &str = "Top-level keys of the global caudra.toml";
 const TABLE_LEAD_SUFFIX: &str = " of the global caudra.toml";
 const LEAD_SEPARATOR: &str = ", ";
@@ -128,7 +129,7 @@ const NO_LEVELS: &str = "This model takes no thinking level.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
-    Websearch,
+    Web,
     General,
     Ui,
     Agent,
@@ -144,7 +145,7 @@ pub(crate) enum SettingsTab {
 
 impl SectionTab for SettingsTab {
     const ALL: &'static [Self] = &[
-        Self::Websearch,
+        Self::Web,
         Self::General,
         Self::Ui,
         Self::Agent,
@@ -159,7 +160,7 @@ impl SectionTab for SettingsTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Websearch => "Web search",
+            Self::Web => "Web",
             Self::General => "General",
             Self::Ui => "UI",
             Self::Agent => "Agent",
@@ -174,6 +175,11 @@ impl SectionTab for SettingsTab {
     }
 }
 
+const WEB_GROUPS: &[Group] = &[Group {
+    table: WEB_TABLE,
+    fields: WebConfig::FIELDS,
+    docs: DocsTopic::ConfigWeb,
+}];
 const GENERAL_GROUPS: &[Group] = &[Group {
     table: &[],
     fields: TOP_LEVEL_FIELDS,
@@ -240,10 +246,11 @@ const AUTOMATIONS_GROUPS: &[Group] = &[Group {
 }];
 
 impl SettingsTab {
-    /// The tables a plain tab edits, none for Web search or pstack.
+    /// The tables a tab edits key by key: none for pstack, and `[web]` under Web's backends.
     fn groups(self) -> &'static [Group] {
         match self {
-            Self::Websearch | Self::Pstack => &[],
+            Self::Pstack => &[],
+            Self::Web => WEB_GROUPS,
             Self::General => GENERAL_GROUPS,
             Self::Ui => UI_GROUPS,
             Self::Agent => AGENT_GROUPS,
@@ -378,10 +385,13 @@ pub(crate) struct SettingsModal {
     /// Whether this session's web tools run in the local Workcell, which these settings drive.
     local: bool,
     data: Option<SettingsData>,
-    /// The backend the Web search tab has selected, followed across a reorder.
+    /// The backend the Web tab has selected, followed across a reorder.
     backend: WebsearchBackendName,
-    /// The plain row selected, by its place among the rows shown; always a key, never a heading.
+    /// The plain row selected, by its place among the plain rows shown; always a key, never a
+    /// heading.
     field: usize,
+    /// Whether the Web tab's cursor is on a `[web]` key rather than a backend.
+    web_key: bool,
     /// pstack's roles while pstack is on, which lists its tab.
     pstack: Option<PstackRoles>,
     /// The pstack row selected, by its place among the rows shown.
@@ -416,11 +426,12 @@ impl SettingsModal {
     pub(crate) fn new() -> Self {
         Self {
             open: false,
-            tab: SettingsTab::Websearch,
+            tab: SettingsTab::Web,
             local: false,
             data: None,
             backend: WebsearchBackendName::ALL[0],
             field: 0,
+            web_key: false,
             pstack: None,
             pstack_row: 0,
             filter: None,
@@ -742,9 +753,22 @@ impl SettingsModal {
         self.tab
     }
 
-    /// Whether the Web search tab shows, which a filter hides.
-    fn websearch_shown(&self) -> bool {
-        self.tab == SettingsTab::Websearch && self.filter.is_none()
+    /// Whether the Web tab shows, which a filter hides.
+    fn web_shown(&self) -> bool {
+        self.tab == SettingsTab::Web && self.filter.is_none()
+    }
+
+    /// Whether the Web tab shows with a backend selected rather than a `[web]` key.
+    fn backend_selected(&self) -> bool {
+        self.web_shown() && !self.web_key
+    }
+
+    /// The backend rows listed before the plain rows: all of them on the Web tab, else none.
+    fn backend_rows_shown(&self) -> usize {
+        match self.web_shown() {
+            true => WebsearchBackendName::ALL.len(),
+            false => 0,
+        }
     }
 
     /// Whether the pstack tab shows, which a filter hides.
@@ -755,7 +779,7 @@ impl SettingsModal {
     /// pstack's roles as the app read them, `None` while pstack is off, which hides its tab.
     pub(crate) fn set_pstack(&mut self, roles: Option<PstackRoles>) {
         if roles.is_none() && self.tab == SettingsTab::Pstack {
-            self.set_tab(SettingsTab::Websearch);
+            self.set_tab(SettingsTab::Web);
         }
         self.pstack = roles;
         self.pstack_row = self
@@ -805,6 +829,7 @@ impl SettingsModal {
         self.tab = tab;
         self.filter = None;
         self.field = 0;
+        self.web_key = false;
         self.pstack_row = 0;
         self.offset = 0;
         self.info_scroll = 0;
@@ -815,6 +840,7 @@ impl SettingsModal {
     fn clear_filter(&mut self) {
         self.filter = None;
         self.field = 0;
+        self.web_key = false;
         self.offset = 0;
         self.info_scroll = 0;
         self.reveal_cursor = true;
@@ -828,13 +854,18 @@ impl SettingsModal {
         self.info_scroll = self.info_scroll.saturating_add_signed(delta);
     }
 
-    /// The rows a plain tab or the filter shows.
+    /// The key rows a tab or the filter shows, headed on the Web tab to part them from the
+    /// backends.
     fn plain_rows(&self) -> Vec<PlainRow> {
         match &self.filter {
             Some(filter) => filtered_rows(
                 SettingsTab::ALL.iter().flat_map(|tab| tab.groups()),
                 &filter.query,
             ),
+            None if self.tab == SettingsTab::Web => [PlainRow::Heading(WEB_TABLE)]
+                .into_iter()
+                .chain(tab_rows(WEB_GROUPS))
+                .collect(),
             None => tab_rows(self.tab.groups()),
         }
     }
@@ -850,46 +881,47 @@ impl SettingsModal {
         self.reveal_cursor = true;
     }
 
+    /// The row the cursor is on, counting the backend rows the Web tab lists first.
     fn cursor(&self) -> usize {
         if self.pstack_shown() {
             return self.pstack_row;
         }
-        match self.websearch_shown() {
+        match self.backend_selected() {
             true => self
                 .backend_order()
                 .iter()
                 .position(|backend| *backend == self.backend)
                 .unwrap_or_default(),
-            false => self.field,
+            false => self.backend_rows_shown() + self.field,
         }
     }
 
-    fn step(&mut self, delta: isize) {
-        let fixed = match (self.websearch_shown(), self.pstack_shown()) {
-            (true, _) => Some(WebsearchBackendName::ALL.len()),
-            (_, true) => Some(self.pstack_rows().len()),
-            _ => None,
-        };
-        if let Some(rows) = fixed {
-            let last = rows.saturating_sub(1);
-            self.select(self.cursor().saturating_add_signed(delta).min(last));
-            return;
+    /// The rows the cursor can rest on, in order: every pstack or backend row, and each key row.
+    fn selectable_rows(&self) -> Vec<usize> {
+        if self.pstack_shown() {
+            return (0..self.pstack_rows().len()).collect();
         }
-        let keys: Vec<usize> = self
+        let backends = self.backend_rows_shown();
+        let keys = self
             .plain_rows()
-            .iter()
+            .into_iter()
             .enumerate()
             .filter(|(_, row)| row.is_key())
-            .map(|(index, _)| index)
-            .collect();
-        let Some(last) = keys.len().checked_sub(1) else {
+            .map(|(index, _)| backends + index);
+        (0..backends).chain(keys).collect()
+    }
+
+    fn step(&mut self, delta: isize) {
+        let rows = self.selectable_rows();
+        let Some(last) = rows.len().checked_sub(1) else {
             return;
         };
-        let at = keys
+        let cursor = self.cursor();
+        let at = rows
             .iter()
-            .position(|index| *index >= self.field)
+            .position(|index| *index >= cursor)
             .unwrap_or(last);
-        self.select(keys[at.saturating_add_signed(delta).min(last)]);
+        self.select(rows[at.saturating_add_signed(delta).min(last)]);
     }
 
     fn select(&mut self, index: usize) {
@@ -901,26 +933,26 @@ impl SettingsModal {
             }
             return;
         }
-        match self.websearch_shown() {
-            true => {
-                if let Some(backend) = self.backend_order().get(index) {
-                    self.backend = *backend;
-                }
+        let backends = self.backend_rows_shown();
+        if index < backends {
+            if let Some(backend) = self.backend_order().get(index) {
+                self.backend = *backend;
+                self.web_key = false;
             }
-            false => {
-                if self.plain_rows().get(index).is_some_and(PlainRow::is_key) {
-                    self.field = index;
-                }
-            }
+            return;
+        }
+        let field = index - backends;
+        if self.plain_rows().get(field).is_some_and(PlainRow::is_key) {
+            self.field = field;
+            self.web_key = backends > 0;
         }
     }
 
     fn click_row(&mut self, position: Position) -> SettingsAction {
         let index = self.offset + usize::from(position.y - self.list_area.y);
-        let rows = match (self.websearch_shown(), self.pstack_shown()) {
-            (true, _) => WebsearchBackendName::ALL.len(),
-            (_, true) => self.pstack_rows().len(),
-            _ => self.plain_rows().len(),
+        let rows = match self.pstack_shown() {
+            true => self.pstack_rows().len(),
+            false => self.backend_rows_shown() + self.plain_rows().len(),
         };
         if index >= rows {
             return SettingsAction::Consumed;
@@ -932,7 +964,7 @@ impl SettingsModal {
         }
         let column = (position.x - self.list_area.x)
             .saturating_sub(u16::try_from(CURSOR_MARK.width()).unwrap_or(u16::MAX));
-        if self.websearch_shown() {
+        if self.backend_selected() {
             let columns = &self.row_columns;
             if columns.check.contains(&column) {
                 return self.command(FooterCommand::Toggle);
@@ -958,7 +990,7 @@ impl SettingsModal {
     }
 
     fn command(&mut self, command: FooterCommand) -> SettingsAction {
-        let websearch = self.websearch_shown();
+        let websearch = self.backend_selected();
         match (command, websearch) {
             (FooterCommand::Section, _) => {
                 self.step_tab(1);
@@ -982,7 +1014,7 @@ impl SettingsModal {
                 }
                 SettingsAction::Consumed
             }
-            _ if self.refused() => SettingsAction::Consumed,
+            _ if self.refused(websearch) => SettingsAction::Consumed,
             _ if self.pstack_shown() => self.pstack_command(command),
             (FooterCommand::Thinking | FooterCommand::Auto | FooterCommand::Remove, _) => {
                 SettingsAction::Consumed
@@ -1008,13 +1040,14 @@ impl SettingsModal {
         }
     }
 
-    /// Whether an edit cannot start now, saying why.
-    fn refused(&mut self) -> bool {
+    /// Whether an edit cannot start now, saying why. A remote Workcell reads its own web search
+    /// settings, so a `websearch` edit is refused there.
+    fn refused(&mut self, websearch: bool) -> bool {
         let reason = if self.work == Some(Work::Write) {
             Some(BUSY)
         } else if self.data.is_none() {
             Some(NOT_LOADED)
-        } else if self.websearch_shown() && !self.local {
+        } else if websearch && !self.local {
             Some(REMOTE)
         } else {
             None
@@ -1196,7 +1229,7 @@ impl SettingsModal {
     }
 
     fn pick_mode(&mut self, mode: WebsearchMode) -> SettingsAction {
-        if self.refused() || mode == self.effective_mode() {
+        if self.refused(true) || mode == self.effective_mode() {
             return SettingsAction::Consumed;
         }
         self.commit(SettingsEdit::Websearch(vec![WebsearchEdit::Mode(Some(
@@ -1239,7 +1272,7 @@ impl SettingsModal {
 
     /// The selected plain key and the section of the reference that documents it.
     fn selected_key(&self) -> Option<(KeyTarget, DocsTopic)> {
-        if self.websearch_shown() || self.pstack_shown() {
+        if self.backend_selected() || self.pstack_shown() {
             return None;
         }
         match self.plain_rows().get(self.field)? {
@@ -1295,7 +1328,7 @@ impl SettingsModal {
                 .as_ref()
                 .and_then(|data| data.files.settings.get(table, field.name)),
         ) == Some(choice);
-        if unchanged || self.refused() {
+        if unchanged || self.refused(false) {
             return SettingsAction::Consumed;
         }
         self.commit(SettingsEdit::Key {
@@ -1411,7 +1444,7 @@ impl SettingsModal {
                 }
             }
             Line::from(spans)
-        } else if self.tab == SettingsTab::Websearch {
+        } else if self.tab == SettingsTab::Web {
             let (line, chips) = mode_line(self.effective_mode(), hovered, theme);
             if line.width() <= usize::from(area.width) {
                 self.mode_hits = chips
@@ -1460,54 +1493,46 @@ impl SettingsModal {
         if let Some(roles) = self.pstack.as_ref().filter(|_| self.pstack_shown()) {
             return row_lines(&pstack::rows(&roles.table), roles, theme);
         }
-        if self.websearch_shown() {
+        let mut lines = Vec::new();
+        let mut chips = Vec::new();
+        if self.web_shown() {
             let listed = websearch_listed(data);
-            let rows = backend_rows(&listed, &data.statuses);
-            let mut columns = RowColumns::default();
-            let lines = rows
-                .iter()
-                .map(|row| {
-                    let (spans, row_columns) = backend_line(row, listed.len(), theme);
-                    columns = row_columns;
-                    spans
-                })
-                .collect();
-            self.row_columns = columns;
-            return lines;
+            for row in backend_rows(&listed, &data.statuses) {
+                let (spans, columns) = backend_line(&row, listed.len(), theme);
+                self.row_columns = columns;
+                lines.push(spans);
+                chips.push(Vec::new());
+            }
         }
         let rows = self.plain_rows();
         let width = name_cols(rows.iter().filter_map(|row| match row {
             PlainRow::Key { field, .. } => Some(*field),
             PlainRow::Heading(_) => None,
         }));
-        let mut chips = Vec::with_capacity(rows.len());
-        let lines = rows
-            .iter()
-            .map(|row| match *row {
-                PlainRow::Heading(table) => {
-                    chips.push(Vec::new());
-                    let text = match table.is_empty() {
-                        true => ROOT_LEAD.to_owned(),
-                        false => heading(table),
-                    };
-                    vec![Span::styled(text, theme.tool_dim)]
-                }
-                PlainRow::Key { table, field, .. } => {
-                    let FieldRow {
-                        spans,
-                        chips: row_chips,
-                    } = field_row(
-                        field,
-                        data.files.settings.get(table, field.name),
-                        data.project.sets(table, field.name),
-                        width,
-                        theme,
-                    );
-                    chips.push(row_chips);
-                    spans
-                }
-            })
-            .collect();
+        lines.extend(rows.iter().map(|row| match *row {
+            PlainRow::Heading(table) => {
+                chips.push(Vec::new());
+                let text = match table.is_empty() {
+                    true => ROOT_LEAD.to_owned(),
+                    false => heading(table),
+                };
+                vec![Span::styled(text, theme.tool_dim)]
+            }
+            PlainRow::Key { table, field, .. } => {
+                let FieldRow {
+                    spans,
+                    chips: row_chips,
+                } = field_row(
+                    field,
+                    data.files.settings.get(table, field.name),
+                    data.project.sets(table, field.name),
+                    width,
+                    theme,
+                );
+                chips.push(row_chips);
+                spans
+            }
+        }));
         self.row_chips = chips;
         lines
     }
@@ -1609,7 +1634,7 @@ impl SettingsModal {
         if let (Some(row), Some(roles)) = (self.selected_pstack_row(), &self.pstack) {
             return row_info(row, roles, theme);
         }
-        if self.websearch_shown() {
+        if self.backend_selected() {
             let listed = websearch_listed(data);
             let rows = backend_rows(&listed, &data.statuses);
             return rows
@@ -1644,7 +1669,7 @@ impl SettingsModal {
             (error.clone(), theme.error)
         } else if let Some(message) = &self.message {
             (message.clone(), theme.tool_dim)
-        } else if self.websearch_shown() && !self.local {
+        } else if self.backend_selected() && !self.local {
             (REMOTE.to_owned(), theme.tool_warning)
         } else {
             return None;
@@ -1653,7 +1678,7 @@ impl SettingsModal {
     }
 
     fn footer_commands(&self) -> Vec<FooterCommand> {
-        let mut commands = match (self.websearch_shown(), self.pstack_shown()) {
+        let mut commands = match (self.backend_selected(), self.pstack_shown()) {
             (true, _) if !self.local => Vec::new(),
             (true, _) => vec![
                 FooterCommand::Toggle,
@@ -1708,7 +1733,7 @@ impl Default for SettingsModal {
 impl Overlay for SettingsModal {
     /// The selected key's section of the reference, else the tab's first table's.
     fn docs_topic(&self) -> Option<DocsTopic> {
-        if self.websearch_shown() {
+        if self.backend_selected() {
             return Some(DocsTopic::WebSearch);
         }
         if self.pstack_shown() {
@@ -1815,6 +1840,8 @@ mod tests {
     const SECOND_PANEL_SEAT_ROW: usize = 4;
     const ADD_PANEL_SEAT_ROW: usize = 5;
     const NOT_WRITABLE: &str = "pstack's roles were not saved: disk full";
+    const USER_AGENT: &str = "user_agent";
+    const CUSTOM_AGENT: &str = "my-agent/1.0";
 
     struct Fixture {
         _dir: TempDir,
@@ -1872,7 +1899,7 @@ mod tests {
         }
     }
 
-    /// Selects `table.name` on `tab`, returning its row.
+    /// Selects `table.name` on `tab`, returning its row among every row the list shows.
     fn select_key(
         modal: &mut SettingsModal,
         tab: SettingsTab,
@@ -1880,14 +1907,15 @@ mod tests {
         name: &str,
     ) -> usize {
         modal.set_tab(tab);
-        let index = modal
-            .plain_rows()
-            .iter()
-            .position(|row| {
-                matches!(row, PlainRow::Key { table: shown, field, .. }
-                    if *shown == table && field.name == name)
-            })
-            .expect("the key on its tab");
+        let index = modal.backend_rows_shown()
+            + modal
+                .plain_rows()
+                .iter()
+                .position(|row| {
+                    matches!(row, PlainRow::Key { table: shown, field, .. }
+                        if *shown == table && field.name == name)
+                })
+                .expect("the key on its tab");
         modal.select(index);
         index
     }
@@ -2368,6 +2396,75 @@ mod tests {
         assert_eq!((table, key), (AGENT_TABLE, CACHE_WARMING));
     }
 
+    fn selected_key_name(modal: &SettingsModal) -> Option<(&'static [&'static str], &str)> {
+        modal
+            .selected_key()
+            .map(|(KeyTarget { table, field }, _)| (table, field.name))
+    }
+
+    #[test]
+    fn the_web_keys_follow_the_backends() {
+        let mut fixture = opened("", true);
+        for _ in WebsearchBackendName::ALL {
+            press(&mut fixture.modal, KeyCode::Down);
+        }
+        let first = editable_fields(WebConfig::FIELDS)
+            .next()
+            .expect("a [web] key");
+        assert_eq!(
+            selected_key_name(&fixture.modal),
+            Some((WEB_TABLE, first.name))
+        );
+        assert_eq!(fixture.modal.docs_topic(), Some(DocsTopic::ConfigWeb));
+        assert!(screen(&mut fixture.modal).contains(&heading(WEB_TABLE)));
+        press(&mut fixture.modal, KeyCode::Up);
+        assert!(fixture.modal.backend_selected());
+        assert_eq!(fixture.modal.docs_topic(), Some(DocsTopic::WebSearch));
+    }
+
+    #[test]
+    fn the_user_agent_is_typed_into_a_form() {
+        let mut fixture = opened("", true);
+        select_key(&mut fixture.modal, SettingsTab::Web, WEB_TABLE, USER_AGENT);
+        press(&mut fixture.modal, KeyCode::Enter);
+        assert!(fixture.modal.text_input_active());
+        type_text(&mut fixture.modal, CUSTOM_AGENT);
+        let (table, key, value) = key_edit(press(&mut fixture.modal, KeyCode::Enter));
+        assert_eq!((table, key), (WEB_TABLE, USER_AGENT));
+        assert_eq!(value.as_ref().and_then(Value::as_str), Some(CUSTOM_AGENT));
+    }
+
+    #[test]
+    fn the_filter_finds_the_user_agent() {
+        let mut fixture = opened("", true);
+        press(&mut fixture.modal, KeyCode::Char(FILTER_KEY));
+        type_text(&mut fixture.modal, USER_AGENT);
+        assert_eq!(
+            selected_key_name(&fixture.modal),
+            Some((WEB_TABLE, USER_AGENT))
+        );
+    }
+
+    #[test]
+    fn a_remote_workcell_still_edits_the_web_keys() {
+        let mut fixture = opened("", false);
+        select_key(&mut fixture.modal, SettingsTab::Web, WEB_TABLE, USER_AGENT);
+        let (table, key, value) = key_edit(press(&mut fixture.modal, KeyCode::Char(RESET_KEY)));
+        assert_eq!((table, key), (WEB_TABLE, USER_AGENT));
+        assert!(value.is_none());
+        fixture.reload();
+        let mode = WebsearchMode::ALL
+            .iter()
+            .copied()
+            .find(|mode| *mode != fixture.modal.effective_mode())
+            .expect("another mode");
+        assert!(matches!(
+            fixture.modal.pick_mode(mode),
+            SettingsAction::Consumed
+        ));
+        assert_eq!(fixture.modal.message.as_deref(), Some(REMOTE));
+    }
+
     #[test]
     fn zero_opens_the_tenth_tab() {
         let mut fixture = opened("", true);
@@ -2417,7 +2514,7 @@ mod tests {
             SettingsAction::Consumed
         ));
         assert!(fixture.modal.filter.is_none());
-        assert_eq!(fixture.modal.tab(), SettingsTab::Websearch);
+        assert_eq!(fixture.modal.tab(), SettingsTab::Web);
         assert!(matches!(
             press(&mut fixture.modal, KeyCode::Esc),
             SettingsAction::Close
@@ -2574,7 +2671,7 @@ mod tests {
     fn turning_pstack_off_leaves_its_tab() {
         let mut fixture = on_pstack(StoredRoles::default(), EFFORT_ROW);
         fixture.modal.set_pstack(None);
-        assert_eq!(fixture.modal.tab(), SettingsTab::Websearch);
+        assert_eq!(fixture.modal.tab(), SettingsTab::Web);
     }
 
     #[test_case(HARDEST_ROW, Kind::Hardest, Some(0), Some(OPUS_SPEC) ; "a_kind_row_picks_its_seat")]

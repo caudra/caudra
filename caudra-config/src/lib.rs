@@ -140,7 +140,7 @@ pub use profile_tools::{
 };
 pub use serve::{ServeConfig, ServeFileConfig};
 pub use steering::SteeringConfig;
-pub use web::{WebConfig, WebFileConfig, WebHost, WebNetwork};
+pub use web::{WebConfig, WebFileConfig, WebHost, WebNetwork, WebUserAgent};
 
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2000;
@@ -5414,6 +5414,7 @@ mod tests {
                     port: 3000,
                 }],
                 allow_private_networks: vec![WebNetwork::Loopback],
+                user_agent: WebUserAgent::Auto,
             }
         );
     }

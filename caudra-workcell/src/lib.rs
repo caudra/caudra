@@ -81,7 +81,8 @@ use caudra_agent::{
     SnapshotLine, SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted,
     tally,
 };
-use caudra_config::{ShellNativeRedirect, WebConfig, WebNetwork};
+use caudra_config::{ShellNativeRedirect, WebConfig, WebNetwork, WebUserAgent};
+use caudra_proxy::user_agent;
 use caudra_storage::StateDir;
 use caudra_storage::permission_state::{
     BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE, BROWSE_RECURSIVE,
@@ -126,9 +127,9 @@ use workcell::source_code_graph::{
 };
 use workcell::web::{
     PreparedWebfetch, PreparedWebsearch, PrivateAllowlist, PrivateHost, PrivateNetwork,
-    ProxyConfiguration, ProxyConfigurationError, SharedAllowlist, WebExecution,
-    WebToolDependencies, WebToolGroup, WebfetchError, WebfetchInput, WebfetchOutput,
-    WebsearchExecutionConfiguration, WebsearchInput, WebsearchOutput,
+    ProxyConfiguration, ProxyConfigurationError, SharedAllowlist, SharedWebfetchUserAgent,
+    WebExecution, WebToolDependencies, WebToolGroup, WebfetchError, WebfetchInput, WebfetchOutput,
+    WebfetchUserAgent, WebsearchExecutionConfiguration, WebsearchInput, WebsearchOutput,
 };
 use workcell::{OwnedToolSpec, ToolSpec};
 
@@ -264,6 +265,9 @@ const WEB_ENTRY_FALLBACK: &str = "its HOST:PORT";
 /// The `[web]` private targets every local host's `webfetch` reads. One list
 /// for the process, so a config reload reaches every session at once.
 static PRIVATE_WEB_TARGETS: LazyLock<SharedAllowlist> = LazyLock::new(SharedAllowlist::default);
+/// The `[web]` user agent every local host's `webfetch` sends, shared the same way.
+static WEBFETCH_USER_AGENT: LazyLock<SharedWebfetchUserAgent> =
+    LazyLock::new(|| SharedWebfetchUserAgent::new(webfetch_user_agent(&WebUserAgent::Auto)));
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -479,7 +483,8 @@ impl WorkcellHost {
                 web: WebToolGroup::with_dependencies(
                     WebsearchExecutionConfiguration::default(),
                     WebToolDependencies::production_with_proxy(SOURCE_ICONS_ENABLED, &proxy)
-                        .with_private_allowlist(PRIVATE_WEB_TARGETS.clone()),
+                        .with_private_allowlist(PRIVATE_WEB_TARGETS.clone())
+                        .with_webfetch_user_agent(WEBFETCH_USER_AGENT.clone()),
                 ),
                 websearch_spec: Mutex::new(None),
                 websearch_fingerprint: Mutex::new(None),
@@ -965,6 +970,20 @@ fn ambient_proxy() -> Result<ProxyConfiguration, ProxyConfigurationError> {
 /// keeps the list it started with.
 pub fn configure_web(config: &WebConfig) {
     PRIVATE_WEB_TARGETS.replace(private_allowlist(config));
+    WEBFETCH_USER_AGENT.replace(webfetch_user_agent(&config.user_agent));
+}
+
+/// `auto` retries a bot challenge as Caudra. A value the config already
+/// checked never fails here, but if it does, `auto` stands in for it.
+fn webfetch_user_agent(setting: &WebUserAgent) -> WebfetchUserAgent {
+    let automatic = || WebfetchUserAgent::auto(user_agent()).unwrap_or_default();
+    match setting {
+        WebUserAgent::Auto => automatic(),
+        WebUserAgent::Custom(value) => WebfetchUserAgent::fixed(value).unwrap_or_else(|error| {
+            tracing::warn!(%error, "web.user_agent is not a valid header; webfetch sends auto");
+            automatic()
+        }),
+    }
 }
 
 fn private_allowlist(config: &WebConfig) -> PrivateAllowlist {
@@ -5348,6 +5367,15 @@ mod tests {
             );
             tasks.shutdown().await.unwrap();
         }));
+    }
+
+    const CUSTOM_WEB_AGENT: &str = "my-agent/1.0";
+
+    #[test_case(WebUserAgent::Auto, WebfetchUserAgent::auto(user_agent()).unwrap(); "auto_retries_as_caudra")]
+    #[test_case(WebUserAgent::Custom(CUSTOM_WEB_AGENT.into()), WebfetchUserAgent::fixed(CUSTOM_WEB_AGENT).unwrap(); "custom_is_sent_as_written")]
+    #[test_case(WebUserAgent::Custom("bad\nagent".into()), WebfetchUserAgent::auto(user_agent()).unwrap(); "invalid_custom_falls_back_to_auto")]
+    fn web_user_agent_maps_to_webfetch(setting: WebUserAgent, expected: WebfetchUserAgent) {
+        assert_eq!(webfetch_user_agent(&setting), expected);
     }
 
     #[test]

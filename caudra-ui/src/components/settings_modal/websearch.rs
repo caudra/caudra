@@ -1,4 +1,4 @@
-//! The Web search tab: one row per backend, listed ones first in their order, and what the
+//! The Web tab's backend rows: one row per backend, listed ones first in their order, and what the
 //! environment decides while `[websearch]` leaves `backends` or `mode` unset. Rows and the
 //! info pane name keys and variables, never a value.
 
