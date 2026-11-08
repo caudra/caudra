@@ -7683,6 +7683,9 @@ async fn spawn_prepared_session(
             // queue was last seen empty.
             let mut drain_mark = run_id;
             let mut owed_drain: Option<u64> = None;
+            // The last run that started. An automatic pick that ran nothing still handed its id
+            // out, so a boundary can move `run_id` past it and `run_id - 1` need not be that run.
+            let mut last_run: Option<u64> = None;
 
             loop {
                 if let Some(message) = restore_error.take() {
@@ -7747,9 +7750,7 @@ async fn spawn_prepared_session(
                 let checkin_due = || {
                     (resumed_checkin
                         || goal.wait_over()
-                        || run_id
-                            .checked_sub(1)
-                            .is_some_and(|last| goal_deferral.deferred(last)))
+                        || last_run.is_some_and(|last| goal_deferral.deferred(last)))
                         && cancels.epoch() == run_epoch
                         && goal_mode_ready()
                         && (client_mode.is_some()
@@ -7775,12 +7776,9 @@ async fn spawn_prepared_session(
                 // since, and the scheduler admits it.
                 let implement_due = || {
                     autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged)
-                        && run_id
-                            .checked_sub(1)
-                            .is_some_and(|last| plan_handoff.chosen_by(last))
+                        && last_run.is_some_and(|last| plan_handoff.chosen_by(last))
                         && client_implement.as_ref().is_none_or(|decided| {
-                            decided.load().as_ref().map(|decided| decided.chosen_by)
-                                == run_id.checked_sub(1)
+                            decided.load().as_ref().map(|decided| decided.chosen_by) == last_run
                         })
                         && cancels.epoch() == run_epoch
                         && continuation.is_some()
@@ -8350,6 +8348,7 @@ async fn spawn_prepared_session(
                     NextInput::Compact { id, message_id, .. } => {
                         let compaction_run = run_id;
                         let event_tx = EventSender::new(agent_tx.clone(), run_id);
+                        last_run = Some(run_id);
                         run_id += 1;
                         assembler.adopt_settings();
                         if let Some(selected) = model_rx.try_iter().last()
@@ -8523,9 +8522,7 @@ async fn spawn_prepared_session(
                         automatic_input(&continuation, Vec::new())
                     }
                     NextInput::GoalCheckin => {
-                        let deferred = run_id
-                            .checked_sub(1)
-                            .is_some_and(|last| goal_deferral.deferred(last));
+                        let deferred = last_run.is_some_and(|last| goal_deferral.deferred(last));
                         let waited = goal.wait_over() && !deferred;
                         let resumed = autopilot_fallback
                             .as_ref()
@@ -8547,9 +8544,7 @@ async fn spawn_prepared_session(
                         automatic_input(&continuation, vec![Message::synthetic(checkin)])
                     }
                     NextInput::Implement => {
-                        let chosen = run_id
-                            .checked_sub(1)
-                            .and_then(|last| plan_handoff.take(last));
+                        let chosen = last_run.and_then(|last| plan_handoff.take(last));
                         // The client leaves plan mode as the run starts, so the session's mode stays its own.
                         if let Some(decided) = &client_implement {
                             let opening = decided
@@ -9092,6 +9087,7 @@ async fn spawn_prepared_session(
                             if let Some(run) = armed {
                                 run.finish();
                             }
+                            last_run = Some(run_id);
                             run_id += 1;
                             continue;
                         }
@@ -9113,6 +9109,7 @@ async fn spawn_prepared_session(
                             if let Some(run) = armed {
                                 run.finish();
                             }
+                            last_run = Some(run_id);
                             run_id += 1;
                             continue;
                         }
@@ -9310,6 +9307,7 @@ async fn spawn_prepared_session(
                         stop_latch
                             .stop(background.as_ref(), workflow.as_ref())
                             .await;
+                        last_run = Some(run_id);
                         run_id += 1;
                         continue;
                     }
@@ -9478,6 +9476,7 @@ async fn spawn_prepared_session(
                 if let Some(steward) = peer.steward() {
                     steward.rest(&session_title(&store).await, held_wakes.suppressed());
                 }
+                last_run = Some(run_id);
                 run_id += 1;
             }
 
@@ -21195,6 +21194,8 @@ return { report: first.output };
     fn a_start_owed_while_the_session_vacates_runs_once_it_stays(owed: OwedStart) {
         const VACATE_HOLD_IGNORED: &str = "a start owed while a removal decides whether the session leaves must wait, then run once after it stays";
         const CHILD: &str = "vacate-child";
+        const NEWS_NEVER_PICKED: &str =
+            "the run's end never reached the automations through a pick that runs nothing";
         smol::block_on(async {
             let session = AutomatedSession::new();
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
@@ -21208,12 +21209,18 @@ return { report: first.output };
                 handle.queue.prompt(prompt(PROMPT)).unwrap();
                 session.session.started.recv_async().await.unwrap();
                 let child = background_child(tasks, CHILD).await;
+                // The run's end reaches the automations through a pick that runs nothing but
+                // hands out an id, and a rewind's boundary later moves past that id.
+                let (held, release) = handle.pick_hold.arm();
                 responses.send(text_answer()).unwrap();
                 wait_for_turn(&handle.event_rx).await;
-                let sender = handle.queue.sender();
-                if sender.is_processing() {
-                    let _ = sender.run_finished().recv_async().await;
-                }
+                within(NEWS_NEVER_PICKED, held.recv_async()).await.unwrap();
+                let finished = handle.queue.sender().run_finished();
+                finished.drain();
+                release.send(()).unwrap();
+                within(NEWS_NEVER_PICKED, finished.recv_async())
+                    .await
+                    .unwrap();
                 handle.run_rx.drain();
                 Some(child)
             } else {
