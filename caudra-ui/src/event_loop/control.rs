@@ -1465,7 +1465,9 @@ mod tests {
     use caudra_agent::session::control::{Departed, LeaveOrder};
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::session::{SessionEvent, SessionReadResources, SessionStateChange};
-    use caudra_agent::worktree::CLOSING_WITHIN;
+    use caudra_agent::worktree::{
+        CLOSING_WITHIN, Changes, RemoveRequest, Request as WorktreeRequest,
+    };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, Envelope, McpCommand,
         McpConfigErrors, McpPromptRef, McpServerStatus, PromptAdmission, QueueDelivery,
@@ -1489,6 +1491,7 @@ mod tests {
     use caudra_storage::thinking::{self, StoredThinking};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_storage::{StateDir, model, state};
+    use caudra_terminal_host::status::PaneState;
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
         CwdHandle, WorkspaceCapabilities, WorkspaceChangeService, WorkspaceCursor, WorkspaceHandle,
@@ -1527,7 +1530,9 @@ mod tests {
         idle_runtime_saved_by, idle_runtime_with_context, quiet_event_loop,
         stored_runtime_prepared, undrawn_terminal,
     };
-    use crate::event_loop::{EventLoop, SessionRuntime, SpawnCtx, Wake};
+    use crate::event_loop::{
+        EventLoop, Handoff, PendingRelocation, SessionRuntime, SpawnCtx, Wake,
+    };
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
 
@@ -1550,6 +1555,10 @@ mod tests {
         "a tab stored the row of a session its runtime writes to publish its permissions";
     const TAB_WROTE_AT_OPEN: &str =
         "a tab opened on a session its runtime writes wrote the session itself";
+    const TAB_SAVED_AT_RETIRE: &str =
+        "a tab moving on from a session its runtime writes saved the session itself";
+    const TAB_SAVED_AT_EXIT: &str =
+        "a tab exiting for a relocation saved a session its runtime writes itself";
     const TAB_STORED_RESTORE: &str =
         "a tab stored a restore that the runtime writing its session already stored";
     const TAB_RELOADED_RESTORE: &str =
@@ -3092,6 +3101,45 @@ mod tests {
             "{TAB_STORED_GRANT_ROW}"
         );
         runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_tab_moving_on_leaves_the_session_it_retires_to_the_runtime_writing_it() {
+        let (mut runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let stored = ctx.storage_writer.generation();
+
+        let reset = runtime.app.try_reset_session();
+
+        assert_eq!(reset.err(), None);
+        assert_eq!(
+            ctx.storage_writer.generation(),
+            stored,
+            "{TAB_SAVED_AT_RETIRE}"
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_relocating_exit_leaves_a_session_to_the_runtime_writing_it() {
+        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let cwd = PathBuf::from(&runtime.app.state.session.cwd);
+        let reload = tab_roots_only(&cwd);
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        event_loop.relocation = Some(PendingRelocation {
+            handoff: Handoff::Worktree(WorktreeRequest::Remove(RemoveRequest {
+                root: cwd.clone(),
+                main_root: cwd,
+                branch: None,
+                changes: Changes::None,
+            })),
+            _workflows: Vec::new(),
+        });
+
+        let exited = event_loop.shutdown(PaneState::Idle);
+
+        // The tab's save would race the row its runtime stored, so it fails the relocation.
+        assert!(exited.is_ok(), "{TAB_SAVED_AT_EXIT}: {:?}", exited.err());
     }
 
     #[test]

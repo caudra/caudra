@@ -2357,11 +2357,12 @@ impl App {
 
     fn retire_current_session(&mut self) -> Result<(), caudra_storage::sessions::SessionError> {
         self.close_current_session();
-        if self.has_content() {
-            self.storage_writer
-                .save_sync(Arc::clone(&self.state.session))
-        } else {
-            self.storage_writer.delete_sync(self.state.session.id)
+        match (self.has_content(), self.runtime_records_events) {
+            (true, true) => Ok(()),
+            (true, false) => self
+                .storage_writer
+                .save_sync(Arc::clone(&self.state.session)),
+            (false, _) => self.storage_writer.delete_sync(self.state.session.id),
         }
     }
 
