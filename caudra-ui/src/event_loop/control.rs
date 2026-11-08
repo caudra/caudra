@@ -2,6 +2,7 @@ use std::path::Path;
 use std::slice;
 use std::sync::Arc;
 
+use caudra_agent::session::SessionSelection;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutopilotReceipt, AutopilotRequest, CancelOutcome,
     CancelTarget, ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
@@ -769,6 +770,20 @@ impl SessionRuntime {
         let state = &self.app.state;
         self.handles
             .commit_selection(&state.model, &state.thinking, state.fast);
+    }
+
+    /// Shows the pick another controller made as the tab's own; see
+    /// [`AgentHandles::adopt_selection`].
+    pub(super) fn adopt_selection(&mut self, selection: &SessionSelection) {
+        let state = &self.app.state;
+        let shown = SessionModel {
+            model: state.model.clone(),
+            thinking: state.thinking.clone(),
+            fast: state.fast,
+        };
+        if let Some(picked) = self.handles.adopt_selection(selection, shown) {
+            self.app.adopt_pick(&picked);
+        }
     }
 
     fn apply_queue_request(&mut self, request: QueueRequest) {
@@ -2345,6 +2360,149 @@ mod tests {
         ));
 
         assert!(runtime.app.usage_slot.load().is_none());
+        runtime.handles.cancel();
+    }
+
+    const PICK_NOT_SHOWN: &str = "a tab shows the pick another controller made, and keeps it";
+    const PICKED_BUDGET: u32 = 3_000;
+    const OWN_PICK_REWRITTEN: &str = "a pick the tab made stays as the tab made it";
+    const PICK_COMMITTED_BACK: &str = "a tab never commits back a pick it took from its session";
+
+    /// Reads the session's events as the tab does, each followed by the commit every App update
+    /// ends with, until `done`.
+    fn follow_until(
+        runtime: &mut SessionRuntime,
+        done: impl Fn(&SessionRuntime) -> bool,
+        failure: &str,
+    ) {
+        smol::block_on(future::race(
+            async {
+                while !done(runtime) {
+                    match runtime.handles.agent_rx.try_recv() {
+                        Ok(envelope) => {
+                            drop(runtime.handle_agent(Box::new(envelope)));
+                            runtime.commit_selection();
+                        }
+                        Err(_) => drop(Timer::after(EVENT_POLL).await),
+                    }
+                }
+            },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{failure}");
+            },
+        ));
+    }
+
+    /// Returns once the session's runtime handled every command the tab sent before.
+    fn settle(runtime: &SessionRuntime) {
+        let (reply, answer) = ControlReply::channel();
+        runtime
+            .handles
+            .forward(SessionCommand::SetFast { fast: false, reply });
+        answer.recv_timeout(REPLY_DEADLINE).unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_tab_shows_the_pick_another_controller_made() {
+        let (mut runtime, _ctx, _sent) = reasoning_runtime(false);
+        runtime.commit_selection();
+        let (reply, answer) = ControlReply::channel();
+        runtime.handles.forward(SessionCommand::SetThinking {
+            thinking: SELECTED_THINKING.into(),
+            reply,
+        });
+        answer.recv_timeout(REPLY_DEADLINE).unwrap().unwrap();
+
+        follow_until(
+            &mut runtime,
+            |runtime| runtime.app.session_selection.thinking.as_deref() == Some(SELECTED_THINKING),
+            NO_SELECTION_ANNOUNCED,
+        );
+        settle(&runtime);
+
+        assert_eq!(
+            runtime.app.state.thinking,
+            ThinkingConfig::Effort(SELECTED_THINKING.into()),
+            "{PICK_NOT_SHOWN}"
+        );
+        assert_eq!(
+            runtime
+                .handles
+                .events
+                .snapshot()
+                .state
+                .selection
+                .thinking
+                .as_deref(),
+            Some(SELECTED_THINKING),
+            "{PICK_NOT_SHOWN}"
+        );
+        runtime.handles.cancel();
+    }
+
+    /// The session announces the tab's own pick snapped to its model, which leaves the pick
+    /// as the tab made it.
+    #[test]
+    fn a_pick_the_tab_made_stays_as_the_tab_made_it() {
+        let (mut runtime, _ctx, _sent) = reasoning_runtime(false);
+        runtime.app.state.thinking = ThinkingConfig::Budget(PICKED_BUDGET);
+        let snapped = runtime
+            .app
+            .state
+            .thinking
+            .label_for(&runtime.app.state.model);
+        runtime.commit_selection();
+
+        follow_until(
+            &mut runtime,
+            |runtime| runtime.app.session_selection.thinking == snapped,
+            NO_SELECTION_ANNOUNCED,
+        );
+
+        assert_eq!(
+            runtime.app.state.thinking,
+            ThinkingConfig::Budget(PICKED_BUDGET),
+            "{OWN_PICK_REWRITTEN}"
+        );
+        runtime.handles.cancel();
+    }
+
+    /// The session announces a pick of the tab's own after the tab moved on from it, when the
+    /// tab picks twice in a row. Committing it back would start the two picks over.
+    #[test]
+    fn a_pick_the_tab_takes_from_its_session_is_never_committed_back() {
+        let (mut runtime, _ctx, _sent) = reasoning_runtime(false);
+        runtime.commit_selection();
+        follow_until(
+            &mut runtime,
+            |runtime| runtime.app.session_selection.model == REASONING_MODEL,
+            NO_SELECTION_ANNOUNCED,
+        );
+        let mut earlier = runtime.app.session_selection.clone();
+        assert_ne!(earlier.thinking.as_deref(), Some(SELECTED_THINKING));
+        earlier.thinking = Some(SELECTED_THINKING.into());
+        let announced = runtime.handles.events.subscribe();
+
+        drop(runtime.handle_agent(Box::new(Envelope {
+            event: AgentEvent::SessionState(Box::new(SessionStateChange::Selection(earlier))),
+            subagent: None,
+            run_id: runtime.app.run_id,
+            workflow: None,
+            task: None,
+        })));
+        runtime.commit_selection();
+        settle(&runtime);
+
+        let mut echoed = 0;
+        while let Ok(envelope) = announced.try_recv() {
+            if let AgentEvent::SessionState(change) = &envelope.event
+                && let SessionStateChange::Selection(_) = &**change
+            {
+                echoed += 1;
+            }
+        }
+        assert_eq!(echoed, 0, "{PICK_COMMITTED_BACK}");
         runtime.handles.cancel();
     }
 

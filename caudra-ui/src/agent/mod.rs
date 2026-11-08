@@ -32,8 +32,8 @@ pub(crate) use caudra_agent::session::sidecars::task_context;
 use caudra_agent::session::transition::{BoundarySwap, Swap};
 use caudra_agent::session::{
     BacklogLimits, ClientAutomations, EnvelopeSender, NativeSubscription, RunCancels,
-    SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSnapshot,
-    TAB_BACKLOG,
+    SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSelection,
+    SessionSnapshot, TAB_BACKLOG,
 };
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::workflow::WorkflowHandle;
@@ -47,6 +47,7 @@ use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 #[cfg(test)]
 use caudra_providers::{Message, project_messages};
 use caudra_storage::id::CaudraId;
+use caudra_storage::thinking::StoredThinking;
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use futures_lite::future;
 #[cfg(test)]
@@ -70,6 +71,13 @@ const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const HISTORY_RESTORE_FAILED: &str = "Failed to restore history";
 const BACKGROUND_TRANSITION_BUSY: &str =
     "Wait for background tasks to settle before changing the workspace";
+
+/// Whether `selection` announces `pick`.
+fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
+    selection.model == pick.model.spec()
+        && selection.thinking == pick.thinking.label_for(&pick.model)
+        && selection.fast == pick.fast
+}
 
 pub(crate) fn reserve_background_transition(
     tasks: &BackgroundTasks,
@@ -477,6 +485,31 @@ impl AgentHandles {
             reply,
         });
         self.committed_selection = Some(selection);
+    }
+
+    /// The pick `selection` announces once it is not `shown`, the one the tab shows: another
+    /// controller's. It becomes the tab's last commit, so the tab never commits the pick it
+    /// showed before back over it.
+    pub(crate) fn adopt_selection(
+        &mut self,
+        selection: &SessionSelection,
+        shown: SessionModel,
+    ) -> Option<SessionModel> {
+        if announces(selection, &shown) {
+            return None;
+        }
+        let thinking = selection
+            .thinking
+            .as_deref()
+            .and_then(|label| StoredThinking::parse_setting(label).ok())
+            .map_or(shown.thinking, ThinkingConfig::from);
+        let picked = SessionModel {
+            model: self.model_slot.load().model.clone(),
+            thinking,
+            fast: selection.fast,
+        };
+        self.committed_selection = Some(picked.clone());
+        Some(picked)
     }
 
     /// Stops the session's automations and workflow runtime ahead of the save that retires it,

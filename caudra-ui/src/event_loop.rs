@@ -54,6 +54,7 @@ use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
+use caudra_agent::session::SessionStateChange;
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionWriter};
 use caudra_agent::session::work::PlanEntry;
@@ -797,6 +798,11 @@ impl SessionRuntime {
             }
             event if current => self.notifications.on_done(event),
             _ => {}
+        }
+        if let AgentEvent::SessionState(change) = &envelope.event
+            && let SessionStateChange::Selection(selection) = &**change
+        {
+            self.adopt_selection(selection);
         }
         Some(self.app.update(Msg::Agent(envelope)))
     }

@@ -208,7 +208,7 @@ use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
     ClientSpend, ControlError, ControlReply, GoalRequest, RunControl, SessionCommand,
-    SessionControl, UnsupportedControl,
+    SessionControl, SessionModel, UnsupportedControl,
 };
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
@@ -1966,6 +1966,14 @@ impl App {
             self.state.applied_mode = self.state.mode;
         }
         self.session_selection.clone_from(selection);
+    }
+
+    /// Shows the model, level and speed another controller put in force.
+    pub(crate) fn adopt_pick(&mut self, pick: &SessionModel) {
+        self.state.update_model(&pick.model);
+        self.chats[0].context_window = pick.model.context_window;
+        self.state.thinking.clone_from(&pick.thinking);
+        self.state.fast = pick.fast;
     }
 
     pub(crate) fn record_recent_model(&mut self, spec: &str) {
