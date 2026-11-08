@@ -1472,11 +1472,14 @@ impl App {
             .workspace_binding()
             .and_then(|binding| binding.sandbox_record());
         let gate = Arc::clone(&self.sandbox_live.network_gate);
+        let stop_latch = Arc::clone(&self.background_delivery.stop_latch);
         Arc::new(move || {
             if choosing.load(Ordering::Relaxed) {
                 return Some(MODE_DECISION_PENDING);
             }
-            sandbox.and_then(|id| NetworkGate::shared_blocker(&gate, id))
+            stop_latch
+                .refusal()
+                .or_else(|| sandbox.and_then(|id| NetworkGate::shared_blocker(&gate, id)))
         })
     }
 
@@ -2377,6 +2380,7 @@ mod tests {
         }
 
         let outcome = app.submit_prompt(typed(TEXT));
+        let goal_refusal = app.submission_refusal()();
         let cancelled = app.handle_cancel();
 
         let refused = matches!(outcome, SubmitOutcome::Rejected(STOP_FAILED_ERR));
@@ -2393,6 +2397,11 @@ mod tests {
             })
             .count();
         assert_eq!(refused, latched, "{RUNTIME_LATCH_IGNORED}");
+        assert_eq!(
+            goal_refusal,
+            latched.then_some(STOP_FAILED_ERR),
+            "{RUNTIME_LATCH_IGNORED}"
+        );
         assert_eq!(
             stops_retried,
             usize::from(latched),
