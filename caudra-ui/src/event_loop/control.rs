@@ -359,23 +359,6 @@ impl EventLoop<'_> {
     }
 }
 
-/// Whether `request` would start work in the session, which a removal of its
-/// worktree refuses while the session leaves it.
-fn starts_work(request: &SessionRequest) -> bool {
-    matches!(
-        request,
-        SessionRequest::Command(
-            SessionCommand::SendInput { .. }
-                | SessionCommand::Compact { .. }
-                | SessionCommand::Run { .. }
-                | SessionCommand::Goal(_)
-                | SessionCommand::Autopilot { .. }
-                | SessionCommand::Aside(_)
-                | SessionCommand::Queue(QueueRequest::Submit { .. } | QueueRequest::Compact { .. })
-        )
-    )
-}
-
 /// Holds the sessions at `moving` still for a change of directory, refused
 /// while any of them works or holds a revert.
 pub(super) fn prepare_workspace_rebind(
@@ -465,7 +448,9 @@ impl SessionRuntime {
     }
 
     fn apply_control_inner(&mut self, request: SessionRequest, ctx: &SpawnCtx) {
-        if self.app.being_removed && starts_work(&request) {
+        if self.app.being_removed
+            && matches!(&request, SessionRequest::Command(command) if command.starts_work())
+        {
             request.reject(ControlError::BeingRemoved);
             return;
         }

@@ -1160,6 +1160,21 @@ impl SessionCommand {
             Self::ClientSpend(_) => {}
         }
     }
+
+    /// Whether the command would start work in the session, which a removal of its worktree
+    /// refuses while the session leaves it.
+    pub fn starts_work(&self) -> bool {
+        matches!(
+            self,
+            Self::SendInput { .. }
+                | Self::Compact { .. }
+                | Self::Run { .. }
+                | Self::Goal(_)
+                | Self::Autopilot { .. }
+                | Self::Aside(_)
+                | Self::Queue(QueueRequest::Submit { .. } | QueueRequest::Compact { .. })
+        )
+    }
 }
 
 impl SessionRequest {

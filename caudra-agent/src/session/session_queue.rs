@@ -258,6 +258,13 @@ impl SessionQueue {
         Ok(())
     }
 
+    /// Why the session takes no work from a controller now: a removal holds its worktree or
+    /// decides whether the session leaves.
+    pub fn refusal(&self) -> Option<ControlError> {
+        (self.removing.load(Ordering::Acquire) || self.vacating())
+            .then_some(ControlError::BeingRemoved)
+    }
+
     /// Refuses every prompt from now on with [`ControlError::BeingRemoved`].
     /// False when a removal already did.
     pub fn fence(&self) -> bool {

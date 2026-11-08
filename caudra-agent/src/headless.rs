@@ -4515,6 +4515,12 @@ impl SessionControl for InteractiveHandle {
 
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
+        if command.starts_work()
+            && let Some(refusal) = self.queue.refusal()
+        {
+            command.reject(refusal);
+            return;
+        }
         let capability = command.capability();
         match command {
             SessionCommand::Rewind { message, reply } => {
@@ -11176,6 +11182,50 @@ mod tests {
         assert!(claimed_texts(&queue).is_empty());
     }
 
+    /// What `handle` answers `command` at once, its value dropped.
+    fn answered_now<T>(
+        handle: &InteractiveHandle,
+        command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+    ) -> Result<(), ControlError> {
+        let (reply, response) = ControlReply::channel();
+        handle.request(command(reply).into()).unwrap();
+        response.try_recv().expect(QUEUE_UNANSWERED).map(drop)
+    }
+
+    fn controller() -> Controller {
+        Controller {
+            id: CaudraId::generate(),
+            label: CONTROLLER_LABEL.into(),
+        }
+    }
+
+    /// A session leaving for a removal refuses every kind of work a controller could start,
+    /// each as being removed, and starts none of it, whichever host runs the session.
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::SendInput { input: Box::new(prompt(CHANGE_PROMPT)), reply }); "send_input")]
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Compact { reply }); "compact")]
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Run { command: AgentCommand::RetryNow, reply }); "run")]
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Goal(GoalRequest::Set { condition: GOAL.into(), reply })); "goal")]
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Autopilot { request: AutopilotRequest::Engage { goal: Some(GOAL.into()) }, reply }); "autopilot")]
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Queue(QueueRequest::Submit { prompt: QueuePrompt::Prepared(Box::new(prompt(CHANGE_PROMPT))), admission: PromptAdmission::Queue, controller: None, reply })); "submit")]
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Queue(QueueRequest::Compact { message_id: CaudraId::generate(), controller: controller(), reply })); "queue_compact")]
+    fn a_session_leaving_for_a_removal_refuses_work_of_every_kind(
+        ask: fn(&InteractiveHandle) -> Result<(), ControlError>,
+    ) {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let queue = handle.take_queue();
+        let (agreed, _order) = vacate(&handle);
+
+        let refused = ask(&handle);
+
+        assert!(agreed.is_ok(), "{agreed:?}");
+        assert!(
+            matches!(refused, Err(ControlError::BeingRemoved)),
+            "{refused:?}"
+        );
+        assert!(queue.claim_idle(0).is_empty());
+        assert!(handle.goal.snapshot().is_none());
+    }
+
     /// The texts of the prompts one claim hands a run, in order.
     fn claimed_texts(queue: &QueueReceiver) -> Vec<String> {
         queue
@@ -16891,6 +16941,36 @@ return { report: first.output };
             .last()
             .unwrap()
             .clone()
+    }
+
+    /// A session that answers side questions refuses one as being removed while it leaves for
+    /// a removal.
+    #[test]
+    fn a_session_leaving_for_a_removal_refuses_a_side_question() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let (agreed, _order) = vacate_async(&handle).await;
+            let (reply, response) = ControlReply::channel();
+
+            handle
+                .request(
+                    SessionCommand::Aside(AsideRequest::Start {
+                        task_id: None,
+                        prompt: AsidePrompt::Question(ASIDE_QUESTION.into()),
+                        controller: None,
+                        reply,
+                    })
+                    .into(),
+                )
+                .unwrap();
+
+            assert!(agreed.is_ok(), "{agreed:?}");
+            assert!(matches!(
+                response.try_recv().expect(NO_CONTROL_REPLY),
+                Err(ControlError::BeingRemoved)
+            ));
+        });
     }
 
     /// D7 flipped the runtime's refusal: a spawned session answers side

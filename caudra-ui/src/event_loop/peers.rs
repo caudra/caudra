@@ -3207,7 +3207,8 @@ mod tests {
         use caudra_agent::PromptAdmission;
         use caudra_agent::session::SessionEvent;
         use caudra_agent::session::control::{
-            ControlError, ControlReply, Departed, Leave, LeaveOrder, QueueItem, QueuedMessage,
+            AgentCommand, ControlError, ControlReply, Departed, Leave, LeaveOrder, QueueItem,
+            QueuedMessage, SessionCommand,
         };
         use caudra_agent::worktree::CLOSING_WITHIN;
         use caudra_storage::sessions::{SessionDatabase, SessionLease};
@@ -3232,6 +3233,8 @@ mod tests {
         const ROOT: &str = "/projects/removed";
         const WAIT: Duration = Duration::from_secs(5);
         const NOT_STORED: &str = "the save of a session leaving its worktree never landed";
+        const PROMPTED: &str = "Keep going in the worktree";
+        const UNANSWERED: &str = "the tab's runtime never answered the controller";
         const NOT_AGREED: &str = "a stored session leaving its worktree must agree";
         const NOT_CLOSED: &str = "a tab told to go must close";
         const NOT_FREED: &str = "a closed tab's lease must be free once the removal hears it left";
@@ -3480,6 +3483,69 @@ mod tests {
             assert_eq!(sessions.len(), 2);
             assert!(sessions[0].vacating.is_none());
             assert_eq!(sessions[0].app.check_run_admission(), Ok(()));
+            stop(sessions);
+        }
+
+        /// What the runtime of the tab answers `command`, sent straight to it as a controller
+        /// the runtime serves sends it.
+        fn runtime_answer(
+            runtime: &SessionRuntime,
+            command: impl FnOnce(ControlReply<()>) -> SessionCommand,
+        ) -> Result<(), ControlError> {
+            let (reply, answer) = ControlReply::channel();
+            runtime.handles.forward(command(reply));
+            answer.recv_timeout(WAIT).expect(UNANSWERED)
+        }
+
+        fn sent_prompt(
+            runtime: &SessionRuntime,
+        ) -> impl FnOnce(ControlReply<()>) -> SessionCommand {
+            let input = runtime.app.build_agent_input(&QueuedMessage {
+                text: PROMPTED.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            });
+            move |reply| SessionCommand::SendInput {
+                input: Box::new(input),
+                reply,
+            }
+        }
+
+        fn retried(reply: ControlReply<()>) -> SessionCommand {
+            SessionCommand::Run {
+                command: AgentCommand::RetryNow,
+                reply,
+            }
+        }
+
+        /// A prompt or other work that reaches the runtime of a tab leaving for a removal, as
+        /// an ACP client's does, is refused as being removed and queues nothing, and work is
+        /// taken again once the tab stays.
+        #[test]
+        fn an_acp_prompt_to_a_tab_leaving_for_a_removal_is_refused() {
+            let (mut sessions, ctx, order, _agreed) = leaving(2);
+            let mut focused = 1;
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+
+            let prompted = runtime_answer(&sessions[0], sent_prompt(&sessions[0]));
+            let retried_leaving = runtime_answer(&sessions[0], retried);
+            let queued = sessions[0].handles.queue.entries().len();
+            drop(order);
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let retried_staying = runtime_answer(&sessions[0], retried);
+
+            assert!(
+                matches!(prompted, Err(ControlError::BeingRemoved)),
+                "{prompted:?}"
+            );
+            assert!(
+                matches!(retried_leaving, Err(ControlError::BeingRemoved)),
+                "{retried_leaving:?}"
+            );
+            assert_eq!(queued, 0);
+            assert!(retried_staying.is_ok(), "{retried_staying:?}");
             stop(sessions);
         }
 
