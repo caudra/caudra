@@ -1569,6 +1569,7 @@ impl SpawnCtx {
             lease: Arc::new(lease),
             link_private: false,
             cursor: None,
+            stopping: None,
         })
     }
 
@@ -1845,6 +1846,7 @@ impl SpawnCtx {
             lease,
             cursor,
             link_private,
+            stopping: _,
         } = tab;
         // Before anything writes this session back. The first save otherwise
         // finds no cursor and rewrites every payload the session holds.
@@ -4220,6 +4222,7 @@ impl<'t> EventLoop<'t> {
                         lease,
                         link_private: false,
                         cursor: None,
+                        stopping: None,
                     },
                     Vec::new(),
                     LoadProgress::SILENT,
@@ -4640,6 +4643,7 @@ impl<'t> EventLoop<'t> {
                 lease,
                 link_private: false,
                 cursor: None,
+                stopping: None,
             },
             loading,
             timing: OpenTiming {
@@ -5707,6 +5711,7 @@ impl<'t> EventLoop<'t> {
                             lease,
                             link_private: false,
                             cursor: None,
+                            stopping: None,
                         },
                         None,
                     ),
@@ -6406,8 +6411,8 @@ impl<'t> EventLoop<'t> {
             } = rt;
             app.disconnect_agent_queue();
             let private = lease.is_private();
-            let (task, events) = handles.into_task_and_events();
-            apps.push((app, lease, private, events));
+            let (task, stopping, events) = handles.into_task_and_events();
+            apps.push((app, lease, private, stopping, events));
             agent_tasks.push(task);
         }
         let agents_joined = crate::agent::join_all(
@@ -6417,7 +6422,7 @@ impl<'t> EventLoop<'t> {
         if relocating && !agents_joined {
             relocation_error.get_or_insert_with(|| "agents did not finish".to_owned());
         }
-        for (app, _, _, events) in &mut apps {
+        for (app, _, _, _, events) in &mut apps {
             while let Ok(envelope) = events.try_recv() {
                 app.update(Msg::Agent(Box::new(envelope)));
             }
@@ -6428,7 +6433,7 @@ impl<'t> EventLoop<'t> {
         // Split across the two operations so a slow exit points at one of
         // them instead of at the whole phase.
         let (mut checkpoint_ms, mut session_clone_ms) = (0, 0);
-        for (mut app, lease, link_private, _) in apps {
+        for (mut app, lease, link_private, stopping, _) in apps {
             let mut step = Instant::now();
             let mut step_ms = || {
                 let elapsed = step.elapsed().as_millis() as u64;
@@ -6453,6 +6458,7 @@ impl<'t> EventLoop<'t> {
                 lease,
                 link_private,
                 cursor: None,
+                stopping,
             });
             session_clone_ms += step_ms();
         }

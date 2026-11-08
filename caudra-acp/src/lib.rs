@@ -77,10 +77,12 @@ pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use adopting::{NewSession, NewSessionError, NewSessionFuture, NewSessionHandoff};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
+pub use errors::still_stopping_notice;
+pub use lifecycle::STOP_WITHIN;
 pub use outbound::ConnectionId;
 pub use owner::{
     AdoptError, AdoptedSession, Adopter, Adoption, AttachedSession, ForkFuture, ForkHandoff,
-    NativeAttachment, NativeReads, SessionResources, SessionView,
+    NativeAttachment, NativeReads, SessionResources, SessionView, StopFence,
 };
 pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 pub use server::{

@@ -14,6 +14,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use flume::{RecvTimeoutError as PatternRecvError, Sender as ChannelSender};
 
+use caudra_acp::STOP_WITHIN;
 use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
 use caudra_agent::peers::topics::add_patterns;
@@ -45,7 +46,7 @@ use caudra_terminal_host::reporter::Reporter;
 use caudra_ui::{
     AppSession, ExitSummary, PatternDiscoveryMode, PatternDiscoveryOutcome, PatternDiscoveryReport,
     PatternSuggestionLoader, PermissionAuthorityBinding, RunOutcome, SessionRelocationHandoff,
-    SessionTab,
+    SessionTab, await_stops,
 };
 use caudra_workcell::editor_adapter::{
     PermissionEditorContext, PermissionEditorRuntime, permission_authority_provider,
@@ -808,6 +809,7 @@ fn resolve_session(
             lease,
             link_private: false,
             cursor: Some(cursor),
+            stopping: None,
         });
     }
     if continue_session {
@@ -825,6 +827,7 @@ fn resolve_session(
                 lease,
                 link_private: false,
                 cursor: Some(cursor),
+                stopping: None,
             });
         }
         tracing::info!("no previous session found for this directory, starting new");
@@ -837,6 +840,7 @@ fn resolve_session(
         lease,
         link_private: false,
         cursor: None,
+        stopping: None,
     })
 }
 
@@ -856,6 +860,7 @@ fn fresh_tab(model_spec: &str, cwd: &Path, storage: &StateDir) -> Result<Session
         lease,
         link_private: false,
         cursor: None,
+        stopping: None,
     })
 }
 
@@ -1156,6 +1161,7 @@ fn relocate_stopped_sessions(
                 lease: tab.lease,
                 link_private: tab.link_private,
                 cursor: None,
+                stopping: None,
             });
         } else if !installed_cwd {
             retained.push(tab);
@@ -1242,6 +1248,7 @@ fn restore_sandbox_tabs(
                 lease,
                 link_private,
                 cursor: None,
+                stopping: None,
             })
         })
         .collect()
@@ -1305,6 +1312,7 @@ fn restore_workspace_tabs(
                     lease,
                     link_private: false,
                     cursor: Some(cursor),
+                    stopping: None,
                 },
                 database,
             ))
@@ -1460,6 +1468,7 @@ fn resolve_remote_sessions(
             lease,
             cursor: Some(cursor),
             link_private: false,
+            stopping: None,
         }
     } else {
         let session = AppSession::new_with_workspace(model, cwd, binding.clone());
@@ -1470,6 +1479,7 @@ fn resolve_remote_sessions(
             lease,
             cursor: None,
             link_private: false,
+            stopping: None,
         }
     };
     Ok(ResolvedSessions {
@@ -2350,6 +2360,11 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             teardown.defer(move || drop(stack));
             tabs = reloaded;
             focused = f;
+            warnings.extend(await_stops(
+                &mut tabs,
+                &mut focused,
+                Instant::now() + STOP_WITHIN,
+            ));
         }
         let reload_cwd = if workcell_runtime.is_remote() {
             cwd.clone()
@@ -3082,6 +3097,7 @@ mod tests {
             lease,
             link_private: false,
             cursor: None,
+            stopping: None,
         }
     }
 
@@ -4035,6 +4051,7 @@ mod tests {
             lease: Arc::new(SessionLease::acquire_private(&storage, id, private).unwrap()),
             link_private: private,
             cursor: None,
+            stopping: None,
         };
         let held = vec![(Arc::clone(&stopped.lease), stopped.link_private)];
         drop(stopped);
@@ -4113,6 +4130,7 @@ mod tests {
             lease: Arc::new(SessionLease::acquire_private(&storage, id, true).unwrap()),
             link_private: true,
             cursor: None,
+            stopping: None,
         };
         assert_private(&storage, id);
 

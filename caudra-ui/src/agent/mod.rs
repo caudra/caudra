@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, TabParams};
+use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, StopFence, TabParams};
 #[cfg(test)]
 use caudra_agent::SubagentHistoryStore;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
@@ -143,8 +143,9 @@ pub(crate) struct AgentHandles {
     client_automations: Arc<ClientAutomations>,
     session_id: CaudraId,
     background_wake: Option<BackgroundWake>,
-    /// The close [`Self::begin_close`] started, which exit joins.
-    closing: Option<smol::Task<()>>,
+    /// The close [`Self::begin_close`] started, which exit joins, and what stands until the
+    /// session's runtime has stopped.
+    closing: Option<(smol::Task<()>, StopFence)>,
     /// What the tab last put in force for the runs it prompts, once it did.
     committed_selection: Option<SessionModel>,
 }
@@ -478,7 +479,8 @@ impl AgentHandles {
     pub(crate) fn begin_close(&mut self) {
         self.automation_events = None;
         if let Some(session) = self.take_session() {
-            self.closing = Some(smol::spawn(session.close()));
+            let fence = session.fence();
+            self.closing = Some((smol::spawn(session.close()), fence));
         }
     }
 
@@ -783,39 +785,44 @@ impl AgentHandles {
 
     /// Hands exit the close [`Self::begin_close`] started, and what the session still sends
     /// once it has stopped: exit awaits every tab's at once via [`join_all`] instead of paying
-    /// a serial timeout per tab, then applies the sessions' last events.
-    pub(crate) fn into_task_and_events(mut self) -> (smol::Task<()>, NativeSubscription) {
+    /// a serial timeout per tab, then applies the sessions' last events. The fence stands until
+    /// the session's runtime has stopped, however long that outlasts the close.
+    pub(crate) fn into_task_and_events(
+        mut self,
+    ) -> (smol::Task<()>, Option<StopFence>, NativeSubscription) {
         self.begin_close();
-        let closing = self.closing.take().unwrap_or_else(|| smol::spawn(async {}));
-        (closing, self.agent_rx)
+        let (closing, fence) = match self.closing.take() {
+            Some((closing, fence)) => (closing, Some(fence)),
+            None => (smol::spawn(async {}), None),
+        };
+        (closing, fence, self.agent_rx)
     }
 }
 
-/// Wait for every session's close under one shared timeout, not one per session.
-pub(crate) fn join_all(tasks: Vec<smol::Task<()>>, timeout: Duration) -> bool {
+/// Wait for every session's close under one shared timeout, not one per session. A close still
+/// running by then stops on in the background rather than being cut off mid-stop.
+pub(crate) fn join_all(mut tasks: Vec<smol::Task<()>>, timeout: Duration) -> bool {
     info!(
         count = tasks.len(),
         "waiting for agents to finish (timeout {timeout:?})"
     );
-    smol::block_on(async {
-        let finished = futures_lite::future::or(
-            async {
-                for task in tasks {
-                    task.await;
-                }
-                true
-            },
-            async {
-                smol::Timer::after(timeout).await;
-                false
-            },
-        )
-        .await;
-        if !finished {
-            warn!("agents did not finish within {timeout:?}, forcing shutdown");
-        }
-        finished
-    })
+    let finished = smol::block_on(future::or(
+        async {
+            for task in &mut tasks {
+                task.await;
+            }
+            true
+        },
+        async {
+            smol::Timer::after(timeout).await;
+            false
+        },
+    ));
+    if !finished {
+        warn!("agents did not finish within {timeout:?}, leaving their stops running");
+        tasks.into_iter().for_each(smol::Task::detach);
+    }
+    finished
 }
 
 /// Wakes the app whenever `tasks` change.
@@ -966,6 +973,7 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
+    use caudra_acp::{AcpRuntimeGuard, still_stopping_notice};
     use caudra_agent::automation::manager::GOAL_ACTIVE;
     use caudra_agent::automation::store::AutomationStore;
     use caudra_agent::automation::testing::{AutomationFixture, BootHold};
@@ -1010,11 +1018,11 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use crate::AppSession;
     use crate::app::tests::test_app;
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
     use crate::test_host::{Tab, app_session, attaching, lease};
+    use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
 
@@ -1090,6 +1098,9 @@ mod tests {
         "the tab's runtime must start a delivery's turn with its message once the tab lets it";
     const REFUSAL_REACHED_TAB: &str =
         "a goal delivery the active goal refuses must reach the tab as the runtime's notice";
+    const STOP_NEVER_REACHED: &str = "the session's stop never reached its runtime's guard";
+    const STOPPED_EARLY: &str = "the close must still run once the UI's deadline passed";
+    const SECOND_RUNTIME: &str = "a tab reopened beside the runtime still stopping its session";
 
     struct StubProvider(Option<flume::Sender<String>>);
 
@@ -1867,7 +1878,7 @@ mod tests {
 
         let executor_ran = smol::block_on(future::or(
             async {
-                let (closing, _events) = handles.into_task_and_events();
+                let (closing, _, _events) = handles.into_task_and_events();
                 closing.await;
                 smol::spawn(async {}).await;
                 true
@@ -2864,5 +2875,119 @@ mod tests {
             SHORT_TIMEOUT,
         ));
         assert!(start.elapsed() >= SHORT_TIMEOUT);
+    }
+
+    /// A runtime whose stop waits until the test lifts the barrier, telling the test it got there.
+    struct StopBarrier {
+        reached: flume::Sender<()>,
+        lifted: flume::Receiver<()>,
+    }
+
+    impl AcpRuntimeGuard for StopBarrier {
+        fn shutdown(&mut self) -> Result<(), String> {
+            let _ = self.reached.send(());
+            let _ = self.lifted.recv();
+            Ok(())
+        }
+    }
+
+    /// `app`'s session, saved, as exit hands it to the restart pass once its stop outlasted the
+    /// UI's deadline, its host gone. The stop waits at a barrier until the returned sender drops.
+    fn handed_mid_stop(app: &mut App) -> (SessionTab, flume::Sender<()>) {
+        Arc::make_mut(&mut app.state.session)
+            .save(&app.storage)
+            .unwrap();
+        let (reached_tx, reached) = flume::unbounded();
+        let (lift, lifted) = flume::bounded(0);
+        let mut tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
+        tab.stop_guards = Some(Arc::new(move || {
+            Box::new(StopBarrier {
+                reached: reached_tx.clone(),
+                lifted: lifted.clone(),
+            })
+        }));
+        let lease = lease(app);
+        let handles = tab.attach(
+            app_session(app),
+            Arc::clone(&lease),
+            app,
+            opening_config(FeatureFlags::NONE),
+        );
+        let (closing, stopping, _events) = handles.into_task_and_events();
+        reached
+            .recv_timeout(LONG_TIMEOUT)
+            .expect(STOP_NEVER_REACHED);
+        assert!(!join_all(vec![closing], Duration::ZERO), "{STOPPED_EARLY}");
+        let handed = SessionTab {
+            link_private: false,
+            session: app_session(app),
+            lease,
+            cursor: None,
+            stopping,
+        };
+        (handed, lift)
+    }
+
+    /// Opens what the restart pass kept on a host of its own, as the next UI does.
+    fn reopen(app: &App, tabs: Vec<SessionTab>) -> Vec<AgentHandles> {
+        let tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
+        tabs.into_iter()
+            .map(|kept| {
+                tab.attach(
+                    kept.session,
+                    kept.lease,
+                    app,
+                    opening_config(FeatureFlags::NONE),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_restart_never_runs_a_second_runtime_beside_one_still_stopping() {
+        let mut app = test_app();
+        let (handed, lift) = handed_mid_stop(&mut app);
+        let mut tabs = vec![handed];
+
+        await_stops(&mut tabs, &mut 0, Instant::now());
+        let reopened = reopen(&app, tabs);
+        let second_runtimes = reopened.len();
+        drop(lift);
+        reopened.into_iter().for_each(|mut handles| handles.close());
+
+        assert_eq!(second_runtimes, 0, "{SECOND_RUNTIME}");
+    }
+
+    #[test]
+    fn a_tab_whose_runtime_stops_in_time_reopens_without_a_warning() {
+        let mut app = test_app();
+        let (handed, lift) = handed_mid_stop(&mut app);
+        let id = handed.session.id;
+        let mut tabs = vec![handed];
+
+        drop(lift);
+        let warnings = await_stops(&mut tabs, &mut 0, Instant::now() + LONG_TIMEOUT);
+        let reopened = reopen(&app, tabs);
+        let ids: Vec<_> = reopened.iter().map(|handles| handles.session_id).collect();
+        reopened.into_iter().for_each(|mut handles| handles.close());
+
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(ids, [id]);
+    }
+
+    #[test]
+    fn a_tab_still_stopping_at_the_deadline_is_left_out_and_stays_saved() {
+        let mut app = test_app();
+        let (handed, lift) = handed_mid_stop(&mut app);
+        let id = handed.session.id;
+        let mut tabs = vec![handed];
+
+        let warnings = await_stops(&mut tabs, &mut 0, Instant::now());
+        let saved = AppSession::load(id, &app.storage).map(|session| session.id);
+        drop(lift);
+
+        assert!(tabs.is_empty(), "{SECOND_RUNTIME}");
+        assert_eq!(warnings, [still_stopping_notice(id)]);
+        assert_eq!(saved.ok(), Some(id));
     }
 }

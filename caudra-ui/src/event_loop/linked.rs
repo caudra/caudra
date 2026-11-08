@@ -554,6 +554,7 @@ fn linked_fork_tab(mut session: ForkedSession) -> (SessionTab, Option<String>) {
         lease: session.lease,
         link_private: false,
         cursor: None,
+        stopping: None,
     };
     (tab, session.warning)
 }
@@ -603,6 +604,7 @@ impl SpawnCtx {
                 lease: Arc::new(lease),
                 link_private: false,
                 cursor: None,
+                stopping: None,
             },
             model,
             Vec::new(),
@@ -1041,6 +1043,7 @@ pub(super) mod tests {
                     lease: Arc::clone(&lease),
                     link_private: true,
                     cursor: None,
+                    stopping: None,
                 },
                 Vec::new(),
                 LoadProgress::SILENT,
@@ -1288,6 +1291,7 @@ pub(super) mod tests {
                             lease: Arc::new(lease),
                             link_private: true,
                             cursor: None,
+                            stopping: None,
                         },
                         Vec::new(),
                         LoadProgress::SILENT,

@@ -164,10 +164,15 @@ pub(crate) fn being_removed(root: &Path) -> AcpError {
     )
 }
 
+/// Why `session` cannot open again yet: the runtime it ran on has not stopped.
+pub fn still_stopping_notice(session: impl Display) -> String {
+    format!("session {session} {STILL_STOPPING}")
+}
+
 /// A session the server closed whose stop outlasted its time, so it runs
 /// on until it has stopped, and nothing opens it meanwhile.
 pub(crate) fn still_stopping(id: &SessionId) -> AcpError {
-    let text = format!("session {id} {STILL_STOPPING}");
+    let text = still_stopping_notice(id);
     described(
         ErrorCode::InvalidRequest,
         &text,

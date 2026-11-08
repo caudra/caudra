@@ -734,6 +734,7 @@ esac"#;
                 lease,
                 link_private: false,
                 cursor: None,
+                stopping: None,
             }
         }
 

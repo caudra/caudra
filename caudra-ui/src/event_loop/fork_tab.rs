@@ -79,6 +79,7 @@ fn here(session: Arc<AppSession>, lease: Arc<SessionLease>, warning: String) -> 
             lease,
             link_private: false,
             cursor: None,
+            stopping: None,
         }),
         warning,
     )

@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use caudra_acp::{
-    AcpAccounts, AcpHost, AcpParams, AcpRuntime, Open, SharedMcp, TabAutomations, TabMcp, TabParams,
+    AcpAccounts, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp, TabAutomations,
+    TabMcp, TabParams,
 };
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
@@ -43,6 +44,9 @@ use crate::{AppSession, TabOpener};
 
 const TABS_ONLY: &str = "a test host opens only the sessions its tabs hand it";
 const NO_ASIDES: &str = "the app must ask a test's runtime its side questions";
+
+/// Makes the guard each session a tab opens stops its runtime through.
+pub(crate) type StopGuards = Arc<dyn Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync>;
 
 /// Signs in to every model, `0` the one sessions open on by default.
 pub(crate) struct ModelAccounts(pub(crate) Model);
@@ -97,6 +101,8 @@ pub(crate) struct Tab {
     pub(crate) persistence: Duty,
     /// The hold a test arms to act between the tab's session picking its next run and arming it.
     pub(crate) pick_hold: Option<Arc<PickHold>>,
+    /// What the tab's sessions stop their runtime through, none unless a test says so.
+    pub(crate) stop_guards: Option<StopGuards>,
 }
 
 impl Tab {
@@ -120,6 +126,7 @@ impl Tab {
             },
             persistence: Duty::Client,
             pick_hold: None,
+            stop_guards: None,
         }
     }
 
@@ -132,6 +139,7 @@ impl Tab {
         let prompt_profiles =
             Arc::clone(&self.prompt_profiles).keeping(app.state.system_prompt_profile.as_ref());
         let registry = Arc::clone(&self.registry);
+        let stop_guards = self.stop_guards.clone();
         TabParams {
             runtime: TabRuntime {
                 permissions: Some(Arc::clone(&self.permissions)),
@@ -161,6 +169,7 @@ impl Tab {
                     config: config.clone(),
                     prompt_profiles: Arc::clone(&prompt_profiles),
                     registry: Arc::clone(&registry),
+                    guard: stop_guards.as_ref().map(|guard| guard()),
                     ..AcpRuntime::default()
                 })
             })),

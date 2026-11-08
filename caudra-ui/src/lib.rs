@@ -50,6 +50,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
+use caudra_acp::{StopFence, still_stopping_notice};
 use caudra_agent::AgentMode;
 use caudra_agent::permissions::editor::{PermissionAuthorityProvider, PermissionEditError};
 use caudra_agent::permissions::pattern_recognition::{
@@ -276,6 +277,38 @@ pub struct SessionTab {
     /// The cursor the load produced, when this tab came from storage. The
     /// writer needs it to make the first save a delta instead of a rewrite.
     pub cursor: Option<caudra_storage::sessions::SessionCursor>,
+    /// Stands while the runtime this tab ran on may still be stopping, until [`await_stops`].
+    pub stopping: Option<StopFence>,
+}
+
+/// Waits until `deadline` for the runtime each tab ran on to stop, so no tab reopens its
+/// session beside a runtime still stopping. A tab whose runtime is still stopping by then is
+/// left out, saved for the user to resume later, with a warning naming it. `focused` follows
+/// the focused tab, or the tab that takes its place once it is left out.
+pub fn await_stops(
+    tabs: &mut Vec<SessionTab>,
+    focused: &mut usize,
+    deadline: Instant,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let focused_before = *focused;
+    let mut index = 0;
+    tabs.retain_mut(|tab| {
+        let stopped = tab
+            .stopping
+            .take()
+            .is_none_or(|fence| smol::block_on(fence.stopped_by(deadline)));
+        if !stopped {
+            warnings.push(still_stopping_notice(tab.session.id));
+            if index < focused_before {
+                *focused -= 1;
+            }
+        }
+        index += 1;
+        stopped
+    });
+    *focused = (*focused).min(tabs.len().saturating_sub(1));
+    warnings
 }
 
 pub struct SessionRelocationHandoff {

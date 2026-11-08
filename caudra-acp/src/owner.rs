@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
 use caudra_agent::autopilot::AutopilotHandle;
@@ -38,7 +39,7 @@ use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::WorkspaceSession;
 use flume::{Receiver, WeakSender};
 use serde_json::json;
-use smol::Task;
+use smol::{Task, Timer, future};
 
 use crate::claims::ClaimedRoots;
 use crate::errors::{control_error, invalid_request};
@@ -269,16 +270,29 @@ impl NativeAttachment {
 ///
 /// It holds the session only as the close that stops it. The `dyn` keeps the session's types
 /// out of every `Send` a client proves for what carries this.
-pub struct AttachedSession(Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
+pub struct AttachedSession {
+    close: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    stopped: Receiver<()>,
+}
 
 impl AttachedSession {
     fn new(state: SessionState) -> Self {
-        Self(Some(Box::pin(close_attached(state))))
+        let (in_flight, stopped) = flume::bounded(0);
+        Self {
+            close: Some(Box::pin(close_attached(state, in_flight))),
+            stopped,
+        }
+    }
+
+    /// What tells when the session's runtime has stopped, which may be long after
+    /// [`Self::close`] ended.
+    pub fn fence(&self) -> StopFence {
+        StopFence(self.stopped.clone())
     }
 
     /// Stops the session, and waits until it has.
     pub async fn close(mut self) {
-        if let Some(close) = self.0.take() {
+        if let Some(close) = self.close.take() {
             close.await;
         }
     }
@@ -286,9 +300,24 @@ impl AttachedSession {
 
 impl Drop for AttachedSession {
     fn drop(&mut self) {
-        if let Some(close) = self.0.take() {
+        if let Some(close) = self.close.take() {
             smol::spawn(close).detach();
         }
+    }
+}
+
+/// Stands until the runtime of a tab's session has stopped, so nothing opens the session again
+/// beside it.
+pub struct StopFence(Receiver<()>);
+
+impl StopFence {
+    /// Whether the runtime stopped by `deadline`.
+    pub async fn stopped_by(&self, deadline: Instant) -> bool {
+        future::or(async { self.0.recv_async().await.is_err() }, async {
+            Timer::at(deadline).await;
+            false
+        })
+        .await
     }
 }
 
