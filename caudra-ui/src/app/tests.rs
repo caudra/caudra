@@ -2186,7 +2186,9 @@ mod background_runtime {
             ActionName, AutopilotDecision, DecisionKind, EngagementSpend,
         };
         use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
-        use caudra_agent::session::control::{ClientSpend, GoalRequest, SessionCommand};
+        use caudra_agent::session::control::{
+            ClientSpend, ControlReply, GoalRequest, SessionCommand,
+        };
         use caudra_agent::session::persist::AutopilotWrite;
         use caudra_agent::tools::registry::{
             ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult,
@@ -2505,8 +2507,18 @@ mod background_runtime {
         #[test_case(Ledger::GoalLog; "goal_log_runtime_writes")]
         fn a_tab_ledgers_what_its_session_did_once(ledger: Ledger) {
             smol::block_on(bounded(async {
-                let (mut app, _handles, _tab, ()) = announced_run(ledger.announced(), |_| ()).await;
+                let (mut app, handles, _tab, ()) = announced_run(ledger.announced(), |_| ()).await;
                 ledger.act(&mut app);
+                // A runtime that found its record held queues the goal's rows once it lets go. A
+                // save takes the record too, so they are queued once it is stored.
+                if app.state.goal.has_unlogged() {
+                    let (reply, saved) = ControlReply::channel();
+                    handles.forward(SessionCommand::SaveClientState {
+                        state: Box::new(app.client_state()),
+                        reply,
+                    });
+                    saved.recv_async().await.unwrap().unwrap();
+                }
                 // Flushed rather than settled: until the runtime is the record's only writer, a
                 // runtime tab's own saves of the record conflict with the runtime's, and those
                 // saves are not what this counts.

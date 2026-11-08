@@ -83,7 +83,7 @@ use event_listener::Event;
 use flume::{Receiver, SendError, Sender, TrySendError};
 use serde::Deserialize;
 use serde_json::Value;
-use smol::Timer;
+use smol::{Task, Timer};
 use tracing::{error, info, warn};
 
 use crate::agent::aside::{AsideSource, SessionAsides};
@@ -630,11 +630,13 @@ impl SessionStore {
         if !self.session.is_persisted() || !self.goal.has_unlogged() {
             return;
         }
-        let mut writes = self.goal.take_log();
-        GoalLogWrite::stamp_batch(&mut writes, self.autopilot_history_len());
-        for write in writes {
-            self.writer.record_goal_log(self.session.id, write);
-        }
+        let history_len = self.autopilot_history_len();
+        self.goal.take_log_into(|mut writes| {
+            GoalLogWrite::stamp_batch(&mut writes, history_len);
+            for write in writes {
+                self.writer.record_goal_log(self.session.id, write);
+            }
+        });
     }
 
     fn permission_publication(
@@ -5578,15 +5580,30 @@ impl InteractiveHandle {
 
     /// Queues the goal log rows a goal the host set or cleared owes, so they land without
     /// waiting for the session's next event or save. It never waits: while another holds the
-    /// record, the rows wait in the goal for [`Self::written`] or the next save, and a client
-    /// that writes the record takes them itself. A read of the log awaits [`Self::written`].
+    /// record, a task queues them once it lets go, since an idle session records no event that
+    /// would. A client that writes the record takes them itself. A read of the log awaits
+    /// [`Self::written`].
     pub fn write_goal_log(&self) {
-        if let Some(store) = self.unlogged_goal_store().and_then(|store| store.upgrade())
-            && let Some(mut store) = store.try_lock()
-            && let Some(store) = &mut *store
-        {
-            store.write_goal_log();
+        if let Some(deferred) = self.queue_goal_log() {
+            deferred.detach();
         }
+    }
+
+    /// [`Self::write_goal_log`], handing back the task that queues the rows once the record
+    /// is let go when another holds it.
+    fn queue_goal_log(&self) -> Option<Task<()>> {
+        let store = self.unlogged_goal_store()?.upgrade()?;
+        if let Some(mut held) = store.try_lock() {
+            if let Some(store) = &mut *held {
+                store.write_goal_log();
+            }
+            return None;
+        }
+        Some(smol::spawn(async move {
+            if let Some(store) = &mut *store.lock().await {
+                store.write_goal_log();
+            }
+        }))
     }
 
     /// The record the goal owes log rows to.
@@ -15352,6 +15369,35 @@ return { report: first.output };
                     GoalEvaluationOutcome::Applied,
                 ),
                 "{GOAL_CHECK_LOGGED}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// A goal the host sets while another holds the record reaches the log once it lets go,
+    /// though an idle session records no event that would write it.
+    #[test]
+    fn a_goal_set_while_the_record_is_held_reaches_the_log() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let store = handle.store.upgrade().unwrap();
+
+            let held = store.lock().await;
+            handle.goal.set(GOAL).unwrap();
+            let deferred = handle.queue_goal_log();
+            drop(held);
+            drop(store);
+            if let Some(deferred) = deferred {
+                within(GOAL_SET_LOGGED, deferred).await;
+            }
+            assert!(!handle.goal.has_unlogged(), "{GOAL_SET_LOGGED}");
+            handle.written().await;
+
+            assert_eq!(
+                logged_goals(&session.state_dir),
+                [(FIRST_GOAL, GOAL.to_owned(), None)],
+                "{GOAL_SET_LOGGED}"
             );
             shutdown_interactive(handle).await;
         });

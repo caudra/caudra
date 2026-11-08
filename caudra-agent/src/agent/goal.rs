@@ -582,6 +582,13 @@ impl GoalHandle {
         self.lock().unlogged.drain(..).collect()
     }
 
+    /// [`Self::take_log`], handed to `record` before [`Self::has_unlogged`] stops seeing them,
+    /// so whoever reads it as drained finds them already queued.
+    pub fn take_log_into(&self, record: impl FnOnce(Vec<GoalLogWrite>)) {
+        let mut state = self.lock();
+        record(state.unlogged.drain(..).collect());
+    }
+
     pub fn has_unlogged(&self) -> bool {
         !self.lock().unlogged.is_empty()
     }
