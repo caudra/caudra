@@ -1,3 +1,5 @@
+import type { SessionUpdate } from "@agentclientprotocol/sdk"
+
 import type { Ask } from "@/chat/types"
 import { emptySession } from "@/chat/reducer"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
@@ -29,6 +31,8 @@ export const ALLOW = { optionId: "allow", name: "Allow", kind: "allow_once" as c
 export const ALLOWED = { outcome: { outcome: "selected" as const, optionId: ALLOW.optionId } }
 export const CANCELLED = { outcome: { outcome: "cancelled" as const } }
 export const DROPPED_CLOSE = 1006
+export const SAID = "earlier prompt"
+export const REPLIED = "earlier reply"
 
 /** Runs a story of the chat's update. */
 export function chatStory(given: { model: ChatModel; world: World }, ...told: ChatStep[]): ChatModel {
@@ -111,9 +115,9 @@ export function staysPut(sessionId: string): ChatStep {
 export const LOAD_SIDE_EFFECTS = ["ReceiveSessionMeta", "RefreshQueue", "RefreshProjects"] as const
 
 /** Opens `sessionId`, the first on the server's own node, and loads it to ready. */
-export function selfReady(sessionId: string = SESSION): ChatStep[] {
+export function selfReady(sessionId: string = SESSION, cwd: string = DIR): ChatStep[] {
   return [
-    message({ type: "OpenedSession", listed: { id: sessionId, cwd: DIR, title: null } }),
+    message({ type: "OpenedSession", listed: { id: sessionId, cwd, title: null } }),
     effects.expect("WriteRoute", { sessionId }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
@@ -123,6 +127,57 @@ export function selfReady(sessionId: string = SESSION): ChatStep[] {
     model((current) => {
       if (current.sessions[sessionId]?.readiness !== "ready") throw new Error(`${sessionId} did not load`)
     }),
+  ]
+}
+
+/** Opens `sessionId` on the server's own socket, already open, and loads it to ready. */
+export function alsoReady(sessionId: string, cwd: string = DIR): ChatStep[] {
+  return [
+    message({ type: "OpenedSession", listed: { id: sessionId, cwd, title: null } }),
+    effects.expect("WriteRoute", { sessionId }),
+    loads(sessionId),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    model((current) => {
+      if (current.sessions[sessionId]?.readiness !== "ready") throw new Error(`${sessionId} did not load`)
+    }),
+  ]
+}
+
+export function chunk(sessionUpdate: "user_message_chunk" | "agent_message_chunk", text: string): SessionUpdate {
+  return { sessionUpdate, content: { type: "text", text } }
+}
+
+/** What the instance at `key` says about `sessionId` unasked, over its current socket. */
+export function says(sessionId: string, update: SessionUpdate, key: string = SELF): ChatStep {
+  return (run) => message({ type: "ReceivedUpdate", key, channel: run.model.links[key]!.channel!, sessionId, update })(run)
+}
+
+/** The transcript a load of `sessionId` replays, held until the load is answered. */
+export function replays(sessionId: string = SESSION, turns: [string, string][] = [[SAID, REPLIED]], key: string = SELF): ChatStep[] {
+  return [
+    ...turns.flatMap(([said, replied]) => [says(sessionId, chunk("user_message_chunk", said), key), says(sessionId, chunk("agent_message_chunk", replied), key)]),
+    effects.ignore("Held"),
+  ]
+}
+
+/** What `sessionId` shows: each message as its role and text, anything else as its type. */
+export function transcript(current: ChatModel, sessionId: string = SESSION): (string | [string, string])[] {
+  return current.sessions[sessionId]!.items.map((item) => (item.type === "message" ? [item.role, item.text] : item.type))
+}
+
+/** Closes the current socket to `key` with `code`. */
+export function drops(key: string = SELF, code: number = DROPPED_CLOSE): ChatStep {
+  return (run) => message({ type: "SocketClosed", key, channel: run.model.links[key]!.channel!, code })(run)
+}
+
+/** Drops the socket to `key`, waits out the reconnect, and opens the next. */
+export function reconnects(key: string = SELF): ChatStep[] {
+  return [
+    drops(key),
+    effects.ignore("AbortDirectories"),
+    effects.resolve("StartTimer", ({ then }) => then, { id: `retry:${key}` }),
+    opens(key),
+    effects.ignore("SetServerFeatures"),
   ]
 }
 

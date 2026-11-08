@@ -2,10 +2,11 @@ import { expect, test } from "bun:test"
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
 import { CANCEL_FEATURE, CANCEL_STALE_TEXT } from "@/acp/controls"
-import { TRY_AGAIN, tryAgainDelay } from "@/chat/machine/loads"
+import { TRY_AGAIN, TRY_AGAIN_ATTEMPTS, tryAgainDelay } from "@/chat/machine/loads"
 import { NO_CONTROLS } from "@/store/controls"
 import {
   chatStory,
+  chunk,
   DIR,
   DROPPED_CLOSE,
   effects,
@@ -15,9 +16,11 @@ import {
   message,
   model,
   opens,
+  says,
   SELF,
   selfReady,
   SESSION,
+  transcript,
   type ChatStep,
 } from "@/chat/machine/fixtures"
 
@@ -28,6 +31,11 @@ const FIRST = "Fix the build."
 const SECOND = "Now the tests."
 const NEW_SESSION = "s-new"
 const START = "start-1"
+const CHOSEN_MODEL = "local/qwen"
+const BUSY = "busy starting other sessions"
+const QUEUED = "queued"
+const QUEUED_ID = "m-queued"
+const END_TURN = "end_turn"
 const CANCELLING = { sessionControls: { [SESSION]: { ...NO_CONTROLS, features: [CANCEL_FEATURE], runId: OLD_RUN } } }
 
 function content(text: string): ContentBlock[] {
@@ -36,6 +44,20 @@ function content(text: string): ContentBlock[] {
 
 function sent(promptId: string, text: string): ChatStep {
   return message({ type: "SentPrompt", sessionId: SESSION, promptId, messageId: `m-${promptId}`, text, content: content(text) })
+}
+
+const busy = effects.resolve("NewSession", ({ channel }) => ({ type: "NewSessionFailed", request: START, channel, error: { code: TRY_AGAIN, message: BUSY } }))
+
+/** A new session the server refused as busy every time it was asked for. */
+function gaveUp(): ChatStep[] {
+  return [
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF }),
+    opens(SELF),
+    effects.ignore("SetServerFeatures"),
+    ...Array.from({ length: TRY_AGAIN_ATTEMPTS - 1 }, (_, index) => [busy, effects.resolve("StartTimer", ({ then }) => then, { ms: tryAgainDelay(index + 1) })]).flat(),
+    busy,
+    effects.expectExact([{ type: "Done", request: START }]),
+  ]
 }
 
 function turnOf(promptId: string | null): ChatStep {
@@ -173,5 +195,120 @@ test("an option changed on a session that is not ready is done at once", () => {
     given(),
     message({ type: "ChangedOption", request: "option-1", sessionId: SESSION, configId: "model", value: "fast" }),
     effects.expectExact([{ type: "Done", request: "option-1" }])
+  )
+})
+
+test.each([
+  ["the server's default", undefined],
+  ["the chosen model", CHOSEN_MODEL],
+])("a new session opens on %s", (_, chosen) => {
+  chatStory(
+    given(),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, ...(chosen === undefined ? {} : { model: chosen }) }),
+    opens(SELF),
+    effects.ignore("SetServerFeatures"),
+    effects.expectExact([{ type: "NewSession", key: SELF, channel: 1, request: START, cwd: DIR, ...(chosen === undefined ? {} : { model: chosen }) }])
+  )
+})
+
+test("a new session the server is too busy to start opens once it can, waiting longer each time", () => {
+  chatStory(
+    given(),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF }),
+    opens(SELF),
+    effects.ignore("SetServerFeatures"),
+    ...[1, 2].flatMap((attempt) => [busy, effects.resolve("StartTimer", ({ then }) => then, { ms: tryAgainDelay(attempt) })]),
+    effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: NEW_SESSION, configOptions: [], meta: undefined })),
+    effects.expect("Done", { request: START }),
+    effects.ignore("ReceiveSessionMeta", "WriteRoute", "RefreshProjects"),
+    model((current) => {
+      expect(current).toMatchObject({ activeSessionId: NEW_SESSION, chatError: null })
+      expect(current.sessions[NEW_SESSION]!.readiness).toBe("ready")
+    })
+  )
+})
+
+test("a new session refused every time gives up after its last attempt and says why", () => {
+  chatStory(
+    given(),
+    ...gaveUp(),
+    model((current) => expect(current).toMatchObject({ activeSessionId: null, chatError: BUSY, sessions: {}, starts: {} }))
+  )
+})
+
+test("a new session that could not start stops saying why once a session opens", () => {
+  chatStory(
+    given(),
+    ...gaveUp(),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }),
+    effects.expect("WriteRoute"),
+    model((current) => expect(current.chatError).toBeNull()),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    model((current) => {
+      expect(current.sessions[SESSION]!.readiness).toBe("ready")
+      expect(current.chatError).toBeNull()
+    })
+  )
+})
+
+test("the originating tab shows sent images before the server replays the prompt", () => {
+  const image = { type: "image" as const, mimeType: "image/png", data: "aGVsbG8=" }
+  const sentContent: ContentBlock[] = [...content(FIRST), image]
+  chatStory(
+    given(),
+    ...selfReady(),
+    message({ type: "SentPrompt", sessionId: SESSION, promptId: "p1", messageId: "m-p1", text: FIRST, content: sentContent }),
+    effects.expectExact([{ type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", messageId: "m-p1", content: sentContent, steer: false }]),
+    model((current) =>
+      expect(current.sessions[SESSION]!.items[0]).toMatchObject({
+        type: "message",
+        role: "user",
+        text: FIRST,
+        media: [{ kind: "image", title: "Attached image", source: { type: "base64", media_type: image.mimeType, data: image.data } }],
+      })
+    )
+  )
+})
+
+test("a prompt queued as the turn ends shows the session busy while its own turn runs", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    sent("p1", FIRST),
+    effects.expect("Send", { promptId: "p1" }),
+    message({ type: "QueuedPrompt", sessionId: SESSION, messageId: QUEUED_ID, content: content(QUEUED), delivery: "queue" }),
+    effects.expectExact([
+      { type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: QUEUED_ID, messageId: QUEUED_ID, content: content(QUEUED), steer: false, delivery: "queue" },
+    ]),
+    message({ type: "PromptAnswered", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", steer: false, queued: false, stopReason: END_TURN }),
+    message({ type: "FlushDue" }),
+    turnOf(null),
+    message({ type: "TurnStarted", key: SELF, channel: 1, sessionId: SESSION, promptId: QUEUED_ID }),
+    says(SESSION, chunk("user_message_chunk", QUEUED)),
+    message({ type: "FlushDue" }),
+    model((current) => expect(transcript(current)).toContainEqual(["user", QUEUED])),
+    turnOf(QUEUED_ID),
+    message({ type: "TurnEnded", key: SELF, channel: 1, sessionId: SESSION, promptId: QUEUED_ID, stopReason: END_TURN, error: null }),
+    effects.expect("EndRun", { sessionId: SESSION }),
+    message({ type: "FlushDue" }),
+    turnOf(null),
+    effects.ignore("ScheduleFlush")
+  )
+})
+
+test("a prompt sent while a turn runs steers it and shows once the server echoes it", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    message({ type: "TurnStarted", key: SELF, channel: 1, sessionId: SESSION, promptId: "p0" }),
+    message({ type: "FlushDue" }),
+    sent("p1", STEER),
+    effects.expect("Send", { promptId: "p1", steer: true }),
+    model((current) => expect(transcript(current)).not.toContainEqual(["user", STEER])),
+    says(SESSION, chunk("user_message_chunk", STEER)),
+    message({ type: "FlushDue" }),
+    model((current) => expect(transcript(current)).toContainEqual(["user", STEER])),
+    effects.ignore("ScheduleFlush")
   )
 })

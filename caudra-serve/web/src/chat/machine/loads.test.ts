@@ -12,7 +12,9 @@ import {
   tryAgainDelay,
 } from "@/chat/machine/loads"
 import { RETRY_FIRST_MS } from "@/chat/machine/model"
+import type { ChatModel } from "@/chat/machine/model"
 import {
+  alsoReady,
   chatStory,
   DIR,
   DROPPED_CLOSE,
@@ -29,11 +31,16 @@ import {
   message,
   model,
   opens,
+  reconnects,
+  REPLIED,
+  replays,
+  SAID,
   SECOND_SESSION,
   SELF,
   selfReady,
   SESSION,
   staysPut,
+  transcript,
   world,
   type ChatStep,
 } from "@/chat/machine/fixtures"
@@ -42,6 +49,49 @@ const BUSY = "busy replaying another load"
 const MOVED = "/proj-moved"
 const WORKTREE = "/proj/.worktrees/feature"
 const HOLDER_PID = 42
+const START = "start-1"
+const OTHER = "s8"
+const OTHER_DIR = "/other"
+const NEXT_PAGE = "1"
+const LISTED_TITLE = "Explain the build"
+const PICKED = "/picked"
+const IN_USE = "session is in use by another process"
+const INVALID_PARAMS = -32602
+const BARE_INVALID = "Invalid params"
+const INTERNAL_ERROR = -32603
+const NO_DIRECTORY = "No such file or directory (os error 2)"
+const FIRST = "first"
+
+const prompted = message({ type: "SentPrompt", sessionId: SESSION, promptId: "p1", messageId: "m1", text: FIRST, content: [{ type: "text", text: FIRST }] })
+
+/** What the chat pane's status line says for the open session: its failure, else the chat's error. */
+function status(current: ChatModel): string | null {
+  const active = current.activeSessionId === null ? undefined : current.sessions[current.activeSessionId]
+  return active?.failure ?? current.chatError
+}
+
+/** The server's own socket, opened once signed in. */
+function signedIn(): ChatStep[] {
+  return [world({ connection: "online" }), opens(SELF), effects.ignore("SetServerFeatures")]
+}
+
+/** Resumes `SESSION`, which the address names with no directory, up to its first look in the session list. */
+function resumed(): ChatStep[] {
+  return [message({ type: "Resumed", sessionId: SESSION }), effects.expect("WriteRoute", { sessionId: SESSION }), opens(SELF), effects.ignore("SetServerFeatures")]
+}
+
+function listed(sessions: { sessionId: string; cwd: string; title?: string }[]): ChatStep {
+  return effects.resolve("ListPage", ({ restoration }) => ({ type: "Listed", restoration, sessions, nextCursor: null }))
+}
+
+/** `SESSION`, whose load a TUI holding it refused. */
+function held(): ChatStep[] {
+  return [
+    ...loading(),
+    loadFails(SESSION_IN_USE, IN_USE),
+    effects.resolve("FetchHolder", ({ restoration }) => ({ type: "HolderFound", restoration, holder: { pid: HOLDER_PID, takeOver: true } })),
+  ]
+}
 
 /** Opens `SESSION` on the server's own node up to its load, unanswered. */
 function loading(): ChatStep[] {
@@ -98,7 +148,9 @@ test("a load the server cannot take yet backs off, doubling, then gives up", () 
     effects.none(),
     model((current) =>
       expect(current.sessions[SESSION]).toMatchObject({ readiness: "failed", failure: openFailure(DIR, BUSY), catchingUp: false })
-    )
+    ),
+    prompted,
+    effects.none()
   )
 })
 
@@ -228,5 +280,207 @@ test("a session opened while the socket is open loads at once, without asking wh
     effects.expectNo("AskDirectory"),
     readiness("loading", SECOND_SESSION),
     effects.ignore()
+  )
+})
+
+test.each([
+  [
+    "created",
+    [
+      message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF }),
+      opens(SELF),
+      effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: SESSION, configOptions: [], meta: undefined })),
+    ],
+  ],
+  [
+    "opened",
+    [message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }), opens(SELF), staysPut(SESSION), loads(SESSION)],
+  ],
+])("a session %s asks the projects to cover its directory", (_, opening) => {
+  chatStory(
+    given(),
+    ...opening,
+    readiness("ready"),
+    effects.expect("RefreshProjects", { cwd: DIR, node: SELF }),
+    effects.expectNo("RefreshProjects"),
+    effects.ignore()
+  )
+})
+
+test("a session the address names loads where the server lists it, never where the link says", () => {
+  chatStory(
+    given(),
+    ...resumed(),
+    effects.resolve("ListPage", ({ restoration }) => ({ type: "Listed", restoration, sessions: [{ sessionId: OTHER, cwd: OTHER_DIR }], nextCursor: NEXT_PAGE }), {
+      cursor: undefined,
+    }),
+    effects.resolve("ListPage", ({ restoration }) => ({ type: "Listed", restoration, sessions: [{ sessionId: SESSION, cwd: DIR }], nextCursor: null }), {
+      cursor: NEXT_PAGE,
+    }),
+    effects.ignore("RefreshProjects"),
+    effects.expectExact([expect.objectContaining({ type: "Load", sessionId: SESSION, cwd: DIR })]),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ cwd: DIR, missing: false }))
+  )
+})
+
+test("a session the address names shows the title the server lists for it", () => {
+  chatStory(
+    given(),
+    ...resumed(),
+    listed([{ sessionId: SESSION, cwd: DIR, title: LISTED_TITLE }]),
+    effects.ignore("RefreshProjects"),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    model((current) => expect(current.sessions[SESSION]!.title).toBe(LISTED_TITLE))
+  )
+})
+
+test("a session the server does not list waits for the user to pick its directory", () => {
+  chatStory(
+    given(),
+    ...resumed(),
+    listed([]),
+    effects.none(),
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ missing: true, readiness: "failed" })),
+    message({ type: "PickedDirectory", cwd: PICKED }),
+    effects.ignore("RefreshProjects"),
+    effects.expect("Load", { sessionId: SESSION, cwd: PICKED }),
+    effects.none()
+  )
+})
+
+test("a directory picked while a reconnect still looks the session up keeps the session it opened", () => {
+  const lookup = { restoration: 0 }
+  chatStory(
+    given(),
+    ...resumed(),
+    listed([]),
+    ...reconnects(),
+    effects.expect("ListPage", { channel: 2 }, ({ restoration }) => void (lookup.restoration = restoration)),
+    message({ type: "PickedDirectory", cwd: PICKED }),
+    effects.ignore("RefreshProjects"),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    readiness("ready"),
+    (run) => message({ type: "Listed", restoration: lookup.restoration, sessions: [], nextCursor: null })(run),
+    effects.none(),
+    model((current) => {
+      expect(current.sessions[SESSION]).toMatchObject({ cwd: PICKED, missing: false, readiness: "ready" })
+      expect(current.chatError).toBeNull()
+    })
+  )
+})
+
+test("a session held by an unlinked TUI offers Take over without replaying its transcript", () => {
+  chatStory(
+    given(),
+    ...held(),
+    effects.none(),
+    model((current) => {
+      expect(current.sessions[SESSION]).toMatchObject({ readiness: "held", items: [], blockedBy: { pid: HOLDER_PID, kind: "tui", takeOver: true } })
+      expect(current.chatError).toBeNull()
+    }),
+    prompted,
+    effects.none()
+  )
+})
+
+test("opening a held session again loads it, and it takes prompts once its holder let go", () => {
+  chatStory(
+    given(),
+    ...held(),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }),
+    effects.expect("WriteRoute"),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    ...replays(),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    effects.none(),
+    model((current) => {
+      expect(current.sessions[SESSION]).toMatchObject({ readiness: "ready", blockedBy: null })
+      expect(transcript(current)).toEqual([
+        ["user", SAID],
+        ["agent", REPLIED],
+      ])
+    }),
+    prompted,
+    effects.expect("Send", { sessionId: SESSION })
+  )
+})
+
+test("a failed load's reason shows only while its session is open", () => {
+  const failure = openFailure(DIR, BARE_INVALID)
+  chatStory(
+    given(),
+    ...loading(),
+    loadFails(INVALID_PARAMS, BARE_INVALID),
+    model((current) => expect(status(current)).toBe(failure)),
+    ...alsoReady(OTHER),
+    model((current) => {
+      expect(status(current)).toBeNull()
+      expect(current.sessions[SESSION]!.failure).toBe(failure)
+    })
+  )
+})
+
+test("a session opened again after its load failed stops showing why while it loads", () => {
+  chatStory(
+    given(),
+    ...loading(),
+    loadFails(INVALID_PARAMS, BARE_INVALID),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }),
+    effects.expect("WriteRoute"),
+    readiness("loading"),
+    model((current) => expect(status(current)).toBeNull()),
+    staysPut(SESSION),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    readiness("ready"),
+    model((current) => {
+      expect(current.sessions[SESSION]!.failure).toBeNull()
+      expect(status(current)).toBeNull()
+    })
+  )
+})
+
+test("a load that fails once another session is open leaves the open session's status alone", () => {
+  chatStory(
+    given(),
+    ...signedIn(),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }),
+    message({ type: "OpenedSession", listed: { id: OTHER, cwd: DIR, title: null } }),
+    effects.ignore("WriteRoute", "RefreshProjects"),
+    loads(OTHER),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    readiness("ready", OTHER),
+    loadFails(INVALID_PARAMS, BARE_INVALID),
+    readiness("failed"),
+    model((current) => {
+      expect(current.activeSessionId).toBe(OTHER)
+      expect(status(current)).toBeNull()
+    })
+  )
+})
+
+test.each([
+  ["an updated", MOVED],
+  ["a stale", WORKTREE],
+])("a session whose load failed loads again from %s row where the server says it works now", (_, row) => {
+  chatStory(
+    given(),
+    ...signedIn(),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: WORKTREE, title: null } }),
+    effects.ignore("WriteRoute", "RefreshProjects"),
+    effects.resolve("Load", ({ restoration }) => ({ type: "LoadFailed", restoration, error: { code: INTERNAL_ERROR, message: NO_DIRECTORY } }), { cwd: WORKTREE }),
+    readiness("failed"),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: row, title: null } }),
+    effects.expect("WriteRoute"),
+    effects.expectNo("Load"),
+    model((current) => expect(current.sessions[SESSION]!.cwd).toBe(row)),
+    effects.resolve("AskDirectory", ({ restoration }) => ({ type: "DirectoryAnswered", restoration, cwd: MOVED })),
+    effects.ignore("RefreshProjects"),
+    effects.expect("Load", { sessionId: SESSION, cwd: MOVED }),
+    effects.none()
   )
 })

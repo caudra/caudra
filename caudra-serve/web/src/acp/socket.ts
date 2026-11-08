@@ -29,7 +29,11 @@ export function openAcpSocket(url: string, ticket: string): Promise<AcpSocket> {
   const closed = new Promise<number>((resolve) =>
     socket.addEventListener("close", (event) => resolve(event.code))
   )
+  let cancelled = false
   const readable = new ReadableStream<AnyMessage>({
+    cancel() {
+      cancelled = true
+    },
     start(controller) {
       socket.addEventListener("message", (event) => {
         try {
@@ -38,7 +42,9 @@ export function openAcpSocket(url: string, ticket: string): Promise<AcpSocket> {
           console.warn("Caudra sent a frame that is not JSON", error)
         }
       })
-      void closed.then(() => controller.close())
+      void closed.then(() => {
+        if (!cancelled && controller.desiredSize !== null) controller.close()
+      })
     },
   })
   const writable = new WritableStream<AnyMessage>({

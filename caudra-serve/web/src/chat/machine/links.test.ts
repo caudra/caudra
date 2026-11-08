@@ -6,6 +6,7 @@ import { NEW_SESSIONS_OFF, SESSION_NOT_SERVED } from "@/nodes/routing"
 import { RETRY_FIRST_MS, RETRY_MAX_MS } from "@/chat/machine/model"
 import {
   ALLOWED,
+  ASKED,
   CANCELLED,
   chatStory,
   DIR,
@@ -31,6 +32,7 @@ import {
   SELF,
   selfReady,
   SESSION,
+  staysPut,
   world,
 } from "@/chat/machine/fixtures"
 
@@ -147,8 +149,29 @@ test("a linked node's lost link reconnects with backoff and loads its session ag
     model((current) => expect(current.nodeChats[LINKED_KEY]).toMatchObject({ connection: "reconnecting", ended: null })),
     effects.resolve("StartTimer", ({ then }) => then, { ms: RETRY_FIRST_MS }),
     opens(LINKED_KEY),
-    effects.expect("AskDirectory", { sessionId: SESSION }),
-    model((current) => expect(current.nodeChats[LINKED_KEY]?.connection).toBe("open"))
+    model((current) => expect(current.nodeChats[LINKED_KEY]?.connection).toBe("open")),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    effects.expectExact([expect.objectContaining({ type: "Load", key: LINKED_KEY, channel: 2, sessionId: SESSION })])
+  )
+})
+
+test("a session on a linked node loads over that node's socket, and its asks answer there", () => {
+  const linkedAsk = `${LINKED_KEY}:${ASKED}`
+  chatStory(
+    given({}, LINKED_LISTING),
+    ...linkedReady(),
+    message({ type: "AskArrived", key: LINKED_KEY, channel: 1, sessionId: SESSION, ask: permission() }),
+    message({ type: "FlushDue" }),
+    model((current) => expect(current.sessions[SESSION]!.asks.map((ask) => ask.requestId)).toEqual([linkedAsk])),
+    message({ type: "AnsweredAsk", requestId: linkedAsk, answer: ALLOWED }),
+    effects.expect("AnswerAsk", { requestId: linkedAsk, answer: ALLOWED }),
+    effects.ignore("ScheduleFlush"),
+    model((current) => {
+      expect(current.chatConnection).toBe("idle")
+      expect(current.nodeChats[LINKED_KEY]?.connection).toBe("open")
+      expect(Object.keys(current.links)).toEqual([LINKED_KEY])
+    })
   )
 })
 
