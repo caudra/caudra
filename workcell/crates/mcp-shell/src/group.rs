@@ -67,6 +67,7 @@ pub struct ShellToolGroup {
     root: PathBuf,
     policy: ShellPermissionPolicy,
     confined: bool,
+    process_gate: bool,
     output_filter: bool,
     environment: ShellEnvironment,
     launcher: SharedShellLauncher,
@@ -156,6 +157,7 @@ impl ShellToolGroup {
             root,
             policy,
             confined,
+            process_gate: true,
             output_filter: true,
             environment: Arc::from([]),
             launcher: Arc::new(ShellLauncher::from_host().await),
@@ -171,6 +173,14 @@ impl ShellToolGroup {
     #[must_use]
     pub const fn with_output_filter(mut self, enabled: bool) -> Self {
         self.output_filter = enabled;
+        self
+    }
+
+    /// Runs commands without the process-wide concurrency gate, for a host that bounds
+    /// concurrency itself.
+    #[must_use]
+    pub const fn with_host_admission(mut self) -> Self {
+        self.process_gate = false;
         self
     }
 
@@ -329,7 +339,14 @@ impl ShellToolGroup {
         let mut progress = progress.map(ProgressPump::start);
         // Queue admission remains cancellable; holding the permit through final progress drain keeps
         // all per-execution resources inside the global concurrency budget.
-        let _permit = tokio::select! {permit=concurrency().clone().acquire_owned()=>permit.map_err(|_|"Shell concurrency gate is unavailable".to_owned())?,()=cancellation.cancelled()=>return Ok(None)};
+        let _permit = if self.process_gate {
+            tokio::select! {
+                permit = concurrency().clone().acquire_owned() => Some(permit.map_err(|_| "Shell concurrency gate is unavailable".to_owned())?),
+                () = cancellation.cancelled() => return Ok(None),
+            }
+        } else {
+            None
+        };
         let started = Instant::now();
         let mut command = platform_command(launcher, &command_text, &self.environment);
         command
@@ -1595,5 +1612,60 @@ mod tests {
         assert!(run_direct(&group, &command, 20).await.timed_out);
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert!(!sentinel.exists());
+    }
+
+    /// Each command reports on a FIFO, then holds until the test creates the release marker, so
+    /// all of them must be running at once before any can finish.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_admission_runs_past_the_process_gate() {
+        const COMMANDS: usize = SHELL_CONCURRENCY + 1;
+        const COMMAND_TIMEOUT_MS: u64 = 30_000;
+        const ALL_STARTED_WITHIN: Duration = Duration::from_secs(20);
+        let root = tempfile::tempdir().unwrap();
+        let started = root.path().join("started.fifo");
+        let release = root.path().join("release");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&started)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
+            .await
+            .unwrap()
+            .with_host_admission();
+        let command = format!(
+            "echo x > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done",
+            started.display(),
+            release.display()
+        );
+        let runs: Vec<_> = (0..COMMANDS)
+            .map(|_| {
+                let group = group.clone();
+                let command = command.clone();
+                tokio::spawn(async move { run_direct(&group, &command, COMMAND_TIMEOUT_MS).await })
+            })
+            .collect();
+        let mut reader = tokio::task::spawn_blocking(move || {
+            let mut reported = 0;
+            while reported < COMMANDS {
+                reported += std::fs::read_to_string(&started).unwrap().lines().count();
+            }
+        });
+        let all_started = tokio::time::timeout(ALL_STARTED_WITHIN, &mut reader).await;
+        std::fs::write(&release, "").unwrap();
+        let all_started = match all_started {
+            Ok(joined) => joined.map(|()| true),
+            Err(_) => reader.await.map(|()| false),
+        };
+        assert!(
+            all_started.unwrap(),
+            "every command starts before any is released"
+        );
+        for run in runs {
+            assert_eq!(run.await.unwrap().exit_code, Some(0));
+        }
     }
 }

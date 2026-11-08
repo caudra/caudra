@@ -73,6 +73,7 @@ pub mod session;
 pub mod session_fork;
 pub mod shell_environment;
 pub mod shell_eta;
+mod shell_slots;
 pub mod skill_pack;
 mod stored_session;
 #[cfg(any(test, feature = "test-support"))]
