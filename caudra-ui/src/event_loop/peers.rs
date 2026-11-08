@@ -515,8 +515,13 @@ impl SessionRuntime {
         }));
     }
 
+    /// Whether a restore holds the session's workspace, run by the tab or by its runtime.
+    pub(super) fn restoring(&self) -> bool {
+        !self.restore_transitions.is_empty() || self.runtime_restore.strong_count() > 0
+    }
+
     fn peer_blocked(&self) -> bool {
-        peer_blocked(&self.app) || !self.restore_transitions.is_empty()
+        peer_blocked(&self.app) || self.restoring()
     }
 
     /// Tells the session's runtime what only the tab knows of whether its peer may take
@@ -697,10 +702,7 @@ impl EventLoop<'_> {
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
             || !self.sandbox_workflows.is_empty()
-            || self
-                .sessions
-                .iter()
-                .any(|runtime| !runtime.restore_transitions.is_empty());
+            || self.sessions.iter().any(SessionRuntime::restoring);
         let paused = self.peer_runs_paused();
         let mut dirty = Dirty::NO;
         for runtime in &mut self.sessions {
@@ -716,10 +718,7 @@ impl EventLoop<'_> {
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
             || !self.sandbox_workflows.is_empty()
-            || self
-                .sessions
-                .iter()
-                .any(|runtime| !runtime.restore_transitions.is_empty())
+            || self.sessions.iter().any(SessionRuntime::restoring)
             || crate::sandbox::transfer::active()
     }
 

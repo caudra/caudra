@@ -16,7 +16,7 @@ use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ mod control;
 mod fork_tab;
 mod linked;
 mod peers;
+mod restore_hold;
 mod root_mcp;
 mod worktree_removal;
 
@@ -33,6 +34,7 @@ use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMI
 use fork_tab::ForkLaunch;
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
+use restore_hold::{RestoreHoldRequest, RestoreHolds, TabRestoreGuard};
 use root_mcp::{RootMcp, RootMcps};
 use worktree_removal::{
     LocalRemoval, Progress as RemovalProgress, REMOVAL_UNDER_WAY, refuse_open_elsewhere, works_in,
@@ -720,6 +722,8 @@ struct SessionRuntime {
     last_tasks: Vec<(Arc<str>, TaskStatus)>,
     notifications: RunNotificationState,
     restore_transitions: Vec<SessionTransition>,
+    /// Alive while a restore the session's runtime runs holds its workspace's tabs.
+    runtime_restore: Weak<()>,
     /// The save that lets go of [`Self::restore_transitions`] once it is stored.
     restore_saving: Option<SaveAcknowledgment>,
     /// The last selection handed over for adoption, so one that fails to
@@ -1544,6 +1548,7 @@ struct SpawnCtx {
     /// Who writes the sessions this context's tabs open: the tab, until RT5-10 makes the
     /// session's runtime the writer and deletes this along with [`Duty::Client`].
     persistence: Duty,
+    restore_holds: RestoreHolds,
 }
 
 impl SpawnCtx {
@@ -1732,6 +1737,10 @@ impl SpawnCtx {
                 persistence: self.persistence,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
+                restore_guard: Some(Arc::new(TabRestoreGuard {
+                    session: app.state.session.id,
+                    requests: self.restore_holds.requests.clone(),
+                })),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
                 ..TabRuntime::default()
@@ -2078,6 +2087,7 @@ impl SpawnCtx {
             last_tasks: Vec::new(),
             notifications: RunNotificationState::default(),
             restore_transitions: Vec::new(),
+            runtime_restore: Weak::new(),
             restore_saving: None,
             requested_adoption: None,
             vacating: None,
@@ -2425,6 +2435,7 @@ enum Wake {
     Caveats(AutopilotCaveats),
     Config(ConfigChange),
     Release(ReleaseRequest),
+    RestoreHold(RestoreHoldRequest),
 }
 
 /// What an engagement of session `id` runs without, as its autopilot events.
@@ -2785,6 +2796,7 @@ impl<'t> EventLoop<'t> {
             local_documents,
             releases: Releases::default(),
             persistence: Duty::Client,
+            restore_holds: RestoreHolds::default(),
         };
 
         let provider_ms = lap();
@@ -3181,6 +3193,9 @@ impl<'t> EventLoop<'t> {
             });
         }
         sel = sel.recv(&self.caveat_rx, |res| res.ok().map(Wake::Caveats));
+        sel = sel.recv(&self.ctx.restore_holds.received, |res| {
+            res.ok().map(Wake::RestoreHold)
+        });
         if !holding {
             sel = sel.recv(self.config_reload.changes(), |res| {
                 res.ok().map(Wake::Config)
@@ -3270,6 +3285,10 @@ impl<'t> EventLoop<'t> {
             }
             Wake::Config(change) => self.apply_config_change(change),
             Wake::Release(request) => self.hear_release(request),
+            Wake::RestoreHold(RestoreHoldRequest::Hold { session, reply }) => {
+                let _ = reply.send(self.hold_for_runtime_restore(session));
+            }
+            Wake::RestoreHold(RestoreHoldRequest::Released) => {}
         }
         Ok(())
     }
@@ -6934,6 +6953,7 @@ mod tests {
             local_documents: None,
             releases: Releases::default(),
             persistence: Duty::Client,
+            restore_holds: RestoreHolds::default(),
         }
     }
 

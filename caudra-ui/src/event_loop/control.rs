@@ -13,10 +13,12 @@ use caudra_agent::session::control::{
     WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
+use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::transition::Swap;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::normalize_title;
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
@@ -30,6 +32,7 @@ use crate::app::step::{Finish, Landed, Restore, Restoring, Step};
 use crate::app::{App, Msg};
 use crate::components::{Action, LoadedSession, Status};
 
+use super::restore_hold::RuntimeRestoreHold;
 use super::{
     EventLoop, SessionRuntime, SessionTransition, SpawnCtx, canonical_cwd, cwd_change_blocker,
     matching_remote_workspace_quiescent, matching_workspace_quiescent, prepend_preamble,
@@ -151,6 +154,37 @@ impl SessionControls<'_> {
                 self.drain_pending(sibling)?;
             }
         }
+        self.sessions[index].restore_transitions = self.hold_workspace(index)?;
+        self.reinstall_peers();
+        Ok(())
+    }
+
+    /// Holds the tabs sharing session `index`'s workspace still for a restore its runtime
+    /// runs, as a restore the tab runs holds them, until the runtime lets go of the hold.
+    /// `None` while one of them works.
+    fn hold_for_runtime_restore(&mut self, session: CaudraId) -> Option<SiblingHold> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|runtime| runtime.id() == session)?;
+        let transitions = self.hold_workspace(index).ok()?;
+        let (hold, holding) =
+            RuntimeRestoreHold::new(transitions, self.ctx.restore_holds.requests.clone());
+        self.sessions[index].runtime_restore = holding;
+        self.reinstall_peers();
+        Some(Box::new(hold))
+    }
+
+    fn reinstall_peers(&mut self) {
+        for runtime in self.sessions.iter_mut() {
+            runtime.close_peer();
+            runtime.install_peer();
+        }
+    }
+
+    /// Reserves every tab sharing session `index`'s workspace, refused as busy while one of
+    /// them is not quiet.
+    fn hold_workspace(&self, index: usize) -> Result<Vec<SessionTransition>, ControlError> {
         let target = &self.sessions[index].app.state.session;
         for (sibling, runtime) in self.sessions.iter().enumerate() {
             let session = &runtime.app.state.session;
@@ -191,12 +225,7 @@ impl SessionControls<'_> {
                 })?);
             }
         }
-        self.sessions[index].restore_transitions = transitions;
-        for runtime in self.sessions.iter_mut() {
-            runtime.close_peer();
-            runtime.install_peer();
-        }
-        Ok(())
+        Ok(transitions)
     }
 }
 
@@ -206,6 +235,11 @@ impl EventLoop<'_> {
             sessions: &mut self.sessions,
             ctx: &self.ctx,
         }
+    }
+
+    /// See [`SessionControls::hold_for_runtime_restore`].
+    pub(super) fn hold_for_runtime_restore(&mut self, session: CaudraId) -> Option<SiblingHold> {
+        self.controls().hold_for_runtime_restore(session)
     }
 
     /// Starts the move of session `index` to another remote directory once the requests
@@ -1423,6 +1457,7 @@ mod tests {
     use crate::event_loop::config_reload::tests::tab_roots_only;
     #[cfg(unix)]
     use crate::event_loop::peers::RELEASE_TRANSITION;
+    use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
         idle_runtime_saved_by, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
@@ -2357,6 +2392,59 @@ mod tests {
         assert!(sessions[0].app.state.session.meta.pending_revert.is_none());
         assert!(sessions[0].restore_transitions.is_empty());
         assert_eq!(sessions[0].app.run_id, before);
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    const RUNTIME_RESTORE_BESIDE_WORK: &str =
+        "a restore a tab's runtime runs beside a working tab of its workspace is refused";
+    const RUNTIME_RESTORE_UNHELD: &str =
+        "a restore a tab's runtime runs holds its workspace's tabs until the runtime lets go";
+
+    #[test]
+    fn a_runtime_restore_beside_a_working_tab_is_refused() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let mut sessions = vec![runtime, idle_runtime_with_context().0];
+        sessions[1].app.status = Status::Streaming;
+        let restoring = sessions[0].id();
+        let mut controls = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        };
+
+        let held = controls.hold_for_runtime_restore(restoring).is_some();
+
+        assert!(!held, "{RUNTIME_RESTORE_BESIDE_WORK}");
+        assert!(!sessions[0].restoring(), "{RUNTIME_RESTORE_BESIDE_WORK}");
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    #[test]
+    fn a_runtime_restore_holds_its_workspace_tabs_until_it_lets_go() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let mut sessions = vec![runtime, idle_runtime_with_context().0];
+        let restoring = sessions[0].id();
+        let mut controls = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        };
+
+        let hold = controls
+            .hold_for_runtime_restore(restoring)
+            .expect(RUNTIME_RESTORE_UNHELD);
+        let held = sessions[0].restoring();
+        drop(hold);
+        let released = matches!(
+            ctx.restore_holds.received.try_recv(),
+            Ok(RestoreHoldRequest::Released)
+        );
+
+        assert!(held, "{RUNTIME_RESTORE_UNHELD}");
+        assert!(!sessions[0].restoring(), "{RUNTIME_RESTORE_UNHELD}");
+        assert!(released, "{RUNTIME_RESTORE_UNHELD}");
         for runtime in sessions {
             runtime.handles.cancel();
         }
