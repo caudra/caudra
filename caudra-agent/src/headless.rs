@@ -332,6 +332,10 @@ struct SessionStore {
     /// What a controller last asked every save to keep; `None` leaves the stored draft and
     /// unsent work as they are.
     client: Option<ClientState>,
+    /// The model and reasoning a client that holds the model slot last committed, which every
+    /// save keeps whether or not a run took them; empty leaves what the runs stored. The
+    /// session's handle sets it as each commit arrives, so saves keep the picks' order.
+    selection: Arc<ArcSwapOption<SessionModel>>,
     /// What the runtime serving the session holds live, which every save keeps; `None` leaves
     /// the stored permission mode, modes and peer controls as they are.
     live: Option<LiveMeta>,
@@ -526,6 +530,7 @@ impl SessionStore {
             autopilot: None,
             queue: None,
             client: None,
+            selection: Arc::default(),
             live: None,
             persistence,
         }
@@ -570,6 +575,16 @@ impl SessionStore {
         }
         if let Some(client) = &self.client {
             client.apply(meta);
+        }
+        if let Some(SessionModel {
+            model,
+            thinking,
+            fast,
+        }) = self.selection.load_full().as_deref()
+        {
+            self.session.set_model(model.spec());
+            self.session.meta.thinking = Some(thinking.clone().into());
+            self.session.meta.fast = *fast;
         }
         let database = self.database()?;
         database
@@ -2655,6 +2670,8 @@ pub struct InteractiveHandle {
     store: Weak<Mutex<Option<SessionStore>>>,
     /// The writer the session's record queues to; see [`Self::written`].
     writer: Weak<SessionWriter>,
+    /// The pick every save of the session's record keeps; see [`SessionStore::selection`].
+    selection: Arc<ArcSwapOption<SessionModel>>,
     /// Who writes the session's record; see [`TabRuntime::persistence`].
     persistence: Duty,
     /// See [`TabRuntime::run_gate`].
@@ -4654,8 +4671,14 @@ impl InteractiveHandle {
                 reply.send(Ok(()));
             }
             SessionCommand::CommitSelection { selection, reply } => {
-                self.commit_selection(*selection);
-                reply.send(Ok(()));
+                self.commit_selection((*selection).clone());
+                if self.persistence == Duty::Runtime && self.store.strong_count() > 0 {
+                    self.selection.store(Some(Arc::new(*selection)));
+                    let saved = self.save_with(|_| {});
+                    smol::spawn(async move { reply.send(saved.await) }).detach();
+                } else {
+                    reply.send(Ok(()));
+                }
             }
             SessionCommand::RunLearner { reply } => {
                 reply.send(Ok(self
@@ -5154,6 +5177,7 @@ impl InteractiveHandle {
             autopilot_check: None,
             store: Weak::new(),
             writer: Weak::new(),
+            selection: Arc::default(),
             persistence: Duty::default(),
             run_gate: None,
             restore_guard: None,
@@ -5698,11 +5722,13 @@ impl InteractiveHandle {
         let store = self.store.clone();
         async move {
             let store = store.upgrade().ok_or(ControlError::Closed)?;
-            let mut store = store.lock().await;
-            let store = store.as_mut().ok_or(ControlError::Closed)?;
-            change(store);
-            store
-                .barrier()
+            let barrier = {
+                let mut store = store.lock().await;
+                let store = store.as_mut().ok_or(ControlError::Closed)?;
+                change(store);
+                store.barrier()
+            };
+            barrier
                 .acked()
                 .await
                 .map_err(|error| ControlError::Failed(format!("{PERSIST_FAILED}: {error}")))
@@ -7145,6 +7171,7 @@ async fn spawn_prepared_session(
     };
     let store_cwd = store.session.cwd.clone();
     let host_writer = Arc::downgrade(&store.writer);
+    let host_selection = Arc::clone(&store.selection);
     let host_persistence = params.tab.persistence;
     let host_run_gate = params.tab.run_gate.clone();
     let host_submission_refusal = params.tab.submission_refusal.clone();
@@ -9625,6 +9652,7 @@ async fn spawn_prepared_session(
         autopilot_check,
         store: host_store,
         writer: host_writer,
+        selection: host_selection,
         persistence: host_persistence,
         run_gate: host_run_gate,
         restore_guard: params.tab.restore_guard.clone(),
@@ -22523,6 +22551,208 @@ return { report: first.output };
 
             assert!(answered.is_ok(), "{SAVED_AS_SET}: {answered:?}");
             assert_eq!(stored, saved, "{SAVED_AS_SET}");
+        });
+    }
+
+    const PICKED_MODEL_SPEC: &str = "anthropic/claude-picked";
+    const LATER_PICKED_MODEL_SPEC: &str = "anthropic/claude-picked-later";
+    const PICK_NOT_STORED: &str =
+        "a tab's model and reasoning pick is stored by the runtime writing it, run or not";
+    const SAVED_GOAL_LIMIT: u32 = 7;
+    const SAVE_ASKED_NO_PASS: &str = "the save never asked the writer for a pass";
+    const SAVE_HELD_RECORD: &str = "a save must not hold the record while it waits on the writer";
+    const PICK_ORDER_LOST: &str =
+        "a save after two picks are committed keeps the later one, whatever saves first";
+
+    fn picked_selection(spec: &str) -> SessionModel {
+        SessionModel {
+            model: Model::from_spec(spec).unwrap(),
+            thinking: ThinkingConfig::Adaptive,
+            fast: true,
+        }
+    }
+
+    async fn commit_pick(handle: &InteractiveHandle) -> Result<(), ControlError> {
+        command(handle, |reply| SessionCommand::CommitSelection {
+            selection: Box::new(picked_selection(PICKED_MODEL_SPEC)),
+            reply,
+        })
+        .await
+    }
+
+    /// Commits the pick of `spec` without waiting for its answer.
+    fn send_pick(
+        handle: &InteractiveHandle,
+        spec: &str,
+    ) -> flume::Receiver<Result<(), ControlError>> {
+        let (reply, answer) = ControlReply::channel();
+        let control: &dyn SessionControl = handle;
+        control
+            .request(
+                SessionCommand::CommitSelection {
+                    selection: Box::new(picked_selection(spec)),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        answer
+    }
+
+    /// The model, thinking and speed a session reopens on, as stored.
+    fn stored_selection(
+        session: &WorkflowSession,
+    ) -> Option<(String, Option<StoredThinking>, bool)> {
+        StoredSession::load(session_id(), &session.state_dir)
+            .ok()
+            .map(|stored| (stored.model, stored.meta.thinking, stored.meta.fast))
+    }
+
+    /// A tab commits its pick as it lands, so a session its runtime writes reopens on a pick
+    /// no run took, and one its client writes is left to the client.
+    #[test_case(Duty::Runtime, true ; "by_its_runtime")]
+    #[test_case(Duty::Client, false ; "by_its_client")]
+    fn a_pick_no_run_took_is_stored_as_it_is_committed(persistence: Duty, stored: bool) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                persistence,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let before = stored_selection(&session);
+
+            let answered = commit_pick(&handle).await;
+            let after = stored_selection(&session);
+            shutdown_interactive(handle).await;
+
+            assert!(answered.is_ok(), "{PICK_NOT_STORED}: {answered:?}");
+            let picked = Some((
+                PICKED_MODEL_SPEC.to_owned(),
+                Some(ThinkingConfig::Adaptive.into()),
+                true,
+            ));
+            assert_eq!(
+                after,
+                if stored { picked } else { before },
+                "{PICK_NOT_STORED}"
+            );
+        });
+    }
+
+    /// Each pick saves on its own, so two quick picks may save in either order. A save that
+    /// takes the record after both are committed, before either saved, keeps the later pick,
+    /// and so does the record once both are answered.
+    #[test]
+    fn picks_reach_the_record_in_the_order_they_are_committed() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let handle = session.spawn(false).await;
+            let store = handle.store.upgrade().unwrap();
+            let mut held = store.lock().await;
+
+            let first = send_pick(&handle, PICKED_MODEL_SPEC);
+            let last = send_pick(&handle, LATER_PICKED_MODEL_SPEC);
+            let saved_between = held.as_mut().unwrap().barrier().acked().await;
+            let between = stored_selection(&session).map(|(model, ..)| model);
+            drop(held);
+            drop(store);
+            let answers = (
+                first.recv_async().await.unwrap(),
+                last.recv_async().await.unwrap(),
+            );
+            let after = stored_selection(&session).map(|(model, ..)| model);
+            shutdown_interactive(handle).await;
+
+            assert!(saved_between.is_ok(), "{saved_between:?}");
+            assert!(answers.0.is_ok() && answers.1.is_ok(), "{answers:?}");
+            assert_eq!(
+                between.as_deref(),
+                Some(LATER_PICKED_MODEL_SPEC),
+                "{PICK_ORDER_LOST}"
+            );
+            assert_eq!(
+                after.as_deref(),
+                Some(LATER_PICKED_MODEL_SPEC),
+                "{PICK_ORDER_LOST}"
+            );
+        });
+    }
+
+    /// A run stores the model it ran on as it ends, which must not undo a pick the tab
+    /// committed while it ran.
+    #[test]
+    fn a_run_ending_keeps_the_pick_committed_while_it_ran() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+
+            let answered = commit_pick(&handle).await;
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let saved = handle.save_client_state(ClientState::default()).await;
+            let after = stored_selection(&session);
+            shutdown_interactive(handle).await;
+
+            assert!(answered.is_ok(), "{PICK_NOT_STORED}: {answered:?}");
+            assert!(saved.is_ok(), "{saved:?}");
+            assert_eq!(
+                after.map(|(model, ..)| model).as_deref(),
+                Some(PICKED_MODEL_SPEC),
+                "{PICK_NOT_STORED}"
+            );
+        });
+    }
+
+    fn pick_save(reply: ControlReply<()>) -> SessionCommand {
+        SessionCommand::CommitSelection {
+            selection: Box::new(picked_selection(PICKED_MODEL_SPEC)),
+            reply,
+        }
+    }
+
+    fn client_state_save(reply: ControlReply<()>) -> SessionCommand {
+        SessionCommand::SaveClientState {
+            state: Box::default(),
+            reply,
+        }
+    }
+
+    fn goal_limit_save(reply: ControlReply<()>) -> SessionCommand {
+        SessionCommand::Goal(GoalRequest::SetContinuationLimit {
+            limit: SAVED_GOAL_LIMIT,
+            reply,
+        })
+    }
+
+    /// A save answered once stored lets go of the record before it waits on the writer, so
+    /// the session's events, which take the record on their way to its clients, keep flowing
+    /// while the writer stalls.
+    #[test_case(pick_save ; "a_pick")]
+    #[test_case(client_state_save ; "client_state")]
+    #[test_case(goal_limit_save ; "a_goal_limit")]
+    fn a_save_never_holds_the_record_while_the_writer_stalls(
+        save: fn(ControlReply<()>) -> SessionCommand,
+    ) {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let handle = session.spawn(false).await;
+            let paused = handle.writer.upgrade().unwrap().pause();
+            let (reply, saving) = ControlReply::channel();
+            handle.request(save(reply).into()).unwrap();
+
+            within(SAVE_ASKED_NO_PASS, paused.passes().recv_async())
+                .await
+                .unwrap();
+            drop(within(SAVE_HELD_RECORD, handle.store.upgrade().unwrap().lock()).await);
+            drop(paused);
+            let saved = within(NO_CONTROL_REPLY, saving.recv_async()).await.unwrap();
+            shutdown_interactive(handle).await;
+
+            assert!(saved.is_ok(), "{SAVE_HELD_RECORD}: {saved:?}");
         });
     }
 

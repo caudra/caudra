@@ -1563,6 +1563,8 @@ mod tests {
     const TAB_SAVED_AT_EXIT: &str =
         "a tab exiting for a relocation saved a session its runtime writes itself";
     const CD_NOT_STORED: &str = "a session a local cd moved must be stored where it moved";
+    const PICK_NOT_STORED: &str =
+        "a session must reopen on the model and reasoning its tab picked, run or not";
     const DRAFT_NOT_STORED: &str =
         "the save a workspace change waits on must store the tab's draft";
     const TAB_SAVED_ITSELF: &str =
@@ -3192,6 +3194,44 @@ mod tests {
             "{CD_NOT_STORED}"
         );
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// The runtime writing the session stores a pick as the tab commits it, so the session
+    /// reopens on the model, thinking and speed the tab picked though no run took them.
+    #[test]
+    fn a_runtime_tab_reopens_on_a_pick_no_run_took() {
+        let (mut runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let id = runtime.id();
+        let storage = ctx.storage.clone();
+        runtime
+            .change_model_with(REASONING_MODEL, App::select_model, &ctx)
+            .unwrap();
+        runtime.app.set_thinking(SELECTED_THINKING).unwrap();
+        runtime.app.set_fast(true).unwrap();
+        runtime.commit_selection();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let exited = event_loop.shutdown(PaneState::Idle);
+        let stored = crate::load_app_session(id, &storage).unwrap();
+
+        assert!(exited.is_ok(), "{:?}", exited.err());
+        assert_eq!(
+            (
+                stored.model.as_str(),
+                stored.meta.thinking,
+                stored.meta.fast
+            ),
+            (
+                REASONING_MODEL,
+                Some(StoredThinking::Effort {
+                    level: SELECTED_THINKING.into()
+                }),
+                true
+            ),
+            "{PICK_NOT_STORED}"
+        );
     }
 
     #[test]
