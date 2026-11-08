@@ -221,6 +221,7 @@ jobs:
           tool: cargo-machete,cargo-hakari
       - run: cargo machete
       - run: make hakari
+      - run: make features-lint
 
   workcell-native:
     name: Workcell native features

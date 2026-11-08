@@ -17,7 +17,7 @@ export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-.PHONY: help hooks js-guest incremental-sweep install install-fast build check run test test-all test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest incremental-sweep install install-fast build check run test test-all test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -41,6 +41,7 @@ help:
 		'  make distribution-tests  Test build and distribution helpers' \
 		'  make formats-lint   Check every versioned const is listed in scripts/persisted-formats.toml' \
 		'  make formats-check  Check a patch keeps the persisted formats of its vX.Y.0' \
+		'  make features-lint  Check no dev-dependency turns on features of a workspace crate' \
 		'  make gen-docs       Regenerate canonical documentation' \
 		'  make gen-docs-check Check generated documentation' \
 		'  make sync-pstack    Refresh the bundled pstack (ARGS="--source <cursor/plugins checkout>")' \
@@ -132,6 +133,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-install.py
 	$(PYTHON) scripts/test-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
+	$(PYTHON) scripts/test-feature-parity.py
 	$(PYTHON) scripts/test-web-ui-stamp.py
 	$(PYTHON) scripts/test-githooks.py
 
@@ -140,6 +142,9 @@ formats-lint:
 
 formats-check:
 	$(PYTHON) scripts/persisted-formats.py check
+
+features-lint:
+	$(PYTHON) scripts/feature-parity.py
 
 gen-docs: js-guest incremental-sweep
 	$(CARGO) run -p caudra-docgen
@@ -188,4 +193,4 @@ web-dev:
 web-e2e:
 	cd $(WEB_DIR) && $(BUN) run build && $(BUN) e2e/run.ts
 
-ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari
+ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint

@@ -391,6 +391,13 @@ class MakeTests(unittest.TestCase):
         self.assertEqual(cargo["kind"], "cargo")
         self.assertEqual(cargo["args"], ["machete"])
 
+    def test_features_lint_runs_the_parity_check_without_the_guest(self):
+        result = self.run_make("features-lint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [script] = self.records()
+        self.assertEqual(script["kind"], "python")
+        self.assertEqual(script["args"], ["scripts/feature-parity.py"])
+
     def cache_environments(self, *arguments: str):
         result = self.run_make(*arguments)
         self.assertEqual(result.returncode, 0, result.stderr)
