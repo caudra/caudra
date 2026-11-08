@@ -12,6 +12,7 @@
 
 use std::time::{Duration, Instant};
 
+use caudra_config::user_agent;
 use caudra_storage::StateDir;
 use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use isahc::Request;
@@ -28,7 +29,7 @@ use crate::model::ModelPurpose;
 use crate::providers::oauth::{AccountStore, RefreshReason};
 use crate::providers::openai::auth::{PROVIDER, build_coding_plan_resolved, refresh_tokens};
 use crate::providers::{
-    SseErrorDetail, SseErrorPayload, Timeouts, http_client, next_sse_line, proxy_route, user_agent,
+    SseErrorDetail, SseErrorPayload, Timeouts, http_client, next_sse_line, proxy_route,
 };
 use crate::types::ImageSource;
 
