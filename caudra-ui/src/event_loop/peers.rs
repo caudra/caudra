@@ -2422,8 +2422,7 @@ mod tests {
         use test_case::test_case;
 
         use super::super::super::tests::{
-            idle_runtime, idle_runtime_with_context, idle_runtime_written,
-            open_a_permission_prompt, start_a_run,
+            idle_runtime, idle_runtime_with_context, open_a_permission_prompt, start_a_run,
         };
         use super::super::super::{SessionRuntime, SpawnCtx};
         use super::super::{
@@ -2667,7 +2666,7 @@ mod tests {
 
         #[test]
         fn a_session_let_go_is_stored_with_its_last_change() {
-            let (mut runtime, _ctx) = idle_runtime_written();
+            let (mut runtime, _ctx) = idle_runtime_with_context();
             let storage = runtime.app.storage.clone();
             runtime.app.input_box.set_input(SAID.into());
             let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
@@ -3637,14 +3636,13 @@ mod tests {
         use std::path::PathBuf;
         use std::time::{Duration, Instant, SystemTime};
 
-        use caudra_agent::headless::Duty;
         use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
         use caudra_agent::session::control::{ControlReply, Leave};
         use caudra_agent::worktree::CLOSING_WITHIN;
         use caudra_storage::sessions::SessionError;
         use test_case::test_case;
 
-        use super::super::super::tests::idle_runtime_saved_by;
+        use super::super::super::tests::idle_runtime_with_context;
         use super::super::super::{SessionRuntime, SpawnCtx};
         use super::super::{Release, ReleaseProgress, Stage};
         use crate::load_app_session;
@@ -3693,17 +3691,13 @@ mod tests {
             saved.recv_timeout(WAIT).expect(NOT_ANSWERED)
         }
 
-        #[test_case(released, Duty::Client; "release_client_writes")]
-        #[test_case(released, Duty::Runtime; "release_runtime_writes")]
-        #[test_case(vacated, Duty::Client; "vacate_client_writes")]
-        #[test_case(vacated, Duty::Runtime; "vacate_runtime_writes")]
-        #[test_case(moved_out, Duty::Client; "move_out_client_writes")]
-        #[test_case(moved_out, Duty::Runtime; "move_out_runtime_writes")]
+        #[test_case(released; "release_runtime_writes")]
+        #[test_case(vacated; "vacate_runtime_writes")]
+        #[test_case(moved_out; "move_out_runtime_writes")]
         fn a_tab_saves_through_whoever_writes_its_session(
             save: fn(&mut SessionRuntime, &SpawnCtx) -> Stored,
-            persistence: Duty,
         ) {
-            let (mut runtime, ctx) = idle_runtime_saved_by(persistence);
+            let (mut runtime, ctx) = idle_runtime_with_context();
             runtime.app.input_box.set_input(DRAFT.into());
 
             let stored = save(&mut runtime, &ctx);

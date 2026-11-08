@@ -887,9 +887,8 @@ pub struct App {
     /// The writer this tab shares with every session in its state directory. It writes no
     /// record or ledger row of this tab's session: those go through [`Self::record_writer`].
     storage_writer: Arc<SessionWriter>,
-    /// What the tab stores its own record and ledgers through, `None` once the session's
-    /// runtime writes them, so the tab has no way to write over the runtime.
-    /// RT5-10 deletes this along with [`Duty::Client`](caudra_agent::headless::Duty::Client).
+    /// What the app stores its own record and ledgers through, `None` once a session's
+    /// runtime writes them, as every tab's does, so the tab has no way to write over it.
     pub(crate) record_writer: Option<Arc<SessionWriter>>,
     last_sent: Option<Sent>,
     /// Where the composer's state goes besides the record this app writes, while the session's

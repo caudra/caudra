@@ -352,9 +352,13 @@ impl App {
     }
 
     pub(super) fn checkpoint_with(&mut self, soft_delay: Duration) {
-        if !self.update_record() {
-            return;
+        if self.update_record() {
+            self.store_record(soft_delay);
         }
+    }
+
+    /// Hands the record, and the client state kept with it, to whoever writes it.
+    fn store_record(&mut self, soft_delay: Duration) {
         self.send_record(soft_delay);
         self.offer_client_state(soft_delay);
     }
@@ -2352,21 +2356,33 @@ impl App {
         Ok(self.install_local_history())
     }
 
+    /// Leaves the session for another. One with nothing in it is deleted, and its runtime is
+    /// handed no client state first: that save could land after the delete and write the row
+    /// back, failing the delete.
     fn retire_current_session(&mut self) -> Result<(), caudra_storage::sessions::SessionError> {
-        self.close_current_session();
-        match (self.has_content(), &self.record_writer) {
-            (true, None) => Ok(()),
-            (true, Some(writer)) => writer.save_sync(Arc::clone(&self.state.session)),
-            (false, _) => self.storage_writer.delete_sync(self.state.session.id),
+        self.leave_current_session();
+        let current = self.update_record();
+        if !self.has_content() {
+            return self.storage_writer.delete_sync(self.state.session.id);
         }
+        if current {
+            self.store_record(Duration::ZERO);
+        }
+        self.record_writer.as_ref().map_or(Ok(()), |writer| {
+            writer.save_sync(Arc::clone(&self.state.session))
+        })
     }
 
     fn close_current_session(&mut self) {
+        self.leave_current_session();
+        self.checkpoint_now();
+    }
+
+    fn leave_current_session(&mut self) {
         self.release_revert_confirmation();
         self.close_extract();
         self.discard_btw_threads();
         self.flush_goal_log();
-        self.checkpoint_now();
     }
 
     #[cfg(test)]

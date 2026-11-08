@@ -14,7 +14,7 @@ use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::headless::{
-    ClientImplement, Duty, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
+    ClientImplement, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
 };
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::{ReconcileReport, RestoreReport};
@@ -100,10 +100,8 @@ pub(crate) struct AgentHandles {
     pub(crate) agent_rx: NativeSubscription,
     /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
     /// from the session. Off for every tab until a tab replays more than one run from its
-    /// session, and a tab whose client writes the session keeps every event.
+    /// session.
     cut_at_ceiling: bool,
-    /// Whether the session's runtime writes the session, so the tab keeps no record writer.
-    runtime_records_events: bool,
     pub(crate) agent_tx: EnvelopeSender,
     pub(crate) events: SessionEvents,
     pub(crate) answers: Arc<AnswerBroker>,
@@ -239,7 +237,6 @@ impl AgentHandles {
             Arc::new(move || current.lock().ok()?.as_ref()?())
         });
         let cut_at_ceiling = false;
-        let runtime_records_events = tab.runtime.persistence == Duty::Runtime;
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
         let (reports, restore_reports) = flume::unbounded();
@@ -291,7 +288,6 @@ impl AgentHandles {
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
             cut_at_ceiling,
-            runtime_records_events,
             events,
             answers,
             history: Arc::clone(&shares.history),
@@ -583,9 +579,7 @@ impl AgentHandles {
         app.agent_first_run_id = app.run_id;
         app.forget_merged_history();
         app.btw_prompt = Some(Arc::clone(&self.btw_prompt));
-        if self.runtime_records_events {
-            app.record_writer = None;
-        }
+        app.record_writer = None;
         app.client_state_sink = self.client_state_runtime().map(ClientStateSink::new);
         app.subagent_history = Some(self.shares.subagent_history.clone());
         app.learner = Some(Arc::clone(&self.shares.learner));
@@ -1303,13 +1297,11 @@ mod tests {
 
     /// Once a Clear-and-Implement hands the plan to another session, the tab's next prompt
     /// names none, and its run must not take the one an earlier run worked in.
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn a_plan_the_tab_handed_off_stays_out_of_its_next_run(persistence: Duty) {
+    #[test]
+    fn a_plan_the_tab_handed_off_stays_out_of_its_next_run() {
         crate::components::register_native_tools();
         let (requests, received) = flume::unbounded();
-        let (app, mut tab) = tab_on(Arc::new(PrefixRecorder(requests)));
-        tab.persistence = persistence;
+        let (app, tab) = tab_on(Arc::new(PrefixRecorder(requests)));
         let handles = open_elsewhere(&tab, &app, &[]);
         let plan = PathBuf::from(&app.state.session.cwd).join(PLAN_PATH);
         let mut runs = FIRST_RUN;
@@ -1888,13 +1880,11 @@ mod tests {
         handles.close();
     }
 
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn agent_task_holds_the_session_lease_until_termination(persistence: Duty) {
+    #[test]
+    fn agent_task_holds_the_session_lease_until_termination() {
         let temp = tempfile::TempDir::new().unwrap();
         let state_dir = caudra_storage::StateDir::from_path(temp.path().to_path_buf());
-        let (_tab, mut handles, id, lease) =
-            leased_session_with(&state_dir, |tab| tab.persistence = persistence);
+        let (_tab, mut handles, id, lease) = leased_session(&state_dir);
         drop(lease);
 
         assert!(matches!(
@@ -1937,18 +1927,8 @@ mod tests {
 
     /// A tab over `state_dir`, a session it opened there, and the test's share of its lease.
     fn leased_session(state_dir: &StateDir) -> (Tab, AgentHandles, CaudraId, Arc<SessionLease>) {
-        leased_session_with(state_dir, |_| {})
-    }
-
-    /// [`leased_session`] on a tab `tab` sets up.
-    fn leased_session_with(
-        state_dir: &StateDir,
-        tab: impl FnOnce(&mut Tab),
-    ) -> (Tab, AgentHandles, CaudraId, Arc<SessionLease>) {
         let app = test_app();
-        let mut opening = Tab::new(state_dir, &app, Arc::new(StubProvider(None)));
-        tab(&mut opening);
-        let tab = opening;
+        let tab = Tab::new(state_dir, &app, Arc::new(StubProvider(None)));
         let session = AppSession::new(&app.state.session.model, &app.state.session.cwd);
         let id = session.id;
         let lease = Arc::new(SessionLease::acquire(state_dir, id).unwrap());

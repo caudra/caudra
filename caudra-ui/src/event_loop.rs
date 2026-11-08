@@ -50,7 +50,7 @@ use caudra_acp::{
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::automation::catalog::Frontend;
-use caudra_agent::headless::{Duty, RemoteEnvironment, TabRuntime};
+use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionWriter};
@@ -1552,9 +1552,6 @@ struct SpawnCtx {
     remote_platform: Option<String>,
     local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
     releases: Releases,
-    /// Who writes the sessions this context's tabs open: the tab, until RT5-10 makes the
-    /// session's runtime the writer and deletes this along with [`Duty::Client`].
-    persistence: Duty,
     restore_holds: RestoreHolds,
 }
 
@@ -1719,8 +1716,7 @@ impl SpawnCtx {
     /// What the tab showing `app` asks of the session it opens on the host: the tab keeps its
     /// permissions, model, file locks, change recorder and MCP servers, still numbers the runs
     /// it prompts, and says when the runs nobody prompted may start. The session's runtime
-    /// schedules them and registers its peer.
-    /// Who saves it is the context's [`Self::persistence`].
+    /// schedules them, registers its peer and writes the session.
     fn tab_params(
         &self,
         app: &App,
@@ -1741,7 +1737,6 @@ impl SpawnCtx {
                 open_on_restore_error: true,
                 task_host: true,
                 peer_checkpoint: true,
-                persistence: self.persistence,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
                 restore_guard: Some(Arc::new(TabRestoreGuard {
@@ -1934,11 +1929,7 @@ impl SpawnCtx {
                 return Err("Remote session belongs to a different workspace cursor".into());
             }
         }
-        let bind = match self.persistence {
-            Duty::Client => SessionChanges::open,
-            Duty::Runtime => SessionChanges::attach,
-        };
-        let changes = bind(
+        let changes = SessionChanges::attach(
             &mut session,
             workspace_session.as_ref(),
             &self.change_stores,
@@ -1961,14 +1952,10 @@ impl SpawnCtx {
         // A session holding nothing has nothing to keep, so it earns its row at
         // its first run instead of at startup.
         let conversation_permissions = if restore_session {
-            let row = match self.persistence {
-                Duty::Client => GrantRow::Tab,
-                Duty::Runtime => GrantRow::Runtime,
-            };
             attach_session_permissions(
                 &self.storage,
                 &self.storage_writer,
-                row,
+                GrantRow::Runtime,
                 &mut session,
                 &permissions,
             )?
@@ -2048,13 +2035,8 @@ impl SpawnCtx {
         app.snapshots_config = self.snapshots;
         app.models_config = self.models.clone();
         app.change_stores = self.change_stores.clone();
-        let first = changes.first;
         app.changes = changes;
         app.change_recorder = change_recorder;
-        // Publishing already saved the coverage of a session worth saving.
-        if self.persistence == Duty::Client {
-            app.reconcile_loaded_session(first, false);
-        }
         app.refresh_record_index();
         app.live_sessions = Arc::clone(&self.live_sessions);
         app.update_notice = Arc::clone(&self.update_notice);
@@ -2825,7 +2807,6 @@ impl<'t> EventLoop<'t> {
             websearch,
             local_documents,
             releases: Releases::default(),
-            persistence: Duty::Runtime,
             restore_holds: RestoreHolds::default(),
         };
 
@@ -7044,7 +7025,6 @@ mod tests {
             remote_platform: None,
             local_documents: None,
             releases: Releases::default(),
-            persistence: Duty::Runtime,
             restore_holds: RestoreHolds::default(),
         }
     }
@@ -8348,17 +8328,7 @@ mod tests {
     /// executor thread an adopted ACP host shares, so a caller's first reply
     /// deadline would wait on it.
     pub(super) fn idle_runtime_with_context() -> (SessionRuntime, SpawnCtx) {
-        idle_runtime_saved_by(Duty::Client)
-    }
-
-    /// [`idle_runtime_with_context`], its session saved by `persistence`.
-    pub(super) fn idle_runtime_saved_by(persistence: Duty) -> (SessionRuntime, SpawnCtx) {
-        idle_runtime_configured(|ctx| ctx.persistence = persistence)
-    }
-
-    /// [`idle_runtime_with_context`] for a session its runtime writes, as every tab's is.
-    pub(super) fn idle_runtime_written() -> (SessionRuntime, SpawnCtx) {
-        idle_runtime_saved_by(Duty::Runtime)
+        idle_runtime_configured(|_| {})
     }
 
     /// [`idle_runtime_with_context`] running background tasks, as a tab of an interactive
@@ -8369,12 +8339,9 @@ mod tests {
         (runtime, ctx)
     }
 
-    /// [`idle_runtime_saved_by`] with [`tripwire_writer`] in the tab.
-    pub(super) fn idle_runtime_tripwired(persistence: Duty) -> (SessionRuntime, SpawnCtx) {
-        idle_runtime_configured(|ctx| {
-            ctx.persistence = persistence;
-            tripwire_writer(ctx);
-        })
+    /// [`idle_runtime_with_context`] with [`tripwire_writer`] in the tab.
+    pub(super) fn idle_runtime_tripwired() -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_configured(tripwire_writer)
     }
 
     /// Gives the tab a writer apart from the one the process shares with its runtime, so a pin
@@ -8397,16 +8364,6 @@ mod tests {
             .spawn_fresh_runtime(&source.state.session, None)
             .unwrap();
         (runtime, ctx)
-    }
-
-    /// [`stored_runtime_prepared`] for a session its runtime writes, as every tab's is.
-    pub(super) fn stored_runtime_written(
-        prepare: impl FnOnce(&mut App, &mut SpawnCtx),
-    ) -> (SessionRuntime, SpawnCtx) {
-        stored_runtime_prepared(|app, ctx| {
-            ctx.persistence = Duty::Runtime;
-            prepare(app, ctx);
-        })
     }
 
     /// A tab over the session `prepare` leaves in the app, stored first, as a runtime that
@@ -8903,7 +8860,7 @@ mod tests {
         before: fn(&mut SessionRuntime),
         gap: fn(&SessionRuntime),
     ) -> [TabState; 2] {
-        let (runtime, ctx) = idle_runtime_written();
+        let (runtime, ctx) = idle_runtime_with_context();
         let reload =
             config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
@@ -8940,12 +8897,10 @@ mod tests {
         assert_eq!(tab_around_gap(true, before, gap), expected);
     }
 
-    /// A restore lets go of the transitions it reserved once whoever writes the session stored
-    /// it.
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn a_restore_lets_go_of_its_transitions_once_stored(persistence: Duty) {
-        let (mut runtime, ctx) = idle_runtime_saved_by(persistence);
+    /// A restore lets go of the transitions it reserved once the session's runtime stored it.
+    #[test]
+    fn a_restore_lets_go_of_its_transitions_once_stored() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.input_box.set_input(RESTORED_DRAFT.into());
         let reserved = SessionTransition::reserve(&runtime.handles).unwrap();
         runtime.restore_transitions.push(reserved);
@@ -8976,10 +8931,9 @@ mod tests {
     }
 
     /// A reload would lose what only the tab keeps, until a tab replays every run it missed.
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn a_tab_is_flagged_but_never_cut_past_its_ceiling(persistence: Duty) {
-        let (mut tab, _ctx) = idle_runtime_saved_by(persistence);
+    #[test]
+    fn a_tab_is_flagged_but_never_cut_past_its_ceiling() {
+        let (mut tab, _ctx) = idle_runtime_with_context();
         tab.handles.bound(&STALL_LIMITS);
         let published = STALL_LIMITS.ceiling + 2;
         for _ in 0..published {

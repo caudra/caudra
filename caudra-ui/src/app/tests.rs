@@ -67,7 +67,6 @@ use caudra_agent::context::{
     ContextUsage, ContextWindow, RequestPrefix,
 };
 use caudra_agent::decisions::Decisions;
-use caudra_agent::headless::Duty;
 use caudra_agent::mcp::config::{McpConfigSource, McpReviewSummary};
 use caudra_agent::permissions::pattern_recognition::{
     CandidateEvidence, InvocationOutcome, ObservationProvenance, PatternCandidate, SupportCount,
@@ -279,6 +278,7 @@ const REPEAT_FIELD_EDITED: &str = "repeat fiel";
 const REPEAT_EDITOR_FILE: &str = "repeat-input.txt";
 const RELOCATION_DESTINATION: &str = "destination with spaces";
 const RELOCATION_DRAFT: &str = "keep this draft";
+const RESET_DRAFT: &str = "a draft the reset keeps";
 const RELOCATION_WRITE_VERSION: i64 = 7;
 const RELOCATION_OTHER_OPEN_COUNT: usize = 2;
 const RELOCATION_CONFIRM_TITLE: &str = "Confirm session relocation";
@@ -1335,7 +1335,7 @@ mod background_runtime {
     use std::time::{Duration, Instant};
 
     use caudra_agent::background::ShellJobMetadata;
-    use caudra_agent::headless::{Duty, PickHold};
+    use caudra_agent::headless::PickHold;
     use caudra_agent::restart::NUDGE_OPEN;
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
@@ -1630,17 +1630,12 @@ mod background_runtime {
         }
 
         async fn after_final_with_reminders(show_reminders: bool) -> Self {
-            Self::after_final_with_options(show_reminders, false, Duty::Client).await
+            Self::after_final_with_options(show_reminders, false).await
         }
 
-        /// The fixture on a session `persistence` writes.
-        async fn after_final_with_options(
-            show_reminders: bool,
-            rearm: bool,
-            persistence: Duty,
-        ) -> Self {
+        async fn after_final_with_options(show_reminders: bool, rearm: bool) -> Self {
             let (app, handles, history, received, tab) =
-                live_app_with(show_reminders, |tab| tab.persistence = persistence, |_| {});
+                live_app_with(show_reminders, |_| {}, |_| {});
             if rearm {
                 let background = handles.background().unwrap();
                 background.stop().await.unwrap();
@@ -1944,16 +1939,14 @@ mod background_runtime {
     const LEDGERED_ONCE: &str = "a side question's spend reaches the usage ledger once";
     const SIDE_COUNTED_ONCE: &str = "a side question adds its spend to the goal and autopilot once";
 
-    /// A tab on a live runtime whose session `persistence` writes, once it heard what a side
+    /// A tab on a live runtime, once it heard what a side
     /// question it asked while its turn ran spent, and that spend's cost. `prepare` runs on the
     /// app before its tab opens and `opened` once it did.
     async fn side_question_spent(
-        persistence: Duty,
         prepare: impl FnOnce(&mut App),
         opened: impl FnOnce(&mut App),
     ) -> (Box<App>, AgentHandles, Option<f64>) {
-        let (mut app, handles, _history, requests, _tab) =
-            live_app_with(false, |tab| tab.persistence = persistence, prepare);
+        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, prepare);
         opened(&mut app);
         let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
             text: PARENT.into(),
@@ -2001,11 +1994,10 @@ mod background_runtime {
         (app, handles, cost)
     }
 
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn a_tui_side_question_is_ledgered_once(persistence: Duty) {
+    #[test]
+    fn a_tui_side_question_is_ledgered_once() {
         smol::block_on(bounded(async {
-            let (app, _handles, _cost) = side_question_spent(persistence, |_| {}, |_| {}).await;
+            let (app, _handles, _cost) = side_question_spent(|_| {}, |_| {}).await;
             app.storage_writer.settle(TIMEOUT).unwrap();
             SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
 
@@ -2020,12 +2012,10 @@ mod background_runtime {
 
     /// A tab's side question adds its spend to the goal and an engaged autopilot once, whoever
     /// writes the session: the runtime and the app read the same two handles.
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn a_tui_side_question_adds_its_spend_to_the_goal_and_autopilot_once(persistence: Duty) {
+    #[test]
+    fn a_tui_side_question_adds_its_spend_to_the_goal_and_autopilot_once() {
         smol::block_on(bounded(async {
             let (app, _handles, cost) = side_question_spent(
-                persistence,
                 |app| app.restore_autopilot(AutopilotConfig::default()),
                 |app| {
                     app.state.goal.set(SPEND_GOAL).unwrap();
@@ -2063,8 +2053,7 @@ mod background_runtime {
     #[test]
     fn a_runtime_record_folds_a_runs_spend_calls_and_context_as_the_tab_does() {
         smol::block_on(bounded(async {
-            let (mut app, handles, _history, requests, _tab) =
-                live_app_with(true, |tab| tab.persistence = Duty::Runtime, |_| {});
+            let (mut app, handles, _history, requests, _tab) = live_app_with(true, |_| {}, |_| {});
             let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
                 text: PARENT.into(),
                 images: Vec::new(),
@@ -2156,8 +2145,7 @@ mod background_runtime {
     #[test]
     fn a_runtime_record_keeps_the_modes_as_the_tab_does() {
         smol::block_on(bounded(async {
-            let (app, handles, _tab, ()) =
-                ledgered_once::announced_run(Duty::Runtime, Vec::new(), |_| ()).await;
+            let (app, handles, _tab, ()) = ledgered_once::announced_run(Vec::new(), |_| ()).await;
             app.permissions.set_session_mode(Some(PermissionMode::Ask));
             let (reply, saved) = ControlReply::channel();
             handles.forward(SessionCommand::SaveClientState {
@@ -2198,7 +2186,6 @@ mod background_runtime {
             ActionName, AutopilotDecision, DecisionKind, EngagementSpend,
         };
         use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
-        use caudra_agent::headless::Duty;
         use caudra_agent::session::control::{ClientSpend, GoalRequest, SessionCommand};
         use caudra_agent::session::persist::AutopilotWrite;
         use caudra_agent::tools::registry::{
@@ -2292,15 +2279,14 @@ mod background_runtime {
             }
         }
 
-        /// A tab whose session `duty` writes, after one run that calls [`Announces`] with
+        /// A tab, after one run that calls [`Announces`] with
         /// `events` and ends, the app having read all of it. What `before` makes of the app
         /// before the run is handed back with it.
         pub(super) async fn announced_run<T>(
-            duty: Duty,
             events: Vec<AgentEvent>,
             before: impl FnOnce(&mut App) -> T,
         ) -> (Box<App>, AgentHandles, Tab, T) {
-            announced_until(duty, events, before, |envelope| {
+            announced_until(events, before, |envelope| {
                 envelope.subagent.is_none() && matches!(envelope.event, AgentEvent::Done { .. })
             })
             .await
@@ -2309,7 +2295,6 @@ mod background_runtime {
         /// [`announced_run`], the app having read what its session sent up to what `until`
         /// matches.
         async fn announced_until<T>(
-            duty: Duty,
             events: Vec<AgentEvent>,
             before: impl FnOnce(&mut App) -> T,
             until: impl Fn(&Envelope) -> bool,
@@ -2326,7 +2311,6 @@ mod background_runtime {
                         )
                         .unwrap();
                     tab.registry = Arc::new(registry);
-                    tab.persistence = duty;
                 },
                 |app| app.restore_autopilot(AutopilotConfig::default()),
             );
@@ -2513,22 +2497,15 @@ mod background_runtime {
             }
         }
 
-        #[test_case(Ledger::Usage, Duty::Client; "usage_client_writes")]
-        #[test_case(Ledger::Usage, Duty::Runtime; "usage_runtime_writes")]
-        #[test_case(Ledger::ToolCalls, Duty::Client; "tool_calls_client_writes")]
-        #[test_case(Ledger::ToolCalls, Duty::Runtime; "tool_calls_runtime_writes")]
-        #[test_case(Ledger::CacheWarm, Duty::Client; "cache_warm_client_writes")]
-        #[test_case(Ledger::CacheWarm, Duty::Runtime; "cache_warm_runtime_writes")]
-        #[test_case(Ledger::Calibration, Duty::Client; "calibration_client_writes")]
-        #[test_case(Ledger::Calibration, Duty::Runtime; "calibration_runtime_writes")]
-        #[test_case(Ledger::EngineDecisions, Duty::Client; "engine_decisions_client_writes")]
-        #[test_case(Ledger::EngineDecisions, Duty::Runtime; "engine_decisions_runtime_writes")]
-        #[test_case(Ledger::GoalLog, Duty::Client; "goal_log_client_writes")]
-        #[test_case(Ledger::GoalLog, Duty::Runtime; "goal_log_runtime_writes")]
-        fn a_tab_ledgers_what_its_session_did_once(ledger: Ledger, duty: Duty) {
+        #[test_case(Ledger::Usage; "usage_runtime_writes")]
+        #[test_case(Ledger::ToolCalls; "tool_calls_runtime_writes")]
+        #[test_case(Ledger::CacheWarm; "cache_warm_runtime_writes")]
+        #[test_case(Ledger::Calibration; "calibration_runtime_writes")]
+        #[test_case(Ledger::EngineDecisions; "engine_decisions_runtime_writes")]
+        #[test_case(Ledger::GoalLog; "goal_log_runtime_writes")]
+        fn a_tab_ledgers_what_its_session_did_once(ledger: Ledger) {
             smol::block_on(bounded(async {
-                let (mut app, _handles, _tab, ()) =
-                    announced_run(duty, ledger.announced(), |_| ()).await;
+                let (mut app, _handles, _tab, ()) = announced_run(ledger.announced(), |_| ()).await;
                 ledger.act(&mut app);
                 // Flushed rather than settled: until the runtime is the record's only writer, a
                 // runtime tab's own saves of the record conflict with the runtime's, and those
@@ -2552,9 +2529,8 @@ mod background_runtime {
         /// The session's runtime counts what the title spent toward the goal and an engaged
         /// autopilot, whoever writes the session, and the app reads the same two handles. A
         /// subscription pays for the title alone, so its share is told apart from the run's.
-        #[test_case(Duty::Client; "client_writes")]
-        #[test_case(Duty::Runtime; "runtime_writes")]
-        fn a_tabs_title_adds_its_spend_to_the_goal_and_autopilot_once(duty: Duty) {
+        #[test]
+        fn a_tabs_title_adds_its_spend_to_the_goal_and_autopilot_once() {
             smol::block_on(bounded(async {
                 let titled = AgentEvent::SessionTitle {
                     title: None,
@@ -2566,7 +2542,6 @@ mod background_runtime {
                 };
                 // Read up to the title alone: the goal's evaluation would hold the run's end.
                 let (app, _handles, _tab, ()) = announced_until(
-                    duty,
                     vec![titled],
                     |app| {
                         app.state.goal.set(LEDGER_GOAL).unwrap();
@@ -2752,12 +2727,11 @@ mod background_runtime {
         #[test_case(Change::PlanAnswered; "plan_answered")]
         fn a_runtime_tab_logs_each_autopilot_change_once(change: Change) {
             smol::block_on(bounded(async {
-                let (mut app, handles, _tab, _held) =
-                    announced_run(Duty::Runtime, change.announced(), |app| {
-                        change.prepare(app);
-                        app.storage_writer.pause()
-                    })
-                    .await;
+                let (mut app, handles, _tab, _held) = announced_run(change.announced(), |app| {
+                    change.prepare(app);
+                    app.storage_writer.pause()
+                })
+                .await;
                 change.act(&mut app);
                 // The runtime records what it announces before the tab hears it.
                 while change.requested() {
@@ -2849,12 +2823,11 @@ mod background_runtime {
 
     /// A title the session's runtime takes from any controller reaches the tab, whoever writes
     /// the session.
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn a_tab_shows_the_title_its_runtime_announces(duty: Duty) {
+    #[test]
+    fn a_tab_shows_the_title_its_runtime_announces() {
         smol::block_on(bounded(async {
             let (mut app, handles, _history, _requests, _tab) =
-                live_app_with(false, |tab| tab.persistence = duty, |_| {});
+                live_app_with(false, |_| {}, |_| {});
             let (reply, _answer) = ControlReply::channel();
             app.session_runtime
                 .as_ref()
@@ -3142,8 +3115,7 @@ mod background_runtime {
     /// answer came back, read event by event or, `stalled`, reloaded after the session cut the
     /// tab at its ceiling. A reader beside the tab gets every event either way.
     async fn one_exchange(stalled: bool) -> Vec<String> {
-        let (mut app, mut handles, _history, requests, _tab) =
-            live_app_with(false, |tab| tab.persistence = Duty::Runtime, |_| {});
+        let (mut app, mut handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
         if stalled {
             handles.bound_with_cut(&STALL_LIMITS);
         }
@@ -4489,7 +4461,7 @@ mod background_runtime {
         rearmed: bool,
     ) {
         smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final_with_options(true, rearmed, Duty::Client).await;
+            let mut fixture = Fixture::after_final_with_options(true, rearmed).await;
             let task = fixture.fail_child().await;
             if archived {
                 let background = fixture.handles.background().unwrap();
@@ -4502,9 +4474,7 @@ mod background_runtime {
                     .state
                     .session_mut()
                     .replace_messages(crate::history_items(&messages));
-                fixture
-                    .app
-                    .storage_writer
+                SessionWriter::shared(&fixture.app.storage)
                     .save_sync(Arc::clone(&fixture.app.state.session))
                     .unwrap();
                 background.finalize_messages(&messages).await.unwrap();
@@ -5465,9 +5435,7 @@ mod background_runtime {
                     .state
                     .session_mut()
                     .replace_messages(crate::history_items(&messages));
-                fixture
-                    .app
-                    .storage_writer
+                SessionWriter::shared(&fixture.app.storage)
                     .save_sync(Arc::clone(&fixture.app.state.session))
                     .unwrap();
                 fixture.app.state.session_mut().replace_messages(Vec::new());
@@ -5536,12 +5504,9 @@ mod background_runtime {
             let started = fixture.app.background_delivery.jobs_started();
             fixture.app.background_delivery.invalidate();
             fixture.app.background_saved_revision = None;
-            fixture
-                .app
-                .storage_writer
-                .fail_next_save_sync(SessionError::Storage(StorageError::Io(io::Error::other(
-                    LOCKED_SAVE,
-                ))));
+            SessionWriter::shared(&fixture.app.storage).fail_next_save_sync(SessionError::Storage(
+                StorageError::Io(io::Error::other(LOCKED_SAVE)),
+            ));
             let now = Instant::now();
             assert!(
                 fixture
@@ -5599,11 +5564,10 @@ mod background_runtime {
 
     /// A tab whose runtime writes the session has the runtime save what a background delivery
     /// settles, never writing the record itself.
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn a_background_delivery_saves_through_whoever_writes_the_session(persistence: Duty) {
+    #[test]
+    fn a_background_delivery_saves_through_whoever_writes_the_session() {
         smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final_with_options(true, false, persistence).await;
+            let mut fixture = Fixture::after_final_with_options(true, false).await;
             let background = fixture.handles.background().unwrap();
             fixture.child.reply.send(final_response()).unwrap();
             background.notified().await;
@@ -5633,8 +5597,7 @@ mod background_runtime {
     /// A checkpoint of a tab whose runtime writes the session leaves the record to the runtime.
     #[test]
     fn a_checkpoint_leaves_a_runtime_written_record_to_the_runtime() {
-        let (mut app, handles, _history, _requests, _tab) =
-            live_app_with(false, |tab| tab.persistence = Duty::Runtime, |_| {});
+        let (mut app, handles, _history, _requests, _tab) = live_app_with(false, |_| {}, |_| {});
         let (notices, noticed) = flume::unbounded();
         app.storage_writer.listen(notices);
         crate::push_history_message(app.state.session_mut(), Message::user(PARENT.into()));
@@ -18398,6 +18361,38 @@ fn reset_session_writes_no_row_until_its_first_run() {
     drain_writer(app, writer);
 }
 
+/// `/new` deletes a session with nothing in it, so the runtime writing it gets no client state
+/// to save first: that save could land after the delete, write the row back and fail the
+/// reset. A session with something in it hands its runtime the client state as before.
+#[test_case(false ; "empty")]
+#[test_case(true ; "drafted")]
+fn a_reset_hands_client_state_only_to_the_runtime_of_a_session_it_keeps(drafted: bool) {
+    const HANDED: &str =
+        "a reset must hand client state to the runtime of a session it keeps, never one it deletes";
+    let (_tmp, _dir, writer, mut app) = tempdir_app();
+    let (control, requests) = SessionController::channel(ControlCapabilities::all());
+    app.record_writer = None;
+    app.client_state_sink = Some(ClientStateSink::new(Arc::new(control)));
+    if drafted {
+        app.update(Msg::Paste(RESET_DRAFT.into()));
+    }
+
+    let reset = app.reset_session().pop();
+
+    let handed = requests
+        .try_iter()
+        .filter(|request| {
+            matches!(
+                request,
+                SessionRequest::Command(SessionCommand::SaveClientState { .. })
+            )
+        })
+        .count();
+    assert!(matches!(reset, Some(Action::NewSession(_))), "{HANDED}");
+    assert_eq!(handed, usize::from(drafted), "{HANDED}");
+    drain_writer(app, writer);
+}
+
 #[test_case(PermissionMode::Ask, None, PermissionMode::Ask; "inherit_ask")]
 #[test_case(PermissionMode::Auto, None, PermissionMode::Auto; "inherit_auto")]
 #[test_case(PermissionMode::Yolo, None, PermissionMode::Yolo; "inherit_yolo")]
@@ -23789,17 +23784,11 @@ fn btw_with_question_returns_action() {
     assert!(matches!(&actions[..], [Action::Btw(q)] if q == "what is rust?"));
 }
 
-/// Whoever writes the session, the app leaves a side question's spend to the goal for the
-/// session's runtime, which counts it once.
-#[test_case(Duty::Client; "client_writes")]
-#[test_case(Duty::Runtime; "runtime_writes")]
-fn btw_usage_settles_into_the_session_ledger(duty: Duty) {
+#[test]
+fn btw_usage_settles_into_the_session_ledger() {
     const BTW_MODEL: &str = "btw-model";
     const BTW_COST: f64 = 0.25;
     let mut app = test_app();
-    if duty == Duty::Runtime {
-        app.record_writer = None;
-    }
     app.state.goal.set("ship it").unwrap();
     app.chats[0].context_size = 1000;
 

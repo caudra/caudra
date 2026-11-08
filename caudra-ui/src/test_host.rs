@@ -15,7 +15,7 @@ use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::context::RequestPrefix;
-use caudra_agent::headless::{Duty, PickHold, TabRuntime};
+use caudra_agent::headless::{PickHold, TabRuntime};
 use caudra_agent::memory::compactor::Ledger;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -125,8 +125,6 @@ pub(crate) struct Tab {
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) without_background: bool,
     pub(crate) automations: TabAutomations,
-    /// Who writes the tab's sessions, the tab as a running TUI does unless a test says so.
-    pub(crate) persistence: Duty,
     /// The hold a test arms to act between the tab's session picking its next run and arming it.
     pub(crate) pick_hold: Option<Arc<PickHold>>,
     /// What the tab's sessions stop their runtime through, none unless a test says so.
@@ -152,7 +150,6 @@ impl Tab {
                 armings: Vec::new(),
                 user_config_dir: None,
             },
-            persistence: Duty::Runtime,
             pick_hold: None,
             stop_guards: None,
         }
@@ -179,7 +176,6 @@ impl Tab {
                 open_on_restore_error: true,
                 task_host: true,
                 peer_checkpoint: true,
-                persistence: self.persistence,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
                 without_background: self.without_background,

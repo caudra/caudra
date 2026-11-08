@@ -107,7 +107,7 @@ impl App {
     }
 
     /// Shows what the session's runtime did with a switch of the task `task_id`, and keeps
-    /// the spec it moved a stopped task to in the record this client writes.
+    /// the spec it moved a stopped task to in the tab's copy of the record.
     pub(crate) fn task_switched(
         &mut self,
         task_id: &str,

@@ -28,7 +28,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::SessionControls;
-use crate::event_loop::tests::stored_runtime_written;
+use crate::event_loop::tests::stored_runtime_prepared;
 use crate::event_loop::{SessionRuntime, SpawnCtx};
 
 const PROMPT: &str = "change the file";
@@ -71,7 +71,7 @@ impl Recorded {
             .unwrap()
             .change_service(&workspace, &StateDir::from_path(state));
         let items = crate::history_items(&[Message::user(PROMPT.into())]);
-        let (runtime, ctx) = stored_runtime_written(|app, ctx| {
+        let (runtime, ctx) = stored_runtime_prepared(|app, ctx| {
             let request = RecordRequest {
                 scope: RecordScope::Paths([WorkspacePath::new(CHANGED).unwrap()].into()),
                 holder: holder_of(app.state.session.id).unwrap(),

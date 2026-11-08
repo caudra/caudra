@@ -339,7 +339,6 @@ struct SessionStore {
     /// What the runtime serving the session holds live, which every save keeps; `None` leaves
     /// the stored permission mode, modes and peer controls as they are.
     live: Option<LiveMeta>,
-    persistence: Duty,
 }
 
 /// The session's permission mode, the mode it is in and runs in, and its peer's controls, as
@@ -407,18 +406,9 @@ impl SessionStore {
         model_spec: &str,
         lease: Arc<SessionLease>,
         workspace_binding: Option<&StoredWorkspaceBinding>,
-        persistence: Duty,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         let dir = StateDir::resolve()?;
-        Self::open_in_with_lease(
-            dir,
-            session_id,
-            cwd,
-            model_spec,
-            lease,
-            workspace_binding,
-            persistence,
-        )
+        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease, workspace_binding)
     }
 
     #[cfg(test)]
@@ -429,7 +419,7 @@ impl SessionStore {
         model_spec: &str,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         let lease = Arc::new(SessionLease::acquire(&dir, session_id)?);
-        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease, None, Duty::Runtime)
+        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease, None)
     }
 
     fn open_in_with_lease(
@@ -439,7 +429,6 @@ impl SessionStore {
         model_spec: &str,
         lease: Arc<SessionLease>,
         workspace_binding: Option<&StoredWorkspaceBinding>,
-        persistence: Duty,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         lease.validate(&dir, session_id)?;
         match open_stored_session_with_cursor(session_id, &dir) {
@@ -451,7 +440,7 @@ impl SessionStore {
                 if let Some(binding) = workspace_binding.filter(|binding| !binding.is_local()) {
                     session.replace_workspace_cursor(binding.clone())?;
                 }
-                let store = Self::from_session(dir, session, false, lease, persistence);
+                let store = Self::from_session(dir, session, false, lease);
                 store.writer.adopt_cursor(cursor);
                 Ok(store)
             }
@@ -463,7 +452,7 @@ impl SessionStore {
                     |binding| StoredSession::new_with_workspace(model_spec, cwd, binding.clone()),
                 );
                 session.id = session_id;
-                let mut store = Self::from_session(dir, session, true, lease, persistence);
+                let mut store = Self::from_session(dir, session, true, lease);
                 store.save()?;
                 Ok(store)
             }
@@ -476,7 +465,6 @@ impl SessionStore {
         mut session: StoredSession,
         created: bool,
         lease: Arc<SessionLease>,
-        persistence: Duty,
     ) -> Self {
         session.meta.activity = Some(crate::recover_session_activity(&session));
         let database = SessionDatabase::open(&dir)
@@ -532,13 +520,7 @@ impl SessionStore {
             client: None,
             selection: Arc::default(),
             live: None,
-            persistence,
         }
-    }
-
-    /// The writer of the session's record and ledgers, unless its client writes them.
-    fn ledger(&self) -> Option<&SessionWriter> {
-        (self.persistence == Duty::Runtime).then_some(&*self.writer)
     }
 
     /// The session database, opened again if it was unavailable before.
@@ -558,9 +540,6 @@ impl SessionStore {
     /// its meta, behind every save submitted before it. What the write
     /// reports reaches the next [`Self::barrier`].
     fn submit(&mut self) -> Result<(), SessionError> {
-        if self.persistence == Duty::Client {
-            return Ok(());
-        }
         self.session.updated_at = caudra_storage::now_epoch();
         let meta = &mut self.session.meta;
         SessionRecord::keep_runtime(meta, &self.goal, self.automations.as_ref());
@@ -631,14 +610,9 @@ impl SessionStore {
         )
     }
 
-    /// Resolves once the record holds what the runtime just changed in it. A client that
-    /// writes the record saves the change itself, so nothing is awaited then: a barrier would
-    /// only wait out every save the process's shared writer queued, none of them this one's.
+    /// Resolves once the record holds what the runtime just changed in it.
     async fn record_kept(&mut self) -> Result<(), SessionError> {
-        match self.persistence {
-            Duty::Client => Ok(()),
-            Duty::Runtime => self.barrier().acked().await,
-        }
+        self.barrier().acked().await
     }
 
     /// A barrier for a caller that cannot wait without blocking: opening a
@@ -653,16 +627,13 @@ impl SessionStore {
     /// writes. The log is a record, so a row that cannot be written is reported and the
     /// session carries on.
     fn write_goal_log(&mut self) {
-        let Some(writer) = self.ledger() else {
-            return;
-        };
         if !self.session.is_persisted() || !self.goal.has_unlogged() {
             return;
         }
         let mut writes = self.goal.take_log();
         GoalLogWrite::stamp_batch(&mut writes, self.autopilot_history_len());
         for write in writes {
-            writer.record_goal_log(self.session.id, write);
+            self.writer.record_goal_log(self.session.id, write);
         }
     }
 
@@ -727,20 +698,14 @@ impl SessionStore {
     /// The decision log is a record of what autopilot did, so the writer reports a decision
     /// it cannot write and the session carries on.
     fn record_autopilot_decision(&self, decision: StoredAutopilotDecision) {
-        let Some(writer) = self.ledger() else {
-            return;
-        };
-        writer.record_autopilot(
+        self.writer.record_autopilot(
             self.session.id,
             AutopilotWrite::Decision(Box::new(decision)),
         );
     }
 
     fn settle_autopilot_decision(&self, seq: u32, outcome: &DecisionOutcome) {
-        let Some(writer) = self.ledger() else {
-            return;
-        };
-        writer.record_autopilot(
+        self.writer.record_autopilot(
             self.session.id,
             AutopilotWrite::Settle {
                 seq: u64::from(seq),
@@ -750,7 +715,7 @@ impl SessionStore {
     }
 
     fn begin_autopilot_engagement(&self, engagement: u32, goal: Option<String>) {
-        let (Some(autopilot), Some(writer)) = (&self.autopilot, self.ledger()) else {
+        let Some(autopilot) = &self.autopilot else {
             return;
         };
         let stored = autopilot.stored();
@@ -772,7 +737,8 @@ impl SessionStore {
             elapsed_ms: 0,
             retries: 0,
         };
-        writer.record_autopilot(self.session.id, AutopilotWrite::Engaged(row));
+        self.writer
+            .record_autopilot(self.session.id, AutopilotWrite::Engaged(row));
     }
 
     fn end_autopilot_engagement(
@@ -781,7 +747,7 @@ impl SessionStore {
         end: &AutopilotEnd,
         spend: &EngagementSpend,
     ) {
-        let (Some(autopilot), Some(writer)) = (&self.autopilot, self.ledger()) else {
+        let Some(autopilot) = &self.autopilot else {
             return;
         };
         let ended_at_ms = autopilot.now_ms();
@@ -800,7 +766,8 @@ impl SessionStore {
             elapsed_ms: spend.elapsed_ms,
             retries: spend.retries,
         };
-        writer.record_autopilot(self.session.id, AutopilotWrite::Ended(row));
+        self.writer
+            .record_autopilot(self.session.id, AutopilotWrite::Ended(row));
     }
 
     /// History items the session holds, counted as a decision's or a goal check's row counts
@@ -823,38 +790,35 @@ impl SessionStore {
     /// Kept for display alone, so the writer reports a row it cannot write and the session
     /// carries on.
     fn record_engine_decision(&self, note: &DecisionNote, agent: Option<String>) {
-        let Some(writer) = self.ledger() else {
-            return;
-        };
         let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
-        writer.record_engine_decision(self.session.id, note.stored(at_ms, agent));
+        self.writer
+            .record_engine_decision(self.session.id, note.stored(at_ms, agent));
     }
 
     /// What `event` adds to the spend, tool and cache ledgers, as the TUI
     /// records it for the sessions it runs.
     fn record_ledgers(&self, event: &AgentEvent) {
-        let Some(writer) = self.ledger() else {
-            return;
-        };
         let cwd = &self.session.cwd;
         if let Some(turn) = turn_usage(event, cwd, self.chat_provider()) {
-            writer.record_usage(turn);
+            self.writer.record_usage(turn);
         }
         match event {
             AgentEvent::ToolDone(done) if self.counted(done) => {}
             AgentEvent::ToolDone(done) => {
                 for call in tool_calls(done, cwd) {
-                    writer.record_tool_call(call);
+                    self.writer.record_tool_call(call);
                 }
             }
             AgentEvent::CacheWarmEpisode(episode) => {
-                writer.record_cache_warm(WarmingWrite::Episode(episode.clone()));
+                self.writer
+                    .record_cache_warm(WarmingWrite::Episode(episode.clone()));
             }
             AgentEvent::CacheHitSamples(samples) => {
-                writer.record_cache_warm(WarmingWrite::Samples(samples.clone()));
+                self.writer
+                    .record_cache_warm(WarmingWrite::Samples(samples.clone()));
             }
             AgentEvent::TokenCalibration(calibration) => {
-                writer.record_calibration(calibration.clone());
+                self.writer.record_calibration(calibration.clone());
             }
             _ => {}
         }
@@ -2359,7 +2323,6 @@ fn open_print_store(
         &params.model.spec(),
         Arc::new(lease),
         workspace_binding.as_ref(),
-        Duty::Runtime,
     )
     .map_err(|error| unavailable(error.to_string()))?;
     store.set_system_prompt_profile(
@@ -2493,11 +2456,6 @@ pub struct TabRuntime {
     /// Every run waits for its saved history before it commits peer messages, also when the
     /// front end registers the session's peer itself.
     pub peer_checkpoint: bool,
-    /// Who writes the session's record and ledgers. With [`Duty::Client`], the session
-    /// writes neither, and its automations ask the client for a save, which signals `Saved`
-    /// once the record is written. Strangler step: RT5-10 deletes it, once the runtime is the
-    /// only writer.
-    pub persistence: Duty,
     /// The front end leaves the resume of a turn a restart cut off to the session: under `auto`
     /// it resumes the turn even without background tasks, and a main chat that waited on work
     /// none of which restarts.
@@ -2519,8 +2477,7 @@ pub struct TabRuntime {
     pub reconcile_reports: Option<Sender<ReconcileReport>>,
     /// The plan the session plans in as the client holds it, which a run nobody prompted names
     /// instead of the plan the record binds: the client names the plan in every input it
-    /// sends, and sends none for such a run. Strangler step: RT5-10 deletes it with
-    /// [`Self::persistence`].
+    /// sends, and sends none for such a run.
     pub client_plan: Option<Arc<ArcSwapOption<PlanTarget>>>,
     /// The mode the client's goal runs in as it holds it: a goal's kickoff and its check-ins
     /// draft in it, with [`Self::client_plan`], once the client published one. Strangler step:
@@ -2557,15 +2514,6 @@ pub struct ClientImplement {
 
 /// Why the front end refuses what a person submits now, `None` while it refuses nothing.
 pub type SubmissionRefusal = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
-
-/// Who does one of a session's duties: the runtime itself, or the client of a tab that still
-/// does it for the session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Duty {
-    #[default]
-    Runtime,
-    Client,
-}
 
 /// What a session's autopilot needs from its host.
 pub struct AutopilotParams {
@@ -2679,8 +2627,6 @@ pub struct InteractiveHandle {
     writer: Weak<SessionWriter>,
     /// The pick every save of the session's record keeps; see [`SessionStore::selection`].
     selection: Arc<ArcSwapOption<SessionModel>>,
-    /// Who writes the session's record; see [`TabRuntime::persistence`].
-    persistence: Duty,
     /// See [`TabRuntime::run_gate`].
     run_gate: Option<Arc<dyn RunGate>>,
     /// See [`TabRuntime::restore_guard`].
@@ -3278,7 +3224,6 @@ struct TaskSwitch {
     conversations: Arc<TaskConversations>,
     history: SubagentHistoryStore,
     store: Weak<Mutex<Option<SessionStore>>>,
-    persistence: Duty,
 }
 
 impl TaskSwitch {
@@ -3299,11 +3244,11 @@ impl TaskSwitch {
             .map_err(|error| ControlError::Failed(error.to_string()))
     }
 
-    /// The spec of a retarget the runtime still has to save, while it writes the record.
+    /// The spec of a retarget the runtime still has to save.
     fn unsaved<'a>(&self, switched: &'a TaskSwitched) -> Option<&'a SubagentTaskSpec> {
         match switched {
-            TaskSwitched::Retargeted(spec) if self.persistence == Duty::Runtime => Some(spec),
-            _ => None,
+            TaskSwitched::Retargeted(spec) => Some(spec),
+            TaskSwitched::Live => None,
         }
     }
 
@@ -4607,7 +4552,7 @@ impl InteractiveHandle {
                 }
                 GoalRequest::SetContinuationLimit { limit, reply } => {
                     self.goal.set_continuation_limit(limit);
-                    if self.persistence == Duty::Runtime && self.store.strong_count() > 0 {
+                    if self.store.strong_count() > 0 {
                         let saved = self.save_with(|_| {});
                         smol::spawn(async move { reply.send(saved.await) }).detach();
                     } else {
@@ -4679,7 +4624,7 @@ impl InteractiveHandle {
             }
             SessionCommand::CommitSelection { selection, reply } => {
                 self.commit_selection((*selection).clone());
-                if self.persistence == Duty::Runtime && self.store.strong_count() > 0 {
+                if self.store.strong_count() > 0 {
                     self.selection.store(Some(Arc::new(*selection)));
                     let saved = self.save_with(|_| {});
                     smol::spawn(async move { reply.send(saved.await) }).detach();
@@ -4744,9 +4689,6 @@ impl InteractiveHandle {
                     reply.send(switched.await);
                 })
                 .detach();
-            }
-            SessionCommand::SetTitle { title, reply } if self.persistence == Duty::Client => {
-                reply.send(self.name_for_client(&title).map_err(ControlError::Title));
             }
             SessionCommand::SetTitle { title, reply } => {
                 let future = self.set_title(title);
@@ -5185,7 +5127,6 @@ impl InteractiveHandle {
             store: Weak::new(),
             writer: Weak::new(),
             selection: Arc::default(),
-            persistence: Duty::default(),
             run_gate: None,
             restore_guard: None,
             submission_refusal: None,
@@ -5525,7 +5466,6 @@ impl InteractiveHandle {
             conversations: Arc::clone(&self.task_conversations),
             history: self.shares.subagent_history.clone(),
             store: self.store.clone(),
-            persistence: self.persistence,
         }
     }
 
@@ -5649,9 +5589,9 @@ impl InteractiveHandle {
         }
     }
 
-    /// The record the goal owes log rows to, unless its client writes them.
+    /// The record the goal owes log rows to.
     fn unlogged_goal_store(&self) -> Option<Weak<Mutex<Option<SessionStore>>>> {
-        (self.persistence == Duty::Runtime && self.goal.has_unlogged()).then(|| self.store.clone())
+        self.goal.has_unlogged().then(|| self.store.clone())
     }
 
     /// Answers once every row the session queued so far is written, the goal's own included, so
@@ -5695,17 +5635,6 @@ impl InteractiveHandle {
         }
     }
 
-    /// [`Self::set_title`] for a session whose client writes its record, and so stores the
-    /// title itself: answers and announces at once, never waiting on the record or a save.
-    fn name_for_client(&self, title: &str) -> Result<(), TitleError> {
-        let title = user_title(title)?;
-        if self.store.strong_count() == 0 {
-            return Err(TitleError::Ended);
-        }
-        announce_host(&self.host_events, SessionStateChange::Title { title });
-        Ok(())
-    }
-
     /// Keeps `state` in every save of the session's record from now on, and resolves once a
     /// save holding it is stored.
     pub fn save_client_state(
@@ -5746,17 +5675,15 @@ impl InteractiveHandle {
     /// the prompt committed as `before`, into the session `into` names, else
     /// a new one under a lease of its own, as the TUI forks. A fork while a run
     /// goes leaves that run behind and drafts the prompt that started it. What
-    /// the session queued to storage is stored first, unless its client stores
-    /// the record. The fork keeps the session's mode, profile, plan and
-    /// permission mode, and its directory and workspace unless `into` places
-    /// it elsewhere.
+    /// the session queued to storage is stored first. The fork keeps the
+    /// session's mode, profile, plan and permission mode, and its directory
+    /// and workspace unless `into` places it elsewhere.
     pub fn fork(
         &self,
         before: Option<CaudraId>,
         into: Option<Box<ForkInto>>,
     ) -> impl Future<Output = Result<ForkedSession, ControlError>> + Send + 'static + use<> {
         let store = self.store.clone();
-        let persistence = self.persistence;
         let fork = ForkRequest {
             before,
             into,
@@ -5779,15 +5706,12 @@ impl InteractiveHandle {
                 let store = store
                     .as_mut()
                     .ok_or_else(|| ControlError::Failed(PERSIST_UNAVAILABLE.into()))?;
-                let saved = (persistence == Duty::Runtime).then(|| store.barrier());
-                (store.dir.clone(), store.session.clone(), saved)
+                (store.dir.clone(), store.session.clone(), store.barrier())
             };
-            if let Some(saved) = saved {
-                saved
-                    .acked()
-                    .await
-                    .map_err(|error| ControlError::Failed(error.to_string()))?;
-            }
+            saved
+                .acked()
+                .await
+                .map_err(|error| ControlError::Failed(error.to_string()))?;
             smol::unblock(move || fork_session(&dir, &source, fork)).await
         }
     }
@@ -5831,10 +5755,9 @@ impl InteractiveHandle {
             mentions,
             commits,
         };
-        let hand_back = self.persistence == Duty::Runtime;
         if let Some(tasks) = &self.background
             && let Some(steered) =
-                tasks.steer(&task_id, &text, attachments.clone(), interrupt, hand_back)
+                tasks.steer(&task_id, &text, attachments.clone(), interrupt, true)
         {
             return Guided::Answered(
                 steered
@@ -5872,13 +5795,6 @@ impl InteractiveHandle {
             return Guided::Answered(Ok(TaskGuideReceipt {
                 task_id,
                 state: TaskGuideState::LiveSubagent,
-            }));
-        }
-        // A client that writes the record holds no more of its tasks than the session does.
-        if self.persistence == Duty::Client {
-            return Guided::Answered(Err(match settled {
-                Some(_) => GuideError::Refused(TASK_NOT_RUNNING.into()),
-                None => GuideError::UnknownTask(task_id),
             }));
         }
         let background = self.background.clone();
@@ -6377,20 +6293,17 @@ fn session_permissions(
         &mut params.structured_permission_rules,
     ));
     permissions.set_session_mode(params.session_permission_mode.take());
-    // A client that keeps the record publishes the conversation's permissions too.
-    if params.tab.persistence == Duty::Runtime {
-        permissions
-            .attach_permission_publication(store.permission_publication().map_err(|error| {
-                InteractiveStartError(format!(
-                    "Conversation permission storage unavailable: {error}"
-                ))
-            })?)
-            .map_err(|error| {
-                InteractiveStartError(format!(
-                    "Failed to attach conversation permissions: {error}"
-                ))
-            })?;
-    }
+    permissions
+        .attach_permission_publication(store.permission_publication().map_err(|error| {
+            InteractiveStartError(format!(
+                "Conversation permission storage unavailable: {error}"
+            ))
+        })?)
+        .map_err(|error| {
+            InteractiveStartError(format!(
+                "Failed to attach conversation permissions: {error}"
+            ))
+        })?;
     Ok(permissions)
 }
 
@@ -6490,7 +6403,6 @@ pub async fn prepare_interactive(
     };
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let session_id = params.session_id.id();
-    let reconciles = params.prepared_session.is_none() || params.tab.persistence == Duty::Runtime;
     let mut store = if let Some(handed) = params.prepared_session.take() {
         prepared_store(&params, handed)?
     } else if let Some(workspace) = params.workspace_session.clone() {
@@ -6537,13 +6449,8 @@ pub async fn prepare_interactive(
         params.workspace_session = Some(workspace);
         params.workspace_binding = session.workspace_binding().cloned();
         let created = session.persisted_write_version().is_none();
-        let store = SessionStore::from_session(
-            dir,
-            session,
-            created,
-            Arc::clone(&params.session_lease),
-            params.tab.persistence,
-        );
+        let store =
+            SessionStore::from_session(dir, session, created, Arc::clone(&params.session_lease));
         if let Some(cursor) = cursor {
             store.writer.adopt_cursor(cursor);
         }
@@ -6555,7 +6462,6 @@ pub async fn prepare_interactive(
             &model.spec(),
             Arc::clone(&params.session_lease),
             params.workspace_binding.as_ref(),
-            params.tab.persistence,
         )
         .map_err(|error| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}")))?
     };
@@ -6565,37 +6471,30 @@ pub async fn prepare_interactive(
             InteractiveStartError(format!("Session changed before startup: {error}"))
         })?;
     store.set_system_prompt_profile(params.system_prompt_profile_name.as_deref());
-    let open = if reconciles {
-        SessionChanges::open
-    } else {
-        SessionChanges::attach
-    };
-    let changes = open(
+    let changes = SessionChanges::open(
         &mut store.session,
         params.workspace_session.as_ref(),
         &params.change_stores,
         &params.snapshots,
     );
-    if reconciles {
-        let reconciled = changes
-            .reconcile(
-                &mut store.session,
-                params.workspace_session.as_ref(),
-                changes.first,
-                &params.snapshots,
-            )
-            .await;
-        for notice in &reconciled.notices {
-            warn!(%session_id, notice, "file revert reconciled at start");
-        }
-        if let Some(reports) = &params.tab.reconcile_reports {
-            let meta = &store.session.meta;
-            let _ = reports.send(ReconcileReport {
-                notices: reconciled.notices,
-                pending_revert: meta.pending_revert.clone(),
-                unrecorded: meta.unrecorded.clone(),
-            });
-        }
+    let reconciled = changes
+        .reconcile(
+            &mut store.session,
+            params.workspace_session.as_ref(),
+            changes.first,
+            &params.snapshots,
+        )
+        .await;
+    for notice in &reconciled.notices {
+        warn!(%session_id, notice, "file revert reconciled at start");
+    }
+    if let Some(reports) = &params.tab.reconcile_reports {
+        let meta = &store.session.meta;
+        let _ = reports.send(ReconcileReport {
+            notices: reconciled.notices,
+            pending_revert: meta.pending_revert.clone(),
+            unrecorded: meta.unrecorded.clone(),
+        });
     }
     store
         .barrier()
@@ -6628,7 +6527,6 @@ fn prepared_store(
         *session,
         created,
         Arc::clone(&params.session_lease),
-        params.tab.persistence,
     ))
 }
 
@@ -7054,11 +6952,7 @@ async fn spawn_prepared_session(
             );
         })
     });
-    // A client that writes the session's record saves the queue in it and restores it into its
-    // own held lane. Strangler step: RT5-10 deletes the check with [`TabRuntime::persistence`].
-    if params.tab.persistence == Duty::Runtime {
-        session_queue.restore(&store.session.meta);
-    }
+    session_queue.restore(&store.session.meta);
     store.queue = Some(session_queue.clone());
     let (limits, autopilot_fallback) = params
         .autopilot
@@ -7179,7 +7073,6 @@ async fn spawn_prepared_session(
     let store_cwd = store.session.cwd.clone();
     let host_writer = Arc::downgrade(&store.writer);
     let host_selection = Arc::clone(&store.selection);
-    let host_persistence = params.tab.persistence;
     let host_run_gate = params.tab.run_gate.clone();
     let host_submission_refusal = params.tab.submission_refusal.clone();
     let store = Arc::new(Mutex::new(Some(store)));
@@ -7344,10 +7237,7 @@ async fn spawn_prepared_session(
         }
     };
     let workflow_start = workflow_start_at(&assembler, params.initial_wd.clone());
-    let save = match params.tab.persistence {
-        Duty::Client => SaveResponder::Subscribers,
-        Duty::Runtime => SaveResponder::Await(session_save(&store, raw_tx.clone())),
-    };
+    let save = SaveResponder::Await(session_save(&store, raw_tx.clone()));
     let work = SessionRuntimes::new(session_id, params.tab.plan_entry, save);
     let host_feed = work.subscribe();
     let automation_feed = if params.tab.client_automations.is_some() {
@@ -7740,7 +7630,6 @@ async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
-            let persistence = params.tab.persistence;
             let stop_latch = StopLatch::default();
             let run_gate = params.tab.run_gate.clone();
             let client_plan = params.tab.client_plan.clone();
@@ -9285,7 +9174,7 @@ async fn spawn_prepared_session(
                 if let Some(opened) = opened {
                     match opened.acked().await {
                         Err(error) => warn!(%error, "open run not recorded"),
-                        Ok(()) if persistence == Duty::Runtime && !permissions.is_published() => {
+                        Ok(()) if !permissions.is_published() => {
                             publish_stored_permissions(&store, &permissions).await;
                         }
                         Ok(()) => {}
@@ -9516,8 +9405,6 @@ async fn spawn_prepared_session(
                     let _ = raw_tx.send_async(done).await;
                 }
                 match saved {
-                    // The client accepts what a run delivered once its own save holds it.
-                    _ if persistence == Duty::Client => {}
                     Some(true) => {
                         let mut claimed =
                             owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
@@ -9664,7 +9551,6 @@ async fn spawn_prepared_session(
         store: host_store,
         writer: host_writer,
         selection: host_selection,
-        persistence: host_persistence,
         run_gate: host_run_gate,
         restore_guard: params.tab.restore_guard.clone(),
         submission_refusal: host_submission_refusal,
@@ -11901,7 +11787,7 @@ mod tests {
         let lease = Arc::new(SessionLease::acquire(&dir, session_id()).unwrap());
         let mut session = StoredSession::new(MODEL_SPEC, CWD);
         session.id = session_id();
-        let mut store = SessionStore::from_session(dir, session, true, lease, Duty::Runtime);
+        let mut store = SessionStore::from_session(dir, session, true, lease);
         let publication = store.permission_publication().unwrap();
         let initial = publication.snapshot().unwrap();
         assert!(initial.revision.row_present);
@@ -12282,7 +12168,6 @@ mod tests {
             MODEL_SPEC,
             lease,
             expected_remote.then_some(&remote),
-            Duty::Runtime,
         );
         assert!(matches!(
             result,
@@ -12302,7 +12187,7 @@ mod tests {
         current.set_title("current".into());
         current.save(&dir).unwrap();
         let lease = Arc::new(SessionLease::acquire(&dir, stale.id).unwrap());
-        let mut store = SessionStore::from_session(dir, stale, false, lease, Duty::Runtime);
+        let mut store = SessionStore::from_session(dir, stale, false, lease);
         store.session.set_title("stale".into());
 
         let error = store.save().unwrap_err();
@@ -13378,21 +13263,36 @@ return { report: first.output };
                 None => None,
             };
             let lease = Arc::new(SessionLease::acquire(&self.state_dir, session_id()).unwrap());
-            let mut store = SessionStore::open_in_with_lease(
-                self.state_dir.clone(),
-                session_id(),
-                &cwd.to_string_lossy(),
-                MODEL_SPEC,
-                Arc::clone(&lease),
-                binding.as_ref(),
+            let mut store = if self.handed {
                 // A front end hands its session over before it ever wrote it.
-                if self.handed {
-                    Duty::Client
-                } else {
-                    self.tab.persistence
-                },
-            )
-            .unwrap();
+                let mut session = binding.as_ref().map_or_else(
+                    || StoredSession::new(MODEL_SPEC, &cwd.to_string_lossy()),
+                    |binding| {
+                        StoredSession::new_with_workspace(
+                            MODEL_SPEC,
+                            &cwd.to_string_lossy(),
+                            binding.clone(),
+                        )
+                    },
+                );
+                session.id = session_id();
+                SessionStore::from_session(
+                    self.state_dir.clone(),
+                    session,
+                    true,
+                    Arc::clone(&lease),
+                )
+            } else {
+                SessionStore::open_in_with_lease(
+                    self.state_dir.clone(),
+                    session_id(),
+                    &cwd.to_string_lossy(),
+                    MODEL_SPEC,
+                    Arc::clone(&lease),
+                    binding.as_ref(),
+                )
+                .unwrap()
+            };
             if let Some(seed) = self.seed_store {
                 seed(&mut store);
             }
@@ -16107,22 +16007,15 @@ return { report: first.output };
         });
     }
 
-    /// A client that writes the session's record restores the saved queue itself, so the session
-    /// holds none of it.
-    #[test_case(Duty::Runtime, &[PROMPT] ; "the_runtime_writer_holds_it")]
-    #[test_case(Duty::Client, &[] ; "a_client_writer_restores_it_itself")]
-    fn a_saved_queue_comes_back_only_while_the_runtime_writes_the_record(
-        persistence: Duty,
-        expected: &[&str],
-    ) {
+    #[test]
+    fn a_saved_queue_comes_back_while_the_runtime_writes_the_record() {
         smol::block_on(async {
-            let mut session = WorkflowSession::new(false);
+            let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
             handle.queue.sender().set_paused(true);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             shutdown_interactive(handle).await;
 
-            session.tab.persistence = persistence;
             let handle = session.spawn(false).await;
             let listing = handle.queue.listing();
             shutdown_interactive(handle).await;
@@ -16133,7 +16026,7 @@ return { report: first.output };
                     .iter()
                     .map(|entry| entry.summary.as_str())
                     .collect::<Vec<_>>(),
-                expected
+                [PROMPT]
             );
         });
     }
@@ -17962,16 +17855,10 @@ return { report: first.output };
         });
     }
 
-    #[test_case(Duty::Runtime ; "while_the_runtime_saves_the_record_first")]
-    #[test_case(Duty::Client ; "while_its_client_stores_the_record")]
-    fn a_fork_never_holds_the_record_while_the_writer_stalls(persistence: Duty) {
+    #[test]
+    fn a_fork_never_holds_the_record_while_the_writer_stalls() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence,
-                ..TabRuntime::default()
-            });
-            let other = session.project.with_file_name("other");
-            std::fs::create_dir_all(&other).unwrap();
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
             let paused = handle.writer.upgrade().unwrap().pause();
             let (reply, forking) = ControlReply::channel();
@@ -17986,34 +17873,14 @@ return { report: first.output };
                 )
                 .unwrap();
 
-            let forked = match persistence {
-                Duty::Runtime => {
-                    within(FORK_ASKED_NO_SAVE, paused.passes().recv_async())
-                        .await
-                        .unwrap();
-                    drop(within(RECORD_HELD, handle.store.upgrade().unwrap().lock()).await);
-                    drop(paused);
-                    within(NO_CONTROL_REPLY, forking.recv_async())
-                        .await
-                        .unwrap()
-                }
-                Duty::Client => {
-                    let moved = transition(
-                        &handle,
-                        Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
-                            cwd: other,
-                            permissions: PermissionsConfig::default(),
-                        })),
-                    )
-                    .await;
-                    assert!(moved.is_ok(), "{RECORD_HELD}: {moved:?}");
-                    let forked = within(NO_CONTROL_REPLY, forking.recv_async())
-                        .await
-                        .unwrap();
-                    drop(paused);
-                    forked
-                }
-            };
+            within(FORK_ASKED_NO_SAVE, paused.passes().recv_async())
+                .await
+                .unwrap();
+            drop(within(RECORD_HELD, handle.store.upgrade().unwrap().lock()).await);
+            drop(paused);
+            let forked = within(NO_CONTROL_REPLY, forking.recv_async())
+                .await
+                .unwrap();
             shutdown_interactive(handle).await;
 
             assert!(forked.is_ok(), "{RECORD_HELD}");
@@ -21674,13 +21541,8 @@ return { report: first.output };
             let unsaved = StoredSession::new(MODEL_SPEC, &fixture.project().to_string_lossy());
             let session = unsaved.id;
             let lease = Arc::new(SessionLease::acquire(fixture.state_dir(), session).unwrap());
-            let store = SessionStore::from_session(
-                fixture.state_dir().clone(),
-                unsaved,
-                true,
-                lease,
-                Duty::Runtime,
-            );
+            let store =
+                SessionStore::from_session(fixture.state_dir().clone(), unsaved, true, lease);
             let (work, automations, host, store) = served(&fixture, store).await;
 
             automations.handle().request(arm(GREETER)).await.unwrap();
@@ -22580,18 +22442,14 @@ return { report: first.output };
         });
     }
 
-    /// The TUI saves a continuation limit as it is set, so a session its runtime writes is
-    /// saved before the change is answered, and one its client writes is left to the client.
-    #[test_case(Duty::Runtime, Some(GOAL_LIMIT) ; "by_its_runtime")]
-    #[test_case(Duty::Client, None ; "by_its_client")]
-    fn a_continuation_limit_is_saved_as_it_is_set(persistence: Duty, saved: Option<u32>) {
+    /// The TUI saves a continuation limit as it is set, so the session is saved before the
+    /// change is answered.
+    #[test]
+    fn a_continuation_limit_is_saved_as_it_is_set() {
         const SAVED_AS_SET: &str =
             "a continuation limit is stored by whoever writes the session, as it is set";
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
 
             let answered = command(&handle, |reply| {
@@ -22607,7 +22465,7 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert!(answered.is_ok(), "{SAVED_AS_SET}: {answered:?}");
-            assert_eq!(stored, saved, "{SAVED_AS_SET}");
+            assert_eq!(stored, Some(GOAL_LIMIT), "{SAVED_AS_SET}");
         });
     }
 
@@ -22665,18 +22523,12 @@ return { report: first.output };
             .map(|stored| (stored.model, stored.meta.thinking, stored.meta.fast))
     }
 
-    /// A tab commits its pick as it lands, so a session its runtime writes reopens on a pick
-    /// no run took, and one its client writes is left to the client.
-    #[test_case(Duty::Runtime, true ; "by_its_runtime")]
-    #[test_case(Duty::Client, false ; "by_its_client")]
-    fn a_pick_no_run_took_is_stored_as_it_is_committed(persistence: Duty, stored: bool) {
+    /// A tab commits its pick as it lands, so its session reopens on a pick no run took.
+    #[test]
+    fn a_pick_no_run_took_is_stored_as_it_is_committed() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
-            let before = stored_selection(&session);
 
             let answered = commit_pick(&handle).await;
             let after = stored_selection(&session);
@@ -22688,11 +22540,7 @@ return { report: first.output };
                 Some(ThinkingConfig::Adaptive.into()),
                 true,
             ));
-            assert_eq!(
-                after,
-                if stored { picked } else { before },
-                "{PICK_NOT_STORED}"
-            );
+            assert_eq!(after, picked, "{PICK_NOT_STORED}");
         });
     }
 
@@ -23182,44 +23030,6 @@ return { report: first.output };
         });
     }
 
-    #[test_case(true ; "while_another_holds_its_record")]
-    #[test_case(false ; "while_its_writer_stalls")]
-    fn a_session_its_client_stores_is_named_at_once(record_held: bool) {
-        const TITLE: &str = "named while storage stalls";
-        const NAMED_AT_ONCE: &str =
-            "a client that stores the record must never wait on it or a save to name the session";
-        smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence: Duty::Client,
-                ..TabRuntime::default()
-            });
-            let handle = session.spawn(false).await;
-            let controller = handle.events.subscribe();
-            let store = handle.store.upgrade().unwrap();
-            let held = if record_held {
-                Some(store.lock().await)
-            } else {
-                None
-            };
-            let paused = (!record_held).then(|| handle.writer.upgrade().unwrap().pause());
-
-            let (reply, response) = ControlReply::channel();
-            handle
-                .request(
-                    SessionCommand::SetTitle {
-                        title: TITLE.into(),
-                        reply,
-                    }
-                    .into(),
-                )
-                .unwrap();
-            assert!(matches!(response.try_recv(), Ok(Ok(()))), "{NAMED_AT_ONCE}");
-            drop((held, paused));
-            state_changes(&controller, TITLE).await;
-            shutdown_interactive(handle).await;
-        });
-    }
-
     /// What the session answered `request` with before the caller's next step, if it did.
     fn answered_at_once<T: Send + 'static>(
         handle: &InteractiveHandle,
@@ -23232,22 +23042,15 @@ return { report: first.output };
         response.try_recv().ok()?.ok()
     }
 
-    #[test_case(Duty::Client, true, true ; "set_while_another_holds_the_record_its_client_stores")]
-    #[test_case(Duty::Client, true, false ; "set_while_the_writer_its_client_saves_through_stalls")]
-    #[test_case(Duty::Client, false, true ; "cleared_while_another_holds_the_record_its_client_stores")]
-    #[test_case(Duty::Client, false, false ; "cleared_while_the_writer_its_client_saves_through_stalls")]
-    #[test_case(Duty::Runtime, true, true ; "set_while_another_holds_its_record")]
-    #[test_case(Duty::Runtime, true, false ; "set_while_its_writer_stalls")]
-    #[test_case(Duty::Runtime, false, true ; "cleared_while_another_holds_its_record")]
-    #[test_case(Duty::Runtime, false, false ; "cleared_while_its_writer_stalls")]
-    fn a_goal_change_never_waits_on_the_record(persistence: Duty, set: bool, record_held: bool) {
+    #[test_case(true, true ; "set_while_another_holds_its_record")]
+    #[test_case(true, false ; "set_while_its_writer_stalls")]
+    #[test_case(false, true ; "cleared_while_another_holds_its_record")]
+    #[test_case(false, false ; "cleared_while_its_writer_stalls")]
+    fn a_goal_change_never_waits_on_the_record(set: bool, record_held: bool) {
         const CHANGED_AT_ONCE: &str =
             "a goal set or cleared must never wait on the record or a save to answer";
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
             handle.goal.set(GOAL).unwrap();
             let store = handle.store.upgrade().unwrap();
@@ -23279,25 +23082,17 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert!(answered, "{CHANGED_AT_ONCE}");
-            let expected: &[&str] = match (persistence, set) {
-                (Duty::Client, _) => &[],
-                (Duty::Runtime, true) => &[GOAL, OTHER_GOAL],
-                (Duty::Runtime, false) => &[GOAL],
-            };
+            let expected: &[&str] = if set { &[GOAL, OTHER_GOAL] } else { &[GOAL] };
             assert_eq!(logged, expected, "{GOAL_SET_LOGGED}");
         });
     }
 
-    #[test_case(Duty::Runtime ; "the_runtime_saves_it")]
-    #[test_case(Duty::Client ; "its_client_saves_it")]
-    fn a_stopped_task_takes_a_switch_for_its_next_continuation(persistence: Duty) {
+    #[test]
+    fn a_stopped_task_takes_a_switch_for_its_next_continuation() {
         const STOPPED_TASK: &str = "stopped-task";
         const RETARGETED: &str = "a stopped task must keep a switch for its next continuation";
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
             let history = handle.shares.subagent_history.clone();
             history.reserve(STOPPED_TASK).unwrap().complete(Vec::new());
@@ -23318,14 +23113,12 @@ return { report: first.output };
                 .spec()
                 .and_then(|spec| spec.thinking.clone());
             assert_eq!(held, switched, "{RETARGETED}");
-            if persistence == Duty::Runtime {
-                let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
-                assert_eq!(
-                    stored.subagent_task_specs()[STOPPED_TASK].thinking,
-                    switched,
-                    "{RETARGETED}"
-                );
-            }
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(
+                stored.subagent_task_specs()[STOPPED_TASK].thinking,
+                switched,
+                "{RETARGETED}"
+            );
         });
     }
 
@@ -23335,10 +23128,7 @@ return { report: first.output };
     #[test_case(false ; "a_stopped_task_is_retargeted")]
     fn a_task_switch_answers_what_it_did(running: bool) {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence: Duty::Client,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
             let history = handle.shares.subagent_history.clone();
             history.reserve(CHILD_TASK).unwrap().complete(Vec::new());
@@ -23379,58 +23169,16 @@ return { report: first.output };
     }
 
     #[test]
-    fn a_session_its_client_stores_moves_while_its_writer_stalls() {
-        const MOVED_AT_ONCE: &str =
-            "a client that stores the record must never wait on a save for its session to move";
+    fn a_session_writes_its_record() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence: Duty::Client,
-                ..TabRuntime::default()
-            });
-            let other = session.project.with_file_name("other");
-            std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn(false).await;
-            let paused = handle.writer.upgrade().unwrap().pause();
-
-            let moved = transition(
-                &handle,
-                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
-                    cwd: other,
-                    permissions: PermissionsConfig::default(),
-                })),
-            )
-            .await;
-            drop(paused);
-            shutdown_interactive(handle).await;
-
-            assert!(moved.is_ok(), "{MOVED_AT_ONCE}: {moved:?}");
-        });
-    }
-
-    #[test_case(Duty::Runtime ; "the_runtime_stores_the_session")]
-    #[test_case(Duty::Client ; "the_client_keeps_the_record")]
-    fn a_session_writes_its_record_unless_its_client_does(persistence: Duty) {
-        smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                persistence,
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(false).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
             let stored = StoredSession::load(session_id(), &session.state_dir);
-            match persistence {
-                Duty::Runtime => assert!(!stored.unwrap().messages().is_empty(), "{RECORD_KEPT}"),
-                Duty::Client => assert!(
-                    matches!(
-                        stored,
-                        Err(SessionError::Storage(StorageError::NotFound(_)))
-                    ),
-                    "{RECORD_KEPT}"
-                ),
-            }
+            assert!(!stored.unwrap().messages().is_empty(), "{RECORD_KEPT}");
         });
     }
 
@@ -24836,8 +24584,6 @@ return { report: first.output };
     }
 
     const NO_BACKGROUND: &str = "a tab that asks for no background tasks must start without them";
-    const CLIENT_SAVES: &str =
-        "a session whose client writes its record must leave its automations' saves to the client";
     const PLAN_ENTRY: &str = "a move into plan must stop workflow runs only where the tab drains";
     const HANDED_STORAGE: &str =
         "an attached session must keep its record where its front end keeps it";
@@ -24859,39 +24605,6 @@ return { report: first.output };
             shutdown_interactive(handle).await;
 
             assert_eq!(started, !without_background, "{NO_BACKGROUND}");
-        });
-    }
-
-    #[test]
-    fn a_client_that_writes_the_record_saves_it_before_an_arming_binds() {
-        smol::block_on(async {
-            let mut session = AutomatedSession::new();
-            session.session.tab.persistence = Duty::Client;
-            session.session.tab.client_automations = Some(Arc::new(ClientAutomations::default()));
-            session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let feed = handle.automation_feed.take().expect(CLIENT_SAVES);
-            let automations = handle.runtimes().automations().expect(NO_AUTOMATIONS);
-            automations.handle().request(arm(GREETER)).await.unwrap();
-            within(CLIENT_SAVES, async {
-                while !matches!(feed.next_automation().await, AutomationEvent::SaveSession) {}
-            })
-            .await;
-            let state_dir = &session.session.state_dir;
-            let saved_before = StoredSession::load(session_id(), state_dir).is_ok();
-            let mut record =
-                StoredSession::new(MODEL_SPEC, &session.session.project.to_string_lossy());
-            record.id = session_id();
-            record.save(state_dir).unwrap();
-            automations.handle().signal(SessionSignal::Saved);
-            within(
-                CLIENT_SAVES,
-                firing(&feed, GREETER, FiringStatus::Completed),
-            )
-            .await;
-            eof(handle).await;
-
-            assert!(!saved_before, "{CLIENT_SAVES}");
         });
     }
 

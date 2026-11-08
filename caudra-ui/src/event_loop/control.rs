@@ -1466,7 +1466,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
-    use caudra_agent::headless::{Duty, GuideError, RewindError, TitleError};
+    use caudra_agent::headless::{GuideError, RewindError, TitleError};
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
     use caudra_agent::mcp::start_with_config;
@@ -1550,9 +1550,8 @@ mod tests {
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        idle_runtime_saved_by, idle_runtime_tripwired, idle_runtime_with_context,
-        idle_runtime_written, quiet_event_loop, stored_runtime_prepared, stored_runtime_written,
-        tripwire_writer, undrawn_terminal,
+        idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
+        stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
         EventLoop, Handoff, PendingRelocation, SessionRuntime, SessionTransition, SpawnCtx, Wake,
@@ -2473,7 +2472,7 @@ mod tests {
             },
             Message::user(LOCAL_PROMPT.into()),
         ]);
-        let (runtime, ctx) = stored_runtime_written(|app, _| {
+        let (runtime, ctx) = stored_runtime_prepared(|app, _| {
             app.state.session_mut().replace_messages(items.clone());
         });
         (runtime, ctx, items)
@@ -2484,7 +2483,7 @@ mod tests {
     fn history_control_refuses_busy_workspace_sibling_without_partial_restore(native: bool) {
         let (runtime, ctx, items) = history_runtime();
         let mut sessions = vec![runtime];
-        sessions.push(idle_runtime_written().0);
+        sessions.push(idle_runtime_with_context().0);
         sessions[1].app.status = Status::Streaming;
         let blocker = sessions[1].id();
         let before = sessions[0].app.run_id;
@@ -2579,7 +2578,7 @@ mod tests {
     fn history_control_drains_sibling_fifo_before_reserving_workspace() {
         let (runtime, ctx, items) = history_runtime();
         let mut sessions = vec![runtime];
-        sessions.push(idle_runtime_written().0);
+        sessions.push(idle_runtime_with_context().0);
         let (queue, receiver) = shared_queue::queue();
         sessions[1].app.queue.set_shared(queue.clone());
         sessions[1].handles.queue = queue;
@@ -2915,32 +2914,6 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    #[test]
-    fn a_remote_rebind_never_waits_on_the_shared_writer() {
-        const REBIND_STALLED: &str =
-            "the tab's runtime must move the workspace without waiting on the shared writer";
-        let (mut runtime, mut ctx) = idle_runtime_saved_by(Duty::Client);
-        let target = remote_rebind_target(&mut runtime, &mut ctx);
-        let paused = SessionWriter::shared(&runtime.app.storage).pause();
-        let (rebound, done) = flume::bounded(1);
-        let watchdog = thread::spawn(move || {
-            let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
-            drop(paused);
-            stalled
-        });
-
-        let receipt = runtime
-            .handles
-            .request_rebind(target, &runtime.app)
-            .unwrap()
-            .recv();
-        let _ = rebound.send(());
-
-        assert!(!watchdog.join().unwrap(), "{REBIND_STALLED}");
-        receipt.unwrap().unwrap();
-        runtime.handles.cancel();
-    }
-
     /// The tab's runtime, but for a workspace rebind, which it takes up once the test opens
     /// the gate.
     struct GatedRebind {
@@ -3073,7 +3046,7 @@ mod tests {
     #[test]
     fn a_remote_cd_never_waits_on_the_session_save() {
         const CD_STALLED: &str = "a remote cd must not wait on the shared writer";
-        let (mut runtime, mut ctx) = idle_runtime_written();
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         let paused = ctx.storage_writer.pause();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
@@ -3099,14 +3072,13 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
-    #[test_case(Duty::Client; "client_writes")]
-    #[test_case(Duty::Runtime; "runtime_writes")]
-    fn a_remote_cd_is_stored_by_whoever_writes_the_session(persistence: Duty) {
-        let (mut runtime, mut ctx) = idle_runtime_tripwired(persistence);
+    #[test]
+    fn a_remote_cd_is_stored_by_the_runtime_writing_the_session() {
+        let (mut runtime, mut ctx) = idle_runtime_tripwired();
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         // The tab's own writer shares the runtime's lineage, so a write of its own would land
         // unnoticed: held, it shows the tab never waits on it.
-        let _held = (persistence == Duty::Runtime).then(|| ctx.storage_writer.pause());
+        let _held = ctx.storage_writer.pause();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -3122,7 +3094,7 @@ mod tests {
     /// so the tab's thread neither saves nor waits on a save, even one its writer holds.
     #[test]
     fn a_first_run_leaves_publishing_permissions_to_the_runtime_writing_it() {
-        let (mut runtime, ctx) = idle_runtime_tripwired(Duty::Runtime);
+        let (mut runtime, ctx) = idle_runtime_tripwired();
         let stored = ctx.storage_writer.generation();
         let (released, watchdog) = release_after(ctx.storage_writer.pause());
 
@@ -3145,7 +3117,7 @@ mod tests {
 
     #[test]
     fn a_runtime_tab_without_client_state_admits_its_first_run() {
-        let (mut runtime, _ctx) = idle_runtime_written();
+        let (mut runtime, _ctx) = idle_runtime_with_context();
         runtime.app.client_state_sink = None;
 
         let admitted = runtime.app.admit_run();
@@ -3172,7 +3144,7 @@ mod tests {
 
     #[test]
     fn a_relocating_exit_leaves_a_session_to_the_runtime_writing_it() {
-        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (runtime, ctx, _, _) = scripted_tab();
         let cwd = PathBuf::from(&runtime.app.state.session.cwd);
         let reload = tab_roots_only(&cwd);
         let mut terminal = undrawn_terminal();
@@ -3231,7 +3203,7 @@ mod tests {
     /// reopens on the model, thinking and speed the tab picked though no run took them.
     #[test]
     fn a_runtime_tab_reopens_on_a_pick_no_run_took() {
-        let (mut runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (mut runtime, ctx, _, _) = scripted_tab();
         let id = runtime.id();
         let storage = ctx.storage.clone();
         runtime
@@ -3438,32 +3410,17 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
-    /// A tab whose two turns each recorded a change in a scripted store.
-    fn scripted_runtime(
-        (mut runtime, ctx): (SessionRuntime, SpawnCtx),
-    ) -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
-        let turns = two_turns();
-        runtime.app.shared_history = None;
-        let changes = script(&mut runtime.app, &turns);
-        (runtime, ctx, turns, changes)
-    }
-
-    /// [`scripted_runtime`] for a tab whose session `persistence` writes: a runtime that writes
-    /// it restores the session through the scripted store itself.
-    fn scripted_tab(persistence: Duty) -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
-        if persistence == Duty::Client {
-            return scripted_runtime(idle_runtime_saved_by(Duty::Client));
-        }
+    /// A tab over [`two_turns`] whose runtime restores the session through the scripted store.
+    fn scripted_tab() -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
         runtime_scripted_tab(|_, _, _| {})
     }
 
-    /// [`scripted_tab`] for a runtime that writes the session, with [`tripwire_writer`] in
-    /// the tab.
+    /// [`scripted_tab`] with [`tripwire_writer`] in the tab.
     fn tripwired_tab() -> (SessionRuntime, SpawnCtx, Turns, Arc<ScriptedChanges>) {
         runtime_scripted_tab(|_, _, ctx| tripwire_writer(ctx))
     }
 
-    /// The tab [`scripted_tab`] opens for a runtime that writes its session, over a store
+    /// The tab [`scripted_tab`] opens, over a store
     /// `leave` leaves as it was found, before the tab opens with `ctx`.
     fn runtime_scripted_tab(
         leave: impl FnOnce(&ScriptedChanges, &Turns, &mut SpawnCtx),
@@ -3481,7 +3438,6 @@ mod tests {
             let service: Arc<dyn WorkspaceChangeService> = changes.clone();
             ctx.change_stores =
                 ChangeStores::new(Some(Arc::new(move |_: &Path| Some(Arc::clone(&service)))));
-            ctx.persistence = Duty::Runtime;
             scripted = Some(changes);
         });
         (runtime, ctx, turns, scripted.unwrap())
@@ -3564,7 +3520,7 @@ mod tests {
     #[test_case(Asked::Unrevert ; "unrevert")]
     #[test_case(Asked::Rewind ; "rewind")]
     fn a_controller_revert_never_waits_on_the_change_service(asked: Asked) {
-        let (runtime, ctx, turns, changes) = scripted_tab(Duty::Runtime);
+        let (runtime, ctx, turns, changes) = scripted_tab();
         let (reply, answer) = ControlReply::channel();
         let request = asked.request(&turns, reply).into();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
@@ -3589,10 +3545,9 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
-    #[test_case(Duty::Client ; "client_writes")]
-    #[test_case(Duty::Runtime ; "runtime_writes")]
-    fn a_tui_revert_never_waits_on_the_change_service(persistence: Duty) {
-        let (runtime, ctx, turns, changes) = scripted_tab(persistence);
+    #[test]
+    fn a_tui_revert_never_waits_on_the_change_service() {
+        let (runtime, ctx, turns, changes) = scripted_tab();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -3619,7 +3574,7 @@ mod tests {
 
     #[test]
     fn a_tab_whose_runtime_writes_it_rewinds_and_unreverts_through_that_runtime() {
-        let (runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (runtime, ctx, _, _) = scripted_tab();
         let id = runtime.id();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
@@ -3787,7 +3742,7 @@ mod tests {
 
     #[test]
     fn a_controller_rewind_waited_out_holds_the_workspace_its_runtime_asks_for() {
-        let (mut runtime, ctx, _, _) = scripted_tab(Duty::Runtime);
+        let (mut runtime, ctx, _, _) = scripted_tab();
 
         let rewound = runtime.control(
             |reply| SessionCommand::Rewind {
@@ -3811,11 +3766,13 @@ mod tests {
         let (runtime, ctx, _, changes) = runtime_scripted_tab(|changes, turns, ctx| {
             interrupted = Some(changes.left_unsettled(turns));
             tripwire_writer(ctx);
-            opening = Some(release_after(ctx.storage_writer.pause()));
+            let paused = ctx.storage_writer.pause();
+            opening = Some((paused.passes().clone(), release_after(paused)));
         });
-        let (opened, watchdog) = opening.unwrap();
+        let (passes, (opened, watchdog)) = opening.unwrap();
         let _ = opened.send(());
-        let stalled = watchdog.join().unwrap();
+        watchdog.join().unwrap();
+        let waited = !passes.is_empty();
         let stored = AppSession::load(runtime.id(), &ctx.storage).unwrap();
         ctx.storage_writer.flushed().recv().unwrap().unwrap();
         let wrote = ctx.storage_writer.generation();
@@ -3825,7 +3782,7 @@ mod tests {
         let gaps =
             |meta: &SessionMeta| meta.unrecorded.iter().map(|gap| gap.at).collect::<Vec<_>>();
 
-        assert!(!stalled && wrote == 0, "{TAB_WROTE_AT_OPEN}");
+        assert!(!waited && wrote == 0, "{TAB_WROTE_AT_OPEN}");
         assert_eq!(changes.calls(), [Call::AbandonOpen]);
         assert!(stored.meta.pending_revert.is_some());
         assert_eq!(gaps(&stored.meta), [interrupted.unwrap()]);
@@ -3846,7 +3803,7 @@ mod tests {
 
     #[test]
     fn a_runtime_closed_with_a_file_revert_previewed_lets_it_go() {
-        let (runtime, ctx, turns, changes) = scripted_tab(Duty::Runtime);
+        let (runtime, ctx, turns, changes) = scripted_tab();
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -3865,7 +3822,7 @@ mod tests {
 
     #[test]
     fn a_prompt_sent_during_a_restore_runs_after_it() {
-        let (mut runtime, ctx, turns, changes) = scripted_tab(Duty::Runtime);
+        let (mut runtime, ctx, turns, changes) = scripted_tab();
         let _receiver = own_queue(&mut runtime);
         let (reply, reverted) = ControlReply::channel();
         let revert = Asked::Revert.request(&turns, reply).into();
@@ -3954,7 +3911,7 @@ mod tests {
     #[test_case(Peer::TakeOver ; "take_over")]
     #[test_case(Peer::Removal ; "removal")]
     fn a_tab_restoring_stays_until_its_restore_lands(peer: Peer) {
-        let (runtime, ctx, turns, changes) = scripted_tab(Duty::Runtime);
+        let (runtime, ctx, turns, changes) = scripted_tab();
         let other = ctx
             .spawn_fresh_runtime(&runtime.app.state.session, None)
             .unwrap();
@@ -4473,7 +4430,7 @@ mod tests {
     #[test_case(false; "guide_unknown_task")]
     #[test_case(true; "interrupt_unknown_task")]
     fn task_guidance_refusal_does_not_enqueue_main_input(interrupt: bool) {
-        let (mut runtime, ctx) = idle_runtime_written();
+        let (mut runtime, ctx) = idle_runtime_with_context();
         let (reply, guided) = ControlReply::channel();
         let guide = SessionCommand::GuideTask {
             task_id: LIVE_TASK.into(),
@@ -4783,8 +4740,8 @@ mod tests {
         use super::{
             EDITED_PROMPT, LIVE_TASK, LOCAL_PROMPT, LoadProgress, Mode, Msg, NO_REPLACEMENT,
             QueueItem, REMOTE_PROMPT, REPLY_DEADLINE, SessionRuntime, SessionTab, SpawnCtx, Status,
-            history_runtime, idle_runtime_with_context, idle_runtime_written, key, own_queue,
-            queue_runtime, queue_submit, queued_message,
+            history_runtime, idle_runtime_with_context, key, own_queue, queue_runtime,
+            queue_submit, queued_message,
         };
 
         const INITIALIZE: u64 = 1;
@@ -5139,13 +5096,7 @@ mod tests {
         }
 
         fn scripted_runtime() -> (Box<SessionRuntime>, SpawnCtx, BtwScript) {
-            scripted_runtime_on(idle_runtime_with_context())
-        }
-
-        /// [`scripted_runtime`] over the tab `(runtime, ctx)`.
-        fn scripted_runtime_on(
-            (runtime, mut ctx): (SessionRuntime, SpawnCtx),
-        ) -> (Box<SessionRuntime>, SpawnCtx, BtwScript) {
+            let (runtime, mut ctx) = idle_runtime_with_context();
             let mut runtime = Box::new(runtime);
             let (provider, script) = gated_provider();
             runtime.handles.model_slot.store(Arc::new(ModelSlot {
@@ -6193,7 +6144,7 @@ mod tests {
         #[test]
         fn an_adopted_owner_lists_workflows_started_by_a_replacement_runtime() {
             smol::block_on(Box::pin(async {
-                let (mut runtime, mut ctx) = idle_runtime_written();
+                let (mut runtime, mut ctx) = idle_runtime_with_context();
                 let _receiver = own_queue(&mut runtime);
                 runtime.app.status = Status::Streaming;
                 let mut runtime = Box::new(runtime);
@@ -6234,7 +6185,7 @@ mod tests {
         #[test]
         fn a_local_cd_restarts_workflows_where_the_session_now_is() {
             smol::block_on(Box::pin(async {
-                let (mut runtime, mut ctx, script) = scripted_runtime_on(idle_runtime_written());
+                let (mut runtime, mut ctx, script) = scripted_runtime();
                 enable_workflows(&mut runtime, &mut ctx);
                 runtime
                     .app
