@@ -33,6 +33,9 @@ use crate::{
 };
 
 const RECORD_BACKPRESSURE: usize = 1;
+/// A link carries keystrokes and their echoes, which Nagle would hold back
+/// until the frame before them is acknowledged.
+const DISABLE_NAGLE: bool = true;
 
 pub trait Records:
     Stream<Item = Result<Bytes>> + Sink<Bytes, Error = LinkError> + Send + Unpin
@@ -212,7 +215,7 @@ impl WebSocketTransport {
             ));
         }
         let (socket, _) =
-            connect_async_with_config(address.as_str(), Some(websocket_config()), false)
+            connect_async_with_config(address.as_str(), Some(websocket_config()), DISABLE_NAGLE)
                 .await
                 .map_err(|error| match error {
                     WebSocketError::Http(response) => LinkError::Refused {

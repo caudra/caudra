@@ -52,7 +52,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use axum::serve::Listener;
+use axum::serve::{Listener, ListenerExt, TapIo};
 use axum::{Extension, Router};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_docs::DocsLibrary;
@@ -64,9 +64,9 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
 #[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -203,6 +203,8 @@ const SIGHUP: &str = "SIGHUP";
 const CTRL_C: &str = "Ctrl+C";
 #[cfg(windows)]
 const CTRL_CLOSE: &str = "console closed";
+
+type WebListener = TapIo<TcpListener, fn(&mut TcpStream)>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -481,7 +483,7 @@ impl Server {
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
             let serving = Serving {
-                web: Pool::new(TcpListener::from_std(listener)?, limits),
+                web: Pool::new(web_listener(TcpListener::from_std(listener)?), limits),
                 #[cfg(unix)]
                 control: control
                     .map(UnixListener::from_std)
@@ -844,7 +846,7 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
 /// The bound listeners and what their accept loops need, moved onto the
 /// server thread.
 struct Serving {
-    web: Pool<TcpListener>,
+    web: Pool<WebListener>,
     #[cfg(unix)]
     control: Option<Pool<UnixListener>>,
     claim: Option<Instance>,
@@ -885,6 +887,19 @@ impl Serving {
             tracing::warn!(budget = ?DRAIN_BUDGET, "dropped connections still open at stop");
         }
         claim
+    }
+}
+
+/// Turns Nagle off on every connection the port accepts, so a keystroke's
+/// echo and other small frames leave at once rather than wait for the ACK
+/// of the frame before them.
+fn web_listener(listener: TcpListener) -> WebListener {
+    listener.tap_io(without_delay as fn(&mut TcpStream))
+}
+
+fn without_delay(stream: &mut TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "a connection kept Nagle on");
     }
 }
 
@@ -1286,6 +1301,20 @@ mod tests {
             matches!(ended, Ok(Err(ServeError::ChangesUnfinished))),
             "{ended:?}"
         );
+    }
+
+    #[test]
+    fn the_web_port_accepts_connections_without_nagle() {
+        let runtime = Builder::new_current_thread().enable_io().build().unwrap();
+        let (stream, _) = runtime.block_on(async {
+            let mut listener =
+                web_listener(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+            let address = listener.local_addr().unwrap();
+            let _client = TcpStream::connect(address).unwrap();
+            listener.accept().await
+        });
+
+        assert!(stream.nodelay().unwrap());
     }
 
     /// Starts a server in a process whose `SIGCHLD` the environment set,
