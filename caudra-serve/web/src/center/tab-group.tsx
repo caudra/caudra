@@ -58,6 +58,7 @@ import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { usePanel } from "@/router"
 import { NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, terminalKey, useApp } from "@/store"
+import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import type { TerminalInfo } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
@@ -72,6 +73,14 @@ export const PREDICT_LABELS: Record<PredictSetting, string> = {
   always: "Always",
   never: "Never",
 }
+export const SCREEN_UPDATES = "Screen updates"
+export const MODE_LABELS: Record<ModeSetting, string> = {
+  adaptive: "On slow connections",
+  raw: "Every byte",
+  sync: "Latest screen",
+}
+export const SYNC_MARK = "sync"
+export const SYNC_NOTE = "Shows the latest screen rather than every byte"
 const PROGRESS_FAILED = 2
 const PROGRESS_PAUSED = 4
 export const NO_DIRECTORY = "Pick a project or open a session first, so the terminal knows where to start."
@@ -156,6 +165,11 @@ function useTabFace(tab: CenterTab): TabFace {
         extra: (
           <>
             {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}
+            {status.sync && !terminal?.exited && (
+              <span title={SYNC_NOTE} className="rounded border px-1 text-[0.65rem] text-muted-foreground" data-testid="terminal-sync">
+                {SYNC_MARK}
+              </span>
+            )}
             {status.progress !== null && !terminal?.exited && <ProgressNote progress={status.progress} />}
             {status.attention && (
               <span role="img" aria-label={NEEDS_ATTENTION} className="size-2 shrink-0 rounded-full bg-primary" data-testid="terminal-attention" />
@@ -253,8 +267,9 @@ function mayAskToNotify(): boolean {
 }
 
 /** A terminal tab's own items: a new terminal where its shell is, the
- * one-time request to notify when a hidden terminal rings or notifies, and
- * when every terminal shows typing before the shell echoes it. */
+ * one-time request to notify when a hidden terminal rings or notifies,
+ * when every terminal shows typing before the shell echoes it, and when it
+ * shows the latest screen rather than every byte. */
 function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
   const context = kind === "context"
   const Item = context ? ContextMenuItem : DropdownMenuItem
@@ -265,6 +280,8 @@ function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: Men
   const RadioItem = context ? ContextMenuRadioItem : DropdownMenuRadioItem
   const predict = useApp((state) => state.terminalPredict)
   const setPredict = useApp((state) => state.setTerminalPredict)
+  const mode = useApp((state) => state.terminalMode)
+  const setMode = useApp((state) => state.setTerminalMode)
   const cwd = useApp((state) => state.terminalStatus[terminalKey(id, node)]?.cwd ?? state.terminals.find((listed) => listed.id === id && nodeOf(listed) === node)?.cwd)
   const refusal = useApp((state) => newTerminalRefusal(state, node))
   const openTerminal = useApp((state) => state.openTerminal)
@@ -284,6 +301,18 @@ function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: Men
             {PREDICT_SETTINGS.map((setting) => (
               <RadioItem key={setting} value={setting}>
                 {PREDICT_LABELS[setting]}
+              </RadioItem>
+            ))}
+          </RadioGroup>
+        </SubContent>
+      </Sub>
+      <Sub>
+        <SubTrigger>{SCREEN_UPDATES}</SubTrigger>
+        <SubContent>
+          <RadioGroup value={mode} onValueChange={(value) => setMode(MODE_SETTINGS.find((setting) => setting === value) ?? mode)}>
+            {MODE_SETTINGS.map((setting) => (
+              <RadioItem key={setting} value={setting}>
+                {MODE_LABELS[setting]}
               </RadioItem>
             ))}
           </RadioGroup>

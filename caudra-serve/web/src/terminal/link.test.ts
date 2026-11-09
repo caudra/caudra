@@ -2,13 +2,19 @@ import { expect, test } from "bun:test"
 
 import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
 import { nodeIdSchema } from "@/lib/node"
-import { HIGH_WATERMARK, LOW_WATERMARK, REPLAY_ALL } from "@/terminal/flow"
+import { type ModeSetting, SLOW_ABOVE_MS, SLOW_FOR_MS } from "@/terminal/adapt"
+import { HIGH_WATERMARK, LOW_WATERMARK, type Mode, REPLAY_ALL } from "@/terminal/flow"
 import { FIRST_INPUT, inputFrames, MAX_INPUT_BODY, MAX_INPUT_BYTES, MAX_PENDING_INPUT, PENDING_INPUT_TTL_MS } from "@/terminal/inputs"
 import { PING_SEEN_MS, PING_UNSEEN_MS } from "@/terminal/rtt"
 import {
   CONTROL_TAG,
   EXITED_CLOSE,
   FELL_BEHIND_CLOSE,
+  FRAME_HEADER_BYTES,
+  FRAME_NUMBER_AT,
+  FRAME_OFFSET_AT,
+  FRAME_PART_TAG,
+  FRAME_TAG,
   INPUT_DROPPED_TEXT,
   OUTPUT_TAG,
   RAW_MODE,
@@ -17,6 +23,7 @@ import {
   SCREEN_RESET,
   SILENCE_NOTICE_MS,
   silenceNotice,
+  SYNC_MODE,
   TerminalGone,
   TerminalLink,
   terminalSocketUrl,
@@ -43,6 +50,8 @@ interface Opened {
   closed: boolean
   /** The cursor its hello asked for output from. */
   cursor: number | undefined
+  /** The mode its hello asked for. */
+  mode: string | undefined
 }
 
 interface SentHello {
@@ -72,9 +81,17 @@ function control(cursor: number, truncated: boolean): Uint8Array {
 /** A link over fake sockets, with what its screen showed and the timers it
  * set, which only `fire` runs. Its screen draws at once, or, with
  * `drawsLater`, only when `draw` says. A test may hand a screen of its own.
- * Each socket opens as soon as the link takes it, unless `opensLater`. */
-function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false, screen?: Screen, opensLater = false) {
+ * Each socket opens as soon as the link takes it, unless `opensLater`. The
+ * link starts with the mode `setting`, else the default. */
+function rig(
+  ticket: LinkDeps["ticket"] = async () => TICKET,
+  drawsLater = false,
+  screen?: Screen,
+  opensLater = false,
+  setting?: ModeSetting
+) {
   const shown: string[] = []
+  const modes: Mode[] = []
   const undrawn: { bytes: number; drawn: () => void }[] = []
   const opened: Opened[] = []
   const ended: number[] = []
@@ -104,6 +121,9 @@ function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false
           get cursor() {
             return (controlsOn(this)[0] as SentHello | undefined)?.hello.cursor
           },
+          get mode() {
+            return (controlsOn(this)[0] as SentHello | undefined)?.hello.mode
+          },
         }
         opened.push(socket)
         if (!opensLater) {
@@ -118,7 +138,12 @@ function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false
       },
       now: () => clock.now,
       ended: (id) => ended.push(id),
-    }
+      moded: (id, mode) => {
+        expect(id).toBe(TERMINAL)
+        modes.push(mode)
+      },
+    },
+    setting
   )
   const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
   const fire = async () => {
@@ -135,7 +160,7 @@ function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false
     await settled()
   }
   const undrawnBytes = () => undrawn.reduce((sum, { bytes }) => sum + bytes, 0)
-  return { link, shown, opened, ended, timers, clock, settled, fire, draw, undrawnBytes }
+  return { link, shown, opened, ended, modes, timers, clock, settled, fire, draw, undrawnBytes }
 }
 
 const FLOOD = "x".repeat(HIGH_WATERMARK + 1)
@@ -732,4 +757,171 @@ test.each([
   [SILENCE_NOTICE_MS + 500, "Last heard from the server 3 s ago"],
 ])("a silence of %p ms says %p", (ms, said) => {
   expect(silenceNotice(ms)).toBe(said)
+})
+
+const FRAME_NUMBER = 5
+const FRAME_AT = 4096
+const SCREEN = "screen"
+const PARTS = ["sc", "re", "en"]
+const SLOW_RTT_MS = SLOW_ABOVE_MS + 1
+
+/** A part of sync frame `number` that shows the output up to `at`. */
+function screenFrame(text: string, number = FRAME_NUMBER, tag = FRAME_TAG, at: bigint = BigInt(FRAME_AT)): Uint8Array {
+  const body = encoder.encode(text)
+  const frame = new Uint8Array(FRAME_HEADER_BYTES + body.length)
+  const header = new DataView(frame.buffer)
+  frame[0] = tag
+  header.setUint32(FRAME_NUMBER_AT, number)
+  header.setBigUint64(FRAME_OFFSET_AT, at)
+  frame.set(body, FRAME_HEADER_BYTES)
+  return frame
+}
+
+const acksOn = (socket: Opened) => controlsOn(socket).filter((control) => "ack" in control)
+
+test("a sync link asks for sync, and acks each frame on its socket once the screen drew it", async () => {
+  const { link, shown, opened, modes, settled, draw } = rig(undefined, true, undefined, false, "sync")
+  await settled()
+
+  opened[0]!.events.frame(screenFrame(SCREEN))
+  const beforeDrawn = acksOn(opened[0]!)
+  await draw()
+
+  expect(opened[0]!.mode).toBe(SYNC_MODE)
+  expect(modes).toEqual([SYNC_MODE])
+  expect(shown).toEqual([SCREEN])
+  expect(beforeDrawn).toEqual([])
+  expect(acksOn(opened[0]!)).toEqual([{ ack: FRAME_NUMBER }])
+  expect(link.shown).toBe(FRAME_AT)
+})
+
+test("a frame in parts shows in one write once its last part came, and acks once", async () => {
+  const { shown, opened, settled } = rig(undefined, false, undefined, false, "sync")
+  await settled()
+
+  for (const part of PARTS.slice(0, -1)) {
+    opened[0]!.events.frame(screenFrame(part, FRAME_NUMBER, FRAME_PART_TAG))
+  }
+  const beforeLast = [...shown]
+  opened[0]!.events.frame(screenFrame(PARTS.at(-1)!))
+
+  expect(beforeLast).toEqual([])
+  expect(shown).toEqual([PARTS.join("")])
+  expect(acksOn(opened[0]!)).toEqual([{ ack: FRAME_NUMBER }])
+})
+
+test("a frame drawn after its socket went acks nowhere", async () => {
+  const { opened, settled, fire, draw } = rig(undefined, true, undefined, false, "sync")
+  await settled()
+
+  opened[0]!.events.frame(screenFrame(SCREEN))
+  opened[0]!.events.closed(DROPPED)
+  await fire()
+  await draw()
+
+  expect(opened.map(acksOn)).toEqual([[], []])
+})
+
+test.each([
+  ["a header cut short", screenFrame("").subarray(0, FRAME_HEADER_BYTES - 1)],
+  ["an offset past a safe integer", screenFrame(SCREEN, FRAME_NUMBER, FRAME_TAG, BigInt(Number.MAX_SAFE_INTEGER) + 1n)],
+  ["output", output(LIVE)],
+  ["a replay's control frame", control(REPLAY_ALL, false)],
+])("a sync socket that sends %s closes, and backs off", async (_, frame) => {
+  const { shown, opened, timers, settled } = rig(undefined, false, undefined, false, "sync")
+  await settled()
+
+  opened[0]!.events.frame(frame)
+
+  expect(opened[0]!.closed).toBe(true)
+  expect(timers.map((timer) => timer.ms)).toEqual([RETRY_FIRST_MS])
+  expect(shown).toEqual([])
+})
+
+test("an echo ack on a sync socket reaches the screen once the frame before it drew", async () => {
+  const draws: (() => void)[] = []
+  const echoed: number[] = []
+  const screen = { write: (_: Uint8Array, drawn: () => void) => draws.push(drawn), echoed: (seq: number) => echoed.push(seq) }
+  const { link, opened, settled } = rig(undefined, false, screen, false, "sync")
+  await settled()
+
+  link.input(TYPED)
+  opened[0]!.events.frame(screenFrame(TYPED))
+  opened[0]!.events.frame(notice({ echoAck: FIRST_INPUT }))
+  const beforeDrawn = [...echoed]
+  for (const drawn of draws) drawn()
+
+  expect(beforeDrawn).toEqual([])
+  expect(echoed).toEqual([FIRST_INPUT])
+})
+
+test("a switch to sync closes the socket and connects one that asks for sync from what the screen shows", async () => {
+  const { link, opened, modes, settled } = await live()
+  opened[0]!.events.frame(output(LIVE))
+
+  link.setMode("sync")
+  await settled()
+
+  expect(opened[0]!.closed).toBe(true)
+  expect(opened.map((socket) => [socket.mode, socket.cursor])).toEqual([
+    [RAW_MODE, REPLAY_ALL],
+    [SYNC_MODE, LIVE.length],
+  ])
+  expect(modes).toEqual([RAW_MODE, SYNC_MODE])
+})
+
+test("a switch before the first ticket came opens one socket, in the new mode", async () => {
+  const { link, opened, settled } = rig()
+
+  link.setMode("sync")
+  await settled()
+
+  expect(opened.map((socket) => socket.mode)).toEqual([SYNC_MODE])
+})
+
+test("an adaptive link switches to sync once the round trip stayed slow long enough", async () => {
+  const { opened, clock, settled } = rig(undefined, false, undefined, false, "adaptive")
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+
+  for (const at of [SLOW_RTT_MS, SLOW_RTT_MS + SLOW_FOR_MS]) {
+    clock.now = at
+    opened[0]!.events.frame(notice({ pong: at - SLOW_RTT_MS }))
+  }
+  await settled()
+
+  expect(opened.map((socket) => socket.mode)).toEqual([RAW_MODE, SYNC_MODE])
+})
+
+test("an adaptive link that fell behind reconnects in sync at once, with one more ticket", async () => {
+  let tickets = 0
+  const { opened, timers, settled } = rig(async () => {
+    tickets++
+    return TICKET
+  }, false, undefined, false, "adaptive")
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+
+  opened[0]!.events.closed(FELL_BEHIND_CLOSE)
+  await settled()
+
+  expect(tickets).toBe(2)
+  expect(timers.map((timer) => timer.ms)).toEqual([PING_SEEN_MS])
+  expect(opened.map((socket) => socket.mode)).toEqual([RAW_MODE, SYNC_MODE])
+})
+
+test("an adaptive link switches to sync once its backlog built past the low watermark twice", async () => {
+  const backlog = "x".repeat(LOW_WATERMARK + 1)
+  const { opened, settled, draw } = rig(undefined, true, undefined, false, "adaptive")
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+
+  opened[0]!.events.frame(output(backlog))
+  await draw()
+  const afterOne = opened.length
+  opened[0]!.events.frame(output(backlog))
+  await draw()
+
+  expect(afterOne).toBe(1)
+  expect(opened.map((socket) => socket.mode)).toEqual([RAW_MODE, SYNC_MODE])
 })

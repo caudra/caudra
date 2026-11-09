@@ -1,5 +1,6 @@
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
-import { type Closed, type FlowEffect, type FlowEvent, startFlow, step } from "@/terminal/flow"
+import { type Adapt, adapt, type AdaptEvent, DEFAULT_MODE, type ModeSetting, startAdapt } from "@/terminal/adapt"
+import { type Closed, type Flow, type FlowEffect, type FlowEvent, LOW_WATERMARK, type Mode, startFlow, step } from "@/terminal/flow"
 import { InputQueue, type PendingInput } from "@/terminal/inputs"
 import { PING_SEEN_MS, PING_UNSEEN_MS, type Rtt, sampled } from "@/terminal/rtt"
 import { LINK_END_TEXT, linkEnd } from "@/lib/link-end"
@@ -10,8 +11,20 @@ export const TERMINAL_PROTOCOL = "caudra.terminal"
 /** The first byte of each frame the server sends says what the rest is. */
 export const CONTROL_TAG = 0x00
 export const OUTPUT_TAG = 0x01
-/** What the page asks a socket to send: the output byte for byte. */
-export const RAW_MODE = "raw"
+/** A sync frame's last part, or its only one. */
+export const FRAME_TAG = 0x02
+/** A part of a sync frame that more parts follow. */
+export const FRAME_PART_TAG = 0x03
+/** A frame part's tag, then the frame's number in 4 bytes and the output
+ * offset it shows up to in 8, both big-endian. */
+export const FRAME_HEADER_BYTES = 13
+export const FRAME_NUMBER_AT = 1
+export const FRAME_OFFSET_AT = 5
+const MAX_OFFSET = BigInt(Number.MAX_SAFE_INTEGER)
+/** What the page asks a socket to send: the output byte for byte, or frames
+ * of the latest screen. */
+export const RAW_MODE: Mode = "raw"
+export const SYNC_MODE: Mode = "sync"
 /** The terminal exited and the page has all of its output. */
 export const EXITED_CLOSE = 4404
 /** The page read too slowly and the ring dropped output it had not read. */
@@ -57,6 +70,9 @@ export interface LinkDeps {
   now: () => number
   /** The server says the terminal exited, or no longer runs it. */
   ended: (id: number) => void
+  /** The link asks for `mode` from now on. It also says the mode it starts
+   * in. */
+  moded: (id: number, mode: Mode) => void
 }
 
 /** A control frame from the server. */
@@ -129,10 +145,17 @@ function controlFrame(control: object): Uint8Array<ArrayBuffer> {
  * resending it on the next socket, which the server passes to the shell
  * once. Input typed without a socket waits for one. It pings to measure the
  * round trip and to tell a quiet server from a gone one.
+ *
+ * In sync mode a socket sends frames of the latest screen instead, and the
+ * link acks each once the screen drew it. [`adapt`] picks the mode, and a
+ * switch reconnects in the new one.
  */
 export class TerminalLink {
-  private flow = startFlow()
+  private flow: Flow
+  private adaptive: Adapt
   private socket: TerminalSocket | null = null
+  /** Counts connects, so only the latest opens a socket. */
+  private attempts = 0
   /** The socket opened and said hello. */
   private open = false
   private retryMs = RETRY_FIRST_MS
@@ -151,12 +174,15 @@ export class TerminalLink {
   private readonly screen: Screen
   private readonly deps: LinkDeps
 
-  constructor(id: number, screen: Screen, deps: LinkDeps) {
+  constructor(id: number, screen: Screen, deps: LinkDeps, setting: ModeSetting = DEFAULT_MODE) {
     this.id = id
     this.screen = screen
     this.deps = deps
+    this.adaptive = startAdapt(setting)
+    this.flow = startFlow(this.adaptive.mode)
     this.seenAt = deps.now()
     this.heardAt = this.seenAt
+    deps.moded(id, this.flow.mode)
     void this.connect()
   }
 
@@ -207,6 +233,12 @@ export class TerminalLink {
     }
   }
 
+  /** Sets when the terminal shows the latest screen rather than every
+   * byte. */
+  setMode(setting: ModeSetting) {
+    this.retune({ kind: "setting", setting })
+  }
+
   dispose() {
     this.disposed = true
     this.cancelRetry?.()
@@ -215,23 +247,26 @@ export class TerminalLink {
   }
 
   private async connect() {
+    const attempt = ++this.attempts
     let ticket: string
     try {
       ticket = await this.deps.ticket(this.id)
     } catch (error) {
-      this.dispatch({ kind: "closed", why: error instanceof TerminalGone ? "exited" : "dropped" })
+      if (attempt === this.attempts) {
+        this.dispatch({ kind: "closed", why: error instanceof TerminalGone ? "exited" : "dropped" })
+      }
       return
     }
-    if (this.disposed) {
+    if (this.disposed || attempt !== this.attempts) {
       return
     }
     this.dispatch({ kind: "opened" })
-    const cursor = this.flow.cursor
+    const { cursor, mode } = this.flow
     let current: TerminalSocket | null = null
     current = this.deps.openSocket(this.id, ticket, {
       opened: () => {
         if (this.socket === current) {
-          this.opened(cursor)
+          this.opened(cursor, mode)
         }
       },
       frame: (frame) => {
@@ -242,22 +277,22 @@ export class TerminalLink {
       closed: (code) => {
         if (this.socket === current) {
           this.forgetSocket()
-          this.dispatch({ kind: "closed", why: closedBy(code) })
+          this.closed(closedBy(code))
         }
       },
     })
     this.socket = current
   }
 
-  /** Says hello, asking for output from `cursor`, then sends every input
-   * the server has not acknowledged. */
-  private opened(cursor: number) {
+  /** Says hello, asking for `mode` and for output from `cursor`, then
+   * sends every input the server has not acknowledged. */
+  private opened(cursor: number, mode: Mode) {
     this.open = true
     this.heardAt = this.deps.now()
     if (this.inputs.expire(this.heardAt)) {
       this.saidDropped()
     }
-    this.socket?.send(controlFrame({ hello: { client: this.client, seq: this.inputs.first, cursor, mode: RAW_MODE } }))
+    this.socket?.send(controlFrame({ hello: { client: this.client, seq: this.inputs.first, cursor, mode } }))
     this.sendInputs(this.inputs.pending)
     this.inputs.sentAll()
     this.ping()
@@ -298,7 +333,30 @@ export class TerminalLink {
       this.dispatch({ kind: "output", body })
     } else if (frame[0] === CONTROL_TAG) {
       this.control(controlOf(body))
+    } else if (frame[0] === FRAME_TAG || frame[0] === FRAME_PART_TAG) {
+      this.dispatch(screenFrameOf(frame))
     }
+  }
+
+  /** A socket that fell behind may switch the link to sync, which
+   * reconnects it. */
+  private closed(why: Closed) {
+    if (why !== "behind" || !this.retune({ kind: "behind" })) {
+      this.dispatch({ kind: "closed", why })
+    }
+  }
+
+  /** Feeds the link's choice of mode, and switches the flow when it
+   * changed, which it returns. */
+  private retune(event: AdaptEvent): boolean {
+    const before = this.adaptive.mode
+    this.adaptive = adapt(this.adaptive, event)
+    if (this.adaptive.mode === before) {
+      return false
+    }
+    this.deps.moded(this.id, this.adaptive.mode)
+    this.dispatch({ kind: "mode", mode: this.adaptive.mode })
+    return true
   }
 
   private control(control: Control | null) {
@@ -323,19 +381,26 @@ export class TerminalLink {
       case "pong":
         if (control.clock <= this.heardAt) {
           this.roundTrip = sampled(this.roundTrip, this.heardAt - control.clock)
+          this.retune({ kind: "rtt", srtt: this.roundTrip.srtt, now: this.heardAt })
         }
         break
     }
   }
 
+  /** Steps the flow, and tells [`adapt`] when what the screen has not drawn
+   * crossed the low watermark. */
   private dispatch(event: FlowEvent) {
     if (this.disposed) {
       return
     }
+    const before = this.flow.undrawn
     const [flow, effects] = step(this.flow, event)
     this.flow = flow
     for (const effect of effects) {
       this.apply(effect)
+    }
+    if (before <= LOW_WATERMARK && flow.undrawn > LOW_WATERMARK) {
+      this.retune({ kind: "backlog", now: this.deps.now() })
     }
   }
 
@@ -344,6 +409,17 @@ export class TerminalLink {
       case "show": {
         const bytes = effect.output.length
         this.screen.write(effect.output, () => this.dispatch({ kind: "drawn", bytes }))
+        break
+      }
+      case "frame": {
+        this.retryMs = RETRY_FIRST_MS
+        const { socket } = this
+        const ack = controlFrame({ ack: effect.number })
+        this.screen.write(effect.body, () => {
+          if (this.socket === socket) {
+            socket?.send(ack)
+          }
+        })
         break
       }
       case "reset":
@@ -414,6 +490,26 @@ function controlOf(body: Uint8Array): Control | null {
       return typeof value === "number" && Number.isFinite(value) ? { kind, clock: value } : null
   }
   return null
+}
+
+/** A part of a sync frame, or `invalid` for one too short for its header or
+ * with an offset past a safe integer. */
+function screenFrameOf(frame: Uint8Array): FlowEvent {
+  if (frame.length < FRAME_HEADER_BYTES) {
+    return { kind: "invalid" }
+  }
+  const header = new DataView(frame.buffer, frame.byteOffset, FRAME_HEADER_BYTES)
+  const at = header.getBigUint64(FRAME_OFFSET_AT)
+  if (at > MAX_OFFSET) {
+    return { kind: "invalid" }
+  }
+  return {
+    kind: "frame",
+    number: header.getUint32(FRAME_NUMBER_AT),
+    at: Number(at),
+    body: frame.subarray(FRAME_HEADER_BYTES),
+    last: frame[0] === FRAME_TAG,
+  }
 }
 
 function closedBy(code: number): Closed {

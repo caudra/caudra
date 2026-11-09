@@ -8,6 +8,7 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 import { terminalsApi, type TerminalInfo } from "@/terminal/api"
 import {
   openTerminalSocket,
+  SYNC_MODE,
   TerminalGone,
   TerminalLink,
   terminalSocketUrl,
@@ -15,10 +16,12 @@ import {
   type SocketEvents,
   type TerminalSocket,
 } from "@/terminal/link"
+import { DEFAULT_MODE, MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import type { Progress } from "@/terminal/osc"
 import { DEFAULT_PREDICT, PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 
 export const PREDICT_KEY = "caudra-terminal-predict"
+export const MODE_KEY = "caudra-terminal-mode"
 
 /** Opens the socket of `node`'s terminal `id` with a ticket. */
 export type OpenNodeTerminalSocket = (id: number, ticket: string, events: SocketEvents, node: NodeId) => TerminalSocket
@@ -37,9 +40,11 @@ export interface TerminalStatus {
   progress: Progress | null
   /** It rang or notified while hidden, and has not shown since. */
   attention: boolean
+  /** It shows the latest screen rather than every byte. */
+  sync: boolean
 }
 
-export const NO_STATUS: TerminalStatus = { title: null, cwd: null, progress: null, attention: false }
+export const NO_STATUS: TerminalStatus = { title: null, cwd: null, progress: null, attention: false, sync: false }
 
 export function terminalKey(id: number, node: NodeId): string {
   return `${node}/${id}`
@@ -59,7 +64,8 @@ export interface TerminalsState {
   /** Opens the session in Caudra's terminal UI in a new terminal, once the
    * chat here let go of it. */
   openInTerminal: (sessionId: string) => Promise<void>
-  /** Streams `node`'s terminal `id` to `screen` until the link is disposed. */
+  /** Streams `node`'s terminal `id` to `screen` until the link is disposed,
+   * in the mode [`terminalMode`] starts it in. */
   linkTerminal: (id: number, screen: Screen, node?: NodeId) => TerminalLink
   resizeTerminal: (id: number, cols: number, rows: number, node?: NodeId) => void
   /** Keyed by [`terminalKey`]; a terminal nothing was said of has none. */
@@ -69,6 +75,10 @@ export interface TerminalsState {
    * in this browser. */
   terminalPredict: PredictSetting
   setTerminalPredict: (setting: PredictSetting) => void
+  /** When every terminal shows the latest screen rather than every byte,
+   * kept in this browser. */
+  terminalMode: ModeSetting
+  setTerminalMode: (setting: ModeSetting) => void
 }
 
 export const NOT_LINKED_REFUSAL = "This machine is not linked now."
@@ -132,12 +142,22 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function savedPredict(storage: TokenStorage): PredictSetting {
+/** The setting `storage` keeps under `key`, or `fallback` for none it
+ * knows. */
+function saved<Setting extends string>(storage: TokenStorage, key: string, settings: readonly Setting[], fallback: Setting): Setting {
   try {
-    const saved = storage.getItem(PREDICT_KEY)
-    return PREDICT_SETTINGS.find((setting) => setting === saved) ?? DEFAULT_PREDICT
+    const kept = storage.getItem(key)
+    return settings.find((setting) => setting === kept) ?? fallback
   } catch {
-    return DEFAULT_PREDICT
+    return fallback
+  }
+}
+
+function keep(storage: TokenStorage, key: string, setting: string) {
+  try {
+    storage.setItem(key, setting)
+  } catch {
+    // Private browsing and full storage keep the setting for this page only.
   }
 }
 
@@ -243,7 +263,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           setTimeout: deps.setTimeout,
           now: () => performance.now(),
           ended: (terminal) => ended(terminal, node),
-        }),
+          moded: (terminal, mode) => get().updateTerminalStatus(terminal, node, { sync: mode === SYNC_MODE }),
+        }, get().terminalMode),
       resizeTerminal: (id, cols, rows, node = SELF_NODE) => {
         api(node).resize(id, cols, rows).catch((error: unknown) => {
           if (error instanceof TerminalGone) {
@@ -261,14 +282,15 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
         if (Object.entries(change).every(([field, value]) => before[field as keyof TerminalStatus] === value)) return
         set({ terminalStatus: { ...get().terminalStatus, [key]: after } })
       },
-      terminalPredict: savedPredict(deps.storage),
+      terminalPredict: saved(deps.storage, PREDICT_KEY, PREDICT_SETTINGS, DEFAULT_PREDICT),
       setTerminalPredict: (setting) => {
         set({ terminalPredict: setting })
-        try {
-          deps.storage.setItem(PREDICT_KEY, setting)
-        } catch {
-          // Private browsing and full storage keep the setting for this page only.
-        }
+        keep(deps.storage, PREDICT_KEY, setting)
+      },
+      terminalMode: saved(deps.storage, MODE_KEY, MODE_SETTINGS, DEFAULT_MODE),
+      setTerminalMode: (setting) => {
+        set({ terminalMode: setting })
+        keep(deps.storage, MODE_KEY, setting)
       },
     }
   }

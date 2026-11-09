@@ -9,6 +9,7 @@ import {
   newTerminalRefusal,
   NO_TERMINALS_REFUSAL,
   NOT_LINKED_REFUSAL,
+  MODE_KEY,
   NO_STATUS,
   PREDICT_KEY,
   shownTerminals,
@@ -19,6 +20,7 @@ import {
 } from "@/store"
 import { terminalPath, terminalsPath, type TerminalInfo } from "@/terminal/api"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
+import { DEFAULT_MODE } from "@/terminal/adapt"
 import { DEFAULT_PREDICT } from "@/terminal/predict"
 
 const TERMINALS_PATH = terminalsPath()
@@ -261,4 +263,29 @@ test("local echo starts adaptive, and the setting a page picks holds for the nex
 
   expect(before).toBe(DEFAULT_PREDICT)
   expect(rig([], storage).store.getState().terminalPredict).toBe("never")
+})
+
+test("screen updates start with every byte, and the setting a page picks holds for the next page", () => {
+  const storage = memoryStorage()
+  storage.setItem(MODE_KEY, "sometimes")
+  const { store } = rig([], storage)
+  const before = store.getState().terminalMode
+
+  store.getState().setTerminalMode("sync")
+
+  expect(before).toBe(DEFAULT_MODE)
+  expect(rig([], storage).store.getState().terminalMode).toBe("sync")
+})
+
+test("a terminal's status says while its link shows the latest screen", () => {
+  const { store } = rig([])
+  const sync = () => store.getState().terminalStatus[terminalKey(SHOWN, SELF_NODE)]?.sync
+  store.getState().setTerminalMode("sync")
+
+  const link = store.getState().linkTerminal(SHOWN, { write: () => undefined })
+  const linked = sync()
+  link.setMode("raw")
+  link.dispose()
+
+  expect([linked, sync()]).toEqual([true, false])
 })

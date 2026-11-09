@@ -120,6 +120,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const updateStatus = useApp((state) => state.updateTerminalStatus)
   const focusTab = useApp((state) => state.focusCenterTab)
   const predictSetting = useApp((state) => state.terminalPredict)
+  const modeSetting = useApp((state) => state.terminalMode)
   const latestSetting = useRef(predictSetting)
   useEffect(() => {
     const element = host.current
@@ -275,6 +276,9 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     latestSetting.current = predictSetting
     predict.current({ kind: "setting", setting: predictSetting })
   }, [predictSetting])
+  useEffect(() => {
+    linked.current?.setMode(modeSetting)
+  }, [modeSetting])
   useEffect(() => {
     visible.current = shown
     linked.current?.show(seen(shown))

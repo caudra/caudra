@@ -15,6 +15,10 @@ export const OUTPUT_FRAME_BYTES = 64 * 1024
 /** A replay past the ring and one more frame is not one the server sends. */
 export const MAX_REPLAY_BYTES = RING_BYTES + OUTPUT_FRAME_BYTES
 
+/** What a socket asks the server for: the output byte for byte, or frames
+ * of the latest screen. */
+export type Mode = "raw" | "sync"
+
 /** What a link's socket is doing. */
 export type Socket =
   /** Open, or opening. */
@@ -34,7 +38,10 @@ export type Closed = "exited" | "behind" | "dropped" | LinkEnd
 
 /** How far a terminal's output got on its way to the screen. */
 export interface Flow {
-  /** The offset of the output handed to the screen. */
+  /** What the link's sockets ask the server for. */
+  mode: Mode
+  /** The offset of the output handed to the screen, or that the last frame
+   * shows up to. */
   cursor: number
   /** Output handed to the screen, or replayed to it, and not drawn yet. */
   undrawn: number
@@ -43,14 +50,26 @@ export interface Flow {
   replay: Uint8Array[] | null
   /** The one frame that came past the high watermark. */
   held: Uint8Array | null
+  /** The parts of a sync frame that came so far, until its last part. */
+  parts: FrameParts | null
   socket: Socket
+}
+
+export interface FrameParts {
+  number: number
+  bodies: Uint8Array[]
 }
 
 export type FlowEvent =
   | { kind: "opened" }
   | { kind: "output"; body: Uint8Array }
   | { kind: "control"; cursor: number; truncated: boolean }
+  /** A part of a sync socket's frame number `number`, which shows the
+   * screen up to output offset `at`, and whether it is the frame's last. */
+  | { kind: "frame"; number: number; at: number; body: Uint8Array; last: boolean }
   | { kind: "drawn"; bytes: number }
+  /** The link's sockets should ask for `mode` from now on. */
+  | { kind: "mode"; mode: Mode }
   | { kind: "closed"; why: Closed }
   /** The socket sent what the server never sends. */
   | { kind: "invalid" }
@@ -58,6 +77,8 @@ export type FlowEvent =
 
 export type FlowEffect =
   | { kind: "show"; output: Uint8Array }
+  /** Draw a frame, then tell the socket that sent it. */
+  | { kind: "frame"; number: number; body: Uint8Array }
   | { kind: "reset" }
   /** Stop reading the socket; the ring keeps the output for the reconnect. */
   | { kind: "close" }
@@ -66,8 +87,8 @@ export type FlowEffect =
   | { kind: "ended" }
   | { kind: "stopped"; why: LinkEnd }
 
-export function startFlow(): Flow {
-  return { cursor: REPLAY_ALL, undrawn: 0, replay: null, held: null, socket: "open" }
+export function startFlow(mode: Mode = "raw"): Flow {
+  return { mode, cursor: REPLAY_ALL, undrawn: 0, replay: null, held: null, parts: null, socket: "open" }
 }
 
 /**
@@ -77,15 +98,25 @@ export function startFlow(): Flow {
  * The held frame shows, and a socket that went reconnects, only once the
  * screen drew down to [`LOW_WATERMARK`], whatever closed it. A replay counts
  * toward what is undrawn from the moment it arrives.
+ *
+ * A sync socket replays nothing and sends frames, which the server paces by
+ * the page's acks, so they skip the watermarks. A frame may come in parts,
+ * and draws whole once its last part came. A mode switch closes an open
+ * socket and connects one in the new mode as a socket that fell behind
+ * does.
  */
 export function step(flow: Flow, event: FlowEvent): [Flow, FlowEffect[]] {
   switch (event.kind) {
     case "opened":
-      return [{ ...flow, replay: [] }, []]
+      return [{ ...flow, replay: flow.mode === "raw" ? [] : null }, []]
     case "output":
-      return output(flow, event.body)
+      return flow.mode === "raw" ? output(flow, event.body) : refused(flow)
     case "control":
-      return control(flow, event.cursor, event.truncated)
+      return flow.mode === "raw" ? control(flow, event.cursor, event.truncated) : refused(flow)
+    case "frame":
+      return frame(flow, event.number, event.at, event.body, event.last)
+    case "mode":
+      return switched(flow, event.mode)
     case "drawn":
       return drained({ ...flow, undrawn: flow.undrawn - event.bytes }, [])
     case "closed":
@@ -126,10 +157,37 @@ function control(flow: Flow, cursor: number, truncated: boolean): [Flow, FlowEff
   return [{ ...flow, replay: null, cursor }, effects]
 }
 
+/** Collects a frame's parts, and draws the frame once its last came. A
+ * part of another frame before that one's last is not what the server
+ * sends. */
+function frame(flow: Flow, number: number, at: number, body: Uint8Array, last: boolean): [Flow, FlowEffect[]] {
+  if (flow.mode === "raw" || (flow.parts !== null && flow.parts.number !== number)) {
+    return refused(flow)
+  }
+  const bodies = [...(flow.parts?.bodies ?? []), body]
+  if (!last) {
+    return [{ ...flow, parts: { number, bodies } }, []]
+  }
+  return [{ ...flow, parts: null, cursor: at }, [{ kind: "frame", number, body: joined(bodies) }]]
+}
+
+function joined(bodies: Uint8Array[]): Uint8Array {
+  if (bodies.length === 1) {
+    return bodies[0]!
+  }
+  const whole = new Uint8Array(bytesOf(bodies))
+  let at = 0
+  for (const body of bodies) {
+    whole.set(body, at)
+    at += body.length
+  }
+  return whole
+}
+
 /** A socket that fell behind before its control frame came failed to
  * reconnect, so it backs off like one that dropped. */
 function closed(flow: Flow, why: Closed): [Flow, FlowEffect[]] {
-  const gone = { ...flow, replay: null, undrawn: flow.undrawn - bytesOf(flow.replay ?? []) }
+  const gone = withoutSocket(flow)
   switch (why) {
     case "exited":
       return [{ ...gone, socket: "ended" }, [{ kind: "ended" }]]
@@ -144,6 +202,23 @@ function closed(flow: Flow, why: Closed): [Flow, FlowEffect[]] {
     case "version":
       return [{ ...gone, held: null, socket: "stopped" }, [{ kind: "stopped", why }]]
   }
+}
+
+/** A held frame never counted toward the cursor, so the next raw socket
+ * replays it, and a sync socket shows the screen it ended up on. */
+function switched(flow: Flow, mode: Mode): [Flow, FlowEffect[]] {
+  if (mode === flow.mode) {
+    return [flow, []]
+  }
+  if (flow.socket !== "open") {
+    return [{ ...flow, mode }, []]
+  }
+  return drained({ ...withoutSocket(flow), mode, held: null, socket: "drain" }, [{ kind: "close" }])
+}
+
+/** `flow` without the replay or frame parts its socket took with it. */
+function withoutSocket(flow: Flow): Flow {
+  return { ...flow, replay: null, parts: null, undrawn: flow.undrawn - bytesOf(flow.replay ?? []) }
 }
 
 /** Closes a socket that broke the protocol, which then backs off. */
