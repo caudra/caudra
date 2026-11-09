@@ -632,7 +632,6 @@ impl App {
             unsent_steers,
             recovered_queue,
             mode,
-            held,
             keeps_record: _,
         } = self.client_state();
         let queued = recovered_queue.unwrap_or_else(|| {
@@ -675,7 +674,11 @@ impl App {
             queued_messages: queued.prompts,
             queued_message_admissions: queued.admissions,
             queued_messages_together: queued.together,
-            held_queued_messages: held,
+            held_queued_messages: self
+                .queue
+                .held_prompts()
+                .map(|prompt| prompt.stored())
+                .collect(),
             unsent_subagent_messages: unsent_steers,
             thinking: Some(state.thinking.clone().into()),
             fast: state.fast,
@@ -714,8 +717,8 @@ impl App {
     }
 
     /// What this tab keeps that its session's runtime does not: the composer's draft, the
-    /// guidance it has not sent a task yet, a mode it picked that no run has taken yet, the
-    /// prompts it holds back, and the prompts it recovered from a runtime that let them go.
+    /// guidance it has not sent a task yet, a mode it picked that no run has taken yet, and the
+    /// prompts it recovered from a runtime that let them go.
     pub(crate) fn client_state(&self) -> ClientState {
         let draft = self.input_box.draft();
         ClientState {
@@ -757,11 +760,6 @@ impl App {
                 together: self.recoverable_queue_together,
             }),
             mode: (self.state.mode != self.state.applied_mode).then(|| self.state.mode.into()),
-            held: self
-                .queue
-                .held_prompts()
-                .map(|prompt| prompt.stored())
-                .collect(),
             keeps_record: self.conversation_permissions.is_published(),
         }
     }

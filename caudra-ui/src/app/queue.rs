@@ -2388,9 +2388,11 @@ mod tests {
             .last()
             .expect(KEPT);
         assert_eq!(state.mode, Some(StoredMode::from(picked)), "{KEPT}");
+        let mut saved = SessionMeta::default();
+        app.queue.shared.as_ref().unwrap().save(&mut saved);
         assert_eq!(
-            state
-                .held
+            saved
+                .held_queued_messages
                 .iter()
                 .map(|prompt| prompt.text.as_str())
                 .collect::<Vec<_>>(),

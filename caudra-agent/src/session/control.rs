@@ -956,8 +956,8 @@ impl From<ClientSpend> for AgentEvent {
 
 /// What a controller keeps that its session's runtime does not: the composer's draft, the
 /// guidance it has not sent a task yet, a mode it picked that no run has taken yet, and the
-/// prompts it recovered from a runtime that let them go or holds back itself, which the record
-/// keeps in place of the runtime's own while there are any.
+/// prompts it recovered from a runtime that let them go, which the record keeps in place of the
+/// runtime's own while there are any.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientState {
     pub draft: Option<String>,
@@ -966,7 +966,6 @@ pub struct ClientState {
     pub unsent_steers: HashMap<String, Vec<StoredQueuedDraft>>,
     pub recovered_queue: Option<RecoveredQueue>,
     pub mode: Option<StoredMode>,
-    pub held: Vec<StoredQueuedPrompt>,
     /// The controller needs the session's row, whatever the session holds: it published the
     /// session's permissions against it, or waits on this save to move or hand the session
     /// off. A runtime that drops an empty record stores and keeps this one from now on.
@@ -993,9 +992,6 @@ impl ClientState {
             meta.queued_message_admissions
                 .clone_from(&recovered.admissions);
             meta.queued_messages_together = recovered.together;
-        }
-        if !self.held.is_empty() {
-            meta.held_queued_messages.clone_from(&self.held);
         }
         if let Some(mode) = self.mode {
             meta.mode = Some(mode);
