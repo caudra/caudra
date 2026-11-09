@@ -13,6 +13,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { closeBrowserPage, sessionBrowserProject, useSessionBrowserProject } from "@/browser/discovery"
 import { Favicon } from "@/browser/favicon"
+import { attachmentsWaiting } from "@/browser/target"
 import { useCenter } from "@/center/context"
 import { draggedTab, dropZone, endTabDrag, insertionIndex, startTabDrag, useDraggedTab, type DropZone } from "@/center/dnd"
 import {
@@ -242,10 +243,17 @@ function NewTabMenu({ group }: { group: GroupId }) {
   )
 }
 
+/** How many attachments wait in the open chat's draft while `hidden`. */
+function useWaiting(hidden: boolean): number {
+  const { sessionId } = usePanel()
+  return useApp((state) => (hidden && sessionId !== null ? (state.drafts[sessionId]?.attachments.length ?? 0) : 0))
+}
+
 function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: GroupId; shown: boolean; insertBefore: boolean }) {
   const { flat } = useCenter()
   const tab = useApp((state) => state.center.tabs[id])!
   const face = useTabFace(tab)
+  const waiting = useWaiting(tab.kind === "chat" && !shown)
   const focus = useApp((state) => state.focusCenterTab)
   const close = useCloseTab()
   const [coarse] = useState(() => matchMedia(COARSE_POINTER).matches)
@@ -270,11 +278,17 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
             onDragEnd={endTabDrag}
             onClick={() => focus(id)}
             className="flex min-h-9 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
+            aria-label={waiting ? `${face.label}, ${attachmentsWaiting(waiting)}` : undefined}
             {...face.data}
           >
             {face.icon}
             <span className="truncate">{face.label}</span>
             {face.extra}
+            {waiting > 0 && (
+              <span className="rounded-full bg-primary px-1.5 text-[0.65rem] text-primary-foreground tabular-nums" data-testid="chat-waiting">
+                {waiting}
+              </span>
+            )}
           </button>
           {tab.kind !== "chat" && (
             <button

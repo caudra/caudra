@@ -47,6 +47,12 @@ export function syncSessionRoute(router: AppRouter, store: AppStore) {
   })
 }
 
+/** Opens a session's chat, in the panel it last showed. */
+export function useOpenSession(): (sessionId: string) => void {
+  const router = useRouter()
+  return (sessionId) => routerSessionRoute(router, localStorage).write(sessionId)
+}
+
 export function usePanel() {
   const router = useRouter()
   const search = useRouterState({ select: (state) => panelSearch(state.location.search) })

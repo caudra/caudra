@@ -5,12 +5,15 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { ERROR, INFO, LOG_BUTTON, SAVE_BUTTON, WARNING, canvasClick, dragArea, grabFixture, openBrowserTab, shot } from "./grab-page"
-import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY } from "./model"
+import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_REPLY } from "./model"
 
 const exec = promisify(execFile)
 const SAVE_MARGIN = { x: 135, y: 28 }
 const SELECTED = "Text selected in the built-in browser"
 const COPIED_TEXT = "Copied the text"
+const WAITING = "Chat, 2 attachments waiting"
+
+const sessionOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("/")[2] ?? "")
 
 test("browser grabs an element into the composer and shows the page console", async ({ page }, info) => {
   test.setTimeout(120_000)
@@ -126,7 +129,7 @@ test("browser grabs an element into the composer and shows the page console", as
     }
     await canvasClick(page, SAVE_BUTTON, phone)
     await expect.poll(() => grabbed.at(-1)).toBe("#save")
-    const added = page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to the composer/ }).last()
+    const added = page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to / }).last()
     await expect(added).toBeVisible()
     await expect(grab).toHaveAttribute("aria-pressed", "false")
     await page.emulateMedia({ colorScheme: "dark" })
@@ -181,6 +184,70 @@ test("browser grabs an element into the composer and shows the page console", as
           .some((messages) => messages.includes(CITE_FOLLOWUP) && messages.includes(sentSelector) && messages.includes(ERROR))
       )
       .toBe(true)
+    expect(errors).toEqual([])
+  } finally {
+    await app.close()
+  }
+})
+
+test("Send to adds a screenshot to the session chosen for the browser tab", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  test.skip(info.project.name !== "desktop", "Choosing a session works the same on every viewport.")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const project = join(runtime.project, "w8a-send-to")
+  await mkdir(project, { recursive: true })
+  await exec("git", ["init", "-b", "w8a-send-to"], { cwd: project, env: runtime.env })
+  const app = await grabFixture()
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  try {
+    const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+    await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+    await expect(page.getByTestId("new-session-flow")).toBeVisible()
+    if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
+    await page.getByTestId("cwd").fill(project)
+    await page.getByTestId("new-session").click()
+    const input = page.getByTestId("prompt")
+    await input.fill(CITE_PROMPT)
+    await input.press("Enter")
+    await expect(page.getByTestId("agent-message").filter({ hasText: CITE_REPLY })).toBeVisible()
+    const first = sessionOf(page.url())
+
+    await openBrowserTab(page, app.url)
+    const sendTo = page.getByRole("button", { name: /^Send to / })
+    await sendTo.click()
+    await page.getByRole("menuitem", { name: /^New session in / }).click()
+    await expect.poll(() => sessionOf(page.url())).not.toBe(first)
+    const second = sessionOf(page.url())
+
+    await sendTo.click()
+    await expect(page.getByRole("menuitemradio", { name: /^Open chat/ })).toHaveAttribute("aria-checked", "true")
+    await page.locator(`[role="menuitemradio"][data-session-id="${first}"]`).click()
+    await sendTo.click()
+    await expect(page.locator(`[role="menuitemradio"][data-session-id="${first}"]`)).toHaveAttribute("aria-checked", "true")
+    await page.keyboard.press("Escape")
+    expect(sessionOf(page.url())).toBe(second)
+
+    await page.getByRole("button", { name: "Screenshot", exact: true }).click()
+    await page.getByRole("menuitem", { name: "Visible page" }).click()
+    const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
+    await expect(added).toBeVisible()
+    await shot(page, `${info.project.name}-w8a-send-to`)
+    await added.getByRole("button", { name: "Open chat" }).click()
+    await expect.poll(() => sessionOf(page.url())).toBe(first)
+    await expect(page.getByRole("tab", { name: "Chat", exact: true })).toHaveAttribute("aria-selected", "true")
+    await expect(page.getByTestId("attachment-chip").filter({ hasText: "Screenshot of" })).toHaveCount(1)
+    await expect(page.getByTestId("context-chip").filter({ hasText: "Screenshot elements" })).toHaveCount(1)
+
+    await page.getByRole("tab", { name: /Grab fixture/ }).click()
+    await expect(page.getByRole("tab", { name: WAITING })).toBeVisible()
+    await shot(page, `${info.project.name}-w8a-chat-waiting`)
+    await page.goBack()
+    await expect.poll(() => sessionOf(page.url())).toBe(second)
+    await page.getByRole("tab", { name: "Chat", exact: true }).click()
+    await expect(input).toBeVisible()
+    await expect(page.getByTestId("attachment-chip")).toHaveCount(0)
+    await expect(page.getByTestId("context-chip")).toHaveCount(0)
     expect(errors).toEqual([])
   } finally {
     await app.close()

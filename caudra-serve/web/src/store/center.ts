@@ -13,6 +13,7 @@ import {
   reconcileTabs,
   resize,
   splitWith,
+  targetTab,
   type CenterLayout,
   type CenterTab,
   type Edge,
@@ -38,6 +39,8 @@ export interface CenterState {
   resizeCenterSplit: (split: string, sizes: number[]) => void
   reconcileCenterTabs: (drop: (tab: CenterTab) => boolean, add: CenterTab[]) => void
   bindCenterTab: (from: TabId, tab: CenterTab) => void
+  /** The session a browser tab adds to; null follows the open chat. */
+  setBrowserTarget: (id: TabId, sessionId: string | null) => void
 }
 
 export function createCenterSlice(
@@ -75,6 +78,7 @@ export function createCenterSlice(
       resizeCenterSplit: (split, sizes) => update((layout) => resize(layout, split, sizes)),
       reconcileCenterTabs: (drop, add) => update((layout) => reconcileTabs(layout, drop, add)),
       bindCenterTab: (from, tab) => update((layout) => bindTab(layout, from, tab)),
+      setBrowserTarget: (id, sessionId) => update((layout) => targetTab(layout, id, sessionId)),
     }
   }
 }

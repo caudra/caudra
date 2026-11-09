@@ -41,7 +41,7 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await openBrowserTab(page, app.url)
     await page.getByRole("button", { name: "Grab", exact: true }).click()
     await canvasClick(page, SAVE_BUTTON, false)
-    await expect(page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to the composer/ })).toBeVisible()
+    await expect(page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to / })).toBeVisible()
     await page.getByRole("button", { name: "Screenshot", exact: true }).click()
     await page.getByRole("menuitem", { name: "Visible page" }).click()
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })

@@ -3,9 +3,11 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { attachmentsWaiting } from "@/browser/target"
 import { CenterArea } from "@/center/center-area"
 import { tabId } from "@/center/model"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { contextAttachment } from "@/composer/draft"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, terminalTab, type AppStore } from "@/store"
@@ -15,6 +17,7 @@ const SECOND = terminalTab(2, SELF_NODE)
 const PANE = '[data-testid="center-pane"]'
 const TAB = '[role="tab"]'
 const SIGN_IN = '[data-testid="sign-in"]'
+const SESSION = "s1"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -44,8 +47,8 @@ function signedOutStore(): AppStore {
   return store
 }
 
-async function mount(store: AppStore, flat = false) {
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+async function mount(store: AppStore, flat = false, path = "/") {
+  const router = appRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
   const container = document.createElement("div")
   document.body.append(container)
@@ -116,6 +119,21 @@ test.each([
 
   expect(document.activeElement).toBe(tabs[focused]!)
   expect(tabs[0]!.getAttribute("aria-selected")).toBe("true")
+})
+
+test("the chat tab counts the attachments waiting in the open chat while another tab shows", async () => {
+  const store = signedOutStore()
+  const attachments = ["#save", "#cancel"].map((label) => contextAttachment({ label, text: label }))
+  store.getState().setDraft(SESSION, { text: "", attachments })
+  await mount(store, false, `/sessions/${SESSION}`)
+  const chat = () => document.querySelectorAll<HTMLElement>(TAB)[0]!
+  expect(chat().getAttribute("aria-label")).toBeNull()
+
+  await act(async () => store.getState().focusCenterTab(tabId(FIRST)))
+  expect(chat().getAttribute("aria-label")).toBe(`Chat, ${attachmentsWaiting(attachments.length)}`)
+
+  await act(async () => chat().click())
+  expect(chat().getAttribute("aria-label")).toBeNull()
 })
 
 test("a narrow screen shows every pane's tabs in one", async () => {

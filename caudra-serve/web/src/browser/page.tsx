@@ -16,9 +16,9 @@ import { CHAT_TAB, type CenterTab, type TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { usePanel } from "@/router"
+import { useOpenSession } from "@/router"
 import { MachineName } from "@/nodes/machine"
-import { projectsOf, useApp } from "@/store"
+import { useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import type { ConnectionState } from "./connection"
 import { consoleContext } from "./console"
@@ -31,11 +31,12 @@ import { installing } from "./model"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "./schema"
 import { receiveScreenshot } from "./screenshot"
+import { SendTo, useSendTarget } from "./send-to"
+import type { TargetSession } from "./target"
 import { useBrowserPage, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
 import "./browser.css"
 
-const COMPOSER = ".composer"
 const OFFLINE: Record<Exclude<ConnectionState, "live"> | "paused", string> = {
   connecting: "The browser is still connecting.",
   reconnecting: "The browser is reconnecting.",
@@ -48,7 +49,7 @@ const NO_BACK = "This tab has no earlier page."
 const NO_FORWARD = "This tab has no later page."
 const NO_DEVTOOLS =
   "DevTools is unavailable with headless shell. It needs a full Chrome or Chromium."
-const NO_SESSION = "Open a session first. Grab, Screenshot, and Cite add to its composer."
+const NO_SESSION = "This project has no session yet. Choose Send to, then New session."
 const GRABBING =
   "Click or tap an element in the page to add it to the composer. Shift-click to keep picking. Press Escape to cancel."
 const SELECTING = "Drag over the page to capture an area. Press Escape to cancel."
@@ -65,39 +66,44 @@ export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
 /** One page of a project's built-in browser, as a center tab. A new tab
  * opens its page once the browser can start, and then names that page. */
 export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab }) {
-  const { sessionId } = usePanel()
   const { node, project } = tab
-  const name = useApp((state) => projectsOf(state, node)?.find((listed) => listed.id === project)?.name ?? project)
   const addContext = useApp((state) => state.addContext)
   const addAttachments = useApp((state) => state.addAttachments)
   const focusTab = useApp((state) => state.focusCenterTab)
   const bindTab = useApp((state) => state.bindCenterTab)
-  const added = (label: string) =>
-    toast.success(
-      `Added ${label} to the composer`,
-      document.querySelector(COMPOSER)?.getClientRects().length
-        ? undefined
-        : { action: { label: "Open chat", onClick: () => focusTab(CHAT_TAB) } }
-    )
+  const openSession = useOpenSession()
+  const sendTarget = useSendTarget(tab)
+  const { target } = sendTarget
+  const name = sendTarget.project?.name ?? project
+  const added = (label: string, to: TargetSession) =>
+    toast.success(`Added ${label} to ${to.title}`, {
+      action: {
+        label: "Open chat",
+        onClick: () => {
+          openSession(to.id)
+          focusTab(CHAT_TAB)
+        }
+      }
+    })
   const browser = useBrowserPage(
     project,
     node,
     tab.kind === "browser" ? tab.page : null,
     (payload, error) => {
-      if (!sessionId) return
-      const outcome = receiveGrab(payload, error, (context) => addContext(sessionId, context))
+      if (!target) return
+      const outcome = receiveGrab(payload, error, (context) => addContext(target.id, context))
       if (outcome && "error" in outcome) toast.error(outcome.error)
-      else if (outcome) added(outcome.added)
+      else if (outcome) added(outcome.added, target)
     },
     (message) => {
       const shown = browser.current
-      if (!sessionId || !shown) return
+      if (!target || !shown) return
       const outcome = receiveScreenshot(message, shown.url, shown.title, (attachments) =>
-        addAttachments(sessionId, attachments)
+        addAttachments(target.id, attachments)
       )
       if (outcome && "error" in outcome) toast.error(outcome.error)
       else if (outcome) {
-        added(outcome.added)
+        added(outcome.added, target)
         if (outcome.warning) toast.warning(outcome.warning)
       }
     },
@@ -119,7 +125,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       : OFFLINE[browser.connection]
   const tabBlocked = offline ?? (current ? null : OPENING)
   const inputBlocked = tabBlocked ?? (controlled ? AGENT_TAB : null)
-  const grabBlocked = sessionId
+  const grabBlocked = target
     ? browser.kind === "dom"
       ? tabBlocked
       : inputBlocked
@@ -128,7 +134,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     grabBlocked === AGENT_TAB
       ? { label: "Take over to grab", run: () => send({ type: "takeControl" }) }
       : null
-  const shotBlocked = sessionId
+  const shotBlocked = target
     ? (tabBlocked ?? (browser.shooting ? SHOOTING : null))
     : NO_SESSION
   const grabbing = browser.grab.on
@@ -146,10 +152,10 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     return () => window.removeEventListener("keydown", cancelPicking, true)
   }, [picking])
   const cite = (context: Context) => {
-    if (sessionId && addContext(sessionId, context)) added(context.label)
+    if (target && addContext(target.id, context)) added(context.label, target)
   }
   const quote =
-    sessionId && current ? (text: string) => cite(selectionContext(text, current.url)) : null
+    target && current ? (text: string) => cite(selectionContext(text, current.url)) : null
   useEffect(() => {
     setUrl(current?.url === "about:blank" ? "" : (current?.url ?? ""))
   }, [current?.url, current?.id])
@@ -290,6 +296,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
             >
               {devtoolsOpen ? "Close DevTools" : "DevTools"}
             </Control>
+            <SendTo id={id} tab={tab} {...sendTarget} />
             <Control
               unavailable={grabBlocked}
               aria-pressed={grabbing}
@@ -405,7 +412,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               lines={browser.consoleLines}
               clear={browser.clearConsole}
               cite={(line) => cite(consoleContext(line, current.url))}
-              citeBlocked={sessionId ? null : NO_SESSION}
+              citeBlocked={target ? null : NO_SESSION}
             />
           )}
           {devtools && devtoolsOpen && (

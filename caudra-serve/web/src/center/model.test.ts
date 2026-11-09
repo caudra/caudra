@@ -17,6 +17,7 @@ import {
   resize,
   splitWith,
   tabId,
+  targetTab,
   type CenterLayout,
   type CenterTab,
   type Edge,
@@ -146,6 +147,16 @@ test("binding a new page keeps its place and focus and drops a copy discovery op
   expect(bound.tabs[tabId(NEW_PAGE)]).toBeUndefined()
 })
 
+test("a browser tab keeps the session it adds to, and a new page takes its placeholder's", () => {
+  const layout = targetTab(openTab(DEFAULT_LAYOUT, NEW_PAGE), tabId(NEW_PAGE), "s1")
+  const bound = bindTab(layout, tabId(NEW_PAGE), PAGE)
+  expect(bound.tabs[tabId(PAGE)]).toEqual({ ...PAGE, target: "s1" })
+  expect(tabId(bound.tabs[tabId(PAGE)]!)).toBe(tabId(PAGE))
+  expect(targetTab(bound, tabId(PAGE), null).tabs[tabId(PAGE)]).toEqual(PAGE)
+  expect(targetTab(bound, tabId(PAGE), "s1")).toBe(bound)
+  expect(targetTab(bound, CHAT_TAB, "s1")).toBe(bound)
+})
+
 test("reconciling drops what is gone and opens what is new behind the shown tab", () => {
   const layout = withTerminals(1, 2)
   const next = reconcileTabs(layout, (tab) => tab.kind === "terminal" && tab.id === 1, [terminal(3)])
@@ -161,6 +172,8 @@ test("flat tabs follow the tree", () => {
 test("a stored layout round trips", () => {
   const layout = splitWith(openTab(withTerminals(1), PAGE), T1, "main", "right", ids())
   expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+  const targeted = targetTab(layout, tabId(PAGE), "s1")
+  expect(parseLayout(JSON.stringify(targeted))).toEqual(targeted)
 })
 
 test.each([null, "", "not json", "{}", '{"version":2}', JSON.stringify({ ...DEFAULT_LAYOUT, root: { kind: "group", id: "missing" } })])(

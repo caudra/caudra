@@ -20,8 +20,8 @@ export type Edge = "left" | "right" | "top" | "bottom"
 export type CenterTab =
   | { kind: "chat" }
   | { kind: "terminal"; id: number; node: NodeId }
-  | { kind: "browser"; node: NodeId; project: string; page: string }
-  | { kind: "browser-new"; node: NodeId; project: string; nonce: string }
+  | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
+  | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string }
 
 export interface TabGroup {
   tabs: TabId[]
@@ -260,11 +260,22 @@ export function resize(layout: CenterLayout, split: string, sizes: number[]): Ce
   return { ...layout, root: apply(layout.root) }
 }
 
+/** Sets the session a browser tab adds to, or lets it follow the open chat
+ * when `target` is null. */
+export function targetTab(layout: CenterLayout, id: TabId, target: string | null): CenterLayout {
+  const tab = layout.tabs[id]
+  if ((tab?.kind !== "browser" && tab?.kind !== "browser-new") || (tab.target ?? null) === target) return layout
+  const { target: _previous, ...rest } = tab
+  return { ...layout, tabs: { ...layout.tabs, [id]: target === null ? rest : { ...rest, target } } }
+}
+
 /** Gives the placeholder `from` the identity of the page it created, keeping
- * its place and focus. A copy discovery opened first closes. */
-export function bindTab(layout: CenterLayout, from: TabId, tab: CenterTab): CenterLayout {
-  const id = tabId(tab)
-  if (layout.tabs[from] === undefined || from === id) return layout
+ * its place, focus and target. A copy discovery opened first closes. */
+export function bindTab(layout: CenterLayout, from: TabId, created: CenterTab): CenterLayout {
+  const id = tabId(created)
+  const placeholder = layout.tabs[from]
+  if (placeholder === undefined || from === id) return layout
+  const tab = placeholder.kind === "browser-new" && placeholder.target !== undefined && created.kind === "browser" ? { ...created, target: placeholder.target } : created
   const cleared = layout.tabs[id] === undefined ? layout : closeTab(layout, id)
   const rename = (other: TabId) => (other === from ? id : other)
   const groups = Object.fromEntries(
@@ -289,8 +300,8 @@ export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => bo
 const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("chat") }),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
-  z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1) }),
-  z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1) }),
+  z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
+  z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),
 ])
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>
   z.union([

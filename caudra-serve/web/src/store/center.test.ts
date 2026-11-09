@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test"
 
-import { CENTER_LAYOUT_KEY, CHAT_TAB, DEFAULT_LAYOUT, groupOrder, tabId } from "@/center/model"
+import { CENTER_LAYOUT_KEY, CHAT_TAB, DEFAULT_LAYOUT, groupOrder, tabId, type CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
 
 const TERMINAL = terminalTab(4, SELF_NODE)
+const PAGE: CenterTab = { kind: "browser", node: SELF_NODE, project: "app", page: "page-1" }
+const SESSION = "s1"
 
 function memoryStorage(): TokenStorage & { items: Map<string, string> } {
   const items = new Map<string, string>()
@@ -48,6 +50,15 @@ test("a split layout comes back in the next page this browser opens", () => {
 
   expect(second).toEqual(first.getState().center)
   expect(groupOrder(second.root)).toHaveLength(2)
+})
+
+test("the session a browser tab adds to comes back in the next page", () => {
+  const storage = memoryStorage()
+  const first = store(storage)
+  first.getState().openCenterTab(PAGE)
+  first.getState().setBrowserTarget(tabId(PAGE), SESSION)
+
+  expect(store(storage).getState().center.tabs[tabId(PAGE)]).toEqual({ ...PAGE, target: SESSION })
 })
 
 test("storage that refuses leaves the layout working for this page", () => {
