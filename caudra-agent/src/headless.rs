@@ -2717,9 +2717,10 @@ pub struct InteractiveHandle {
     submission_refusal: Option<SubmissionRefusal>,
     /// See [`TabRuntime::person_prompts`].
     person_prompts: Option<Sender<()>>,
-    /// Refuses a system prompt or directory switch while a question waits, as a tab does,
-    /// so the question stays answerable once.
-    moves_wait_for_answers: bool,
+    /// Whether a tab drives the session, which then answers as the tab did: it refuses a
+    /// system prompt or directory switch while a question waits, so the question stays
+    /// answerable once, and its forks keep their item ids.
+    tab_driven: bool,
     mode_route: Arc<InteractiveModeRoute>,
     transition_tx: flume::Sender<TransitionRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
@@ -4660,7 +4661,7 @@ impl InteractiveHandle {
                 .detach();
             }
             SessionCommand::Transition { transition, reply } => {
-                if self.moves_wait_for_answers
+                if self.tab_driven
                     && matches!(
                         transition,
                         Transition::Profile { .. } | Transition::Rebind(_)
@@ -5317,7 +5318,7 @@ impl InteractiveHandle {
             vacate_hook: None,
             submission_refusal: None,
             person_prompts: None,
-            moves_wait_for_answers: false,
+            tab_driven: false,
             mode_route: Arc::default(),
             transition_tx,
             remote_workspace: None,
@@ -6006,6 +6007,7 @@ impl InteractiveHandle {
                 .documents
                 .clone()
                 .zip(self.remote_workspace_session()),
+            keeps_item_ids: self.tab_driven,
         };
         async move {
             if draining {
@@ -6432,18 +6434,28 @@ fn restored(result: Result<RestoreOutcome, RewindError>) -> Result<RestoreOutcom
 }
 
 /// The prompt that started the run going on `items`, the session's live conversation, as
-/// the TUI finds it.
+/// the TUI finds it: past the standing reminders the run announced after it.
 fn running_prompt(items: &[HistoryItem]) -> Option<BeforePrompt> {
-    let started = items.iter().rev().find(|item| {
-        matches!(
-            item.kind,
-            HistoryItemKind::User {
-                origin: UserOrigin::Turn | UserOrigin::Observation,
-                ..
-            }
-        )
+    let started = items.iter().rev().find(|item| match &item.kind {
+        HistoryItemKind::User {
+            origin: UserOrigin::Turn,
+            ..
+        } => true,
+        HistoryItemKind::User {
+            origin: UserOrigin::Observation,
+            text,
+            ..
+        } => !standing_reminder(text),
+        _ => false,
     })?;
     before_prompt(items, started.group_id)
+}
+
+/// Whether `text` is a standing reminder a run announces, such as its environment.
+fn standing_reminder(text: &str) -> bool {
+    crate::prompt::STANDING_KINDS
+        .iter()
+        .any(|markers| markers.iter().any(|marker| text.contains(marker)))
 }
 
 /// What [`InteractiveHandle::fork`] read of the session for [`fork_session`].
@@ -6457,6 +6469,7 @@ struct ForkRequest {
     mode: Option<Arc<AgentMode>>,
     /// Where the session's remote plan lives.
     documents: Option<(Arc<LocalDocumentStore>, WorkspaceSession)>,
+    keeps_item_ids: bool,
 }
 
 /// Writes the fork [`InteractiveHandle::fork`] describes and reads it back.
@@ -6479,6 +6492,7 @@ fn fork_session(
         running,
         mode,
         documents,
+        keeps_item_ids,
     } = request;
     let (before, prompt) = match (before, running) {
         (Some(message), _) => (
@@ -6532,6 +6546,7 @@ fn fork_session(
             ),
             plan,
             draft: draft.clone(),
+            keeps_item_ids,
         },
         ..ForkTarget::placed(&fork, source, place.as_ref(), Some(permission_mode))
     };
@@ -9870,7 +9885,7 @@ async fn spawn_prepared_session(
         vacate_hook: params.tab.vacate_hook.clone(),
         submission_refusal: host_submission_refusal,
         person_prompts: params.tab.person_prompts.clone(),
-        moves_wait_for_answers: tab_routes,
+        tab_driven: tab_routes,
         mode_route,
         transition_tx,
         remote_workspace,
@@ -18653,6 +18668,8 @@ return { report: first.output };
     }
 
     const FORK_PLAN: &str = "1. Rename foo to bar";
+    const STANDING_REMINDER: &str = "<system-reminder>\n# Environment\n</system-reminder>";
+    const TASK_OBSERVATION: &str = "Task done: success.";
     const FORK_LIKE_THE_TUI: &str = "a runtime fork starts as a TUI fork does";
     const FORK_ASKED_NO_SAVE: &str = "the fork never asked the writer for a save";
     const RECORD_HELD: &str = "a fork must not hold the record while it waits on the writer";
@@ -18672,6 +18689,52 @@ return { report: first.output };
             }),
         )
         .await
+    }
+
+    /// A fork asked during a run drafts the prompt the run started on and cuts before it,
+    /// past the standing reminders the run announced after it, and still takes an
+    /// observation that started the run.
+    #[test_case(STANDING_REMINDER => (PROMPT.to_owned(), Some(0)) ; "past_a_reminder")]
+    #[test_case(TASK_OBSERVATION => (TASK_OBSERVATION.to_owned(), Some(1)) ; "woken_by_a_task")]
+    fn the_running_prompt_is_the_one_the_run_started_on(observed: &str) -> (String, Option<usize>) {
+        let items = History::new(vec![
+            Message::user(PROMPT.into()),
+            Message::observation(observed.into()),
+        ])
+        .into_items();
+
+        let running = running_prompt(&items).unwrap();
+        let cut = items
+            .iter()
+            .position(|item| item.group_id == running.message);
+        (running.text, cut)
+    }
+
+    /// A tab's fork keeps its history's item ids, as the tab's own fork did. Any other
+    /// session's fork takes fresh ones.
+    #[test_case(true => true ; "a_tab")]
+    #[test_case(false => false ; "a_session_without_a_tab")]
+    fn a_tab_fork_keeps_its_item_ids(handed: bool) -> bool {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                handed,
+                ..WorkflowSession::new(false)
+            };
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+
+            let forked = fork_now(&handle, None).await.unwrap();
+            let source = handle.shares.history.load().messages.clone();
+            shutdown_interactive(handle).await;
+
+            let ids = |items: &[HistoryItem]| items.iter().map(|item| item.id).collect::<Vec<_>>();
+            assert!(!source.is_empty());
+            ids(forked.session.messages()) == ids(&source)
+        })
     }
 
     #[test]
