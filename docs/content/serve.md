@@ -127,7 +127,7 @@ The server keeps each browser's record in `serve/devices.json` in the [state dir
 
 The experimental web UI has a sidebar for projects and sessions, [center tabs](#center-tabs) that start with the [chat](#chat), and a collapsible right panel. Drag the dividers to resize the sidebar and right panel. The page remembers the widths and selected panel for each session in this browser.
 
-The right panel has **Files**, **Changes**, **Preview**, and **Tasks** tabs. **Files** and **Changes** open the [workbench](#files-and-changes-experimental). **Preview** opens [images, PDFs, and HTML pages](#media-and-html-previews-experimental). **Tasks** lists the session's [background work](#background-work-experimental). Closing the right panel offers an **Undo** button. As the panel narrows, its tabs hide their icons, then their names. Point at a tab without its name to see the name in a tooltip.
+The right panel has **Files**, **Changes**, **Preview**, **Tasks**, and **Docs** tabs. **Files** and **Changes** open the [workbench](#files-and-changes-experimental). **Preview** opens [images, PDFs, and HTML pages](#media-and-html-previews-experimental). **Tasks** lists the session's [background work](#background-work-experimental). **Docs** shows the [built-in docs](#built-in-docs). Closing the right panel offers an **Undo** button. As the panel narrows, its tabs hide their icons, then their names. Point at a tab without its name to see the name in a tooltip.
 
 Below 1024 pixels wide, on phones and most tablets, the page shows one panel at a time. The bottom bar switches between **Chat**, **Files**, **Changes**, and **Tasks**. **Chat** shows the center tabs, with the tabs of every pane in one row. The sidebar opens as a sheet. The composer follows the visible viewport when the keyboard opens, and the bottom bar leaves room for the phone's home indicator. While you type with the keyboard open, the session header hides to give the conversation more room. Swipe in from the left edge to go from a panel back to the chat, or from the chat to the sidebar. On a phone, a tablet, or any touch screen, buttons and rows have touch targets of at least 44 pixels.
 
@@ -142,7 +142,8 @@ Press `?` or select **Keyboard shortcuts** in the header to list the shortcuts. 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+N` | Open the new-session form |
-| `Mod+K` | Search sessions, messages, files, and actions |
+| `Mod+K` | Search sessions, messages, docs, files, and actions |
+| `Mod+/` | Search the [built-in docs](#built-in-docs) |
 | `Mod+Alt+ArrowDown` or `Mod+Alt+ArrowUp` | Open the next or previous loaded session |
 | `Mod+B` | Toggle the sidebar |
 | `Mod+Shift+B` | Toggle the right panel |
@@ -155,15 +156,23 @@ Press `?` or select **Keyboard shortcuts** in the header to list the shortcuts. 
 
 Search shortcuts work while typing, and `Mod+Shift+L` works in the file editor. Other shortcuts leave text fields and editors alone. Terminals and open dialogs keep their keys. Undo in a text field, editor, or terminal belongs to that control.
 
-The **Search everything** button opens the same palette as `Mod+K`. Its session results favor recent and frequent visits, recorded as layout data in this browser. **In messages** searches saved conversations across projects. While the server is still indexing them, it shows **Indexing messages…** and searches again until indexing finishes. **Files** searches names in the current worktree. Start a query with `>` to find an action. Arrow keys select a result and Enter opens it. On a phone, the palette fills the screen.
+The **Search everything** button opens the same palette as `Mod+K`. Its session results favor recent and frequent visits, recorded as layout data in this browser. **In messages** searches saved conversations across projects. While the server is still indexing them, it shows **Indexing messages…** and searches again until indexing finishes. **Docs** shows the five best sections of the [built-in docs](#built-in-docs). **Files** searches names in the current worktree. Start a query with `>` to find an action. Arrow keys select a result and Enter opens it. On a phone, the palette fills the screen.
 
 The page asks the server for `/api/info` every two seconds. When the server stops, a banner says that it is unreachable within a few seconds, and it clears once the server answers again. A restarted server keeps the browser signed in. When the browser was signed out, the page asks you to open a fresh sign-in link.
 
 Every path outside `/api` and `/auth` loads the app, so a link such as `/sessions/<id>` opens it directly. The script and stylesheet files under `/assets/` carry a hash of their contents in their names, so browsers keep them for a year without asking again. The page itself is checked with the server on every load, so an upgraded server takes effect on the next reload. A missing file under `/assets/` gets `404 Not Found`, as does an unknown route under `/api` or `/auth`.
 
-Session links also select a panel, such as `/sessions/<id>?panel=files`. `panel` accepts `files`, `changes`, `preview`, or `chat` to close the panel. An older link with `?panel=terminal` chooses a terminal tab, and one with `?panel=browser&tab=<id>` opens that browser page as a tab. The page then removes `panel` from the address. A file link uses `?panel=files&file=src/main.rs:42`, with a one-based line number. A diff link uses `?panel=changes&diff=src/main.rs`. A media link uses `?panel=preview&media=<sha256>`, with the stored file's 64-character lowercase hash. The Preview panel uses the conversation's media type when available, or asks the authenticated media endpoint with `HEAD`. Paths are relative to the session's worktree and must be URL-encoded when they contain reserved characters. Browser Back and Forward switch sessions without stopping their turns.
+Session links also select a panel, such as `/sessions/<id>?panel=files`. `panel` accepts `files`, `changes`, `preview`, `tasks`, `docs`, or `chat` to close the panel. An older link with `?panel=terminal` chooses a terminal tab, and one with `?panel=browser&tab=<id>` opens that browser page as a tab. The page then removes `panel` from the address. A file link uses `?panel=files&file=src/main.rs:42`, with a one-based line number. A diff link uses `?panel=changes&diff=src/main.rs`. A docs link uses `?panel=docs&doc=serve&section=devices`, with a page and a heading anchor from the docs site's addresses. A media link uses `?panel=preview&media=<sha256>`, with the stored file's 64-character lowercase hash. The Preview panel uses the conversation's media type when available, or asks the authenticated media endpoint with `HEAD`. Paths are relative to the session's worktree and must be URL-encoded when they contain reserved characters. Browser Back and Forward switch sessions without stopping their turns.
 
 The page may load only the server's own scripts, styles, images, and fonts, and connect only to the server, including WebSockets to the same host and port. Inline scripts are blocked. The only inline styles allowed are the ones the page adds itself, such as the scroll lock while the sidebar is open on a narrow screen. Those carry a nonce that changes on every load.
+
+### Built-in docs
+
+The **Docs** tab reads the docs that shipped with the server, the same pages as `/docs` in the TUI, without leaving the page. With no page open it lists every page under its group. Choose a page in the contents to read it, and a section under it to jump there. In a wide panel the contents stay beside the page. In a narrow one, **Contents** shows them. **Back** and **Forward** step through the pages and sections you read. After you close the tab or switch sessions, it reopens where you left it. Every session shares that place.
+
+Type in **Search the docs** to search every section. The results list each section that holds every word, with the words marked, best first. Search corrects a misspelled word, and the results name the word it used. Choose a result to read its section. Escape clears the search.
+
+A link to `https://caudra.ai/docs/` in a reply or a docs page opens in the tab. Hold Ctrl, Command, or Shift while clicking, or middle-click, to open the site instead. In the **Files**, **Changes**, **Preview**, and **Tasks** panels, and in **Devices** and **Nodes**, the **?** button opens the section about that panel. `Mod+/` opens the tab with its search focused. The phone bottom bar has no **Docs** button, so on a phone open the tab from a docs result in the palette, a **?** button, or a docs link.
 
 ### Center tabs
 
