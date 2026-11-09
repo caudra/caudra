@@ -937,8 +937,9 @@ impl EventLoop<'_> {
                 prompt_profiles: Arc::clone(&self.ctx.prompt_profiles),
                 mcp: self.sessions[index].mcp.handle.clone(),
             });
-            if let Err(error) = self.session_control(index, |reply| {
-                SessionCommand::ReloadSettings { settings, reply }
+            if let Err(error) = self.apply_own(index, |reply| SessionCommand::ReloadSettings {
+                settings,
+                reply,
             }) {
                 self.sessions[index].app.flash(error.to_string());
             }

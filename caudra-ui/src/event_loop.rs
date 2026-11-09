@@ -82,8 +82,8 @@ use caudra_agent::prompt::profile::{
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
-    QueueRequest, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
-    Transition, TransitionReceipt, WorkspaceRebindTarget,
+    QueueRequest, RunControl, SessionCommand as ControlRequest, Transition, TransitionReceipt,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
@@ -2434,7 +2434,6 @@ enum Wake {
     Agent(usize, Box<caudra_agent::Envelope>),
     PersonPrompted(usize, Option<Controller>),
     Boundary(usize, Box<SessionSnapshot>),
-    Control(usize, Box<RuntimeRequest>),
     Automation(usize, Box<AutomationEvent>),
     Background,
     RunFinished,
@@ -3181,7 +3180,7 @@ impl<'t> EventLoop<'t> {
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
     /// already pending.
     /// While a remote open or a session's step waits, input, UI actions, linked
-    /// tabs, tab controls and config changes wait in their channels, as they
+    /// tabs and config changes wait in their channels, as they
     /// did while the loop waited on the network or the session itself. The
     /// stepping session's own events wait until its step lands.
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
@@ -3221,11 +3220,6 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
         }
         for (i, rt) in self.sessions.iter().enumerate() {
-            if !holding {
-                sel = sel.recv(&rt.handles.control_rx, move |res| {
-                    res.ok().map(|request| Wake::Control(i, Box::new(request)))
-                });
-            }
             if let Some(step) = &rt.app.step {
                 sel = step.select(sel, move |landed| Some(Wake::Stepped(i, Box::new(landed))));
                 continue;
@@ -3283,7 +3277,6 @@ impl<'t> EventLoop<'t> {
                     self.dispatch(i, actions);
                 }
             }
-            Wake::Control(i, request) => self.apply_session_control(i, *request),
             Wake::Automation(i, event) => {
                 let session = &mut self.sessions[i];
                 session.notifications.on_automation_event(&event);
@@ -4425,7 +4418,7 @@ impl<'t> EventLoop<'t> {
     fn set_session_title(&mut self, id: CaudraId, title: &str, asker: Asker) {
         if let Some(i) = self.position(id) {
             let outcome = self
-                .session_control(i, |reply| ControlRequest::SetTitle {
+                .apply_own(i, |reply| ControlRequest::SetTitle {
                     title: title.to_owned(),
                     reply,
                 })
@@ -4604,7 +4597,7 @@ impl<'t> EventLoop<'t> {
             paste_ranges: Vec::new(),
         };
         match self
-            .session_control(idx, |reply| {
+            .apply_own(idx, |reply| {
                 ControlRequest::Queue(QueueRequest::Submit {
                     prompt: QueuePrompt::Draft(msg),
                     admission,
@@ -5741,7 +5734,7 @@ impl<'t> EventLoop<'t> {
             Action::SetPeerInbound(policy) => self.set_peer_inbound(idx, policy),
             Action::SendMessage(input) => {
                 if let Err(error) =
-                    self.session_control(idx, |reply| ControlRequest::SendInput { input, reply })
+                    self.apply_own(idx, |reply| ControlRequest::SendInput { input, reply })
                 {
                     self.sessions[idx].app.flash(error.to_string());
                 }
@@ -5789,7 +5782,7 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::RequestFork(item_id) => {
-                match self.session_control(idx, |reply| ControlRequest::Fork {
+                match self.apply_own(idx, |reply| ControlRequest::Fork {
                     item_id,
                     into: None,
                     reply,
@@ -5937,7 +5930,7 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::ChangeModel(spec) => {
-                match self.session_control(idx, |reply| ControlRequest::SetModel { spec, reply }) {
+                match self.apply_own(idx, |reply| ControlRequest::SetModel { spec, reply }) {
                     Ok(_) => self.adopt_default_model(idx),
                     Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }
@@ -5970,7 +5963,7 @@ impl<'t> EventLoop<'t> {
                             .ctx
                             .resolve_bound_profile(Some(&name))
                             .map_err(ControlError::Failed)?;
-                        self.session_control(idx, |reply| ControlRequest::Transition {
+                        self.apply_own(idx, |reply| ControlRequest::Transition {
                             transition: Transition::Profile { name, profile },
                             reply,
                         })
@@ -6066,9 +6059,7 @@ impl<'t> EventLoop<'t> {
                 self.set_decision_feature(idx, &feature, &mode);
             }
             Action::Compact => {
-                if let Err(error) =
-                    self.session_control(idx, |reply| ControlRequest::Compact { reply })
-                {
+                if let Err(error) = self.apply_own(idx, |reply| ControlRequest::Compact { reply }) {
                     self.sessions[idx].app.flash(error.to_string());
                 }
             }
@@ -6262,7 +6253,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn change_model(&mut self, spec: &str) -> Result<(), String> {
-        self.session_control(self.focused, |reply| ControlRequest::SetModel {
+        self.apply_own(self.focused, |reply| ControlRequest::SetModel {
             spec: spec.to_owned(),
             reply,
         })
@@ -6298,9 +6289,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn control_mcp(&mut self, idx: usize, command: McpCommand) {
-        if let Err(error) =
-            self.session_control(idx, |reply| ControlRequest::Mcp { command, reply })
-        {
+        if let Err(error) = self.apply_own(idx, |reply| ControlRequest::Mcp { command, reply }) {
             self.sessions[idx].app.flash(error.to_string());
         }
     }
@@ -6751,9 +6740,7 @@ mod tests {
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
     use caudra_agent::session::BacklogLimits;
-    use caudra_agent::session::control::{
-        CancelTarget, ControlReply, SessionCommand, SessionControl,
-    };
+    use caudra_agent::session::control::{CancelTarget, ControlReply, SessionCommand};
     use caudra_agent::session::scheduler::{STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_FAILED};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
@@ -9405,7 +9392,7 @@ mod tests {
     const REMOTE_BINDING: &str = "remote";
     const REMOTE_CWD: &str = "nested";
     const REMOTE_PLATFORM: &str = "linux";
-    const HELD_TITLE: &str = "titled once the open finished";
+    const CONTROLLER_TITLE: &str = "titled while an open waits";
     const MISSING_SESSION: &str = "Failed to load session:";
 
     /// Where a site asked to open a session hears how it went, when not on its tab.
@@ -9685,8 +9672,10 @@ mod tests {
         close_tabs(event_loop);
     }
 
+    /// A pending open holds the person's input, while a controller's request reaches the
+    /// session's runtime at once and shows once the open finished.
     #[test]
-    fn a_pending_remote_open_holds_input_and_controls() {
+    fn a_pending_remote_open_holds_input_but_not_controllers() {
         let mut terminal = undrawn_terminal();
         let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
         let (opened, watchdog) = hold_network(gate, None);
@@ -9696,38 +9685,34 @@ mod tests {
         let (reply, titled) = ControlReply::channel();
         event_loop.sessions[0]
             .handles
+            .runtime_control()
             .request(
                 ControlRequest::SetTitle {
-                    title: HELD_TITLE.into(),
+                    title: CONTROLLER_TITLE.into(),
                     reply,
                 }
                 .into(),
             )
             .unwrap();
+        let answered = titled.recv_timeout(OPEN_DEADLINE);
         while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
             event_loop.handle_wake(wake).unwrap();
         }
-        let held = (
-            event_loop.input.receiver().len(),
-            event_loop.sessions[0].handles.control_rx.len(),
-        );
+        let held = event_loop.input.receiver().len();
         let _ = opened.send(());
 
         assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
-        assert_eq!(held, (1, 1));
+        assert!(matches!(answered, Ok(Ok(()))));
+        assert_eq!(held, 1);
         finish_remote_open(&mut event_loop);
         let deadline = Instant::now() + OPEN_DEADLINE;
-        while Instant::now() < deadline
-            && !(event_loop.input.receiver().is_empty()
-                && event_loop.sessions[0].handles.control_rx.is_empty())
-        {
+        while Instant::now() < deadline && !event_loop.input.receiver().is_empty() {
             if let Some(wake) = event_loop.next_wake(OPEN_DEADLINE) {
                 event_loop.handle_wake(wake).unwrap();
             }
         }
         assert!(event_loop.input.receiver().is_empty());
-        assert!(matches!(titled.try_recv(), Ok(Ok(()))));
-        assert_eq!(event_loop.sessions[0].app.state.session.title, HELD_TITLE);
+        event_loop.sessions[0].follow_until(|app| app.state.session.title == CONTROLLER_TITLE);
         close_tabs(event_loop);
     }
 
