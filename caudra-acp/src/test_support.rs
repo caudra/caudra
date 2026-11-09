@@ -17,7 +17,7 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::session::control::{
     ControlCapabilities, Controller, QueueControl, QueueItem, QueueRemoval, SessionController,
-    SessionRequest,
+    SessionRequest, VacateHook, VacateRequest,
 };
 use caudra_agent::session::queue::{QueueReceiver, queue};
 use caudra_agent::session::session_queue::SessionQueue;
@@ -249,6 +249,15 @@ impl Write for Logs {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// A tab's front end, which hands each removal asking its session to leave to the test.
+struct FrontEnd(Sender<VacateRequest>);
+
+impl VacateHook for FrontEnd {
+    fn vacate(&self, request: VacateRequest) {
+        let _ = self.0.send(request);
     }
 }
 
@@ -751,14 +760,37 @@ impl TestServer {
     /// Adds a live session sharing this server's permission broker; the first
     /// one added answers its elicitations on [`Self::answers`].
     pub(crate) fn add_session(&mut self) -> SessionId {
+        self.add_session_with(|handle| handle)
+    }
+
+    /// Adds a tab's session, whose front end the returned requests stand in for when a
+    /// removal asks it to leave its worktree.
+    pub(crate) fn add_tab_session(&mut self) -> (SessionId, Receiver<VacateRequest>) {
+        let (requests, asked) = flume::unbounded();
+        let sid =
+            self.add_session_with(|handle| handle.with_vacate_hook(Arc::new(FrontEnd(requests))));
+        if let Some(SessionSlot::Active(state)) = self.server.sessions.get_mut(&sid) {
+            state.tab = true;
+        }
+        (sid, asked)
+    }
+
+    fn add_session_with(
+        &mut self,
+        prepare: impl FnOnce(InteractiveHandle) -> InteractiveHandle,
+    ) -> SessionId {
         let answers = Arc::new(AnswerBroker::default());
         if self.server.sessions.is_empty() {
             self.answers = pending_answer(&answers);
         }
         let session = SessionRef::from(CaudraId::generate());
         let lease = Arc::new(SessionLease::acquire(&state_dir(), session.id()).unwrap());
-        let handle =
-            InteractiveHandle::for_test(state_dir(), lease, Arc::clone(&self.permissions), answers);
+        let handle = prepare(InteractiveHandle::for_test(
+            state_dir(),
+            lease,
+            Arc::clone(&self.permissions),
+            answers,
+        ));
         let state = SessionState {
             owner: crate::owner::Owner::sharing(handle),
             mcp: Live::default(),

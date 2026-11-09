@@ -1840,7 +1840,7 @@ impl Server {
             let Some(SessionSlot::Active(state)) = self.sessions.get(session) else {
                 continue;
             };
-            if state.owner.spawned().is_some() {
+            if !state.owner_leaves() {
                 continue;
             }
             let (order, leave) = Leave::pair();
@@ -1915,36 +1915,41 @@ impl Server {
         sessions: Vec<SessionId>,
         events: &Sender<Incoming>,
     ) -> HashSet<SessionId> {
-        let worktree = root.to_string_lossy();
         let mut closing = HashSet::new();
         for session in sessions {
             if let Some(SessionSlot::Active(state)) = self.sessions.get(&session)
-                && state.owner.spawned().is_some()
+                && !state.owner_leaves()
             {
                 // The owner this host runs takes the command at once and is
                 // told to go with it, so it takes no prompt until it stops.
                 // Its agreement is never read, so nothing waits on it.
                 let (order, leave) = Leave::pair();
-                let root = root.to_path_buf();
+                let left = root.to_path_buf();
                 drop(state.owner.command(|reply| SessionCommand::Vacate {
-                    root,
+                    root: left,
                     destination: None,
                     deadline: Instant::now(),
                     leave,
                     reply,
                 }));
                 drop(order.go());
-                if let Some(SessionSlot::Active(state)) = self.sessions.remove(&session) {
-                    let notice = json!({"sessionId": session, "worktree": worktree});
-                    state.outbound.notify_ext(SESSION_CLOSED_METHOD, notice);
-                    self.close_quietly(session.clone(), *state, events.clone());
-                }
+                self.close_left(&session, root, events);
             }
             if self.sessions.contains_key(&session) {
                 closing.insert(session);
             }
         }
         closing
+    }
+
+    /// Closes `session`, which left `root` for a removal, each connection attached to it
+    /// hearing why.
+    fn close_left(&mut self, session: &SessionId, root: &Path, events: &Sender<Incoming>) {
+        if let Some(SessionSlot::Active(state)) = self.sessions.remove(session) {
+            let notice = json!({"sessionId": session, "worktree": root.to_string_lossy()});
+            state.outbound.notify_ext(SESSION_CLOSED_METHOD, notice);
+            self.close_quietly(session.clone(), *state, events.clone());
+        }
     }
 
     /// Goes on with a removal once the owners of its adopted sessions have
@@ -2023,7 +2028,9 @@ impl Server {
     /// The removal holding `claim` hears that a session works there when
     /// its owner, told to go, could not, and otherwise waits for the
     /// sessions still closing. One its owner moved out in place works on
-    /// here from where it moved to, and the removal hears it moved.
+    /// here from where it moved to, and the removal hears it moved. One
+    /// that left closed and still runs here, as a tab session whose front
+    /// end let it go, closes.
     fn settle_left(&mut self, left: Left) {
         let Left {
             claim,
@@ -2031,9 +2038,10 @@ impl Server {
             answers,
             reply,
         } = left;
-        if self.claims.get(claim).is_none() {
+        let (Some(claimed), Some(events)) = (self.claims.get(claim), self.events.upgrade()) else {
             return;
-        }
+        };
+        let root = claimed.root().to_path_buf();
         let mut failed = Vec::new();
         let mut moved = Vec::new();
         for (session, answer) in answers {
@@ -2045,7 +2053,13 @@ impl Server {
                     }
                     moved.extend(session.0.parse::<CaudraId>().ok());
                 }
-                Ok(Departed::Closed) | Err(ControlError::Closed) => {}
+                Ok(Departed::Closed) => {
+                    self.close_left(&session, &root, &events);
+                    if self.sessions.contains_key(&session) {
+                        closing.insert(session);
+                    }
+                }
+                Err(ControlError::Closed) => {}
                 Err(_) => failed.push(session),
             }
         }
@@ -2245,7 +2259,7 @@ mod tests {
     use agent_client_protocol_schema::v1::{AgentResponse, ErrorCode, SessionId};
     use caudra_agent::session::control::{
         ControlCapabilities, ControlError, ControlReply, Departed, Leave, QueueRequest,
-        SessionCommand, SessionControl, SessionController, SessionRequest, Verdict,
+        SessionCommand, SessionControl, SessionController, SessionRequest, VacateRequest, Verdict,
     };
     use caudra_agent::session::{
         EnvelopeSender, SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
@@ -2257,6 +2271,7 @@ mod tests {
     use caudra_providers::{Message, Model, ThinkingConfig};
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SessionLease};
+    use flume::Receiver;
     use serde_json::{Value, json};
     use smol::future;
     use test_case::test_case;
@@ -2287,11 +2302,11 @@ mod tests {
     };
     use crate::session::SessionState;
     use crate::test_support::{
-        AVAILABLE_COMMANDS_UPDATE, CANCELLED, Connected, CountingGuard, DISCOVERED_SPEC,
-        FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
-        SECOND_PROMPT_ID, SELECTED_SPEC, StopsInto, TestAccounts, TestServer, caller,
-        control_request, history_items, logged, owe, permission_manager, project_dir, settled,
-        state_dir, test_params,
+        AVAILABLE_COMMANDS_UPDATE, AgentQueue, CANCELLED, Connected, CountingGuard,
+        DISCOVERED_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, OFFLINE_SPEC, PROMPT_ID,
+        RefusingGuard, SECOND_PROMPT_ID, SELECTED_SPEC, StopsInto, TestAccounts, TestServer,
+        caller, control_request, history_items, logged, owe, permission_manager, project_dir,
+        settled, state_dir, test_params,
     };
     use crate::transport::FELL_BEHIND;
     use crate::{AcpRuntime, AcpRuntimeGuard, locked, methods, translate};
@@ -2928,7 +2943,7 @@ mod tests {
     /// An owner that agreed to leave is told to stay once another owner
     /// refuses the removal, so neither session closes.
     #[test]
-    fn an_owner_that_agreed_stays_when_another_refuses() {
+    fn an_adopted_owner_that_agreed_stays_when_another_refuses() {
         let mut test = TestServer::with_session();
         let agreeing_requests = test.adopt_session_control();
         let agreeing = test.sid.clone();
@@ -2950,6 +2965,178 @@ mod tests {
             panic!("{VACATE_EXPECTED}");
         };
         reply.send(Err(ControlError::BeingRemoved));
+        test.settle_next();
+
+        assert!(matches!(leave.verdict(), Verdict::Stay), "{STAY_EXPECTED}");
+        assert!(test.server.sessions.contains_key(&agreeing));
+        assert!(test.server.sessions.contains_key(&refusing));
+        assert_eq!(
+            future::block_on(answer),
+            IdleClose::Busy {
+                working: vec![refusing_id],
+                stopping: Vec::new(),
+            }
+        );
+    }
+
+    /// A tab session the host runs and the tests' front end decides for.
+    fn tab_session(test: &mut TestServer) -> (SessionId, CaudraId, Receiver<VacateRequest>) {
+        let (sid, asks) = test.add_tab_session();
+        test.sid = sid.clone();
+        let id = sid.0.parse().unwrap();
+        (sid, id, asks)
+    }
+
+    fn asked(asks: &Receiver<VacateRequest>) -> VacateRequest {
+        asks.recv_timeout(FRAME_TIMEOUT).expect(VACATE_EXPECTED)
+    }
+
+    /// A removal asks a tab's front end to leave the worktree. Busy, or leaving for another
+    /// removal, it keeps the session open and the removal hears it works there.
+    #[test_case(true; "busy")]
+    #[test_case(false; "being_removed")]
+    fn a_tab_whose_front_end_stays_holds_the_worktree(busy: bool) {
+        let mut test = TestServer::initialized();
+        let (sid, id, asks) = tab_session(&mut test);
+
+        let (_claim, answer) = close_for_removal(&mut test, &[&sid]);
+        let VacateRequest { root, reply, .. } = asked(&asks);
+        reply.send(Err(if busy {
+            ControlError::Busy { session_id: id }
+        } else {
+            ControlError::BeingRemoved
+        }));
+        test.settle_next();
+
+        assert_eq!(root, Path::new(WORKTREE_DIR));
+        assert!(test.server.sessions.contains_key(&sid));
+        assert_eq!(
+            future::block_on(answer),
+            IdleClose::Busy {
+                working: vec![id],
+                stopping: Vec::new(),
+            }
+        );
+    }
+
+    /// A tab's front end that agreed to leave is told to go once every owner agreed. Let go
+    /// rather than moved, the tab session closes, each client hearing why, and the removal
+    /// hears back once it closed.
+    #[test]
+    fn a_tab_session_its_front_end_let_go_closes_for_the_removal() {
+        let mut test = TestServer::initialized();
+        let (sid, _, asks) = tab_session(&mut test);
+
+        let (_claim, answer) = close_for_removal(&mut test, &[&sid]);
+        let mut answer = Box::pin(answer);
+        let VacateRequest { leave, reply, .. } = asked(&asks);
+        reply.send(Ok(()));
+        test.settle_next();
+        let Verdict::Go(gone) = leave.verdict() else {
+            panic!("{GO_EXPECTED}");
+        };
+        gone.send(Ok(Departed::Closed));
+        test.settle_next();
+        let notice = test.next_message();
+        let before_closed = future::block_on(future::poll_once(&mut answer));
+        test.settle_next();
+
+        assert_eq!(notice["method"], SESSION_CLOSED_METHOD);
+        assert_eq!(
+            notice["params"],
+            json!({"sessionId": sid, "worktree": WORKTREE_DIR})
+        );
+        assert_eq!(before_closed, None);
+        assert!(!test.server.sessions.contains_key(&sid));
+        assert_eq!(
+            future::block_on(future::poll_once(&mut answer)),
+            Some(IdleClose::Closed)
+        );
+    }
+
+    /// A tab's front end told to go moves the tab to the main checkout instead of closing it.
+    /// The removal hears the session moved, which stays open working where it moved to, and a
+    /// prompt from a client attached to it reaches its agent.
+    #[test]
+    fn a_tab_session_its_front_end_moved_works_on_where_it_moved() {
+        let mut test = TestServer::initialized();
+        let (sid, id, asks) = tab_session(&mut test);
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
+
+        let (_claim, answer) = leave_for_removal(&mut test, &[&sid], Some(Path::new(MAIN_DIR)));
+        let VacateRequest {
+            destination,
+            leave,
+            reply,
+            ..
+        } = asked(&asks);
+        reply.send(Ok(()));
+        test.settle_next();
+        let Verdict::Go(gone) = leave.verdict() else {
+            panic!("{GO_EXPECTED}");
+        };
+        gone.send(Ok(Departed::Moved(PathBuf::from(MAIN_DIR))));
+        test.settle_next();
+        test.server
+            .handle_message(json!({"jsonrpc": "2.0", "id": PROMPT_ID,
+            "method": SESSION_PROMPT, "params": {"sessionId": sid,
+            "prompt": [{"type": "text", "text": PROMPT_TEXT}]}}));
+
+        assert_eq!(destination.as_deref(), Some(Path::new(MAIN_DIR)));
+        assert_eq!(future::block_on(answer), IdleClose::Moved(vec![id]));
+        assert_eq!(test.session().cwd, Path::new(MAIN_DIR));
+        assert_eq!(inputs.prompts(), 1);
+    }
+
+    /// A removal asks each tab's front end first, so one that is busy refuses it before a
+    /// session this host runs on its own in the same worktree closes, and that session stays
+    /// open.
+    #[test]
+    fn a_busy_tab_keeps_a_spawned_session_open() {
+        let mut test = TestServer::initialized();
+        let (tab, id, asks) = tab_session(&mut test);
+        let spawned = test.add_session();
+
+        let (_claim, answer) = close_for_removal(&mut test, &[&tab, &spawned]);
+        let open_while_asking = matches!(
+            test.server.sessions.get(&spawned),
+            Some(SessionSlot::Active(_))
+        );
+        let VacateRequest { reply, .. } = asked(&asks);
+        reply.send(Err(ControlError::Busy { session_id: id }));
+        test.settle_next();
+
+        assert!(open_while_asking, "{SPAWNED_CLOSED}");
+        assert!(
+            matches!(
+                test.server.sessions.get(&spawned),
+                Some(SessionSlot::Active(_))
+            ),
+            "{SPAWNED_CLOSED}"
+        );
+        assert_eq!(
+            future::block_on(answer),
+            IdleClose::Busy {
+                working: vec![id],
+                stopping: Vec::new(),
+            }
+        );
+    }
+
+    /// A tab's front end that agreed to leave is told to stay once another refuses the
+    /// removal, so neither session closes.
+    #[test]
+    fn an_owner_that_agreed_stays_when_another_refuses() {
+        let mut test = TestServer::initialized();
+        let (agreeing, _, agreeing_asks) = tab_session(&mut test);
+        let (refusing, refusing_id, refusing_asks) = tab_session(&mut test);
+
+        let (_claim, answer) = close_for_removal(&mut test, &[&agreeing, &refusing]);
+        let VacateRequest { leave, reply, .. } = asked(&agreeing_asks);
+        reply.send(Ok(()));
+        asked(&refusing_asks)
+            .reply
+            .send(Err(ControlError::BeingRemoved));
         test.settle_next();
 
         assert!(matches!(leave.verdict(), Verdict::Stay), "{STAY_EXPECTED}");

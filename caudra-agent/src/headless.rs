@@ -5205,6 +5205,13 @@ impl InteractiveHandle {
         });
     }
 
+    /// Has `hook` decide each removal's [`SessionCommand::Vacate`], as a tab's front end does.
+    #[cfg(debug_assertions)]
+    pub fn with_vacate_hook(mut self, hook: Arc<dyn VacateHook>) -> Self {
+        self.vacate_hook = Some(hook);
+        self
+    }
+
     #[cfg(debug_assertions)]
     pub fn for_test(
         state_dir: StateDir,

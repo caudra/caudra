@@ -577,6 +577,12 @@ impl SessionState {
         pending.turns.busy() || !pending.asks.is_empty()
     }
 
+    /// Whether a removal asks the session's owner to leave its worktree, as a tab's front end
+    /// or an adopted session's owner decides where it goes, rather than closing it here.
+    pub(crate) fn owner_leaves(&self) -> bool {
+        self.tab || self.owner.spawned().is_none()
+    }
+
     /// Whether `other` works on the files this session works on.
     pub(crate) fn shares_workspace(&self, other: &Self) -> bool {
         self.remote == other.remote
