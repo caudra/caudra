@@ -33,7 +33,7 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_config::LinkService;
@@ -55,7 +55,6 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_util::sync::CancellationToken;
-use url::form_urlencoded;
 
 use crate::acp_socket::{
     Handshake, SocketLimits, TOO_MANY_SOCKETS, TicketReply, accept, close_with, refusal_code, send,
@@ -69,7 +68,6 @@ use crate::roots::Roots;
 
 mod acks;
 
-pub(crate) use acks::TERMINAL_PROTOCOL_2;
 use acks::{Hello, InputSource, InputSources, MAX_CLIENT_ID, PageControl, PageLink, QUEUED_PONGS};
 
 pub(crate) const TERMINALS_PATH: &str = "/terminals";
@@ -77,10 +75,9 @@ pub(crate) const TERMINAL_PATH: &str = "/terminals/{id}";
 pub(crate) const TERMINAL_TICKET_PATH: &str = "/terminals/{id}/ticket";
 pub(crate) const TERMINAL_CONNECT_PATH: &str = "/terminals/{id}/connect";
 pub(crate) const TERMINAL_PROTOCOL: &str = "caudra.terminal";
-const NO_TERMINAL_PROTOCOL: &str = "Ask for the caudra.terminal.2 or caudra.terminal subprotocol\n";
+const NO_TERMINAL_PROTOCOL: &str = "Ask for the caudra.terminal subprotocol\n";
 const TERMINAL_TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/n/<node>/terminals/<id>/ticket for this terminal, offered as a caudra.ticket.<ticket> subprotocol\n";
 const NO_TICKET: &str = "No secure random source\n";
-const CURSOR_FIELD: &str = "cursor";
 /// The cursor a page sends for output from now on.
 const END_CURSOR: i64 = -1;
 /// The output the server keeps of each terminal for pages to replay.
@@ -172,7 +169,7 @@ pub(crate) const EXITED_CLOSE: u16 = 4404;
 pub(crate) const FELL_BEHIND_CLOSE: u16 = 4408;
 
 const TERMINAL_HANDSHAKE: Handshake = Handshake {
-    protocols: &[TERMINAL_PROTOCOL_2, TERMINAL_PROTOCOL],
+    protocol: TERMINAL_PROTOCOL,
     no_protocol: NO_TERMINAL_PROTOCOL,
     ticket_refused: TERMINAL_TICKET_REFUSED,
 };
@@ -218,8 +215,6 @@ pub(crate) enum TerminalRefusal {
     Stopping,
     #[error("cols and rows must each be from 1 to {MAX_DIMENSION}")]
     BadSize,
-    #[error("cursor must be -1 or an offset into the terminal's output")]
-    BadCursor,
     #[error("resume must be a session id, not {0:?}")]
     BadSession(String),
     #[error("a terminal runs either a command or a resumed session, not both")]
@@ -261,7 +256,6 @@ impl IntoResponse for TerminalRefusal {
             Self::RelativeCwd(_)
             | Self::NoDirectory(_)
             | Self::BadSize
-            | Self::BadCursor
             | Self::BadSession(_)
             | Self::CommandAndResume => StatusCode::BAD_REQUEST,
             Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
@@ -353,20 +347,12 @@ enum Reading {
     Idle { exited: bool },
 }
 
-/// One input message for the shell, and for a `caudra.terminal.2` page, the
-/// page and the number of the input, which the writer reports once written.
+/// One input message for the shell, the page that typed it, and its number,
+/// which the writer reports to the page once written.
 pub(crate) struct Input {
     bytes: Bytes,
-    sent_by: Option<(Arc<InputSource>, u64)>,
-}
-
-impl From<Bytes> for Input {
-    fn from(bytes: Bytes) -> Self {
-        Self {
-            bytes,
-            sent_by: None,
-        }
-    }
+    source: Arc<InputSource>,
+    seq: u64,
 }
 
 /// Where a page resumes: replay from `from` up to `until`, then live output.
@@ -521,7 +507,7 @@ pub(crate) struct Terminal {
     /// Taken as the terminal closes, so the thread that writes its input
     /// hears of no more.
     input: Mutex<Option<mpsc::Sender<Input>>>,
-    /// The `caudra.terminal.2` pages that typed into it.
+    /// The pages that typed into it.
     sources: InputSources,
     process: Process,
     /// Taken as the terminal closes, which ends the threads that read its
@@ -940,9 +926,7 @@ fn write_input(
             tracing::debug!(%error, "a terminal stopped taking input");
             return;
         }
-        if let Some((source, seq)) = input.sent_by {
-            source.wrote(seq);
-        }
+        input.source.wrote(input.seq);
     }
 }
 
@@ -2163,32 +2147,13 @@ pub(crate) async fn ticket(
     }
 }
 
-/// `-1`, or no cursor, asks for output from now on.
-fn parse_cursor(query: Option<&str>) -> Result<Option<u64>, TerminalRefusal> {
-    let cursor = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
-        .find(|(field, _)| field == CURSOR_FIELD)
-        .map(|(_, value)| value.parse::<i64>().map_err(|_| TerminalRefusal::BadCursor))
-        .transpose()?;
-    match cursor {
-        None | Some(END_CURSOR) => Ok(None),
-        Some(cursor) => u64::try_from(cursor)
-            .map(Some)
-            .map_err(|_| TerminalRefusal::BadCursor),
-    }
-}
-
 /// Upgrades a request with a fresh ticket for terminal `id`, then streams
-/// its output from the cursor and takes the page's input.
+/// its output from the cursor the page's hello names and takes its input.
 pub(crate) async fn connect(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<TerminalId>,
-    RawQuery(query): RawQuery,
     mut request: Request,
 ) -> Response {
-    let cursor = match parse_cursor(query.as_deref()) {
-        Ok(cursor) => cursor,
-        Err(refusal) => return refusal.into_response(),
-    };
     let accepted = match accept(&mut request, &TERMINAL_HANDSHAKE, |ticket| {
         state
             .auth
@@ -2223,12 +2188,7 @@ pub(crate) async fn connect(
                     Some(config()),
                 )
                 .await;
-                let opening = if accepted.protocol == TERMINAL_PROTOCOL_2 {
-                    Opening::Hello
-                } else {
-                    Opening::Cursor(cursor)
-                };
-                bridge(socket, &terminal, opening, &limits, closed, policy).await;
+                bridge(socket, &terminal, &limits, closed, policy).await;
             }
             Err(error) => tracing::debug!(%error, "a terminal upgrade did not finish"),
         }
@@ -2249,53 +2209,33 @@ fn config() -> WebSocketConfig {
         .max_write_buffer_size(max_write_buffer)
 }
 
-/// How a socket says where its output starts: the v1 query's cursor, or the
-/// hello a `caudra.terminal.2` page opens with.
-enum Opening {
-    Cursor(Option<u64>),
-    Hello,
-}
-
-/// Sends the output from the page's cursor, then a control frame with where
-/// live output starts, then live output, while the page's input goes to the
-/// terminal. Either side ending ends both.
+/// After the page's hello, sends the output from its cursor, then a control
+/// frame with where live output starts, then live output, while the page's
+/// input goes to the terminal. Either side ending ends both.
 async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     terminal: &Terminal,
-    opening: Opening,
     limits: &SocketLimits,
     stop: CancellationToken,
     policy: Option<ChannelPolicy>,
 ) {
-    let (cursor, typing) = match opening {
-        Opening::Cursor(cursor) => (cursor, None),
-        Opening::Hello => match hello(&mut socket, limits, &stop).await {
-            Ok(hello) => {
-                let (pongs, heard) = mpsc::channel(QUEUED_PONGS);
-                let source = terminal.sources.source(&hello.client);
-                let link = PageLink::new(&source, heard);
-                (
-                    hello_cursor(hello.cursor),
-                    Some((
-                        link,
-                        Typing {
-                            source,
-                            next: hello.seq,
-                            pongs,
-                        },
-                    )),
-                )
+    let hello = match hello(&mut socket, limits, &stop).await {
+        Ok(hello) => hello,
+        Err(code) => {
+            if let Some(code) = code {
+                let _ = time::timeout(limits.close_timeout, close_with(&mut socket, code)).await;
             }
-            Err(code) => {
-                if let Some(code) = code {
-                    let _ =
-                        time::timeout(limits.close_timeout, close_with(&mut socket, code)).await;
-                }
-                return;
-            }
-        },
+            return;
+        }
     };
-    let (mut link, mut typing) = typing.unzip();
+    let (pongs, heard) = mpsc::channel(QUEUED_PONGS);
+    let source = terminal.sources.source(&hello.client);
+    let mut link = PageLink::new(&source, heard);
+    let mut typing = Typing {
+        source,
+        next: hello.seq,
+        pongs,
+    };
     let (mut sink, mut stream) = socket.split();
     let ended = stop.child_token();
     let (sent, heard, refusal) = tokio::join!(
@@ -2303,17 +2243,17 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
             let close = pump(
                 &mut sink,
                 &terminal.shared,
-                cursor,
+                hello_cursor(hello.cursor),
                 limits,
                 &ended,
-                link.as_mut(),
+                &mut link,
             )
             .await;
             ended.cancel();
             close
         },
         async {
-            let close = listen(&mut stream, terminal, limits, &ended, typing.as_mut()).await;
+            let close = listen(&mut stream, terminal, limits, &ended, &mut typing).await;
             ended.cancel();
             close
         },
@@ -2357,7 +2297,7 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     }
 }
 
-/// The hello a `caudra.terminal.2` page opens its socket with. Without one
+/// The hello a page opens its socket with. Without one
 /// as its first message, the code to close the socket with, or `None` when
 /// the page closed it or the server stops.
 async fn hello<S: SocketRead + SocketWrite + Unpin>(
@@ -2404,7 +2344,7 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
     cursor: Option<u64>,
     limits: &SocketLimits,
     ended: &CancellationToken,
-    mut link: Option<&mut PageLink>,
+    link: &mut PageLink,
 ) -> Option<CloseCode> {
     let mut changes = shared.changes.subscribe();
     let resume = shared.resume(cursor);
@@ -2418,11 +2358,9 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
                 return None;
             }
         }
-        if let Some(link) = link.as_deref_mut() {
-            for notice in link.due(Instant::now(), cursor, shared.end_offset()) {
-                if !deliver(sink, control_frame(&notice), limits, ended).await {
-                    return None;
-                }
+        for notice in link.due(Instant::now(), cursor, shared.end_offset()) {
+            if !deliver(sink, control_frame(&notice), limits, ended).await {
+                return None;
             }
         }
         changes.borrow_and_update();
@@ -2452,12 +2390,7 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
                         return Some(CloseCode::Away);
                     },
                     () = time::sleep_until(next_ping) => {}
-                    () = async {
-                        match link.as_deref_mut() {
-                            Some(link) => link.wake().await,
-                            None => future::pending().await,
-                        }
-                    } => {}
+                    () = link.wake() => {}
                 }
                 continue;
             }
@@ -2485,7 +2418,7 @@ async fn deliver<S: SocketRead + SocketWrite + Unpin>(
         .unwrap_or(false)
 }
 
-/// A `caudra.terminal.2` page's inputs on one socket: the page, and the
+/// A page's inputs on one socket: the page, and the
 /// number of its next input.
 struct Typing {
     source: Arc<InputSource>,
@@ -2503,7 +2436,8 @@ impl Typing {
                 self.next += 1;
                 Ok(self.source.admit(seq).then(|| Input {
                     bytes: message.slice(1..),
-                    sent_by: Some((Arc::clone(&self.source), seq)),
+                    source: Arc::clone(&self.source),
+                    seq,
                 }))
             }
             Some(&CONTROL_TAG) => match serde_json::from_slice(&message[1..]) {
@@ -2527,7 +2461,7 @@ async fn listen<S: SocketRead + SocketWrite + Unpin>(
     terminal: &Terminal,
     limits: &SocketLimits,
     ended: &CancellationToken,
-    mut typing: Option<&mut Typing>,
+    typing: &mut Typing,
 ) -> Option<CloseCode> {
     loop {
         let message = tokio::select! {
@@ -2542,13 +2476,10 @@ async fn listen<S: SocketRead + SocketWrite + Unpin>(
             }
             Ok(None | Some(Ok(Message::Close(_)))) => return None,
             Ok(Some(Ok(Message::Binary(message)))) => {
-                let input = match typing.as_deref_mut() {
-                    None => Input::from(message),
-                    Some(typing) => match typing.take(message) {
-                        Ok(Some(input)) => input,
-                        Ok(None) => continue,
-                        Err(()) => return Some(CloseCode::Unsupported),
-                    },
+                let input = match typing.take(message) {
+                    Ok(Some(input)) => input,
+                    Ok(None) => continue,
+                    Err(()) => return Some(CloseCode::Unsupported),
                 };
                 let Some(queue) = lock(&terminal.input).clone() else {
                     tracing::debug!(
@@ -2961,7 +2892,7 @@ mod tests {
     use crate::status::STATUS_PATH;
     use crate::test_server::{
         Reply, TestServer, echo, own_acp_path, pongs_buffered_for_a_ping_flood, reads_watched,
-        self_path,
+        self_path, short_page_frame_bytes, terminal_hello,
     };
 
     const PAGE_SCHEME: &str = "http://";
@@ -2996,8 +2927,14 @@ mod tests {
     const FORKS_IGNORING_HANGUP: &str = r#"exec /bin/sh -c 'trap "" HUP; echo "pids $$"; while :; do sleep 1000 & sleep 0.01; done'"#;
     const PRINTS_ITS_PID_AND_EXITS: &str = r#"echo "pids $$""#;
     const WAITS_FOR_INPUT: &str = "exec cat";
-    const V2_CLIENT: &str = "page-1";
-    const V2_CLOCK: f64 = 12.5;
+    /// A page the tests name themselves, which no rig socket takes.
+    const NAMED_PAGE: &str = "named-page";
+    const PING_CLOCK: f64 = 12.5;
+    /// The field only the control frame that says where live output starts has.
+    const RESUMED_FIELD: &str = "cursor";
+    /// Names a page for each socket the rig opens.
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    const FIRST_INPUT: u64 = 1;
     const FIRST_LINE: &[u8] = b"one\n";
     const SECOND_LINE: &[u8] = b"two\n";
     /// [`FIRST_LINE`] as the terminal echoes it, then as `cat` prints it.
@@ -3317,19 +3254,17 @@ mod tests {
             })
         }
 
-        fn connect_with(
+        /// A socket to terminal `id` that offered `ticket` and said nothing
+        /// yet.
+        fn handshake(
             &self,
             id: TerminalId,
-            cursor: i64,
             ticket: Option<&str>,
         ) -> Result<Client, Box<SocketError>> {
             let addr = self.server.server.url().addr();
-            let mut request = format!(
-                "ws://{addr}{}?{CURSOR_FIELD}={cursor}",
-                at(TERMINAL_CONNECT_PATH, id)
-            )
-            .into_client_request()
-            .unwrap();
+            let mut request = format!("ws://{addr}{}", at(TERMINAL_CONNECT_PATH, id))
+                .into_client_request()
+                .unwrap();
             let protocols = match ticket {
                 Some(ticket) => format!("{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
                 None => TERMINAL_PROTOCOL.to_owned(),
@@ -3344,6 +3279,20 @@ mod tests {
                     .map(|(client, _)| client)
                     .map_err(Box::new)
             })
+        }
+
+        /// A socket to terminal `id` whose page, new to the terminal, asked
+        /// for output from `cursor`.
+        fn connect_with(
+            &self,
+            id: TerminalId,
+            cursor: i64,
+            ticket: Option<&str>,
+        ) -> Result<Client, Box<SocketError>> {
+            let mut client = self.handshake(id, ticket)?;
+            let page = format!("page-{}", PAGES.fetch_add(1, Ordering::Relaxed));
+            self.send_frame(&mut client, &terminal_hello(&page, FIRST_INPUT, cursor));
+            Ok(client)
         }
 
         fn connect(&self, id: TerminalId, cursor: i64) -> Client {
@@ -3377,7 +3326,7 @@ mod tests {
                                     let control: Value =
                                         serde_json::from_slice(&frame[1..]).unwrap();
                                     let at = page.output.len();
-                                    if control.get(CURSOR_FIELD).is_some() {
+                                    if control.get(RESUMED_FIELD).is_some() {
                                         page.resumed = Some((control, at));
                                     } else {
                                         page.notices.push((control, at));
@@ -3399,50 +3348,19 @@ mod tests {
             });
         }
 
-        /// A `caudra.terminal.2` socket to terminal `id` that said nothing
-        /// yet, and the subprotocol the server chose.
-        fn connect_v2_silent(&self, id: TerminalId) -> (Client, String) {
-            let addr = self.server.server.url().addr();
-            let mut request = format!("ws://{addr}{}", at(TERMINAL_CONNECT_PATH, id))
-                .into_client_request()
-                .unwrap();
-            let protocols = format!(
-                "{TERMINAL_PROTOCOL_2}, {TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
-                self.ticket(id)
-            );
-            let headers = request.headers_mut();
-            headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
-            headers.insert(ORIGIN, format!("{PAGE_SCHEME}{addr}").parse().unwrap());
-            let (client, response) = self.runtime.block_on(async {
-                let stream = TcpStream::connect(addr).await.unwrap();
-                client_async(request, stream).await.unwrap()
-            });
-            let chosen = response.headers()[SEC_WEBSOCKET_PROTOCOL]
-                .to_str()
-                .unwrap()
-                .to_owned();
-            (client, chosen)
-        }
-
-        fn connect_v2(&self, id: TerminalId, hello: Value) -> (Client, String) {
-            let (mut client, chosen) = self.connect_v2_silent(id);
-            self.control(&mut client, hello);
-            (client, chosen)
-        }
-
         fn control(&self, client: &mut Client, control: Value) {
             let mut frame = vec![CONTROL_TAG];
             frame.extend(serde_json::to_vec(&control).unwrap());
-            self.type_in(client, &frame);
-        }
-
-        fn type_v2(&self, client: &mut Client, input: &[u8]) {
-            self.type_in(client, &[&[OUTPUT_TAG], input].concat());
+            self.send_frame(client, &frame);
         }
 
         fn type_in(&self, client: &mut Client, input: &[u8]) {
+            self.send_frame(client, &[&[OUTPUT_TAG], input].concat());
+        }
+
+        fn send_frame(&self, client: &mut Client, frame: &[u8]) {
             self.runtime
-                .block_on(client.send(Message::binary(input.to_vec())))
+                .block_on(client.send(Message::binary(frame.to_vec())))
                 .unwrap();
         }
 
@@ -3683,8 +3601,10 @@ mod tests {
                     };
                     match frame[0] {
                         CONTROL_TAG => {
-                            let control = serde_json::from_slice(&frame[1..]).unwrap();
-                            page.resumed = Some((control, page.output.len()));
+                            let control: Value = serde_json::from_slice(&frame[1..]).unwrap();
+                            if control.get(RESUMED_FIELD).is_some() {
+                                page.resumed = Some((control, page.output.len()));
+                            }
                         }
                         _ => page.output.extend_from_slice(&frame[1..]),
                     }
@@ -3696,8 +3616,18 @@ mod tests {
                 ended.cancel();
                 page
             };
+            let source = InputSources::default().source(NAMED_PAGE);
+            let (_pongs, heard) = mpsc::channel(QUEUED_PONGS);
+            let mut link = PageLink::new(&source, heard);
             let (_, page) = tokio::join!(
-                pump(&mut sink, &shared, Some(0), &SOCKET_LIMITS, &ended, None),
+                pump(
+                    &mut sink,
+                    &shared,
+                    Some(0),
+                    &SOCKET_LIMITS,
+                    &ended,
+                    &mut link
+                ),
                 hearing
             );
             page
@@ -3717,33 +3647,29 @@ mod tests {
         assert!(matches!(shared.read(0, u64::MAX), Reading::Behind));
     }
 
-    #[test_case(None, Some(None) ; "none")]
-    #[test_case(Some("cursor=-1"), Some(None) ; "end")]
-    #[test_case(Some("cursor=5"), Some(Some(5)) ; "offset")]
-    #[test_case(Some("cursor=-2"), None ; "other_negative")]
-    #[test_case(Some("cursor=five"), None ; "not_a_number")]
-    fn cursor_is_minus_one_or_an_offset(query: Option<&str>, parsed: Option<Option<u64>>) {
-        assert_eq!(parse_cursor(query).ok(), parsed);
-    }
-
-    fn hello(seq: u64, cursor: i64) -> Value {
-        json!({ "hello": { "client": V2_CLIENT, "seq": seq, "cursor": cursor } })
+    impl From<Bytes> for Input {
+        fn from(bytes: Bytes) -> Self {
+            Self {
+                bytes,
+                source: InputSources::default().source(NAMED_PAGE),
+                seq: FIRST_INPUT,
+            }
+        }
     }
 
     #[test]
-    fn page_that_offers_both_protocols_gets_acks_for_what_the_shell_got() {
+    fn page_gets_acks_for_what_the_shell_got() {
         let rig = Rig::start();
         let id = rig.open(Some(WAITS_FOR_INPUT));
-        let (mut client, protocol) = rig.connect_v2(id, hello(1, 0));
-        rig.type_v2(&mut client, FIRST_LINE);
-        rig.control(&mut client, json!({ "ping": V2_CLOCK }));
+        let mut client = rig.connect(id, 0);
+        rig.type_in(&mut client, FIRST_LINE);
+        rig.control(&mut client, json!({ "ping": PING_CLOCK }));
         let mut page = Page::default();
 
         rig.read_until(&mut client, &mut page, |page| {
-            page.heard(&json!({ "echoAck": 1 })) && page.heard(&json!({ "pong": V2_CLOCK }))
+            page.heard(&json!({ "echoAck": 1 })) && page.heard(&json!({ "pong": PING_CLOCK }))
         });
 
-        assert_eq!(protocol, TERMINAL_PROTOCOL_2);
         assert!(page.resumed.is_some());
         assert!(page.heard(&json!({ "inputAck": 1 })));
     }
@@ -3752,17 +3678,25 @@ mod tests {
     fn input_resent_after_a_reconnect_reaches_the_shell_once() {
         let rig = Rig::start();
         let id = rig.open(Some(WAITS_FOR_INPUT));
-        let (mut first, _) = rig.connect_v2(id, hello(1, END_CURSOR));
-        rig.type_v2(&mut first, FIRST_LINE);
+        let mut first = rig.handshake(id, Some(&rig.ticket(id))).unwrap();
+        rig.send_frame(
+            &mut first,
+            &terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR),
+        );
+        rig.type_in(&mut first, FIRST_LINE);
         let mut before = Page::default();
         rig.read_until(&mut first, &mut before, |page| {
             page.heard(&json!({ "inputAck": 1 })) && page.shows(ECHOED_AND_PRINTED)
         });
         drop(first);
 
-        let (mut second, _) = rig.connect_v2(id, hello(1, END_CURSOR));
-        rig.type_v2(&mut second, FIRST_LINE);
-        rig.type_v2(&mut second, SECOND_LINE);
+        let mut second = rig.handshake(id, Some(&rig.ticket(id))).unwrap();
+        rig.send_frame(
+            &mut second,
+            &terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR),
+        );
+        rig.type_in(&mut second, FIRST_LINE);
+        rig.type_in(&mut second, SECOND_LINE);
         let mut after = Page::default();
         rig.read_until(&mut second, &mut after, |page| {
             page.heard(&json!({ "inputAck": 2 })) && page.shows(SECOND_WORD)
@@ -3774,17 +3708,19 @@ mod tests {
 
     #[test_case(None, &[OUTPUT_TAG, b'x'] ; "input_before_a_hello")]
     #[test_case(None, &[CONTROL_TAG, b'{', b'}'] ; "control_other_than_a_hello")]
-    #[test_case(Some(hello(1, 0)), &[UNKNOWN_TAG] ; "unknown_tag_after_the_hello")]
-    #[test_case(Some(hello(1, 0)), &[CONTROL_TAG, b'{', b'}'] ; "unknown_control_after_the_hello")]
-    fn page_that_breaks_the_protocol_closes_as_unsupported(opened: Option<Value>, sent: &[u8]) {
+    #[test_case(None, b"\0{\"hello\":{\"client\":\"p\",\"seq\":1,\"cursor\":-2}}" ; "cursor_below_minus_one")]
+    #[test_case(None, b"\0{\"hello\":{\"client\":\"\",\"seq\":1}}" ; "nameless_page")]
+    #[test_case(Some(terminal_hello(NAMED_PAGE, FIRST_INPUT, 0)), &[UNKNOWN_TAG] ; "unknown_tag_after_the_hello")]
+    #[test_case(Some(terminal_hello(NAMED_PAGE, FIRST_INPUT, 0)), &[CONTROL_TAG, b'{', b'}'] ; "unknown_control_after_the_hello")]
+    fn page_that_breaks_the_protocol_closes_as_unsupported(opened: Option<Vec<u8>>, sent: &[u8]) {
         let rig = Rig::start();
         let id = rig.open(Some(WAITS_FOR_INPUT));
-        let (mut client, _) = rig.connect_v2_silent(id);
+        let mut client = rig.handshake(id, Some(&rig.ticket(id))).unwrap();
         if let Some(hello) = opened {
-            rig.control(&mut client, hello);
+            rig.send_frame(&mut client, &hello);
         }
 
-        rig.type_in(&mut client, sent);
+        rig.send_frame(&mut client, sent);
 
         assert_eq!(
             rig.close_code(&mut client),
@@ -5115,7 +5051,8 @@ mod tests {
         rig.read_until(&mut client, &mut page, |page| page.shows(READY));
         rig.runtime.block_on(async {
             for _ in 0..INPUT_FILLING_FRAMES {
-                let frame = Message::binary(vec![b'x'; INPUT_FILLING_BYTES]);
+                let frame =
+                    Message::binary([&[OUTPUT_TAG], &[b'x'; INPUT_FILLING_BYTES][..]].concat());
                 client.send(frame).await.unwrap();
             }
             client.send(Message::Ping(Bytes::new())).await.unwrap();
@@ -5218,7 +5155,7 @@ mod tests {
             .build()
             .unwrap();
         let signed_out = CancellationToken::new();
-        let (server_end, mut page) = duplex(TINY_PIPE);
+        let (server_end, page) = duplex(TINY_PIPE);
         let served = runtime.spawn({
             let terminal = Arc::clone(&terminal);
             let signed_out = signed_out.clone();
@@ -5232,19 +5169,12 @@ mod tests {
                     send_timeout: HELD_FOR,
                     ..SOCKET_LIMITS
                 };
-                bridge(
-                    socket,
-                    &terminal,
-                    Opening::Cursor(None),
-                    &limits,
-                    signed_out,
-                    None,
-                )
-                .await;
+                bridge(socket, &terminal, &limits, signed_out, None).await;
             }
         });
         runtime.block_on(async {
-            time::timeout(WAIT, read_to_a_frame_larger_than(&mut page, TINY_PIPE))
+            let (mut page, _) = page_said_hello(page).await;
+            time::timeout(WAIT, read_to_a_frame_larger_than(page.get_mut(), TINY_PIPE))
                 .await
                 .expect("the shell's output never filled the pipe");
         });
@@ -5285,28 +5215,37 @@ mod tests {
                     close_timeout: WAIT,
                     ..SOCKET_LIMITS
                 };
-                bridge(
-                    socket,
-                    &terminal,
-                    Opening::Cursor(None),
-                    &limits,
-                    CancellationToken::new(),
-                    None,
-                )
-                .await;
+                bridge(socket, &terminal, &limits, CancellationToken::new(), None).await;
             }
         });
         let bound = WebSocketConfig::default().write_buffer_size + CHUNK_BYTES + 2 * TINY_PIPE;
 
         let buffered = runtime.block_on(async {
-            let mut page = WebSocketStream::from_raw_socket(page, Role::Client, None).await;
-            let resumed = page.next().await.unwrap().unwrap();
-            assert_eq!(resumed.into_data()[0], CONTROL_TAG);
-            pongs_buffered_for_a_ping_flood(&mut page, bound, server_waits).await
+            let (mut page, hello_bytes) = page_said_hello(page).await;
+            while let Some(Ok(frame)) = page.next().await {
+                let frame = frame.into_data();
+                if frame[0] == CONTROL_TAG
+                    && serde_json::from_slice::<Value>(&frame[1..]).unwrap()[RESUMED_FIELD]
+                        .is_number()
+                {
+                    break;
+                }
+            }
+            pongs_buffered_for_a_ping_flood(&mut page, bound, server_waits, hello_bytes).await
         });
 
         assert!(buffered <= bound, "{buffered} > {bound}: {UNBOUNDED_PONGS}");
         close_all(&[&terminal]);
+    }
+
+    /// The page end of a socket, once it sent its hello, and the bytes the
+    /// hello took on the wire.
+    async fn page_said_hello(page: DuplexStream) -> (WebSocketStream<DuplexStream>, usize) {
+        let mut page = WebSocketStream::from_raw_socket(page, Role::Client, None).await;
+        let frame = terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR);
+        let sent = short_page_frame_bytes(frame.len());
+        page.send(Message::binary(frame)).await.unwrap();
+        (page, sent)
     }
 
     /// Reads the server's frames whole off the wire until the head of one

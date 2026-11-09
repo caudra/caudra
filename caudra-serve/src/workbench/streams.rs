@@ -27,7 +27,7 @@ use crate::node::NodeState;
 
 pub(super) const PROTOCOL: &str = "caudra.workbench";
 const HANDSHAKE: Handshake = Handshake {
-    protocols: &[PROTOCOL],
+    protocol: PROTOCOL,
     no_protocol: "Ask for the caudra.workbench subprotocol",
     ticket_refused: "Request a fresh ticket for this worktree and stream",
 };

@@ -3,16 +3,19 @@ import { expect, test } from "bun:test"
 import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
 import { nodeIdSchema } from "@/lib/node"
 import { HIGH_WATERMARK, LOW_WATERMARK, REPLAY_ALL } from "@/terminal/flow"
+import { FIRST_INPUT, inputFrames, MAX_INPUT_BODY, MAX_INPUT_BYTES, MAX_PENDING_INPUT, PENDING_INPUT_TTL_MS } from "@/terminal/inputs"
+import { PING_SEEN_MS, PING_UNSEEN_MS } from "@/terminal/rtt"
 import {
   CONTROL_TAG,
   EXITED_CLOSE,
   FELL_BEHIND_CLOSE,
-  inputFrames,
-  MAX_INPUT_BYTES,
+  INPUT_DROPPED_TEXT,
   OUTPUT_TAG,
   RETRY_FIRST_MS,
   RETRY_MAX_MS,
   SCREEN_RESET,
+  SILENCE_NOTICE_MS,
+  silenceNotice,
   TerminalGone,
   TerminalLink,
   terminalSocketUrl,
@@ -33,11 +36,24 @@ const decoder = new TextDecoder()
 const RESET = decoder.decode(SCREEN_RESET)
 
 interface Opened {
-  cursor: number
   ticket: string
   events: SocketEvents
   sent: Uint8Array[]
   closed: boolean
+  /** The cursor its hello asked for output from. */
+  cursor: number | undefined
+}
+
+interface SentHello {
+  hello: { client: string; seq: number; cursor: number }
+}
+
+function controlsOn(socket: Opened): object[] {
+  return socket.sent.filter((frame) => frame[0] === CONTROL_TAG).map((frame) => JSON.parse(decoder.decode(frame.subarray(1))))
+}
+
+function inputsOn(socket: Opened): string[] {
+  return socket.sent.filter((frame) => frame[0] === OUTPUT_TAG).map((frame) => decoder.decode(frame.subarray(1)))
 }
 
 function output(text: string): Uint8Array {
@@ -54,13 +70,15 @@ function control(cursor: number, truncated: boolean): Uint8Array {
 
 /** A link over fake sockets, with what its screen showed and the timers it
  * set, which only `fire` runs. Its screen draws at once, or, with
- * `drawsLater`, only when `draw` says. A test may hand a screen of its own. */
-function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false, screen?: Screen) {
+ * `drawsLater`, only when `draw` says. A test may hand a screen of its own.
+ * Each socket opens as soon as the link takes it, unless `opensLater`. */
+function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false, screen?: Screen, opensLater = false) {
   const shown: string[] = []
   const undrawn: { bytes: number; drawn: () => void }[] = []
   const opened: Opened[] = []
   const ended: number[] = []
   const timers: { ms: number; run: () => void }[] = []
+  const clock = { now: 0 }
   const link = new TerminalLink(
     TERMINAL,
     screen ?? {
@@ -75,10 +93,21 @@ function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false
     },
     {
       ticket,
-      openSocket: (id, cursor, ticket, events) => {
+      openSocket: (id, ticket, events) => {
         expect(id).toBe(TERMINAL)
-        const socket: Opened = { cursor, ticket, events, sent: [], closed: false }
+        const socket: Opened = {
+          ticket,
+          events,
+          sent: [],
+          closed: false,
+          get cursor() {
+            return (controlsOn(this)[0] as SentHello | undefined)?.hello.cursor
+          },
+        }
         opened.push(socket)
+        if (!opensLater) {
+          queueMicrotask(() => events.opened())
+        }
         return { send: (input) => socket.sent.push(input), close: () => (socket.closed = true) }
       },
       setTimeout: (run, ms) => {
@@ -86,6 +115,7 @@ function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false
         timers.push(timer)
         return () => timers.splice(timers.indexOf(timer), 1)
       },
+      now: () => clock.now,
       ended: (id) => ended.push(id),
     }
   )
@@ -104,7 +134,7 @@ function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false
     await settled()
   }
   const undrawnBytes = () => undrawn.reduce((sum, { bytes }) => sum + bytes, 0)
-  return { link, shown, opened, ended, timers, settled, fire, draw, undrawnBytes }
+  return { link, shown, opened, ended, timers, clock, settled, fire, draw, undrawnBytes }
 }
 
 const FLOOD = "x".repeat(HIGH_WATERMARK + 1)
@@ -133,7 +163,7 @@ function replay(socket: Opened, letters: string[]) {
   for (const letter of letters) {
     socket.events.frame(frameOf(letter))
   }
-  socket.events.frame(control(socket.cursor + letters.length * FRAME_BYTES, false))
+  socket.events.frame(control(socket.cursor! + letters.length * FRAME_BYTES, false))
 }
 
 /** A socket with nothing to replay, then `frames` frames of live output. */
@@ -299,7 +329,7 @@ test("a dropped socket reconnects from what the screen shows, with a fresh ticke
 })
 
 test("a socket that fell behind reconnects at once, from what the screen shows", async () => {
-  const { opened, timers, settled } = rig()
+  const { opened, settled } = rig()
   await settled()
   opened[0]!.events.frame(control(REPLAY_ALL, false))
   opened[0]!.events.frame(output(LIVE))
@@ -307,7 +337,6 @@ test("a socket that fell behind reconnects at once, from what the screen shows",
   opened[0]!.events.closed(FELL_BEHIND_CLOSE)
   await settled()
 
-  expect(timers).toEqual([])
   expect(opened.map((socket) => socket.cursor)).toEqual([REPLAY_ALL, LIVE.length])
 })
 
@@ -380,17 +409,18 @@ test("a disposed link closes its socket and does not reconnect", async () => {
 test("a paste larger than a frame goes out in frames the server takes, in order", async () => {
   const { link, opened, settled } = rig()
   await settled()
-  const paste = new Uint8Array(MAX_INPUT_BYTES * 2 + 1).map((_, at) => at % 251)
+  const paste = new Uint8Array(MAX_INPUT_BODY * 2 + 1).map((_, at) => at % 251)
 
   link.input(paste)
 
-  const sent = opened[0]!.sent
-  expect(sent.map((frame) => frame.length)).toEqual([MAX_INPUT_BYTES, MAX_INPUT_BYTES, 1])
-  expect(Uint8Array.from(sent.flatMap((frame) => [...frame]))).toEqual(paste)
+  const sent = opened[0]!.sent.filter((frame) => frame[0] === OUTPUT_TAG)
+  expect(sent.map((frame) => frame.length)).toEqual([MAX_INPUT_BYTES, MAX_INPUT_BYTES, 2])
+  expect(Uint8Array.from(sent.flatMap((frame) => [...frame.subarray(1)]))).toEqual(paste)
 })
 
-test("input the size of a frame stays one frame", () => {
-  expect(inputFrames(new Uint8Array(MAX_INPUT_BYTES))).toHaveLength(1)
+test("input the most a frame carries stays one frame, which the tag still fits beside", () => {
+  expect(inputFrames(new Uint8Array(MAX_INPUT_BODY))).toHaveLength(1)
+  expect(MAX_INPUT_BODY + 1).toBe(MAX_INPUT_BYTES)
 })
 
 const ESC = "\x1b"
@@ -492,6 +522,12 @@ test.each([
   ["truncated in words", '{"cursor":7,"truncated":"yes"}'],
   ["an array", "[7,false]"],
   ["null", "null"],
+  ["nothing in it", "{}"],
+  ["a notice it does not know", '{"inputAcks":1}'],
+  ["two notices", '{"inputAck":1,"echoAck":1}'],
+  ["a negative input ack", '{"inputAck":-1}'],
+  ["a fractional echo ack", '{"echoAck":1.5}'],
+  ["a pong in words", '{"pong":"7"}'],
 ])("a control frame with %s closes its socket, which backs off", async (_, body) => {
   const { shown, opened, timers, settled } = rig()
   await settled()
@@ -553,8 +589,128 @@ test("a terminal's socket is addressed through its node", () => {
   const location = { protocol: "https:", host: "hub.test" }
   const linked = nodeIdSchema.parse("n".repeat(43))
 
-  expect(terminalSocketUrl(location, TERMINAL, 0)).toBe(`wss://hub.test/api/n/self/terminals/${TERMINAL}/connect?cursor=0`)
-  expect(terminalSocketUrl(location, TERMINAL, 0, linked)).toBe(
-    `wss://hub.test/api/n/${linked}/terminals/${TERMINAL}/connect?cursor=0`
-  )
+  expect(terminalSocketUrl(location, TERMINAL)).toBe(`wss://hub.test/api/n/self/terminals/${TERMINAL}/connect`)
+  expect(terminalSocketUrl(location, TERMINAL, linked)).toBe(`wss://hub.test/api/n/${linked}/terminals/${TERMINAL}/connect`)
+})
+
+const CLIENT_ID = /^[0-9a-f-]{36}$/
+const TYPED = "ls"
+const MORE = "pwd"
+
+function notice(body: object): Uint8Array {
+  return Uint8Array.of(CONTROL_TAG, ...encoder.encode(JSON.stringify(body)))
+}
+
+/** A link whose first socket opened and replayed nothing. */
+async function live() {
+  const linked = rig()
+  await linked.settled()
+  linked.opened[0]!.events.frame(control(REPLAY_ALL, false))
+  return linked
+}
+
+/** Drops the newest socket, and returns the next once it opened. */
+async function reconnect({ opened, fire }: Awaited<ReturnType<typeof live>>) {
+  opened.at(-1)!.events.closed(DROPPED)
+  await fire()
+  return opened.at(-1)!
+}
+
+test("a socket opens with a hello naming the page, its first input, and the cursor, then pings", async () => {
+  const { link, opened } = await live()
+
+  link.input(TYPED)
+
+  expect(controlsOn(opened[0]!)).toEqual([
+    { hello: { client: expect.stringMatching(CLIENT_ID), seq: FIRST_INPUT, cursor: REPLAY_ALL } },
+    { ping: 0 },
+  ])
+  expect(inputsOn(opened[0]!)).toEqual([TYPED])
+})
+
+test("input the server did not acknowledge goes again on the next socket, which names the first of it", async () => {
+  const linked = await live()
+  const { link, opened } = linked
+  link.input(TYPED)
+  link.input(MORE)
+  opened[0]!.events.frame(notice({ inputAck: FIRST_INPUT }))
+
+  const next = await reconnect(linked)
+
+  const [first, second] = [controlsOn(opened[0]!)[0] as SentHello, controlsOn(next)[0] as SentHello]
+  expect(second.hello).toEqual({ client: first.hello.client, seq: FIRST_INPUT + 1, cursor: REPLAY_ALL })
+  expect(inputsOn(next)).toEqual([MORE])
+})
+
+test("input typed before the socket opens goes once it does, after the hello", async () => {
+  const { link, opened, settled } = rig(undefined, false, undefined, true)
+  await settled()
+
+  link.input(TYPED)
+  const before = opened[0]!.sent.length
+  opened[0]!.events.opened()
+
+  expect(before).toBe(0)
+  expect(opened[0]!.sent[0]![0]).toBe(CONTROL_TAG)
+  expect(inputsOn(opened[0]!)).toEqual([TYPED])
+})
+
+test("input past the cap while no socket is open is dropped whole, and the screen says so once", async () => {
+  const { link, shown, opened, fire } = await live()
+  opened[0]!.events.closed(DROPPED)
+  link.input(TYPED)
+  link.input("x".repeat(MAX_PENDING_INPUT))
+  link.input("y".repeat(MAX_PENDING_INPUT))
+  await fire()
+
+  expect(shown.filter((text) => text.includes(INPUT_DROPPED_TEXT))).toHaveLength(1)
+  expect(inputsOn(opened[1]!)).toEqual([TYPED])
+})
+
+test("input that waited for a socket past its time is dropped, and the screen says so", async () => {
+  const { link, shown, opened, clock, fire } = await live()
+  opened[0]!.events.closed(DROPPED)
+  link.input(TYPED)
+  clock.now += PENDING_INPUT_TTL_MS + 1
+  link.input(MORE)
+  await fire()
+
+  expect(shown.join("")).toContain(INPUT_DROPPED_TEXT)
+  expect(inputsOn(opened[1]!)).toEqual([MORE])
+})
+
+test("a pong measures the round trip, and pings come less often while the terminal is out of sight", async () => {
+  const { link, opened, timers, clock } = await live()
+  const shownInterval = timers.map((timer) => timer.ms)
+  clock.now = 40
+  opened[0]!.events.frame(notice({ pong: 0 }))
+
+  link.show(false)
+
+  expect(shownInterval).toEqual([PING_SEEN_MS])
+  expect(timers.map((timer) => timer.ms)).toEqual([PING_UNSEEN_MS])
+  expect(link.rtt).toEqual({ srtt: 40, rttvar: 20 })
+})
+
+test("silence counts from the last frame while the terminal shows, and stops once it ended", async () => {
+  const { link, opened, clock } = await live()
+  clock.now = SILENCE_NOTICE_MS
+  const quiet = link.silence
+  opened[0]!.events.frame(output(LIVE))
+  const heard = link.silence
+  link.show(false)
+  clock.now += SILENCE_NOTICE_MS
+  link.show(true)
+  const backInSight = link.silence
+  opened[0]!.events.closed(EXITED_CLOSE)
+
+  expect([quiet, heard, backInSight, link.silence]).toEqual([SILENCE_NOTICE_MS, 0, 0, null])
+})
+
+test.each([
+  [null, null],
+  [SILENCE_NOTICE_MS - 1, null],
+  [SILENCE_NOTICE_MS + 500, "Last heard from the server 3 s ago"],
+])("a silence of %p ms says %p", (ms, said) => {
+  expect(silenceNotice(ms)).toBe(said)
 })

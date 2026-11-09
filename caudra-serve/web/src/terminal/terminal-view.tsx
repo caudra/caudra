@@ -11,6 +11,7 @@ import { tabId } from "@/center/model"
 import type { NodeId } from "@/lib/node"
 import { terminalTab, useApp } from "@/store"
 import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
+import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { webLinkHandler } from "@/terminal/links"
 import { attachOsc, PromptMarks, type TerminalNotification } from "@/terminal/osc"
 import { pageRenderer } from "@/terminal/renderer"
@@ -31,6 +32,8 @@ export const NOTIFY_INTERVAL_MS = 5000
 export const BELL_BODY = "Rang the bell"
 const DEFAULT_TITLE = "Terminal"
 const PROMPT_JUMPS: Record<string, -1 | 1> = { ArrowUp: -1, ArrowDown: 1 }
+/** How often a terminal that shows checks how long the server was silent. */
+const SILENCE_CHECK_MS = 1000
 
 /** Whether the page coming back may hand the keyboard to the terminal on
  * `screen`: not while a dialog is open, nor away from a field the reader was
@@ -102,7 +105,9 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const press = useRef<(key: ExtraKey) => void>(() => undefined)
   const control = useRef(false)
   const visible = useRef(shown)
+  const linked = useRef<TerminalLink | null>(null)
   const [controlHeld, setControlHeld] = useState(false)
+  const [silence, setSilence] = useState<string | null>(null)
   const [touch] = useState(() => matchMedia(COARSE_POINTER).matches)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
@@ -174,6 +179,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       return false
     })
     const link = linkTerminal(id, { write: (output, drawn) => xterm.write(output, drawn) }, node)
+    link.show(seen(visible.current))
+    linked.current = link
     const typed = xterm.onData((data) => {
       link.input(control.current ? withControl(data) : data)
       control.current = false
@@ -205,6 +212,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
         true
       )
     return () => {
+      linked.current = null
       focus.current = () => undefined
       press.current = () => undefined
       observer.disconnect()
@@ -217,14 +225,17 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   }, [id, node, linkTerminal, resizeTerminal, updateStatus, focusTab])
   useEffect(() => {
     visible.current = shown
+    linked.current?.show(seen(shown))
     const element = host.current
     if (!shown || element === null) {
       return
     }
     const noticed = () => {
+      linked.current?.show(seen(true))
       if (seen(true)) updateStatus(id, node, { attention: false })
     }
     noticed()
+    const listening = window.setInterval(() => setSilence(silenceNotice(linked.current?.silence ?? null)), SILENCE_CHECK_MS)
     // A click on a tab focuses the tab itself once its handlers ran, so the
     // terminal takes the keyboard on the next frame.
     const frame = requestAnimationFrame(() => focus.current())
@@ -237,6 +248,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     window.addEventListener("focus", refocus)
     document.addEventListener("visibilitychange", refocus)
     return () => {
+      window.clearInterval(listening)
+      setSilence(null)
       cancelAnimationFrame(frame)
       window.removeEventListener("focus", refocus)
       document.removeEventListener("visibilitychange", refocus)
@@ -246,6 +259,11 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     <>
       <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black" data-testid="terminal-screen">
         <div ref={host} className="absolute inset-1" />
+        {silence !== null && (
+          <div role="status" className="pointer-events-none absolute top-2 right-2 rounded bg-background/90 px-2 py-1 text-xs text-muted-foreground shadow">
+            {silence}
+          </div>
+        )}
       </div>
       {touch && (
         <div

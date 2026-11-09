@@ -33,11 +33,11 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use super::PID_FIELD;
 use super::{
-    Agent, ECHOES_INPUT, ENTER, FILE, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE, LABEL_FIELD,
-    NEVER_ECHOED, NEW_SESSION, NODE_EVENT, NODE_FIELD, NODES_EVENT, NODES_PATH, ORIGINAL,
-    PAUSED_FIELD, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION, REPLY, REVISION_FIELD, Rig,
-    StatusStream, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git,
-    told_status,
+    Agent, ECHOES_INPUT, ENTER, FILE, FIRST_INPUT, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE,
+    LABEL_FIELD, NEVER_ECHOED, NEW_SESSION, NODE_EVENT, NODE_FIELD, NODES_EVENT, NODES_PATH,
+    ORIGINAL, PAGE_ID, PAUSED_FIELD, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION, REPLY,
+    REVISION_FIELD, Rig, StatusStream, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME,
+    WORKTREES_FIELD, eventually, git, told_status,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::link::LinkPhase;
@@ -58,7 +58,7 @@ use crate::terminal::{
 };
 #[cfg(unix)]
 use crate::test_server::TestServer;
-use crate::test_server::{no_status, private_dir, projects_of};
+use crate::test_server::{no_status, private_dir, projects_of, terminal_hello};
 
 const ROOT_DIRECTORY: &str = "root";
 const SELF_NAMED: &str = "gpu-01";
@@ -276,7 +276,7 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
     assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
     let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
     let mut socket = rig.open_socket(
-        &format!("{}?cursor=0", of(TERMINAL_CONNECT_PATH)),
+        &of(TERMINAL_CONNECT_PATH),
         &format!(
             "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
             ticket[TICKET_FIELD].as_str().unwrap()
@@ -291,7 +291,13 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
     process.update_policy(wider.clone(), false).unwrap();
     rig.hub.block_on(async {
         socket
-            .send(Message::binary(format!("{TYPED}{ENTER}").into_bytes()))
+            .send(Message::binary(terminal_hello(PAGE_ID, FIRST_INPUT, 0)))
+            .await
+            .unwrap();
+        socket
+            .send(Message::binary(
+                [&[OUTPUT_TAG], format!("{TYPED}{ENTER}").as_bytes()].concat(),
+            ))
             .await
             .unwrap();
         time::timeout(WAIT, async {
@@ -499,7 +505,7 @@ fn echoes(rig: &Rig, id: &str, cwd: &Path) -> bool {
     assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
     let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
     let mut socket = rig.open_socket(
-        &format!("{}?cursor=0", of(TERMINAL_CONNECT_PATH)),
+        &of(TERMINAL_CONNECT_PATH),
         &format!(
             "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
             ticket[TICKET_FIELD].as_str().unwrap()
@@ -507,7 +513,13 @@ fn echoes(rig: &Rig, id: &str, cwd: &Path) -> bool {
     );
     rig.hub.block_on(async {
         socket
-            .send(Message::binary(format!("{TYPED}{ENTER}").into_bytes()))
+            .send(Message::binary(terminal_hello(PAGE_ID, FIRST_INPUT, 0)))
+            .await
+            .unwrap();
+        socket
+            .send(Message::binary(
+                [&[OUTPUT_TAG], format!("{TYPED}{ENTER}").as_bytes()].concat(),
+            ))
             .await
             .unwrap();
         let mut output = Vec::new();
@@ -1155,12 +1167,15 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
     assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
     let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
     let mut socket = rig.open_socket(
-        &format!("{}&cursor=0", of(TERMINAL_CONNECT_PATH)),
+        &of(TERMINAL_CONNECT_PATH),
         &format!(
             "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
             ticket[TICKET_FIELD].as_str().unwrap()
         ),
     );
+    rig.hub
+        .block_on(socket.send(Message::binary(terminal_hello(PAGE_ID, FIRST_INPUT, 0))))
+        .unwrap();
     let mut acp = rig.open_acp_selected(&id, &[(INSTANCE_FIELD, &first_instance)]);
     let initialized = rig.exchange(&mut acp, json!({"jsonrpc": "2.0", "id": OFF_INITIALIZE_ID, "method": INITIALIZE, "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
     assert!(initialized.last().unwrap()[RESULT_FIELD].is_object());

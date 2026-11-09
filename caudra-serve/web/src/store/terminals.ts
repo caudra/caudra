@@ -17,14 +17,8 @@ import {
 } from "@/terminal/link"
 import type { Progress } from "@/terminal/osc"
 
-/** Opens the socket of `node`'s terminal `id` with a ticket, asking for output from `cursor`. */
-export type OpenNodeTerminalSocket = (
-  id: number,
-  cursor: number,
-  ticket: string,
-  events: SocketEvents,
-  node: NodeId
-) => TerminalSocket
+/** Opens the socket of `node`'s terminal `id` with a ticket. */
+export type OpenNodeTerminalSocket = (id: number, ticket: string, events: SocketEvents, node: NodeId) => TerminalSocket
 
 export interface TerminalDeps {
   fetch: Fetch
@@ -131,8 +125,8 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-const defaultSocket: OpenNodeTerminalSocket = (id, cursor, ticket, events, node) =>
-  openTerminalSocket(terminalSocketUrl(location, id, cursor, node), ticket, events)
+const defaultSocket: OpenNodeTerminalSocket = (id, ticket, events, node) =>
+  openTerminalSocket(terminalSocketUrl(location, id, node), ticket, events)
 
 export function terminalTab(id: number, node: NodeId): CenterTab {
   return { kind: "terminal", id, node }
@@ -229,8 +223,9 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       linkTerminal: (id, screen, node = SELF_NODE) =>
         new TerminalLink(id, screen, {
           ticket: api(node).ticket,
-          openSocket: (terminal, cursor, ticket, events) => openSocket(terminal, cursor, ticket, events, node),
+          openSocket: (terminal, ticket, events) => openSocket(terminal, ticket, events, node),
           setTimeout: deps.setTimeout,
+          now: () => performance.now(),
           ended: (terminal) => ended(terminal, node),
         }),
       resizeTerminal: (id, cols, rows, node = SELF_NODE) => {

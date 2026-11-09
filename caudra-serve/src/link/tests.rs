@@ -68,10 +68,9 @@ use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
 use crate::status::{NODE_EVENT, NODES_EVENT, STATUS_PATH};
 use crate::take_over::TakeOvers;
 use crate::terminal::{
-    CONTROL_TAG, OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_PROTOCOL_2,
-    TERMINAL_TICKET_PATH, TERMINALS_PATH,
+    OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
 };
-use crate::test_server::{Reply, TestServer, no_status, private_dir, projects_of};
+use crate::test_server::{Reply, TestServer, no_status, private_dir, projects_of, terminal_hello};
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
 /// Long enough for a link to open or close and its node to be told, so a
@@ -128,7 +127,8 @@ const NEVER_OFFLINE: &str = "the node never showed as unlinked";
 const NEVER_TOLD: &str = "the status stream never told what the test waited for";
 const NEVER_ENDED: &str = "the node's link did not end";
 const NEVER_ECHOED: &str = "the terminal never echoed what was typed";
-const CLIENT_ID: &str = "page-1";
+const PAGE_ID: &str = "page-1";
+const FIRST_INPUT: u64 = 1;
 const NEVER_CLOSED: &str = "the socket did not close in time";
 const REUSED_INVITATION: &str = "a spent invitation paired a second node";
 const RECONNECTED_REVOKED: &str = "a revoked node linked again";
@@ -864,9 +864,8 @@ fn paired_node_reads_and_writes_files_through_the_hub() {
 }
 
 #[cfg(unix)]
-#[test_case(TERMINAL_PROTOCOL ; "v1")]
-#[test_case(TERMINAL_PROTOCOL_2 ; "v2")]
-fn paired_node_terminal_streams_over_its_ticketed_socket(protocol: &str) {
+#[test]
+fn paired_node_terminal_streams_over_its_ticketed_socket() {
     let linked = Linked::start(Arc::default());
     let opened = linked.rig.send(
         Method::POST,
@@ -885,26 +884,20 @@ fn paired_node_terminal_streams_over_its_ticketed_socket(protocol: &str) {
     let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
 
     let mut socket = linked.rig.open_socket(
-        &format!("{}?cursor=0", at(TERMINAL_CONNECT_PATH)),
+        &at(TERMINAL_CONNECT_PATH),
         &format!(
-            "{protocol}, {TICKET_PROTOCOL_PREFIX}{}",
+            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
             ticket[TICKET_FIELD].as_str().unwrap()
         ),
     );
     let typed = format!("{TYPED}{ENTER}").into_bytes();
     let echoed = linked.rig.hub.block_on(async {
-        if protocol == TERMINAL_PROTOCOL_2 {
-            let hello = json!({ "hello": { "client": CLIENT_ID, "seq": 1, "cursor": 0 } });
-            let mut frame = vec![CONTROL_TAG];
-            frame.extend(serde_json::to_vec(&hello).unwrap());
-            socket.send(Message::binary(frame)).await.unwrap();
-            socket
-                .send(Message::binary([&[OUTPUT_TAG], &typed[..]].concat()))
-                .await
-                .unwrap();
-        } else {
-            socket.send(Message::binary(typed)).await.unwrap();
-        }
+        let hello = terminal_hello(PAGE_ID, FIRST_INPUT, 0);
+        socket.send(Message::binary(hello)).await.unwrap();
+        socket
+            .send(Message::binary([&[OUTPUT_TAG], &typed[..]].concat()))
+            .await
+            .unwrap();
         let mut output = Vec::new();
         time::timeout(WAIT, async {
             while !String::from_utf8_lossy(&output).contains(TYPED) {

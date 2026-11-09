@@ -30,6 +30,7 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
         super(url, protocols)
         if (String(url).endsWith("/api/acp?node=self")) state.fixtureSocket = this
         this.addEventListener("message", (event) => {
+          if (typeof event.data !== "string") return
           const frame = JSON.parse(event.data)
           if (frame.result && loads.delete(frame.id)) state.fixtureLoaded = true
         })

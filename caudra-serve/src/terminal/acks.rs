@@ -1,6 +1,6 @@
-//! What `caudra.terminal.2` adds to a terminal's socket: the page's control
-//! messages, which of its inputs the shell got, and when the echo of each
-//! had time to come back, so the page can tell a missing echo from a late one.
+//! A terminal socket's control messages beside output: the page's hello and
+//! pings, which of its inputs the shell got, and when the echo of each had
+//! time to come back, so the page can tell a missing echo from a late one.
 
 use std::collections::VecDeque;
 use std::future;
@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::time;
 
-pub(crate) const TERMINAL_PROTOCOL_2: &str = "caudra.terminal.2";
 /// Pages a terminal remembers the inputs of, so a page that reconnects
 /// resends only what the shell did not get.
 const MAX_SOURCES: usize = 64;
@@ -28,7 +27,7 @@ const MAX_WAITING_ECHOES: usize = 64;
 /// Pings a socket answers ahead of its output before it drops more.
 pub(super) const QUEUED_PONGS: usize = 8;
 
-/// A control message from a `caudra.terminal.2` page.
+/// A control message from a page.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum PageControl {
@@ -45,12 +44,11 @@ pub(super) struct Hello {
     /// The number of the first input this socket carries. Each input after
     /// it counts one more.
     pub seq: u64,
-    /// As the v1 query's cursor: output to replay from, `-1` or none for
-    /// output from now on.
+    /// The output to replay from, `-1` or none for output from now on.
     pub cursor: Option<i64>,
 }
 
-/// What the server tells a `caudra.terminal.2` page beside output.
+/// What the server tells a page beside output.
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Notice {
@@ -165,7 +163,7 @@ impl Echoes {
     }
 }
 
-/// A `caudra.terminal.2` socket's side of its page's inputs, for the half
+/// A socket's side of its page's inputs, for the half
 /// that sends output.
 pub(super) struct PageLink {
     written: watch::Receiver<Written>,

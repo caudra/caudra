@@ -43,6 +43,7 @@ use crate::instance::ServerUrl;
 use crate::node::{SELF_NODE, SELF_PREFIX};
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 use crate::sessions::SessionVisibility;
+use crate::terminal::CONTROL_TAG;
 use crate::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions,
     IdleClose, Limits, ListedSession, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed,
@@ -92,7 +93,8 @@ pub(crate) const DOCS_SECTION: &str = "Shell timeout";
 pub(crate) const DOCS_SECTION_ANCHOR: &str = "shell-timeout";
 pub(crate) const DOCS_TERM: &str = "timeout";
 const DOCS_NAVIGATION: &str = r#"{"groups":[{"label":"Start","pages":["guide"]}]}"#;
-const DOCS_OVERVIEW: &str = "---\ntitle: Overview\ndescription: The manual.\n---\n\nIntroduction.\n";
+const DOCS_OVERVIEW: &str =
+    "---\ntitle: Overview\ndescription: The manual.\n---\n\nIntroduction.\n";
 const PING_PAYLOAD: [u8; MAX_CONTROL_PAYLOAD] = [0; MAX_CONTROL_PAYLOAD];
 
 /// Where a page opens the ACP socket of the server's own node.
@@ -1018,20 +1020,37 @@ impl<S: SocketWrite + Unpin> SocketWrite for ReadsWatched<S> {
     }
 }
 
+/// The frame a terminal's page opens its socket with: its id, the number of
+/// its first input, and the output to replay from, `-1` for output from now
+/// on.
+pub(crate) fn terminal_hello(client: &str, seq: u64, cursor: i64) -> Vec<u8> {
+    let hello = json!({ "hello": { "client": client, "seq": seq, "cursor": cursor } });
+    let mut frame = vec![CONTROL_TAG];
+    frame.extend(serde_json::to_vec(&hello).unwrap_or_default());
+    frame
+}
+
+/// The bytes a page's frame of `payload` bytes, shorter than 126, takes on
+/// the wire.
+pub(crate) fn short_page_frame_bytes(payload: usize) -> usize {
+    SHORT_FRAME_HEAD_BYTES + MASK_BYTES + payload
+}
+
 /// Sends pings with the largest payload, reading nothing, until their pongs
 /// come to twice `bound` bytes or the server closes, then closes, and returns
-/// how many bytes of pongs the server held for the page until then. The page
-/// must have sent nothing before. It closes only once the server's end, as
+/// how many bytes of pongs the server held for the page until then, of which
+/// it read `read_before` bytes before the flood. It closes only once the server's end, as
 /// `server_waits` says, has read every ping and waits for more, so no pong
 /// to a ping still on its way counts as held.
 pub(crate) async fn pongs_buffered_for_a_ping_flood<S: SocketRead + SocketWrite + Unpin>(
     page: &mut WebSocketStream<S>,
     bound: usize,
     mut server_waits: watch::Receiver<Option<usize>>,
+    read_before: usize,
 ) -> usize {
     let pong_bytes = SHORT_FRAME_HEAD_BYTES + MAX_CONTROL_PAYLOAD;
     let ping_bytes = pong_bytes + MASK_BYTES;
-    let mut pinged = 0;
+    let mut pinged = read_before;
     for _ in 0..2 * bound / pong_bytes {
         let ping = Message::Ping(Bytes::from_static(&PING_PAYLOAD));
         if page.send(ping).await.is_err() {

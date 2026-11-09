@@ -51,5 +51,7 @@ test("a program names its tab, reports progress, copies, and rings a hidden tab"
   await expect(page.getByTestId("terminal-attention")).toBeVisible()
   await tab.click()
   await expect(page.getByTestId("terminal-attention")).toHaveCount(0)
+  await page.getByTestId("close-terminal").click()
+  await expect(tab).toHaveCount(0)
   expect(errors).toEqual([])
 })

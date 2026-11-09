@@ -37,7 +37,7 @@ use crate::roots::Roots;
 
 pub(crate) const VIEWER_PROTOCOL: &str = "caudra.browser";
 const HANDSHAKE: Handshake = Handshake {
-    protocols: &[VIEWER_PROTOCOL],
+    protocol: VIEWER_PROTOCOL,
     no_protocol: "Ask for the caudra.browser subprotocol",
     ticket_refused: "Request a fresh ticket for this project's browser and viewer kind",
 };
