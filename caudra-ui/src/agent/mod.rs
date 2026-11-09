@@ -664,6 +664,19 @@ impl AgentHandles {
         let _ = self.run_command(AgentCommand::CancelAll);
     }
 
+    /// Cancels every run and stops the session for another process to open, letting go of
+    /// everything else the tab reads it through now. What comes back ends once the session has
+    /// stopped and let go of its share of the lease.
+    pub(crate) fn release(mut self) -> impl Future<Output = ()> + Send + 'static {
+        let session = self.take_session();
+        let _ = self.run_command(AgentCommand::CancelAll);
+        async move {
+            if let Some(session) = session {
+                session.release().await;
+            }
+        }
+    }
+
     /// Background subagents plus the workflow runs in progress: both keep
     /// working after the turn that started them, and both must be over before
     /// the session counts as quiescent.

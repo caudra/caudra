@@ -1602,26 +1602,33 @@ impl SessionRuntime {
     }
 
     /// Puts the fresh session reserved for the only tab in place of the one
-    /// taken over, as an idle `/new` does.
+    /// taken over, as an idle `/new` does, with what ends once the session
+    /// taken over is free to lease.
     fn give_way(
         &mut self,
         Replacement { session, lease }: Replacement,
         ctx: &SpawnCtx,
-    ) -> Result<Vec<Action>, String> {
-        self.replace_session(
+    ) -> Result<(Vec<Action>, Task<()>), String> {
+        let free = once_free(&self.lease);
+        let actions = self.replace_session(
             ctx,
             |app| Ok(app.prepare_reserved_reset(*session, lease)),
             App::commit_session_reset,
-        )
+        )?;
+        Ok((actions, free))
     }
 
     /// Stops the agent of a tab closing for the process taking its session
     /// over, letting go of the session's lease off the loop, since the agent
-    /// may have ended and let go of its share already.
-    fn retire(self) {
+    /// may have ended and let go of its share already. What comes back ends
+    /// once the agent has stopped and the session is free to lease.
+    fn retire(self) -> Task<()> {
         let SessionRuntime { handles, lease, .. } = self;
-        handles.cancel();
-        let_go_off_loop(lease);
+        let stopped = handles.release();
+        smol::spawn(async move {
+            smol::unblock(move || drop(lease)).await;
+            stopped.await;
+        })
     }
 
     /// Agrees to leave `root` for its removal: refused while the session is
@@ -1935,7 +1942,7 @@ impl EventLoop<'_> {
                 ReleaseProgress::Close(request, replacement) => {
                     dirty = Dirty::YES;
                     match self.let_go(index, replacement) {
-                        Ok(()) => answer_once_stored(request, &self.ctx),
+                        Ok(free) => answer_once_stored(request, free, &self.ctx),
                         Err(error) => {
                             self.sessions[index].install_peer();
                             self.sessions[index].app.flash(error.clone());
@@ -1951,16 +1958,22 @@ impl EventLoop<'_> {
 
     /// Closes the tab at `index`, whose session is saved, for the process
     /// taking it over, the only tab giving way to `replacement`, and says
-    /// so in the tab left in front. An error leaves the tab open.
-    fn let_go(&mut self, index: usize, replacement: Option<Replacement>) -> Result<(), String> {
+    /// so in the tab left in front. What comes back ends once the session
+    /// is free to lease. An error leaves the tab open.
+    fn let_go(
+        &mut self,
+        index: usize,
+        replacement: Option<Replacement>,
+    ) -> Result<Task<()>, String> {
         let label = self.sessions[index].release_label();
-        match (
+        let free = match (
             departure(index, self.focused, self.sessions.len()),
             replacement,
         ) {
             (Departure::OnlyTab, Some(replacement)) => {
-                let actions = self.sessions[index].give_way(replacement, &self.ctx)?;
+                let (actions, free) = self.sessions[index].give_way(replacement, &self.ctx)?;
                 self.dispatch(index, actions);
+                free
             }
             (Departure::OnlyTab, None) => return Err(RELEASE_UNREPLACED.into()),
             (departure, replacement) => {
@@ -1970,14 +1983,14 @@ impl EventLoop<'_> {
                 if let Departure::Focused { next } = departure {
                     self.focused = next;
                 }
-                self.remove_runtime(index).retire();
+                self.remove_runtime(index).retire()
             }
-        }
+        };
         self.focused_app().main_chat().push(DisplayMessage::new(
             DisplayRole::Notice,
             format!("{TAKEN_OVER} “{label}”"),
         ));
-        Ok(())
+        Ok(free)
     }
 
     /// Takes in a removal's request that a tab's runtime handed back, as the tab takes one it
@@ -2140,7 +2153,7 @@ pub(super) fn vacate_tabs(
         sessions[index].vacate_link(&root);
         let runtime = remove_tab(sessions, focused, index);
         let released = runtime.lease.released();
-        runtime.retire();
+        runtime.retire().detach();
         sessions[*focused].app.main_chat().push(DisplayMessage::new(
             DisplayRole::Notice,
             format!("{VACATED} “{label}”"),
@@ -2179,28 +2192,41 @@ fn answer_moved_once_stored(
     .detach();
 }
 
+/// What ends once every share of `lease` is gone and the session is free to lease.
+fn once_free(lease: &SessionLease) -> Task<()> {
+    let released = lease.released();
+    smol::spawn(async move {
+        let _ = released.recv_async().await;
+    })
+}
+
 /// Tells the process taking a session over that it may, with the write
-/// version of its last save, once the writer stored everything queued
-/// before now, the save the session gave way with included. The wait runs
-/// off the loop.
-fn answer_once_stored(request: ReleaseRequest, ctx: &SpawnCtx) {
-    let flushed = ctx.storage_writer.flushed();
+/// version of its last save, once `free` ended and the writer stored
+/// everything queued before then, the saves the session gave way and
+/// stopped with included. The wait runs off the loop.
+fn answer_once_stored(request: ReleaseRequest, free: Task<()>, ctx: &SpawnCtx) {
+    let writer = Arc::clone(&ctx.storage_writer);
     let storage = ctx.storage.clone();
-    smol::unblock(move || {
-        let id = request.session();
-        let stored = flushed
-            .recv()
-            .map_err(|_| RELEASE_WRITER_GONE.to_owned())
-            .and_then(|stored| stored.map_err(|error| error.to_string()));
-        if let Err(error) = stored {
-            warn!(%error, session = %id, "last save of a session let go not stored");
-            request.refuse(error);
-            return;
-        }
-        request.released(stored_write_version(&storage, id).unwrap_or_else(|error| {
-            warn!(%error, session = %id, "write version of a session let go unread");
-            None
-        }));
+    smol::spawn(async move {
+        free.await;
+        let flushed = writer.flushed();
+        smol::unblock(move || {
+            let id = request.session();
+            let stored = flushed
+                .recv()
+                .map_err(|_| RELEASE_WRITER_GONE.to_owned())
+                .and_then(|stored| stored.map_err(|error| error.to_string()));
+            if let Err(error) = stored {
+                warn!(%error, session = %id, "last save of a session let go not stored");
+                request.refuse(error);
+                return;
+            }
+            request.released(stored_write_version(&storage, id).unwrap_or_else(|error| {
+                warn!(%error, session = %id, "write version of a session let go unread");
+                None
+            }));
+        })
+        .await;
     })
     .detach();
 }
@@ -2578,6 +2604,12 @@ mod tests {
         const ANSWERED_BEFORE_STORED: &str =
             "the taker heard the write version before the last save was stored";
         const NOT_ANSWERED: &str = "the taker never heard the take-over's answer";
+        const ANSWERED_BEFORE_FREE: &str =
+            "the taker heard the answer while the session's lease was still held";
+        const TAKER_FOUND_IT_HELD: &str = "the taker found the session still leased once answered";
+        /// How long an answer must keep waiting while another process holds the lock every
+        /// lease takes.
+        const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
 
         type Answer = Receiver<Result<Option<i64>, String>>;
 
@@ -2857,10 +2889,9 @@ mod tests {
             let ReleaseProgress::Close(request, None) = progress else {
                 panic!("{NOT_CLOSED}");
             };
-            answer_once_stored(request, &ctx);
+            answer_once_stored(request, runtime.retire(), &ctx);
             let answered = answer.recv_timeout(WAIT).expect(NOT_ANSWERED);
             assert!(matches!(answered, Ok(Some(_))));
-            runtime.handles.cancel();
         }
 
         /// A save still under way at the deadline keeps the session here,
@@ -3094,14 +3125,13 @@ mod tests {
             };
             runtime.app.update(Msg::Paste(UNSAVED.into()));
 
-            let Some(Action::NewSession(fresh)) =
-                runtime.give_way(replacement, &ctx).unwrap().pop()
-            else {
+            let (mut actions, free) = runtime.give_way(replacement, &ctx).unwrap();
+            let Some(Action::NewSession(fresh)) = actions.pop() else {
                 panic!("{NOT_RESET}");
             };
             runtime.start_new_session(fresh, &ctx);
             let resume = pause(&ctx.storage_writer);
-            answer_once_stored(request, &ctx);
+            answer_once_stored(request, free, &ctx);
             assert!(answer.is_empty(), "{ANSWERED_BEFORE_STORED}");
             resume.send(()).unwrap();
             let reported = answer.recv_timeout(WAIT).expect(NOT_ANSWERED).unwrap();
@@ -3109,6 +3139,71 @@ mod tests {
             let stored = load_app_session(id, &storage).unwrap();
             assert_eq!(stored.meta.input_draft.as_deref(), Some(UNSAVED));
             assert_eq!(reported, stored.persisted_write_version());
+            runtime.handles.cancel();
+        }
+
+        /// A tab of several moved to the server answers only once its
+        /// session's runtime has stopped and let go of the lease, which waits
+        /// on the lock every lease takes while another process holds it, so
+        /// the taker finds the session free to lease.
+        #[test]
+        fn a_tab_moved_to_the_server_answers_once_its_runtime_let_go() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (storage, id) = (runtime.app.storage.clone(), runtime.id());
+            let (release, answer) = asked(&runtime, ReleaseWhen::Idle);
+            let (mut release, _) = pending(runtime.advance_release(release, None, false));
+            landed(&mut release);
+            let ReleaseProgress::Close(request, None) =
+                runtime.advance_release(release, None, false)
+            else {
+                panic!("{NOT_CLOSED}");
+            };
+            let catalog = hold_catalog(&storage);
+
+            answer_once_stored(request, runtime.retire(), &ctx);
+            let answered_while_locked = answer.recv_timeout(LOCK_HELD_FOR).is_ok();
+            let _ = catalog.send(());
+            let answered = answer.recv_timeout(WAIT).expect(NOT_ANSWERED);
+            let leased_again = SessionLease::acquire(&storage, id).is_ok();
+
+            assert!(!answered_while_locked, "{ANSWERED_BEFORE_FREE}");
+            assert!(matches!(answered, Ok(Some(_))), "{answered:?}");
+            assert!(leased_again, "{TAKER_FOUND_IT_HELD}");
+        }
+
+        /// The only tab moved to the server answers only once the session it
+        /// gave way with is free to lease, which waits on the lock every
+        /// lease takes while another process holds it.
+        #[test]
+        fn the_only_tab_moved_to_the_server_answers_once_its_lease_is_free() {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (storage, id) = (runtime.app.storage.clone(), runtime.id());
+            let (release, answer) = asked(&runtime, ReleaseWhen::Idle);
+            let (mut release, _) = pending(runtime.advance_release(release, None, true));
+            landed(&mut release);
+            let (release, _) = pending(runtime.advance_release(release, None, true));
+            reserved(&release);
+            let ReleaseProgress::Close(request, Some(replacement)) =
+                runtime.advance_release(release, None, true)
+            else {
+                panic!("{NOT_CLOSED}");
+            };
+            let catalog = hold_catalog(&storage);
+
+            let (mut actions, free) = runtime.give_way(replacement, &ctx).unwrap();
+            let Some(Action::NewSession(fresh)) = actions.pop() else {
+                panic!("{NOT_RESET}");
+            };
+            runtime.start_new_session(fresh, &ctx);
+            answer_once_stored(request, free, &ctx);
+            let answered_while_locked = answer.recv_timeout(LOCK_HELD_FOR).is_ok();
+            let _ = catalog.send(());
+            let answered = answer.recv_timeout(WAIT).expect(NOT_ANSWERED);
+            let leased_again = SessionLease::acquire(&storage, id).is_ok();
+
+            assert!(!answered_while_locked, "{ANSWERED_BEFORE_FREE}");
+            assert!(matches!(answered, Ok(Some(_))), "{answered:?}");
+            assert!(leased_again, "{TAKER_FOUND_IT_HELD}");
             runtime.handles.cancel();
         }
 
@@ -3249,7 +3344,7 @@ mod tests {
             let catalog = hold_catalog(&storage);
 
             let started = Instant::now();
-            runtime.retire();
+            runtime.retire().detach();
             let retired_within = started.elapsed();
             let _ = catalog.send(());
 
@@ -3264,7 +3359,7 @@ mod tests {
             let (runtime, _ctx) = idle_runtime_with_context();
             let queue = runtime.handles.queue.clone();
 
-            runtime.retire();
+            runtime.retire().detach();
             let compacted = queue.compact(None, None);
 
             assert!(
