@@ -1,7 +1,9 @@
 //! What a shell writes that the emulator does not draw but a page acts on:
-//! titles, notifications, the clipboard, prompt marks, colours, bells, and
-//! queries xterm answers. An allowlist, since a sequence that changes how
-//! xterm draws would break the screen the frames keep in step.
+//! titles, notifications, the clipboard, prompt marks, colours, bells,
+//! queries xterm answers, and images, iTerm2 inline images and sixel, which
+//! xterm draws over cells and only text written there erases. An
+//! allowlist, since any other sequence that changes how xterm draws would
+//! break the screen the frames keep in step.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -9,6 +11,8 @@ use std::ops::RangeInclusive;
 use std::time::Instant;
 
 use alacritty_terminal::vte::{Params, Perform};
+
+use crate::terminal::RING_BYTES;
 
 pub(super) const BEL: u8 = 0x07;
 const OSC_START: &[u8] = b"\x1b]";
@@ -19,8 +23,16 @@ const PARAM_SEPARATOR: u8 = b';';
 /// What the parser reads for a parameter the shell left out.
 const DEFAULT_PARAM: u16 = 0;
 const SUBPARAM_SEPARATOR: u8 = b':';
-/// The bytes of pass-through a terminal keeps for its sync sockets.
+/// The bytes of pass-through but images a terminal keeps for its sync
+/// sockets.
 const PENDING_BYTES: usize = 64 * 1024;
+/// The bytes of images a terminal keeps for its sync sockets apart from
+/// [`PENDING_BYTES`]: as much as the output a raw socket replays.
+const PENDING_IMAGE_BYTES: usize = RING_BYTES;
+/// The longest image sequence passed, as long as the images kept may be.
+/// vte holds a whole OSC however long until it ends, so this bounds only
+/// what is kept of one; a device control string is held only up to here.
+const IMAGE_BYTES: usize = PENDING_IMAGE_BYTES;
 const TITLE_OSCS: [&[u8]; 2] = [b"0", b"2"];
 const CWD_OSC: &[u8] = b"7";
 const NOTIFY_OSC: &[u8] = b"9";
@@ -58,6 +70,11 @@ const RESET_ACTION: u8 = b'c';
 const DCS_QUERY_ACTION: char = 'q';
 /// DECRQSS (`$q`) and XTGETTCAP (`+q`).
 const DCS_QUERY_INTERMEDIATES: [u8; 2] = *b"$+";
+/// A device control string ending in `q` with no intermediates is sixel.
+const SIXEL_ACTION: char = 'q';
+const IMAGE_OSC: &[u8] = b"1337";
+/// The one OSC 1337 command passed, an iTerm2 inline image.
+const IMAGE_FILE_PREFIX: &[u8] = b"File=";
 const PRIVATE: u8 = b'?';
 const SECONDARY: u8 = b'>';
 const TERTIARY: u8 = b'=';
@@ -76,6 +93,10 @@ pub(super) enum Kind {
     Prompt,
     Bell,
     Query,
+    /// An image xterm draws from the cursor's cell. A page that gets the
+    /// whole screen, new or after a restart, gets back no image it had:
+    /// their cells stay blank until the program draws them again.
+    Image,
     Other,
 }
 
@@ -84,12 +105,13 @@ const STATES: [Kind; 3] = [Kind::Title, Kind::Cwd, Kind::Progress];
 /// The kinds a later item replaces.
 const COALESCING: [Kind; 4] = [Kind::Title, Kind::Cwd, Kind::Progress, Kind::Bell];
 
-/// Where the cursor was as a prompt started: the page marks the line the
-/// cursor is on.
+/// Where the page needs the cursor for an item: at the start of the line a
+/// prompt started on, which the page marks, or where an image was drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Place {
     pub row: usize,
-    /// [`super::Screen::scrolled`] at the mark.
+    pub column: usize,
+    /// [`super::Screen::scrolled`] at the item.
     pub scrolled: u64,
     pub alternate: bool,
 }
@@ -98,7 +120,7 @@ pub(super) struct Place {
 pub(super) struct Item {
     pub kind: Kind,
     pub bytes: Vec<u8>,
-    /// Where a prompt starts.
+    /// Where a prompt starts or an image goes.
     pub place: Option<Place>,
 }
 
@@ -119,7 +141,10 @@ impl Item {
 pub(super) struct Pending {
     items: VecDeque<(u64, Item)>,
     next: u64,
+    /// The bytes of the items but images, at most [`PENDING_BYTES`].
     bytes: usize,
+    /// The bytes of the images, at most [`PENDING_IMAGE_BYTES`].
+    image_bytes: usize,
     latest: [Option<Vec<u8>>; STATES.len()],
     /// The number of the item of each coalescing kind, if still kept.
     coalescing: [Option<u64>; COALESCING.len()],
@@ -137,30 +162,54 @@ impl Pending {
         {
             self.bytes -= replaced.bytes.len();
         }
-        self.bytes += item.bytes.len();
+        let image = item.kind == Kind::Image;
+        *self.held(image) += item.bytes.len();
         self.items.push_back((self.next, item));
         self.next += 1;
-        let mut dropped = 0;
-        while self.bytes > PENDING_BYTES {
-            let index = self
-                .items
-                .iter()
-                .position(|(_, kept)| kept.kind != Kind::Query)
-                .unwrap_or(0);
-            let Some((_, gone)) = self.items.remove(index) else {
-                break;
-            };
-            self.bytes -= gone.bytes.len();
-            dropped += 1;
-        }
+        let dropped = self.trim(image);
         if dropped > 0 {
             tracing::debug!(
                 dropped,
+                image,
                 kept = self.items.len(),
                 bytes = self.bytes,
+                image_bytes = self.image_bytes,
                 "dropped pass-through no sync socket took"
             );
         }
+    }
+
+    fn held(&mut self, images: bool) -> &mut usize {
+        if images {
+            &mut self.image_bytes
+        } else {
+            &mut self.bytes
+        }
+    }
+
+    /// Drops the oldest images, or the oldest other items, queries last,
+    /// until they fit their budget, and counts those dropped.
+    fn trim(&mut self, images: bool) -> usize {
+        let budget = if images {
+            PENDING_IMAGE_BYTES
+        } else {
+            PENDING_BYTES
+        };
+        let mut dropped = 0;
+        while *self.held(images) > budget {
+            let ours = |item: &Item| (item.kind == Kind::Image) == images;
+            let index = self
+                .items
+                .iter()
+                .position(|(_, kept)| ours(kept) && kept.kind != Kind::Query)
+                .or_else(|| self.items.iter().position(|(_, kept)| ours(kept)));
+            let Some((_, gone)) = index.and_then(|index| self.items.remove(index)) else {
+                break;
+            };
+            *self.held(images) -= gone.bytes.len();
+            dropped += 1;
+        }
+        dropped
     }
 
     /// The number the next item gets.
@@ -190,9 +239,9 @@ pub(super) struct Scan {
     /// The last byte ended a sequence that may scroll a screen of rows into
     /// the history, clear it, or switch screens.
     pub recount: bool,
-    /// The query a device control string makes, until it outgrows
-    /// [`PENDING_BYTES`].
-    dcs: Option<Vec<u8>>,
+    /// The device control string passed so far: a query until it outgrows
+    /// [`PENDING_BYTES`], or sixel until it outgrows [`IMAGE_BYTES`].
+    dcs: Option<Item>,
     /// When the shell opened a synchronized update it has not closed.
     pub updating: Option<Instant>,
     /// [`Self::found`] asks where the cursor is, so the page needs the
@@ -277,6 +326,15 @@ fn osc_kind(params: &[&[u8]]) -> Option<Kind> {
         } else {
             Kind::Prompt
         }
+    } else if number == IMAGE_OSC {
+        if rest
+            .first()
+            .is_some_and(|command| command.starts_with(IMAGE_FILE_PREFIX))
+        {
+            Kind::Image
+        } else {
+            return None;
+        }
     } else if NOTIFY_OSCS.contains(&number) || number == CLIPBOARD_OSC {
         Kind::Other
     } else if COLOUR_OSCS.contains(&number) {
@@ -313,6 +371,13 @@ impl Perform for Scan {
             bytes.push(BEL);
         } else {
             bytes.extend_from_slice(STRING_END);
+        }
+        if kind == Kind::Image && bytes.len() > IMAGE_BYTES {
+            tracing::debug!(
+                bytes = bytes.len(),
+                "dropped an inline image too large to pass"
+            );
+            return;
         }
         self.found = Some(Item::new(kind, bytes));
     }
@@ -353,33 +418,54 @@ impl Perform for Scan {
         self.recount |= !ignore && intermediates.is_empty() && byte == RESET_ACTION;
     }
 
-    /// Keeps only queries: any other device control string, sixel among
-    /// them, would draw what the emulator does not.
+    /// Keeps only queries and sixel: any other device control string would
+    /// draw what neither the emulator nor the page's image support does.
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
-        let query = !ignore
-            && action == DCS_QUERY_ACTION
+        if ignore {
+            return;
+        }
+        let kind = if action == DCS_QUERY_ACTION
             && intermediates
                 .iter()
-                .any(|byte| DCS_QUERY_INTERMEDIATES.contains(byte));
-        if query {
-            self.dcs = Some(control(DCS_START, params, intermediates, action));
-        }
+                .any(|byte| DCS_QUERY_INTERMEDIATES.contains(byte))
+        {
+            Kind::Query
+        } else if action == SIXEL_ACTION && intermediates.is_empty() {
+            Kind::Image
+        } else {
+            return;
+        };
+        self.dcs = Some(Item::new(
+            kind,
+            control(DCS_START, params, intermediates, action),
+        ));
     }
 
     fn put(&mut self, byte: u8) {
-        if let Some(bytes) = &mut self.dcs {
-            if bytes.len() < PENDING_BYTES {
-                bytes.push(byte);
-            } else {
-                self.dcs = None;
-            }
+        let Some(dcs) = &mut self.dcs else {
+            return;
+        };
+        let limit = if dcs.kind == Kind::Image {
+            IMAGE_BYTES
+        } else {
+            PENDING_BYTES
+        };
+        if dcs.bytes.len() + STRING_END.len() < limit {
+            dcs.bytes.push(byte);
+        } else {
+            tracing::debug!(
+                kind = ?dcs.kind,
+                limit,
+                "dropped a device control string too large to pass"
+            );
+            self.dcs = None;
         }
     }
 
     fn unhook(&mut self) {
-        if let Some(mut bytes) = self.dcs.take() {
-            bytes.extend_from_slice(STRING_END);
-            self.found = Some(Item::new(Kind::Query, bytes));
+        if let Some(mut dcs) = self.dcs.take() {
+            dcs.bytes.extend_from_slice(STRING_END);
+            self.found = Some(dcs);
         }
     }
 
@@ -406,6 +492,9 @@ mod tests {
     const OTHER_TITLE: &[u8] = b"\x1b]2;two\x1b\\";
     const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[c";
     const NOTIFICATION: &[u8] = b"\x1b]9;done\x07";
+    const SIXEL: &[u8] = b"\x1bPq#0;2;0;0;0#0~~@@vv\x1b\\";
+    const INLINE_IMAGE: &[u8] =
+        b"\x1b]1337;File=inline=1;size=2;width=2;height=1;preserveAspectRatio=0:aGk=\x07";
 
     fn scanned(output: &[u8]) -> Vec<Item> {
         let mut parser: Parser = Parser::new();
@@ -445,7 +534,13 @@ mod tests {
     #[test_case(b"\x1b[14t", Some(item(Kind::Query, b"\x1b[14t")) ; "size_in_pixels")]
     #[test_case(b"\x1bP$qm\x1b\\", Some(item(Kind::Query, b"\x1bP$qm\x1b\\")) ; "decrqss")]
     #[test_case(b"\x1bP+q544e\x1b\\", Some(item(Kind::Query, b"\x1bP+q544e\x1b\\")) ; "xtgettcap")]
-    #[test_case(b"\x1bPq#0;2;0;0;0#0~~@@vv\x1b\\", None ; "sixel")]
+    #[test_case(SIXEL, Some(item(Kind::Image, SIXEL)) ; "sixel")]
+    #[test_case(b"\x1bP0;1;0q\"1;1;2;6#0~~\x1b\\", Some(item(Kind::Image, b"\x1bP0;1;0q\"1;1;2;6#0~~\x1b\\")) ; "sixel_with_parameters")]
+    #[test_case(INLINE_IMAGE, Some(item(Kind::Image, INLINE_IMAGE)) ; "inline_image_ended_by_a_bell")]
+    #[test_case(b"\x1b]1337;File=inline=1:aGk=\x1b\\", Some(item(Kind::Image, b"\x1b]1337;File=inline=1:aGk=\x1b\\")) ; "inline_image_ended_by_a_string_terminator")]
+    #[test_case(b"\x1b]1337;SetMark\x07", None ; "other_iterm2_command")]
+    #[test_case(b"\x1b]1337;CurrentDir=/tmp\x07", None ; "iterm2_cwd")]
+    #[test_case(b"\x1bP1$r0m\x1b\\", None ; "other_device_control_string")]
     #[test_case(b"\x07", Some(item(Kind::Bell, b"\x07")) ; "bell")]
     #[test_case(b"\x1b[4h", None ; "insert_mode")]
     #[test_case(b"\x1b[?7l", None ; "autowrap")]
@@ -545,6 +640,29 @@ mod tests {
         let pending = pending_of(&[large.clone(), query.clone(), large.clone(), newest.clone()]);
 
         assert_eq!(kept(&pending), [query, large, newest]);
+    }
+
+    #[test_case(b"\x1b]1337;File=inline=1:", b"\x07" ; "inline_image")]
+    #[test_case(b"\x1bPq", b"\x1b\\" ; "sixel")]
+    fn an_image_passes_up_to_its_bound_and_not_past_it(start: &[u8], end: &[u8]) {
+        let image =
+            |bytes: usize| [start, &vec![b'~'; bytes - start.len() - end.len()], end].concat();
+        let fitting = image(IMAGE_BYTES);
+
+        let passed = scanned(&[fitting.as_slice(), &image(IMAGE_BYTES + 1)].concat());
+
+        assert_eq!(passed, [item(Kind::Image, &fitting)]);
+    }
+
+    #[test]
+    fn images_over_their_budget_drop_the_oldest_image_but_no_other_item() {
+        let image = item(Kind::Image, &vec![b'x'; PENDING_IMAGE_BYTES / 2 + 1]);
+        let newest = item(Kind::Image, &vec![b'y'; PENDING_IMAGE_BYTES / 2 + 1]);
+        let full = item(Kind::Other, &vec![b'x'; PENDING_BYTES]);
+
+        let pending = pending_of(&[image, full.clone(), newest.clone()]);
+
+        assert_eq!(kept(&pending), [full, newest]);
     }
 
     #[test]

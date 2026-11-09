@@ -27,6 +27,9 @@ const HTML: &str = "text/html; charset=utf-8";
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
 const OCTET_STREAM: &str = "application/octet-stream";
 const WEB_MANIFEST: &str = "application/manifest+json";
+/// The page's own scripts, which may compile WebAssembly: xterm's image addon
+/// decodes pictures with it.
+const PAGE_SCRIPTS: &str = "script-src 'self' 'wasm-unsafe-eval'";
 const CONTENT_TYPES: [(&str, &str); 9] = [
     ("html", HTML),
     ("js", JAVASCRIPT),
@@ -121,7 +124,8 @@ fn index(headers: &HeaderMap) -> Response {
 /// covers that in current browsers, and the explicit sources cover older
 /// ones. The host passed the loopback check before this handler ran.
 fn page_policy(host: Option<&str>, nonce: &str) -> String {
-    let mut policy = format!("{ONLY_OWN_RESOURCES}; style-src 'self' 'nonce-{nonce}'");
+    let mut policy =
+        format!("{ONLY_OWN_RESOURCES}; {PAGE_SCRIPTS}; style-src 'self' 'nonce-{nonce}'");
     if let Some(host) = host {
         policy.push_str(&format!("; connect-src 'self' ws://{host} wss://{host}"));
     }

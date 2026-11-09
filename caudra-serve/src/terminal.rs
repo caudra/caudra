@@ -128,6 +128,9 @@ const TERM_VARIABLE: &str = "TERM";
 const TERM_VALUE: &str = "xterm-256color";
 const COLORTERM_VARIABLE: &str = "COLORTERM";
 const COLORTERM_VALUE: &str = "truecolor";
+/// Tells Caudra's TUI it runs in a page, which draws iTerm2 inline images.
+const WEB_TERMINAL_VARIABLE: &str = "CAUDRA_WEB_TERMINAL";
+const WEB_TERMINAL_ON: &str = "1";
 #[cfg(unix)]
 const SHELL_VARIABLE: &str = "SHELL";
 #[cfg(unix)]
@@ -954,6 +957,7 @@ fn for_a_page(program: &mut CommandBuilder) -> Result<(), TerminalRefusal> {
     }
     program.env(TERM_VARIABLE, TERM_VALUE);
     program.env(COLORTERM_VARIABLE, COLORTERM_VALUE);
+    program.env(WEB_TERMINAL_VARIABLE, WEB_TERMINAL_ON);
     program.env(
         NAMESPACE_ENV,
         active_app_dir_name().map_err(TerminalRefusal::start)?,
@@ -3197,8 +3201,8 @@ mod tests {
     const TWO_WORDS: &str = "exec /bin/sh -c 'printf one; read x; printf two; read y'";
     const LAST_WORD: &str = "done";
     const PRINTS_AND_EXITS: &str = "printf done";
-    const TERMINAL_TYPE: &str = r#"printf '%s %s' "$TERM" "$COLORTERM""#;
-    const TRUECOLOR_XTERM: &str = "xterm-256color truecolor";
+    const TERMINAL_TYPE: &str = r#"printf '%s %s %s' "$TERM" "$COLORTERM" "$CAUDRA_WEB_TERMINAL""#;
+    const TRUECOLOR_XTERM_IN_A_PAGE: &str = "xterm-256color truecolor 1";
     const INHERITED_TERM: &str = "dumb";
     const PRINTS_ITS_ENVIRONMENT: &str = "env; printf done";
     const HOST_VALUE: &str = "from-the-servers-terminal";
@@ -4371,17 +4375,18 @@ mod tests {
     }
 
     #[test]
-    fn terminal_says_it_is_a_truecolor_xterm_whatever_the_server_inherited() {
+    fn terminal_says_it_is_a_truecolor_xterm_in_a_page_whatever_the_server_inherited() {
         let dir = TempDir::new().unwrap();
         let mut program = program(Some(TERMINAL_TYPE));
         program.env(TERM_VARIABLE, INHERITED_TERM);
         program.env(COLORTERM_VARIABLE, INHERITED_TERM);
+        program.env(WEB_TERMINAL_VARIABLE, INHERITED_TERM);
         let terminal = start_in(dir.path(), program);
 
         let output = output_until(&terminal, |_| false);
 
         assert!(
-            contains(&output, TRUECOLOR_XTERM),
+            contains(&output, TRUECOLOR_XTERM_IN_A_PAGE),
             "{}",
             String::from_utf8_lossy(&output)
         );

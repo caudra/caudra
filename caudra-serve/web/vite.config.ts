@@ -7,6 +7,13 @@ const DEBUG_SERVER = "http://127.0.0.1:22838"
 const server = process.env.CAUDRA_SERVE_URL ?? DEBUG_SERVER
 const XTERM_STYLE_ATTRIBUTE = 'setAttribute("style",`${t.getAttribute("style")||""}${e};`)'
 const XTERM_STYLE_PROPERTY = "style.cssText+=`${e};`"
+/** The image addon's tile columns in `draw` and `extractTile`, counted on the
+ * picture rescaled to the current cell size, and the same counted on the
+ * picture as stored, as the tile ids are. */
+const IMAGE_TILE_COLUMNS: [string, string][] = [
+  ["h=Math.ceil(c.width/o)", "h=Math.ceil(t.orig.width/t.origCellSize.width)"],
+  ["o=Math.ceil(A.width/s)", "o=Math.ceil(t.orig.width/t.origCellSize.width)"],
+]
 
 function domFrame(): Plugin {
   return {
@@ -55,9 +62,25 @@ function xtermCssomColours(): Plugin {
   }
 }
 
+function imageTiles(): Plugin {
+  return {
+    name: "xterm-image-tiles",
+    enforce: "pre",
+    transform(code, id) {
+      if (!/\/@xterm\/addon-image\/lib\/addon-image\.mjs$/.test(id)) return
+      // Once the cell size changes, as when WebGL falls back to the DOM renderer, a rescaled picture
+      // can span one more column than it was stored with, and every later row of tiles lands askew.
+      return IMAGE_TILE_COLUMNS.reduce((patched, [counted, stored]) => {
+        if (!patched.includes(counted)) this.error("xterm's image addon no longer maps tiles as expected")
+        return patched.replace(counted, stored)
+      }, code)
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), sonnerStyles(), xtermCssomColours(), domFrame()],
-  optimizeDeps: { exclude: ["sonner", "@xterm/xterm"] },
+  plugins: [react(), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), domFrame()],
+  optimizeDeps: { exclude: ["sonner", "@xterm/xterm", "@xterm/addon-image"] },
   // No .env file feeds the bundle; build.rs also clears VITE_* variables.
   envDir: false,
   resolve: {

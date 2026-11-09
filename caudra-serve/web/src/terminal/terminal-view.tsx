@@ -1,6 +1,7 @@
 import "@xterm/xterm/css/xterm.css"
 
 import { FitAddon } from "@xterm/addon-fit"
+import { ImageAddon } from "@xterm/addon-image"
 import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
 import { Terminal as XTerm } from "@xterm/xterm"
@@ -25,6 +26,9 @@ const STYLE_TAG = "style"
 const NONCE_ATTRIBUTE = "nonce"
 /** Emoji take two cells, as they do in the shell's own idea of widths. */
 const UNICODE_VERSION = "11"
+/** The megabytes of decoded pictures each terminal keeps, oldest dropped
+ * first, well under the addon's 128 since every tab keeps its own. */
+const IMAGE_STORAGE_MB = 16
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"], dialog[open]'
 const VISIBLE = "visible"
 const COARSE_POINTER = "(pointer: coarse)"
@@ -56,10 +60,11 @@ function mayRefocus(screen: HTMLElement): boolean {
   return !typing || screen.contains(active)
 }
 
-/** xterm adds `<style>` elements of its own as it opens. Each gets the
- * page's style nonce, so the page's policy admits them and still no inline
- * style without it. */
-function openWithNonce(xterm: XTerm, element: HTMLElement) {
+/** xterm adds `<style>` elements of its own as it opens, and as it falls
+ * back to its DOM renderer. Each gets the page's style nonce while `build`
+ * runs, so the page's policy admits them and still no inline style without
+ * it. */
+function withStyleNonce(build: () => void) {
   const nonce = getNonce()
   const create = document.createElement
   document.createElement = function (this: Document, tag: string, options?: ElementCreationOptions) {
@@ -70,7 +75,7 @@ function openWithNonce(xterm: XTerm, element: HTMLElement) {
     return created
   } as typeof document.createElement
   try {
-    xterm.open(element)
+    build()
   } finally {
     document.createElement = create
   }
@@ -86,7 +91,7 @@ function drawWithWebgl(xterm: XTerm) {
     const webgl = new WebglAddon()
     webgl.onContextLoss(() => {
       pageRenderer.failed()
-      webgl.dispose()
+      withStyleNonce(() => webgl.dispose())
     })
     xterm.loadAddon(webgl)
   } catch (error) {
@@ -136,9 +141,10 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     })
     xterm.loadAddon(new Unicode11Addon())
     xterm.unicode.activeVersion = UNICODE_VERSION
+    xterm.loadAddon(new ImageAddon({ storageLimit: IMAGE_STORAGE_MB }))
     const fit = new FitAddon()
     xterm.loadAddon(fit)
-    openWithNonce(xterm, element)
+    withStyleNonce(() => xterm.open(element))
     drawWithWebgl(xterm)
     element.style.setProperty("--terminal-font", FONT_FAMILY)
     element.style.setProperty("--terminal-font-size", `${FONT_SIZE}px`)

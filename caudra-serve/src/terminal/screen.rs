@@ -2,9 +2,9 @@
 //! sync mode. Each such socket keeps a mirror of what its page shows and
 //! gets frames that turn it into the current screen: the pass-through the
 //! emulator does not draw, the rows that scrolled off, the rows that
-//! differ, then the prompt marks on the rows they mark. Output only marks a
-//! socket's screen stale, so a slow page gets the latest screen rather than
-//! every byte in between.
+//! differ, then the prompt marks on the rows they mark and the images
+//! where they were drawn. Output only marks a socket's screen stale, so a
+//! slow page gets the latest screen rather than every byte in between.
 
 mod pass;
 mod render;
@@ -267,13 +267,17 @@ impl Screen {
 
     fn pass(&mut self, mut item: Item) {
         let point = self.emulator.term.grid().cursor.point;
-        if item.kind == Kind::PromptStart {
-            item.place = Some(Place {
-                row: point.line.0 as usize,
-                scrolled: self.scrolled,
-                alternate: self.emulator.alternate(),
-            });
-        }
+        let column = match item.kind {
+            Kind::PromptStart => Some(0),
+            Kind::Image => Some(point.column.0),
+            _ => None,
+        };
+        item.place = column.map(|column| Place {
+            row: point.line.0 as usize,
+            column,
+            scrolled: self.scrolled,
+            alternate: self.emulator.alternate(),
+        });
         if mem::take(&mut self.scan.at_cursor) {
             let mut bytes = Vec::with_capacity(item.bytes.len());
             move_to(point.line.0 as usize, point.column.0, &mut bytes);
@@ -439,7 +443,7 @@ impl Syncing {
     fn render(&mut self, screen: &Screen) -> Vec<u8> {
         let current = &screen.emulator;
         let mut out = Vec::new();
-        let (mut mirror, known, marks_from) = match self.mirror.take() {
+        let (mut mirror, known, placed_from) = match self.mirror.take() {
             Some(mut mirror) if mirror.restarts == screen.restarts => {
                 let from = mirror.taken;
                 mirror.send(&passed(&screen.pending, from), &mut out);
@@ -482,8 +486,8 @@ impl Syncing {
         let shown = &mirror.emulator.term;
         let mut diff = Vec::new();
         render::rows(current.term.grid(), shown.grid(), &mut diff);
-        if let Some(from) = marks_from {
-            marks(screen, from, &mut diff);
+        if let Some(from) = placed_from {
+            placed(screen, from, &mut diff);
         }
         render::cursor(current.term.grid(), &mut diff);
         render::modes(
@@ -502,37 +506,45 @@ impl Syncing {
     }
 }
 
-fn prompt_mark(item: &Item) -> bool {
-    matches!(item.kind, Kind::Prompt | Kind::PromptStart)
+/// Prompt marks, which mark the rows the frame draws, and images, which
+/// rows drawn over them would erase.
+fn after_rows(item: &Item) -> bool {
+    matches!(item.kind, Kind::Prompt | Kind::PromptStart | Kind::Image)
 }
 
-/// The pass-through items numbered `from` on, in order, but for prompt
-/// marks, which go after the rows they mark.
+/// The pass-through items numbered `from` on, in order, but for those that
+/// go [`after_rows`].
 fn passed(pending: &Pending, from: u64) -> Vec<u8> {
     pending
         .since(from)
-        .filter(|item| !prompt_mark(item))
+        .filter(|item| !after_rows(item))
         .flat_map(|item| item.bytes.iter().copied())
         .collect()
 }
 
-/// The prompt marks numbered `from` on, in order, each start of a prompt
-/// with the cursor on the row it marks, as the page marks the cursor's
-/// line. A start whose row left the screen since, or that marked the
-/// other screen, goes unsent rather than mark another line.
-fn marks(screen: &Screen, from: u64, out: &mut Vec<u8>) {
+/// The items numbered `from` on that go [`after_rows`], in order, each with
+/// a place with the cursor there: a prompt start on the row it marks, as
+/// the page marks the cursor's line, an image where it was drawn. One whose
+/// row left the screen since, or that was on the other screen, goes unsent
+/// rather than land on another line. [`render::cursor`] then puts the
+/// cursor back wherever an image left it.
+fn placed(screen: &Screen, from: u64, out: &mut Vec<u8>) {
     let emulator = &screen.emulator;
-    for item in screen.pending.since(from).filter(|item| prompt_mark(item)) {
+    for item in screen.pending.since(from).filter(|item| after_rows(item)) {
         if let Some(place) = item.place {
             let scrolled_since = screen.scrolled.saturating_sub(place.scrolled);
             let row = usize::try_from(scrolled_since)
                 .ok()
                 .and_then(|scrolled| place.row.checked_sub(scrolled))
-                .filter(|&row| row < emulator.rows() && place.alternate == emulator.alternate());
+                .filter(|&row| {
+                    row < emulator.rows()
+                        && place.column < emulator.columns()
+                        && place.alternate == emulator.alternate()
+                });
             let Some(row) = row else {
                 continue;
             };
-            move_to(row, 0, out);
+            move_to(row, place.column, out);
         }
         out.extend_from_slice(&item.bytes);
     }
@@ -644,6 +656,11 @@ mod tests {
     const PROMPT_START: &[u8] = b"\x1b]133;A\x07";
     const COMMAND_START: &[u8] = b"\x1b]133;C\x07";
     const COMMAND_END: &[u8] = b"\x1b]133;D;0\x07";
+    const INLINE_IMAGE: &[u8] =
+        b"\x1b]1337;File=inline=1;size=2;width=2;height=1;preserveAspectRatio=0:aGk=\x07";
+    const SIXEL: &[u8] = b"\x1bPq#0;2;0;0;0#0~~@@vv\x1b\\";
+    /// The cell the images in these tests go.
+    const IMAGE_PLACE: &[u8] = b"\x1b[2;5H";
 
     /// What a page made of the frames it got: an emulator fed them, with
     /// scrollback.
@@ -975,6 +992,85 @@ mod tests {
 
         assert_eq!(count(&frame.body, PROMPT_START), 0);
         assert_eq!(count(&frame.body, COMMAND_END), 1);
+    }
+
+    /// An image the program drew over blank cells, as Caudra's own TUI
+    /// does, reaches the page after the rows, where it was drawn, and the
+    /// cursor goes back after it.
+    #[test_case(INLINE_IMAGE ; "inline_image")]
+    #[test_case(SIXEL ; "sixel")]
+    fn an_image_follows_the_rows_where_it_was_drawn(image: &[u8]) {
+        let mut now = Instant::now();
+        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut page = Page::new();
+        page.catch_up(&screen, 0, &mut now);
+        let output = [
+            b"one\r\ntwo".as_slice(),
+            IMAGE_PLACE,
+            image,
+            b"\x1b[4;1Hend",
+        ]
+        .concat();
+        screen.feed(&output);
+
+        let frame = page.poll(&screen, output.len() as u64, now).unwrap();
+
+        let body = &frame.body;
+        let drawn = position(body, b"end");
+        let placed = position(body, &[IMAGE_PLACE, image].concat());
+        let cursor = position(body, b"\x1b[4;4H");
+        assert!(
+            drawn < placed && placed < cursor,
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+        assert_eq!(count(body, image), 1);
+    }
+
+    #[test_case(1, Some(b"\x1b[1;5H") ; "moved_up_a_row")]
+    #[test_case(2, None ; "scrolled_off")]
+    fn an_image_moves_up_with_its_row_and_goes_unsent_once_it_left(
+        scrolls: usize,
+        place: Option<&[u8]>,
+    ) {
+        let mut now = Instant::now();
+        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut page = Page::new();
+        page.catch_up(&screen, 0, &mut now);
+        let scrolling = "\n".repeat(scrolls);
+        let output = [
+            IMAGE_PLACE,
+            INLINE_IMAGE,
+            b"\x1b[4;1H",
+            scrolling.as_bytes(),
+        ]
+        .concat();
+        screen.feed(&output);
+
+        let frame = page.poll(&screen, output.len() as u64, now).unwrap();
+
+        let sent = place.map(|place| [place, INLINE_IMAGE].concat());
+        assert_eq!(
+            count(&frame.body, INLINE_IMAGE),
+            usize::from(sent.is_some())
+        );
+        if let Some(sent) = sent {
+            position(&frame.body, &sent);
+        }
+    }
+
+    #[test]
+    fn an_image_on_the_other_screen_goes_unsent() {
+        let mut now = Instant::now();
+        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut page = Page::new();
+        page.catch_up(&screen, 0, &mut now);
+        let output = [b"\x1b[?1049h".as_slice(), INLINE_IMAGE, ALTERNATE_OFF].concat();
+        screen.feed(&output);
+
+        let frame = page.poll(&screen, output.len() as u64, now).unwrap();
+
+        assert_eq!(count(&frame.body, INLINE_IMAGE), 0);
     }
 
     /// A resize on the alternate screen reflows the primary screen's
