@@ -43,6 +43,8 @@ Cheapest first, and scope to the crate you touched while iterating:
 
 `make test` diffs against the merge base with `TEST_BASE`. When `TEST_BASE` is unset, it uses the branch's upstream, else `main`. It also counts uncommitted and untracked files. It runs every test when the change touches `Cargo.lock`, a `Cargo.toml`, a `build.rs`, a `clippy.toml`, a `rust-toolchain.toml`, `.cargo/`, `.config/`, `scripts/`, or `workcell/crates/js-guest/`. Its `rdeps` filter follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that spawn the binary and tests that read `docs/content`. `make test-all` still runs them.
 
+On Unix, nextest gives each run a fresh `XDG_CACHE_HOME` (`scripts/nextest-cache-dir.py`), so tests never read the model catalog or other files cached in your own cache directory. A test binary run by hand still reads them, and starts slower.
+
 Read `Makefile` for more. It requires GNU Make, Bash, and Python 3. On Windows, use Git Bash and install GNU Make separately. Python defaults to `python3`, overridable with `make PYTHON=python <target>`. Pass Cargo flags through `ARGS='...'`, such as `make build ARGS='--release'`. `run` passes arguments to Cargo, so use `make run ARGS='-- auth login'` for Caudra arguments.
 
 Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJS guest wasm and fetches the pinned `typescript.js`, both cached by fingerprint under `target/js-guest/`, and Make exports `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name them. Before plain Cargo, run `make js-guest` once and export both as `$PWD/target/js-guest/js-guest.wasm` and `$PWD/target/js-guest/typescript.js.gz`. Keep build logic in Cargo and Python.

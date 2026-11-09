@@ -430,6 +430,11 @@ lto = "off"
 debug = false
 opt-level = 1
 
+# serde instantiates the model catalog's parser in this crate. At opt-level 0 the parse takes
+# three times as long, and every test process that touches the model registry runs it.
+[profile.dev.package.caudra-models]
+opt-level = 1
+
 # `cc` reads DEBUG from here and passes -g when it is on, which covers the C
 # and C++ we build from source: OpenSSL, curl, Luau and 38 tree-sitter
 # grammars. Those static archives held the bulk of the bytes.

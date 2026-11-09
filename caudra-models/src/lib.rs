@@ -158,7 +158,7 @@ pub(crate) mod tests {
     use std::cmp::Ordering;
 
     use jiff::Timestamp;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use sha2::{Digest, Sha256};
     use test_case::test_case;
 
@@ -179,6 +179,7 @@ pub(crate) mod tests {
         "}\n",
     );
     const SIZE_MESSAGE: &str = "model file is 16777217 bytes; maximum is 16777216";
+    const UNKNOWN_FIELD_DEPTH: usize = 100_000;
     const FIXTURE: &str = r#"{
         "providers": [{
             "slug": "example", "display_name": "Example", "family": "gpt",
@@ -385,16 +386,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn json_depth_is_bounded() {
-        let mut value = Value::Null;
-        for _ in 0..128 {
-            value = json!([value]);
-        }
-        let mut snapshot = serde_json::to_value(fixture()).unwrap();
-        snapshot["future_field"] = value;
-        assert!(matches!(
-            parse_bounded(&serde_json::to_vec(&snapshot).unwrap()),
-            Err(ParseError::Json(_))
-        ));
+    fn a_deeply_nested_unknown_field_is_skipped_without_recursion() {
+        let document = serde_json::to_string(&fixture()).unwrap();
+        let fields = document.strip_suffix('}').unwrap();
+        let nested = format!(
+            "{fields},\"future_field\":{}{}}}",
+            "[".repeat(UNKNOWN_FIELD_DEPTH),
+            "]".repeat(UNKNOWN_FIELD_DEPTH)
+        );
+        assert_eq!(parse_bounded(nested.as_bytes()).unwrap(), fixture());
     }
 }

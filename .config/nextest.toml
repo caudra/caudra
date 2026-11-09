@@ -1,3 +1,5 @@
+experimental = ["setup-scripts"]
+
 [profile.default]
 fail-fast = { max-fail = 10 }
 status-level = "slow"
@@ -11,3 +13,11 @@ home-assistant = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = "binary(mcp_servers) & test(/^home_assistant::/)"
 test-group = "home-assistant"
+
+[scripts.setup.cache-dir]
+command = "python3 scripts/nextest-cache-dir.py"
+
+# Tests get a cache directory of their own instead of the user's (scripts/nextest-cache-dir.py).
+[[profile.default.scripts]]
+platform = { host = "cfg(unix)" }
+setup = "cache-dir"
