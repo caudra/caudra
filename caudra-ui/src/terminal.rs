@@ -203,6 +203,15 @@ pub(crate) fn flush_image_output() -> std::io::Result<()> {
     }
 }
 
+/// Draws the pictures [`inline_image::place`] took out of the frame just
+/// written, over the cells it left blank for them.
+pub(crate) fn write_image_paints(paints: &str) -> std::io::Result<()> {
+    match paints.is_empty() {
+        true => Ok(()),
+        false => write_sequence(paints),
+    }
+}
+
 pub(crate) fn set_appearance_reporting(enabled: bool) {
     if let Err(error) = write_appearance_reporting(&mut stdout().lock(), enabled) {
         tracing::warn!(%error, enabled, "failed to configure terminal appearance reporting");

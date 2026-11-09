@@ -3025,10 +3025,12 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = terminal::flush_image_output() {
             tracing::warn!(%error, "image upload failed");
         }
+        let mut image_paints = String::new();
         let frame = self.terminal.draw(|f| {
             app.view(f);
             color_compat::downgrade_if_needed(f.buffer_mut());
             app.apply_terminal_links(f.buffer_mut());
+            image_paints = inline_image::place(f.buffer_mut());
             if let Some(started) = started {
                 compose_ms = started.elapsed().as_millis() as u64;
             }
@@ -3036,6 +3038,9 @@ impl<'t> EventLoop<'t> {
             // before the frame goes out over the card's cells.
             loading.close();
         })?;
+        if let Err(error) = terminal::write_image_paints(&image_paints) {
+            tracing::warn!(%error, "image paint failed");
+        }
         if let Some(started) = started {
             info!(
                 %session_id,
@@ -3066,6 +3071,7 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = self.terminal.hide_cursor() {
             tracing::debug!(%error, "cursor failed to hide under the loading card");
         }
+        inline_image::repaint();
         LoadingScreen::show(&screen, title)
     }
 

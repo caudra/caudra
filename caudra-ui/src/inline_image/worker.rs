@@ -22,6 +22,7 @@ use tracing::error;
 use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 
 use super::blocks::{self, Glyphs};
+use super::iip::Picture;
 use super::{DrawKey, ImageKey, ImageMode, ImageOrigin};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,6 +72,7 @@ pub(super) enum Payload {
     Lines(Vec<Line<'static>>),
     /// A PNG no larger than the cells it is placed across, for Kitty.
     Png(Vec<u8>),
+    Iip(Picture),
 }
 
 pub(super) struct Decoded {
@@ -106,6 +108,7 @@ impl DecodeJob {
                             .map_err(|e| e.to_string())?;
                         Ok(Payload::Png(png))
                     }
+                    ImageMode::Iip => Picture::new(fitted.into_rgba8(), layout).map(Payload::Iip),
                     ImageMode::Blocks | ImageMode::Off => Ok(Payload::Lines(blocks::render(
                         &fitted,
                         layout,

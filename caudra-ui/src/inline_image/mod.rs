@@ -9,6 +9,7 @@
 
 mod blocks;
 mod detect;
+mod iip;
 mod kitty;
 mod worker;
 
@@ -35,6 +36,7 @@ use caudra_terminal_host::mux::TerminalMux;
 use caudra_workbench::{ImageSampling, ImageViewport, PaintedImage};
 use image::ImageReader;
 use lru::LruCache;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -69,6 +71,8 @@ thread_local! {
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) enum ImageMode {
     Kitty,
+    /// iTerm2 inline images, drawn at the cursor after each frame.
+    Iip,
     /// Quadrant blocks, 2×2 pixels a cell.
     #[default]
     Blocks,
@@ -322,7 +326,7 @@ pub(crate) fn draw_viewport(
             ..area
         };
         let cell = match store.mode {
-            ImageMode::Kitty => (store.cell.width, store.cell.height),
+            ImageMode::Kitty | ImageMode::Iip => (store.cell.width, store.cell.height),
             ImageMode::Blocks | ImageMode::Sextants | ImageMode::Off => {
                 let rows = if store.mode == ImageMode::Sextants {
                     3.0
@@ -345,15 +349,11 @@ pub(crate) fn draw_viewport(
             return None;
         };
         let renderer = match store.mode {
-            ImageMode::Kitty => store.cell.source,
-            ImageMode::Blocks => "blocks · samples",
-            ImageMode::Sextants => "sextants · samples",
-            ImageMode::Off => "off",
-        };
-        let renderer = if store.mode == ImageMode::Kitty {
-            format!("Kitty · {renderer} pixels")
-        } else {
-            renderer.to_owned()
+            ImageMode::Kitty => format!("Kitty · {} pixels", store.cell.source),
+            ImageMode::Iip => format!("iTerm2 · {} pixels", store.cell.source),
+            ImageMode::Blocks => "blocks · samples".to_owned(),
+            ImageMode::Sextants => "sextants · samples".to_owned(),
+            ImageMode::Off => "off".to_owned(),
         };
         let status = format!(
             "{:.0}% · {renderer} · {}",
@@ -436,6 +436,24 @@ pub(crate) fn set_mode(mode: ImageMode) {
 /// never carries image data.
 pub(crate) fn take_output() -> String {
     with_store(ImageStore::output)
+}
+
+/// Takes the pictures out of a composed frame for a terminal that draws them
+/// at the cursor, and returns what draws them, to write once the frame is
+/// out. Empty in every other mode, whose frame already carries them.
+pub(crate) fn place(buffer: &mut Buffer) -> String {
+    with_store(|store| match store.mode {
+        ImageMode::Iip => store.iip.place(buffer),
+        ImageMode::Kitty | ImageMode::Blocks | ImageMode::Sextants | ImageMode::Off => {
+            String::new()
+        }
+    })
+}
+
+/// Draws every picture in view again with the next frame, for when something
+/// painted over the screen behind ratatui's back.
+pub(crate) fn repaint() {
+    with_store(|store| store.iip.repaint());
 }
 
 /// Drops every picture the terminal holds, for when the terminal may have
@@ -534,7 +552,7 @@ impl DrawKey {
 
 enum Drawn {
     Lines(Arc<[Line<'static>]>),
-    Kitty(u8),
+    Placeholders(u8),
     Failed,
 }
 
@@ -552,7 +570,7 @@ impl Drawn {
                             .sum::<usize>()
                 })
                 .sum(),
-            Self::Kitty(_) | Self::Failed => mem::size_of::<Self>(),
+            Self::Placeholders(_) | Self::Failed => mem::size_of::<Self>(),
         }
     }
 }
@@ -579,6 +597,7 @@ struct ImageStore {
     mux: TerminalMux,
     output: String,
     uploads: Vec<Upload>,
+    iip: iip::Screen,
 }
 
 impl ImageStore {
@@ -587,10 +606,13 @@ impl ImageStore {
             ticket.cancel();
         }
         self.uploads.clear();
-        for id in self.kitty.ids() {
-            self.output.push_str(&self.mux.wrap(kitty::delete(id)));
+        if self.mode == ImageMode::Kitty {
+            for id in self.kitty.ids() {
+                self.output.push_str(&self.mux.wrap(kitty::delete(id)));
+            }
         }
         self.kitty.clear();
+        self.iip.clear();
         self.drawn.clear();
     }
 
@@ -610,6 +632,7 @@ impl ImageStore {
             mux: TerminalMux::None,
             output: String::new(),
             uploads: Vec::new(),
+            iip: iip::Screen::new(),
         }
     }
 
@@ -657,7 +680,7 @@ impl ImageStore {
         sampling: ImageSampling,
     ) -> DrawKey {
         let (width, height) = match self.mode {
-            ImageMode::Kitty => (
+            ImageMode::Kitty | ImageMode::Iip => (
                 (f64::from(layout.cols) * self.cell.width).ceil() as u32,
                 (f64::from(layout.rows) * self.cell.height).ceil() as u32,
             ),
@@ -725,17 +748,17 @@ impl ImageStore {
             Some(Drawn::Lines(lines)) => {
                 return Some(lines.to_vec());
             }
-            Some(&Drawn::Kitty(id)) => {
+            Some(&Drawn::Placeholders(id)) => {
                 self.kitty.touch(id);
                 return Some(kitty::placeholder_lines(id, layout));
             }
             Some(Drawn::Failed) => return None,
             None => {}
         }
-        if self.mode == ImageMode::Kitty
+        if matches!(self.mode, ImageMode::Kitty | ImageMode::Iip)
             && let Some(id) = self.kitty.find(&key)
         {
-            self.drawn.put(key, Drawn::Kitty(id));
+            self.drawn.put(key, Drawn::Placeholders(id));
             return Some(kitty::placeholder_lines(id, layout));
         }
         if !self.pending.iter().any(|(pending, ticket)| {
@@ -777,7 +800,12 @@ impl ImageStore {
             let drawn = match decoded.result {
                 Ok(Payload::Lines(lines)) => Drawn::Lines(lines.into()),
                 Ok(Payload::Png(png)) => {
-                    Drawn::Kitty(self.upload(&decoded.key, png, decoded.ticket))
+                    Drawn::Placeholders(self.upload(&decoded.key, png, decoded.ticket))
+                }
+                Ok(Payload::Iip(picture)) => {
+                    let id = self.assign_id(&decoded.key);
+                    self.iip.insert(id, picture);
+                    Drawn::Placeholders(id)
                 }
                 Err(error) => {
                     tracing::warn!(%error, "inline image did not decode");
@@ -804,17 +832,7 @@ impl ImageStore {
     /// Queues `png` for the terminal under a fresh id, deleting whatever
     /// picture held the id last.
     fn upload(&mut self, key: &DrawKey, png: Vec<u8>, ticket: Ticket) -> u8 {
-        for (id, evicted) in self.kitty.make_room(key) {
-            self.drawn.pop(&evicted);
-            self.uploads.retain(|upload| upload.id != id);
-            self.output.push_str(&self.mux.wrap(kitty::delete(id)));
-        }
-        let (id, evicted) = self.kitty.assign(key.clone());
-        if let Some(evicted) = evicted {
-            self.drawn.pop(&evicted);
-            self.uploads.retain(|upload| upload.id != id);
-            self.output.push_str(&self.mux.wrap(kitty::delete(id)));
-        }
+        let id = self.assign_id(key);
         self.uploads.push(Upload {
             key: key.clone(),
             id,
@@ -822,6 +840,31 @@ impl ImageStore {
             ticket,
         });
         id
+    }
+
+    /// A fresh id for `key`, freeing the pictures it and the upload budget
+    /// evict.
+    fn assign_id(&mut self, key: &DrawKey) -> u8 {
+        for (id, evicted) in self.kitty.make_room(key) {
+            self.drawn.pop(&evicted);
+            self.release(id);
+        }
+        let (id, evicted) = self.kitty.assign(key.clone());
+        if let Some(evicted) = evicted {
+            self.drawn.pop(&evicted);
+            self.release(id);
+        }
+        id
+    }
+
+    fn release(&mut self, id: u8) {
+        self.uploads.retain(|upload| upload.id != id);
+        match self.mode {
+            ImageMode::Iip => self.iip.remove(id),
+            ImageMode::Kitty | ImageMode::Blocks | ImageMode::Sextants | ImageMode::Off => {
+                self.output.push_str(&self.mux.wrap(kitty::delete(id)));
+            }
+        }
     }
 
     fn output(&mut self) -> String {
@@ -891,7 +934,9 @@ pub(crate) mod tests {
     use caudra_storage::media::{MediaStore, StoredImage};
     use caudra_workbench::{ImageSampling, ImageViewport, keys};
     use image::{ImageFormat, Rgba, RgbaImage};
+    use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
+    use ratatui::widgets::{Paragraph, Widget};
     use tempfile::TempDir;
     use test_case::test_case;
     use url::Url;
@@ -901,6 +946,7 @@ pub(crate) mod tests {
     const ALT: &str = "A plot";
     const PICTURE: &str = "plot.png";
     const NOT_A_PICTURE: &str = "notes.txt";
+    const IIP_ESCAPE: &str = "\u{1b}]1337;File=";
 
     pub(crate) fn png_bytes(width: u32, height: u32) -> Vec<u8> {
         let image = RgbaImage::from_pixel(width, height, Rgba([200, 10, 10, 255]));
@@ -1197,6 +1243,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn iip_pictures_are_drawn_after_the_frame_and_never_uploaded() {
+        let image = ImageRef::from_source(&png_source(40, 40), ALT).unwrap();
+        let mut store = ImageStore::new();
+        store.mode = ImageMode::Iip;
+        store.draw(&image, 40, MAX_IMAGE_ROWS);
+        store.worker.run_queued();
+        store.drain();
+        let lines = store.draw(&image, 40, MAX_IMAGE_ROWS).unwrap();
+        let area = Rect::new(0, 0, 40, MAX_IMAGE_ROWS);
+        let frame = || {
+            let mut buffer = Buffer::empty(area);
+            Paragraph::new(lines.clone()).render(area, &mut buffer);
+            buffer
+        };
+        assert!(store.iip.place(&mut frame()).contains(IIP_ESCAPE));
+        assert!(store.iip.place(&mut frame()).is_empty());
+        store.reset();
+        assert!(store.output().is_empty());
+    }
+
+    #[test]
     fn mode_switch_and_repeated_reset_delete_only_owned_ids() {
         forget_uploads();
         set_mode(ImageMode::Kitty);
@@ -1260,7 +1327,7 @@ pub(crate) mod tests {
         for index in 0..32 {
             key.image = super::ImageKey::Bytes(index);
             let id = store.upload(&key, Vec::new(), Ticket::new(None));
-            store.drawn.put(key.clone(), Drawn::Kitty(id));
+            store.drawn.put(key.clone(), Drawn::Placeholders(id));
         }
         assert!(!store.drawn.contains(&first));
         assert!(store.kitty.ids().len() <= 16);
@@ -1283,7 +1350,7 @@ pub(crate) mod tests {
             for index in 0..u8::MAX {
                 key.image = super::ImageKey::Bytes(u64::from(index));
                 let id = store.upload(&key, Vec::new(), Ticket::new(None));
-                store.drawn.put(key.clone(), Drawn::Kitty(id));
+                store.drawn.put(key.clone(), Drawn::Placeholders(id));
             }
             store.output();
             store.draw(&image, 40, MAX_IMAGE_ROWS);

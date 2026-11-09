@@ -375,6 +375,21 @@ pub(super) fn placeholder_lines(id: u8, layout: ImageLayout) -> Vec<Line<'static
         .collect()
 }
 
+/// The row and column a drawn placeholder cell names, or `None` for any other
+/// symbol.
+pub(super) fn read_placeholder(symbol: &str) -> Option<(u16, u16)> {
+    let mut chars = symbol.chars();
+    if chars.next()? != PLACEHOLDER {
+        return None;
+    }
+    let mut number = || {
+        let index = DIACRITICS.binary_search(&chars.next()?).ok()?;
+        u16::try_from(index).ok()
+    };
+    let (row, column) = (number()?, number()?);
+    chars.next().is_none().then_some((row, column))
+}
+
 /// Hands out ids 1..=255, recycling the least recently drawn picture's id
 /// once they run out.
 pub(super) struct KittyIds {
@@ -452,7 +467,8 @@ mod tests {
     use super::super::{ImageKey, ImageMode};
     use super::{
         CHUNK_BYTES, DIACRITICS, DrawKey, ESCAPE_END, ESCAPE_START, ImageLayout, KittyIds,
-        MAX_IMAGE_ID, PLACEHOLDER, delete, placeholder_lines, transmit,
+        MAX_CELLS, MAX_IMAGE_ID, PLACEHOLDER, delete, placeholder_lines, read_placeholder,
+        transmit,
     };
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -518,6 +534,33 @@ mod tests {
             placeholder_lines(ID, LAYOUT)[0].width(),
             usize::from(LAYOUT.cols)
         );
+    }
+
+    #[test]
+    fn every_drawn_placeholder_reads_back_its_row_and_column() {
+        let layout = ImageLayout {
+            cols: MAX_CELLS,
+            rows: MAX_CELLS,
+        };
+        let area = Rect::new(0, 0, layout.cols, layout.rows);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(placeholder_lines(ID, layout)).render(area, &mut buffer);
+        for position in area.positions() {
+            assert_eq!(
+                read_placeholder(buffer[position].symbol()),
+                Some((position.y, position.x))
+            );
+        }
+    }
+
+    #[test_case(" " ; "blank")]
+    #[test_case("x" ; "text")]
+    #[test_case("\u{10EEEE}" ; "no_diacritics")]
+    #[test_case("\u{10EEEE}\u{0305}" ; "row_only")]
+    #[test_case("\u{10EEEE}\u{0305}x" ; "column_not_a_diacritic")]
+    #[test_case("\u{10EEEE}\u{0305}\u{0305}\u{0305}" ; "image_id_diacritic")]
+    fn other_symbols_are_not_placeholders(symbol: &str) {
+        assert_eq!(read_placeholder(symbol), None);
     }
 
     #[test]
