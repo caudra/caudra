@@ -219,8 +219,8 @@ use caudra_agent::types::{
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalVerdict,
     GuidanceOrigin, ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission,
-    QueueItemId, SharedHistory, SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput,
-    project_for_inspection,
+    QueueItemId, SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentHistoryStore,
+    SubagentInfo, ToolOutput, project_for_inspection,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::models::ModelsConfig;
@@ -875,6 +875,8 @@ pub struct App {
     /// Every finished task's transcript, which a `/btw` over a task reads once
     /// the task is no longer open.
     pub(crate) subagent_history: Option<SubagentHistoryStore>,
+    /// The task records the tab last followed retargets in.
+    followed_tasks: SubagentHistorySnapshot,
     pub(super) btw: btw::Btw,
     pub(crate) context_store: Option<ContextStore>,
     /// Whether the tab attached before its session counted the main chat's
@@ -1246,6 +1248,7 @@ impl App {
             agent_first_run_id: 0,
             btw_prompt: None,
             subagent_history: None,
+            followed_tasks: SubagentHistorySnapshot::default(),
             btw: btw::Btw::default(),
             context_store: None,
             main_context_pending: false,
@@ -7928,6 +7931,7 @@ impl App {
             | self.autopilot_panel.poll()
             | self.goal_panel.poll()
             | self.poll_goal_log()
+            | self.poll_retargets()
             | self.poll_main_context()
             | self.poll_context_snapshot()
             | self.poll_tools_snapshot()

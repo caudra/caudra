@@ -9916,6 +9916,56 @@ fn a_pick_for_a_stopped_task_waits_for_its_continuation() {
     assert_eq!(app.chats[1].model_id.as_deref(), Some(OTHER_MODEL_SPEC));
 }
 
+const FOREIGN_RETARGET_UNSHOWN: &str =
+    "a stopped task another controller moves shows its new model in the tab";
+
+#[test]
+fn a_stopped_task_another_controller_retargets_shows_its_new_model() {
+    let mut app = app_with_subagent();
+    finish_subagent(&mut app, TASK_ID, false);
+    let store = SubagentHistoryStore::seeded_with_specs(
+        HashMap::from([(
+            TASK_ID.into(),
+            Arc::new(vec![Message::user(STOPPED_TASK_PROMPT.into())]),
+        )]),
+        HashMap::from([(
+            TASK_ID.into(),
+            caudra_storage::sessions::StoredSubagentTaskSpec::default(),
+        )]),
+    );
+    app.subagent_history = Some(store.clone());
+    let _ = app.tick();
+
+    store
+        .retarget(
+            TASK_ID,
+            Some(OTHER_MODEL_SPEC.into()),
+            Some(ThinkingConfig::Off.into()),
+        )
+        .unwrap();
+    let _ = app.tick();
+
+    let stored = &app.state.session.subagent_task_specs()[TASK_ID];
+    assert_eq!(
+        (
+            app.chats[1].model_id.as_deref(),
+            stored.model.as_deref(),
+            stored.thinking.clone().map(ThinkingConfig::from),
+        ),
+        (
+            Some(OTHER_MODEL_SPEC),
+            Some(OTHER_MODEL_SPEC),
+            Some(ThinkingConfig::Off),
+        ),
+        "{FOREIGN_RETARGET_UNSHOWN}"
+    );
+    assert_eq!(
+        app.chats[1].thinking,
+        ThinkingConfig::Off.label_for(&other_model()),
+        "{FOREIGN_RETARGET_UNSHOWN}"
+    );
+}
+
 /// The task's own lease may already have ended when the runtime live-switched it, so only
 /// the runtime's answer tells the two apart.
 #[test_case(false ; "a_live_switch_on_a_task_its_store_holds_stopped")]
