@@ -499,10 +499,14 @@ impl Turns {
         outbound.turn_ended(end);
     }
 
-    /// Answers the retry waiting on its rewind `cancelled`, and marks the
-    /// running turn cancelled. Whether a turn was running.
-    pub(crate) fn cancel(&mut self, outbound: &Outbound) -> bool {
-        self.end_retry(|_| true, outbound, &Ok(StopReason::Cancelled));
+    /// Answers the retry `canceller` waits on its rewind for `cancelled`, and
+    /// marks the running turn cancelled. Whether a turn was running.
+    pub(crate) fn cancel(&mut self, outbound: &Outbound, canceller: Option<ConnectionId>) -> bool {
+        self.end_retry(
+            |caller| canceller == Some(caller.connection),
+            outbound,
+            &Ok(StopReason::Cancelled),
+        );
         self.cancelled = self.active();
         self.cancelled
     }

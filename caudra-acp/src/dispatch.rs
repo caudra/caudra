@@ -1647,10 +1647,16 @@ mod tests {
         settled, state_dir,
     };
     use crate::translate::META_NAMESPACE;
-    use crate::turn::{DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO};
+    use crate::turn::{
+        DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO,
+    };
     use crate::{AcpRuntime, AcpRuntimeGuard, locked};
     use caudra_providers::model::Model;
 
+    const OWN_QUEUED_ID: i64 = 91;
+    const OWN_QUEUED: &str = "the canceller queued this";
+    const OTHER_QUEUED: &str = "another client queued this";
+    const OTHERS_WAIT: &str = "a cancel never takes back another client's queued prompts";
     const MCP_SERVER: &str = "deploys";
     const BLANK_TEXT: &str = "   ";
     const INTERRUPTED_TASK: &str = "task-7";
@@ -2536,6 +2542,73 @@ mod tests {
         assert_eq!(inputs.prompts(), 0, "the prompt never reaches the agent");
         assert_eq!(owed_request(&test.session().pending), None);
         assert!(test.frames.is_empty(), "{ANSWERED_ONCE}");
+    }
+
+    /// A client's cancel stops the run and takes back the prompts it queued, and the prompts
+    /// another client queued wait on for the next run.
+    #[test]
+    fn a_cancel_withdraws_only_its_senders_prompts() {
+        let mut test = TestServer::with_session();
+        let inputs = agent_inputs(&mut test);
+        let stops = agent_stops(&mut test);
+        let sid = test.sid.clone();
+        let events = test.pumped();
+        inputs.announce_removals(events.clone());
+        let (other, other_frames) = test.connect();
+        let joined = test.server.reach(other).unwrap().clone();
+        test.session().outbound.join(&joined);
+        test.server.handle_message(prompt(PROMPT_ID, &sid));
+        inputs.started_turn(&test, &events, TURN_RUN);
+        Server::handle_message(
+            &mut test.server,
+            other,
+            queued(SECOND_PROMPT_ID, &sid, OTHER_QUEUED),
+        );
+        test.server
+            .handle_message(queued(OWN_QUEUED_ID, &sid, OWN_QUEUED));
+        assert_eq!(inputs.prompts(), 2);
+
+        test.server.handle_message(cancel(&sid));
+        events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
+
+        assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
+        let mut answered = [next_answer(&test.frames), next_answer(&test.frames)].map(|answer| {
+            (
+                answer["id"].as_i64().unwrap(),
+                answer["result"]["stopReason"].clone(),
+            )
+        });
+        answered.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            answered,
+            [
+                (PROMPT_ID, json!(CANCELLED)),
+                (OWN_QUEUED_ID, json!(CANCELLED))
+            ]
+        );
+        assert_eq!(inputs.prompts(), 1, "{OTHERS_WAIT}");
+        assert_eq!(
+            inputs.next_prompt().map(|input| input.message),
+            Some(OTHER_QUEUED.to_owned())
+        );
+        assert!(
+            other_frames
+                .drain()
+                .all(|frame| frame.message()["id"] != SECOND_PROMPT_ID),
+            "{OTHERS_WAIT}"
+        );
+    }
+
+    fn queued(id: i64, sid: &SessionId, text: &str) -> Value {
+        request(
+            id,
+            SESSION_PROMPT,
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": text}],
+                "_meta": {META_NAMESPACE: {META_DELIVERY: DELIVERY_QUEUE}},
+            }),
+        )
     }
 
     #[test]
