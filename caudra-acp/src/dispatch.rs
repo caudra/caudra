@@ -57,7 +57,7 @@ use crate::prompt_queue::{
 use crate::restore::{replay, replay_stored};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
-use crate::tabs::{TAB_SESSION, withdraw_clients};
+use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
 use crate::{btw, changes, controls, locked, mcp_resources, rename, rewind, tasks};
 
@@ -933,7 +933,7 @@ impl Server {
             {
                 let result = match closing {
                     Closing::Close => {
-                        withdraw_clients(state);
+                        withdraw_client(state, caller.connection);
                         Ok(AgentResponse::CloseSessionResponse(
                             CloseSessionResponse::new(),
                         ))

@@ -16,7 +16,7 @@ use crate::errors::{internal, invalid_request, request_cancelled};
 use crate::fork::{NO_HANDOFF, OwnerFork, fork_response};
 use crate::lifecycle::{LeaseRelease, StartContext};
 use crate::methods;
-use crate::outbound::{Caller, Outbound};
+use crate::outbound::{Caller, ConnectionId, Outbound};
 use crate::owner::AdoptError;
 use crate::policy::NEW_SESSIONS_OFF;
 use crate::server::{Incoming, Server, SessionSlot};
@@ -139,11 +139,11 @@ fn withdrawn(session: &SessionId) -> Value {
     json!({ "sessionId": session, "reason": WITHDRAWN })
 }
 
-/// Tells the clients of a tab's session it closed for them, as a dropped publication does, and
-/// lets the session take clients again.
-pub(crate) fn withdraw_clients(state: &SessionState) {
-    state.outbound.close(withdrawn(&state.id()));
-    state.outbound.release();
+/// Tells `connection` the tab's session closed for it, as a dropped publication tells every
+/// client, and detaches it. The session runs on for the tab and its other clients.
+pub(crate) fn withdraw_client(state: &SessionState, connection: ConnectionId) {
+    state.outbound.close_for(connection, withdrawn(&state.id()));
+    state.detach(connection);
 }
 
 impl Server {

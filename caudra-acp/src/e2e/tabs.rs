@@ -38,6 +38,7 @@ const NOT_RELEASED: &str = "the tab's lease stays held while its session runs in
 const REOPENED: &str = "a closed tab's slot is gone once its close ended";
 const NOTHING_AFTER: &str = "a withdrawn client hears nothing of the session after it closed";
 const RUNS_ON: &str = "a client closing a tab's session leaves the tab running it";
+const OTHERS_STAY: &str = "a client closing a tab's session leaves its other clients attached";
 const UNPUBLISHED_ANSWER: &str = "a hub creation answered before its tab was published fails";
 const RELEASED_EARLY: &str = "a release ends only once the session let go of its lease";
 const STILL_LEASED: &str = "a released session is free to lease once the release ended";
@@ -232,8 +233,8 @@ fn a_withdrawn_publication_closes_its_clients_and_nothing_after(vacated: bool) {
     });
 }
 
-/// A client closing a tab's session withdraws it from its clients, which the tab runs on, and
-/// a client cannot delete it.
+/// A client closing a tab's session withdraws it from that client alone: the tab runs on, its
+/// other clients stay attached and keep it listed, and a client cannot delete it.
 #[test]
 fn a_client_closing_a_tab_session_leaves_the_tab_running_it() {
     super::isolated(|| {
@@ -245,22 +246,38 @@ fn a_client_closing_a_tab_session_leaves_the_tab_running_it() {
         let sid = json!(id.to_string());
         let attachment = attach(&host, &session, &lease, &cwd).unwrap();
         let _publication = publish(&host, id);
+        let mut other = host.connect();
         client.load(&sid, &cwd);
+        other.load(&sid, &cwd);
 
         let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
         let closing = client.until_response(close);
-        client.load(&sid, &cwd);
-        let delete = client.request(methods::SESSION_DELETE, json!({"sessionId": sid}));
-        let deleted = client.response(delete);
+        let list = other.request(methods::SESSION_LIST, json!({}));
+        let listed = other.response(list)["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["sessionId"] == sid);
         queue(&attachment, PROMPT, AgentMode::Build);
         script.reply(Reply::Text(REPLY));
         let ran = texts_until_reply(
             &attachment.events,
             &mut attachment.events.snapshot.sequence.clone(),
         );
+        let heard = other.until(|frame| update_kind(frame) == Some(updates::AGENT_MESSAGE_CHUNK));
+        client.load(&sid, &cwd);
+        let delete = client.request(methods::SESSION_DELETE, json!({"sessionId": sid}));
+        let deleted = client.response(delete);
         smol::block_on(attachment.session.unwrap().close());
         host.shutdown();
 
+        assert!(listed, "{RUNS_ON}");
+        assert!(
+            !heard
+                .iter()
+                .any(|frame| frame["method"] == SESSION_CLOSED_METHOD),
+            "{OTHERS_STAY}: {heard:#?}"
+        );
         assert!(
             closing
                 .iter()

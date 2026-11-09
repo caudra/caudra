@@ -1355,12 +1355,19 @@ impl Outbound {
             return;
         }
         audience.closed = true;
-        if let Some(line) = frame(Notification {
-            method: Arc::from(SESSION_CLOSED_METHOD),
-            params: Some(params),
-        }) {
+        if let Some(line) = closed_frame(params) {
             audience.reach(&line, false, |_, _| true);
         }
+    }
+
+    /// Tells `connection` alone the session closed for it, with `params`, the last it hears of
+    /// the session but the answers to its own requests, and detaches it.
+    pub(crate) fn close_for(&self, connection: ConnectionId, params: Value) {
+        let mut audience = locked(&self.0);
+        if let Some(line) = closed_frame(params) {
+            audience.deliver(&line, false, |id, _| id == connection);
+        }
+        audience.detach(|id| id == connection);
     }
 
     pub(crate) fn send(&self, message: impl Serialize) {
@@ -2066,6 +2073,13 @@ fn frame(message: impl Serialize) -> Option<Line> {
         .map(Line::from)
         .inspect_err(|error| warn!(%error, "dropped an outbound message that does not serialize"))
         .ok()
+}
+
+fn closed_frame(params: Value) -> Option<Line> {
+    frame(Notification {
+        method: Arc::from(SESSION_CLOSED_METHOD),
+        params: Some(params),
+    })
 }
 
 fn turn_notice<'a>(
