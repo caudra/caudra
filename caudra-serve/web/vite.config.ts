@@ -5,6 +5,8 @@ import { build, defineConfig, type Plugin } from "vite"
 
 const DEBUG_SERVER = "http://127.0.0.1:22838"
 const server = process.env.CAUDRA_SERVE_URL ?? DEBUG_SERVER
+const XTERM_STYLE_ATTRIBUTE = 'setAttribute("style",`${t.getAttribute("style")||""}${e};`)'
+const XTERM_STYLE_PROPERTY = "style.cssText+=`${e};`"
 
 function domFrame(): Plugin {
   return {
@@ -40,9 +42,22 @@ function sonnerStyles(): Plugin {
   }
 }
 
+function xtermCssomColours(): Plugin {
+  return {
+    name: "xterm-cssom-colours",
+    enforce: "pre",
+    transform(code, id) {
+      if (!/\/@xterm\/xterm\/lib\/xterm\.mjs$/.test(id)) return
+      // CSP drops style attributes, so the DOM renderer's 24-bit colours go through the CSSOM.
+      if (!code.includes(XTERM_STYLE_ATTRIBUTE)) this.error("xterm's DOM renderer no longer sets colours as expected")
+      return code.replace(XTERM_STYLE_ATTRIBUTE, XTERM_STYLE_PROPERTY)
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), sonnerStyles(), domFrame()],
-  optimizeDeps: { exclude: ["sonner"] },
+  plugins: [react(), tailwindcss(), sonnerStyles(), xtermCssomColours(), domFrame()],
+  optimizeDeps: { exclude: ["sonner", "@xterm/xterm"] },
   // No .env file feeds the bundle; build.rs also clears VITE_* variables.
   envDir: false,
   resolve: {

@@ -5,6 +5,9 @@ import { promisify } from "node:util"
 
 const TITLE = "osc title"
 const COPIED = "copied by a program"
+const COLOURED = "truecolour"
+const RED = [255, 0, 0]
+const BLUE = [0, 0, 255]
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -54,4 +57,28 @@ test("a program names its tab, reports progress, copies, and rings a hidden tab"
   await page.getByTestId("close-terminal").click()
   await expect(tab).toHaveCount(0)
   expect(errors).toEqual([])
+})
+
+test("the DOM renderer draws 24-bit colours within the page's policy", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "one viewport covers the renderer")
+  await page.addInitScript(() => {
+    const violations: string[] = []
+    ;(window as unknown as { violations: string[] }).violations = violations
+    document.addEventListener("securitypolicyviolation", (event) => violations.push(event.violatedDirective))
+    const getContext = HTMLCanvasElement.prototype.getContext
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, ...rest: unknown[]) {
+      return kind === "webgl2" ? null : getContext.call(this, kind, ...rest)
+    } as typeof getContext
+  })
+  await signIn(page)
+  await openTerminal(page)
+
+  await run(page, `printf '\\033[38;2;${RED.join(";")};48;2;${BLUE.join(";")}m${COLOURED}\\033[m\\n'`)
+  const cell = page.locator(".xterm-rows span", { hasText: new RegExp(`^${COLOURED}$`) })
+  await expect(cell).toHaveCSS("color", `rgb(${RED.join(", ")})`)
+  await expect(cell).toHaveCSS("background-color", `rgb(${BLUE.join(", ")})`)
+  expect(await page.evaluate(() => (window as unknown as { violations: string[] }).violations)).toEqual([])
+
+  await page.getByTestId("close-terminal").click()
+  await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
 })

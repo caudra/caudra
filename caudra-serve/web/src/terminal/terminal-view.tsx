@@ -76,9 +76,8 @@ function openWithNonce(xterm: XTerm, element: HTMLElement) {
   }
 }
 
-/** Draws the screen on the GPU where the page chose to. xterm's DOM renderer,
- * which draws it otherwise, paints 24-bit colours with inline styles, which
- * the page's policy blocks, so there they show in the default colour. */
+/** Draws the screen on the GPU where the page chose to, and with xterm's DOM
+ * renderer otherwise. */
 function drawWithWebgl(xterm: XTerm) {
   if (pageRenderer.current() !== "webgl") {
     return
