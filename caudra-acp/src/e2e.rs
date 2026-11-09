@@ -1324,6 +1324,7 @@ mod tests {
     const BTW_FOLLOW_UP: &str = "and qux?";
     const BTW_ANSWER: &str = "Bar was the name the issue asked for.";
     const DEVICE: &str = "Pixel 8";
+    const UNNAMED_CONTROLLER: &str = "ACP ";
     const GUIDANCE: &str = "Skip the generated files.";
     const GUIDANCE_QUEUED: &str = "queued";
     const GUIDANCE_QUEUED_EVENT: &str = "task_guidance_queued";
@@ -1333,8 +1334,9 @@ mod tests {
     const TRANSCRIPT_SAVED_EVENT: &str = "task_transcript_saved";
     const FROM_END: &str = "end";
     /// Fields whose values differ from run to run.
-    const VOLATILE_FIELDS: [&str; 6] = [
+    const VOLATILE_FIELDS: [&str; 7] = [
         "sessionId",
+        "controller",
         "messageId",
         "promptId",
         "durationMs",
@@ -2482,6 +2484,45 @@ mod tests {
             );
             assert_eq!(echoed, message_ids(&replayed, updates::USER_MESSAGE_CHUNK));
             host.shutdown();
+        });
+    }
+
+    /// The other connections of a session Caudra runs itself are shown who sent a prompt and
+    /// the run that took it in, on its echo and on every update of its turn.
+    #[test]
+    fn a_prompt_echo_names_the_controller_and_run_that_sent_it() {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let mut observer = host.connect();
+            let (cwd, script) = opener.project(PROJECT);
+            let (sid, _) = opener.open(&cwd);
+            observer.load(&sid, &cwd);
+            script.reply(Reply::Text(REPLY));
+            let id = opener.prompt(&sid, PROMPT);
+            opener.until_response(id);
+            let seen = drained(&mut observer);
+            host.shutdown();
+
+            let named = |kind| {
+                seen.iter()
+                    .filter(|frame| update_kind(frame) == Some(kind))
+                    .map(|frame| &frame["params"]["_meta"]["caudra"])
+                    .collect::<Vec<_>>()
+            };
+            let echoed = named(updates::USER_MESSAGE_CHUNK);
+            let replied = named(updates::AGENT_MESSAGE_CHUNK);
+            assert_eq!(echoed.len(), 1, "{seen:#?}");
+            assert!(!replied.is_empty(), "{seen:#?}");
+            let label = echoed[0]["controller"]["label"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(label.starts_with(UNNAMED_CONTROLLER), "{seen:#?}");
+            assert!(echoed[0]["runId"].is_u64(), "{seen:#?}");
+            for update in replied {
+                assert_eq!(update["controller"], echoed[0]["controller"]);
+                assert_eq!(update["runId"], echoed[0]["runId"]);
+            }
         });
     }
 

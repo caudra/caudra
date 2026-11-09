@@ -31,6 +31,8 @@ pub(crate) const DELIVERY_STEER: &str = "steer";
 pub(crate) const DELIVERY_QUEUE: &str = "queue";
 pub(crate) const DELIVERY_INTERRUPT: &str = "interrupt";
 pub(crate) const META_MESSAGE_ID: &str = "messageId";
+const META_CONTROLLER: &str = "controller";
+const META_RUN_ID: &str = "runId";
 const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes 16 bytes in base58";
 const DUPLICATE_MESSAGE: &str = "a prompt with this message id is already pending";
 const ADMISSION_REFUSED: &str = "the session did not accept the prompt";
@@ -188,18 +190,20 @@ impl Prompt {
         matches!(self.delivery, Delivery::Start | Delivery::Interrupt)
     }
 
-    fn meta(&self, adopted: bool) -> Meta {
+    /// Names the prompt, the controller that sent it, and the run that took it in, once one did.
+    fn meta(&self) -> Meta {
         let mut meta = self.identity.update_meta();
-        if adopted
-            && let Some(caudra) = meta
-                .get_mut(META_NAMESPACE)
-                .and_then(|value| value.as_object_mut())
+        if let Some(caudra) = meta
+            .get_mut(META_NAMESPACE)
+            .and_then(|value| value.as_object_mut())
         {
             caudra.insert(
-                "controller".into(),
+                META_CONTROLLER.into(),
                 json!({"id": self.controller.id, "label": self.controller.label}),
             );
-            caudra.insert("runId".into(), json!(self.run));
+            if let Some(run) = self.run {
+                caudra.insert(META_RUN_ID.into(), json!(run));
+            }
         }
         meta
     }
@@ -387,7 +391,7 @@ impl Turns {
     /// in, or else, in a session Caudra runs itself, the one waiting to
     /// start it.
     pub(crate) fn meta(&self) -> Option<Meta> {
-        self.turn_prompt().map(|prompt| prompt.meta(self.adopted))
+        self.turn_prompt().map(|prompt| prompt.meta())
     }
 
     /// The id of the prompt [`Self::meta`] names.
@@ -426,7 +430,7 @@ impl Turns {
             starts,
             waited: prompt.delivery != Delivery::Start,
             echo_skips: prompt.echo_skips,
-            meta: prompt.meta(adopted),
+            meta: prompt.meta(),
         })
     }
 
