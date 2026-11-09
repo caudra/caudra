@@ -784,6 +784,9 @@ pub struct App {
     /// The run the app began itself last, whose start the session reports begins nothing a
     /// second time.
     own_run: Option<u64>,
+    /// The condition of the goal the tab last showed set or cleared, which names a clear, since
+    /// the session announces a clear without one.
+    shown_goal: Option<String>,
     /// The last run the app heard from at the session's top level, and whether it is a
     /// compaction between runs.
     heard_run: Option<(u64, bool)>,
@@ -1195,6 +1198,7 @@ impl App {
             run_id: 0,
             run_id_issued: false,
             own_run: None,
+            shown_goal: None,
             heard_run: None,
             cancelling_run: None,
             being_removed: false,
@@ -5462,6 +5466,10 @@ impl App {
                 SessionStateChange::Title { title } if self.state.session.title != *title => {
                     self.state.session_mut().set_title(title.clone());
                 }
+                SessionStateChange::Goal { goal: Some(goal) } => {
+                    self.show_goal_set(goal.condition.clone());
+                }
+                SessionStateChange::Goal { goal: None } => self.show_goal_cleared(),
                 _ => {}
             },
             AgentEvent::QueueItemRemoved { id, .. } => self.finish_queue_removal(*id),
@@ -7089,26 +7097,32 @@ impl App {
         vec![]
     }
 
-    /// Clears the goal through the session's runtime, which tells every controller, and logs
-    /// what it cleared, as the app writes the session's log.
+    /// Clears the goal through the session's runtime, which tells every controller, the tab
+    /// among them, and logs what it cleared, as the app writes the session's log.
     pub(crate) fn clear_goal_state(&mut self) -> Result<Option<String>, ControlError> {
-        let cleared =
+        let (cleared, announced) =
             match self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Clear { reply })) {
-                Some(cleared) => cleared?,
+                Some(cleared) => (cleared?, true),
                 None => {
                     self.state.autopilot.drop_goal_ownership();
-                    self.state
+                    let cleared = self
+                        .state
                         .goal
                         .clear()
-                        .map(|goal| goal.condition.to_string())
+                        .map(|goal| goal.condition.to_string());
+                    (cleared, false)
                 }
             };
-        let message = cleared.as_ref().map_or_else(
-            || "No goal set".to_string(),
-            |condition| format!("Goal cleared: {condition}"),
-        );
         self.flush_goal_log();
-        self.flash(message);
+        match &cleared {
+            None => self.flash("No goal set".into()),
+            Some(condition) => {
+                self.shown_goal = Some(condition.clone());
+                if !announced {
+                    self.show_goal_cleared();
+                }
+            }
+        }
         Ok(cleared)
     }
 

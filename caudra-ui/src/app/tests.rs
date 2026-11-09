@@ -78,13 +78,13 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
-use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
     AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
     Controller, EMPTY_PROMPT_ERR, QueueControl, RunController, SessionCommand, SessionController,
     SessionRequest, TaskSwitched, TransitionReceipt,
 };
+use caudra_agent::session::{SessionGoal, SessionSnapshot, SessionStateChange};
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
 use caudra_agent::tools::profile_policy::PLAN_REQUIRED;
@@ -1405,7 +1405,8 @@ mod background_runtime {
 
     use super::{
         App, GOAL_CONDITION, GOAL_KICKS_OFF_ONCE, GOAL_NOT_QUEUED, ImageMediaType, ImageSource,
-        Msg, SHELL_TOOL_NAME, SessionWriter, Status, subagent_info, test_app, tool_start,
+        Msg, SHELL_TOOL_NAME, SessionWriter, Status, kickoff_notices, subagent_info, test_app,
+        tool_start,
     };
     use crate::AppSession;
     use crate::agent::ModelSlot;
@@ -1414,6 +1415,7 @@ mod background_runtime {
     use crate::app::SubmitOutcome;
     use crate::app::autopilot::{ENDED_ROW, ENGAGED_ROW};
     use crate::app::mode::PlanState;
+    use crate::app::queue::GOAL_SET;
     use crate::app::queue::{MODE_DECISION_PENDING, SubmissionEffect};
     use crate::app::tasks::TaskActivity;
     use crate::chat::Chat;
@@ -2991,6 +2993,56 @@ mod background_runtime {
                     AgentEvent::SessionState(change)
                         if matches!(&**change, SessionStateChange::Goal { goal: None })
                 )
+            })
+            .await;
+        }));
+    }
+
+    const SHOWN_BEFORE_ANNOUNCED: &str =
+        "the tab shows its own goal change from its runtime's announcement, not before it";
+
+    #[test_case(false; "idle")]
+    #[test_case(true; "busy")]
+    fn a_goal_the_tab_sets_shows_once(busy: bool) {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) = live_app(true);
+            if busy {
+                app.status = Status::Streaming;
+                app.run_id = 1;
+            }
+
+            app.run_cmdline(&format!("/goal {RUNTIME_GOAL}"), 0)
+                .unwrap();
+
+            assert_eq!(
+                (app.status_bar.flash_text(), kickoff_notices(&app)),
+                (None, 0),
+                "{SHOWN_BEFORE_ANNOUNCED}"
+            );
+            mirror_until(&mut app, &handles, |app| {
+                app.status_bar.flash_text() == Some(GOAL_SET)
+            })
+            .await;
+            assert_eq!(kickoff_notices(&app), usize::from(busy), "{SHOWN_ONCE}");
+        }));
+    }
+
+    #[test]
+    fn a_goal_the_tab_clears_shows_once_by_name() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, _requests, _tab) = live_app(true);
+            app.state.goal.set(RUNTIME_GOAL).unwrap();
+            let cleared = format!("Goal cleared: {RUNTIME_GOAL}");
+
+            app.run_cmdline("/goal clear", 0).unwrap();
+
+            assert_eq!(
+                app.status_bar.flash_text(),
+                None,
+                "{SHOWN_BEFORE_ANNOUNCED}"
+            );
+            mirror_until(&mut app, &handles, |app| {
+                app.status_bar.flash_text() == Some(cleared.as_str())
             })
             .await;
         }));
@@ -16520,6 +16572,59 @@ fn a_replacement_another_controller_withdraws_settles_the_tab() {
         (app.replacement_item, app.status.clone()),
         (None, Status::Idle),
         "{WITHDRAWN_REPLACEMENT_UNSETTLED}"
+    );
+}
+
+const FOREIGN_GOAL_UNSHOWN: &str = "a goal another controller sets shows once in the tab";
+const CLEARED_GOAL_UNNAMED: &str = "a goal another controller clears is named as the tab clears it";
+
+fn goal_announced(condition: Option<&str>) -> Msg {
+    let goal = condition.map(|condition| SessionGoal {
+        number: 1,
+        condition: condition.into(),
+    });
+    agent_msg_with_run_id(SessionStateChange::Goal { goal }.into(), HOST_EVENT_RUN_ID)
+}
+
+fn kickoff_notices(app: &App) -> usize {
+    let chat = &app.chats[0];
+    (0..chat.message_count())
+        .filter(|index| chat.message_at(*index).unwrap().text == queue::GOAL_KICKOFF_NOTICE)
+        .count()
+}
+
+#[test_case(false; "idle")]
+#[test_case(true; "busy")]
+fn a_goal_another_controller_sets_shows_once(busy: bool) {
+    let mut app = test_app();
+    if busy {
+        app.state.goal.set_pending_kickoff(GOAL_CONDITION).unwrap();
+    } else {
+        app.state.goal.set(GOAL_CONDITION).unwrap();
+    }
+
+    app.update(goal_announced(Some(GOAL_CONDITION)));
+
+    assert_eq!(
+        (app.status_bar.flash_text(), kickoff_notices(&app)),
+        (Some(queue::GOAL_SET), usize::from(busy)),
+        "{FOREIGN_GOAL_UNSHOWN}"
+    );
+}
+
+#[test]
+fn a_goal_another_controller_clears_is_named() {
+    let mut app = test_app();
+    app.state.goal.set(GOAL_CONDITION).unwrap();
+    app.update(goal_announced(Some(GOAL_CONDITION)));
+    app.state.goal.clear();
+
+    app.update(goal_announced(None));
+
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(format!("Goal cleared: {GOAL_CONDITION}").as_str()),
+        "{CLEARED_GOAL_UNNAMED}"
     );
 }
 

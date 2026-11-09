@@ -998,6 +998,9 @@ impl SessionRuntime {
             GoalRequest::SetContinuationLimit { limit, reply } => {
                 self.app.set_goal_continuation_limit(limit, reply);
             }
+            announce @ GoalRequest::Announce { .. } => {
+                announce.reject(ControlError::Unsupported(UnsupportedControl::GoalState));
+            }
         }
     }
 

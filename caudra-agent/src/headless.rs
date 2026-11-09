@@ -4683,6 +4683,10 @@ impl InteractiveHandle {
                         reply.send(Ok(()));
                     }
                 }
+                GoalRequest::Announce { reply } => {
+                    announce_goal(&self.host_events, self.goal.snapshot().as_ref());
+                    reply.send(Ok(()));
+                }
             },
             SessionCommand::Autopilot { request, reply } => {
                 let Some(autopilot) = &self.autopilot else {

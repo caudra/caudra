@@ -490,6 +490,11 @@ pub enum GoalRequest {
         limit: u32,
         reply: ControlReply<()>,
     },
+    /// Tells every controller the goal the session pursues now, once a front end that admits
+    /// goals itself admitted one.
+    Announce {
+        reply: ControlReply<()>,
+    },
 }
 
 impl GoalRequest {
@@ -497,7 +502,9 @@ impl GoalRequest {
         match self {
             Self::Set { reply, .. } => reply.send(Err(error)),
             Self::Clear { reply } => reply.send(Err(error)),
-            Self::SetContinuationLimit { reply, .. } => reply.send(Err(error)),
+            Self::SetContinuationLimit { reply, .. } | Self::Announce { reply } => {
+                reply.send(Err(error));
+            }
         }
     }
 }

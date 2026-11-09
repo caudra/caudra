@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering;
 use caudra_agent::autopilot::ActionName;
 use caudra_agent::headless::{SubmissionRefusal, Submitting};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, PLAN_TARGET_ERR, QueueControl,
-    QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval,
+    BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalRequest, PLAN_TARGET_ERR,
+    QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval, SessionCommand,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use caudra_agent::{AgentEvent, AgentInput, AgentMode};
@@ -49,6 +49,7 @@ pub(crate) const MODE_DECISION_ERR: &str =
     "Plan submission needs a choice: keep editing, queue in Plan, or stop work and submit in Plan";
 const MODE_DECISION_STALE: &str = "Session work changed; submit again to choose how to enter Plan";
 pub(crate) const GOAL_SET: &str = "Goal set";
+const GOAL_CLEARED: &str = "Goal cleared";
 pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
 pub(super) const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
@@ -1598,16 +1599,12 @@ impl App {
                 return SubmitOutcome::Rejected(GOAL_SUBMISSION_ERR);
             }
             self.flush_goal_log();
-            self.flash(GOAL_SET.into());
+            self.announce_own_goal();
         }
         if submission.input.mode.is_planning() && self.state.plan.is_ready() {
             self.answer_plan_escalation(ActionName::Revise);
         }
         if deferred && submission.goal.is_some() {
-            self.main_chat().push(DisplayMessage::new(
-                DisplayRole::Notice,
-                GOAL_KICKOFF_NOTICE.into(),
-            ));
             if admission == PromptAdmission::Interrupt {
                 return SubmitOutcome::Replacing {
                     effects: self.replace_run_with_goal_kickoff(),
@@ -1787,6 +1784,42 @@ impl App {
             .preamble
             .push(goal_admission::kickoff_preamble(condition));
         self.admit_submission(submission, PromptAdmission::Queue)
+    }
+
+    /// Tells the session's controllers, the tab among them, the goal the tab admitted itself.
+    /// With no runtime to tell them, the tab shows it at once.
+    fn announce_own_goal(&mut self) {
+        let announced =
+            self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Announce { reply }));
+        if let Some(Err(error)) = &announced {
+            tracing::warn!(%error, "failed to announce the goal the tab set");
+        }
+        if !matches!(announced, Some(Ok(())))
+            && let Some(condition) = self.state.goal.active_condition()
+        {
+            self.show_goal_set(condition);
+        }
+    }
+
+    /// Shows the goal the session pursues now, and that its first run waits on the work in
+    /// hand when it does.
+    pub(super) fn show_goal_set(&mut self, condition: String) {
+        self.shown_goal = Some(condition);
+        self.flash(GOAL_SET.into());
+        if self.state.goal.kickoff_pending() {
+            self.main_chat().push(DisplayMessage::new(
+                DisplayRole::Notice,
+                GOAL_KICKOFF_NOTICE.into(),
+            ));
+        }
+    }
+
+    pub(super) fn show_goal_cleared(&mut self) {
+        let message = match self.shown_goal.take() {
+            Some(condition) => format!("{GOAL_CLEARED}: {condition}"),
+            None => GOAL_CLEARED.into(),
+        };
+        self.flash(message);
     }
 
     /// Deferred path: the agent is busy, so park the message and let
