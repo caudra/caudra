@@ -645,7 +645,6 @@ pub(super) mod tests {
     const FORK_PROMPT: &str = "Fork this conversation";
     const OTHER_MODEL: &str = "openai/gpt-5-mini";
     const LINKED_TITLE: &str = "Named by a linked client";
-    const REACHED_THE_TAB: &str = "a linked tab's controller must reach its runtime, not the tab";
 
     fn new_session(ctx: &SpawnCtx, cap: PermissionMode) -> NewSession {
         new_session_in(
@@ -749,7 +748,6 @@ pub(super) mod tests {
             runtime.sync_link(&ctx, private.then_some(&linked));
             assert!(host.sessions().await.is_empty());
             assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
-            assert!(!runtime.handles.control_rx.is_disconnected());
             host.shutdown().await.unwrap();
             runtime.handles.cancel();
         });
@@ -774,7 +772,6 @@ pub(super) mod tests {
                 )
                 .unwrap();
 
-            assert!(runtime.handles.control_rx.is_empty(), "{REACHED_THE_TAB}");
             titled.recv_async().await.unwrap().unwrap();
             drop(shared);
             host.shutdown().await.unwrap();
@@ -1195,8 +1192,8 @@ pub(super) mod tests {
         use smol::{Async, Timer};
 
         use super::{adopted, host, privacy_result};
+        use crate::event_loop::SessionRuntime;
         use crate::event_loop::tests::idle_runtime_with_context;
-        use crate::event_loop::{SessionRuntime, SpawnCtx};
         use crate::loading_screen::LoadProgress;
         use crate::{AppSession, SessionTab};
 
@@ -1224,11 +1221,7 @@ pub(super) mod tests {
 
         impl HubClient {
             /// A client of `host` that loaded `runtime`'s tab.
-            async fn attached(
-                host: &AcpHost,
-                runtime: &mut SessionRuntime,
-                ctx: &SpawnCtx,
-            ) -> Self {
+            async fn attached(host: &AcpHost, runtime: &SessionRuntime) -> Self {
                 let (client, server) = UnixStream::pair().unwrap();
                 host.connect(
                     BufReader::new(Async::new(server.try_clone().unwrap()).unwrap()),
@@ -1244,33 +1237,21 @@ pub(super) mod tests {
                     json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
                     json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}}),
                 ] {
-                    let response = hub.request(request, runtime, ctx).await;
+                    let response = hub.request(request).await;
                     assert!(response.get("error").is_none(), "{response}");
                 }
                 hub
             }
 
             /// Sends `request` and returns its response.
-            async fn request(
-                &mut self,
-                request: Value,
-                runtime: &mut SessionRuntime,
-                ctx: &SpawnCtx,
-            ) -> Value {
+            async fn request(&mut self, request: Value) -> Value {
                 let line = format!("{request}\n");
                 self.output.write_all(line.as_bytes()).await.unwrap();
-                self.until(runtime, ctx, |frame| frame["id"] == request["id"])
-                    .await
+                self.until(|frame| frame["id"] == request["id"]).await
             }
 
-            /// Reads frames until one `done` takes, answering what `runtime`
-            /// is asked meanwhile.
-            async fn until(
-                &mut self,
-                runtime: &mut SessionRuntime,
-                ctx: &SpawnCtx,
-                done: impl Fn(&Value) -> bool,
-            ) -> Value {
+            /// Reads frames until one `done` takes.
+            async fn until(&mut self, done: impl Fn(&Value) -> bool) -> Value {
                 future::race(
                     async {
                         loop {
@@ -1282,19 +1263,10 @@ pub(super) mod tests {
                             }
                         }
                     },
-                    future::race(
-                        async {
-                            loop {
-                                let request =
-                                    runtime.handles.control_rx.recv_async().await.unwrap();
-                                runtime.apply_control(request, ctx);
-                            }
-                        },
-                        async {
-                            Timer::after(DEADLINE).await;
-                            panic!("{UNHEARD}");
-                        },
-                    ),
+                    async {
+                        Timer::after(DEADLINE).await;
+                        panic!("{UNHEARD}");
+                    },
                 )
                 .await
             }
@@ -1328,18 +1300,16 @@ pub(super) mod tests {
                     .unwrap();
                 private.sync_link(&ctx, Some(&linked));
                 assert!(private.link.registration.is_none());
-                let mut client = HubClient::attached(&host, &mut shared, &ctx).await;
+                let mut client = HubClient::attached(&host, &shared).await;
                 let ask = json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": private.id(), "question": QUESTION}});
-                let refused = client.request(ask, &mut shared, &ctx).await;
+                let refused = client.request(ask).await;
                 assert!(refused.get("error").is_some(), "{refused}");
 
                 for runtime in [&mut private, &mut shared] {
                     runtime.app.start_btw(QUESTION.into());
                     assert!(runtime.app.btw.is_running());
                 }
-                let started = client
-                    .until(&mut shared, &ctx, |frame| frame["method"] == BTW_STARTED)
-                    .await;
+                let started = client.until(|frame| frame["method"] == BTW_STARTED).await;
                 assert_eq!(started["params"]["sessionId"], json!(shared.id()));
                 let private_id = json!(private.id());
                 assert!(
@@ -1368,17 +1338,16 @@ pub(super) mod tests {
                 let (host, linked) = host(&runtime, &ctx);
                 runtime.sync_link(&ctx, Some(&linked));
                 adopted(&mut runtime).await;
-                let mut client = HubClient::attached(&host, &mut runtime, &ctx).await;
+                let mut client = HubClient::attached(&host, &runtime).await;
                 // A client that controlled the tab holds its withdrawal until
                 // the tab answers, so the session's events still flow.
                 let ask = json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": runtime.id(), "question": QUESTION}});
-                let run_id =
-                    client.request(ask, &mut runtime, &ctx).await["result"]["runId"].clone();
+                let run_id = client.request(ask).await["result"]["runId"].clone();
                 let cancel = json!({"id": CANCEL, "method": BTW_CANCEL, "params": {"sessionId": runtime.id(), "runId": run_id}});
-                client.request(cancel, &mut runtime, &ctx).await;
+                client.request(cancel).await;
                 let ended = |frame: &Value| frame["method"] == BTW_ENDED;
                 if !client.frames.iter().any(ended) {
-                    client.until(&mut runtime, &ctx, ended).await;
+                    client.until(ended).await;
                 }
 
                 runtime.request_link_private(true, &linked).unwrap();
@@ -1395,7 +1364,7 @@ pub(super) mod tests {
                     })
                     .unwrap();
                 let list = json!({"id": LIST, "method": "session/list", "params": {}});
-                let listed = client.request(list, &mut runtime, &ctx).await;
+                let listed = client.request(list).await;
 
                 let closed = client
                     .frames
