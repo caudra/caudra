@@ -2,15 +2,16 @@ import { describe, expect, test } from "bun:test"
 import { createStore } from "zustand/vanilla"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
 import type { AppState } from "@/store"
-import { fromFrame, frameQueue, type ToFrame } from "./dom-messages"
+import { fromFrame, frameQueue, type FrameMessage, type ToFrame } from "./dom-messages"
 import { domTouches, installInput } from "./dom-frame/input"
+import { MAX_HOVER_LABEL_CHARS } from "./dom-frame/limits"
 import { decodeRegion, browserClient } from "./client"
 import { MAX_DOM_REGIONS, regionHeaderSchema, type DomInput } from "./schema"
 import golden from "./fixtures/golden.json"
 
 const TARGET = { doc: "document", generation: 1, node: 7, fx: 0.5, fy: 0.5 }
 const INPUT = { type: "input", input: { kind: "focus", target: TARGET } } as const
-const STATE: ToFrame = { type: "state", enabled: true, selection: "" }
+const STATE: ToFrame = { type: "state", enabled: true, selection: "", grabbing: false }
 const FIRST: ToFrame = { type: "domBatch", doc: TARGET.doc, generation: 1, events: [] }
 
 describe("opaque DOM frame messages", () => {
@@ -35,7 +36,10 @@ describe("opaque DOM frame messages", () => {
     },
     { type: "regions", nodes: Array.from({ length: MAX_DOM_REGIONS + 1 }, (_, i) => i) },
     { type: "fallback", reason: "unknown" },
-    { type: "stats", batches: 0, events: 0, applyMs: Infinity }
+    { type: "stats", batches: 0, events: 0, applyMs: Infinity },
+    { type: "pick", target: TARGET, keep: false, selector: "#forged" },
+    { type: "hover", box: null, label: "x".repeat(MAX_HOVER_LABEL_CHARS + 1) },
+    { type: "menu", x: 0, y: 0, target: null, link: "javascript:alert(1)", text: "", selection: "" }
   ])("drops malformed or unknown messages: %j", (data) => {
     expect(fromFrame({ source: window, data }, window)).toBeNull()
   })
@@ -162,17 +166,7 @@ describe("DOM touch and text", () => {
     const messages: DomInput[] = []
     const compose = (type: string, data = "") =>
       field.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { data }))
-    const cleanup = installInput({
-      aim: () => TARGET,
-      input: (message) => messages.push(message),
-      enabled: () => true,
-      selection: () => "",
-      localScroll: new Map(),
-      remoteScroll: new Map(),
-      composition: { node: null },
-      applying: () => false,
-      moved: () => {}
-    })
+    const { stop } = install({ input: (message) => messages.push(message) })
     try {
       field.dispatchEvent(
         new InputEvent("beforeinput", {
@@ -206,8 +200,147 @@ describe("DOM touch and text", () => {
         { kind: "text", text: "語" }
       ])
     } finally {
-      cleanup()
+      stop()
       field.remove()
+    }
+  })
+})
+
+type InputOptions = Parameters<typeof installInput>[0]
+function install(options: Partial<InputOptions>) {
+  return installInput({
+    aim: () => TARGET,
+    input: () => {},
+    enabled: () => true,
+    selection: () => "",
+    localScroll: new Map(),
+    remoteScroll: new Map(),
+    composition: { node: null },
+    applying: () => false,
+    moved: () => {},
+    grabbing: () => false,
+    post: () => {},
+    ...options
+  })
+}
+
+describe("DOM grab and menu", () => {
+  const page = (html: string) => {
+    const root = document.createElement("div")
+    root.innerHTML = html
+    document.body.append(root)
+    return root
+  }
+  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve))
+
+  test("picks instead of forwarding input while grabbing, and Shift keeps picking", () => {
+    const root = page(`<button id="save">Save</button>`)
+    const button = root.querySelector("button")!
+    const inputs: DomInput[] = []
+    const posted: FrameMessage[] = []
+    const { stop } = install({
+      input: (message) => inputs.push(message),
+      grabbing: () => true,
+      post: (message) => posted.push(message)
+    })
+    try {
+      const pointer = (type: string) =>
+        button.dispatchEvent(
+          new PointerEvent(type, { bubbles: true, cancelable: true, pointerType: "mouse" })
+        )
+      pointer("pointerdown")
+      pointer("pointerup")
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+      button.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true })
+      )
+      button.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "a" })
+      )
+      button.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" })
+      )
+      expect(inputs).toEqual([])
+      expect(posted).toEqual([
+        { type: "pick", target: TARGET, keep: false },
+        { type: "pick", target: TARGET, keep: true },
+        { type: "grabCancel" }
+      ])
+    } finally {
+      stop()
+      root.remove()
+    }
+  })
+
+  test("names the hovered element and clears the highlight once grabbing ends", async () => {
+    const root = page(`<p id="lead" class="intro wide extra">Hello</p>`)
+    const paragraph = root.querySelector("p")!
+    let grabbing = true
+    const posted: FrameMessage[] = []
+    const { stop, refresh } = install({
+      grabbing: () => grabbing,
+      post: (message) => posted.push(message)
+    })
+    try {
+      paragraph.dispatchEvent(
+        new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" })
+      )
+      await nextFrame()
+      expect(posted).toHaveLength(1)
+      expect(posted[0]).toMatchObject({ type: "hover", label: "p#lead.intro.wide 0×0" })
+      grabbing = false
+      refresh()
+      await nextFrame()
+      refresh()
+      await nextFrame()
+      expect(posted.slice(1)).toEqual([{ type: "hover", box: null, label: "" }])
+    } finally {
+      stop()
+      root.remove()
+    }
+  })
+
+  test("opens the menu with the element, its web link, its text, and the selection", () => {
+    const root = page(
+      `<a href="https://example.com/docs"><span>Docs</span></a><a href="javascript:alert(1)">Bad</a>`
+    )
+    const [good, bad] = root.querySelectorAll("a")
+    const posted: FrameMessage[] = []
+    const { stop } = install({
+      enabled: () => false,
+      selection: () => "picked words",
+      post: (message) => posted.push(message)
+    })
+    try {
+      for (const node of [good!.firstElementChild!, bad!])
+        node.dispatchEvent(
+          new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 4, clientY: 8 })
+        )
+      expect(posted).toEqual([
+        {
+          type: "menu",
+          x: 4,
+          y: 8,
+          target: TARGET,
+          link: "https://example.com/docs",
+          text: "Docs",
+          selection: "picked words"
+        },
+        {
+          type: "menu",
+          x: 4,
+          y: 8,
+          target: TARGET,
+          link: null,
+          text: "Bad",
+          selection: "picked words"
+        }
+      ])
+      for (const message of posted)
+        expect(fromFrame({ source: window, data: message }, window)).toEqual(message)
+    } finally {
+      stop()
+      root.remove()
     }
   })
 })

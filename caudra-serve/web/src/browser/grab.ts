@@ -120,6 +120,15 @@ export function grabContext(payload: GrabPayload): Context {
   }
 }
 
+/** Text the user selected in the page, which comes from the page too. */
+export function selectionContext(text: string, url: string): Context {
+  return {
+    label: clip(`Selection: ${oneLine(text, MAX_GRAB_LABEL_CHARS)}`, MAX_GRAB_LABEL_CHARS),
+    text: clipBytes(`Text selected in the built-in browser:\n${text}`, MAX_CONTEXT_BYTES),
+    source: { kind: "browser", uri: oneLine(url, MAX_URL_CHARS) }
+  }
+}
+
 export type GrabOutcome = { added: string } | { error: string } | null
 
 /** Null when the composer refused the chip, since it already said why. */

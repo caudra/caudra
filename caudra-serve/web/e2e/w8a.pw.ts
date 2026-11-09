@@ -13,20 +13,21 @@ const WARNING = "w8a warning line"
 const ERROR = "w8a uncaught boom"
 const LOG_BUTTON = { x: 141, y: 38 }
 const SAVE_BUTTON = { x: 141, y: 94 }
-const GRAB_IN_DOM = "Grab works in the screencast view."
+const SELECTED = "Text selected in the built-in browser"
+const COPIED_TEXT = "Copied the text"
 const FIXTURE = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grab fixture</title><style>body{margin:0;padding:16px;font:16px system-ui;background:#fafafa;color:#222}button{display:block;box-sizing:border-box;width:250px;height:44px;margin:0 0 12px;font:16px system-ui}</style></head><body><button id="log" onclick="console.info('${INFO}');console.warn('${WARNING}');setTimeout(()=>{throw new Error('${ERROR}')})">Log messages</button><button id="save" class="save">Save changes</button></body></html>`
 
 async function shot(page: Page, name: string) {
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${name}.png`), animations: "disabled" })
 }
 
-async function canvasClick(page: Page, at: { x: number; y: number }, phone: boolean) {
+async function canvasClick(page: Page, at: { x: number; y: number }, phone: boolean, shift = false) {
   const canvas = page.getByTestId("browser-canvas")
   const box = (await canvas.boundingBox())!
   const logical = await canvas.evaluate((element) => Number(element.style.aspectRatio.split("/")[0]))
   const position = { x: (at.x * box.width) / logical, y: (at.y * box.width) / logical }
   if (phone) await canvas.tap({ position })
-  else await canvas.click({ position })
+  else await canvas.click({ position, modifiers: shift ? ["Shift"] : [] })
 }
 
 async function fixture() {
@@ -52,7 +53,13 @@ test("browser grabs an element into the composer and shows the page console", as
   const app = await fixture()
   const prompts: { prompt: { type: string; text?: string; resource?: { uri: string; text?: string } }[] }[] = []
   const errors: string[] = []
+  const grabbed: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
+  page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
+    if (typeof payload !== "string" || !payload.startsWith('{"type":"grab"')) return
+    const message = JSON.parse(payload)
+    grabbed.push(message.payload?.selector ?? `error: ${message.error}`)
+  }))
   page.on("console", (message) => { if (message.type() === "error" && /Content Security Policy|violates.*directive/i.test(message.text())) errors.push(message.text()) })
   page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
     if (typeof payload !== "string" || !payload.includes("session/prompt")) return
@@ -81,9 +88,37 @@ test("browser grabs an element into the composer and shows the page console", as
     await expect(page.getByRole("tab", { name: /Grab fixture/, selected: true })).toBeVisible()
 
     await page.getByRole("tab", { name: "DOM (experimental)", exact: true }).click()
-    await expect(grab).toBeDisabled()
-    await expect(grab).toHaveAccessibleDescription(GRAB_IN_DOM)
-    await page.getByRole("button", { name: "Use screencast", exact: true }).click()
+    const copy = page.frameLocator('iframe[title="DOM browser page"]')
+    await expect(copy.locator("#save")).toBeVisible()
+    await grab.click()
+    await expect(grab).toHaveAttribute("aria-pressed", "true")
+    if (!phone) {
+      await copy.locator("#save").hover()
+      await expect(page.getByTestId("browser-dom-highlight")).toContainText("button#save.save")
+      await shot(page, `${info.project.name}-w8a-dom-grabbing`)
+      await copy.locator("#log").click({ modifiers: ["Shift"] })
+      await expect.poll(() => grabbed).toEqual(["#log"])
+      await expect(grab).toHaveAttribute("aria-pressed", "true")
+    }
+    if (phone) await copy.locator("#save").tap()
+    else await copy.locator("#save").click()
+    await expect.poll(() => grabbed.at(-1)).toBe("#save")
+    await expect(grab).toHaveAttribute("aria-pressed", "false")
+    await expect(page.getByTestId("browser-dom-highlight")).toHaveCount(0)
+    if (!phone) {
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+      await copy.locator("#save").evaluate((element) => getSelection()!.selectAllChildren(element))
+      await copy.locator("#save").click({ button: "right" })
+      await page.getByRole("menuitem", { name: "Add selection to chat" }).click()
+      await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Added Selection: Save changes" })).toBeVisible()
+      await copy.locator("#save").click({ button: "right" })
+      await expect(page.getByRole("menuitem", { name: "Copy link address" })).toHaveCount(0)
+      await page.getByRole("menuitem", { name: "Copy text" }).click()
+      await expect(page.locator("[data-sonner-toast]").filter({ hasText: COPIED_TEXT })).toBeVisible()
+      expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("Save changes")
+    }
+    const domGrabs = grabbed.length
+    await page.getByRole("tab", { name: "Screencast", exact: true }).click()
     await expect(page.getByRole("tab", { name: "Screencast", exact: true })).toHaveAttribute("aria-selected", "true")
     await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-frame", /\d+/)
 
@@ -115,8 +150,14 @@ test("browser grabs an element into the composer and shows the page console", as
     await grab.click()
     await expect(page.getByRole("status").filter({ hasText: "add it to the composer" })).toBeVisible()
     await shot(page, `${info.project.name}-w8a-grabbing`)
+    if (!phone) {
+      await canvasClick(page, LOG_BUTTON, phone, true)
+      await expect.poll(() => grabbed.slice(domGrabs)).toEqual(["#log"])
+      await expect(grab).toHaveAttribute("aria-pressed", "true")
+    }
     await canvasClick(page, SAVE_BUTTON, phone)
-    const added = page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to the composer/ })
+    await expect.poll(() => grabbed.at(-1)).toBe("#save")
+    const added = page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to the composer/ }).last()
     await expect(added).toBeVisible()
     await expect(grab).toHaveAttribute("aria-pressed", "false")
     await page.emulateMedia({ colorScheme: "dark" })
@@ -125,17 +166,19 @@ test("browser grabs an element into the composer and shows the page console", as
     await added.getByRole("button", { name: "Open chat" }).click()
 
     const chips = page.getByTestId("context-chip")
-    await expect(chips).toHaveCount(2)
-    await expect(chips.filter({ hasText: /save/ })).toContainText(app.url)
+    await expect(chips.filter({ hasText: "Console error" })).toHaveCount(1)
+    await expect(chips.filter({ hasText: "Selection:" })).toHaveCount(phone ? 0 : 1)
+    await expect(chips.filter({ hasText: /#log/ }).first()).toHaveCount(phone ? 0 : 1)
+    await expect(chips.filter({ hasText: /save/ }).first()).toContainText(app.url)
     await shot(page, `${info.project.name}-w8a-chips`)
     await input.fill(CITE_FOLLOWUP)
     await input.press("Enter")
     await expect(page.getByText(CITE_FOLLOWUP_REPLY, { exact: true })).toBeVisible()
     const resources = prompts.find((entry) => entry.prompt.some((block) => block.text === CITE_FOLLOWUP))!.prompt.flatMap((block) => block.resource ? [block.resource] : [])
-    const element = resources.find((resource) => resource.text?.startsWith("Element picked"))!
-    expect(element.uri).toBe(app.url)
-    const selector = element.text!.match(/^Selector: (.+)$/m)![1]
-    expect(selector).toContain("save")
+    const elements = resources.filter((resource) => resource.text?.startsWith("Element picked"))
+    expect(elements.map((element) => element.uri)).toEqual(elements.map(() => app.url))
+    const selector = elements.map((element) => element.text!.match(/^Selector: (.+)$/m)![1]).find((picked) => picked.includes("save"))!
+    expect(resources.some((resource) => resource.text?.startsWith(SELECTED))).toBe(!phone)
     const sentSelector = JSON.stringify(selector).slice(1, -1)
     await expect
       .poll(async () =>

@@ -21,6 +21,13 @@ const TOUCH_EVENTS = {
   touchcancel: "touchCancel"
 } as const
 type Cursor = Extract<ServerMessage, { type: "agentCursor" }>
+/** Grab mode as a view sees it: `pick` reports a pick as it starts, and whether the user holds
+ * Shift to keep picking. */
+export type GrabControl = {
+  on: boolean
+  pick: (keep: boolean) => void
+  cancel: () => void
+}
 export type BrowserViewProps = {
   subscribe: (listener: (frame: Frame) => void) => () => void
   send: (message: ClientMessage) => void
@@ -28,7 +35,9 @@ export type BrowserViewProps = {
   enabled: boolean
   cursor: Cursor | null
   selection: string
-  grabbing?: boolean
+  grab?: GrabControl
+  /** Adds text from the page to the composer, null without a session. */
+  quote?: ((text: string) => void) | null
 }
 
 export default function Screencast({
@@ -38,8 +47,9 @@ export default function Screencast({
   enabled,
   cursor,
   selection,
-  grabbing = false
+  grab
 }: BrowserViewProps) {
+  const grabbing = grab?.on ?? false
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const keyboard = useRef<HTMLTextAreaElement>(null)
@@ -222,6 +232,7 @@ export default function Screencast({
   ) => {
     if (event.pointerType === "touch" || !enabled) return
     if (kind === "mousePressed") {
+      if (grabbing) grab?.pick(event.shiftKey)
       event.preventDefault()
       keyboard.current?.focus({ preventScroll: true })
       event.currentTarget.setPointerCapture(event.pointerId)

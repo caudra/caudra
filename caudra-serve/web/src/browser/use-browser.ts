@@ -17,6 +17,7 @@ import { browserFor, holdDiscovery } from "./discovery"
 import type { DomMessage } from "./dom-messages"
 import { installing, ownership, startable } from "./model"
 import type { BrowserStatus, ClientMessage, ServerMessage, Tab, ViewerKind } from "./schema"
+import type { GrabControl } from "./screencast"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
 const STATUS_INTERVAL_MS = 1500
@@ -59,6 +60,7 @@ export function useBrowserPage(
   const domListener = useRef<((message: DomMessage) => void) | null>(null)
   const waitingForNewTab = useRef<Set<string> | null>(null)
   const askedForPage = useRef(false)
+  const keepGrabbing = useRef(false)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
   const current = tabs.find((tab) => tab.id === page) ?? null
@@ -189,7 +191,11 @@ export function useBrowserPage(
             dispatchConsole({ type: "add", tab: message.tab, entry: message.entry })
             break
           case "grab":
-            setGrabbing(false)
+            if (kind === "screencast") {
+              if (keepGrabbing.current) socket.send({ type: "grab", on: true })
+              else setGrabbing(false)
+              keepGrabbing.current = false
+            }
             grabbed(message.payload, message.error)
             break
           case "selection":
@@ -237,13 +243,19 @@ export function useBrowserPage(
     setCursor(null)
     setSelection("")
     setGrabbing(false)
+    keepGrabbing.current = false
   }, [page, connection, rawSend, send, visible])
-  const agentOwned = current?.owner === "agent"
+  const screencastGrabbing = grabbing && kind === "screencast" && current?.owner === "agent"
   useEffect(() => {
-    if (!agentOwned || !grabbing) return
+    if (!screencastGrabbing) return
     rawSend({ type: "grab", on: false })
     setGrabbing(false)
-  }, [agentOwned, grabbing, rawSend])
+  }, [screencastGrabbing, rawSend])
+  const grab = (on: boolean) => {
+    keepGrabbing.current = false
+    setGrabbing(on)
+    if (kind === "screencast") send({ type: "grab", on })
+  }
 
   return {
     client,
@@ -259,11 +271,17 @@ export function useBrowserPage(
     cursor,
     picker,
     selection,
-    grabbing,
-    grab: (on: boolean) => {
-      setGrabbing(on)
-      send({ type: "grab", on })
-    },
+    grab: {
+      on: grabbing,
+      /** Chromium leaves inspect mode after each pick, so the screencast turns it on again once
+       * the pick is read. The DOM view keeps its own grab mode. */
+      pick: (keep: boolean) => {
+        if (kind === "screencast") keepGrabbing.current = keep
+        else if (!keep) setGrabbing(false)
+      },
+      cancel: () => grab(false)
+    } satisfies GrabControl,
+    setGrab: grab,
     consoleLines: current ? (consoleState.tabs[current.id] ?? []) : [],
     clearConsole: () => {
       if (current) dispatchConsole({ type: "clear", tab: current.id })
