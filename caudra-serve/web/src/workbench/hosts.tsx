@@ -2,6 +2,7 @@ import { useEffect, useMemo } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { isWorktreeTab, worktreeKey, type WorktreeRef } from "@/center/model"
+import { usePageVisible } from "@/hooks/use-page-visible"
 import type { Worktree } from "@/projects/api"
 import { useApp } from "@/store"
 import { publishWorkbench, retractWorkbench } from "./editors"
@@ -9,30 +10,42 @@ import { dirty } from "./model"
 import { useWorkbench } from "./use-workbench"
 import { findWorktree, keyOf, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
 
-/** Keeps the files of every worktree a tab shows open and watched, and of
- * the session's own worktree once `withCurrent`, for the tabs and panels
- * that show them. */
-export default function WorkbenchHosts({ withCurrent }: { withCurrent: boolean }) {
+/** Where the page shows worktree files: the Files or Changes panel, for the
+ * session's own worktree, and the center tabs. */
+export type WorkbenchSurfaces = { panel: boolean; center: boolean }
+
+type HostProps = { hostKey: string; surfaces: WorkbenchSurfaces; current: boolean }
+
+/** Keeps the files of every worktree a tab shows open, and of the session's
+ * own worktree once `withCurrent`, for the tabs and panels that show them.
+ * Each is watched only while the page shows it. */
+export default function WorkbenchHosts({ withCurrent, surfaces }: { withCurrent: boolean; surfaces: WorkbenchSurfaces }) {
   const current = useWorktree()
   const tabs = useApp(state => state.center.tabs)
+  const currentKey = withCurrent && current ? keyOf(current) : null
   const refs = useMemo(() => {
     const needed = new Map<string, WorktreeRef>()
-    if (withCurrent && current) needed.set(keyOf(current), worktreeRefOf(current))
+    if (currentKey && current) needed.set(currentKey, worktreeRefOf(current))
     for (const tab of Object.values(tabs)) if (isWorktreeTab(tab)) needed.set(worktreeKey(tab), tab)
     return [...needed]
-  }, [withCurrent, current, tabs])
-  return refs.map(([key, ref]) => <WorkbenchHost key={key} hostKey={key} worktreeRef={ref} />)
+  }, [currentKey, current, tabs])
+  return refs.map(([key, ref]) => <WorkbenchHost key={key} hostKey={key} worktreeRef={ref} surfaces={surfaces} current={key === currentKey} />)
 }
 
-function WorkbenchHost({ hostKey, worktreeRef }: { hostKey: string; worktreeRef: WorktreeRef }) {
+function WorkbenchHost({ worktreeRef, ...props }: HostProps & { worktreeRef: WorktreeRef }) {
   const worktree = useApp(state => findWorktree(state, worktreeRef))
-  return worktree && <ListedHost hostKey={hostKey} worktree={worktree} />
+  return worktree && <ListedHost {...props} worktree={worktree} />
 }
 
-function ListedHost({ hostKey, worktree }: { hostKey: string; worktree: Worktree }) {
+function ListedHost({ hostKey, surfaces, current, worktree }: HostProps & { worktree: Worktree }) {
   const online = useApp(state => state.connection === "online")
+  const tabShown = useApp(state => surfaces.center && Object.values(state.center.groups).some(group => {
+    const tab = state.center.tabs[group.active]
+    return tab !== undefined && isWorktreeTab(tab) && worktreeKey(tab) === hostKey
+  }))
+  const visible = usePageVisible()
   const client = useWorkbenchClient(worktree.id, worktree.node, worktree.instance)
-  const workbench = useWorkbench(hostKey, client, online)
+  const workbench = useWorkbench(hostKey, client, online && visible && ((current && surfaces.panel) || tabShown))
   const paths = useApp(useShallow(state => Object.values(state.center.tabs).flatMap(tab => tab.kind === "file" && worktreeKey(tab) === hostKey ? [tab.path] : [])))
   const reconcile = useApp(state => state.reconcileCenterTabs)
   useEffect(() => {

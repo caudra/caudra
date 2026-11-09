@@ -23,20 +23,20 @@ export function Changes({ hosted: { worktree, workbench, client } }: { hosted: H
   const [action, setAction] = useState<ActionDialog | null>(null)
   const status = workbench.status
   const choose = (path: string, target: DiffTarget, pin = false) => openInTab.diff(worktreeRefOf(worktree), path, target, { pin })
-  const run = async (task: () => Promise<void>) => {
+  const run = async (task: () => Promise<void>, changed?: ReadonlySet<string>) => {
     if (lock.current) return
     lock.current = true
     setBusy(true)
     setOutput(null)
     try { await task() } catch (error) { setOutput({ failed: true, text: errorMessage(error) }) }
-    finally { await workbench.refresh(); setBusy(false); lock.current = false }
+    finally { await workbench.settle(changed); setBusy(false); lock.current = false }
   }
   const mutate = async (operation: "stage" | "unstage" | "discard", paths: string[]) => {
     for (let offset = 0; offset < paths.length; offset += MAX_PATHS) await client[operation](paths.slice(offset, offset + MAX_PATHS))
   }
   const discard = (paths: string[]) => setAction({
     title: "Discard changes from disk?", description: `Discard changes to ${paths.length === 1 ? paths[0] : `${paths.length} files`}. Tracked files return to their staged contents. Untracked files are deleted. This cannot be undone.`, action: "Discard", destructive: true,
-    run: async () => { await run(async () => { await mutate("discard", paths); for (const path of paths) await workbench.read(path) }) },
+    run: async () => { await run(() => mutate("discard", paths), new Set(paths)) },
   })
   const command = (operation: "commit" | "push" | "pull") => run(async () => {
     const result = operation === "commit" ? await client.commit(message) : await client[operation]()

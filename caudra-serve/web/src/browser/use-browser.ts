@@ -7,6 +7,7 @@ import {
   useRef,
   useState
 } from "react"
+import { usePageVisible } from "@/hooks/use-page-visible"
 import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
 import { errorMessage } from "@/workbench/model"
@@ -45,7 +46,7 @@ export function useBrowserPage(
   onCreated: (page: string) => void
 ) {
   const client = useMemo(() => browserFor(project, node), [project, node])
-  const [visible, setVisible] = useState(!document.hidden)
+  const visible = usePageVisible()
   const [status, setStatus] = useState<BrowserStatus | null>(null)
   const [connection, setConnection] = useState<ConnectionState>("connecting")
   const preferredKind = useApp((state) => state.browserView)
@@ -121,11 +122,6 @@ export function useBrowserPage(
     }
   }, [])
 
-  useEffect(() => {
-    const change = () => setVisible(!document.hidden)
-    document.addEventListener("visibilitychange", change)
-    return () => document.removeEventListener("visibilitychange", change)
-  }, [])
   useEffect(() => {
     if (!visible) return
     let disposed = false

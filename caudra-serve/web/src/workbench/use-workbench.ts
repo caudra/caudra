@@ -11,8 +11,16 @@ const WATCH_COALESCE = 100
 const MAX_COMPRESSED_DEPTH = 32
 const DRAFT_BACKUP_DELAY = 300
 
+/** What the watch last told: the paths that changed, whether the
+ * repository's own state moved, and whether anything may have changed. */
+export type Batch = { sequence: number; paths: ReadonlySet<string>; git: boolean; all: boolean }
+
+const FIRST_BATCH: Batch = { sequence: 0, paths: new Set(), git: true, all: true }
+
 /** The tree, status and open files of the worktree `key` names, with drafts
- * kept in this tab's session storage under that key. */
+ * kept in this tab's session storage under that key. While `active`, a watch
+ * keeps them current: it pushes the git status and says which paths changed,
+ * and only those are read again. */
 export function useWorkbench(key: string, client: ReturnType<typeof workbenchClient>, active: boolean) {
   const [children, setChildren] = useState<Record<string, Tree>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
@@ -22,7 +30,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   const [backupFailed, setBackupFailed] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [watch, setWatch] = useState("Connecting to file watcher…")
-  const [revision, setRevision] = useState(0)
+  const [batch, setBatch] = useState(FIRST_BATCH)
   const docs = useRef(documents)
   const tree = useRef(children)
   const generation = useRef(0)
@@ -81,7 +89,6 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
       const result = await client.write(path, contents, hash, includeIgnored)
       update(path, current => savedDocument(current, contents, result.hash))
       void read(path)
-      setRevision(value => value + 1)
     } catch (error) {
       update(path, current => saveFailure(current, error))
     }
@@ -118,12 +125,21 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     const request = ++listing.current
     const parents = changed ? new Set([...changed].map(path => path.slice(0, Math.max(0, path.lastIndexOf("/"))))) : null
     const directories = [...new Set(["", ...Object.keys(tree.current)])].filter(path => !parents || parents.has(path) || changed?.has(path))
-    setError(null)
+    if (request === listing.current) setError(null)
+    await Promise.all(directories.map(path => loadChildren(path)))
+  }, [loadChildren])
+
+  /** Catches up after this page changed the `changed` paths, or anything when
+   * unset. The watch reports the change itself, so this reads the tree, the
+   * status and the open files again only while it is down. */
+  const settle = useCallback(async (changed?: ReadonlySet<string>) => {
+    if (ready.current) return
     await Promise.all([
-      client.status().then(status => { if (request === listing.current) setStatus(status) }).catch(error => { if (request === listing.current) setError(errorMessage(error)) }),
-      ...directories.map(path => loadChildren(path)),
+      refresh(changed),
+      client.status().then(setStatus, (error: unknown) => setError(errorMessage(error))),
+      ...Object.keys(docs.current).filter(path => !changed || changed.has(path)).map(path => read(path)),
     ])
-  }, [client, loadChildren])
+  }, [client, read, refresh])
 
   useEffect(() => {
     generation.current++
@@ -143,8 +159,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     let sequence: number | undefined
     const paths = new Set<string>()
     let all = false
+    let git = false
     const sync = (event?: Extract<WorkbenchEvent, { type: "changes" }>) => {
-      all ||= !event || event.resync || event.structural || (sequence !== undefined && event.sequence !== sequence + 1)
+      all ||= !event || event.resync || (sequence !== undefined && event.sequence !== sequence + 1)
+      git ||= !event || event.git
       if (event) {
         sequence = event.sequence
         for (const path of event.paths) paths.add(path)
@@ -152,11 +170,13 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
       if (coalesce) return
       coalesce = setTimeout(() => {
         coalesce = undefined
-        void refresh(all ? undefined : paths)
-        for (const path of Object.keys(docs.current)) if (all || paths.has(path)) void read(path)
+        const changed = new Set(paths)
+        if (all || changed.size > 0) void refresh(all ? undefined : changed)
+        for (const path of Object.keys(docs.current)) if (all || changed.has(path)) void read(path)
+        setBatch(previous => ({ sequence: previous.sequence + 1, paths: changed, git, all }))
         all = false
+        git = false
         paths.clear()
-        setRevision(value => value + 1)
       }, WATCH_COALESCE)
     }
     const reconnect = () => {
@@ -172,6 +192,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
           if (disposed) return
           if (event.type === "ready") { ready.current = true; delay = RECONNECT_DELAY; sequence = undefined; setWatch(""); sync() }
           if (event.type === "changes") sync(event)
+          if (event.type === "git") setStatus(event.status)
           if (event.type === "error") setWatch(event.error)
         }, includeIgnored)
         if (disposed) { next.close(); return }
@@ -199,7 +220,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     return () => { window.removeEventListener("beforeunload", prevent); writeDrafts(key, docs.current, sessionStorage) }
   }, [key])
 
-  return { children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, watch, revision, backupFailed, open, close, read, save, update, loadChildren, refresh }
+  return { children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }
 }
 
 export type Workbench = ReturnType<typeof useWorkbench>

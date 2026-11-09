@@ -56,7 +56,7 @@ function onlineStore(): AppStore {
 function host(draft: string) {
   const document: Document = { path: PATH, snapshot: { kind: "text", contents: "# Saved", hash: "h1" }, draft, saving: false, issue: null, error: null }
   const close = mock((_path: string) => undefined)
-  const workbench = { documents: { [PATH]: document }, status: STATUS, revision: 0, includeIgnored: false, close, save: async () => undefined, update: () => undefined, read: async () => undefined }
+  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, close, save: async () => undefined, update: () => undefined, read: async () => undefined }
   const client = { worktreeId: WORKTREE.worktree, diff: () => new Promise(() => undefined) }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
   return close

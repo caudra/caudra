@@ -49,7 +49,7 @@ export function Replacements({ hostKey, client, request, busy, setBusy, close }:
       const paths = new Set(result.files.filter(file => file.status === "replaced").map(file => file.path))
       if (paths.size > 0) {
         toast("Replacements saved. Review the changes in Changes.", { action: { label: "Open Changes", onClick: changes } })
-        await Promise.all([editors?.refresh(paths), ...[...paths].map(path => editors?.read(path))])
+        await editors?.settle(paths)
       }
     } catch (error) {
       setState({ phase: "failed", error: `${errorMessage(error)} Some files may have changed. Review Changes and preview again before retrying.` })

@@ -30,16 +30,19 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const [diff, setDiff] = useState<DiffState>({ kind: "loading" })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const status = workbench.status
+  const { status, batch } = workbench
   const files = changedFiles(status)
   const index = files.findIndex(file => file.path === path && file.target === target)
+  const entry = (staged ? status?.staged : [...status?.unstaged ?? [], ...status?.untracked ?? []])?.find(file => file.path === path)?.status
+  const [moved, setMoved] = useState(batch.sequence)
+  if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path))) setMoved(batch.sequence)
   const show = (file: { path: string; target: typeof target }) => replace(id, { ...tab, ...file })
   useEffect(() => {
     let disposed = false
     setDiff({ kind: "loading" })
     void client.diff({ path, target }).then(value => { if (!disposed) setDiff({ kind: "ready", value }) }).catch(error => { if (!disposed) setDiff({ kind: "error", error: errorMessage(error) }) })
     return () => { disposed = true }
-  }, [client, path, target, workbench.revision, status])
+  }, [client, path, target, moved, entry])
   const stage = async () => {
     setBusy(true)
     setError(null)
@@ -47,7 +50,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
       await (staged ? client.unstage([path]) : client.stage([path]))
       show({ path, target: staged ? "working" : "staged" })
     } catch (error) { setError(errorMessage(error)) }
-    finally { await workbench.refresh(); setBusy(false) }
+    finally { await workbench.settle(); setBusy(false) }
   }
   return <>
     <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">

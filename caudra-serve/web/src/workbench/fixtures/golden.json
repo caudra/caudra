@@ -93,6 +93,21 @@
       "resync": false
     },
     {
+      "type": "git",
+      "status": {
+        "branch": "main",
+        "staged": [],
+        "unstaged": [
+          {
+            "path": "hello.txt",
+            "status": "M"
+          }
+        ],
+        "untracked": [],
+        "truncated": false
+      }
+    },
+    {
       "type": "error",
       "error": "hook rejected this commit"
     }

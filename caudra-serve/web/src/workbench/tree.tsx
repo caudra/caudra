@@ -72,7 +72,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
   const create = (directory: boolean) => {
     setAction({ title: directory ? "New folder" : "New file", description: "Enter a path relative to this worktree.", initial: parent, action: "Create", run: async path => {
       await client.create(path, directory)
-      await workbench.refresh()
+      await workbench.settle(new Set([path]))
       if (!directory) open(path, true)
     } })
     setMenu(null)
@@ -128,14 +128,15 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
             setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: from, action: "Rename", run: async to => {
               await client.rename(from, to)
               closeTabs(from)
-              await workbench.refresh()
-              undoToast("Renamed", () => { void client.rename(to, from).then(() => workbench.refresh()).catch(error => toast.error(error.message)) })
+              const moved = new Set([from, to])
+              await workbench.settle(moved)
+              undoToast("Renamed", () => { void client.rename(to, from).then(() => workbench.settle(moved)).catch(error => toast.error(error.message)) })
             } })
             setMenu(null)
           }}>Rename</button>
           <button className="wb-action text-destructive" disabled={hasDrafts(menu.path)} onClick={() => {
             const path = menu.path
-            setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => { await client.delete(path, includeIgnored); closeTabs(path); await workbench.refresh() } })
+            setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => { await client.delete(path, includeIgnored); closeTabs(path); await workbench.settle(new Set([path])) } })
             setMenu(null)
           }}>Delete</button>
           {mention === null && <p className="px-2 text-xs text-muted-foreground">Add to chat works only for files in the session's directory.</p>}

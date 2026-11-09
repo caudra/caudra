@@ -191,6 +191,8 @@ export function Workspace() {
       <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone workbenchLoaded={workbenchVisited} /></div>
       <PanelNavigation phone />
     </> : <div className="min-h-0 flex-1"><DesktopWorkspace workbenchLoaded={workbenchVisited} /></div>}
-    {(workbenchVisited || tabbed) && <Suspense fallback={null}><WorkbenchHosts withCurrent={workbenchVisited} /></Suspense>}
+    {(workbenchVisited || tabbed) && <Suspense fallback={null}>
+      <WorkbenchHosts withCurrent={workbenchVisited} surfaces={{ panel: isWorkbenchPanel(panel), center: !isMobile || panel === "chat" }} />
+    </Suspense>}
   </DocsLinks.Provider>
 }

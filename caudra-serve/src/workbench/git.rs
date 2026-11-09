@@ -32,13 +32,13 @@ const PATHS_REQUIRED: &str = "Provide between 1 and 1000 file paths";
 const MESSAGE_REQUIRED: &str = "Provide a nonempty commit message of at most 64 KiB";
 const NOT_ROOT: &str = "The repository must be rooted at this worktree";
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub(super) struct StatusEntry {
     pub path: String,
     pub status: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub(super) struct StatusReply {
     pub branch: Option<String>,
     pub staged: Vec<StatusEntry>,
@@ -130,35 +130,37 @@ pub(super) async fn status(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<StatusReply>, ApiError> {
-    run(state, id, Access::Read, |root, _| {
-        let repo = repository(root)?;
-        let changes = repo.status()?;
-        let mut reply = StatusReply {
-            branch: repo.head_label(),
-            staged: Vec::new(),
-            unstaged: Vec::new(),
-            untracked: Vec::new(),
-            truncated: changes.len() > MAX_STATUS,
-        };
-        for change in changes.into_iter().take(MAX_STATUS) {
-            if confined::validate(&change.relative).is_err() {
-                continue;
-            }
-            let entry = StatusEntry {
-                path: change.relative,
-                status: change.mark.letter().to_owned(),
-            };
-            if change.staged {
-                reply.staged.push(entry);
-            } else if change.mark == GitMark::Untracked {
-                reply.untracked.push(entry);
-            } else {
-                reply.unstaged.push(entry);
-            }
+    run(state, id, Access::Read, |root, _| status_of(root).map(Json)).await
+}
+
+/// What `git status` says of the worktree at `root`, as the workbench lists it.
+pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
+    let repo = repository(root)?;
+    let changes = repo.status()?;
+    let mut reply = StatusReply {
+        branch: repo.head_label(),
+        staged: Vec::new(),
+        unstaged: Vec::new(),
+        untracked: Vec::new(),
+        truncated: changes.len() > MAX_STATUS,
+    };
+    for change in changes.into_iter().take(MAX_STATUS) {
+        if confined::validate(&change.relative).is_err() {
+            continue;
         }
-        Ok(Json(reply))
-    })
-    .await
+        let entry = StatusEntry {
+            path: change.relative,
+            status: change.mark.letter().to_owned(),
+        };
+        if change.staged {
+            reply.staged.push(entry);
+        } else if change.mark == GitMark::Untracked {
+            reply.untracked.push(entry);
+        } else {
+            reply.unstaged.push(entry);
+        }
+    }
+    Ok(reply)
 }
 
 pub(super) async fn log(

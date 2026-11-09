@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::{
     protocol::{Role, WebSocketConfig},
 };
 
+use super::git::{self, StatusReply};
 use super::{Access, ApiError, run};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, TicketReply, accept, send};
 use crate::auth::Principal;
@@ -119,6 +120,11 @@ pub(super) enum Output {
         git: bool,
         resync: bool,
     },
+    /// What `git status` says now, sent once the watch is ready and again
+    /// whenever it changes.
+    Git {
+        status: StatusReply,
+    },
 }
 
 struct Search {
@@ -207,7 +213,7 @@ async fn serve(
 ) {
     match kind {
         StreamKind::Search => search(socket, state, id).await,
-        StreamKind::Watch => watch(socket, state, root, query.include_ignored).await,
+        StreamKind::Watch => watch(socket, state, id, root, query.include_ignored).await,
     }
 }
 
@@ -329,7 +335,60 @@ async fn start(state: Arc<NodeState>, id: String, input: Input) -> Result<Search
     .await
 }
 
-async fn watch(socket: &mut Socket, state: &Arc<NodeState>, root: PathBuf, include_ignored: bool) {
+/// The status as one frame, its lists cut short when the whole would not fit.
+fn status_frame(mut status: StatusReply) -> Option<String> {
+    loop {
+        let output = Output::Git { status };
+        let text = serde_json::to_string(&output).ok()?;
+        if text.len() <= MAX_FRAME {
+            return Some(text);
+        }
+        let Output::Git { status: mut cut } = output else {
+            return None;
+        };
+        if cut.staged.is_empty() && cut.unstaged.is_empty() && cut.untracked.is_empty() {
+            return None;
+        }
+        for list in [&mut cut.staged, &mut cut.unstaged, &mut cut.untracked] {
+            list.truncate(list.len() / 2);
+        }
+        cut.truncated = true;
+        status = cut;
+    }
+}
+
+/// Tells the worktree's `git status` unless it is what was `told` last. A
+/// worktree outside a repository has none to tell.
+async fn tell_status(
+    socket: &mut Socket,
+    state: &Arc<NodeState>,
+    id: &str,
+    told: &mut Option<StatusReply>,
+) -> bool {
+    let Ok(status) = run(Arc::clone(state), id.to_owned(), Access::Read, |root, _| {
+        git::status_of(root)
+    })
+    .await
+    else {
+        return true;
+    };
+    if told.as_ref() == Some(&status) {
+        return true;
+    }
+    let Some(text) = status_frame(status.clone()) else {
+        return true;
+    };
+    *told = Some(status);
+    send(socket, Message::Text(text.into()), SEND_TIMEOUT).await
+}
+
+async fn watch(
+    socket: &mut Socket,
+    state: &Arc<NodeState>,
+    id: &str,
+    root: PathBuf,
+    include_ignored: bool,
+) {
     let Some(mut watcher) = Watch::start_with_ignored(&root, include_ignored) else {
         emit(
             socket,
@@ -347,6 +406,7 @@ async fn watch(socket: &mut Socket, state: &Arc<NodeState>, root: PathBuf, inclu
     let mut ready = false;
     let mut rebuilt = false;
     let mut sequence = 0;
+    let mut told = None;
     loop {
         tokio::select! {
             _ = ticks.tick() => {
@@ -361,11 +421,11 @@ async fn watch(socket: &mut Socket, state: &Arc<NodeState>, root: PathBuf, inclu
                 }
                 if !ready {
                     ready = true;
-                    if !emit(socket, &Output::Ready).await { return; }
+                    if !emit(socket, &Output::Ready).await || !tell_status(socket, state, id, &mut told).await { return; }
                 } else if mem::take(&mut rebuilt) {
                     sequence += 1;
                     let frame = Output::Changes { sequence, paths: Vec::new(), structural: true, git: true, resync: true };
-                    if !emit(socket, &frame).await { return; }
+                    if !emit(socket, &frame).await || !tell_status(socket, state, id, &mut told).await { return; }
                 }
                 let changes = watcher.drain();
                 if changes.overflow {
@@ -394,7 +454,7 @@ async fn watch(socket: &mut Socket, state: &Arc<NodeState>, root: PathBuf, inclu
                 sequence += 1;
                 let structural = structural && !paths.is_empty();
                 let frame = Output::Changes { sequence, paths, structural, git, resync };
-                if !emit(socket, &frame).await { return; }
+                if !emit(socket, &frame).await || !tell_status(socket, state, id, &mut told).await { return; }
             }
             message = socket.next() => {
                 heard = Instant::now();

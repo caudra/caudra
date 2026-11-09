@@ -1129,15 +1129,16 @@ fn watch_delivers_a_file_write_after_ready(_: ()) {
     runtime.block_on(async {
         let mut socket = socket(&fixture, "watch", &ticket).await;
         assert_eq!(frame(&mut socket).await["type"], "ready");
+        let clean = frame(&mut socket).await;
+        assert_eq!(clean["type"], "git", "{clean}");
+        assert_eq!(clean["status"]["unstaged"], json!([]), "{clean}");
         let saved = thread::scope(|scope| scope.spawn(|| fixture.post("write", json!({"path": FILE, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())}))).join().unwrap());
         assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        changes_until(&mut socket, FILE).await;
+        let modified = json!([{"path": FILE, "status": "M"}]);
         loop {
             let event = frame(&mut socket).await;
-            if event["paths"]
-                .as_array()
-                .is_some_and(|paths| paths.contains(&json!(FILE)))
-            {
-                assert_eq!(event["type"], "changes");
+            if event["type"] == "git" && event["status"]["unstaged"] == modified {
                 break;
             }
         }
@@ -1145,12 +1146,16 @@ fn watch_delivers_a_file_write_after_ready(_: ()) {
     });
 }
 
-/// The frames a watch sends until one lists `path`, each a `changes` frame:
-/// a watch never starts over, so it never says `ready` twice.
+/// The `changes` frames a watch sends until one lists `path`. A watch never
+/// starts over, so it never says `ready` twice.
 async fn changes_until(socket: &mut Socket, path: &str) -> Vec<Value> {
     let mut told = Vec::new();
     loop {
         let event = frame(socket).await;
+        assert_ne!(event["type"], "ready", "{event}");
+        if event["type"] == "git" {
+            continue;
+        }
         assert_eq!(event["type"], "changes", "{event}");
         let listed = event["paths"]
             .as_array()
@@ -1373,6 +1378,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
             Output::Hit { id: 1, path: FILE.to_owned(), line: 1, text: ORIGINAL.to_owned(), start: 6, end: 15 },
             Output::Done { id: 1, truncated: false, cancelled: false },
             Output::Changes { sequence: 1, paths: vec![FILE.to_owned()], structural: false, git: true, resync: false },
+            Output::Git { status: StatusReply { branch: Some("main".to_owned()), staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), status: "M".to_owned() }], untracked: vec![], truncated: false } },
             Output::Error { error: HOOK_MESSAGE.to_owned() },
         ]
     });

@@ -51,6 +51,7 @@ export const eventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("done"), id: natural, truncated: z.boolean(), cancelled: z.boolean() }),
   z.strictObject({ type: z.literal("error"), error: z.string() }),
   z.strictObject({ type: z.literal("changes"), sequence: natural, paths: z.array(z.string()), structural: z.boolean(), git: z.boolean(), resync: z.boolean() }),
+  z.strictObject({ type: z.literal("git"), status: statusSchema }),
 ])
 
 export type WorkbenchEvent = z.infer<typeof eventSchema>
