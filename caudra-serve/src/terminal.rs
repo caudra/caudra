@@ -3108,6 +3108,7 @@ mod admission_tests {
 mod tests {
     use std::fs;
     use std::iter;
+    use std::net::SocketAddr;
     #[cfg(target_os = "macos")]
     use std::os::fd::RawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -3131,10 +3132,11 @@ mod tests {
     use caudra_terminal_host::PANE_ENVIRONMENT;
     use portable_pty::ChildKiller;
 
-    use super::screen::{FRAME_PART_TAG, SYNC_TAG};
+    use super::screen::{FRAME_PART_TAG, FRAMES_IN_FLIGHT, SYNC_TAG};
     use super::*;
     use crate::SERVE_LIMITS;
     use crate::acp_socket::{ACP_PROTOCOL, SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
+    use crate::slow_link::{LinkSpec, SlowLink};
     use crate::status::STATUS_PATH;
     use crate::test_server::{
         RAW_MODE, Reply, SYNC_MODE, TestServer, echo, own_acp_path,
@@ -3382,6 +3384,20 @@ mod tests {
     const QUIET: Duration = Duration::from_millis(300);
     #[cfg(target_os = "macos")]
     const DEV_NULL: &str = "/dev/null";
+    /// The slow profile: a 300 ms round trip at 256 kbit/s.
+    const SLOW_RTT: Duration = Duration::from_millis(300);
+    const SLOW_KBPS: u64 = 256;
+    const SLOW_STALL: Duration = Duration::from_secs(2);
+    /// Lines of a flood far longer than the slow link carries while the
+    /// tests run, of at least [`MIN_FLOOD_LINE`] bytes each.
+    const FLOOD_LINES: usize = 200_000;
+    const MIN_FLOOD_LINE: usize = "1\r\n".len();
+    /// Lines the slow link carries in about a second.
+    const CUT_LINES: usize = 6_000;
+    /// A line of the [`CUT_LINES`] flood the link is cut after.
+    const CUT_AFTER: &str = "\r\n500\r\n";
+    /// What the raw page reads of the flood before the test looks at it.
+    const LAGGING_READ: usize = 4 * 1024;
 
     type Client = WebSocketStream<TcpStream>;
 
@@ -3530,6 +3546,17 @@ mod tests {
             id: TerminalId,
             ticket: Option<&str>,
         ) -> Result<Client, Box<SocketError>> {
+            self.handshake_over(id, ticket, self.server.server.url().addr())
+        }
+
+        /// [`Self::handshake`] over a connection to `dialled`, which carries
+        /// it to the server.
+        fn handshake_over(
+            &self,
+            id: TerminalId,
+            ticket: Option<&str>,
+            dialled: SocketAddr,
+        ) -> Result<Client, Box<SocketError>> {
             let addr = self.server.server.url().addr();
             let mut request = format!("ws://{addr}{}", at(TERMINAL_CONNECT_PATH, id))
                 .into_client_request()
@@ -3542,7 +3569,7 @@ mod tests {
             headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
             headers.insert(ORIGIN, format!("{PAGE_SCHEME}{addr}").parse().unwrap());
             self.runtime.block_on(async {
-                let stream = TcpStream::connect(addr).await.unwrap();
+                let stream = TcpStream::connect(dialled).await.unwrap();
                 client_async(request, stream)
                     .await
                     .map(|(client, _)| client)
@@ -3558,13 +3585,26 @@ mod tests {
             cursor: i64,
             ticket: Option<&str>,
         ) -> Result<Client, Box<SocketError>> {
-            let mut client = self.handshake(id, ticket)?;
+            let client = self.handshake(id, ticket)?;
+            Ok(self.new_page(client, cursor, RAW_MODE))
+        }
+
+        /// A socket to terminal `id` over `link`, whose page, new to the
+        /// terminal, asked for `mode` from `cursor`.
+        fn connect_over(&self, link: &SlowLink, id: TerminalId, cursor: i64, mode: &str) -> Client {
+            let client = self
+                .handshake_over(id, Some(&self.ticket(id)), link.addr())
+                .unwrap();
+            self.new_page(client, cursor, mode)
+        }
+
+        fn new_page(&self, mut client: Client, cursor: i64, mode: &str) -> Client {
             let page = format!("page-{}", PAGES.fetch_add(1, Ordering::Relaxed));
             self.send_frame(
                 &mut client,
-                &terminal_hello(&page, FIRST_INPUT, cursor, RAW_MODE),
+                &terminal_hello(&page, FIRST_INPUT, cursor, mode),
             );
-            Ok(client)
+            client
         }
 
         /// A socket to terminal `id` whose page takes frames of its screen.
@@ -4161,6 +4201,90 @@ mod tests {
         assert!(page.shows(LAST_TYPED));
         assert!(page.frames.len() > TYPED_LINES.len());
         assert_eq!(page.close, None);
+    }
+
+    /// After a line of input, prints `lines` numbered lines, then
+    /// [`LAST_WORD`].
+    fn floods(lines: usize) -> String {
+        format!("exec /bin/sh -c 'read x; seq 1 {lines}; printf {LAST_WORD}; read y'")
+    }
+
+    fn slow_link(rig: &Rig) -> SlowLink {
+        SlowLink::start(
+            rig.server.server.url().addr(),
+            LinkSpec::of(SLOW_RTT, SLOW_KBPS),
+        )
+        .unwrap()
+    }
+
+    /// Each page has a link of its own. The sync page acks each frame as it
+    /// gets it, as a page acks once it drew one. A stall holds both links
+    /// while the flood runs, and the sync page's socket rides it out. The
+    /// flood is far more than the raw page's link carries in the time the
+    /// sync page took, so the raw page still shows its start.
+    #[test_case(Duration::ZERO ; "steady")]
+    #[test_case(SLOW_STALL ; "stalled")]
+    fn over_a_slow_link_a_sync_page_shows_the_end_of_a_flood_while_a_raw_page_lags(
+        stall: Duration,
+    ) {
+        let rig = Rig::start();
+        let id = rig.open(Some(&floods(FLOOD_LINES)));
+        let (raw_link, sync_link) = (slow_link(&rig), slow_link(&rig));
+        let mut raw = rig.connect_over(&raw_link, id, 0, RAW_MODE);
+        let mut sync = rig.connect_over(&sync_link, id, END_CURSOR, SYNC_MODE);
+        let mut synced = Page::default();
+        rig.read_until(&mut sync, &mut synced, |page| !page.frames.is_empty());
+
+        let started = Instant::now();
+        rig.type_in(&mut sync, ENTER);
+        raw_link.stall(stall);
+        sync_link.stall(stall);
+        while !synced.shows(LAST_WORD) && synced.close.is_none() {
+            let heard = synced.frames.len();
+            rig.control(&mut sync, json!({ "ack": synced.frames[heard - 1].number }));
+            rig.read_until(&mut sync, &mut synced, |page| page.frames.len() > heard);
+        }
+        let round_trips = (started.elapsed().as_millis() / SLOW_RTT.as_millis()) as usize;
+        let mut lagging = Page::default();
+        rig.read_until(&mut raw, &mut lagging, |page| {
+            page.output.len() >= LAGGING_READ
+        });
+
+        assert_eq!(synced.close, None);
+        assert!(synced.frames.len() <= 1 + FRAMES_IN_FLIGHT * (round_trips + 1));
+        assert!(synced.output.len() < FLOOD_LINES * MIN_FLOOD_LINE / 10);
+        assert!(!lagging.shows(LAST_WORD));
+    }
+
+    /// The cut loses what the link still carried, which the next socket
+    /// replays from the ring.
+    #[test]
+    fn raw_page_whose_link_was_cut_reconnects_where_it_was_and_loses_nothing() {
+        let rig = Rig::start();
+        let id = rig.open(Some(&floods(CUT_LINES)));
+        let link = slow_link(&rig);
+        let mut first = rig.connect_over(&link, id, 0, RAW_MODE);
+        let mut before = Page::default();
+        rig.read_until(&mut first, &mut before, |page| page.resumed.is_some());
+        rig.type_in(&mut first, ENTER);
+        rig.read_until(&mut first, &mut before, |page| page.shows(CUT_AFTER));
+
+        link.cut();
+        rig.read_until(&mut first, &mut before, |_| false);
+        let mut second = rig.connect_over(&link, id, before.output.len() as i64, RAW_MODE);
+        let mut after = Page::default();
+        rig.read_until(&mut second, &mut after, |page| {
+            page.resumed.is_some()
+                && contains(
+                    &[before.output.as_slice(), &page.output].concat(),
+                    LAST_WORD,
+                )
+        });
+
+        let flood: String = (1..=CUT_LINES).map(|line| format!("{line}\r\n")).collect();
+        let heard = [before.output, after.output].concat();
+        assert!(contains(&heard, &format!("{flood}{LAST_WORD}")));
+        assert_eq!(after.resumed.unwrap().0["truncated"], false);
     }
 
     /// A full screen of true colour is far more than the write buffer

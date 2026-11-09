@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { tabId, type CenterTab } from "@/center/model"
 import type { ChatSession } from "@/chat/types"
+import { actionLogEnabled } from "@/lib/action-log"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { isRevoked, linkedMachines, machineReachable, remoteMachines, servesTerminals, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -17,6 +18,7 @@ import {
   type TerminalSocket,
 } from "@/terminal/link"
 import { DEFAULT_MODE, MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
+import { exposeTerminalMetrics, TerminalMetrics } from "@/terminal/metrics"
 import type { Progress } from "@/terminal/osc"
 import { DEFAULT_PREDICT, PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 
@@ -176,9 +178,18 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
   return (set, get) => {
     const api = (node: NodeId) => terminalsApi(deps.fetch, deps.storage, node)
     const openSocket = deps.openTerminalSocket ?? defaultSocket
+    const metrics = actionLogEnabled(deps.storage, import.meta.env?.DEV ?? false) ? new Map<string, TerminalMetrics>() : null
+    if (metrics !== null) exposeTerminalMetrics(globalThis, metrics, () => performance.now())
+    function measured(id: number, node: NodeId): TerminalMetrics | undefined {
+      if (metrics === null) return undefined
+      const measuring = new TerminalMetrics()
+      metrics.set(terminalKey(id, node), measuring)
+      return measuring
+    }
 
     function remove(id: number, node: NodeId) {
       const { [terminalKey(id, node)]: _, ...terminalStatus } = get().terminalStatus
+      metrics?.delete(terminalKey(id, node))
       set({ terminals: get().terminals.filter((terminal) => !isTerminal(terminal, id, node)), terminalStatus })
       get().dropCenterTab(tabId(terminalTab(id, node)))
     }
@@ -264,6 +275,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           now: () => performance.now(),
           ended: (terminal) => ended(terminal, node),
           moded: (terminal, mode) => get().updateTerminalStatus(terminal, node, { sync: mode === SYNC_MODE }),
+          metrics: measured(id, node),
         }, get().terminalMode),
       resizeTerminal: (id, cols, rows, node = SELF_NODE) => {
         api(node).resize(id, cols, rows).catch((error: unknown) => {

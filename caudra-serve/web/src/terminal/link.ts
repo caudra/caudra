@@ -2,6 +2,7 @@ import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import { type Adapt, adapt, type AdaptEvent, DEFAULT_MODE, type ModeSetting, startAdapt } from "@/terminal/adapt"
 import { type Closed, type Flow, type FlowEffect, type FlowEvent, LOW_WATERMARK, type Mode, startFlow, step } from "@/terminal/flow"
 import { InputQueue, type PendingInput } from "@/terminal/inputs"
+import type { TerminalMetrics } from "@/terminal/metrics"
 import { PING_SEEN_MS, PING_UNSEEN_MS, type Rtt, sampled } from "@/terminal/rtt"
 import { LINK_END_TEXT, linkEnd } from "@/lib/link-end"
 import { nodePrefix, type NodeId } from "@/lib/node"
@@ -73,6 +74,9 @@ export interface LinkDeps {
   /** The link asks for `mode` from now on. It also says the mode it starts
    * in. */
   moded: (id: number, mode: Mode) => void
+  /** Where the link records how fast the terminal answers, in builds that
+   * measure it. */
+  metrics?: TerminalMetrics
 }
 
 /** A control frame from the server. */
@@ -217,7 +221,11 @@ export class TerminalLink {
     if (this.open) {
       this.sendInputs(taken)
     }
-    return taken.at(-1)?.seq ?? null
+    const seq = taken.at(-1)?.seq ?? null
+    if (seq !== null) {
+      this.deps.metrics?.typed(seq, this.deps.now())
+    }
+    return seq
   }
 
   /** Whether the person can see the terminal. While they can, the link
@@ -328,6 +336,7 @@ export class TerminalLink {
 
   private frame(frame: Uint8Array) {
     this.heardAt = this.deps.now()
+    this.deps.metrics?.received(frame[0], frame.length, this.heardAt)
     const body = frame.subarray(1)
     if (frame[0] === OUTPUT_TAG) {
       this.dispatch({ kind: "output", body })
@@ -374,7 +383,10 @@ export class TerminalLink {
       case "echoAck": {
         const { seq } = control
         if (this.flow.replay === null && this.flow.held === null) {
-          this.screen.write(NOTHING, () => this.screen.echoed?.(seq))
+          this.screen.write(NOTHING, () => {
+            this.screen.echoed?.(seq)
+            this.deps.metrics?.echoed(seq, this.deps.now())
+          })
         }
         break
       }

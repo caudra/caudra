@@ -24,6 +24,8 @@ mod removals;
 mod roots;
 mod routes;
 mod sessions;
+#[cfg(test)]
+mod slow_link;
 pub mod stamp;
 mod status;
 mod take_over;

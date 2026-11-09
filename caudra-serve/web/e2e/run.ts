@@ -7,6 +7,7 @@ import { preview, type PreviewServer } from "vite"
 import { chromium } from "@playwright/test"
 
 import { scriptedModel } from "./model"
+import { LINK_VARIABLE, parseLink, startSlowLink } from "./slow-link"
 
 const BINARY = process.env.CAUDRA_BIN ?? join(homedir(), "workspace/worktrees/caudra/orca/target/debug/caudra")
 const ROOT = await mkdtemp(join(tmpdir(), "web-e2e-"))
@@ -41,13 +42,31 @@ const model = scriptedModel((entry) => { void appendFile(join(ROOT, "model.jsonl
 const servers: PreviewServer[] = []
 /** An address of this machine other than loopback, where the page is not a secure context. */
 const LAN_ADDRESS = Object.values(networkInterfaces()).flat().find((entry) => entry?.family === "IPv4" && !entry.internal)?.address
+/** The terminal sockets, which Vite matches before the rest of `/api`. */
+const TERMINAL_SOCKETS = "^/api/n/[^/]+/terminals/\\d+/connect$"
+const links: { close: () => Promise<void> }[] = []
 
-async function serveWeb(host: string, server: URL) {
+/** The server's origin for the page's terminal sockets: the server's own, or
+ * a slow link to it when the environment asks for one. */
+async function terminalOrigin(server: URL): Promise<string> {
+  const link = process.env[LINK_VARIABLE]
+  if (link === undefined) return server.origin
+  const started = await startSlowLink(server, parseLink(link))
+  links.push(started)
+  console.log(`Terminal sockets go over a slow link: ${link}`)
+  return started.origin
+}
+
+async function serveWeb(host: string, server: URL, terminals: string) {
   const web = await preview({
     root: WEB,
     preview: {
       host, port: 0,
-      proxy: { "/api": { target: server.origin, ws: true }, "/auth": { target: server.origin } },
+      proxy: {
+        [TERMINAL_SOCKETS]: { target: terminals, ws: true },
+        "/api": { target: server.origin, ws: true },
+        "/auth": { target: server.origin },
+      },
       headers: { "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; style-src 'self' 'nonce-__CAUDRA_STYLE_NONCE__'" },
     },
   })
@@ -88,6 +107,7 @@ async function cleanup() {
     clearTimeout(force)
   }))
   await Promise.all(servers.map((server) => server.close()))
+  await Promise.all(links.map((link) => link.close()))
   model.stop(true)
   await Promise.all([env.HOME!, env.XDG_CONFIG_HOME!, env.XDG_STATE_HOME!, env.XDG_DATA_HOME!, env.XDG_CACHE_HOME!, project]
     .map((path) => rm(path, { recursive: true, force: true })))
@@ -105,8 +125,9 @@ try {
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
   const login = await printedLink(server)
   process.env.CAUDRA_SERVE_URL = login.origin
-  const origin = await serveWeb("127.0.0.1", login)
-  const insecureOrigin = LAN_ADDRESS ? await serveWeb(LAN_ADDRESS, login) : null
+  const terminals = await terminalOrigin(login)
+  const origin = await serveWeb("127.0.0.1", login, terminals)
+  const insecureOrigin = LAN_ADDRESS ? await serveWeb(LAN_ADDRESS, login, terminals) : null
   const runtime = join(ROOT, "runtime.json")
   await writeFile(runtime, JSON.stringify({ binary: BINARY, env, project, origin, insecureOrigin, modelOrigin: `http://127.0.0.1:${model.port}` }), { mode: 0o600 })
   console.log(`Web e2e artifacts: ${ROOT}`)

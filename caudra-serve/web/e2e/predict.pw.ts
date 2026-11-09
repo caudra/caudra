@@ -3,8 +3,11 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-/** Half the round trip the page sees on its terminal sockets. */
-const HALF_RTT_MS = 150
+import { LINK_VARIABLE } from "./slow-link"
+
+/** Half the round trip the page adds to its terminal sockets, unless a slow
+ * link already delays them. */
+const HALF_RTT_MS = process.env[LINK_VARIABLE] === undefined ? 150 : 0
 const PREDICTION = ".terminal-prediction"
 
 interface Wire {
