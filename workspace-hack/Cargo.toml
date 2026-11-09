@@ -225,7 +225,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
@@ -245,7 +245,7 @@ linux-raw-sys = { version = "0.12", default-features = false, features = ["auxve
 miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
@@ -266,7 +266,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
@@ -286,7 +286,7 @@ linux-raw-sys = { version = "0.12", default-features = false, features = ["auxve
 miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
@@ -307,7 +307,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
@@ -327,7 +327,7 @@ linux-raw-sys = { version = "0.12", default-features = false, features = ["auxve
 miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 num-bigint = { version = "0.4" }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }

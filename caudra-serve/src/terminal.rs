@@ -13,6 +13,7 @@ use std::future;
 use std::io::{self, Read, Write};
 #[cfg(all(unix, not(target_os = "macos")))]
 use std::io::{PipeReader, PipeWriter};
+use std::mem;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd};
 #[cfg(target_os = "macos")]
@@ -67,8 +68,12 @@ use crate::removals::{Working, judged};
 use crate::roots::Roots;
 
 mod acks;
+mod screen;
 
-use acks::{Hello, InputSource, InputSources, MAX_CLIENT_ID, PageControl, PageLink, QUEUED_PONGS};
+use acks::{
+    Hello, InputSource, InputSources, MAX_CLIENT_ID, Mode, PageControl, PageLink, QUEUED_PONGS,
+};
+use screen::{Poll, Screen, Syncing};
 
 pub(crate) const TERMINALS_PATH: &str = "/terminals";
 pub(crate) const TERMINAL_PATH: &str = "/terminals/{id}";
@@ -84,6 +89,9 @@ const END_CURSOR: i64 = -1;
 pub(crate) const RING_BYTES: usize = 2 * 1024 * 1024;
 /// The most output one read off the terminal and one frame to a page take.
 const CHUNK_BYTES: usize = 64 * 1024;
+/// The largest message the server sends a page: a frame of output, or a
+/// part of a frame of the screen.
+const MAX_MESSAGE_BYTES: usize = size_of::<u8>() + CHUNK_BYTES;
 /// Far more than one person keeps open, and each holds a process, a pseudo
 /// terminal, its threads and a ring.
 pub(crate) const MAX_TERMINALS: usize = 32;
@@ -337,6 +345,21 @@ struct Output {
     exited: bool,
 }
 
+/// The screen the output drew, and the offset of the output it drew up to.
+struct Drawn {
+    screen: Screen,
+    at: u64,
+}
+
+/// The terminal's screen while a sync socket shows it: an emulator costs
+/// far more than the ring, so a terminal no sync socket shows has none.
+struct Drawing {
+    drawn: Option<Drawn>,
+    /// Sync sockets that show the screen.
+    watchers: usize,
+    size: PtySize,
+}
+
 /// What a page's socket reads at its cursor.
 enum Reading {
     /// A frame of output, its tag first.
@@ -370,11 +393,17 @@ struct Resumed {
     truncated: bool,
 }
 
-/// The output the reader thread writes and the sockets read, and the signal
-/// that wakes them.
+/// The output the reader thread writes and the sockets read, the screen it
+/// draws, and the signals that wake them. The screen has a lock of its own,
+/// never taken while the ring's is held, and raw sockets wake before the
+/// emulator draws, so none waits on it.
 struct Shared {
     output: Mutex<Output>,
+    screen: Mutex<Drawing>,
+    /// Raw sockets: the ring changed, or the terminal exited.
     changes: watch::Sender<()>,
+    /// Sync sockets: the screen changed, and whether the terminal exited.
+    screen_changes: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -384,22 +413,87 @@ impl Shared {
                 ring: RingBuffer::new(RING_BYTES),
                 exited: false,
             }),
+            screen: Mutex::new(Drawing {
+                drawn: None,
+                watchers: 0,
+                size: START_SIZE,
+            }),
             changes: watch::Sender::new(()),
+            screen_changes: watch::Sender::new(false),
         }
     }
 
     fn output(&self) -> MutexGuard<'_, Output> {
-        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.output)
     }
 
+    fn screen(&self) -> MutexGuard<'_, Drawing> {
+        lock(&self.screen)
+    }
+
+    /// Adds `output` to the ring and wakes raw sockets, then draws what of
+    /// it the screen lacks, as a screen started from the ring meanwhile has
+    /// some or all of it, and wakes sync sockets.
     fn push(&self, output: &[u8]) {
-        self.output().ring.push(output);
+        let end = {
+            let mut held = self.output();
+            held.ring.push(output);
+            held.ring.end_offset()
+        };
         self.changes.send_replace(());
+        if let Some(drawn) = &mut self.screen().drawn {
+            let lacking = usize::try_from(end.saturating_sub(drawn.at))
+                .map_or(output.len(), |lacking| lacking.min(output.len()));
+            drawn.screen.feed(&output[output.len() - lacking..]);
+            drawn.at = end;
+        }
+        self.screen_changes.send_modify(|_| {});
+    }
+
+    /// Resizes the screen, and answers the size it had.
+    fn resize(&self, size: PtySize) -> PtySize {
+        let mut drawing = self.screen();
+        let previous = mem::replace(&mut drawing.size, size);
+        if let Some(drawn) = &mut drawing.drawn {
+            drawn.screen.resize(size.rows, size.cols);
+        }
+        drop(drawing);
+        self.screen_changes.send_modify(|_| {});
+        previous
+    }
+
+    /// Keeps the screen drawn until the watch drops, starting it when no
+    /// other sync socket shows it.
+    fn watch_screen(self: &Arc<Self>) -> ScreenWatch {
+        let mut drawing = self.screen();
+        drawing.watchers += 1;
+        if drawing.drawn.is_none() {
+            self.start_screen(&mut drawing);
+        }
+        ScreenWatch(Arc::clone(self))
+    }
+
+    /// Draws a copy of what the ring holds, taken under a brief hold of
+    /// the ring, with only the screen's lock held while it draws.
+    fn start_screen(&self, drawing: &mut Drawing) {
+        let (held, at) = {
+            let output = self.output();
+            let ring = &output.ring;
+            let mut held = Vec::new();
+            let len =
+                usize::try_from(ring.end_offset() - ring.start_offset()).unwrap_or(RING_BYTES);
+            ring.copy(ring.start_offset(), len, &mut held);
+            (held, ring.end_offset())
+        };
+        let mut screen = Screen::new(drawing.size.rows, drawing.size.cols);
+        screen.feed(&held);
+        drawing.drawn = Some(Drawn { screen, at });
     }
 
     fn finish(&self) {
         self.output().exited = true;
         self.changes.send_replace(());
+        self.screen_changes.send_replace(true);
     }
 
     fn exited(&self) -> bool {
@@ -451,6 +545,19 @@ impl Shared {
         frame.push(OUTPUT_TAG);
         ring.copy(cursor, len, &mut frame);
         Reading::Output(frame)
+    }
+}
+
+/// A sync socket's hold on its terminal's screen.
+struct ScreenWatch(Arc<Shared>);
+
+impl Drop for ScreenWatch {
+    fn drop(&mut self) {
+        let mut drawing = self.0.screen();
+        drawing.watchers -= 1;
+        if drawing.watchers == 0 {
+            drawing.drawn = None;
+        }
     }
 }
 
@@ -624,13 +731,16 @@ impl Terminal {
         let Some(master) = master.as_ref() else {
             return Ok(());
         };
-        master
-            .resize(PtySize {
-                rows: size.rows,
-                cols: size.cols,
-                ..START_SIZE
-            })
-            .map_err(|error| TerminalRefusal::Resize(error.into()))
+        let size = PtySize {
+            rows: size.rows,
+            cols: size.cols,
+            ..START_SIZE
+        };
+        let previous = self.shared.resize(size);
+        master.resize(size).map_err(|error| {
+            self.shared.resize(previous);
+            TerminalRefusal::Resize(error.into())
+        })
     }
 }
 
@@ -2197,12 +2307,13 @@ pub(crate) async fn connect(
     accepted.response
 }
 
-/// The write buffer holds one output frame, the largest the server sends,
-/// past what the socket writes out at once, so pongs to a page that pings and
-/// never reads stop piling up in it.
+/// The write buffer holds one message of [`MAX_MESSAGE_BYTES`], the largest
+/// the server sends, as a frame of the screen goes in parts, past what the
+/// socket writes out at once, so pongs to a page that pings and never reads
+/// stop piling up in it.
 fn config() -> WebSocketConfig {
     let config = WebSocketConfig::default();
-    let max_write_buffer = config.write_buffer_size + size_of_val(&OUTPUT_TAG) + CHUNK_BYTES;
+    let max_write_buffer = config.write_buffer_size + MAX_MESSAGE_BYTES;
     config
         .max_message_size(Some(MAX_INPUT_BYTES))
         .max_frame_size(Some(MAX_INPUT_BYTES))
@@ -2210,8 +2321,9 @@ fn config() -> WebSocketConfig {
 }
 
 /// After the page's hello, sends the output from its cursor, then a control
-/// frame with where live output starts, then live output, while the page's
-/// input goes to the terminal. Either side ending ends both.
+/// frame with where live output starts, then live output, or in sync mode
+/// frames of the screen, while the page's input goes to the terminal.
+/// Either side ending ends both.
 async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     terminal: &Terminal,
@@ -2229,26 +2341,43 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
         }
     };
     let (pongs, heard) = mpsc::channel(QUEUED_PONGS);
+    let (acks, mut acked) = watch::channel((0, Instant::now()));
     let source = terminal.sources.source(&hello.client);
     let mut link = PageLink::new(&source, heard);
     let mut typing = Typing {
         source,
         next: hello.seq,
         pongs,
+        acks: (hello.mode == Mode::Sync).then_some(acks),
     };
     let (mut sink, mut stream) = socket.split();
     let ended = stop.child_token();
     let (sent, heard, refusal) = tokio::join!(
         async {
-            let close = pump(
-                &mut sink,
-                &terminal.shared,
-                hello_cursor(hello.cursor),
-                limits,
-                &ended,
-                &mut link,
-            )
-            .await;
+            let close = match hello.mode {
+                Mode::Raw => {
+                    pump(
+                        &mut sink,
+                        &terminal.shared,
+                        hello_cursor(hello.cursor),
+                        limits,
+                        &ended,
+                        &mut link,
+                    )
+                    .await
+                }
+                Mode::Sync => {
+                    sync_pump(
+                        &mut sink,
+                        &terminal.shared,
+                        limits,
+                        &ended,
+                        &mut link,
+                        &mut acked,
+                    )
+                    .await
+                }
+            };
             ended.cancel();
             close
         },
@@ -2401,6 +2530,113 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
     }
 }
 
+/// What ends a sync socket on the server's side, or `None` once the page
+/// did. Frames of the screen go out as the page acknowledges them, each
+/// notice after the frame whose output it covers. While no frame can go
+/// before an ack or a deadline, output does not wake the socket.
+async fn sync_pump<S: SocketRead + SocketWrite + Unpin>(
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    shared: &Arc<Shared>,
+    limits: &SocketLimits,
+    ended: &CancellationToken,
+    link: &mut PageLink,
+    acks: &mut watch::Receiver<(u32, Instant)>,
+) -> Option<CloseCode> {
+    let watching = Arc::clone(shared);
+    let Ok(_watch) = task::spawn_blocking(move || watching.watch_screen()).await else {
+        return Some(CloseCode::Error);
+    };
+    let mut changes = shared.screen_changes.subscribe();
+    let mut syncing = Syncing::default();
+    let mut next_ping = time::Instant::now() + limits.ping_interval;
+    loop {
+        if time::Instant::now() >= next_ping {
+            next_ping += limits.ping_interval;
+            if !deliver(sink, Message::Ping(Bytes::new()), limits, ended).await {
+                return None;
+            }
+        }
+        let (frame, at) = *acks.borrow_and_update();
+        syncing.acked(frame, at);
+        changes.borrow_and_update();
+        let (end, exited) = {
+            let output = shared.output();
+            (output.ring.end_offset(), output.exited)
+        };
+        let Some((polled, poll)) = poll_screen(shared, syncing, exited).await else {
+            return Some(CloseCode::Error);
+        };
+        syncing = polled;
+        let (sent, deadline, woken_by_output) = match poll {
+            Poll::Frame(frame) => {
+                for part in frame.messages(MAX_MESSAGE_BYTES) {
+                    if !deliver(sink, Message::Binary(part.into()), limits, ended).await {
+                        return None;
+                    }
+                }
+                (true, None, false)
+            }
+            Poll::Wait(deadline) => (false, deadline, true),
+            Poll::Hold(deadline) => (false, deadline, false),
+        };
+        for notice in link.due(Instant::now(), syncing.at(), end) {
+            if !deliver(sink, control_frame(&notice), limits, ended).await {
+                return None;
+            }
+        }
+        if sent {
+            continue;
+        }
+        if exited {
+            return Some(CloseCode::from(EXITED_CLOSE));
+        }
+        tokio::select! {
+            biased;
+            () = ended.cancelled() => return None,
+            closed = async {
+                if woken_by_output {
+                    changes.changed().await.is_err()
+                } else {
+                    changes.wait_for(|&exited| exited).await.is_err()
+                }
+            } => if closed {
+                return Some(CloseCode::Away);
+            },
+            () = time::sleep_until(next_ping) => {}
+            () = link.wake() => {}
+            Ok(()) = acks.changed() => {}
+            () = async {
+                match deadline {
+                    Some(deadline) => time::sleep_until(deadline.into()).await,
+                    None => future::pending().await,
+                }
+            } => {}
+        }
+    }
+}
+
+/// Polls `syncing` off the async workers, as the screen's lock may be held
+/// while the reader draws, and a frame renders the screen.
+async fn poll_screen(
+    shared: &Arc<Shared>,
+    mut syncing: Syncing,
+    exited: bool,
+) -> Option<(Syncing, Poll)> {
+    let shared = Arc::clone(shared);
+    task::spawn_blocking(move || {
+        let poll = shared
+            .screen()
+            .drawn
+            .as_ref()
+            .map_or(Poll::Wait(None), |drawn| {
+                syncing.poll(&drawn.screen, drawn.at, Instant::now(), exited)
+            });
+        (syncing, poll)
+    })
+    .await
+    .ok()
+}
+
 fn control_frame(control: &impl Serialize) -> Message {
     let mut frame = vec![CONTROL_TAG];
     frame.extend(serde_json::to_vec(control).unwrap_or_default());
@@ -2424,6 +2660,8 @@ struct Typing {
     source: Arc<InputSource>,
     next: u64,
     pongs: mpsc::Sender<f64>,
+    /// The frame a sync socket's page drew last, and when it said so.
+    acks: Option<watch::Sender<(u32, Instant)>>,
 }
 
 impl Typing {
@@ -2447,6 +2685,13 @@ impl Typing {
                     }
                     Ok(None)
                 }
+                Ok(PageControl::Ack(frame)) => match &self.acks {
+                    Some(acks) => {
+                        acks.send_replace((frame, Instant::now()));
+                        Ok(None)
+                    }
+                    None => Err(()),
+                },
                 _ => Err(()),
             },
             _ => Err(()),
@@ -2886,13 +3131,15 @@ mod tests {
     use caudra_terminal_host::PANE_ENVIRONMENT;
     use portable_pty::ChildKiller;
 
+    use super::screen::{FRAME_PART_TAG, SYNC_TAG};
     use super::*;
     use crate::SERVE_LIMITS;
     use crate::acp_socket::{ACP_PROTOCOL, SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
     use crate::status::STATUS_PATH;
     use crate::test_server::{
-        Reply, TestServer, echo, own_acp_path, pongs_buffered_for_a_ping_flood, reads_watched,
-        self_path, short_page_frame_bytes, terminal_hello,
+        RAW_MODE, Reply, SYNC_MODE, TestServer, echo, own_acp_path,
+        pongs_buffered_for_a_ping_flood, reads_watched, self_path, short_page_frame_bytes,
+        terminal_hello,
     };
 
     const PAGE_SCHEME: &str = "http://";
@@ -2932,6 +3179,8 @@ mod tests {
     const PING_CLOCK: f64 = 12.5;
     /// The field only the control frame that says where live output starts has.
     const RESUMED_FIELD: &str = "cursor";
+    const UNKNOWN_MODE: &str = "fast";
+    const RAW_READ_WAITED: &str = "a raw read waited on the screen's lock";
     /// Names a page for each socket the rig opens.
     static PAGES: AtomicUsize = AtomicUsize::new(0);
     const FIRST_INPUT: u64 = 1;
@@ -3065,6 +3314,13 @@ mod tests {
     /// Kills a fake process takes before it dies.
     const KILLS_TO_DIE: usize = 3;
     const PRINTS_ITS_SIZE: &str = "exec /bin/sh -c 'read x; stty size'";
+    /// After a line of input, a cell of its own true colour for most of a
+    /// screen of [`WIDE_COLS`] by [`WIDE_ROWS`], then [`LAST_WORD`].
+    const PRINTS_A_TRUE_COLOUR_SCREEN: &str = r#"exec /bin/sh -c 'read x; i=0; while [ $i -lt 11000 ]; do printf "\033[38;2;%d;%d;%dm\033[48;2;%d;%d;%dmx" $((i % 256)) $((i / 256)) $((i * 7 % 256)) $((i * 3 % 256)) $((i * 5 % 256)) $((i / 47 % 256)); i=$((i + 1)); done; printf "\033[mdone"; read y'"#;
+    const WIDE_COLS: u16 = 200;
+    const WIDE_ROWS: u16 = 60;
+    const TYPED_LINES: [&[u8]; 4] = [b"one\n", b"two\n", b"three\n", b"four\n"];
+    const LAST_TYPED: &str = "four";
     const NEW_COLS: u16 = 123;
     const NEW_ROWS: u16 = 45;
     const NEW_SIZE: &str = "45 123";
@@ -3129,14 +3385,27 @@ mod tests {
 
     type Client = WebSocketStream<TcpStream>;
 
+    /// A sync frame a page heard, how many notices came before it, and the
+    /// messages it came in.
+    struct Heard {
+        number: u32,
+        at: u64,
+        notices: usize,
+        parts: usize,
+    }
+
     /// What a page heard on one socket.
     #[derive(Default)]
     struct Page {
+        /// The output, or in sync mode the bodies of the frames.
         output: Vec<u8>,
         /// The control frame, and how much output came before it.
         resumed: Option<(Value, usize)>,
         /// Every other control frame, and how much output came before each.
         notices: Vec<(Value, usize)>,
+        frames: Vec<Heard>,
+        /// The parts of a frame whose last part is still to come.
+        parts: Vec<Vec<u8>>,
         close: Option<u16>,
     }
 
@@ -3291,8 +3560,21 @@ mod tests {
         ) -> Result<Client, Box<SocketError>> {
             let mut client = self.handshake(id, ticket)?;
             let page = format!("page-{}", PAGES.fetch_add(1, Ordering::Relaxed));
-            self.send_frame(&mut client, &terminal_hello(&page, FIRST_INPUT, cursor));
+            self.send_frame(
+                &mut client,
+                &terminal_hello(&page, FIRST_INPUT, cursor, RAW_MODE),
+            );
             Ok(client)
+        }
+
+        /// A socket to terminal `id` whose page takes frames of its screen.
+        fn connect_sync(&self, id: TerminalId) -> Client {
+            let mut client = self.handshake(id, Some(&self.ticket(id))).unwrap();
+            self.send_frame(
+                &mut client,
+                &terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR, SYNC_MODE),
+            );
+            client
         }
 
         fn connect(&self, id: TerminalId, cursor: i64) -> Client {
@@ -3333,6 +3615,25 @@ mod tests {
                                     }
                                 }
                                 OUTPUT_TAG => page.output.extend_from_slice(&frame[1..]),
+                                FRAME_PART_TAG => page.parts.push(frame[1..].to_vec()),
+                                SYNC_TAG => {
+                                    page.parts.push(frame[1..].to_vec());
+                                    let parts = mem::take(&mut page.parts);
+                                    let (header, _) =
+                                        parts[0].split_at(size_of::<u32>() + size_of::<u64>());
+                                    let (number, at) = header.split_at(size_of::<u32>());
+                                    for part in &parts {
+                                        let (part_header, body) = part.split_at(header.len());
+                                        assert_eq!(part_header, header, "a part of another frame");
+                                        page.output.extend_from_slice(body);
+                                    }
+                                    page.frames.push(Heard {
+                                        number: u32::from_be_bytes(number.try_into().unwrap()),
+                                        at: u64::from_be_bytes(at.try_into().unwrap()),
+                                        notices: page.notices.len(),
+                                        parts: parts.len(),
+                                    });
+                                }
                                 tag => panic!("a frame tagged {tag}"),
                             },
                             Some(Ok(Message::Close(frame))) => {
@@ -3639,6 +3940,79 @@ mod tests {
         assert_eq!(&page.output[replay.len()..], LIVE_OUTPUT);
     }
 
+    /// The screen's frame of `shared` as a new sync page gets it.
+    fn first_frame(shared: &Shared) -> Vec<u8> {
+        let drawing = shared.screen();
+        let drawn = drawing.drawn.as_ref().unwrap();
+        match Syncing::default().poll(&drawn.screen, drawn.at, Instant::now(), false) {
+            Poll::Frame(frame) => frame.body,
+            Poll::Wait(_) | Poll::Hold(_) => panic!("a new sync page got no frame"),
+        }
+    }
+
+    fn times_in(output: &[u8], text: &[u8]) -> usize {
+        output
+            .windows(text.len())
+            .filter(|window| *window == text)
+            .count()
+    }
+
+    #[test]
+    fn screen_starts_from_the_ring_for_a_sync_socket_and_stops_after_the_last() {
+        let shared = Arc::new(Shared::new());
+        shared.push(LIVE_OUTPUT);
+
+        let first = shared.watch_screen();
+        let second = shared.watch_screen();
+        drop(first);
+        let drawn = first_frame(&shared);
+        drop(second);
+
+        assert_eq!(times_in(&drawn, LIVE_OUTPUT), 1);
+        assert!(shared.screen().drawn.is_none());
+    }
+
+    /// The test holds the screen's lock, so the reader that pushes waits on
+    /// it once the ring has the output and raw sockets heard of it, and the
+    /// screen the test starts then from the ring already has what the
+    /// reader then would draw.
+    #[test]
+    fn raw_socket_wakes_and_reads_while_the_screen_is_held_and_the_screen_draws_output_once() {
+        let shared = Shared::new();
+        let mut raw = shared.changes.subscribe();
+        let sync = shared.screen_changes.subscribe();
+        let deadline = Instant::now() + WAIT;
+        let mut drawing = shared.screen();
+
+        let (read, reader_waited, sync_woken_early) = thread::scope(|scope| {
+            let reader = scope.spawn(|| shared.push(LIVE_OUTPUT));
+            while !raw.has_changed().unwrap() {
+                assert!(Instant::now() < deadline, "{RAW_READ_WAITED}");
+                thread::yield_now();
+            }
+            raw.borrow_and_update();
+            let Reading::Output(read) = shared.read(0, u64::MAX) else {
+                panic!("{RAW_READ_WAITED}");
+            };
+            let reader_waited = !reader.is_finished();
+            let sync_woken_early = sync.has_changed().unwrap();
+            shared.start_screen(&mut drawing);
+            drop(drawing);
+            reader.join().unwrap();
+            (read, reader_waited, sync_woken_early)
+        });
+
+        assert_eq!(&read[1..], LIVE_OUTPUT);
+        assert!(reader_waited);
+        assert!(!sync_woken_early);
+        assert!(sync.has_changed().unwrap());
+        assert_eq!(
+            shared.screen().drawn.as_ref().unwrap().at,
+            LIVE_OUTPUT.len() as u64
+        );
+        assert_eq!(times_in(&first_frame(&shared), LIVE_OUTPUT), 1);
+    }
+
     #[test]
     fn cursor_the_ring_dropped_reads_as_behind() {
         let shared = Shared::new();
@@ -3681,7 +4055,7 @@ mod tests {
         let mut first = rig.handshake(id, Some(&rig.ticket(id))).unwrap();
         rig.send_frame(
             &mut first,
-            &terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR),
+            &terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR, RAW_MODE),
         );
         rig.type_in(&mut first, FIRST_LINE);
         let mut before = Page::default();
@@ -3693,7 +4067,7 @@ mod tests {
         let mut second = rig.handshake(id, Some(&rig.ticket(id))).unwrap();
         rig.send_frame(
             &mut second,
-            &terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR),
+            &terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR, RAW_MODE),
         );
         rig.type_in(&mut second, FIRST_LINE);
         rig.type_in(&mut second, SECOND_LINE);
@@ -3708,10 +4082,13 @@ mod tests {
 
     #[test_case(None, &[OUTPUT_TAG, b'x'] ; "input_before_a_hello")]
     #[test_case(None, &[CONTROL_TAG, b'{', b'}'] ; "control_other_than_a_hello")]
-    #[test_case(None, b"\0{\"hello\":{\"client\":\"p\",\"seq\":1,\"cursor\":-2}}" ; "cursor_below_minus_one")]
-    #[test_case(None, b"\0{\"hello\":{\"client\":\"\",\"seq\":1}}" ; "nameless_page")]
-    #[test_case(Some(terminal_hello(NAMED_PAGE, FIRST_INPUT, 0)), &[UNKNOWN_TAG] ; "unknown_tag_after_the_hello")]
-    #[test_case(Some(terminal_hello(NAMED_PAGE, FIRST_INPUT, 0)), &[CONTROL_TAG, b'{', b'}'] ; "unknown_control_after_the_hello")]
+    #[test_case(None, b"\0{\"hello\":{\"client\":\"p\",\"seq\":1,\"cursor\":-2,\"mode\":\"raw\"}}" ; "cursor_below_minus_one")]
+    #[test_case(None, b"\0{\"hello\":{\"client\":\"\",\"seq\":1,\"mode\":\"raw\"}}" ; "nameless_page")]
+    #[test_case(None, b"\0{\"hello\":{\"client\":\"p\",\"seq\":1,\"cursor\":0}}" ; "hello_without_a_mode")]
+    #[test_case(None, &terminal_hello(NAMED_PAGE, FIRST_INPUT, 0, UNKNOWN_MODE) ; "hello_with_an_unknown_mode")]
+    #[test_case(Some(terminal_hello(NAMED_PAGE, FIRST_INPUT, 0, RAW_MODE)), &[UNKNOWN_TAG] ; "unknown_tag_after_the_hello")]
+    #[test_case(Some(terminal_hello(NAMED_PAGE, FIRST_INPUT, 0, RAW_MODE)), &[CONTROL_TAG, b'{', b'}'] ; "unknown_control_after_the_hello")]
+    #[test_case(Some(terminal_hello(NAMED_PAGE, FIRST_INPUT, 0, RAW_MODE)), b"\0{\"ack\":1}" ; "frame_ack_on_a_raw_socket")]
     fn page_that_breaks_the_protocol_closes_as_unsupported(opened: Option<Vec<u8>>, sent: &[u8]) {
         let rig = Rig::start();
         let id = rig.open(Some(WAITS_FOR_INPUT));
@@ -3726,6 +4103,105 @@ mod tests {
             rig.close_code(&mut client),
             Some(u16::from(CloseCode::Unsupported))
         );
+    }
+
+    #[test]
+    fn sync_page_gets_frames_as_it_acks_them_and_echo_acks_after_the_echo() {
+        let rig = Rig::start();
+        let id = rig.open(Some(WAITS_FOR_INPUT));
+        let mut client = rig.connect_sync(id);
+        let mut page = Page::default();
+        rig.read_until(&mut client, &mut page, |page| !page.frames.is_empty());
+        let first = (page.frames[0].number, page.frames[0].at);
+
+        rig.type_in(&mut client, FIRST_LINE);
+        rig.control(&mut client, json!({ "ack": first.0 }));
+        rig.read_until(&mut client, &mut page, |page| {
+            page.heard(&json!({ "echoAck": 1 }))
+        });
+
+        let echoed = page
+            .notices
+            .iter()
+            .position(|(notice, _)| *notice == json!({ "echoAck": 1 }))
+            .unwrap();
+        let (_, shown) = page.notices[echoed];
+        let numbers: Vec<u32> = page.frames.iter().map(|frame| frame.number).collect();
+        let before = page
+            .frames
+            .iter()
+            .rfind(|frame| frame.notices <= echoed)
+            .unwrap();
+        assert_eq!(first, (1, 0));
+        assert_eq!(numbers, (1..=numbers.len() as u32).collect::<Vec<_>>());
+        assert!(contains(&page.output[..shown], FIRST_WORD));
+        assert!(before.at > 0);
+        assert!(page.resumed.is_none());
+        assert!(page.heard(&json!({ "inputAck": 1 })));
+    }
+
+    /// Acks that come while the socket waits on one are not lost, so frames
+    /// go on past the two in flight.
+    #[test]
+    fn sync_page_that_acks_each_frame_keeps_getting_frames_as_it_types() {
+        let rig = Rig::start();
+        let id = rig.open(Some(WAITS_FOR_INPUT));
+        let mut client = rig.connect_sync(id);
+        let mut page = Page::default();
+
+        for line in TYPED_LINES {
+            let heard = page.frames.len();
+            rig.read_until(&mut client, &mut page, |page| page.frames.len() > heard);
+            let last = page.frames.last().unwrap().number;
+            rig.control(&mut client, json!({ "ack": last }));
+            rig.type_in(&mut client, line);
+        }
+        rig.read_until(&mut client, &mut page, |page| page.shows(LAST_TYPED));
+
+        assert!(page.shows(LAST_TYPED));
+        assert!(page.frames.len() > TYPED_LINES.len());
+        assert_eq!(page.close, None);
+    }
+
+    /// A full screen of true colour is far more than the write buffer
+    /// holds past what the socket writes out at once.
+    #[test]
+    fn frame_larger_than_the_write_buffer_reaches_a_sync_page_in_parts() {
+        let rig = Rig::start();
+        let id = rig.open(Some(PRINTS_A_TRUE_COLOUR_SCREEN));
+        let resized = rig.api(
+            Method::PUT,
+            &at(TERMINAL_PATH, id),
+            Some(json!({ "cols": WIDE_COLS, "rows": WIDE_ROWS })),
+        );
+        assert_eq!(resized.status, StatusCode::NO_CONTENT, "{}", resized.body);
+        let mut raw = rig.connect(id, 0);
+        rig.type_in(&mut raw, ENTER);
+        rig.read_until(&mut raw, &mut Page::default(), |page| {
+            page.output.ends_with(LAST_WORD.as_bytes())
+        });
+
+        let mut client = rig.connect_sync(id);
+        let mut page = Page::default();
+        rig.read_until(&mut client, &mut page, |page| !page.frames.is_empty());
+
+        assert_eq!(page.close, None);
+        assert!(page.frames[0].parts > 1);
+        assert!(page.output.len() > config().max_write_buffer_size);
+        assert!(page.shows(LAST_WORD));
+    }
+
+    #[test]
+    fn exited_terminal_sends_a_last_frame_then_closes_a_sync_page_as_exited() {
+        let rig = Rig::start();
+        let id = rig.open(Some(PRINTS_AND_EXITS));
+        let mut client = rig.connect_sync(id);
+        let mut page = Page::default();
+
+        rig.read_until(&mut client, &mut page, |_| false);
+
+        assert!(page.shows(LAST_WORD));
+        assert_eq!(page.close, Some(EXITED_CLOSE));
     }
 
     #[test]
@@ -5242,7 +5718,7 @@ mod tests {
     /// hello took on the wire.
     async fn page_said_hello(page: DuplexStream) -> (WebSocketStream<DuplexStream>, usize) {
         let mut page = WebSocketStream::from_raw_socket(page, Role::Client, None).await;
-        let frame = terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR);
+        let frame = terminal_hello(NAMED_PAGE, FIRST_INPUT, END_CURSOR, RAW_MODE);
         let sent = short_page_frame_bytes(frame.len());
         page.send(Message::binary(frame)).await.unwrap();
         (page, sent)

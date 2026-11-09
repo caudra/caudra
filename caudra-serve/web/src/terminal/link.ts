@@ -10,6 +10,8 @@ export const TERMINAL_PROTOCOL = "caudra.terminal"
 /** The first byte of each frame the server sends says what the rest is. */
 export const CONTROL_TAG = 0x00
 export const OUTPUT_TAG = 0x01
+/** What the page asks a socket to send: the output byte for byte. */
+export const RAW_MODE = "raw"
 /** The terminal exited and the page has all of its output. */
 export const EXITED_CLOSE = 4404
 /** The page read too slowly and the ring dropped output it had not read. */
@@ -255,7 +257,7 @@ export class TerminalLink {
     if (this.inputs.expire(this.heardAt)) {
       this.saidDropped()
     }
-    this.socket?.send(controlFrame({ hello: { client: this.client, seq: this.inputs.first, cursor } }))
+    this.socket?.send(controlFrame({ hello: { client: this.client, seq: this.inputs.first, cursor, mode: RAW_MODE } }))
     this.sendInputs(this.inputs.pending)
     this.inputs.sentAll()
     this.ping()

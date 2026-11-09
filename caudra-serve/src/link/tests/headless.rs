@@ -58,7 +58,7 @@ use crate::terminal::{
 };
 #[cfg(unix)]
 use crate::test_server::TestServer;
-use crate::test_server::{no_status, private_dir, projects_of, terminal_hello};
+use crate::test_server::{RAW_MODE, no_status, private_dir, projects_of, terminal_hello};
 
 const ROOT_DIRECTORY: &str = "root";
 const SELF_NAMED: &str = "gpu-01";
@@ -291,7 +291,12 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
     process.update_policy(wider.clone(), false).unwrap();
     rig.hub.block_on(async {
         socket
-            .send(Message::binary(terminal_hello(PAGE_ID, FIRST_INPUT, 0)))
+            .send(Message::binary(terminal_hello(
+                PAGE_ID,
+                FIRST_INPUT,
+                0,
+                RAW_MODE,
+            )))
             .await
             .unwrap();
         socket
@@ -513,7 +518,12 @@ fn echoes(rig: &Rig, id: &str, cwd: &Path) -> bool {
     );
     rig.hub.block_on(async {
         socket
-            .send(Message::binary(terminal_hello(PAGE_ID, FIRST_INPUT, 0)))
+            .send(Message::binary(terminal_hello(
+                PAGE_ID,
+                FIRST_INPUT,
+                0,
+                RAW_MODE,
+            )))
             .await
             .unwrap();
         socket
@@ -1174,7 +1184,12 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
         ),
     );
     rig.hub
-        .block_on(socket.send(Message::binary(terminal_hello(PAGE_ID, FIRST_INPUT, 0))))
+        .block_on(socket.send(Message::binary(terminal_hello(
+            PAGE_ID,
+            FIRST_INPUT,
+            0,
+            RAW_MODE,
+        ))))
         .unwrap();
     let mut acp = rig.open_acp_selected(&id, &[(INSTANCE_FIELD, &first_instance)]);
     let initialized = rig.exchange(&mut acp, json!({"jsonrpc": "2.0", "id": OFF_INITIALIZE_ID, "method": INITIALIZE, "params": {"protocolVersion": 1, "clientCapabilities": {}}}));

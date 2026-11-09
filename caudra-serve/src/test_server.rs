@@ -87,6 +87,9 @@ const SHORT_FRAME_HEAD_BYTES: usize = 2;
 /// RFC 6455: the masking key every frame a client sends carries.
 const MASK_BYTES: usize = 4;
 const PINGS_NEVER_READ: &str = "the server never read the last of the pings";
+/// What a terminal's page asks its socket to send in its hello.
+pub(crate) const RAW_MODE: &str = "raw";
+pub(crate) const SYNC_MODE: &str = "sync";
 pub(crate) const DOCS_GUIDE_SLUG: &str = "guide";
 const DOCS_GUIDE_FILE: &str = "guide.md";
 pub(crate) const DOCS_SECTION: &str = "Shell timeout";
@@ -1021,10 +1024,11 @@ impl<S: SocketWrite + Unpin> SocketWrite for ReadsWatched<S> {
 }
 
 /// The frame a terminal's page opens its socket with: its id, the number of
-/// its first input, and the output to replay from, `-1` for output from now
-/// on.
-pub(crate) fn terminal_hello(client: &str, seq: u64, cursor: i64) -> Vec<u8> {
-    let hello = json!({ "hello": { "client": client, "seq": seq, "cursor": cursor } });
+/// its first input, the output to replay from, `-1` for output from now
+/// on, and whether it takes output or frames of the screen.
+pub(crate) fn terminal_hello(client: &str, seq: u64, cursor: i64, mode: &str) -> Vec<u8> {
+    let hello =
+        json!({ "hello": { "client": client, "seq": seq, "cursor": cursor, "mode": mode } });
     let mut frame = vec![CONTROL_TAG];
     frame.extend(serde_json::to_vec(&hello).unwrap_or_default());
     frame

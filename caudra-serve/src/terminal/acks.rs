@@ -35,6 +35,18 @@ pub(super) enum PageControl {
     Hello(Hello),
     /// The page's clock, which the server sends straight back.
     Ping(f64),
+    /// A sync socket's page drew this frame and every one before it.
+    Ack(u32),
+}
+
+/// What a socket sends its page.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Mode {
+    /// The terminal's output, byte for byte.
+    Raw,
+    /// Frames of the terminal's screen, as fast as the page draws them.
+    Sync,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -46,6 +58,7 @@ pub(super) struct Hello {
     pub seq: u64,
     /// The output to replay from, `-1` or none for output from now on.
     pub cursor: Option<i64>,
+    pub mode: Mode,
 }
 
 /// What the server tells a page beside output.
@@ -309,9 +322,12 @@ mod tests {
         assert_eq!(second, []);
     }
 
-    #[test_case(json!({"hello": {"client": CLIENT, "seq": 4, "cursor": -1}}), Some(PageControl::Hello(Hello { client: CLIENT.to_owned(), seq: 4, cursor: Some(-1) })) ; "hello")]
-    #[test_case(json!({"hello": {"client": CLIENT, "seq": 1}}), Some(PageControl::Hello(Hello { client: CLIENT.to_owned(), seq: 1, cursor: None })) ; "hello_without_cursor")]
+    #[test_case(json!({"hello": {"client": CLIENT, "seq": 4, "cursor": -1, "mode": "raw"}}), Some(PageControl::Hello(Hello { client: CLIENT.to_owned(), seq: 4, cursor: Some(-1), mode: Mode::Raw })) ; "hello")]
+    #[test_case(json!({"hello": {"client": CLIENT, "seq": 1, "mode": "sync"}}), Some(PageControl::Hello(Hello { client: CLIENT.to_owned(), seq: 1, cursor: None, mode: Mode::Sync })) ; "sync_hello_without_cursor")]
+    #[test_case(json!({"hello": {"client": CLIENT, "seq": 1, "cursor": 0}}), None ; "hello_without_mode")]
+    #[test_case(json!({"hello": {"client": CLIENT, "seq": 1, "cursor": 0, "mode": "fast"}}), None ; "hello_with_unknown_mode")]
     #[test_case(json!({"ping": CLOCK}), Some(PageControl::Ping(CLOCK)) ; "ping")]
+    #[test_case(json!({"ack": 3}), Some(PageControl::Ack(3)) ; "ack")]
     #[test_case(json!({"resize": [80, 24]}), None ; "unknown")]
     fn page_control_reads(control: serde_json::Value, read: Option<PageControl>) {
         assert_eq!(serde_json::from_value(control).ok(), read);

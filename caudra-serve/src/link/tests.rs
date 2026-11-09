@@ -70,7 +70,9 @@ use crate::take_over::TakeOvers;
 use crate::terminal::{
     OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
 };
-use crate::test_server::{Reply, TestServer, no_status, private_dir, projects_of, terminal_hello};
+use crate::test_server::{
+    RAW_MODE, Reply, TestServer, no_status, private_dir, projects_of, terminal_hello,
+};
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
 /// Long enough for a link to open or close and its node to be told, so a
@@ -892,7 +894,7 @@ fn paired_node_terminal_streams_over_its_ticketed_socket() {
     );
     let typed = format!("{TYPED}{ENTER}").into_bytes();
     let echoed = linked.rig.hub.block_on(async {
-        let hello = terminal_hello(PAGE_ID, FIRST_INPUT, 0);
+        let hello = terminal_hello(PAGE_ID, FIRST_INPUT, 0, RAW_MODE);
         socket.send(Message::binary(hello)).await.unwrap();
         socket
             .send(Message::binary([&[OUTPUT_TAG], &typed[..]].concat()))

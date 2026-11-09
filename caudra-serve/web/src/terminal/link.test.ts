@@ -11,6 +11,7 @@ import {
   FELL_BEHIND_CLOSE,
   INPUT_DROPPED_TEXT,
   OUTPUT_TAG,
+  RAW_MODE,
   RETRY_FIRST_MS,
   RETRY_MAX_MS,
   SCREEN_RESET,
@@ -45,7 +46,7 @@ interface Opened {
 }
 
 interface SentHello {
-  hello: { client: string; seq: number; cursor: number }
+  hello: { client: string; seq: number; cursor: number; mode: string }
 }
 
 function controlsOn(socket: Opened): object[] {
@@ -622,7 +623,7 @@ test("a socket opens with a hello naming the page, its first input, and the curs
   link.input(TYPED)
 
   expect(controlsOn(opened[0]!)).toEqual([
-    { hello: { client: expect.stringMatching(CLIENT_ID), seq: FIRST_INPUT, cursor: REPLAY_ALL } },
+    { hello: { client: expect.stringMatching(CLIENT_ID), seq: FIRST_INPUT, cursor: REPLAY_ALL, mode: RAW_MODE } },
     { ping: 0 },
   ])
   expect(inputsOn(opened[0]!)).toEqual([TYPED])
@@ -638,7 +639,7 @@ test("input the server did not acknowledge goes again on the next socket, which 
   const next = await reconnect(linked)
 
   const [first, second] = [controlsOn(opened[0]!)[0] as SentHello, controlsOn(next)[0] as SentHello]
-  expect(second.hello).toEqual({ client: first.hello.client, seq: FIRST_INPUT + 1, cursor: REPLAY_ALL })
+  expect(second.hello).toEqual({ client: first.hello.client, seq: FIRST_INPUT + 1, cursor: REPLAY_ALL, mode: RAW_MODE })
   expect(inputsOn(next)).toEqual([MORE])
 })
 
