@@ -18,8 +18,7 @@ use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
-    AgentCommand, AutomationControl, CancelOutcome, CancelTarget, ControlReply, QueueRequest,
-    SessionCommand, SessionControl, SessionModel,
+    AutomationControl, CancelOutcome, CancelTarget, SessionModel,
 };
 use caudra_agent::session::restore_guard::TurnHold;
 use caudra_agent::session::session_queue::SessionQueue;
@@ -67,20 +66,19 @@ use crate::child_work::{
     watch_tasks,
 };
 use crate::commands::{CommandCatalog, Invocation};
+use crate::dispatch::ext_response;
 use crate::errors::{
-    AUTH_REQUIRED_DETAILS, agent_failure, auth_required, control_error, invalid_params,
-    invalid_target, session_ended,
+    AUTH_REQUIRED_DETAILS, agent_failure, auth_required, invalid_params, invalid_target,
+    session_ended,
 };
 use crate::methods::SessionSettings;
-use crate::outbound::{
-    Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, Pending, PendingState,
-};
-use crate::owner::{AdoptedSession, Owner, SessionView};
+use crate::outbound::{Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, PendingState};
+use crate::owner::{Owner, SessionView};
 use crate::plan_drafts::PlanDrafts;
 use crate::prompt_queue::{announce_queue, queue_listing};
 use crate::server::Incoming;
-use crate::translate::{MessageCursor, OpenCalls};
-use crate::turn::{DRAIN_TIMEOUT, PromptDirective, TurnEnd, Turns};
+use crate::translate::{META_NAMESPACE, MessageCursor, OpenCalls};
+use crate::turn::{DRAIN_TIMEOUT, PromptDirective, TurnEnd};
 use crate::{AcpRuntimeGuard, locked, methods, structured, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
@@ -118,10 +116,6 @@ pub(crate) enum Submission {
 pub(crate) struct LiveMode(Arc<Mutex<AgentMode>>);
 
 impl LiveMode {
-    pub(crate) fn new(mode: AgentMode) -> Self {
-        Self(Arc::new(Mutex::new(mode)))
-    }
-
     pub(crate) fn get(&self) -> AgentMode {
         locked(&self.0).clone()
     }
@@ -181,56 +175,14 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
-    pub(crate) fn adopted(session: AdoptedSession, model_policy: Arc<ModelPolicy>) -> Self {
-        Self {
-            owner: Owner::adopted(
-                session.control,
-                session.events,
-                session.resources,
-                session.fork,
-            ),
-            mcp: Live::from(session.mcp),
-            shares_mcp: false,
-            tab: false,
-            published: false,
-            stop_fence: None,
-            current_mode: LiveMode::new(session.mode),
-            plan: None,
-            model: session.model,
-            thinking: session.thinking,
-            fast: session.fast,
-            boolean_options: true,
-            updates: ClientUpdates {
-                compaction: true,
-                notices: true,
-            },
-            child_tier: ChildTier::Vendor,
-            children: Children::default(),
-            announced: Vec::new(),
-            commands: Vec::new(),
-            pending: Arc::new(Mutex::new(Pending {
-                turns: Turns::adopted(),
-                ..Pending::default()
-            })),
-            outbound: Outbound::unattached(),
-            cwd: session.cwd,
-            remote: session.remote,
-            runtime: session.runtime,
-            model_policy,
-            btw: Btw::default(),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn headless(&self) -> &InteractiveHandle {
-        self.owner
-            .spawned()
-            .expect("the fixture owns a spawned session")
+        self.owner.handle()
     }
 
     #[cfg(test)]
     pub(crate) fn headless_mut(&mut self) -> &mut InteractiveHandle {
-        self.owner.spawned_mut()
+        self.owner.handle_mut()
     }
 
     pub(crate) fn id(&self) -> SessionId {
@@ -465,10 +417,7 @@ impl SessionState {
         canceller: Option<ConnectionId>,
         stop: impl FnOnce(&InteractiveHandle),
     ) {
-        let handle = match &self.owner {
-            Owner::Spawned { handle, .. } => handle,
-            Owner::Adopted { .. } => return,
-        };
+        let handle = self.owner.handle();
         withdraw_asks(self, &handle.cancels);
         if prompted {
             let mut pending = locked(&self.pending);
@@ -495,13 +444,10 @@ impl SessionState {
         run_id: Option<u64>,
         caller: Option<Caller>,
     ) {
-        if let Owner::Adopted { .. } = &self.owner {
-            return crate::adopted::cancel(self, connection, run_id, caller);
-        }
         let current = locked(&self.pending).announced_run;
-        let outcome = match (run_id, self.owner.spawned()) {
-            (Some(run_id), Some(handle)) => self.cancel_run(handle, run_id, current),
-            _ => {
+        let outcome = match run_id {
+            Some(run_id) => self.cancel_run(self.owner.handle(), run_id, current),
+            None => {
                 let running = self.busy();
                 self.cancel(connection);
                 current
@@ -511,7 +457,7 @@ impl SessionState {
                     })
             }
         };
-        crate::adopted::reply_cancel(&self.outbound, caller, Ok(outcome));
+        reply_cancel(&self.outbound, caller, outcome);
     }
 
     /// The agent decides whether `run_id` is still to stop, so a cancel meant
@@ -533,16 +479,11 @@ impl SessionState {
         outcome
     }
 
-    /// Forgets `connection`. In a session another owner runs, its retry is
-    /// answered `cancelled` and its prompts leave the owner's queue. In one
-    /// Caudra runs itself, its prompts are the session's and wait on in the
-    /// queue for every connection, as a reloading browser tab expects.
+    /// Forgets `connection`. Its prompts are the session's and wait on in the queue for every
+    /// connection, as a reloading browser tab expects.
     pub(crate) fn detach(&self, connection: ConnectionId) {
         self.outbound.detach(|id| id == connection);
-        match &self.owner {
-            Owner::Adopted { .. } => crate::adopted::detach(self, connection),
-            Owner::Spawned { .. } => locked(&self.pending).turns.forget_controller(connection),
-        }
+        locked(&self.pending).turns.forget_controller(connection);
     }
 
     /// Stops one running subagent, leaving the turn that delegated to it
@@ -550,16 +491,10 @@ impl SessionState {
     /// is left alone and answered with how it ended.
     pub(crate) fn cancel_subagent(&self, subagent_id: &str) -> Result<StopOutcome, AcpError> {
         if self.children.running(subagent_id) {
-            match &self.owner {
-                Owner::Spawned { handle, .. } => handle
-                    .subagent_cancels
-                    .cancel_or_precancel(subagent_id.to_owned()),
-                Owner::Adopted { control, .. } => control
-                    .run_command(AgentCommand::CancelSubagent {
-                        tool_use_id: subagent_id.to_owned(),
-                    })
-                    .map_err(control_error)?,
-            }
+            self.owner
+                .handle()
+                .subagent_cancels
+                .cancel_or_precancel(subagent_id.to_owned());
             return Ok(StopOutcome::Stopped);
         }
         self.children
@@ -575,12 +510,6 @@ impl SessionState {
     pub(crate) fn busy(&self) -> bool {
         let pending = locked(&self.pending);
         pending.turns.busy() || !pending.asks.is_empty()
-    }
-
-    /// Whether a removal asks the session's owner to leave its worktree, as a tab's front end
-    /// or an adopted session's owner decides where it goes, rather than closing it here.
-    pub(crate) fn owner_leaves(&self) -> bool {
-        self.tab || self.owner.spawned().is_none()
     }
 
     /// Whether `other` works on the files this session works on.
@@ -603,15 +532,12 @@ impl SessionState {
     }
 
     /// Holds the session still while a session sharing its workspace restores. `None` while it
-    /// works or waits on its client. The owner of an adopted session holds it itself.
-    pub(crate) fn hold_still(&self) -> Option<Option<TurnHold>> {
+    /// works or waits on its client.
+    pub(crate) fn hold_still(&self) -> Option<TurnHold> {
         if self.busy() {
             return None;
         }
-        match self.owner.spawned() {
-            Some(handle) => handle.hold_for_sibling_restore().map(Some),
-            None => Some(None),
-        }
+        self.owner.handle().hold_for_sibling_restore()
     }
 
     /// Whether `caller` is a `session/prompt` this session still owes an
@@ -627,30 +553,19 @@ impl SessionState {
     /// queue gives back the prompts its controllers left there first.
     /// Answers the runtime it ran on, and the session's lease, for the
     /// caller to keep until that has stopped too.
-    pub(crate) async fn stop(
-        self,
-    ) -> Option<(Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>)> {
-        let end = match &self.owner {
-            Owner::Adopted { .. } => {
-                let _ = crate::adopted::withdraw_all(&self).recv_async().await;
-                Err(session_ended())
-            }
-            Owner::Spawned { .. } => Ok(StopReason::Cancelled),
-        };
-        locked(&self.pending).turns.close(&self.outbound, &end);
-        let stopped = self.owner.stop().await?;
+    pub(crate) async fn stop(self) -> (Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>) {
+        locked(&self.pending)
+            .turns
+            .close(&self.outbound, &Ok(StopReason::Cancelled));
+        let stopped = self.owner.stop().await;
         if let Some(mcp) = self.mcp.current().filter(|_| !self.shares_mcp) {
             mcp.shutdown().await;
         }
-        Some(stopped)
+        stopped
     }
 
     pub(crate) fn start_pump(&mut self, server: WeakSender<Incoming>, initial_cost: Option<f64>) {
-        let task = smol::spawn(self.event_pump(server, initial_cost).run());
-        match &mut self.owner {
-            Owner::Spawned { .. } => task.detach(),
-            Owner::Adopted { pump, .. } => *pump = Some(task),
-        }
+        smol::spawn(self.event_pump(server, initial_cost).run()).detach();
     }
 
     pub(crate) fn event_pump(
@@ -684,23 +599,34 @@ impl SessionState {
     }
 
     pub(crate) fn pump_source(&self) -> PumpSource {
-        match &self.owner {
-            Owner::Spawned { handle, .. } => PumpSource::Spawned {
-                runs: handle.run_rx.clone(),
-                cancels: Arc::clone(&handle.cancels),
-                queue: handle.queue.clone(),
-                media: MediaStore::new(&handle.state_dir),
-                tab: self.tab,
-            },
-            Owner::Adopted {
-                control, resources, ..
-            } => PumpSource::Adopted {
-                control: Arc::clone(control),
-                resources: resources.live.clone(),
-                media: MediaStore::new(&resources.storage),
-            },
+        let handle = self.owner.handle();
+        PumpSource {
+            runs: handle.run_rx.clone(),
+            cancels: Arc::clone(&handle.cancels),
+            queue: handle.queue.clone(),
+            resources: handle.resources.clone(),
+            media: MediaStore::new(&handle.state_dir),
+            tab: self.tab,
+            slot: self.tab && self.stop_fence.is_some(),
         }
     }
+}
+
+/// Answers a `session/cancel` sent as a request with how the cancel went.
+fn reply_cancel(outbound: &Outbound, caller: Option<Caller>, outcome: CancelOutcome) {
+    let Some(caller) = caller else {
+        return;
+    };
+    let detail = match outcome {
+        CancelOutcome::Cancelled { run_id } => json!({"status": "cancelled", "runId": run_id}),
+        CancelOutcome::Stale { current } => json!({"status": "stale", "currentRunId": current}),
+        CancelOutcome::NotIssued => json!({"status": "notIssued"}),
+        CancelOutcome::Idle => json!({"status": "idle"}),
+    };
+    outbound.reply(
+        caller,
+        ext_response(&json!({"_meta": {META_NAMESPACE: {"cancel": detail}}})),
+    );
 }
 
 /// The `_caudra/event` that tells the session's clients a firing once it has ended, or a notice
@@ -774,104 +700,56 @@ pub(crate) struct EventPump {
     pub(crate) background: Option<BackgroundTasks>,
 }
 
-pub(crate) enum PumpSource {
-    Spawned {
-        runs: Receiver<InteractiveRun>,
-        cancels: Arc<RunCancels>,
-        queue: SessionQueue,
-        /// Where the echo of a prompt a run took keeps its images.
-        media: MediaStore,
-        tab: bool,
-    },
-    Adopted {
-        control: Arc<dyn SessionControl>,
-        resources: SessionResourceSlot,
-        media: MediaStore,
-    },
+/// The session's side of what its pump reads besides its events.
+pub(crate) struct PumpSource {
+    runs: Receiver<InteractiveRun>,
+    cancels: Arc<RunCancels>,
+    pub(crate) queue: SessionQueue,
+    /// Where the session's background tasks are found, which a boundary may replace.
+    resources: SessionResourceSlot,
+    /// Where the echo of a prompt a run took keeps its images.
+    media: MediaStore,
+    /// A tab runs the session, whose agent asks its questions itself rather than through the
+    /// client's question tools, so the pump shows them to the session's clients and tells
+    /// them who settled each.
+    tab: bool,
+    /// A tab runs the session in a slot it may publish, so the pump shows the session's clients
+    /// the prompts the tab sends itself.
+    slot: bool,
 }
 
 impl PumpSource {
-    /// Whether the agent asks its questions itself rather than through the client's question
-    /// tools, so the pump shows them to the session's clients and tells them who settled each.
-    fn shows_native_questions(&self) -> bool {
-        matches!(self, Self::Adopted { .. } | Self::Spawned { tab: true, .. })
-    }
-
     async fn announced(&self) -> Wake {
-        match self {
-            Self::Spawned { runs, .. } => runs
-                .recv_async()
-                .await
-                .map_or(Wake::Unannounced, |run| Wake::Announced(Box::new(run))),
-            Self::Adopted { .. } => future::pending().await,
-        }
+        self.runs
+            .recv_async()
+            .await
+            .map_or(Wake::Unannounced, |run| Wake::Announced(Box::new(run)))
     }
 
     fn waiting(&self) -> Vec<InteractiveRun> {
-        match self {
-            Self::Spawned { runs, .. } => runs.try_iter().collect(),
-            Self::Adopted { .. } => Vec::new(),
-        }
+        self.runs.try_iter().collect()
     }
 
-    /// Tells every connection attached to session `sid` what its queue
-    /// holds now. Another owner's queue is announced once it lists it.
+    /// Tells every connection attached to session `sid` what its queue holds now.
     fn announce_queue(&self, outbound: &Outbound, sid: &SessionId) {
-        match self {
-            Self::Spawned { queue, .. } => {
-                announce_queue(outbound, sid, &queue_listing(queue.listing()));
-            }
-            Self::Adopted { control, .. } => {
-                let (reply, listed) = ControlReply::channel();
-                if control
-                    .request(SessionCommand::Queue(QueueRequest::List { reply }).into())
-                    .is_err()
-                {
-                    return;
-                }
-                let (outbound, sid) = (outbound.clone(), sid.clone());
-                smol::spawn(async move {
-                    if let Ok(Ok(listing)) = listed.recv_async().await {
-                        announce_queue(&outbound, &sid, &queue_listing(listing));
-                    }
-                })
-                .detach();
-            }
-        }
+        announce_queue(outbound, sid, &queue_listing(self.queue.listing()));
     }
 
     fn cancel(&self, run_id: u64) {
-        match self {
-            Self::Spawned { cancels, .. } => {
-                cancels.cancel(CancelTarget::Run(run_id));
-            }
-            Self::Adopted { control, .. } => {
-                let _ = control.request(
-                    SessionCommand::CancelRun {
-                        target: CancelTarget::Run(run_id),
-                        reply: ControlReply::ignored(),
-                    }
-                    .into(),
-                );
-            }
-        }
+        self.cancels.cancel(CancelTarget::Run(run_id));
     }
 }
 
 impl EventPump {
     #[cfg(test)]
     fn with_cancels(mut self, run_cancels: Arc<RunCancels>) -> Self {
-        if let PumpSource::Spawned { cancels, .. } = &mut self.source {
-            *cancels = run_cancels;
-        }
+        self.source.cancels = run_cancels;
         self
     }
 
     #[cfg(test)]
     fn with_runs(mut self, receiver: Receiver<InteractiveRun>) -> Self {
-        if let PumpSource::Spawned { runs, .. } = &mut self.source {
-            *runs = receiver;
-        }
+        self.source.runs = receiver;
         self
     }
 
@@ -955,12 +833,7 @@ impl EventPump {
             let wake: Result<Envelope, Wake> = future::or(
                 async {
                     match events.recv_event_async().await {
-                        Ok(SessionEvent::Envelope(event)) => {
-                            if matches!(source, PumpSource::Adopted { .. }) {
-                                outbound.event_sequence(&sid, event.sequence);
-                            }
-                            Ok(event.into_envelope())
-                        }
+                        Ok(SessionEvent::Envelope(event)) => Ok(event.into_envelope()),
                         Ok(SessionEvent::Boundary(snapshot)) => Err(Wake::Boundary(snapshot)),
                         Err(_) => Err(Wake::Ended),
                     }
@@ -1044,20 +917,18 @@ impl EventPump {
                     locked(&pending)
                         .turns
                         .boundary(snapshot.first_run_id, &outbound);
-                    if let PumpSource::Adopted { resources, .. } = &source {
-                        let current = resources.load().background.clone();
-                        let unchanged = match (&background, &current) {
-                            (Some(before), Some(after)) => before.same_runtime(after),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if !unchanged {
-                            drop(task_watch.take());
-                            background = current;
-                            child.replace_background(background.clone());
-                            ends = child.task_ends();
-                            task_watch = watch(&background, &ends);
-                        }
+                    let current = source.resources.load().background.clone();
+                    let unchanged = match (&background, &current) {
+                        (Some(before), Some(after)) => before.same_runtime(after),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !unchanged {
+                        drop(task_watch.take());
+                        background = current;
+                        child.replace_background(background.clone());
+                        ends = child.task_ends();
+                        task_watch = watch(&background, &ends);
                     }
                     turn_run = None;
                     answerless.clear();
@@ -1132,7 +1003,7 @@ impl EventPump {
             if let AgentEvent::SessionState(_) | AgentEvent::AsideStep(_) = &event {
                 continue;
             }
-            if source.shows_native_questions() {
+            if source.tab {
                 match &event {
                     AgentEvent::Question(question) => {
                         present_native_question(
@@ -1507,53 +1378,6 @@ impl TurnOutput<'_> {
         owned.then(|| locked(self.pending).turns.meta()).flatten()
     }
 
-    /// A session another owner runs shows the prompt stored under `group`
-    /// as its history holds it, once `run` took it in.
-    fn admitted(
-        &self,
-        group: CaudraId,
-        run: u64,
-        registry: &ToolRegistry,
-        cwd: &Path,
-        home: Option<&Path>,
-    ) {
-        let PumpSource::Adopted {
-            resources, media, ..
-        } = self.source
-        else {
-            self.admit(group, run, None);
-            return;
-        };
-        let admission = locked(self.pending).turns.admitted(group, run);
-        let (skips, meta) = match admission {
-            Some(admission) => {
-                self.outbound
-                    .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
-                (admission.echo_skips, Some(admission.meta))
-            }
-            None => (None, None),
-        };
-        let snapshot = resources.load().history.load_full();
-        let items = snapshot
-            .messages
-            .iter()
-            .filter(|item| item.group_id == group)
-            .cloned()
-            .collect();
-        match History::restored(items) {
-            Ok(history) => {
-                for update in translate::replay_history(registry, &history, cwd, home, Some(media))
-                {
-                    if matches!(update, SessionUpdate::UserMessageChunk(_)) {
-                        self.outbound
-                            .run_update(self.sid, Some(run), update, meta.clone(), skips);
-                    }
-                }
-            }
-            Err(error) => warn!(%group, %error, "admitted prompt could not be projected"),
-        }
-    }
-
     /// Calls still open when their turn ends never finish, so the client is
     /// told they failed before it reads the turn's answer. A plan one of them
     /// was still writing is withdrawn with it.
@@ -1589,27 +1413,60 @@ impl TurnOutput<'_> {
     /// wait in the queue, when the session owes it an answer.
     fn admit(&self, group: CaudraId, run: u64, taken: Option<Taken<'_>>) -> Option<bool> {
         let admission = locked(self.pending).turns.admitted(group, run)?;
-        if let PumpSource::Spawned { media, .. } = self.source {
-            if admission.starts {
-                self.outbound
-                    .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
-            }
-            let skips = admission.echo_skips;
-            if let Some((text, images)) = taken
-                && skips.is_none_or(|skipped| self.outbound.reaches_beyond(skipped))
-            {
-                for update in translate::prompt_echo(group, text, images, media) {
-                    self.outbound.run_update(
-                        self.sid,
-                        Some(run),
-                        update,
-                        Some(admission.meta.clone()),
-                        skips,
-                    );
-                }
+        if admission.starts {
+            self.outbound
+                .turn_started(self.sid, admission.shown_by, &admission.prompt_id);
+        }
+        let skips = admission.echo_skips;
+        if let Some((text, images)) = taken
+            && skips.is_none_or(|skipped| self.outbound.reaches_beyond(skipped))
+        {
+            for update in translate::prompt_echo(group, text, images, &self.source.media) {
+                self.outbound.run_update(
+                    self.sid,
+                    Some(run),
+                    update,
+                    Some(admission.meta.clone()),
+                    skips,
+                );
             }
         }
         Some(admission.waited)
+    }
+
+    /// Marks the prompt stored under `group` taken in by `run`. A prompt a slot's tab sent
+    /// itself, which no client's echo shows, is shown to the session's clients as storage
+    /// replays it.
+    fn admitted(
+        &self,
+        group: CaudraId,
+        run: u64,
+        registry: &ToolRegistry,
+        cwd: &Path,
+        home: Option<&Path>,
+    ) {
+        if self.admit(group, run, None).is_some() || !self.source.slot {
+            return;
+        }
+        let snapshot = self.source.resources.load().history.load_full();
+        let items = snapshot
+            .messages
+            .iter()
+            .filter(|item| item.group_id == group)
+            .cloned()
+            .collect();
+        match History::restored(items) {
+            Ok(history) => {
+                let media = Some(&self.source.media);
+                for update in translate::replay_history(registry, &history, cwd, home, media) {
+                    if matches!(update, SessionUpdate::UserMessageChunk(_)) {
+                        self.outbound
+                            .run_update(self.sid, Some(run), update, None, None);
+                    }
+                }
+            }
+            Err(error) => warn!(%group, %error, "a tab's prompt could not be shown"),
+        }
     }
 
     /// Answers every prompt the ended turn took in.
@@ -1790,7 +1647,7 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
-    use caudra_agent::session::control::SessionRequest;
+
     use caudra_agent::session::{
         SelectedMode, SessionEvents, SessionGoal, SessionReadResources, SessionSelection,
         SessionStateChange,
@@ -1946,12 +1803,19 @@ mod tests {
         let session_id = SessionId::from(SessionRef::generate().to_string());
         EventPump {
             events,
-            source: PumpSource::Spawned {
+            source: PumpSource {
                 runs: flume::unbounded().1,
                 cancels: Arc::default(),
                 queue: AgentQueue::detached().queue,
+                resources: SessionResourceSlot::new(SessionReadResources {
+                    history: Arc::default(),
+                    answers: Arc::default(),
+                    background: None,
+                    workflow: None,
+                }),
                 media: MediaStore::new(&state_dir()),
                 tab: false,
+                slot: false,
             },
             drain_timeout: DRAIN_TIMEOUT,
             outbound,
@@ -1983,19 +1847,15 @@ mod tests {
 
     #[test_case(false; "previously_unavailable")]
     #[test_case(true; "replacement_runtime")]
-    fn adopted_task_reads_and_notifications_follow_the_replacement_background(present: bool) {
+    fn task_reads_and_notifications_follow_the_replacement_background(present: bool) {
         smol::block_on(Box::pin(async {
             let mut test = Box::new(TestServer::with_session());
-            let _requests = test.adopt_session_control();
             let temp = TempDir::new().unwrap();
             let storage = StateDir::from_path(temp.path().to_path_buf());
             let mut stored = StoredSession::new(FAST_SPEC, temp.path().to_str().unwrap());
             stored.id = test.session().owner.session().id();
             stored.save(&storage).unwrap();
-            let resources = match &test.session().owner {
-                Owner::Adopted { resources, .. } => resources.live.clone(),
-                _ => unreachable!(),
-            };
+            let resources = test.session().owner.handle().resources.clone();
             let retired = if present {
                 Some(
                     BackgroundTasks::spawn(storage.clone(), stored.id)
@@ -2012,8 +1872,14 @@ mod tests {
             test.server.outbound.structured(true);
             test.session().outbound.structured(true);
             test.session_mut().child_tier = ChildTier::Vendor;
-            let events = test.session().owner.events().clone();
-            let pump = smol::spawn(test.session_mut().event_pump(no_server(), None).run());
+            let (_sender, events, _) = SessionEvents::channel(Default::default());
+            let pump = smol::spawn(
+                EventPump {
+                    events: events.subscribe(),
+                    ..test.session_mut().event_pump(no_server(), None)
+                }
+                .run(),
+            );
             let replacement = BackgroundTasks::spawn(storage, stored.id).await.unwrap();
             let current = Arc::new(SessionReadResources {
                 background: Some(replacement.clone()),
@@ -2025,16 +1891,10 @@ mod tests {
             let boundary = native_question_frame(&test.frames).await;
             assert_eq!(boundary["method"], BOUNDARY_METHOD);
             let outbound = test.session().outbound.clone();
-            let (reading, subscription) =
-                outbound.begin_live_replay(&test.server.outbound, &test.sid, &events);
+            let mut reading = outbound.begin_replay();
+            reading.pause(&test.server.outbound, events.snapshot().sequence);
             outbound
-                .attach_live_snapshot(
-                    &test.server.outbound,
-                    &test.sid,
-                    Vec::new(),
-                    subscription.snapshot.sequence,
-                    HashSet::new(),
-                )
+                .attach_snapshot(&test.server.outbound, &test.sid, Vec::new(), None)
                 .unwrap();
             drop(reading);
             let (release, released) = flume::bounded::<()>(1);
@@ -2156,54 +2016,6 @@ mod tests {
         }
     }
 
-    /// Who owns a session whose agent asks its questions itself.
-    #[derive(Clone, Copy)]
-    enum NativeAsker {
-        Adopted,
-        Tab,
-    }
-
-    impl NativeAsker {
-        /// Who `connection`'s answer is credited to: the controller it holds, whoever owns the
-        /// session.
-        fn credits(self, connection: ConnectionId) -> Answerer {
-            Answerer::Controller {
-                label: format!("ACP {connection}"),
-            }
-        }
-
-        /// Whether the connection that answered first is told the question was resolved too.
-        fn dismisses_winner(self) -> bool {
-            matches!(self, Self::Adopted)
-        }
-    }
-
-    /// Hands the test session to `asker`. An adopted owner's control stays open while the
-    /// returned receiver lives.
-    fn asked_by(test: &mut TestServer, asker: NativeAsker) -> Option<Receiver<SessionRequest>> {
-        match asker {
-            NativeAsker::Adopted => Some(test.adopt_session_control()),
-            NativeAsker::Tab => {
-                test.session_mut().tab = true;
-                None
-            }
-        }
-    }
-
-    #[test_case(false, false, QuestionDelivery::Blocking; "acp_answers_blocking")]
-    #[test_case(true, false, QuestionDelivery::Blocking; "native_answers_blocking")]
-    #[test_case(false, false, QuestionDelivery::Deferrable; "acp_answers_deferrable")]
-    #[test_case(true, false, QuestionDelivery::Deferred { task_id: TASK_CALL.into(), docked: true }; "native_answers_deferred")]
-    #[test_case(false, true, QuestionDelivery::Blocking; "acp_answers_subagent")]
-    #[test_case(true, true, QuestionDelivery::Blocking; "native_answers_subagent")]
-    fn adopted_native_questions_replay_and_resolve_without_broadcasting_answers(
-        native_wins: bool,
-        subagent: bool,
-        delivery: QuestionDelivery,
-    ) {
-        native_questions_replay_and_resolve(NativeAsker::Adopted, native_wins, subagent, delivery);
-    }
-
     #[test_case(false, false, QuestionDelivery::Blocking; "acp_answers_blocking")]
     #[test_case(true, false, QuestionDelivery::Blocking; "native_answers_blocking")]
     #[test_case(false, false, QuestionDelivery::Deferrable; "acp_answers_deferrable")]
@@ -2215,18 +2027,17 @@ mod tests {
         subagent: bool,
         delivery: QuestionDelivery,
     ) {
-        native_questions_replay_and_resolve(NativeAsker::Tab, native_wins, subagent, delivery);
+        native_questions_replay_and_resolve(native_wins, subagent, delivery);
     }
 
     fn native_questions_replay_and_resolve(
-        asker: NativeAsker,
         native_wins: bool,
         subagent: bool,
         delivery: QuestionDelivery,
     ) {
         smol::block_on(async {
             let mut test = Box::new(TestServer::with_session());
-            let _control = asked_by(&mut test, asker);
+            test.session_mut().tab = true;
             let (publisher, _, events) = SessionEvents::channel(Default::default());
             let pump = EventPump {
                 events,
@@ -2283,7 +2094,12 @@ mod tests {
                 (Answerer::User, ConnectionId::TEST)
             } else {
                 test.server.server.handle_response(other, &raw);
-                (asker.credits(other), other)
+                (
+                    Answerer::Controller {
+                        label: format!("ACP {other}"),
+                    },
+                    other,
+                )
             };
             test.server.handle_response(&raw);
             test.server.server.handle_response(other, &raw);
@@ -2299,7 +2115,7 @@ mod tests {
 
             for (connection, frames) in [(ConnectionId::TEST, &test.frames), (other, &other_frames)]
             {
-                if asker.dismisses_winner() || connection != first_response {
+                if connection != first_response {
                     let dismissal = native_question_frame(frames).await;
                     // An ACP response may dismiss the cards before the native winner's event is pumped.
                     assert_eq!(dismissal["method"], REQUEST_RESOLVED_METHOD);
@@ -2338,20 +2154,14 @@ mod tests {
 
     #[test_case(true; "answered_natively")]
     #[test_case(false; "withdrawn_natively")]
-    fn adopted_native_questions_dismiss_cards_without_an_acp_response(answered: bool) {
-        native_questions_dismiss_cards(NativeAsker::Adopted, answered);
-    }
-
-    #[test_case(true; "answered_natively")]
-    #[test_case(false; "withdrawn_natively")]
     fn tab_native_questions_dismiss_cards_without_an_acp_response(answered: bool) {
-        native_questions_dismiss_cards(NativeAsker::Tab, answered);
+        native_questions_dismiss_cards(answered);
     }
 
-    fn native_questions_dismiss_cards(asker: NativeAsker, answered: bool) {
+    fn native_questions_dismiss_cards(answered: bool) {
         smol::block_on(async {
             let mut test = Box::new(TestServer::with_session());
-            let _control = asked_by(&mut test, asker);
+            test.session_mut().tab = true;
             let (other, other_frames) = test.connect();
             assert!(
                 test.session()

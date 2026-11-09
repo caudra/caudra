@@ -15,7 +15,6 @@ use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 
 use crate::child_work::META_CHILD_WORK;
-use crate::owner::Owner;
 use crate::session::SessionState;
 use crate::translate::META_NAMESPACE;
 use crate::turn::META_STEERING;
@@ -104,9 +103,6 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
                 "queue" | "queue/messageId" | "queue/lanes" => &[UnsupportedControl::Queue],
-                "session/fork" if matches!(state.owner, Owner::Adopted { fork: None, .. }) => {
-                    return false;
-                }
                 "session/fork" => &[UnsupportedControl::Fork],
                 "session/rewind" => &[UnsupportedControl::Rewind],
                 "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
@@ -118,24 +114,13 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
                     UnsupportedControl::GoalState,
                     UnsupportedControl::GoalAdmission,
                 ],
-                "autopilot" if state.owner.spawned().is_some() => &[UnsupportedControl::Autopilot],
-                "autopilot" => &[
-                    UnsupportedControl::Autopilot,
-                    UnsupportedControl::GoalAdmission,
-                ],
+                "autopilot" => &[UnsupportedControl::Autopilot],
                 "session/revert" => &[UnsupportedControl::Revert],
                 "session/unrevert" => &[UnsupportedControl::Unrevert],
                 "session/liveSwitch" => &[UnsupportedControl::LiveSwitch],
                 "session/retryNow" => &[UnsupportedControl::RetryNow],
-                "session/compact" if matches!(state.owner, Owner::Adopted { .. }) => {
-                    &[UnsupportedControl::Queue, UnsupportedControl::Compact]
-                }
                 "session/compact" => &[UnsupportedControl::Compact],
-                "session/cancel" if state.owner.spawned().is_some() => {
-                    &[UnsupportedControl::CancelAll]
-                }
-                "session/cancel" => &[UnsupportedControl::CancelRun],
-                BTW_NEW_THREAD_FEATURE if state.owner.spawned().is_none() => return false,
+                "session/cancel" => &[UnsupportedControl::CancelAll],
                 "btw" | "btw/shared" | "btw/tasks" | BTW_NEW_THREAD_FEATURE => {
                     &[UnsupportedControl::AsideThreads]
                 }
@@ -421,18 +406,6 @@ mod tests {
             "automation",
         ] {
             assert!(!features.contains(&feature), "{feature}");
-        }
-    }
-
-    #[test]
-    fn adoption_does_not_advertise_a_fork_without_owner_handoff() {
-        let mut test = TestServer::with_session();
-        let _requests = test.adopt_session_control();
-        let features = session_features(test.session());
-        assert!(!features.contains(&"session/fork"));
-        assert!(!features.contains(&BTW_NEW_THREAD_FEATURE));
-        for feature in SESSION_CONTROLS.into_iter().chain(["btw", "btw/shared"]) {
-            assert!(features.contains(&feature), "{feature}");
         }
     }
 

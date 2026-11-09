@@ -280,10 +280,7 @@ async fn stop_session(
     release: LeaseRelease,
 ) -> Option<FailedRuntime> {
     let outbound = state.outbound.clone();
-    let Some((lease, guard)) = state.stop().await else {
-        outbound.end_activity();
-        return None;
-    };
+    let (lease, guard) = state.stop().await;
     let failure = match guard {
         Some(guard) => smol::unblock(move || shut_down(session, guard)).await,
         None => None,
@@ -568,9 +565,7 @@ impl StartReport {
     fn send(self, mut result: Result<Started, AcpError>, resolved: Resolved) {
         let failure = match &mut result {
             Ok(started) => {
-                if let Owner::Spawned { guard, .. } = &mut started.state.owner {
-                    *guard = resolved;
-                }
+                *started.state.owner.guard_mut() = resolved;
                 None
             }
             Err(_) => resolved.and_then(|guard| shut_down(self.session.clone(), guard)),
@@ -1402,13 +1397,7 @@ impl Starter<'_> {
 /// A load names the local directory the session works in now, so a client
 /// that reloads follows a move whose boundary notice it never heard.
 pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
-    let mut meta = methods::session_meta(
-        state,
-        state
-            .owner
-            .spawned()
-            .and_then(|handle| interrupted_meta(handle, true)),
-    );
+    let mut meta = methods::session_meta(state, interrupted_meta(state.owner.handle(), true));
     if !state.remote {
         meta.entry(META_NAMESPACE.to_owned())
             .or_insert_with(|| json!({}))[META_CWD] = json!(state.cwd);
@@ -1446,10 +1435,7 @@ fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> Agen
             .config_options(state.hand_over_options(model_specs))
             .meta(methods::session_meta(
                 state,
-                state
-                    .owner
-                    .spawned()
-                    .and_then(|handle| interrupted_meta(handle, tells)),
+                interrupted_meta(state.owner.handle(), tells),
             )),
     )
 }

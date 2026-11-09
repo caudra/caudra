@@ -76,7 +76,7 @@ pub(crate) struct Claims {
     waiting: Vec<Waiter>,
 }
 
-/// What the owner of an adopted session answered a removal asking it to
+/// What the front end of a tab's session answered a removal asking it to
 /// leave the worktree, with the order that tells it to go or, dropped, to
 /// stay.
 pub(crate) struct Agreement {
@@ -85,7 +85,7 @@ pub(crate) struct Agreement {
     pub(crate) answer: Result<(), ControlError>,
 }
 
-/// What the owners of a removal's adopted sessions answered, with every
+/// What the front ends of a removal's tab sessions answered, with every
 /// session the removal asked about.
 pub(crate) struct Vacated {
     pub(crate) claim: u64,
@@ -151,9 +151,9 @@ impl WorktreeClaim {
     }
 
     /// Closes each of `sessions` the host has open, in one step of its loop,
-    /// unless one is busy, then answers once each has closed. The owner of
-    /// an adopted one moves its tab to `destination`, the main checkout,
-    /// instead when it can, once it agreed, which it refuses when its save
+    /// unless one is busy, then answers once each has closed. A tab's front
+    /// end moves its tab to `destination`, the main checkout, instead when
+    /// it can, once it agreed, which it refuses when its save
     /// is not stored by `agree_by`. A request the host takes later finds
     /// them closed or moved.
     pub fn close_idle(

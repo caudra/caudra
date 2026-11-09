@@ -11,20 +11,20 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use flume::WeakSender;
 use serde_json::{Value, json};
 
-use crate::adopting::{NewSession, NewSessionError, OwnerModel, SessionOwnership, admit_new};
 use crate::claims::ClaimedRoots;
 use crate::errors::{internal, invalid_request, request_cancelled};
 use crate::fork::{NO_HANDOFF, OwnerFork, fork_response};
 use crate::lifecycle::{LeaseRelease, StartContext};
 use crate::methods;
 use crate::outbound::{Caller, ConnectionId, Outbound};
-use crate::owner::AdoptError;
+use crate::ownership::{NewSession, NewSessionError, OwnerModel, SessionOwnership, admit_new};
 use crate::policy::NEW_SESSIONS_OFF;
 use crate::server::{Incoming, Server, SessionSlot};
 use crate::session::SessionState;
 
 const WITHDRAWN: &str = "withdrawn";
 pub(crate) const TAB_SESSION: &str = "a tab runs this session; close the tab to delete it";
+const WRONG_SESSION: &str = "the session's event hub names a different session";
 
 pub type TabFuture = BoxFuture<'static, Result<CaudraId, NewSessionError>>;
 
@@ -274,7 +274,7 @@ impl Server {
                     .await
                     .map_err(NewSessionError::into_acp)?;
                 if opened != expected {
-                    return Err(internal(&AdoptError::WrongSession));
+                    return Err(internal(WRONG_SESSION));
                 }
                 Ok(SessionId::from(opened.to_string()))
             }
@@ -319,7 +319,7 @@ impl Server {
                         .await
                         .map_err(NewSessionError::into_acp)?;
                     if opened != expected {
-                        return Err(internal(&AdoptError::WrongSession));
+                        return Err(internal(WRONG_SESSION));
                     }
                     Ok(SessionId::from(opened.to_string()))
                 })

@@ -906,7 +906,6 @@ mod tests {
         late: bool,
     ) {
         let mut test = Box::new(TestServer::with_session());
-        let _requests = test.adopt_session_control();
         test.session_mut().outbound = Outbound::unattached();
         let (limited, frames) = test.connect_taking(max_line);
         if !late {

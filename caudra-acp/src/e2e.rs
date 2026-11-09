@@ -46,6 +46,7 @@ use tempfile::TempDir;
 
 use crate::activity::ActivitySink;
 use crate::lifecycle::STOP_WITHIN;
+use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Discovery, serve_on};
 use crate::tabs::TabChannel;
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestAccounts};
@@ -831,17 +832,33 @@ impl Host {
     /// A client past `initialize` that takes lines of at most `max_line`
     /// bytes, as a browser does.
     fn connect_taking(&self, max_line: usize) -> Client {
-        let mut client = self.connect_limited_through(max_line, None, |pipe| pipe);
+        let mut client = self.connect_limited_through(max_line, None, None, |pipe| pipe);
         client.initialize_as(&json!({}));
         client
     }
 
     /// A client past `initialize` whom its hub names `controller`.
     fn connect_held_by(&self, controller: &str) -> Client {
+        let mut client = self.connect_limited_through(
+            UNLIMITED_LINE_BYTES,
+            Some(controller.into()),
+            None,
+            |pipe| pipe,
+        );
+        client.initialize_as(&json!({}));
+        client
+    }
+
+    /// A client past `initialize` from a hub, held to whatever `policy` says at each message.
+    fn connect_under(&self, policy: &Arc<Mutex<ConnectionPolicy>>) -> Client {
+        let policy = Arc::clone(policy);
+        let source: PolicySource = Arc::new(move || RemotePolicy {
+            connection: locked(&policy).clone(),
+            paused: false,
+            enabled: true,
+        });
         let mut client =
-            self.connect_limited_through(UNLIMITED_LINE_BYTES, Some(controller.into()), |pipe| {
-                pipe
-            });
+            self.connect_limited_through(UNLIMITED_LINE_BYTES, None, Some(source), |pipe| pipe);
         client.initialize_as(&json!({}));
         client
     }
@@ -852,13 +869,14 @@ impl Host {
         &self,
         output: impl FnOnce(PipeWriter) -> W,
     ) -> Client {
-        self.connect_limited_through(UNLIMITED_LINE_BYTES, None, output)
+        self.connect_limited_through(UNLIMITED_LINE_BYTES, None, None, output)
     }
 
     fn connect_limited_through<W: Write + Send + 'static>(
         &self,
         max_line: usize,
         controller: Option<String>,
+        policy: Option<PolicySource>,
         output: impl FnOnce(PipeWriter) -> W,
     ) -> Client {
         let pipes = Pipes::new();
@@ -867,7 +885,7 @@ impl Host {
             Unblock::new(output(pipes.server_out)),
             max_line,
             controller,
-            None,
+            policy,
         );
         Client {
             input: Some(pipes.input),
@@ -4715,23 +4733,26 @@ mod tests {
         });
     }
 
-    /// An owner outside the host's loop, such as the TUI opening a tab,
-    /// finds a claimed worktree being removed, anywhere inside it, until
-    /// the claim is dropped.
+    /// A front end opening a tab outside the host's loop finds a claimed
+    /// worktree being removed, anywhere inside it, until the claim is
+    /// dropped.
     #[test]
-    fn an_adopter_finds_a_claimed_worktree_being_removed_until_the_claim_goes() {
+    fn a_front_end_finds_a_claimed_worktree_being_removed_until_the_claim_goes() {
         isolated(|| {
             let host = Host::start();
             let client = host.connect();
             let (cwd, _script) = client.project(PROJECT);
             let inside = cwd.join(NESTED_DIR);
-            let adopter = host.host.adopter();
+            let publisher = host.host.publisher();
             let claim = smol::block_on(host.host.claim(&cwd)).unwrap();
 
-            let while_claimed = (adopter.being_removed(&cwd), adopter.being_removed(&inside));
+            let while_claimed = (
+                publisher.being_removed(&cwd),
+                publisher.being_removed(&inside),
+            );
             drop(claim);
             smol::block_on(host.host.sessions());
-            let after = adopter.being_removed(&cwd);
+            let after = publisher.being_removed(&cwd);
 
             assert_eq!(while_claimed, (true, true));
             assert!(!after);

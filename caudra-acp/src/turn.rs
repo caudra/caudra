@@ -243,8 +243,6 @@ pub(crate) enum TurnEnd {
 /// in ends, or when it leaves the queue untaken.
 #[derive(Default)]
 pub(crate) struct Turns {
-    /// Its owner runs it, whose controllers every update names.
-    adopted: bool,
     controllers: HashMap<ConnectionId, Controller>,
     pub(crate) prompts: Vec<Prompt>,
     /// A retry waiting on its rewind, before its prompt reaches the queue.
@@ -255,13 +253,6 @@ pub(crate) struct Turns {
 }
 
 impl Turns {
-    pub(crate) fn adopted() -> Self {
-        Self {
-            adopted: true,
-            ..Self::default()
-        }
-    }
-
     /// Who holds `connection`, as `outbound`, the session's, names it.
     pub(crate) fn controller(
         &mut self,
@@ -289,10 +280,6 @@ impl Turns {
         self.controllers.remove(&connection);
     }
 
-    pub(crate) fn take_controllers(&mut self) -> Vec<Controller> {
-        mem::take(&mut self.controllers).into_values().collect()
-    }
-
     /// A run took in one of its prompts.
     pub(crate) fn active(&self) -> bool {
         self.prompts.iter().any(|prompt| prompt.run.is_some())
@@ -314,24 +301,22 @@ impl Turns {
     }
 
     /// Refuses a prompt sent `delivery` while a retry waits on its rewind,
-    /// and in a session Caudra runs itself, as a turn running refuses it:
-    /// one sent to start a turn while one is owed, unless the client
-    /// cancelled it and nothing waits behind it yet, and a steer once the
-    /// turn it would join was cancelled.
+    /// and as a turn running refuses it: one sent to start a turn while one
+    /// is owed, unless the client cancelled it and nothing waits behind it
+    /// yet, and a steer once the turn it would join was cancelled.
     pub(crate) fn admits(&self, delivery: Delivery) -> Result<(), AcpError> {
         let refused = self.retry.is_some()
-            || (!self.adopted
-                && match delivery {
-                    Delivery::Start => {
-                        (self.active() && !self.cancelled)
-                            || self
-                                .prompts
-                                .iter()
-                                .any(|prompt| prompt.leads() && prompt.run.is_none())
-                    }
-                    Delivery::Steer => self.cancelled,
-                    Delivery::Queue | Delivery::Interrupt => false,
-                });
+            || match delivery {
+                Delivery::Start => {
+                    (self.active() && !self.cancelled)
+                        || self
+                            .prompts
+                            .iter()
+                            .any(|prompt| prompt.leads() && prompt.run.is_none())
+                }
+                Delivery::Steer => self.cancelled,
+                Delivery::Queue | Delivery::Interrupt => false,
+            };
         if refused {
             return Err(invalid_request(PROMPT_ACTIVE));
         }
@@ -388,8 +373,7 @@ impl Turns {
     }
 
     /// The `_meta` every update of the turn carries: the prompt its run took
-    /// in, or else, in a session Caudra runs itself, the one waiting to
-    /// start it.
+    /// in, or else the one waiting to start it.
     pub(crate) fn meta(&self) -> Option<Meta> {
         self.turn_prompt().map(|prompt| prompt.meta())
     }
@@ -400,11 +384,9 @@ impl Turns {
     }
 
     fn turn_prompt(&self) -> Option<&Prompt> {
-        let running = self.prompts.iter().find(|prompt| prompt.run.is_some());
-        if self.adopted {
-            return running;
-        }
-        running
+        self.prompts
+            .iter()
+            .find(|prompt| prompt.run.is_some())
             .or_else(|| self.prompts.iter().find(|prompt| prompt.leads()))
             .or(self.retry.as_ref())
     }
@@ -417,13 +399,12 @@ impl Turns {
             .prompts
             .iter()
             .any(|prompt| prompt.run == Some(run) && prompt.group != group);
-        let adopted = self.adopted;
         let prompt = self
             .prompts
             .iter_mut()
             .find(|prompt| prompt.group == group)?;
         prompt.run = Some(run);
-        let starts = adopted || (leads && !mem::replace(&mut prompt.started, true));
+        let starts = leads && !mem::replace(&mut prompt.started, true);
         Some(Admission {
             shown_by: prompt.delivery.shown_by(prompt.caller.connection),
             prompt_id: prompt.identity.id.clone(),
@@ -636,13 +617,71 @@ impl CancelSignal {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol_schema::v1::ErrorCode;
+    use agent_client_protocol_schema::v1::{ErrorCode, RequestId};
     use test_case::test_case;
 
     use super::*;
+    use crate::test_support::TestServer;
 
     const CLIENT_PROMPT_ID: &str = "client-prompt-1";
+    const LEADING_PROMPT_ID: &str = "client-prompt-2";
     const MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+    const CONTROLLER_LABEL: &str = "ACP 1";
+    const RUN: u64 = 4;
+
+    fn prompt(id: &str, delivery: Delivery) -> Prompt {
+        Prompt::new(
+            CaudraId::generate(),
+            Caller {
+                connection: ConnectionId::TEST,
+                request: RequestId::Number(1),
+            },
+            PromptDirective {
+                identity: PromptIdentity::new(id.into()),
+                delivery,
+                message: None,
+            },
+            Controller {
+                id: CaudraId::generate(),
+                label: CONTROLLER_LABEL.into(),
+            },
+            false,
+        )
+    }
+
+    #[test]
+    fn a_steer_after_a_cancel_is_refused_while_a_queued_prompt_is_not() {
+        let test = TestServer::with_session();
+        let mut turns = Turns::default();
+        let running = prompt(CLIENT_PROMPT_ID, Delivery::Start);
+        let group = running.group;
+        turns.push(running).unwrap();
+        turns.admitted(group, RUN);
+        assert!(turns.admits(Delivery::Steer).is_ok());
+
+        assert!(turns.cancel(&test.session().outbound, None));
+
+        let refused = turns.admits(Delivery::Steer).unwrap_err();
+        assert_eq!(refused.message, PROMPT_ACTIVE);
+        assert!(turns.admits(Delivery::Queue).is_ok());
+    }
+
+    #[test_case(false; "waiting_prompt")]
+    #[test_case(true; "retry")]
+    fn a_turn_no_run_took_yet_is_named_by_the_prompt_that_leads_it(retry: bool) {
+        let mut turns = Turns::default();
+        turns
+            .push(prompt(CLIENT_PROMPT_ID, Delivery::Queue))
+            .unwrap();
+        let leading = prompt(LEADING_PROMPT_ID, Delivery::Start);
+        if retry {
+            turns.wait_for_rewind(leading);
+        } else {
+            turns.push(leading).unwrap();
+        }
+
+        assert_eq!(turns.prompt_id().as_deref(), Some(LEADING_PROMPT_ID));
+    }
 
     #[test_case(json!({META_PROMPT_ID: CLIENT_PROMPT_ID, META_NAMESPACE: {META_DELIVERY: DELIVERY_STEER}}), Some(CLIENT_PROMPT_ID), Delivery::Steer ; "client_id_and_steer")]
     #[test_case(json!({META_NAMESPACE: {META_DELIVERY: DELIVERY_QUEUE}}), None, Delivery::Queue ; "queue")]

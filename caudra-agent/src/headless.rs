@@ -4346,6 +4346,27 @@ enum TransitionRequest {
     Swap(Box<BoundarySwap>),
 }
 
+/// The rewinds a test session was asked for, each waiting on the test's answer.
+#[cfg(debug_assertions)]
+pub struct HeldRewinds(flume::Receiver<TransitionRequest>);
+
+#[cfg(debug_assertions)]
+impl HeldRewinds {
+    /// The next rewind asked for: the prompt it targets and where its answer goes.
+    pub async fn next(
+        &self,
+    ) -> (
+        Option<CaudraId>,
+        flume::Sender<Result<BeforePrompt, RewindError>>,
+    ) {
+        match self.0.recv_async().await {
+            Ok(TransitionRequest::Rewind { message, response }) => (message, response),
+            Ok(_) => panic!("the session was asked for a transition other than a rewind"),
+            Err(_) => panic!("the session ended before it was asked to rewind"),
+        }
+    }
+}
+
 /// Where a client that opens the session's transition boundaries itself hands
 /// the session each swap, which the session's loop takes up as the client's
 /// own loop did.
@@ -5210,6 +5231,14 @@ impl InteractiveHandle {
     pub fn with_vacate_hook(mut self, hook: Arc<dyn VacateHook>) -> Self {
         self.vacate_hook = Some(hook);
         self
+    }
+
+    /// Hands each rewind this session is asked for to the returned [`HeldRewinds`] to answer.
+    #[cfg(debug_assertions)]
+    pub fn holding_rewinds(mut self) -> (Self, HeldRewinds) {
+        let (transitions, held) = flume::unbounded();
+        self.transition_tx = transitions;
+        (self, HeldRewinds(held))
     }
 
     #[cfg(debug_assertions)]

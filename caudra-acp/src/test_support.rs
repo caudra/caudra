@@ -10,20 +10,17 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{RequestId, SessionId};
 use caudra_agent::answers::PendingAnswer;
-use caudra_agent::headless::{InteractiveHandle, Live};
+use caudra_agent::headless::{HeldRewinds, InteractiveHandle, Live};
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
 use caudra_agent::session::control::{
-    ControlCapabilities, Controller, QueueControl, QueueItem, QueueRemoval, SessionController,
-    SessionRequest, VacateHook, VacateRequest,
+    Controller, QueueControl, QueueItem, QueueRemoval, SessionRequest, VacateHook, VacateRequest,
 };
 use caudra_agent::session::queue::{QueueReceiver, queue};
 use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::session::{
-    EnvelopeSender, SessionEvents, SessionReadResources, SessionResourceSlot,
-};
+use caudra_agent::session::{EnvelopeSender, SessionEvents};
 use caudra_agent::types::HOST_EVENT_RUN_ID;
 use caudra_agent::{
     AgentEvent, AgentInput, AnswerBroker, Envelope, EventSender, PromptAdmission, QueueItemId,
@@ -43,7 +40,6 @@ use smol::{Timer, future};
 use tempfile::TempDir;
 use tracing::subscriber;
 
-use crate::adopting::SessionOwnership;
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::btw::Btw;
 use crate::catalog::ModelSpecs;
@@ -54,11 +50,11 @@ use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
 use crate::outbound::{
     AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState, TURN_STARTED_METHOD,
 };
-use crate::owner::{Owner, SessionResources};
+use crate::ownership::SessionOwnership;
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
 use crate::translate::META_NAMESPACE;
-use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity, Turns};
+use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
@@ -92,7 +88,7 @@ const TURN_TOOK_PROMPT: &str = "the run took the prompt";
 /// How long an ask settled at once may take before the test fails instead
 /// of waiting on it for good.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
-const CONTROL_REQUEST_MISSING: &str = "the adopted owner did not receive its command";
+const CONTROL_REQUEST_MISSING: &str = "the session did not receive its command";
 pub(crate) const GUARD_REFUSED: &str = "plugin host would not stop";
 #[cfg(unix)]
 pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
@@ -733,28 +729,16 @@ impl TestServer {
         Self::with_asks(permission_manager(), HashMap::new())
     }
 
-    pub(crate) fn adopt_session_control(&mut self) -> Receiver<SessionRequest> {
-        let (control, requests) = SessionController::channel(ControlCapabilities::all());
-        let state = self.session_mut();
-        let resources = SessionResources {
-            session: state.owner.session().clone(),
-            live: SessionResourceSlot::new(SessionReadResources {
-                history: Arc::default(),
-                answers: state.owner.answers(),
-                background: state.owner.background(),
-                workflow: state.owner.workflow(),
-            }),
-            storage: state.owner.storage().clone(),
-            permissions: Arc::clone(state.owner.permissions()),
-        };
-        state.owner = Owner::adopted(
-            Arc::new(control),
-            state.owner.events().clone(),
-            resources,
-            None,
-        );
-        locked(&state.pending).turns = Turns::adopted();
-        requests
+    /// A server with one session whose rewinds wait on the returned [`HeldRewinds`].
+    pub(crate) fn with_held_rewinds() -> (Self, HeldRewinds) {
+        let mut test = Self::initialized();
+        let mut held = None;
+        test.sid = test.add_session_with(|handle| {
+            let (handle, rewinds) = handle.holding_rewinds();
+            held = Some(rewinds);
+            handle
+        });
+        (test, held.expect("the session was added"))
     }
 
     /// Adds a live session sharing this server's permission broker; the first

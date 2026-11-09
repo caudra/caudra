@@ -79,15 +79,13 @@ pub(crate) fn refusal(error: &TitleError) -> AcpError {
 #[cfg(test)]
 mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
-    use caudra_agent::session::control::{ControlError, SessionCommand, SessionRequest};
+
     use caudra_storage::sessions::MAX_TITLE_BYTES;
     use test_case::test_case;
 
     use super::*;
     use crate::errors::SESSION_ENDED;
-    use crate::test_support::{
-        FIXTURE_SESSION_ID, PROMPT_ID, TestServer, control_request, web_fixture,
-    };
+    use crate::test_support::{FIXTURE_SESSION_ID, PROMPT_ID, TestServer, web_fixture};
 
     const TITLE: &str = "Renaming foo across the tree";
     const BLANK: &str = " \n\t ";
@@ -134,24 +132,17 @@ mod tests {
     }
 
     #[test]
-    fn title_refusal_is_identical_for_spawned_and_adopted_owners() {
-        let mut spawned = TestServer::with_session();
-        let mut adopted = TestServer::with_session();
-        let requests = adopted.adopt_session_control();
+    fn a_title_past_its_limit_is_refused_with_why() {
+        let mut test = TestServer::with_session();
         let title = TITLE.repeat(MAX_TITLE_BYTES + 1);
-        spawned.server.handle_message(rename(&spawned.sid, &title));
-        adopted.server.handle_message(rename(&adopted.sid, &title));
-        let request = control_request(&requests);
-        assert!(
-            matches!(&request, SessionRequest::Command(SessionCommand::SetTitle { title: received, .. }) if received == &title)
-        );
-        request.reject(ControlError::Title(TitleError::TooLong));
+        test.server.handle_message(rename(&test.sid, &title));
 
-        let expected = spawned.awaited_message();
-        let actual = adopted.awaited_message();
-        assert_eq!(actual["error"], expected["error"]);
-        assert_eq!(actual["error"]["code"], i32::from(ErrorCode::InvalidParams));
-        assert_eq!(actual["error"]["data"], TitleError::TooLong.to_string());
+        let refused = test.awaited_message();
+        assert_eq!(
+            refused["error"]["code"],
+            i32::from(ErrorCode::InvalidParams)
+        );
+        assert_eq!(refused["error"]["data"], TitleError::TooLong.to_string());
     }
 
     /// What the web client parses: the rename it sends, which the session's

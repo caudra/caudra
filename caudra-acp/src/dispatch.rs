@@ -13,7 +13,6 @@ use agent_client_protocol_schema::v1::{
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse,
 };
-use caudra_agent::History;
 use caudra_agent::session::control::{ModeSelected, QueueRequest, SessionCommand, SessionModel};
 use caudra_agent::types::Answerer;
 use caudra_providers::ThinkingConfig;
@@ -25,7 +24,6 @@ use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use crate::adopting::SessionOwnership;
 use crate::asks::{ClientProfile, cancel_unsent, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
@@ -34,8 +32,8 @@ use crate::child_work::{
 };
 use crate::errors::{
     INITIALIZE_FIRST, SHUTTING_DOWN, being_removed, busy_starting, control_error, control_paused,
-    internal, invalid_params, invalid_request, not_served, params, parse_params, replay_changed,
-    request_cancelled, session_ended, still_replaying, still_stopping, unknown_session,
+    internal, invalid_params, invalid_request, not_served, params, parse_params, request_cancelled,
+    session_ended, still_replaying, still_stopping, unknown_session,
 };
 #[cfg(test)]
 use crate::lifecycle::StartStep;
@@ -48,13 +46,13 @@ use crate::methods;
 use crate::outbound::{
     Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead, ReservedReplay,
 };
-use crate::owner::{LiveReplay, Owner};
+use crate::ownership::SessionOwnership;
 use crate::policy::ConnectionPolicy;
 use crate::prompt_queue::{
     META_QUEUE, QUEUE_ADMISSION, QUEUE_DELIVERY, QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE,
     queue_listing,
 };
-use crate::restore::{replay, replay_stored};
+use crate::restore::replay_stored;
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
 use crate::tabs::{TAB_SESSION, withdraw_client};
@@ -144,15 +142,9 @@ pub(crate) struct Replayed {
     result: Result<ReplaySnapshot, AcpError>,
 }
 
-enum ReplaySnapshot {
-    Stored {
-        updates: Vec<SessionUpdate>,
-        through: Option<u64>,
-    },
-    Live {
-        updates: Vec<SessionUpdate>,
-        captured: LiveReplay,
-    },
+struct ReplaySnapshot {
+    updates: Vec<SessionUpdate>,
+    through: Option<u64>,
 }
 
 enum SelectedSetting {
@@ -592,30 +584,11 @@ impl Server {
                 .outbound
                 .respond(caller.request, Err(still_replaying()));
         };
-        let (reading, live) = match &state.owner {
-            Owner::Spawned { handle, .. } => {
-                let mut reading = state.outbound.begin_replay();
-                reading.pause(&connection.outbound, handle.events.snapshot().sequence);
-                (reading, None)
-            }
-            Owner::Adopted {
-                events, resources, ..
-            } => {
-                let (reading, subscription) =
-                    state
-                        .outbound
-                        .begin_live_replay(&connection.outbound, &session, events);
-                let cwd = subscription
-                    .snapshot
-                    .cwd
-                    .clone()
-                    .unwrap_or_else(|| state.cwd.clone());
-                (
-                    reading,
-                    Some((subscription, events.clone(), resources.live.clone(), cwd)),
-                )
-            }
-        };
+        let mut reading = state.outbound.begin_replay();
+        reading.pause(
+            &connection.outbound,
+            state.owner.events().snapshot().sequence,
+        );
         let storage = state.owner.storage().clone();
         let session_ref = state.owner.session().clone();
         let tools = Arc::clone(&state.runtime.registry);
@@ -648,35 +621,15 @@ impl Server {
                     Err(error) => (None, Err(error)),
                     Ok(queue) => (
                         queue,
-                        if let Some((subscription, hub, resources, cwd)) = live {
-                            #[cfg(test)]
-                            if let Some(reached) = &steps {
-                                reached(session_ref.id(), StartStep::ReadingHistory);
-                            }
-                            LiveReplay::read(subscription, &hub, &resources.load().history)
-                                .map_err(|_| replay_changed())
-                                .and_then(|captured| {
-                                    let history =
-                                        History::restored(captured.history.messages.to_vec())
-                                            .map_err(|error| internal(&error))?;
-                                    let updates =
-                                        replay(&tools, &history, &cwd, &storage, &HashMap::new());
-                                    Ok(ReplaySnapshot::Live { updates, captured })
-                                })
-                        } else {
-                            reading
-                                .read(|| {
-                                    #[cfg(test)]
-                                    if let Some(reached) = &steps {
-                                        reached(session_ref.id(), StartStep::ReadingHistory);
-                                    }
-                                    replay_stored(&tools, &storage, session_ref.id(), &cwd, tab)
-                                })
-                                .map(|(updates, through)| ReplaySnapshot::Stored {
-                                    updates,
-                                    through,
-                                })
-                        },
+                        reading
+                            .read(|| {
+                                #[cfg(test)]
+                                if let Some(reached) = &steps {
+                                    reached(session_ref.id(), StartStep::ReadingHistory);
+                                }
+                                replay_stored(&tools, &storage, session_ref.id(), &cwd, tab)
+                            })
+                            .map(|(updates, through)| ReplaySnapshot { updates, through }),
                     ),
                 };
                 if let Some(events) = events.upgrade() {
@@ -729,29 +682,11 @@ impl Server {
             Some(SessionSlot::Active(state))
                 if reading.belongs_to(&state.outbound) && !self.stopping =>
             {
-                result.and_then(|snapshot| {
-                    let unsent = match snapshot {
-                        ReplaySnapshot::Stored { updates, through } => state
+                result.and_then(|ReplaySnapshot { updates, through }| {
+                    let unsent =
+                        state
                             .outbound
-                            .attach_snapshot(&connection, &session, updates, through)?,
-                        ReplaySnapshot::Live { updates, captured } => {
-                            if !captured.current(state.owner.events()) {
-                                return Err(replay_changed());
-                            }
-                            // The pump may not have told the loop of the
-                            // move yet, and the answer names where it works.
-                            if let Some(cwd) = &captured.events.snapshot.cwd {
-                                state.cwd.clone_from(cwd);
-                            }
-                            state.outbound.attach_live_snapshot(
-                                &connection,
-                                &session,
-                                updates,
-                                captured.events.snapshot.sequence,
-                                captured.replayed_groups,
-                            )?
-                        }
-                    };
+                            .attach_snapshot(&connection, &session, updates, through)?;
                     cancel_unsent(state, &unsent);
                     let mut response = load_response(state, self.model_specs.get());
                     if let Some(queue) = queue
@@ -770,12 +705,6 @@ impl Server {
         connection.respond(caller.request, result);
         if reopened && let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
             state.reannounce_commands(&connection);
-            if matches!(state.owner, Owner::Adopted { .. }) {
-                drop(reading);
-                drop(replaying);
-                self.after_replay(caller.connection, queued);
-                return;
-            }
             let storage = state.owner.storage().clone();
             let session = state.owner.session().id();
             #[cfg(test)]
@@ -833,10 +762,6 @@ impl Server {
         }
         if self.serves_tabs() {
             return self.fork_tab(caller, request, before);
-        }
-        if matches!(self.sessions.get(&request.session_id), Some(SessionSlot::Active(state)) if matches!(state.owner, Owner::Adopted { .. }))
-        {
-            return self.fork_adopted(caller, request, before);
         }
         let fork = SessionRef::generate();
         if let Err(error) = check_additional_directories(
@@ -1003,12 +928,7 @@ impl Server {
                 closes_unclaimed: false,
             },
         );
-        match (&self.ownership, request) {
-            (SessionOwnership::Adopted(handoff), StartRequest::New(request)) => {
-                self.create_adopted(ctx, caller, session, request, handoff.clone());
-            }
-            (_, request) => spawn_start(ctx, caller, session, request),
-        }
+        spawn_start(ctx, caller, session, request);
     }
 
     /// Refuses a start in `cwd` past [`MAX_STARTS_IN_FLIGHT`] or inside a
@@ -1364,11 +1284,7 @@ impl Server {
             if !crate::asks::accepts_response(&state.pending, id, raw) {
                 return;
             }
-            let answer = match &state.owner {
-                Owner::Spawned { .. } => state.outbound.answer(&state.pending, id, from),
-                Owner::Adopted { .. } => state.outbound.answer_all_cards(&state.pending, id, from),
-            };
-            match answer {
+            match state.outbound.answer(&state.pending, id, from) {
                 Answer::First { kind, replaced } => {
                     let by = Answerer::Controller {
                         label: locked(&state.pending)
@@ -1588,14 +1504,11 @@ mod tests {
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::restart::{HeldNotice, InterruptedNotice};
     use caudra_agent::session::SessionEvents;
-    use caudra_agent::session::control::{
-        ControlError, EMPTY_PROMPT_ERR, QueueEntrySnapshot, QueueLane, QueueListing, SessionRequest,
-    };
+    use caudra_agent::session::control::EMPTY_PROMPT_ERR;
     use caudra_agent::tools::PermissionScopes;
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{
-        CancelToken, DoneReason, ElicitAction, Envelope, EventSender, QueueItemId, StoredSession,
-        ToolOutput,
+        CancelToken, DoneReason, ElicitAction, Envelope, EventSender, StoredSession, ToolOutput,
     };
     use caudra_providers::{ContentBlock, Message, Role, TokenUsage};
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
@@ -1641,9 +1554,8 @@ mod tests {
         CountingGuard, FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING,
         MCP_FIELD, MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
         SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, USER_MESSAGE_CHUNK,
-        allow_once, assert_turn_of, caller, control_request, effort_model, history_items, mcp_form,
-        no_server, owe, owed_request, permission_manager, project_dir, selected_permission,
-        settled, state_dir,
+        allow_once, assert_turn_of, caller, effort_model, history_items, mcp_form, no_server, owe,
+        owed_request, permission_manager, project_dir, selected_permission, settled, state_dir,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
@@ -1682,7 +1594,7 @@ mod tests {
     const LINKED_FILE: &str = "notes.md";
     const LINKED_DIRECTORY: &str = "project";
     const PERMISSION_COMMAND: &str = "cargo test";
-    const PERMISSION_PROGRESS: &str = "adopted permission progress";
+    const PERMISSION_PROGRESS: &str = "permission progress";
 
     fn live_policy(test: &mut TestServer, paused: bool) -> Arc<Mutex<RemotePolicy>> {
         let policy = Arc::new(Mutex::new(RemotePolicy {
@@ -1752,9 +1664,8 @@ mod tests {
     #[test_case(SESSION_LIST; "list")]
     #[test_case(SESSION_RESUME; "resume_open_session")]
     #[test_case(QUEUE_LIST; "queue_read")]
-    fn a_paused_connection_can_read_its_adopted_session(method: &str) {
+    fn a_paused_connection_can_read_its_session(method: &str) {
         let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
         let _policy = live_policy(&mut test, true);
         let params = if method == SESSION_LIST {
             json!({})
@@ -1763,18 +1674,6 @@ mod tests {
         };
         test.server
             .handle_message(request(PROMPT_ID, method, params));
-        if method == QUEUE_LIST {
-            let SessionRequest::Command(SessionCommand::Queue(QueueRequest::List { reply })) =
-                control_request(&requests)
-            else {
-                panic!("{QUEUE_LIST}");
-            };
-            reply.send(Ok(QueueListing {
-                revision: TURN_RUN,
-                delivery: Default::default(),
-                entries: Vec::new(),
-            }));
-        }
         let response = test.awaited_message();
         assert!(response["error"].is_null(), "{response}");
     }
@@ -1829,7 +1728,7 @@ mod tests {
     fn a_paused_permission_answer_is_refused_without_settling_the_native_card(native_wins: bool) {
         smol::block_on(async {
             let mut test = Box::new(TestServer::with_session());
-            let _requests = test.adopt_session_control();
+            test.session_mut().tab = true;
             let policy = live_policy(&mut test, true);
             let (publisher, _, events) = SessionEvents::channel(Default::default());
             EventPump {
@@ -1884,19 +1783,14 @@ mod tests {
                 matches!(&resolved.event, AgentEvent::PermissionRequestResolved { by: winner, .. } if winner.as_ref() == Some(&by))
             );
             publisher.send(resolved).unwrap();
-            let dismissed = settled(PERMISSION_PROGRESS, test.frames.recv_async())
-                .await
-                .unwrap()
-                .message();
-            assert_eq!(
-                dismissed["method"],
-                if native_wins {
-                    CANCEL_REQUEST_METHOD
-                } else {
-                    REQUEST_RESOLVED_METHOD
-                }
-            );
-            assert_eq!(dismissed["params"]["requestId"], id);
+            if native_wins {
+                let dismissed = settled(PERMISSION_PROGRESS, test.frames.recv_async())
+                    .await
+                    .unwrap()
+                    .message();
+                assert_eq!(dismissed["method"], CANCEL_REQUEST_METHOD);
+                assert_eq!(dismissed["params"]["requestId"], id);
+            }
             let resolved = settled(PERMISSION_PROGRESS, test.frames.recv_async())
                 .await
                 .unwrap()
@@ -2012,10 +1906,10 @@ mod tests {
 
     #[test_case(true; "native_wins")]
     #[test_case(false; "acp_wins")]
-    fn adopted_permissions_resolve_every_card_with_the_brokers_winner(native_wins: bool) {
+    fn tab_permissions_resolve_every_card_with_the_brokers_winner(native_wins: bool) {
         smol::block_on(async {
             let mut test = Box::new(TestServer::with_session());
-            let _requests = test.adopt_session_control();
+            test.session_mut().tab = true;
             let (other, other_frames) = test.connect();
             assert!(
                 test.session()
@@ -2052,14 +1946,17 @@ mod tests {
                 opener
             );
             let id = opener["id"].as_i64().unwrap();
-            let by = if native_wins {
+            let (by, first_response) = if native_wins {
                 assert!(manager.answer(CAUDRA_REQUEST_ID, PermissionAnswer::Deny));
-                Answerer::User
+                (Answerer::User, ConnectionId::TEST)
             } else {
                 test.server.server.handle_response(other, &allow_once(id));
-                Answerer::Controller {
-                    label: format!("ACP {other}"),
-                }
+                (
+                    Answerer::Controller {
+                        label: format!("ACP {other}"),
+                    },
+                    other,
+                )
             };
             test.server.handle_response(&allow_once(id));
             assert!(!manager.answer(CAUDRA_REQUEST_ID, PermissionAnswer::Deny));
@@ -2071,13 +1968,16 @@ mod tests {
                 matches!(&resolved.event, AgentEvent::PermissionRequestResolved { by: winner, .. } if winner.as_ref() == Some(&by))
             );
             publisher.send(resolved).unwrap();
-            for frames in [&test.frames, &other_frames] {
-                let dismissed = settled(PERMISSION_PROGRESS, frames.recv_async())
-                    .await
-                    .unwrap()
-                    .message();
-                assert_eq!(dismissed["method"], REQUEST_RESOLVED_METHOD);
-                assert_eq!(dismissed["params"]["requestId"], id);
+            for (connection, frames) in [(ConnectionId::TEST, &test.frames), (other, &other_frames)]
+            {
+                if connection != first_response {
+                    let dismissed = settled(PERMISSION_PROGRESS, frames.recv_async())
+                        .await
+                        .unwrap()
+                        .message();
+                    assert_eq!(dismissed["method"], REQUEST_RESOLVED_METHOD);
+                    assert_eq!(dismissed["params"]["requestId"], id);
+                }
                 let resolved = settled(PERMISSION_PROGRESS, frames.recv_async())
                     .await
                     .unwrap()
@@ -3478,177 +3378,6 @@ mod tests {
         );
         drop(read);
         test.settle_next();
-    }
-
-    #[test]
-    fn an_adopted_load_uses_live_history_while_another_controller_keeps_receiving() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        let mirror = match &test.session().owner {
-            Owner::Adopted { resources, .. } => Arc::clone(&resources.live.load().history),
-            _ => unreachable!(),
-        };
-        let mut history = History::default().with_mirror(mirror);
-        let events = test.session().owner.events().clone();
-        test.session_mut().cwd = PathBuf::from(project_dir());
-        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
-            step == StartStep::ReadingHistory
-        });
-        test.session_mut().start_pump(no_server(), None);
-        let sid = test.sid.clone();
-        let (loader, frames) = test.connect();
-        test.server
-            .server
-            .handle_message(loader, load(PROMPT_ID, &sid));
-        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::List { reply })) =
-            control_request(&requests)
-        else {
-            panic!("expected the owner's queue in the live load");
-        };
-        let queued = QueueItemId::new();
-        reply.send(Ok(QueueListing {
-            revision: TURN_RUN,
-            delivery: Default::default(),
-            entries: vec![QueueEntrySnapshot {
-                id: queued,
-                message_id: None,
-                lane: QueueLane::Interrupt,
-                controller: None,
-                summary: PROMPT_TEXT.into(),
-                editing: false,
-            }],
-        }));
-        let reading = held.next();
-        let group = CaudraId::generate();
-        history.push_in(Message::user(PROMPT_TEXT.to_owned()), group);
-        events
-            .publish(Envelope {
-                event: AgentEvent::UserExchangeAdmitted { group_id: group },
-                run_id: TURN_RUN,
-                subagent: None,
-                workflow: None,
-                task: None,
-            })
-            .unwrap();
-        let native_echo = test.awaited_message();
-        assert_eq!(
-            native_echo["params"]["update"]["content"]["text"],
-            PROMPT_TEXT
-        );
-        assert!(frames.is_empty());
-        drop(reading);
-        test.settle_next();
-        let loaded: Vec<_> = frames.drain().map(|frame| frame.message()).collect();
-        let echoes: Vec<_> = loaded
-            .iter()
-            .filter(|frame| frame["params"]["update"]["sessionUpdate"] == USER_MESSAGE_CHUNK)
-            .collect();
-        assert_eq!(echoes.len(), 1);
-        assert_eq!(
-            echoes[0]["params"]["update"]["messageId"],
-            group.to_string()
-        );
-        assert!(
-            loaded
-                .iter()
-                .any(|frame| frame["id"] == PROMPT_ID && frame.get("result").is_some())
-        );
-        assert_eq!(test.server.sessions.len(), 1);
-        let response = loaded
-            .iter()
-            .find(|frame| frame["id"] == PROMPT_ID)
-            .unwrap();
-        assert_eq!(
-            response["result"]["_meta"][META_NAMESPACE][META_QUEUE],
-            json!({
-                "revision": TURN_RUN,
-                "delivery": "separate",
-                "items": [{"id": queued, "messageId": null, "lane": "interrupt", "controller": null, "summary": PROMPT_TEXT, "editing": false}],
-            })
-        );
-
-        let later = CaudraId::generate();
-        history.push_in(Message::user(PROMPT_TEXT.to_owned()), later);
-        events
-            .publish(Envelope {
-                event: AgentEvent::UserExchangeAdmitted { group_id: later },
-                run_id: TURN_RUN,
-                subagent: None,
-                workflow: None,
-                task: None,
-            })
-            .unwrap();
-        let native_echo = test.awaited_message();
-        let live_echo = frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
-        assert_eq!(
-            native_echo["params"]["update"]["messageId"],
-            later.to_string()
-        );
-        assert_eq!(
-            live_echo["params"]["update"]["messageId"],
-            later.to_string()
-        );
-        assert!(frames.is_empty());
-    }
-
-    #[test]
-    fn an_adopted_load_cannot_succeed_without_the_owner_queue_view() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        test.server.handle_message(load(PROMPT_ID, &test.sid));
-        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::List { reply })) =
-            control_request(&requests)
-        else {
-            panic!("expected the owner's queue in the live load");
-        };
-        reply.send(Err(ControlError::Closed));
-        test.settle_next();
-        let refused = test.next_message();
-        assert_eq!(refused["id"], PROMPT_ID);
-        assert_eq!(refused["error"]["message"], SESSION_ENDED);
-        assert_eq!(
-            test.next_message()["method"],
-            crate::outbound::BOUNDARY_METHOD
-        );
-        assert!(!test.session().outbound.attached(ConnectionId::TEST));
-        assert!(requests.is_empty());
-    }
-
-    #[test]
-    fn an_adopted_load_refuses_a_generation_changed_during_capture() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        let events = test.session().owner.events().clone();
-        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
-            step == StartStep::ReadingHistory
-        });
-        let sid = test.sid.clone();
-        test.server.handle_message(load(PROMPT_ID, &sid));
-        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::List { reply })) =
-            control_request(&requests)
-        else {
-            panic!("expected the owner's queue in the live load");
-        };
-        reply.send(Ok(QueueListing {
-            revision: TURN_RUN,
-            delivery: Default::default(),
-            entries: Vec::new(),
-        }));
-        let reading = held.next();
-        events.reset(None, TURN_RUN + 1, 0);
-        drop(reading);
-        test.settle_next();
-        let refused = test.next_message();
-        assert_eq!(refused["id"], PROMPT_ID);
-        assert_eq!(
-            refused["error"],
-            serde_json::to_value(replay_changed()).unwrap()
-        );
-        assert_eq!(
-            test.next_message()["method"],
-            crate::outbound::BOUNDARY_METHOD
-        );
-        assert!(!test.session().outbound.attached(ConnectionId::TEST));
     }
 
     #[test]

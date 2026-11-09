@@ -40,7 +40,6 @@ use smol::{Task, Timer, Unblock, future};
 use tracing::{debug, error, info, warn};
 
 use crate::activity::ActivitySink;
-use crate::adopting::{Created, NewSessionHandoff, SessionOwnership};
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::auth::AuthOutcome;
 use crate::catalog::ModelSpecs;
@@ -54,16 +53,15 @@ use crate::errors::{
     LINE_TOO_LONG, SHUTTING_DOWN, START_FAILED, internal, invalid_request, request_cancelled,
     source_settling, still_stopping,
 };
-use crate::fork::{Forked, WriteFork};
+use crate::fork::WriteFork;
 use crate::lifecycle::{
     CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LeaseRelease, LiveFork, STOP_WITHIN,
     StartContext, StartOutcome, StartRequest, Started, close_session, close_unrun,
     spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
-use crate::owner::{
-    AdoptError, AdoptedSession, Adopter, Adoption, AttachedSession, NativeAttachment, Owner,
-};
+use crate::owner::{AttachedSession, NativeAttachment};
+use crate::ownership::SessionOwnership;
 use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::session::SessionState;
 use crate::tabs::{Publication, PublishError, Publisher, TabChannel, TabOpened};
@@ -88,15 +86,8 @@ type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub(crate) enum Incoming {
-    Adopt(Box<AdoptedSession>, Sender<Result<Adoption, AdoptError>>),
     OpenNative(Box<NativeOpen>),
-    Forked(Box<Forked>),
     WriteFork(Box<WriteFork>),
-    Created(Box<Created>),
-    Withdraw {
-        session: SessionId,
-        outbound: Outbound,
-    },
     /// A tab shows the session it runs in a slot to the host's clients, running their prompts
     /// in the tab's mode.
     Publish(
@@ -187,7 +178,7 @@ pub(crate) enum Incoming {
     /// Lets the claim with this ID go.
     Unclaim(u64),
     /// Closes `sessions` for the removal holding `claim`, unless one is busy,
-    /// the owners of adopted ones agreeing by `agree_by`.
+    /// the front ends of tabs among them agreeing by `agree_by`.
     CloseIdle {
         claim: u64,
         sessions: Vec<SessionId>,
@@ -195,8 +186,7 @@ pub(crate) enum Incoming {
         agree_by: Instant,
         reply: Sender<IdleClose>,
     },
-    /// The owners of a removal's adopted sessions answered whether they
-    /// agree to leave.
+    /// The front ends of a removal's tabs answered whether they agree to leave.
     Vacated(Box<Vacated>),
     /// The owners told to leave for a removal answered whether they left.
     Left(Box<Left>),
@@ -607,31 +597,11 @@ pub fn host(params: AcpParams, storage: StateDir, activity: Option<ActivitySink>
 }
 
 impl AcpHost {
-    /// Serves only sessions registered by their owner. Stored sessions cannot
-    /// be opened, and new sessions are handed back to the owner, never spawned here.
-    /// It runs no model discovery of its own: the owner hands it what its own
-    /// discovery finds through [`AcpHost::models_listed`].
-    pub fn adopting(
-        params: AcpParams,
-        storage: StateDir,
-        activity: Option<ActivitySink>,
-        new_session: Option<NewSessionHandoff>,
-    ) -> Self {
-        Self::start_as(
-            params,
-            storage,
-            Discovery::Off,
-            CONNECTION_BUDGET_BYTES,
-            STOP_WITHIN,
-            activity,
-            SessionOwnership::Adopted(new_session),
-        )
-    }
-
     /// Serves the sessions of a front end's tabs, each in a slot the tab opens with
     /// [`Open::Attach`], which clients see only while the tab publishes it. New sessions and
     /// forks open as tabs through `tabs`. Stored sessions cannot be opened, and it runs no model
-    /// discovery of its own, as [`AcpHost::adopting`].
+    /// discovery of its own: the front end hands it what its own discovery finds through
+    /// [`AcpHost::models_listed`].
     pub fn for_tabs(
         params: AcpParams,
         storage: StateDir,
@@ -791,14 +761,6 @@ impl AcpHost {
         connection
     }
 
-    /// Registers a session run by another owner until the returned handle is dropped.
-    pub fn adopt(
-        &self,
-        session: AdoptedSession,
-    ) -> impl Future<Output = Result<Adoption, AdoptError>> + Send + use<> {
-        self.adopter().adopt(session)
-    }
-
     /// Starts a session for a native client, which ACP clients may attach to as to any session
     /// the host runs. The attachment's events start at the first event the session published,
     /// and its control reaches the session without passing through the host's loop.
@@ -841,13 +803,6 @@ impl AcpHost {
 
     pub fn publisher(&self) -> Publisher {
         Publisher {
-            events: self.events.downgrade(),
-            claimed: self.claimed.clone(),
-        }
-    }
-
-    pub fn adopter(&self) -> Adopter {
-        Adopter {
             events: self.events.downgrade(),
             claimed: self.claimed.clone(),
         }
@@ -941,8 +896,8 @@ impl Drop for AcpHost {
     }
 }
 
-/// What ACP clients that attach to a native client's session are sent, as for a session the
-/// host adopted: everything a client may render.
+/// What ACP clients that attach to a native client's session are sent: everything a client may
+/// render.
 fn native_profile() -> ClientProfile {
     ClientProfile {
         boolean_options: true,
@@ -1137,10 +1092,6 @@ impl Server {
 
     fn settle(&mut self, incoming: Incoming) {
         match incoming {
-            Incoming::Adopt(_, reply) => {
-                let _ = reply.send(Err(AdoptError::Closed));
-            }
-            Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
             Incoming::Publish(_, _, reply) => {
                 let _ = reply.send(Err(PublishError::Closed));
             }
@@ -1148,11 +1099,9 @@ impl Server {
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
             Incoming::SettingsSelected(outcome) => self.settle_settings(*outcome),
-            Incoming::Forked(outcome) => self.settle_fork(*outcome),
             Incoming::WriteFork(write) => {
                 let _ = write.reply.send(Err(request_cancelled()));
             }
-            Incoming::Created(outcome) => self.settle_created(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
@@ -1190,14 +1139,8 @@ impl Server {
 
     pub(crate) fn handle_incoming(&mut self, incoming: Incoming) -> ControlFlow<Stop> {
         match incoming {
-            Incoming::Adopt(session, reply) => {
-                let _ = reply.send(self.adopt(*session));
-            }
             Incoming::OpenNative(open) => self.open_native(*open),
-            Incoming::Forked(outcome) => self.settle_fork(*outcome),
             Incoming::WriteFork(write) => self.write_fork(*write),
-            Incoming::Created(outcome) => self.settle_created(*outcome),
-            Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
             Incoming::Publish(session, mode, reply) => {
                 let _ = reply.send(self.publish(&session, mode));
             }
@@ -1296,32 +1239,6 @@ impl Server {
             Incoming::Shutdown => return ControlFlow::Break(Stop::Shutdown),
         }
         ControlFlow::Continue(())
-    }
-
-    pub(crate) fn adopt(&mut self, session: AdoptedSession) -> Result<Adoption, AdoptError> {
-        if self.stopping {
-            return Err(AdoptError::Closed);
-        }
-        let id = SessionId::from(session.resources.session.id().to_string());
-        if self.sessions.contains_key(&id) || self.failed.contains_key(&id) {
-            return Err(AdoptError::AlreadyHosted);
-        }
-        if session.events.snapshot().session_id != Some(session.resources.session.id()) {
-            return Err(AdoptError::WrongSession);
-        }
-        let mut state = SessionState::adopted(session, Arc::clone(&self.params.model_policy));
-        let outbound = state.outbound.clone();
-        if let Some(activity) = &self.activity {
-            state.outbound.report_activity(&id, Arc::clone(activity));
-        }
-        state.start_pump(self.events.clone(), None);
-        self.sessions
-            .insert(id.clone(), SessionSlot::Active(Box::new(state)));
-        Ok(Adoption {
-            session: id,
-            outbound,
-            events: self.events.clone(),
-        })
     }
 
     /// Starts the session a native client opens as an ACP client's start would, refusing one
@@ -1454,21 +1371,6 @@ impl Server {
             Some(SessionSlot::Starting { .. } | SessionSlot::Closing { .. }) => {
                 Err(source_settling())
             }
-        }
-    }
-
-    fn withdraw(&mut self, session: SessionId, outbound: &Outbound) {
-        if !matches!(self.sessions.get(&session), Some(SessionSlot::Active(state))
-            if matches!(state.owner, Owner::Adopted { .. }) && state.outbound.same_as(outbound))
-        {
-            return;
-        }
-        if let Some(SessionSlot::Active(state)) = self.sessions.remove(&session) {
-            smol::spawn(async move {
-                state.stop().await;
-            })
-            .detach();
-            self.claims.closed(&session);
         }
     }
 
@@ -1661,9 +1563,9 @@ impl Server {
             state.outbound.respond_flushed(caller.request, Ok(response));
         }
         if let Hosting::Shared { .. } = self.hosting {
-            if let Some(handle) = state.owner.spawned() {
-                state.outbound.keep_runs(handle.saved_run.clone());
-            }
+            state
+                .outbound
+                .keep_runs(state.owner.handle().saved_run.clone());
             if let Some(activity) = self.activity.as_ref().filter(|_| !self.serves_tabs()) {
                 state
                     .outbound
@@ -1673,8 +1575,10 @@ impl Server {
             state
                 .outbound
                 .detach(|id| !self.connections.contains_key(&id));
-        } else if let Some(handle) = state.owner.spawned() {
-            state.outbound.keep_run_output(handle.saved_run.clone());
+        } else {
+            state
+                .outbound
+                .keep_run_output(state.owner.handle().saved_run.clone());
         }
         state.announce_commands();
         if let Some(info) = info {
@@ -1714,10 +1618,7 @@ impl Server {
         state: SessionState,
         reply: &Sender<Result<NativeAttachment, AcpError>>,
     ) {
-        let running = match &state.owner {
-            Owner::Spawned { handle, .. } => Arc::downgrade(handle),
-            Owner::Adopted { .. } => Weak::new(),
-        };
+        let running = state.owner.weak_handle();
         match NativeAttachment::attached(state) {
             Ok(attachment) => {
                 self.attached.retain(|_, handle| handle.strong_count() > 0);
@@ -1812,11 +1713,10 @@ impl Server {
     /// Has each of `sessions` leave the worktree the removal holding `claim`
     /// takes, so no prompt it has not taken yet runs there, or none of them
     /// when one is busy or still stopping, which the removal hears instead.
-    /// The owner of each adopted one is asked first, to agree by
+    /// The front end of each tab's one is asked first, to agree by
     /// `agree_by`, as [`Self::settle_vacated`] says, and moves its tab to
-    /// `destination` when it can. Those this host runs close in one step,
-    /// each connection
-    /// attached to one hearing why. The removal hears back once each has
+    /// `destination` when it can. The others close in one step, each
+    /// connection attached to one hearing why. The removal hears back once each has
     /// left, or one is still stopping, and not at all once its claim is
     /// gone.
     fn close_idle(
@@ -1840,7 +1740,7 @@ impl Server {
             let Some(SessionSlot::Active(state)) = self.sessions.get(session) else {
                 continue;
             };
-            if !state.owner_leaves() {
+            if !state.tab {
                 continue;
             }
             let (order, leave) = Leave::pair();
@@ -1907,8 +1807,7 @@ impl Server {
     }
 
     /// Closes each of `sessions` this host runs, told to leave `root`
-    /// first, and returns those of them still closing, an adopted one among
-    /// them until its owner withdraws it.
+    /// first, and returns those of them still closing.
     fn close_spawned(
         &mut self,
         root: &Path,
@@ -1918,7 +1817,7 @@ impl Server {
         let mut closing = HashSet::new();
         for session in sessions {
             if let Some(SessionSlot::Active(state)) = self.sessions.get(&session)
-                && !state.owner_leaves()
+                && !state.tab
             {
                 // The owner this host runs takes the command at once and is
                 // told to go with it, so it takes no prompt until it stops.
@@ -1952,12 +1851,12 @@ impl Server {
         }
     }
 
-    /// Goes on with a removal once the owners of its adopted sessions have
-    /// answered. Should one say it is busy or leaving for another removal,
-    /// or one this host runs have become busy meanwhile, the removal hears
+    /// Goes on with a removal once the front ends of its tabs have answered.
+    /// Should one say it is busy or leaving for another removal, or another
+    /// session have become busy meanwhile, the removal hears
     /// the session works there, nothing closes, and each owner that agreed
-    /// stays, its order dropped. Otherwise those this host runs close, and
-    /// each owner is told to go, as [`Self::settle_left`] goes on.
+    /// stays, its order dropped. Otherwise the other sessions close, and
+    /// each front end is told to go, as [`Self::settle_left`] goes on.
     fn settle_vacated(&mut self, vacated: Vacated) {
         let Vacated {
             claim,
@@ -2258,17 +2157,15 @@ mod tests {
 
     use agent_client_protocol_schema::v1::{AgentResponse, ErrorCode, SessionId};
     use caudra_agent::session::control::{
-        ControlCapabilities, ControlError, ControlReply, Departed, Leave, QueueRequest,
-        SessionCommand, SessionControl, SessionController, SessionRequest, VacateRequest, Verdict,
+        ControlError, ControlReply, Departed, Leave, QueueRequest, SessionCommand, VacateRequest,
+        Verdict,
     };
-    use caudra_agent::session::{
-        EnvelopeSender, SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
-    };
+    use caudra_agent::session::{EnvelopeSender, SessionEvents, SessionSnapshot};
     use caudra_agent::types::AgentEvent;
     use caudra_agent::worktree::CLOSING_WITHIN;
-    use caudra_agent::{AgentMode, AnswerBroker, Envelope, StoredSession};
+    use caudra_agent::{AgentMode, Envelope, StoredSession};
     use caudra_providers::accounts::{Reroute, RerouteReason};
-    use caudra_providers::{Message, Model, ThinkingConfig};
+    use caudra_providers::{Message, Model};
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SessionLease};
     use flume::Receiver;
@@ -2276,12 +2173,8 @@ mod tests {
     use smol::future;
     use test_case::test_case;
 
-    use super::{
-        AcpHost, CUT_OFF, Discovery, Hosting, Inbound, Incoming, NativeReply, SessionSlot,
-        shutdown_result,
-    };
+    use super::{CUT_OFF, Hosting, Inbound, Incoming, NativeReply, SessionSlot, shutdown_result};
     use crate::activity::ActivityChange;
-    use crate::adopting::{NewSessionError, NewSessionHandoff, SessionOwnership};
     use crate::catalog::{MODELS_CHANGED, MODELS_LIST};
     use crate::claims::{
         Activity, Agreement, ClaimedRoot, IdleClose, Left, SESSION_CLOSED_METHOD, Vacated,
@@ -2297,19 +2190,18 @@ mod tests {
         Started, close_session,
     };
     use crate::outbound::ConnectionId;
-    use crate::owner::{
-        AdoptError, AdoptedSession, NativeAttachment, SessionResources, SessionView,
-    };
+    use crate::owner::NativeAttachment;
+    use crate::ownership::{NewSessionError, SessionOwnership};
     use crate::session::SessionState;
+    use crate::tabs::{PublishError, TabChannel};
     use crate::test_support::{
-        AVAILABLE_COMMANDS_UPDATE, AgentQueue, CANCELLED, Connected, CountingGuard,
-        DISCOVERED_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, OFFLINE_SPEC, PROMPT_ID,
-        RefusingGuard, SECOND_PROMPT_ID, SELECTED_SPEC, StopsInto, TestAccounts, TestServer,
-        caller, control_request, history_items, logged, owe, permission_manager, project_dir,
-        settled, state_dir, test_params,
+        AVAILABLE_COMMANDS_UPDATE, AgentQueue, CANCELLED, Connected, DISCOVERED_SPEC,
+        FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
+        SECOND_PROMPT_ID, SELECTED_SPEC, StopsInto, TestServer, caller, history_items, logged, owe,
+        project_dir, state_dir,
     };
     use crate::transport::FELL_BEHIND;
-    use crate::{AcpRuntime, AcpRuntimeGuard, locked, methods, translate};
+    use crate::{AcpRuntimeGuard, locked, methods, translate};
 
     const START_REQUEST_ID: i64 = 3;
     const REPLAY_RUN: u64 = 1;
@@ -2331,7 +2223,7 @@ mod tests {
     const RESOURCE_NOT_FOUND: i64 = -32002;
     const SESSION_PROMPT: &str = "session/prompt";
     const NOT_CLOSING: &str = "an idle session must be closing once the loop took the request";
-    const VACATE_EXPECTED: &str = "a removal must ask an adopted session's owner to leave";
+    const VACATE_EXPECTED: &str = "a removal must ask a tab's front end to leave";
     const GO_EXPECTED: &str = "an owner that agreed must be told to go once every owner agreed";
     const STAY_EXPECTED: &str = "an owner that agreed must be told to stay once another refused";
     const SPAWNED_CLOSED: &str =
@@ -2360,153 +2252,19 @@ mod tests {
         "a preload's expiry must leave an opening of the session it did not make";
     const NEVER_FREED: &str = "a preload closed once started must free its lease";
 
-    #[test_case(false; "withdraw")]
-    #[test_case(true; "shutdown")]
-    fn an_adopted_owner_keeps_running_without_guard_or_lease_transfer(shutdown: bool) {
-        smol::block_on(async {
-            let storage = state_dir();
-            let session = SessionRef::from(CaudraId::generate());
-            let lease = SessionLease::acquire(&storage, session.id()).unwrap();
-            let stopped = Arc::new(AtomicUsize::new(0));
-            let runtime = AcpRuntime {
-                guard: Some(Box::new(CountingGuard(Arc::clone(&stopped)))),
-                ..AcpRuntime::default()
-            };
-            let (control, commands) = SessionController::channel(ControlCapabilities::all());
-            let control = Arc::new(control);
-            let native = smol::spawn(async move {
-                while let Ok(request) = commands.recv_async().await {
-                    match request {
-                        SessionRequest::Command(SessionCommand::SetTitle { reply, .. }) => {
-                            reply.send(Ok(()))
-                        }
-                        _ => panic!("the ACP adapter must not stop the external owner"),
-                    }
-                }
-            });
-            let events = SessionEvents::new(SessionSnapshot {
-                session_id: Some(session.id()),
-                ..SessionSnapshot::default()
-            });
-            let native_events = events.subscribe();
-            let host = AcpHost::start(
-                test_params(TestAccounts::new(true)),
-                storage.clone(),
-                Discovery::Off,
-                CUT_BUDGET,
-                STOP_WITHIN,
-                None,
-            );
-            let adoption = settled(
-                "adopt external session",
-                host.adopt(AdoptedSession {
-                    control: control.clone(),
-                    events: events.clone(),
-                    resources: SessionResources {
-                        session: session.clone(),
-                        live: SessionResourceSlot::new(SessionReadResources {
-                            history: Arc::default(),
-                            answers: Arc::new(AnswerBroker::default()),
-                            background: None,
-                            workflow: None,
-                        }),
-                        storage: storage.clone(),
-                        permissions: permission_manager(),
-                    },
-                    cwd: PathBuf::from(project_dir()),
-                    remote: false,
-                    model: Model::from_spec(SELECTED_SPEC).unwrap(),
-                    mode: AgentMode::Build,
-                    thinking: ThinkingConfig::Off,
-                    fast: false,
-                    mcp: None,
-                    runtime: SessionView::from(&runtime),
-                    fork: None,
-                }),
-            )
-            .await
-            .unwrap();
-            assert_eq!(host.sessions().await.len(), 1);
-            if shutdown {
-                settled("shutdown adopted host", host.shutdown())
-                    .await
-                    .unwrap();
-                drop(adoption);
-            } else {
-                drop(adoption);
-                assert!(host.sessions().await.is_empty());
-                settled("shutdown withdrawn host", host.shutdown())
-                    .await
-                    .unwrap();
-            }
-            let (reply, answered) = ControlReply::channel();
-            control
-                .request(
-                    SessionCommand::SetTitle {
-                        title: TITLE.to_owned(),
-                        reply,
-                    }
-                    .into(),
-                )
-                .unwrap();
-            settled("external owner still answers", answered.recv_async())
-                .await
-                .unwrap()
-                .unwrap();
-            events
-                .publish(Envelope {
-                    event: AgentEvent::TextDelta {
-                        text: TITLE.to_owned(),
-                    },
-                    run_id: REPLAY_RUN,
-                    subagent: None,
-                    workflow: None,
-                    task: None,
-                })
-                .unwrap();
-            assert!(native_events.try_recv_event().is_ok());
-            assert!(!native.is_finished());
-            assert_eq!(stopped.load(Ordering::SeqCst), 0);
-            assert!(SessionLease::acquire(&storage, session.id()).is_err());
-            drop(lease);
-            drop(native);
-        });
-    }
-
+    /// A host that stopped refuses to publish a tab's session, and leaves it running unseen.
     #[test]
-    fn a_stopped_host_refuses_adoption_without_touching_the_owner() {
-        let mut test = TestServer::with_session();
+    fn a_stopped_host_refuses_publication_without_touching_the_tab() {
+        let mut test = TestServer::initialized();
+        let (sid, _asks) = test.add_tab_session();
+        test.sid = sid.clone();
+        test.session_mut().stop_fence = Some(flume::bounded(0).0);
         test.server.stopping = true;
-        let state = test.session();
-        let (control, _commands) = SessionController::channel(ControlCapabilities::all());
-        let session = AdoptedSession {
-            control: Arc::new(control),
-            events: state.owner.events().clone(),
-            resources: SessionResources {
-                session: state.owner.session().clone(),
-                live: SessionResourceSlot::new(SessionReadResources {
-                    history: Arc::default(),
-                    answers: Arc::new(AnswerBroker::default()),
-                    background: None,
-                    workflow: None,
-                }),
-                storage: state_dir(),
-                permissions: permission_manager(),
-            },
-            cwd: PathBuf::from(project_dir()),
-            remote: false,
-            model: state.model.clone(),
-            mode: AgentMode::Build,
-            thinking: ThinkingConfig::Off,
-            fast: false,
-            mcp: None,
-            runtime: SessionView::default(),
-            fork: None,
-        };
-        assert!(matches!(
-            test.server.adopt(session),
-            Err(AdoptError::Closed)
-        ));
+
+        let refused = test.server.publish(&sid, AgentMode::Build);
+
+        assert!(matches!(refused, Err(PublishError::Closed)));
+        assert!(!test.session().published);
         assert_eq!(test.server.sessions.len(), 1);
     }
 
@@ -2676,8 +2434,8 @@ mod tests {
         leave_for_removal(test, sessions, None)
     }
 
-    /// [`close_for_removal`], the owners of adopted sessions moving their
-    /// tabs to `destination` where they can.
+    /// [`close_for_removal`], the front ends of tabs moving them to `destination` where they
+    /// can.
     fn leave_for_removal(
         test: &mut TestServer,
         sessions: &[&SessionId],
@@ -2733,126 +2491,6 @@ mod tests {
         );
     }
 
-    /// An adopted session's owner is asked to leave the worktree. Busy, or
-    /// leaving for another removal, it keeps the session open and the
-    /// removal hears it works there.
-    #[test_case(true; "busy")]
-    #[test_case(false; "being_removed")]
-    fn an_adopted_session_whose_owner_stays_holds_the_worktree(busy: bool) {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        let sid = test.sid.clone();
-        let id: CaudraId = sid.0.parse().unwrap();
-
-        let (_claim, answer) = close_for_removal(&mut test, &[&sid]);
-        let SessionRequest::Command(SessionCommand::Vacate { root, reply, .. }) =
-            control_request(&requests)
-        else {
-            panic!("{VACATE_EXPECTED}");
-        };
-        reply.send(Err(if busy {
-            ControlError::Busy { session_id: id }
-        } else {
-            ControlError::BeingRemoved
-        }));
-        test.settle_next();
-
-        assert_eq!(root, Path::new(WORKTREE_DIR));
-        assert!(test.server.sessions.contains_key(&sid));
-        assert_eq!(
-            future::block_on(answer),
-            IdleClose::Busy {
-                working: vec![id],
-                stopping: Vec::new(),
-            }
-        );
-    }
-
-    /// An adopted session's owner that agreed to leave is told to go once
-    /// every owner agreed, and the removal waits for it to withdraw the
-    /// session and answer.
-    #[test]
-    fn an_adopted_session_closes_for_a_removal_once_its_owner_withdrew_it() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        let sid = test.sid.clone();
-
-        let (_claim, answer) = close_for_removal(&mut test, &[&sid]);
-        let mut answer = Box::pin(answer);
-        let SessionRequest::Command(SessionCommand::Vacate { leave, reply, .. }) =
-            control_request(&requests)
-        else {
-            panic!("{VACATE_EXPECTED}");
-        };
-        reply.send(Ok(()));
-        test.settle_next();
-        let Verdict::Go(gone) = leave.verdict() else {
-            panic!("{GO_EXPECTED}");
-        };
-        let outbound = test.session().outbound.clone();
-        assert!(
-            test.server
-                .handle_incoming(Incoming::Withdraw {
-                    session: sid.clone(),
-                    outbound,
-                })
-                .is_continue()
-        );
-        let before_gone = future::block_on(future::poll_once(&mut answer));
-        gone.send(Ok(Departed::Closed));
-        test.settle_next();
-
-        assert_eq!(before_gone, None);
-        assert!(!test.server.sessions.contains_key(&sid));
-        assert_eq!(
-            future::block_on(future::poll_once(&mut answer)),
-            Some(IdleClose::Closed)
-        );
-    }
-
-    /// An owner told to go moves its tab to the main checkout instead of
-    /// closing it. The removal hears the session moved, which stays open
-    /// working where it moved to, and a prompt from a client attached to it
-    /// goes on to its owner.
-    #[test]
-    fn an_adopted_session_its_owner_moved_works_on_where_it_moved() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        let sid = test.sid.clone();
-        let id: CaudraId = sid.0.parse().unwrap();
-
-        let (_claim, answer) = leave_for_removal(&mut test, &[&sid], Some(Path::new(MAIN_DIR)));
-        let SessionRequest::Command(SessionCommand::Vacate {
-            destination,
-            leave,
-            reply,
-            ..
-        }) = control_request(&requests)
-        else {
-            panic!("{VACATE_EXPECTED}");
-        };
-        reply.send(Ok(()));
-        test.settle_next();
-        let Verdict::Go(gone) = leave.verdict() else {
-            panic!("{GO_EXPECTED}");
-        };
-        gone.send(Ok(Departed::Moved(PathBuf::from(MAIN_DIR))));
-        test.settle_next();
-        test.server
-            .handle_message(json!({"jsonrpc": "2.0", "id": PROMPT_ID,
-            "method": SESSION_PROMPT, "params": {"sessionId": sid,
-            "prompt": [{"type": "text", "text": PROMPT_TEXT}]}}));
-        let prompted = control_request(&requests);
-
-        assert_eq!(destination.as_deref(), Some(Path::new(MAIN_DIR)));
-        assert_eq!(future::block_on(answer), IdleClose::Moved(vec![id]));
-        assert_eq!(test.session().cwd, Path::new(MAIN_DIR));
-        assert!(matches!(
-            prompted,
-            SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit { .. }))
-        ));
-    }
-
     /// An owner refusing with a session ID that names no Caudra session,
     /// whether asked to agree or told to go, still holds the worktree,
     /// unnamed.
@@ -2896,86 +2534,6 @@ mod tests {
                 working: Vec::new(),
                 stopping: Vec::new()
             })
-        );
-    }
-
-    /// A removal asks the owner of each adopted session first, so one that
-    /// is busy refuses it before a session this host runs in the same
-    /// worktree closes, and that session stays open.
-    #[test]
-    fn a_busy_adopted_session_keeps_a_spawned_one_open() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        let adopted = test.sid.clone();
-        let id: CaudraId = adopted.0.parse().unwrap();
-        let spawned = test.add_session();
-
-        let (_claim, answer) = close_for_removal(&mut test, &[&adopted, &spawned]);
-        let open_while_asking = matches!(
-            test.server.sessions.get(&spawned),
-            Some(SessionSlot::Active(_))
-        );
-        let SessionRequest::Command(SessionCommand::Vacate { reply, .. }) =
-            control_request(&requests)
-        else {
-            panic!("{VACATE_EXPECTED}");
-        };
-        reply.send(Err(ControlError::Busy { session_id: id }));
-        test.settle_next();
-
-        assert!(open_while_asking, "{SPAWNED_CLOSED}");
-        assert!(
-            matches!(
-                test.server.sessions.get(&spawned),
-                Some(SessionSlot::Active(_))
-            ),
-            "{SPAWNED_CLOSED}"
-        );
-        assert_eq!(
-            future::block_on(answer),
-            IdleClose::Busy {
-                working: vec![id],
-                stopping: Vec::new(),
-            }
-        );
-    }
-
-    /// An owner that agreed to leave is told to stay once another owner
-    /// refuses the removal, so neither session closes.
-    #[test]
-    fn an_adopted_owner_that_agreed_stays_when_another_refuses() {
-        let mut test = TestServer::with_session();
-        let agreeing_requests = test.adopt_session_control();
-        let agreeing = test.sid.clone();
-        let refusing = test.add_session();
-        test.sid = refusing.clone();
-        let refusing_requests = test.adopt_session_control();
-        let refusing_id: CaudraId = refusing.0.parse().unwrap();
-
-        let (_claim, answer) = close_for_removal(&mut test, &[&agreeing, &refusing]);
-        let SessionRequest::Command(SessionCommand::Vacate { leave, reply, .. }) =
-            control_request(&agreeing_requests)
-        else {
-            panic!("{VACATE_EXPECTED}");
-        };
-        reply.send(Ok(()));
-        let SessionRequest::Command(SessionCommand::Vacate { reply, .. }) =
-            control_request(&refusing_requests)
-        else {
-            panic!("{VACATE_EXPECTED}");
-        };
-        reply.send(Err(ControlError::BeingRemoved));
-        test.settle_next();
-
-        assert!(matches!(leave.verdict(), Verdict::Stay), "{STAY_EXPECTED}");
-        assert!(test.server.sessions.contains_key(&agreeing));
-        assert!(test.server.sessions.contains_key(&refusing));
-        assert_eq!(
-            future::block_on(answer),
-            IdleClose::Busy {
-                working: vec![refusing_id],
-                stopping: Vec::new(),
-            }
         );
     }
 
@@ -3151,17 +2709,16 @@ mod tests {
         );
     }
 
-    /// A hub asking an adopting host for a new session inside a worktree a
-    /// removal holds is refused as being removed, and its owner never
-    /// opens a tab there.
+    /// A hub asking a host serving tabs for a new session inside a worktree a removal holds is
+    /// refused as being removed, and its front end never opens a tab there.
     #[test]
-    fn a_new_tab_where_a_removal_holds_never_reaches_the_owner() {
+    fn a_new_tab_where_a_removal_holds_never_reaches_the_front_end() {
         let mut test = TestServer::initialized();
         let (opened, opening) = flume::bounded(1);
-        test.server.ownership = SessionOwnership::Adopted(Some(NewSessionHandoff {
+        test.server.ownership = SessionOwnership::Tabs(Some(TabChannel {
             model: Arc::new(|| Box::pin(async { Ok(Model::from_spec(OFFLINE_SPEC).unwrap()) })),
-            open: Arc::new(move |request, _adoption| {
-                let _ = opened.send(request.session);
+            open: Arc::new(move |open| {
+                let _ = opened.send(open);
                 Box::pin(async { Err(NewSessionError::Failed(OPENED_WHILE_REMOVED.into())) })
             }),
         }));

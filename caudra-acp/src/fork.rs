@@ -10,12 +10,9 @@ use caudra_storage::media::MediaStore;
 use flume::Sender;
 use serde_json::{Value, json};
 
-use crate::errors::{
-    control_error, internal, invalid_params, invalid_request, request_cancelled, unknown_session,
-};
+use crate::errors::{control_error, invalid_params, invalid_request, unknown_session};
 use crate::methods;
 use crate::outbound::{Caller, Outbound};
-use crate::owner::{AdoptError, AdoptedSession, Adoption, Owner};
 use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, capped_mode};
 use crate::server::{Incoming, Server, SessionSlot};
 use crate::session::SessionState;
@@ -28,13 +25,6 @@ const FORKED: &str = "_caudra/session/forked";
 /// How a fork its owner opened went: what the owner opened, and the offer the fork's caller and
 /// the parent's clients hear.
 pub(crate) type OwnerFork<T> = Result<(T, Value), AcpError>;
-
-pub(crate) struct Forked {
-    caller: Caller,
-    parent: SessionId,
-    outbound: Outbound,
-    result: OwnerFork<(AdoptedSession, Sender<Adoption>)>,
-}
 
 /// A fork a start asks the running source's runtime to write into the
 /// session it starts, answered on `reply`.
@@ -67,61 +57,6 @@ impl Server {
         state.owner.dispatch(async move {
             let _ = reply.send(forking.await.map(drop).map_err(control_error));
         });
-    }
-
-    pub(crate) fn fork_adopted(
-        &self,
-        caller: Caller,
-        request: ForkSessionRequest,
-        item_id: Option<CaudraId>,
-    ) {
-        let prepared = self
-            .attached(&request.session_id, caller.connection)
-            .and_then(|state| {
-                let Owner::Adopted {
-                    fork: Some(handoff),
-                    ..
-                } = &state.owner
-                else {
-                    return Err(invalid_request(NO_HANDOFF));
-                };
-                self.admit_owner_fork(&caller, &request, state)?;
-                Ok((state, Arc::clone(handoff)))
-            });
-        let (state, handoff) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => return self.respond(caller, Err(error)),
-        };
-        self.fork_to_owner(
-            state,
-            caller,
-            request,
-            item_id,
-            move |receipt, policy| {
-                let expected = receipt.session.id;
-                let (adopted, adoption) = flume::bounded(1);
-                Box::pin(async move {
-                    let session = handoff(receipt, adoption)
-                        .await
-                        .map_err(|error| internal(&error))?;
-                    if session.resources.session.id() != expected {
-                        return Err(internal(&AdoptError::WrongSession));
-                    }
-                    if let Some(policy) = &policy {
-                        policy.admit_mode(&session.resources.permissions.mode())?;
-                    }
-                    Ok((session, adopted))
-                })
-            },
-            |caller, parent, outbound, result| {
-                Incoming::Forked(Box::new(Forked {
-                    caller,
-                    parent,
-                    outbound,
-                    result,
-                }))
-            },
-        );
     }
 
     /// Refuses a fork its owner would open where the caller may not start sessions, or in
@@ -215,30 +150,6 @@ impl Server {
         });
     }
 
-    pub(crate) fn settle_fork(&mut self, forked: Forked) {
-        let Forked {
-            caller,
-            parent,
-            outbound,
-            result,
-        } = forked;
-        let result = result.and_then(|((session, adopted), offer)| {
-            if !self.forks_from(&parent, &outbound) {
-                return Err(request_cancelled());
-            }
-            let adoption = self.adopt(session).map_err(|error| internal(&error))?;
-            let sid = adoption.session.clone();
-            let Some(SessionSlot::Active(state)) = self.sessions.get(&sid) else {
-                return Err(request_cancelled());
-            };
-            adopted
-                .send(adoption)
-                .map_err(|_| internal(&AdoptError::Closed))?;
-            Ok(fork_response(state, &parent, &outbound, offer))
-        });
-        self.respond(caller, result);
-    }
-
     /// Whether `parent` still runs as the session a fork was asked of, whose clients hear of it.
     pub(crate) fn forks_from(&self, parent: &SessionId, outbound: &Outbound) -> bool {
         matches!(self.sessions.get(parent), Some(SessionSlot::Active(state)) if state.outbound.same_as(outbound))
@@ -262,26 +173,4 @@ pub(crate) fn fork_response(
         json!({"sessionId": parent, "forkSessionId": sid, "fork": offer}),
     );
     AgentResponse::ForkSessionResponse(ForkSessionResponse::new(sid).meta(meta))
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-    use test_case::test_case;
-
-    use super::NO_HANDOFF;
-    use crate::test_support::{FIXTURE_MESSAGE_ID, PROMPT_ID, TestServer, project_dir};
-
-    #[test_case("session/fork"; "whole_conversation")]
-    #[test_case("_caudra/session/fork"; "before_message")]
-    fn adopted_fork_without_handoff_never_falls_back_to_storage(method: &str) {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        test.server.handle_message(json!({"id": PROMPT_ID, "method": method, "params": {
-            "sessionId": test.sid, "cwd": project_dir(), "mcpServers": [], "messageId": FIXTURE_MESSAGE_ID,
-        }}));
-        assert_eq!(test.next_message()["error"]["message"], NO_HANDOFF);
-        assert!(requests.is_empty());
-        assert_eq!(test.server.sessions.len(), 1);
-    }
 }

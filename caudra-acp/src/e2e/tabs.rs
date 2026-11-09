@@ -11,22 +11,25 @@ use caudra_agent::StoredSession;
 use caudra_providers::model::Model;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{SessionLease, hold_lease_catalog};
+use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionLease, hold_lease_catalog};
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::native::{PROJECT, PROMPT, REPLY, queue, texts_until_reply};
 use super::{Client, Host, Reply, is_response, methods, update_kind, updates};
 use crate::activity::{ActivityChange, ActivitySink};
-use crate::adopting::NewSessionError;
 use crate::claims::SESSION_CLOSED_METHOD;
-use crate::errors::NOT_SERVED;
+use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
+use crate::fork::NO_HANDOFF;
 use crate::owner::NativeAttachment;
+use crate::ownership::NewSessionError;
+use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
 use crate::server::{ALREADY_OPEN, Open, TabParams};
 use crate::tabs::{Publication, TAB_SESSION, TabChannel, TabOpen};
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
+use crate::test_support::{FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC};
 use crate::translate::META_NAMESPACE;
 
 const FORKED: &str = "_caudra/session/forked";
@@ -42,8 +45,12 @@ const OTHERS_STAY: &str = "a client closing a tab's session leaves its other cli
 const UNPUBLISHED_ANSWER: &str = "a hub creation answered before its tab was published fails";
 const RELEASED_EARLY: &str = "a release ends only once the session let go of its lease";
 const STILL_LEASED: &str = "a released session is free to lease once the release ended";
+const STORED_UNKNOWN: &str = "a stored session no tab serves answers as one never stored";
+const NEVER_ASKED: &str = "a refused session never reaches the front end";
 const TAB_MODE: &str = "a client's prompt to a tab's session runs in the tab's mode";
 const PLAN_FILE: &str = "plan.md";
+const CLIENT_PROMPT: &str = "now rename bar to baz";
+const CLIENT_REPLY: &str = "Renamed again.";
 /// How long a release must keep waiting while another process holds the lock every lease takes.
 const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
 
@@ -51,9 +58,14 @@ type TabAsk = (TabOpen, Sender<Result<CaudraId, NewSessionError>>);
 
 /// A front end that hands each tab a client asks for to the test.
 fn front_end() -> (TabChannel, Receiver<TabAsk>) {
+    front_end_on(SELECTED_SPEC)
+}
+
+/// A front end whose new tabs open on `default` unless the client asks for another model.
+fn front_end_on(default: &'static str) -> (TabChannel, Receiver<TabAsk>) {
     let (asks, asked) = flume::unbounded();
     let channel = TabChannel {
-        model: Arc::new(|| Box::pin(ready(Ok(Model::from_spec(SELECTED_SPEC).unwrap())))),
+        model: Arc::new(move || Box::pin(ready(Ok(Model::from_spec(default).unwrap())))),
         open: Arc::new(move |open| {
             let (reply, answer) = flume::bounded(1);
             let _ = asks.send((open, reply));
@@ -126,6 +138,21 @@ fn known(host: &Host, client: &mut Client, id: CaudraId, cwd: &Path) -> (bool, b
         .any(|session| session["sessionId"] == json!(id.to_string()));
     let loaded = client.load(&json!(id.to_string()), cwd).pop().unwrap();
     (hosted, listed, loaded)
+}
+
+/// Whether `frame` is the agent saying `text`.
+fn said(frame: &Value, text: &str) -> bool {
+    update_kind(frame) == Some(updates::AGENT_MESSAGE_CHUNK)
+        && frame["params"]["update"]["content"]["text"] == text
+}
+
+/// The text of every update of `kind` among `frames`.
+fn texts(frames: &[Value], kind: &str) -> Vec<Value> {
+    frames
+        .iter()
+        .filter(|frame| update_kind(frame) == Some(kind))
+        .map(|frame| frame["params"]["update"]["content"]["text"].clone())
+        .collect()
 }
 
 /// A tab's session runs in a slot of the host under the tab's own lease: the host leases it
@@ -440,6 +467,237 @@ fn a_tab_fork_answers_the_offer_and_tells_the_parents_clients() {
             .unwrap_or_else(|| panic!("{frames:#?}"));
         assert_eq!(told["params"]["sessionId"], sid);
         assert_eq!(told["params"]["forkSessionId"], json!(fork_id.to_string()));
+    });
+}
+
+/// A hub's policy letting it start sessions in `cwd`, in at most `cap`.
+fn policy_in(cwd: &Path, cap: PermissionMode) -> Arc<Mutex<ConnectionPolicy>> {
+    Arc::new(Mutex::new(ConnectionPolicy {
+        allow_new_sessions: true,
+        roots: vec![cwd.canonicalize().unwrap()],
+        max_permission_mode: cap,
+    }))
+}
+
+/// Holds `policy` to whether it lets the hub start sessions, and in the directory it may.
+fn tighten(policy: &Mutex<ConnectionPolicy>, allow_new_sessions: bool, inside_root: bool) {
+    let mut policy = policy.lock().unwrap();
+    policy.allow_new_sessions = allow_new_sessions;
+    if !inside_root {
+        policy.roots = vec![TempDir::new().unwrap().path().to_path_buf()];
+    }
+}
+
+/// A session the host serves no tab for is unknown to a client whether it was stored or
+/// never existed, and asking for it leaves the stored one as it was.
+#[test_case(methods::SESSION_LOAD; "load")]
+#[test_case(methods::SESSION_RESUME; "resume")]
+#[test_case(methods::SESSION_FORK; "fork")]
+#[test_case(methods::SESSION_DELETE; "delete")]
+fn a_stored_session_no_tab_serves_is_as_unknown_as_one_never_stored(method: &str) {
+    super::isolated(|| {
+        let host = Host::for_tabs(None, None);
+        let mut client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let storage = StateDir::resolve().unwrap();
+        let stored = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
+        SessionDatabase::open(&storage)
+            .unwrap()
+            .save(&stored, None)
+            .unwrap();
+
+        let answers = [stored.id, CaudraId::generate()].map(|id| {
+            let asked = client.request(
+                method,
+                json!({"sessionId": id.to_string(), "cwd": cwd, "mcpServers": []}),
+            );
+            client.response(asked)["error"].clone()
+        });
+        let hosted = smol::block_on(host.host.sessions()).len();
+        host.shutdown();
+
+        assert_eq!(answers[0], answers[1], "{STORED_UNKNOWN}");
+        assert_eq!(answers[0]["message"], NOT_SERVED, "{STORED_UNKNOWN}");
+        assert_eq!(answers[0]["data"]["kind"], NOT_SERVED_KIND);
+        assert_eq!(hosted, 0);
+        let kept: StoredSession = SessionDatabase::open(&storage)
+            .unwrap()
+            .load(stored.id)
+            .unwrap();
+        assert_eq!(kept.id, stored.id);
+    });
+}
+
+/// A hub's new session that its policy refuses, or that no front end could open, is refused
+/// with why before any front end hears of it.
+#[test_case(true, false, true, NEW_SESSIONS_OFF; "new_sessions_off")]
+#[test_case(true, true, false, OUTSIDE_ROOTS; "outside_every_root")]
+#[test_case(false, true, true, NEW_SESSIONS_OFF; "no_front_end")]
+fn a_refused_hub_new_session_never_reaches_the_front_end(
+    with_front_end: bool,
+    allow_new_sessions: bool,
+    inside_root: bool,
+    reason: &str,
+) {
+    super::isolated(|| {
+        let (channel, asked) = front_end();
+        let host = Host::for_tabs(with_front_end.then_some(channel), None);
+        let (cwd, _script) = host.connect().project(PROJECT);
+        let policy = policy_in(&cwd, PermissionMode::Ask);
+        let mut client = host.connect_under(&policy);
+        tighten(&policy, allow_new_sessions, inside_root);
+
+        let new = client.request(methods::SESSION_NEW, json!({"cwd": cwd, "mcpServers": []}));
+        let refused = client.response(new);
+        let hosted = smol::block_on(host.host.sessions()).len();
+        host.shutdown();
+
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.ends_with(reason), "{refused}");
+        assert!(asked.is_empty(), "{NEVER_ASKED}");
+        assert_eq!(hosted, 0);
+    });
+}
+
+/// A hub's new session reaches the front end on the model the hub asked for, else on the
+/// front end's own, and under the permission cap the hub's policy sets.
+#[test_case(None, OFFLINE_SPEC; "front_ends_default")]
+#[test_case(Some(SELECTED_SPEC), SELECTED_SPEC; "asked_for")]
+fn a_hub_new_session_reaches_the_front_end_capped_on_its_model(
+    requested: Option<&str>,
+    opened: &str,
+) {
+    super::isolated(|| {
+        let (channel, asked) = front_end_on(OFFLINE_SPEC);
+        let host = Host::for_tabs(Some(channel), None);
+        let (cwd, _script) = host.connect().project(PROJECT);
+        let policy = policy_in(&cwd, PermissionMode::Ask);
+        let mut client = host.connect_under(&policy);
+        let mut params = json!({"cwd": cwd, "mcpServers": []});
+        if let Some(model) = requested {
+            params["_meta"][META_NAMESPACE]["model"] = json!(model);
+        }
+
+        let new = client.request(methods::SESSION_NEW, params);
+        let (TabOpen::New(request), reply) = asked.recv_timeout(FRAME_TIMEOUT).unwrap() else {
+            panic!("the hub's new session reaches the front end as a new tab");
+        };
+        reply
+            .send(Err(NewSessionError::Failed(String::new())))
+            .unwrap();
+        client.response(new);
+        host.shutdown();
+
+        assert_eq!(request.model.spec(), opened);
+        assert_eq!(request.max_permission_mode, Some(PermissionMode::Ask));
+    });
+}
+
+/// A client's fork of a tab's session that its policy refuses, or that no front end could
+/// open, is refused with why before any front end hears of it.
+#[test_case(true, false, true, NEW_SESSIONS_OFF; "new_sessions_off")]
+#[test_case(true, true, false, OUTSIDE_ROOTS; "outside_every_root")]
+#[test_case(false, true, true, NO_HANDOFF; "no_front_end")]
+fn a_refused_tab_fork_never_reaches_the_front_end(
+    with_front_end: bool,
+    allow_new_sessions: bool,
+    inside_root: bool,
+    reason: &str,
+) {
+    super::isolated(|| {
+        let (channel, asked) = front_end();
+        let host = Host::for_tabs(with_front_end.then_some(channel), None);
+        let (cwd, _script) = host.connect().project(PROJECT);
+        let policy = policy_in(&cwd, PermissionMode::Ask);
+        let mut client = host.connect_under(&policy);
+        let (parent, lease) = held(&cwd);
+        let sid = json!(parent.id.to_string());
+        let attachment = attach(&host, &parent, &lease, &cwd).unwrap();
+        let _publication = publish(&host, parent.id);
+        client.load(&sid, &cwd);
+        tighten(&policy, allow_new_sessions, inside_root);
+
+        let fork = client.request(
+            methods::SESSION_FORK,
+            json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+        );
+        let refused = client.response(fork);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.ends_with(reason), "{refused}");
+        assert!(asked.is_empty(), "{NEVER_ASKED}");
+    });
+}
+
+/// A client's fork of a tab's session reaches the front end in the parent's permission mode,
+/// lowered to the cap the client's policy sets.
+#[test_case(PermissionMode::Yolo, PermissionMode::Auto; "lowered_to_the_cap")]
+#[test_case(PermissionMode::Ask, PermissionMode::Ask; "kept_below_the_cap")]
+fn a_tab_fork_reaches_the_front_end_capped(parent_mode: PermissionMode, expected: PermissionMode) {
+    super::isolated(|| {
+        let (channel, asked) = front_end();
+        let host = Host::for_tabs(Some(channel), None);
+        let (cwd, _script) = host.connect().project(PROJECT);
+        let policy = policy_in(&cwd, PermissionMode::Auto);
+        let mut client = host.connect_under(&policy);
+        let (mut parent, lease) = held(&cwd);
+        parent.meta.permission_mode = Some(parent_mode);
+        let sid = json!(parent.id.to_string());
+        let attachment = attach(&host, &parent, &lease, &cwd).unwrap();
+        let _publication = publish(&host, parent.id);
+        client.load(&sid, &cwd);
+
+        let fork = client.request(
+            methods::SESSION_FORK,
+            json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+        );
+        let (TabOpen::Fork(forked), reply) = asked.recv_timeout(FRAME_TIMEOUT).unwrap() else {
+            panic!("a client's fork reaches the front end as a forked tab");
+        };
+        reply
+            .send(Err(NewSessionError::Failed(String::new())))
+            .unwrap();
+        client.response(fork);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        assert_eq!(forked.session.meta.permission_mode, Some(expected));
+    });
+}
+
+/// A client attached to a tab's session hears each prompt once, whether the tab sent it itself
+/// or another client did.
+#[test]
+fn a_tabs_clients_hear_each_prompt_once_whoever_sent_it() {
+    super::isolated(|| {
+        let host = Host::for_tabs(None, None);
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let (session, lease) = held(&cwd);
+        let sid = json!(session.id.to_string());
+        let attachment = attach(&host, &session, &lease, &cwd).unwrap();
+        let _publication = publish(&host, session.id);
+        let mut watcher = host.connect();
+        watcher.load(&sid, &cwd);
+        client.load(&sid, &cwd);
+
+        let prompt = client.prompt(&sid, CLIENT_PROMPT);
+        script.reply(Reply::Text(CLIENT_REPLY));
+        client.until_response(prompt);
+        let mut heard = watcher.until(|frame| said(frame, CLIENT_REPLY));
+        queue(&attachment, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        heard.extend(watcher.until(|frame| said(frame, REPLY)));
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        assert_eq!(
+            texts(&heard, updates::USER_MESSAGE_CHUNK),
+            [CLIENT_PROMPT, PROMPT],
+            "{heard:#?}"
+        );
     });
 }
 
