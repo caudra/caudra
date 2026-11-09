@@ -17,8 +17,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crossterm::Command;
 use crossterm::cursor::MoveTo;
-use image::imageops::crop_imm;
-use image::{ImageFormat, RgbaImage};
+use image::buffer::ConvertBuffer;
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::{FilterType, crop_imm, resize};
+use image::{ImageFormat, RgbImage, RgbaImage};
 use lru::LruCache;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
@@ -34,6 +36,15 @@ const SAVE_CURSOR: &str = "\u{1b}7";
 const RESTORE_CURSOR: &str = "\u{1b}8";
 const CROP_CACHE_ENTRIES: usize = 32;
 const CROP_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const JPEG_QUALITY: u8 = 85;
+const ALPHA: usize = 3;
+/// Encoded bytes a picture may take, well under the 2 MiB a browser
+/// terminal keeps to replay, after base64 adds a third.
+const MAX_PICTURE_BYTES: usize = 384 * 1024;
+const MAX_SHRINKS: usize = 4;
+/// Undershoots the size estimate, as encoded bytes fall slower than pixels.
+const SHRINK_MARGIN: f64 = 0.9;
+const SHRINK_FILTER: FilterType = FilterType::Triangle;
 
 /// A picture fitted to its cells: the escape that draws it whole, and the
 /// pixels a placement scrolled partly out of view is cut from.
@@ -60,23 +71,50 @@ impl Picture {
     }
 }
 
-/// Draws `png` at the cursor across `cols` by `rows` cells. The picture was
-/// fitted to those cells, so keeping its aspect ratio would only let a
+/// Draws `encoded` at the cursor across `cols` by `rows` cells. The picture
+/// was fitted to those cells, so keeping its aspect ratio would only let a
 /// rounding error spill it into the row below.
-fn escape(png: &[u8], cols: u16, rows: u16) -> String {
+fn escape(encoded: &[u8], cols: u16, rows: u16) -> String {
     format!(
         "{ESCAPE_START};size={};width={cols};height={rows};preserveAspectRatio=0:{}{ESCAPE_END}",
-        png.len(),
-        STANDARD.encode(png)
+        encoded.len(),
+        STANDARD.encode(encoded)
     )
 }
 
+/// JPEG when every pixel is opaque, PNG otherwise, scaled down until it fits
+/// [`MAX_PICTURE_BYTES`], which a browser terminal can still replay. The
+/// escape names the cells, so a smaller picture fills them all the same.
 fn encode(pixels: &RgbaImage) -> Result<Vec<u8>, String> {
-    let mut png = Vec::new();
-    pixels
-        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(png)
+    let opaque = pixels.pixels().all(|pixel| pixel[ALPHA] == u8::MAX);
+    let mut encoded = encode_as(pixels, opaque)?;
+    let mut dimensions = pixels.dimensions();
+    for _ in 0..MAX_SHRINKS {
+        if encoded.len() <= MAX_PICTURE_BYTES {
+            break;
+        }
+        let scale = (MAX_PICTURE_BYTES as f64 / encoded.len() as f64).sqrt() * SHRINK_MARGIN;
+        let scaled = |side: u32| ((f64::from(side) * scale) as u32).max(1);
+        dimensions = (scaled(dimensions.0), scaled(dimensions.1));
+        let shrunk = resize(pixels, dimensions.0, dimensions.1, SHRINK_FILTER);
+        encoded = encode_as(&shrunk, opaque)?;
+    }
+    Ok(encoded)
+}
+
+fn encode_as(pixels: &RgbaImage, opaque: bool) -> Result<Vec<u8>, String> {
+    let mut encoded = Vec::new();
+    if opaque {
+        let rgb: RgbImage = pixels.convert();
+        JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY)
+            .encode_image(&rgb)
+            .map_err(|e| e.to_string())?;
+    } else {
+        pixels
+            .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(encoded)
 }
 
 /// The pixels under `cells` of a picture `total_pixels` across `total_cells`.
@@ -409,6 +447,8 @@ impl Screen {
 mod tests {
     use std::sync::Arc;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use image::{Rgba, RgbaImage};
     use ratatui::buffer::{Buffer, CellDiffOption};
     use ratatui::layout::{Position, Rect};
@@ -417,9 +457,16 @@ mod tests {
     use test_case::test_case;
 
     use super::super::{ImageLayout, kitty};
-    use super::{Picture, RESTORE_CURSOR, SAVE_CURSOR, Screen, escape, pixel_range};
+    use super::{
+        ESCAPE_END, MAX_PICTURE_BYTES, Picture, RESTORE_CURSOR, SAVE_CURSOR, Screen, encode,
+        escape, pixel_range,
+    };
 
     const ID: u8 = 9;
+    const NOISE_SIDE: u32 = 1000;
+    const NOISE_SEED: u32 = 0x9E37_79B9;
+    const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
+    const PNG_MAGIC: &[u8] = &[0x89, 0x50, 0x4E, 0x47];
     const LAYOUT: ImageLayout = ImageLayout { cols: 4, rows: 3 };
     const SCREEN: Rect = Rect::new(0, 0, 20, 10);
     const AT: Position = Position::new(2, 3);
@@ -457,6 +504,52 @@ mod tests {
 
     fn whole(screen: &Screen) -> Arc<str> {
         Arc::clone(&screen.pictures[&ID].whole)
+    }
+
+    /// A 1 MP picture of xorshift noise, which no encoder compresses, its
+    /// alpha set by `alpha` from the pixel's index and a noise byte.
+    fn noise(alpha: fn(u32, u8) -> u8) -> RgbaImage {
+        let mut state = NOISE_SEED;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()
+        };
+        let mut pixels = RgbaImage::new(NOISE_SIDE, NOISE_SIDE);
+        for (index, pixel) in pixels.pixels_mut().enumerate() {
+            let [r, g, b, a] = next();
+            *pixel = Rgba([r, g, b, alpha(index as u32, a)]);
+        }
+        pixels
+    }
+
+    #[test_case(|_, _| u8::MAX, JPEG_MAGIC ; "opaque_as_jpeg")]
+    #[test_case(|index, _| if index == 0 { 0 } else { u8::MAX }, PNG_MAGIC ; "one_transparent_pixel_as_png")]
+    #[test_case(|_, a| a, PNG_MAGIC ; "noisy_alpha_as_png")]
+    fn a_large_picture_shrinks_into_the_budget(alpha: fn(u32, u8) -> u8, magic: &[u8]) {
+        let encoded = encode(&noise(alpha)).unwrap();
+        assert!(encoded.starts_with(magic));
+        assert!(
+            encoded.len() <= MAX_PICTURE_BYTES,
+            "{} bytes",
+            encoded.len()
+        );
+    }
+
+    #[test]
+    fn a_shrunk_picture_keeps_its_cells_and_names_its_size() {
+        let whole = Picture::new(noise(|_, a| a), LAYOUT).unwrap().whole;
+        let (head, payload) = whole.split_once(':').unwrap();
+        let payload = STANDARD
+            .decode(payload.trim_end_matches(ESCAPE_END))
+            .unwrap();
+        assert!(head.ends_with(&format!(
+            ";size={};width={};height={};preserveAspectRatio=0",
+            payload.len(),
+            LAYOUT.cols,
+            LAYOUT.rows
+        )));
     }
 
     #[test]
