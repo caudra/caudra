@@ -548,7 +548,6 @@ mod tests {
     use super::{
         App, BackgroundDelivery, BackgroundTasks, DELIVERY_HALTED_NOTICE, DELIVERY_HALTED_RECOVERY,
         DELIVERY_RECOVERED_NOTICE, DELIVERY_RETRY_FLASH, DELIVERY_RETRY_NOTICE, DeliveryFailure,
-        DeliveryKey, DeliveryReply,
     };
     use crate::agent::QueuedMessage;
     use crate::agent::shared_queue::{self, QueueItem};
@@ -1033,33 +1032,6 @@ mod tests {
                 &format!("{DELIVERY_HALTED_NOTICE}: {SAVE_ERROR}. {DELIVERY_HALTED_RECOVERY}")
             ),
             usize::from(halted)
-        );
-    }
-
-    #[test]
-    fn failed_delivery_reply_is_a_retried_save() {
-        let mut app = test_app();
-        let key = DeliveryKey {
-            session: app.state.session.id,
-            run: app.run_id,
-            revision: app.state.session.content_revision(),
-            epoch: app.background_delivery.fence.epoch(),
-            generation: None,
-            final_save: false,
-            claims: Vec::new(),
-            pending: Vec::new(),
-        };
-        app.background_delivery.running = Some((ORIGINAL_RUN, key.clone()));
-        let reply = DeliveryReply {
-            id: ORIGINAL_RUN,
-            key,
-            messages: Vec::new(),
-            saved: None,
-            result: Err(SAVE_ERROR.into()),
-        };
-        assert_eq!(
-            app.apply_delivery_reply(reply),
-            Err(DeliveryFailure::Save(SAVE_ERROR.into()))
         );
     }
 

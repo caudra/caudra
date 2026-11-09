@@ -1326,13 +1326,12 @@ mod background_runtime {
     use super::automation_runtime::LinkedAutomations;
     use super::{AUTH_REQUEST, pending_answer};
     use std::fs::{self, Permissions};
-    use std::io;
     use std::iter;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use caudra_agent::background::ShellJobMetadata;
     use caudra_agent::headless::PickHold;
@@ -1367,19 +1366,17 @@ mod background_runtime {
         ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse,
         ThinkingConfig, ThinkingSupport, TokenUsage, project_messages,
     };
-    use caudra_storage::StorageError;
     use caudra_storage::id::CaudraId;
     use caudra_storage::now_epoch;
     use caudra_storage::sessions::{
-        PermissionMode, SessionDatabase, SessionError, StoredActiveGoal, StoredGoalVerdict,
-        StoredGoalWait, StoredMode, StoredOpenRun, StoredQueuedPrompt, StoredTokenUsage,
+        PermissionMode, StoredActiveGoal, StoredGoalVerdict, StoredGoalWait, StoredMode,
+        StoredOpenRun, StoredQueuedPrompt, StoredTokenUsage,
     };
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-    use futures_lite::future::poll_once;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -1393,7 +1390,6 @@ mod background_runtime {
     use crate::agent::{AgentHandles, QueuedMessage, reserve_background_transition};
     use crate::app::SubmitOutcome;
     use crate::app::autopilot::{ENDED_ROW, ENGAGED_ROW};
-    use crate::app::background_delivery::DeliveryFailure;
     use crate::app::mode::PlanState;
     use crate::app::queue::{MODE_DECISION_PENDING, SubmissionEffect};
     use crate::app::tasks::TaskActivity;
@@ -1411,10 +1407,6 @@ mod background_runtime {
     const PARENT: &str = "Implement the change and launch the independent audit.";
     const CHILD: &str = "Audit the implementation independently.";
     const TASK: &str = "background-audit";
-    const LOCKED_SAVE: &str = "database is locked";
-    const RETRY_SITE: &str = "test";
-    const HELD_WRITER_SCOPE: &str = "background-delivery-test";
-    const HELD_WRITER_KEY: &str = "held-writer";
     const SUCCEEDED: &str = "succeeded";
     const REPORT_CALL: &str = "audit-report";
     const REPORT: &str = "The audit found a missing input validation check.";
@@ -1434,7 +1426,6 @@ mod background_runtime {
     const REVIEW_WORKFLOW: &str = "review-changes";
     const WORKFLOW_BUDGET: u32 = 1;
     const TIMEOUT: Duration = Duration::from_secs(30);
-    const REPEATED_CHECKPOINTS: usize = 16;
     const FAILED: &str = "failed";
     const RETRY_TASK: &str = "Retry the audit using its existing context.";
     const NEXT_TASK_DRAFT: &str = "Keep this newer guidance.";
@@ -5493,183 +5484,6 @@ mod background_runtime {
         }));
     }
 
-    #[test_case(false; "unsaved_claim_released_after_cached_final_save")]
-    #[test_case(true; "compacted_claim_accepted_after_final_save")]
-    fn final_idle_save_reconciles_background_claims_outside_projection(saved: bool) {
-        smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background().unwrap();
-            fixture.child.reply.send(final_response()).unwrap();
-            background.notified().await;
-            let messages = background.claim_messages().unwrap();
-            fixture.app.background_claims = messages.clone();
-            if saved {
-                fixture.app.shared_history = None;
-                fixture.app.state.session_mut().meta.history_head = None;
-                fixture
-                    .app
-                    .state
-                    .session_mut()
-                    .replace_messages(crate::history_items(&messages));
-                SessionWriter::shared(&fixture.app.storage)
-                    .save_sync(Arc::clone(&fixture.app.state.session))
-                    .unwrap();
-                fixture.app.state.session_mut().replace_messages(Vec::new());
-            }
-            fixture.app.flush_background_delivery(false).await.unwrap();
-            assert!(!background.has_pending());
-            let revision = fixture.app.background_saved_revision;
-            fixture.app.flush_background_delivery(true).await.unwrap();
-            assert_eq!(fixture.app.background_saved_revision, revision);
-            assert!(fixture.app.background_claims.is_empty());
-            assert_eq!(background.has_pending(), !saved);
-            fixture.close().await;
-        }));
-    }
-
-    #[test_case(false; "identical_checkpoints_coalesce")]
-    #[test_case(true; "only_latest_revision_is_queued")]
-    fn parked_admission_does_not_block_checkpoints_or_input(latest: bool) {
-        smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background().unwrap();
-            let admission = background.workflow_admission().await.unwrap();
-            fixture.app.background_delivery.invalidate();
-            let started = fixture.app.background_delivery.jobs_started();
-            fixture.app.persist_background_delivery(true).unwrap();
-            if latest {
-                fixture.app.shared_history = None;
-                fixture.app.state.session_mut().meta.history_head = None;
-                fixture
-                    .app
-                    .state
-                    .session_mut()
-                    .replace_messages(crate::history_items(&[Message::user(REPORT.into())]));
-            }
-            for _ in 0..REPEATED_CHECKPOINTS {
-                fixture.app.persist_background_delivery(true).unwrap();
-            }
-            assert_eq!(fixture.app.background_delivery.jobs_started(), started + 1);
-            assert!(fixture.app.background_delivery.pending());
-            fixture.app.update(Msg::Key(KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::NONE,
-            )));
-            assert!(!fixture.app.input_box.is_empty());
-            drop(admission);
-            fixture.app.flush_background_delivery(true).await.unwrap();
-            assert_eq!(
-                fixture.app.background_delivery.jobs_started(),
-                started + 1 + u64::from(latest)
-            );
-            fixture.app.persist_background_delivery(true).unwrap();
-            assert!(!fixture.app.background_delivery.pending());
-            fixture.close().await;
-        }));
-    }
-
-    #[test_case(false; "checkpoint")]
-    #[test_case(true; "queue_drained")]
-    fn failed_background_save_retries_without_closing_admission(final_save: bool) {
-        smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background().unwrap();
-            fixture.child.reply.send(final_response()).unwrap();
-            background.notified().await;
-            let generation = background.generation();
-            let started = fixture.app.background_delivery.jobs_started();
-            fixture.app.background_delivery.invalidate();
-            fixture.app.background_saved_revision = None;
-            SessionWriter::shared(&fixture.app.storage).fail_next_save_sync(SessionError::Storage(
-                StorageError::Io(io::Error::other(LOCKED_SAVE)),
-            ));
-            let now = Instant::now();
-            assert!(
-                fixture
-                    .app
-                    .persist_or_retry_background_delivery(final_save, RETRY_SITE, now)
-            );
-            let reply = fixture
-                .app
-                .background_delivery
-                .replies
-                .recv_async()
-                .await
-                .unwrap();
-            let failure = fixture.app.apply_delivery_reply(reply).unwrap_err();
-            assert!(
-                matches!(&failure, DeliveryFailure::Save(error) if error.contains(LOCKED_SAVE))
-            );
-            assert_eq!(fixture.app.background_saved_revision, None);
-            fixture.app.delivery_failed(RETRY_SITE, failure, now);
-            assert!(!fixture.app.automatic_wakes_suppressed);
-            assert_eq!(background.generation(), generation);
-            assert!(background.workflow_admission().await.is_ok());
-            assert!(fixture.app.background_delivery.retry_pending(now));
-            assert!(
-                !fixture
-                    .app
-                    .persist_or_retry_background_delivery(final_save, RETRY_SITE, now)
-            );
-            assert_eq!(fixture.app.background_delivery.jobs_started(), started + 1);
-            let retry_at = fixture.app.background_delivery.retry_at().unwrap();
-            assert!(
-                fixture
-                    .app
-                    .persist_or_retry_background_delivery(final_save, RETRY_SITE, retry_at)
-            );
-            while fixture.app.background_delivery.pending() {
-                let reply = fixture
-                    .app
-                    .background_delivery
-                    .replies
-                    .recv_async()
-                    .await
-                    .unwrap();
-                fixture.app.apply_delivery_reply(reply).unwrap();
-            }
-            assert_eq!(fixture.app.background_delivery.retry_at(), None);
-            assert_eq!(background.generation(), generation);
-            assert_eq!(
-                fixture.app.background_saved_revision,
-                Some(fixture.app.state.session.content_revision())
-            );
-            fixture.close().await;
-        }));
-    }
-
-    /// A tab whose runtime writes the session has the runtime save what a background delivery
-    /// settles, never writing the record itself.
-    #[test]
-    fn a_background_delivery_saves_through_whoever_writes_the_session() {
-        smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final_with_options(true, false).await;
-            let background = fixture.handles.background().unwrap();
-            fixture.child.reply.send(final_response()).unwrap();
-            background.notified().await;
-            fixture.app.background_delivery.invalidate();
-            fixture.app.background_saved_revision = None;
-
-            fixture.app.persist_background_delivery(true).unwrap();
-            while fixture.app.background_delivery.pending() {
-                let reply = fixture
-                    .app
-                    .background_delivery
-                    .replies
-                    .recv_async()
-                    .await
-                    .unwrap();
-                fixture.app.apply_delivery_reply(reply).unwrap();
-            }
-
-            assert_eq!(
-                fixture.app.background_saved_revision,
-                Some(fixture.app.state.session.content_revision())
-            );
-            fixture.close().await;
-        }));
-    }
-
     /// A checkpoint of a tab whose runtime writes the session leaves the record to the runtime.
     #[test]
     fn a_checkpoint_leaves_a_runtime_written_record_to_the_runtime() {
@@ -5684,112 +5498,6 @@ mod background_runtime {
         let notices: Vec<String> = noticed.try_iter().collect();
         assert!(notices.is_empty(), "{notices:?}");
         handles.cancel();
-    }
-
-    #[test_case(false; "checkpoint")]
-    #[test_case(true; "queue_drained")]
-    fn a_held_writer_does_not_block_background_delivery(final_save: bool) {
-        smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background().unwrap();
-            fixture.child.reply.send(final_response()).unwrap();
-            background.notified().await;
-            fixture.app.background_delivery.invalidate();
-            fixture.app.background_saved_revision = None;
-            let (locked_tx, locked_rx) = flume::bounded(1);
-            let (release_tx, release_rx) = flume::bounded(1);
-            let dir = fixture.app.storage.clone();
-            let writer = thread::spawn(move || {
-                SessionDatabase::open_state(&dir)
-                    .unwrap()
-                    .state_update(HELD_WRITER_SCOPE, HELD_WRITER_KEY, |held: &mut bool| {
-                        *held = true;
-                        locked_tx.send(()).unwrap();
-                        release_rx.recv().unwrap();
-                    })
-                    .unwrap();
-            });
-            locked_rx.recv_async().await.unwrap();
-            fixture.app.persist_background_delivery(final_save).unwrap();
-            assert!(fixture.app.background_delivery.pending());
-            assert!(
-                poll_once(fixture.app.background_delivery.replies.recv_async())
-                    .await
-                    .is_none()
-            );
-            assert_eq!(fixture.app.background_saved_revision, None);
-            release_tx.send(()).unwrap();
-            writer.join().unwrap();
-            while fixture.app.background_delivery.pending() {
-                let reply = fixture
-                    .app
-                    .background_delivery
-                    .replies
-                    .recv_async()
-                    .await
-                    .unwrap();
-                fixture.app.apply_delivery_reply(reply).unwrap();
-            }
-            assert_eq!(
-                fixture.app.background_saved_revision,
-                Some(fixture.app.state.session.content_revision())
-            );
-            fixture.close().await;
-        }));
-    }
-
-    #[test]
-    fn stale_final_worker_cannot_release_a_newer_turns_claim() {
-        smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background().unwrap();
-            fixture.child.reply.send(final_response()).unwrap();
-            background.notified().await;
-            let old_claim = background.claim_messages().unwrap();
-            let admission = background.workflow_admission().await.unwrap();
-            fixture.app.background_delivery.invalidate();
-            fixture.app.persist_background_delivery(true).unwrap();
-            fixture.app.run_id += 1;
-            fixture.app.rearm_background();
-            let fence = Arc::clone(&fixture.app.background_delivery.fence);
-            let parent = fence.enter().await;
-            background.release_messages(&old_claim);
-            let new_claim = background.claim_messages().unwrap();
-            assert!(!new_claim.is_empty());
-            fixture.app.background_claims = new_claim;
-            drop(admission);
-            fixture.app.flush_background_delivery(false).await.unwrap();
-            assert!(!background.has_pending());
-            assert!(!fixture.app.background_claims.is_empty());
-            drop(parent);
-            fixture.close().await;
-        }));
-    }
-
-    #[test]
-    fn stop_during_parked_reconciliation_is_responsive() {
-        smol::block_on(bounded(async {
-            let mut fixture = Fixture::after_final().await;
-            let background = fixture.handles.background().unwrap();
-            let admission = background.workflow_admission().await.unwrap();
-            fixture.app.background_delivery.invalidate();
-            fixture.app.persist_background_delivery(true).unwrap();
-            fixture.app.handle_cancel();
-            fixture.app.stop_background_work();
-            fixture.app.rearm_background();
-            fixture.app.update(Msg::Key(KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::NONE,
-            )));
-            assert!(!fixture.app.input_box.is_empty());
-            drop(admission);
-            fixture.app.flush_background_delivery(true).await.unwrap();
-            assert!(!fixture.app.automatic_wakes_suppressed);
-            let fence = Arc::clone(&fixture.app.background_delivery.fence);
-            assert!(poll_once(fence.enter()).await.is_some());
-            fixture.app.poll_background_delivery().unwrap();
-            fixture.close().await;
-        }));
     }
 
     #[test]

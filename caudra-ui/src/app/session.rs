@@ -2914,17 +2914,25 @@ fn now_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{appended_len, reachable_subagent_ids, tool_call_ids};
+    use super::{ClientStateSink, appended_len, reachable_subagent_ids, tool_call_ids};
+    use caudra_agent::session::control::{
+        ClientState, ControlCapabilities, SessionCommand, SessionController, SessionRequest,
+    };
     use caudra_agent::{HistorySnapshot, ToolOutput};
     use caudra_providers::{ContentBlock, HistoryItem, Message, Role, expand_message};
     use caudra_storage::sessions::{StoredSubagent, StoredSubagentOutcome};
     use serde_json::{Value, json};
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use test_case::test_case;
 
     const MERGED_LEN: usize = 2;
+    const DRAFT: &str = "a draft typed after the kept save";
+    const ONLY_CLIENT_STATE: &str = "the sink sends the runtime only client state";
+    const REDUNDANT_SAVE: &str =
+        "a checkpoint equal to the kept save but for the keep must not send another save";
+    const RECORD_DROPPED: &str = "every state after a kept save must keep the record";
     const APPENDED_LEN_MSG: &str =
         "only a same-run extension of the merged ids may skip the full merge";
     const CHAIN_LENGTH: usize = 128;
@@ -3270,6 +3278,38 @@ mod tests {
             appended_len(&merged, &candidate(&merged)),
             expected,
             "{APPENDED_LEN_MSG}"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_after_a_kept_save_sends_nothing_new_and_keeps_the_record() {
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
+        let mut sink = ClientStateSink::new(Arc::new(control));
+        drop(sink.save(ClientState {
+            keeps_record: true,
+            ..ClientState::default()
+        }));
+
+        sink.offer(ClientState::default(), Duration::ZERO);
+        sink.offer(
+            ClientState {
+                draft: Some(DRAFT.into()),
+                ..ClientState::default()
+            },
+            Duration::ZERO,
+        );
+
+        let sent: Vec<ClientState> = requests
+            .try_iter()
+            .map(|request| match request {
+                SessionRequest::Command(SessionCommand::SaveClientState { state, .. }) => *state,
+                _ => panic!("{ONLY_CLIENT_STATE}"),
+            })
+            .collect();
+        assert_eq!(sent.len(), 2, "{REDUNDANT_SAVE}");
+        assert!(
+            sent.iter().all(|state| state.keeps_record),
+            "{RECORD_DROPPED}"
         );
     }
 }
