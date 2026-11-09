@@ -2002,7 +2002,7 @@ mod tests {
         let registry = ToolRegistry::default();
         let deadline = Instant::now() + FRAME_TIMEOUT;
         loop {
-            let stored = replay_stored(&registry, &storage, session, cwd).map(|replayed| {
+            let stored = replay_stored(&registry, &storage, session, cwd, false).map(|replayed| {
                 replayed
                     .into_iter()
                     .map(|update| serde_json::to_value(update).unwrap())

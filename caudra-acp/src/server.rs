@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
-use caudra_agent::StoredSession;
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::{InteractiveHandle, RemoteEnvironment, TabRuntime};
 use caudra_agent::mcp::McpHandle;
@@ -23,6 +22,7 @@ use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::tools::native::plan::PlanTarget;
+use caudra_agent::{AgentMode, StoredSession};
 use caudra_automation::request::ProfileArming;
 use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy};
 use caudra_providers::model::Model;
@@ -97,8 +97,19 @@ pub(crate) enum Incoming {
         session: SessionId,
         outbound: Outbound,
     },
-    /// A tab shows the session it runs in a slot to the host's clients.
-    Publish(SessionId, Sender<Result<Publication, PublishError>>),
+    /// A tab shows the session it runs in a slot to the host's clients, running their prompts
+    /// in the tab's mode.
+    Publish(
+        SessionId,
+        AgentMode,
+        Sender<Result<Publication, PublishError>>,
+    ),
+    /// The tab publishing the session `outbound` serves switched to `mode`.
+    TabMode {
+        session: SessionId,
+        outbound: Outbound,
+        mode: AgentMode,
+    },
     /// A tab dropped the publication of the session `outbound` serves.
     Unpublish {
         session: SessionId,
@@ -1130,7 +1141,7 @@ impl Server {
                 let _ = reply.send(Err(AdoptError::Closed));
             }
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
-            Incoming::Publish(_, reply) => {
+            Incoming::Publish(_, _, reply) => {
                 let _ = reply.send(Err(PublishError::Closed));
             }
             Incoming::TabOpened(outcome) => self.settle_tab_opened(*outcome),
@@ -1187,9 +1198,14 @@ impl Server {
             Incoming::WriteFork(write) => self.write_fork(*write),
             Incoming::Created(outcome) => self.settle_created(*outcome),
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
-            Incoming::Publish(session, reply) => {
-                let _ = reply.send(self.publish(&session));
+            Incoming::Publish(session, mode, reply) => {
+                let _ = reply.send(self.publish(&session, mode));
             }
+            Incoming::TabMode {
+                session,
+                outbound,
+                mode,
+            } => self.follow_tab_mode(&session, &outbound, mode),
             Incoming::Unpublish { session, outbound } => self.unpublish(&session, &outbound),
             Incoming::CloseTab {
                 session,

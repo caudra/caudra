@@ -168,6 +168,7 @@ impl RunControl for AgentHandles {
 
 impl AgentHandles {
     /// The control of the session's runtime, which the tab's other controllers reach it by.
+    #[cfg(test)]
     pub(crate) fn runtime_control(&self) -> Arc<dyn SessionControl> {
         Arc::clone(&self.control)
     }

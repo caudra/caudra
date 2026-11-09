@@ -42,6 +42,8 @@ const OTHERS_STAY: &str = "a client closing a tab's session leaves its other cli
 const UNPUBLISHED_ANSWER: &str = "a hub creation answered before its tab was published fails";
 const RELEASED_EARLY: &str = "a release ends only once the session let go of its lease";
 const STILL_LEASED: &str = "a released session is free to lease once the release ended";
+const TAB_MODE: &str = "a client's prompt to a tab's session runs in the tab's mode";
+const PLAN_FILE: &str = "plan.md";
 /// How long a release must keep waiting while another process holds the lock every lease takes.
 const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
 
@@ -103,7 +105,11 @@ fn attach(
 }
 
 fn publish(host: &Host, id: CaudraId) -> Publication {
-    smol::block_on(host.host.publisher().publish(id)).unwrap()
+    publish_in(host, id, AgentMode::Build)
+}
+
+fn publish_in(host: &Host, id: CaudraId, mode: AgentMode) -> Publication {
+    smol::block_on(host.host.publisher().publish(id, mode)).unwrap()
 }
 
 /// What every client of `host` knows of `id`: whether the host lists it among its sessions,
@@ -291,6 +297,46 @@ fn a_client_closing_a_tab_session_leaves_the_tab_running_it() {
         );
         assert_eq!(deleted["error"]["message"], TAB_SESSION);
         assert_eq!(ran, [REPLY], "{RUNS_ON}");
+    });
+}
+
+/// A client's prompt to a published tab's session runs in the mode the tab published it in,
+/// or in the one the tab switched to since.
+#[test_case(true, None; "published_in_plan")]
+#[test_case(false, Some(true); "switched_to_plan")]
+#[test_case(true, Some(false); "switched_to_build")]
+fn a_client_prompt_runs_in_the_tabs_mode(published: bool, switched: Option<bool>) {
+    super::isolated(|| {
+        let host = Host::for_tabs(None, None);
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let (session, lease) = held(&cwd);
+        let id = session.id;
+        let sid = json!(id.to_string());
+        let mode = |planning| {
+            if planning {
+                AgentMode::Plan(cwd.join(PLAN_FILE))
+            } else {
+                AgentMode::Build
+            }
+        };
+        let attachment = attach(&host, &session, &lease, &cwd).unwrap();
+        let mut publication = publish_in(&host, id, mode(published));
+        if let Some(planning) = switched {
+            publication.follow_mode(mode(planning));
+        }
+        client.load(&sid, &cwd);
+
+        let prompt = client.prompt(&sid, PROMPT);
+        script.reply(Reply::Text(REPLY));
+        let answered = client.response(prompt);
+        let ran = AgentMode::clone(&attachment.reads.shares.execution_mode.load());
+        drop(publication);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        assert!(answered.get("result").is_some(), "{answered}");
+        assert_eq!(ran, mode(switched.unwrap_or(published)), "{TAB_MODE}");
     });
 }
 

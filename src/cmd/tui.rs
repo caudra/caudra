@@ -4030,7 +4030,7 @@ mod tests {
         );
     }
 
-    #[test_case(true; "private_before_adoption")]
+    #[test_case(true; "private_before_publication")]
     #[test_case(false; "public_stays_public")]
     fn sandbox_restart_restores_process_only_tab_privacy(private: bool) {
         let temp = tempfile::tempdir().unwrap();

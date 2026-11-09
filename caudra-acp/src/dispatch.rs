@@ -619,6 +619,7 @@ impl Server {
         let storage = state.owner.storage().clone();
         let session_ref = state.owner.session().clone();
         let tools = Arc::clone(&state.runtime.registry);
+        let tab = state.published;
         let id = self.incarnation.take();
         state.outbound.claim_attachment();
         connection.replaying = Some(Replaying {
@@ -669,7 +670,7 @@ impl Server {
                                     if let Some(reached) = &steps {
                                         reached(session_ref.id(), StartStep::ReadingHistory);
                                     }
-                                    replay_stored(&tools, &storage, session_ref.id(), &cwd)
+                                    replay_stored(&tools, &storage, session_ref.id(), &cwd, tab)
                                 })
                                 .map(|(updates, through)| ReplaySnapshot::Stored {
                                     updates,

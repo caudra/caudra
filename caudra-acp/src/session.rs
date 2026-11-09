@@ -245,6 +245,15 @@ impl SessionState {
         }
     }
 
+    /// Runs the next prompt in `mode`, the mode of the tab whose session this is. A move out of
+    /// Plan keeps the plan, so a return to it revises the same one.
+    pub(crate) fn follow_tab_mode(&mut self, mode: AgentMode) {
+        if let Some(plan) = mode.plan_target() {
+            self.plan = Some(plan);
+        }
+        self.current_mode.set(mode);
+    }
+
     /// Takes the model, level and speed the session's owner settled on.
     pub(crate) fn adopt_model(
         &mut self,

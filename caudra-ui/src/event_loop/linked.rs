@@ -2,15 +2,11 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_acp::{
-    AdoptedSession, Adopter, Adoption, ForkHandoff, NewSession, NewSessionError, NewSessionHandoff,
-    SessionResources, SessionView,
-};
+use caudra_acp::{NewSession, NewSessionError, Publication, Publisher, TabChannel, TabOpen};
 use caudra_agent::StoredSession;
 use caudra_agent::session::control::ForkedSession;
-use caudra_agent::tools::ToolRegistry;
 use caudra_providers::Model;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, TryRecvError};
 
@@ -22,7 +18,7 @@ use crate::components::{DisplayMessage, DisplayRole};
 use crate::loading_screen::{LoadProgress, LoadingScreen};
 
 const STOPPED: &str = "The TUI stopped before opening the requested tab";
-const ADOPTION_FAILED: &str = "The tab could not be shared with linked hubs";
+const PUBLISH_FAILED: &str = "The tab could not be shared with linked hubs";
 const OWNER_CONTEXT: &str =
     "A TUI tab runs only the MCP servers and directories this machine configures";
 const LINK_USAGE: &str = "Usage: /link [status|on|off|private|public|pause|resume|<invitation>]";
@@ -98,31 +94,12 @@ impl TabHandoff {
         move || sender.send(TabRequest::LinkChanged).is_ok()
     }
 
-    pub fn fork(&self) -> ForkHandoff {
-        let sender = self.sender.clone();
-        Arc::new(move |session, adoption| {
-            let sender = sender.clone();
-            Box::pin(async move {
-                let (reply, response) = flume::bounded(1);
-                sender
-                    .send(TabRequest::Fork(Box::new(ForkRequest {
-                        session,
-                        adoption,
-                        reply,
-                    })))
-                    .map_err(|_| STOPPED.to_owned())?;
-                response
-                    .recv_async()
-                    .await
-                    .map_err(|_| STOPPED.to_owned())?
-            })
-        })
-    }
-
-    pub fn new_session(&self) -> NewSessionHandoff {
+    /// What the host asks of these tabs: the model a client's new session opens on, and a tab
+    /// for each session a client creates or forks, answered once the tab published it.
+    pub fn channel(&self) -> TabChannel {
         let model_sender = self.sender.clone();
         let open_sender = self.sender.clone();
-        NewSessionHandoff {
+        TabChannel {
             model: Arc::new(move || {
                 let sender = model_sender.clone();
                 Box::pin(async move {
@@ -133,32 +110,25 @@ impl TabHandoff {
                     response.recv_async().await.map_err(|_| STOPPED.to_owned())
                 })
             }),
-            open: Arc::new(move |session, adoption| {
+            open: Arc::new(move |open| {
                 let sender = open_sender.clone();
                 Box::pin(async move {
-                    let (reply, response) = flume::bounded(1);
+                    let stopped = || NewSessionError::Failed(STOPPED.to_owned());
+                    let (answer, answered) = flume::bounded(1);
                     sender
-                        .send(TabRequest::New(Box::new(NewRequest {
-                            session,
-                            adoption,
-                            reply,
-                        })))
-                        .map_err(|_| NewSessionError::Failed(STOPPED.to_owned()))?;
-                    response
-                        .recv_async()
-                        .await
-                        .map_err(|_| NewSessionError::Failed(STOPPED.to_owned()))?
+                        .send(TabRequest::Open(open, answer))
+                        .map_err(|_| stopped())?;
+                    answered.recv_async().await.map_err(|_| stopped())?
                 })
             }),
         }
     }
 
-    pub fn attach(self, adopter: Adopter) -> LinkedTabs {
+    pub fn attach(self, publisher: Publisher) -> LinkedTabs {
         LinkedTabs {
-            fork: self.fork(),
             incoming: self.receiver,
             sender: self.sender,
-            adopter,
+            publisher,
             control: None,
             updates: None,
         }
@@ -168,8 +138,7 @@ impl TabHandoff {
 pub struct LinkedTabs {
     pub(super) incoming: Receiver<TabRequest>,
     sender: Sender<TabRequest>,
-    fork: ForkHandoff,
-    adopter: Adopter,
+    publisher: Publisher,
     control: Option<Arc<dyn LinkControl>>,
     updates: Option<smol::Task<()>>,
 }
@@ -187,29 +156,19 @@ impl LinkedTabs {
 
     /// Whether a removal holds the worktree `cwd` is in.
     pub(super) fn being_removed(&self, cwd: &Path) -> bool {
-        self.adopter.being_removed(cwd)
+        self.publisher.being_removed(cwd)
     }
 }
+
+/// Where the host hears which session the tab a client asked for runs, once published.
+type TabAnswer = Sender<Result<CaudraId, NewSessionError>>;
 
 pub(super) enum TabRequest {
     LinkChanged,
     LinkResult(CaudraId, Result<String, String>),
     PrivacyResult(CaudraId, bool, Result<(), String>),
     Model(Sender<Model>),
-    Fork(Box<ForkRequest>),
-    New(Box<NewRequest>),
-}
-
-pub(super) struct NewRequest {
-    session: NewSession,
-    adoption: Receiver<Adoption>,
-    reply: Sender<Result<AdoptedSession, NewSessionError>>,
-}
-
-pub(super) struct ForkRequest {
-    session: ForkedSession,
-    adoption: Receiver<Adoption>,
-    reply: Sender<Result<AdoptedSession, String>>,
+    Open(TabOpen, TabAnswer),
 }
 
 #[derive(Default)]
@@ -220,12 +179,12 @@ pub(super) struct TabLink {
 
 struct Registration {
     id: CaudraId,
-    pending: Option<Receiver<Adoption>>,
-    guard: Option<Adoption>,
+    pending: Option<Receiver<Publication>>,
+    guard: Option<Publication>,
 }
 
 impl Registration {
-    fn pending(id: CaudraId, receiver: Receiver<Adoption>) -> Self {
+    fn pending(id: CaudraId, receiver: Receiver<Publication>) -> Self {
         Self {
             id,
             pending: Some(receiver),
@@ -238,14 +197,14 @@ impl Registration {
             return Ok(());
         };
         match pending.try_recv() {
-            Ok(adoption) => {
-                self.guard = Some(adoption);
+            Ok(publication) => {
+                self.guard = Some(publication);
                 self.pending = None;
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.pending = None;
-                return Err(ADOPTION_FAILED.to_owned());
+                return Err(PUBLISH_FAILED.to_owned());
             }
         }
         Ok(())
@@ -279,7 +238,6 @@ impl SessionRuntime {
         id: CaudraId,
         private: bool,
         result: Result<(), String>,
-        ctx: &SpawnCtx,
         linked: &LinkedTabs,
     ) -> Result<String, String> {
         self.link.privacy_pending = None;
@@ -290,7 +248,7 @@ impl SessionRuntime {
         if private {
             self.presence = None;
         }
-        self.sync_link(ctx, Some(linked));
+        self.sync_link(Some(linked));
         Ok(if private { PRIVATE_TAB } else { PUBLIC_TAB }.to_owned())
     }
 
@@ -301,44 +259,36 @@ impl SessionRuntime {
     /// Withdraws ACP access for a removal of `worktree`, which each attached
     /// client hears as the reason the session closed.
     pub(super) fn vacate_link(&mut self, worktree: &Path) {
-        if let Some(adoption) = self
+        if let Some(publication) = self
             .link
             .registration
             .take()
             .and_then(|registration| registration.guard)
         {
-            adoption.vacate(worktree);
+            publication.vacate(worktree);
         }
     }
 
-    fn shared_session(&self, ctx: &SpawnCtx, fork: &ForkHandoff) -> AdoptedSession {
-        AdoptedSession {
-            control: self.handles.runtime_control(),
-            events: self.handles.events.clone(),
-            resources: SessionResources {
-                session: SessionRef::from_id(self.id()),
-                live: self.handles.read_resources.clone(),
-                storage: self.app.storage.clone(),
-                permissions: Arc::clone(&self.app.permissions),
-            },
-            cwd: self.app.state.session.cwd.clone().into(),
-            remote: self.app.workspace_session.is_some(),
-            model: self.app.state.model.clone(),
-            mode: self.app.execution_agent_mode(),
-            thinking: self.app.state.thinking.clone(),
-            fast: self.app.state.fast,
-            mcp: self.mcp.handle.clone(),
-            runtime: SessionView {
-                config: ctx.config.clone(),
-                registry: Arc::clone(ToolRegistry::global_arc()),
-                workspace_session: self.app.workspace_session.clone(),
-                local_documents: ctx.local_documents.clone(),
-            },
-            fork: Some(Arc::clone(fork)),
-        }
+    /// Shows the tab's session to the host's clients, and tells `answer`, once it did, which
+    /// session the tab runs.
+    fn publish(&mut self, linked: &LinkedTabs, answer: Option<TabAnswer>) {
+        let id = self.id();
+        let publishing = linked.publisher.publish(id, self.app.agent_mode());
+        let (sender, receiver) = flume::bounded(1);
+        self.link.registration = Some(Registration::pending(id, receiver));
+        smol::spawn(async move {
+            let published = match publishing.await {
+                Ok(publication) => sender.send(publication).map_err(|_| STOPPED.to_owned()),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Some(answer) = answer {
+                let _ = answer.send(published.map(|()| id).map_err(NewSessionError::Failed));
+            }
+        })
+        .detach();
     }
 
-    pub(super) fn sync_link(&mut self, ctx: &SpawnCtx, linked: Option<&LinkedTabs>) {
+    pub(super) fn sync_link(&mut self, linked: Option<&LinkedTabs>) {
         let Some(linked) = linked.filter(|_| !self.lease.is_private()) else {
             self.link.registration = None;
             return;
@@ -350,21 +300,16 @@ impl SessionRuntime {
             .is_none_or(|registered| registered.id != self.id())
         {
             self.link.registration = None;
-            let session = self.shared_session(ctx, &linked.fork);
-            let adopting = linked.adopter.adopt(session);
-            let (sender, receiver) = flume::bounded(1);
-            self.link.registration = Some(Registration::pending(self.id(), receiver));
-            smol::spawn(async move {
-                if let Ok(adoption) = adopting.await {
-                    let _ = sender.send(adoption);
-                }
-            })
-            .detach();
+            self.publish(linked, None);
         }
-        if let Some(registration) = &mut self.link.registration
-            && let Err(error) = registration.settle()
-        {
+        let Some(registration) = &mut self.link.registration else {
+            return;
+        };
+        if let Err(error) = registration.settle() {
             self.app.flash(error);
+        }
+        if let Some(publication) = &mut registration.guard {
+            publication.follow_mode(self.app.agent_mode());
         }
     }
 }
@@ -372,7 +317,7 @@ impl SessionRuntime {
 impl EventLoop<'_> {
     pub(super) fn sync_linked_tabs(&mut self) {
         for runtime in &mut self.sessions {
-            runtime.sync_link(&self.ctx, self.linked.as_ref());
+            runtime.sync_link(self.linked.as_ref());
         }
     }
 
@@ -458,8 +403,8 @@ impl EventLoop<'_> {
                     .position(|runtime| runtime.link.privacy_pending == Some(id))
                     && let Some(linked) = &self.linked
                 {
-                    let result = self.sessions[index]
-                        .finish_link_private(id, private, result, &self.ctx, linked);
+                    let result =
+                        self.sessions[index].finish_link_private(id, private, result, linked);
                     self.link_result(index, result);
                     self.refresh_link_status();
                 }
@@ -467,41 +412,29 @@ impl EventLoop<'_> {
             TabRequest::Model(reply) => {
                 let _ = reply.send(self.ctx.model_slot.load().model.clone());
             }
-            TabRequest::Fork(request) => {
-                let ForkRequest {
-                    session,
-                    adoption,
-                    reply,
-                } = *request;
-                let (tab, warning) = linked_fork_tab(session);
-                let fork = LinkedFork {
-                    warning,
-                    adoption,
-                    reply,
-                };
+            TabRequest::Open(TabOpen::Fork(session), answer) => {
+                let (tab, warning) = linked_fork_tab(*session);
                 self.open_tab(
                     tab,
-                    OpenThen::LinkedFork(Box::new(fork)),
+                    OpenThen::LinkedFork(Box::new(LinkedFork { warning, answer })),
                     Vec::new(),
                     LoadingScreen::idle(),
                 );
             }
-            TabRequest::New(request) => {
-                let NewRequest {
-                    session,
-                    adoption,
-                    reply,
-                } = *request;
-                let result = self.ctx.spawn_linked_new(session).and_then(|runtime| {
-                    self.register_linked_tab(runtime, adoption)
-                        .map_err(NewSessionError::Failed)
-                });
-                let _ = reply.send(result);
+            TabRequest::Open(TabOpen::New(session), answer) => {
+                match self.ctx.spawn_linked_new(*session) {
+                    Ok(runtime) => {
+                        let _ = self.publish_linked_tab(runtime, answer);
+                    }
+                    Err(error) => {
+                        let _ = answer.send(Err(error));
+                    }
+                }
             }
         }
     }
 
-    /// Shares the tab a linked hub's fork opened, and tells the hub.
+    /// Shares the tab a linked hub's fork opened, and tells the hub once it did.
     pub(super) fn land_linked_fork(
         &mut self,
         mut runtime: SessionRuntime,
@@ -510,23 +443,24 @@ impl EventLoop<'_> {
         if let Some(warning) = fork.warning {
             runtime.app.flash(warning);
         }
-        let id = runtime.id();
-        let shared = self.register_linked_tab(runtime, fork.adoption);
-        let landed = shared.as_ref().map(|_| id).map_err(Clone::clone);
-        let _ = fork.reply.send(shared);
-        landed
+        self.publish_linked_tab(runtime, fork.answer)
     }
 
-    fn register_linked_tab(
+    /// Puts the tab a linked hub asked for beside the others and publishes its session, which
+    /// `answer` hears once it did.
+    fn publish_linked_tab(
         &mut self,
         mut runtime: SessionRuntime,
-        adoption: Receiver<Adoption>,
-    ) -> Result<AdoptedSession, String> {
-        let linked = self.linked.as_ref().ok_or(STOPPED)?;
-        let shared = runtime.shared_session(&self.ctx, &linked.fork);
-        runtime.link.registration = Some(Registration::pending(runtime.id(), adoption));
+        answer: TabAnswer,
+    ) -> Result<CaudraId, String> {
+        let Some(linked) = &self.linked else {
+            let _ = answer.send(Err(NewSessionError::Failed(STOPPED.to_owned())));
+            return Err(STOPPED.to_owned());
+        };
+        let id = runtime.id();
+        runtime.publish(linked, Some(answer));
         self.push_runtime(runtime);
-        Ok(shared)
+        Ok(id)
     }
 }
 
@@ -534,13 +468,12 @@ impl EventLoop<'_> {
 /// it opens.
 pub(super) struct LinkedFork {
     warning: Option<String>,
-    adoption: Receiver<Adoption>,
-    reply: Sender<Result<AdoptedSession, String>>,
+    answer: TabAnswer,
 }
 
 impl LinkedFork {
     pub(super) fn refuse(self, error: String) {
-        let _ = self.reply.send(Err(error));
+        let _ = self.answer.send(Err(NewSessionError::Failed(error)));
     }
 }
 
@@ -618,33 +551,42 @@ impl SpawnCtx {
 pub(super) mod tests {
     use std::path::Path;
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use caudra_acp::{AcpHost, AcpParams, NewSession};
-    use caudra_agent::session::control::{ControlReply, SessionCommand, Transition};
+    use caudra_acp::{AcpHost, NewSession, PublishError, TabChannel, TabOpen};
+    use caudra_agent::AgentMode;
+    use caudra_agent::session::control::{SessionCommand, Transition};
     use caudra_config::PermissionsConfig;
     use caudra_providers::{Message, Model};
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{
         PermissionMode, SessionLease, hold_lease_catalog, private_sessions,
     };
+    use futures_lite::future;
     use serde_json::json;
+    use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        ForkRequest, LinkedTabs, PRIVACY_CHANGED_TAB, PRIVACY_PENDING, Registration, STOPPED,
-        TabHandoff, TabRequest,
+        LinkedTabs, PRIVACY_CHANGED_TAB, PRIVACY_PENDING, Registration, STOPPED, TabHandoff,
+        TabRequest,
     };
     use crate::components::Action;
-    use crate::event_loop::tests::{Landed, forked, idle_runtime_with_context};
+    use crate::event_loop::tests::{
+        Landed, forked, idle_runtime_configured, idle_runtime_with_context,
+    };
     use crate::event_loop::{EventLoop, SessionRuntime, SpawnCtx};
     use crate::loading_screen::LoadProgress;
-    use crate::test_host::ModelAccounts;
+    use crate::test_host;
     use crate::{AppSession, SessionTab};
 
     const FORK_PROMPT: &str = "Fork this conversation";
     const OTHER_MODEL: &str = "openai/gpt-5-mini";
-    const LINKED_TITLE: &str = "Named by a linked client";
+    const DEADLINE: Duration = Duration::from_secs(30);
+    const UNANSWERED: &str = "the tab a hub asked for was never published";
+    const NEVER_CAME: &str = "what the test waited for never came";
+    const STILL_RUNNING: &str = "the test's host outlived the test";
 
     fn new_session(ctx: &SpawnCtx, cap: PermissionMode) -> NewSession {
         new_session_in(
@@ -663,23 +605,60 @@ pub(super) mod tests {
         }
     }
 
-    fn host(runtime: &SessionRuntime, ctx: &SpawnCtx) -> (AcpHost, LinkedTabs) {
-        let host = AcpHost::without_discovery(
-            AcpParams {
-                model: runtime.app.state.model.clone(),
-                timeouts: ctx.timeouts,
-                thinking: Some(runtime.app.state.thinking.clone()),
-                system_prompt_profile_override: None,
-                permission_mode: None,
-                model_policy: Arc::clone(&ctx.model_policy),
-                runtime_resolver: Arc::new(|_, _| Err(STOPPED.to_owned())),
-                accounts: Arc::new(ModelAccounts(runtime.app.state.model.clone())),
-                stored_tools: Arc::default(),
-            },
-            runtime.app.storage.clone(),
-        );
-        let linked = TabHandoff::default().attach(host.adopter());
-        (host, linked)
+    /// A host serving a TUI's tabs as its embedded host does, the tabs linked to it, and the
+    /// channel its clients' new sessions and forks reach the tabs through.
+    pub(super) struct Served {
+        pub(super) host: Arc<AcpHost>,
+        pub(super) linked: LinkedTabs,
+        channel: TabChannel,
+    }
+
+    impl Served {
+        /// Opens `ctx`'s tabs on a host serving them.
+        pub(super) fn on(ctx: &mut SpawnCtx) -> Self {
+            let handoff = TabHandoff::default();
+            let channel = handoff.channel();
+            let host = test_host::tab_host(
+                ctx.storage.clone(),
+                ctx.model_slot.load().model.clone(),
+                channel.clone(),
+            );
+            ctx.opener = test_host::opener_on(&host);
+            Self {
+                linked: handoff.attach(host.publisher()),
+                host,
+                channel,
+            }
+        }
+
+        pub(super) async fn shut_down(self) {
+            Self::stop(self.host).await;
+        }
+
+        /// Shuts `host` down once nothing else holds it.
+        pub(super) async fn stop(host: Arc<AcpHost>) {
+            Arc::into_inner(host)
+                .expect(STILL_RUNNING)
+                .shutdown()
+                .await
+                .unwrap();
+        }
+    }
+
+    /// An idle tab whose session runs in a slot of a host serving the TUI's tabs.
+    fn served_runtime() -> (SessionRuntime, SpawnCtx, Served) {
+        let mut served = None;
+        let (runtime, ctx) = idle_runtime_configured(|ctx| served = Some(Served::on(ctx)));
+        (runtime, ctx, served.unwrap())
+    }
+
+    /// Waits, at most [`DEADLINE`], for `waited`.
+    async fn within<T>(waited: impl Future<Output = T>) -> T {
+        future::or(waited, async {
+            Timer::after(DEADLINE).await;
+            panic!("{NEVER_CAME} within {DEADLINE:?}");
+        })
+        .await
     }
 
     /// Forks the stored session `id` into a tab as a linked hub asks, which
@@ -688,43 +667,38 @@ pub(super) mod tests {
         event_loop: &mut EventLoop<'_>,
         id: CaudraId,
     ) -> Landed {
-        let (host, linked) = host(&event_loop.sessions[0], &event_loop.ctx);
-        event_loop.linked = Some(linked);
-        let (adopted, adoption) = flume::bounded(1);
-        let (reply, replied) = flume::bounded(1);
+        let served = Served::on(&mut event_loop.ctx);
+        event_loop.linked = Some(served.linked);
+        let (answer, answered) = flume::bounded(1);
         let session = forked(event_loop, id);
-        let request = ForkRequest {
-            session,
-            adoption,
-            reply,
-        };
-        event_loop.open_linked_tab(TabRequest::Fork(Box::new(request)));
+        event_loop.open_linked_tab(TabRequest::Open(TabOpen::Fork(Box::new(session)), answer));
+        let host = served.host;
         Box::new(move |event_loop| {
-            let shared = replied.try_recv().unwrap().unwrap();
-            assert_eq!(shared.resources.session.id(), id);
+            let opened = answered.recv_timeout(DEADLINE).expect(UNANSWERED);
+            let hosted = smol::block_on(host.sessions());
+            assert_eq!(opened.unwrap(), id);
+            assert!(hosted.iter().any(|open| open.id == id), "{UNANSWERED}");
             assert_eq!(event_loop.sessions.len(), 2);
             assert_eq!(event_loop.focused, 0);
             for runtime in &mut event_loop.sessions {
                 runtime.link.registration = None;
             }
-            drop(adopted);
-            smol::block_on(host.shutdown()).unwrap();
+            smol::block_on(Served::stop(host));
         })
     }
 
-    /// Waits for the tab's adoption, which `sync_link` already holds when the
+    /// Waits for the tab's publication, which `sync_link` already holds when the
     /// host answered before it settled.
-    async fn adopted(runtime: &mut SessionRuntime) {
+    async fn published(runtime: &mut SessionRuntime) {
         let registration = runtime.link.registration.as_mut().unwrap();
         if let Some(pending) = registration.pending.take() {
-            registration.guard = Some(pending.recv_async().await.unwrap());
+            registration.guard = Some(within(pending.recv_async()).await.unwrap());
         }
         assert!(registration.guard.is_some());
     }
 
     async fn privacy_result(
         runtime: &mut SessionRuntime,
-        ctx: &SpawnCtx,
         linked: &LinkedTabs,
     ) -> Result<String, String> {
         let TabRequest::PrivacyResult(id, private, result) =
@@ -732,66 +706,98 @@ pub(super) mod tests {
         else {
             panic!("expected privacy result");
         };
-        runtime.finish_link_private(id, private, result, ctx, linked)
+        runtime.finish_link_private(id, private, result, linked)
+    }
+
+    /// The tab a hub's `open` asked for, opened as the event loop opens it with `open`.
+    async fn hub_tab(
+        served: &Served,
+        open: TabOpen,
+        spawn: impl FnOnce(TabOpen) -> SessionRuntime,
+    ) -> (SessionRuntime, CaudraId) {
+        let opening = smol::spawn((served.channel.open)(open));
+        let TabRequest::Open(open, answer) =
+            within(served.linked.incoming.recv_async()).await.unwrap()
+        else {
+            panic!("expected a hub's tab");
+        };
+        let mut child = spawn(open);
+        child.publish(&served.linked, Some(answer));
+        let opened = within(opening).await.unwrap();
+        published(&mut child).await;
+        (child, opened)
     }
 
     #[test_case(false; "close_exposure")]
     #[test_case(true; "private_tab")]
     fn withdrawing_a_tab_leaves_its_native_lease_and_runtime_owned(private: bool) {
         smol::block_on(async {
-            let (mut runtime, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&runtime, &ctx);
-            runtime.sync_link(&ctx, Some(&linked));
-            adopted(&mut runtime).await;
-            assert_eq!(host.sessions().await.len(), 1);
+            let (mut runtime, ctx, served) = served_runtime();
+            runtime.sync_link(Some(&served.linked));
+            published(&mut runtime).await;
+            assert_eq!(served.host.sessions().await.len(), 1);
             runtime.lease.set_private(private).unwrap();
-            runtime.sync_link(&ctx, private.then_some(&linked));
-            assert!(host.sessions().await.is_empty());
+            runtime.sync_link(private.then_some(&served.linked));
+            assert!(served.host.sessions().await.is_empty());
             assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             runtime.handles.cancel();
         });
     }
 
+    /// A tab opening its session again, as a profile or directory switch does, waits until the
+    /// slot it retires has closed, so the host opens it again and it is published again.
     #[test]
-    fn a_linked_tabs_controllers_reach_its_runtime() {
-        smol::block_on(async {
-            let (runtime, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&runtime, &ctx);
-            let shared = runtime.shared_session(&ctx, &linked.fork);
-            let (reply, titled) = ControlReply::channel();
-
-            shared
-                .control
-                .request(
-                    SessionCommand::SetTitle {
-                        title: LINKED_TITLE.into(),
-                        reply,
-                    }
-                    .into(),
-                )
-                .unwrap();
-
-            titled.recv_async().await.unwrap().unwrap();
-            drop(shared);
-            host.shutdown().await.unwrap();
-            runtime.handles.cancel();
-        });
-    }
-
-    #[test]
-    fn native_fork_handoff_retains_both_tabs_and_the_childs_adoption() {
+    fn a_tab_reopening_its_session_waits_for_the_retired_slot() {
         smol::block_on(Box::pin(async {
-            let (mut parent, ctx) = idle_runtime_with_context();
+            let (mut runtime, ctx, served) = served_runtime();
+            runtime.sync_link(Some(&served.linked));
+            published(&mut runtime).await;
+
+            let reopened = runtime.open_session(&ctx);
+            runtime.sync_link(Some(&served.linked));
+            published(&mut runtime).await;
+
+            assert!(reopened.is_ok(), "{:?}", reopened.err());
+            assert_eq!(served.host.sessions().await[0].id, runtime.id());
+            runtime.withdraw_link();
+            served.shut_down().await;
+            runtime.handles.cancel();
+        }));
+    }
+
+    /// Closing a tab stops its session and the slot it ran in, as before any hub saw it.
+    #[test]
+    fn closing_a_tab_stops_its_session_and_its_slot() {
+        smol::block_on(Box::pin(async {
+            let (mut runtime, _ctx, served) = served_runtime();
+            runtime.sync_link(Some(&served.linked));
+            published(&mut runtime).await;
+            let id = runtime.id();
+
+            runtime.withdraw_link();
+            let (closing, _fence, events) = runtime.handles.into_task_and_events();
+            within(closing).await;
+            let republished = served.host.publisher().publish(id, AgentMode::Build).await;
+
+            assert!(events.is_disconnected());
+            assert_eq!(republished.err(), Some(PublishError::NotHosted));
+            served.shut_down().await;
+        }));
+    }
+
+    #[test]
+    fn native_fork_handoff_retains_both_tabs_and_the_childs_publication() {
+        smol::block_on(Box::pin(async {
+            let (mut parent, ctx, served) = served_runtime();
             parent.app.shared_history = None;
             parent
                 .app
                 .state
                 .session_mut()
                 .replace_messages(crate::history_items(&[Message::user(FORK_PROMPT.into())]));
-            let (host, linked) = host(&parent, &ctx);
-            parent.sync_link(&ctx, Some(&linked));
-            adopted(&mut parent).await;
+            parent.sync_link(Some(&served.linked));
+            published(&mut parent).await;
             let fork = parent
                 .control(
                     |reply| SessionCommand::Fork {
@@ -803,29 +809,21 @@ pub(super) mod tests {
                 )
                 .unwrap();
             let child_id = fork.session.id;
-            let (adopted_tx, adopted_rx) = flume::bounded(1);
-            let handoff = (linked.fork)(fork, adopted_rx);
-            let opening = smol::spawn(handoff);
-            let TabRequest::Fork(request) = linked.incoming.recv_async().await.unwrap() else {
-                panic!("expected fork request");
-            };
-            let mut child = ctx.spawn_linked_fork(request.session).unwrap();
-            child.link.registration = Some(Registration::pending(child.id(), request.adoption));
-            request
-                .reply
-                .send(Ok(child.shared_session(&ctx, &linked.fork)))
-                .unwrap();
-            let shared = opening.await.unwrap();
-            assert_eq!(shared.resources.session.id(), child_id);
-            adopted_tx.send(host.adopt(shared).await.unwrap()).unwrap();
-            adopted(&mut child).await;
-            assert_eq!(host.sessions().await.len(), 2);
+            let (mut child, opened) = hub_tab(&served, TabOpen::Fork(Box::new(fork)), |open| {
+                let TabOpen::Fork(session) = open else {
+                    panic!("expected a fork");
+                };
+                ctx.spawn_linked_fork(*session).unwrap()
+            })
+            .await;
+            assert_eq!(opened, child_id);
+            assert_eq!(served.host.sessions().await.len(), 2);
             parent.link.registration = None;
-            let sessions = host.sessions().await;
+            let sessions = served.host.sessions().await;
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].id, child_id);
             child.link.registration = None;
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             parent.handles.cancel();
             child.handles.cancel();
         }));
@@ -840,37 +838,28 @@ pub(super) mod tests {
         expected: PermissionMode,
     ) {
         smol::block_on(Box::pin(async {
-            let (parent, ctx) = idle_runtime_with_context();
+            let (parent, ctx, served) = served_runtime();
             ctx.permissions.set_session_mode(Some(local));
-            let (host, linked) = host(&parent, &ctx);
-            let handoff = TabHandoff::default();
-            let creating = handoff.new_session();
             let new = new_session(&ctx, cap);
             let id = new.session.id();
             let expected_model = new.model.spec();
-            let (sender, receiver) = flume::bounded(1);
-            let opening = smol::spawn((creating.open)(new, receiver));
-            let TabRequest::New(request) = handoff.receiver.recv_async().await.unwrap() else {
-                panic!("expected new-session request");
-            };
-            let mut child = ctx.spawn_linked_new(request.session).unwrap();
-            child.link.registration = Some(Registration::pending(child.id(), request.adoption));
-            request
-                .reply
-                .send(Ok(child.shared_session(&ctx, &linked.fork)))
-                .unwrap();
-            let shared = opening.await.unwrap();
-            assert_eq!(shared.model.spec(), expected_model);
+            let (mut child, opened) = hub_tab(&served, TabOpen::New(Box::new(new)), |open| {
+                let TabOpen::New(session) = open else {
+                    panic!("expected a new session");
+                };
+                ctx.spawn_linked_new(*session).unwrap()
+            })
+            .await;
+            assert_eq!(child.app.state.model.spec(), expected_model);
             assert_eq!(ctx.model_slot.load().model.spec(), expected_model);
-            assert_eq!(shared.resources.permissions.mode(), expected);
+            assert_eq!(child.app.permissions.mode(), expected);
             assert_eq!(child.app.state.session.meta.permission_mode, Some(expected));
             assert_eq!(child.id(), id);
+            assert_eq!(opened, id);
             assert!(SessionLease::acquire(&ctx.storage, id).is_err());
-            sender.send(host.adopt(shared).await.unwrap()).unwrap();
-            adopted(&mut child).await;
-            assert_eq!(host.sessions().await[0].id, id);
+            assert_eq!(served.host.sessions().await[0].id, id);
             child.link.registration = None;
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             parent.handles.cancel();
             child.handles.cancel();
         }));
@@ -936,14 +925,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_transition_retains_the_registration_and_read_resources() {
+    fn a_transition_retains_the_publication() {
         smol::block_on(Box::pin(async {
-            let (mut runtime, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&runtime, &ctx);
-            runtime.sync_link(&ctx, Some(&linked));
-            adopted(&mut runtime).await;
-            let before = Arc::clone(&runtime.handles.answers);
-            let resources = runtime.handles.read_resources.clone();
+            let (mut runtime, ctx, served) = served_runtime();
+            runtime.sync_link(Some(&served.linked));
+            published(&mut runtime).await;
             runtime
                 .control(
                     |reply| SessionCommand::Transition {
@@ -957,24 +943,12 @@ pub(super) mod tests {
                     &ctx,
                 )
                 .unwrap();
-            runtime.sync_link(&ctx, Some(&linked));
-            assert!(
-                runtime
-                    .link
-                    .registration
-                    .as_ref()
-                    .unwrap()
-                    .pending
-                    .is_none()
-            );
-            assert!(Arc::ptr_eq(&before, &runtime.handles.answers));
-            assert!(Arc::ptr_eq(
-                &resources.load().answers,
-                &runtime.handles.answers
-            ));
-            assert_eq!(host.sessions().await.len(), 1);
+            runtime.sync_link(Some(&served.linked));
+            let registration = runtime.link.registration.as_ref().unwrap();
+            assert!(registration.pending.is_none() && registration.guard.is_some());
+            assert_eq!(served.host.sessions().await.len(), 1);
             runtime.link.registration = None;
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             runtime.handles.cancel();
         }));
     }
@@ -982,18 +956,18 @@ pub(super) mod tests {
     #[test]
     fn a_private_tab_stays_private_through_respawn_then_can_be_shared_again() {
         smol::block_on(Box::pin(async {
-            let (mut runtime, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&runtime, &ctx);
-            runtime.sync_link(&ctx, Some(&linked));
-            adopted(&mut runtime).await;
-            runtime.request_link_private(true, &linked).unwrap();
-            privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
+            let (mut runtime, ctx, served) = served_runtime();
+            let linked = &served.linked;
+            runtime.sync_link(Some(linked));
+            published(&mut runtime).await;
+            runtime.request_link_private(true, linked).unwrap();
+            privacy_result(&mut runtime, linked).await.unwrap();
             assert!(
                 private_sessions(&ctx.storage)
                     .unwrap()
                     .contains(&runtime.id())
             );
-            assert!(host.sessions().await.is_empty());
+            assert!(served.host.sessions().await.is_empty());
             runtime
                 .control(
                     |reply| SessionCommand::Transition {
@@ -1007,16 +981,16 @@ pub(super) mod tests {
                     &ctx,
                 )
                 .unwrap();
-            runtime.sync_link(&ctx, Some(&linked));
-            assert!(host.sessions().await.is_empty());
-            runtime.request_link_private(false, &linked).unwrap();
-            privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
+            runtime.sync_link(Some(linked));
+            assert!(served.host.sessions().await.is_empty());
+            runtime.request_link_private(false, linked).unwrap();
+            privacy_result(&mut runtime, linked).await.unwrap();
             assert!(private_sessions(&ctx.storage).unwrap().is_empty());
-            adopted(&mut runtime).await;
-            assert_eq!(host.sessions().await[0].id, runtime.id());
+            published(&mut runtime).await;
+            assert_eq!(served.host.sessions().await[0].id, runtime.id());
             assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
             runtime.withdraw_link();
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             runtime.handles.cancel();
         }));
     }
@@ -1025,17 +999,17 @@ pub(super) mod tests {
     #[test_case(true; "tab_replaced_before_completion")]
     fn privacy_publication_serializes_commands_until_its_result_arrives(replaced: bool) {
         smol::block_on(async {
-            let (mut runtime, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&runtime, &ctx);
-            runtime.request_link_private(true, &linked).unwrap();
+            let (mut runtime, _ctx, served) = served_runtime();
+            let linked = &served.linked;
+            runtime.request_link_private(true, linked).unwrap();
             assert_eq!(
-                runtime.request_link_private(false, &linked).unwrap_err(),
+                runtime.request_link_private(false, linked).unwrap_err(),
                 PRIVACY_PENDING
             );
             if replaced {
                 runtime.app.state.session_mut().id = SessionRef::generate().id();
             }
-            let result = privacy_result(&mut runtime, &ctx, &linked).await;
+            let result = privacy_result(&mut runtime, linked).await;
             if replaced {
                 assert_eq!(result.unwrap_err(), PRIVACY_CHANGED_TAB);
             } else {
@@ -1043,7 +1017,7 @@ pub(super) mod tests {
                 assert!(runtime.lease.is_private());
             }
             assert!(runtime.link.privacy_pending.is_none());
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             runtime.handles.cancel();
         });
     }
@@ -1053,8 +1027,7 @@ pub(super) mod tests {
     #[test]
     fn a_busy_lease_catalog_at_startup_keeps_a_private_tab_open_and_unserved() {
         smol::block_on(Box::pin(async {
-            let (parent, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&parent, &ctx);
+            let (parent, ctx, served) = served_runtime();
             let current = &parent.app.state.session;
             let session = AppSession::new(&current.model, &current.cwd);
             // Kept here so a failed spawn cannot release the lease while
@@ -1076,16 +1049,16 @@ pub(super) mod tests {
             );
             drop(catalog);
             let mut restored = spawned.unwrap();
-            restored.sync_link(&ctx, Some(&linked));
+            restored.sync_link(Some(&served.linked));
 
             assert!(restored.link.registration.is_none());
-            assert!(host.sessions().await.is_empty());
+            assert!(served.host.sessions().await.is_empty());
             assert!(
                 private_sessions(&ctx.storage)
                     .unwrap()
                     .contains(&restored.id())
             );
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             parent.handles.cancel();
             restored.handles.cancel();
         }));
@@ -1094,39 +1067,40 @@ pub(super) mod tests {
     #[test]
     fn failed_privacy_publication_does_not_withdraw_the_tab() {
         smol::block_on(async {
-            let (mut runtime, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&runtime, &ctx);
-            runtime.sync_link(&ctx, Some(&linked));
-            adopted(&mut runtime).await;
+            let (mut runtime, _ctx, served) = served_runtime();
+            runtime.sync_link(Some(&served.linked));
+            published(&mut runtime).await;
             let error = runtime
-                .finish_link_private(runtime.id(), true, Err(STOPPED.into()), &ctx, &linked)
+                .finish_link_private(runtime.id(), true, Err(STOPPED.into()), &served.linked)
                 .unwrap_err();
             assert_eq!(error, STOPPED);
             assert!(!runtime.lease.is_private());
-            assert_eq!(host.sessions().await.len(), 1);
+            assert_eq!(served.host.sessions().await.len(), 1);
             runtime.withdraw_link();
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             runtime.handles.cancel();
         });
     }
 
     /// The host can answer before `sync_link` settles, as when the UI thread
-    /// is descheduled between spawning the adoption and settling it.
+    /// is descheduled between spawning the publication and settling it.
     #[test]
-    fn an_adoption_answered_before_settling_is_held_without_a_flash() {
+    fn a_publication_answered_before_settling_is_held_without_a_flash() {
         smol::block_on(Box::pin(async {
-            let (mut runtime, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&runtime, &ctx);
-            let (answered, adoption) = flume::bounded(1);
+            let (mut runtime, _ctx, served) = served_runtime();
+            let (answered, publication) = flume::bounded(1);
             answered
                 .send(
-                    host.adopt(runtime.shared_session(&ctx, &linked.fork))
+                    served
+                        .host
+                        .publisher()
+                        .publish(runtime.id(), AgentMode::Build)
                         .await
                         .unwrap(),
                 )
                 .unwrap();
-            runtime.link.registration = Some(Registration::pending(runtime.id(), adoption));
-            runtime.sync_link(&ctx, Some(&linked));
+            runtime.link.registration = Some(Registration::pending(runtime.id(), publication));
+            runtime.sync_link(Some(&served.linked));
             assert!(
                 runtime
                     .link
@@ -1137,10 +1111,10 @@ pub(super) mod tests {
                     .is_none()
             );
             assert_eq!(runtime.app.status_bar.flash_text(), None);
-            adopted(&mut runtime).await;
-            assert_eq!(host.sessions().await[0].id, runtime.id());
+            published(&mut runtime).await;
+            assert_eq!(served.host.sessions().await[0].id, runtime.id());
             runtime.withdraw_link();
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             runtime.handles.cancel();
         }));
     }
@@ -1148,10 +1122,10 @@ pub(super) mod tests {
     #[test]
     fn a_replacement_session_inherits_live_lease_privacy() {
         smol::block_on(Box::pin(async {
-            let (mut runtime, ctx) = idle_runtime_with_context();
-            let (host, linked) = host(&runtime, &ctx);
-            runtime.request_link_private(true, &linked).unwrap();
-            privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
+            let (mut runtime, ctx, served) = served_runtime();
+            let linked = &served.linked;
+            runtime.request_link_private(true, linked).unwrap();
+            privacy_result(&mut runtime, linked).await.unwrap();
             let previous = runtime.id();
             let Some(Action::NewSession(lease)) = runtime.app.reset_session().pop() else {
                 panic!("expected a replacement session");
@@ -1159,19 +1133,19 @@ pub(super) mod tests {
             assert!(lease.is_private());
             runtime.start_new_session(lease, &ctx);
             assert_ne!(runtime.id(), previous);
-            runtime.sync_link(&ctx, Some(&linked));
-            assert!(host.sessions().await.is_empty());
+            runtime.sync_link(Some(linked));
+            assert!(served.host.sessions().await.is_empty());
             assert!(
                 private_sessions(&ctx.storage)
                     .unwrap()
                     .contains(&runtime.id())
             );
-            runtime.request_link_private(false, &linked).unwrap();
-            privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
-            adopted(&mut runtime).await;
-            assert_eq!(host.sessions().await[0].id, runtime.id());
+            runtime.request_link_private(false, linked).unwrap();
+            privacy_result(&mut runtime, linked).await.unwrap();
+            published(&mut runtime).await;
+            assert_eq!(served.host.sessions().await[0].id, runtime.id());
             runtime.withdraw_link();
-            host.shutdown().await.unwrap();
+            served.shut_down().await;
             runtime.handles.cancel();
         }));
     }
@@ -1191,9 +1165,10 @@ pub(super) mod tests {
         use serde_json::{Value, json};
         use smol::{Async, Timer};
 
-        use super::{adopted, host, privacy_result};
-        use crate::event_loop::SessionRuntime;
-        use crate::event_loop::tests::idle_runtime_with_context;
+        use super::super::TabRequest;
+        use super::{Served, privacy_result, published, served_runtime, within};
+        use crate::event_loop::tests::{quiet_event_loop, undrawn_terminal};
+        use crate::event_loop::{EventLoop, SessionRuntime, config_reload};
         use crate::loading_screen::LoadProgress;
         use crate::{AppSession, SessionTab};
 
@@ -1202,6 +1177,7 @@ pub(super) mod tests {
         const ASK: u64 = 3;
         const LIST: u64 = 4;
         const CANCEL: u64 = 5;
+        const NEW: u64 = 6;
         const MAX_LINE: usize = 1024 * 1024;
         const QUESTION: &str = "which database did we pick?";
         const AFTER_PRIVATE: &str = "written after the tab went private";
@@ -1222,6 +1198,15 @@ pub(super) mod tests {
         impl HubClient {
             /// A client of `host` that loaded `runtime`'s tab.
             async fn attached(host: &AcpHost, runtime: &SessionRuntime) -> Self {
+                let mut hub = Self::connected(host).await;
+                let load = json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}});
+                let response = hub.request(load).await;
+                assert!(response.get("error").is_none(), "{response}");
+                hub
+            }
+
+            /// A client of `host` that initialized.
+            async fn connected(host: &AcpHost) -> Self {
                 let (client, server) = UnixStream::pair().unwrap();
                 host.connect(
                     BufReader::new(Async::new(server.try_clone().unwrap()).unwrap()),
@@ -1233,20 +1218,20 @@ pub(super) mod tests {
                     input: BufReader::new(Async::new(client).unwrap()).lines(),
                     frames: Vec::new(),
                 };
-                for request in [
-                    json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
-                    json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}}),
-                ] {
-                    let response = hub.request(request).await;
-                    assert!(response.get("error").is_none(), "{response}");
-                }
+                let initialize = json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}});
+                let response = hub.request(initialize).await;
+                assert!(response.get("error").is_none(), "{response}");
                 hub
+            }
+
+            async fn send(&mut self, request: &Value) {
+                let line = format!("{request}\n");
+                self.output.write_all(line.as_bytes()).await.unwrap();
             }
 
             /// Sends `request` and returns its response.
             async fn request(&mut self, request: Value) -> Value {
-                let line = format!("{request}\n");
-                self.output.write_all(line.as_bytes()).await.unwrap();
+                self.send(&request).await;
                 self.until(|frame| frame["id"] == request["id"]).await
             }
 
@@ -1272,16 +1257,60 @@ pub(super) mod tests {
             }
         }
 
+        /// What the host asks of the event loop's tabs next.
+        async fn next_request(event_loop: &EventLoop<'_>) -> TabRequest {
+            let linked = event_loop.linked.as_ref().unwrap();
+            linked.incoming.recv_async().await.unwrap()
+        }
+
+        /// A hub client's new session opens as a tab beside the others, and the client hears of
+        /// it only once the tab published it, attached to it.
+        #[test]
+        fn a_hub_clients_new_session_opens_a_tab_it_is_answered_from() {
+            smol::block_on(Box::pin(async {
+                let (parent, ctx, served) = served_runtime();
+                let cwd = ctx.permissions.project_cwd();
+                let mut client = HubClient::connected(&served.host).await;
+                let Served { host, linked, .. } = served;
+                let mut terminal = undrawn_terminal();
+                let reload = config_reload::tests::tab_roots_only(&cwd);
+                let mut event_loop = quiet_event_loop(&mut terminal, vec![parent], ctx, reload);
+                event_loop.linked = Some(linked);
+                let new = json!({"id": NEW, "method": "session/new", "params": {"cwd": cwd, "mcpServers": []}});
+
+                client.send(&new).await;
+                let model = within(next_request(&event_loop)).await;
+                assert!(matches!(model, TabRequest::Model(_)));
+                event_loop.open_linked_tab(model);
+                let open = within(next_request(&event_loop)).await;
+                event_loop.open_linked_tab(open);
+                let created = client.until(|frame| frame["id"] == NEW).await;
+
+                let tab = event_loop.sessions.last().unwrap();
+                assert_eq!(event_loop.sessions.len(), 2);
+                assert_eq!(created["result"]["sessionId"], json!(tab.id()), "{created}");
+                for runtime in &mut event_loop.sessions {
+                    runtime.withdraw_link();
+                }
+                event_loop.linked = None;
+                for runtime in event_loop.sessions.drain(..) {
+                    runtime.handles.cancel();
+                }
+                drop(event_loop);
+                Served::stop(host).await;
+            }));
+        }
+
         /// A side question asked in a private tab reaches no hub client, not
         /// even one watching a shared tab of the same terminal, and no hub
         /// client can ask one there.
         #[test]
         fn a_private_tabs_side_question_reaches_no_hub_client() {
             smol::block_on(Box::pin(async {
-                let (mut shared, ctx) = idle_runtime_with_context();
-                let (host, linked) = host(&shared, &ctx);
-                shared.sync_link(&ctx, Some(&linked));
-                adopted(&mut shared).await;
+                let (mut shared, ctx, served) = served_runtime();
+                let host = &served.host;
+                shared.sync_link(Some(&served.linked));
+                published(&mut shared).await;
                 let current = &shared.app.state.session;
                 let session = AppSession::new(&current.model, &current.cwd);
                 let lease = SessionLease::acquire_private(&ctx.storage, session.id, true).unwrap();
@@ -1298,9 +1327,9 @@ pub(super) mod tests {
                         LoadProgress::SILENT,
                     )
                     .unwrap();
-                private.sync_link(&ctx, Some(&linked));
+                private.sync_link(Some(&served.linked));
                 assert!(private.link.registration.is_none());
-                let mut client = HubClient::attached(&host, &shared).await;
+                let mut client = HubClient::attached(host, &shared).await;
                 let ask = json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": private.id(), "question": QUESTION}});
                 let refused = client.request(ask).await;
                 assert!(refused.get("error").is_some(), "{refused}");
@@ -1322,7 +1351,7 @@ pub(super) mod tests {
                 );
 
                 shared.withdraw_link();
-                host.shutdown().await.unwrap();
+                served.shut_down().await;
                 shared.handles.cancel();
                 private.handles.cancel();
             }));
@@ -1334,11 +1363,10 @@ pub(super) mod tests {
         #[test]
         fn a_tab_made_private_tells_its_clients_it_closed_and_nothing_after() {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx) = idle_runtime_with_context();
-                let (host, linked) = host(&runtime, &ctx);
-                runtime.sync_link(&ctx, Some(&linked));
-                adopted(&mut runtime).await;
-                let mut client = HubClient::attached(&host, &runtime).await;
+                let (mut runtime, _ctx, served) = served_runtime();
+                runtime.sync_link(Some(&served.linked));
+                published(&mut runtime).await;
+                let mut client = HubClient::attached(&served.host, &runtime).await;
                 // A client that controlled the tab holds its withdrawal until
                 // the tab answers, so the session's events still flow.
                 let ask = json!({"id": ASK, "method": BTW_ASK, "params": {"sessionId": runtime.id(), "question": QUESTION}});
@@ -1350,8 +1378,8 @@ pub(super) mod tests {
                     client.until(ended).await;
                 }
 
-                runtime.request_link_private(true, &linked).unwrap();
-                privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
+                runtime.request_link_private(true, &served.linked).unwrap();
+                privacy_result(&mut runtime, &served.linked).await.unwrap();
                 runtime.app.start_btw(QUESTION.into());
                 assert!(runtime.app.btw.is_running());
                 runtime
@@ -1382,7 +1410,7 @@ pub(super) mod tests {
                     client.frames
                 );
 
-                host.shutdown().await.unwrap();
+                served.shut_down().await;
                 runtime.handles.cancel();
             }));
         }

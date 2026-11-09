@@ -194,14 +194,21 @@ pub(crate) fn replay(
     updates
 }
 
-/// Replays a session this process already runs, from what it has stored so far.
+/// Replays a session this process already runs, from what it has stored so far. A tab's
+/// session stores nothing while it is empty, so for a tab nothing stored replays as nothing.
 pub(crate) fn replay_stored(
     registry: &ToolRegistry,
     storage: &StateDir,
     session: CaudraId,
     request_cwd: &Path,
+    tab: bool,
 ) -> Result<Vec<SessionUpdate>, AcpError> {
-    let restored = read_history_from(storage, session)?;
+    let stored: Result<StoredSession, SessionError> =
+        SessionDatabase::open_read_only(storage).and_then(|database| database.load(session));
+    let restored = match stored {
+        Err(SessionError::Storage(StorageError::NotFound(_))) if tab => return Ok(Vec::new()),
+        stored => restored(&stored.map_err(|error| internal(&error))?)?,
+    };
     let history = History::restored(restored.history).map_err(|e| internal(&e))?;
     Ok(replay(
         registry,

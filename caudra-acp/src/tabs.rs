@@ -4,6 +4,7 @@ use std::sync::Arc;
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, SessionId,
 };
+use caudra_agent::AgentMode;
 use caudra_agent::session::control::ForkedSession;
 use caudra_providers::provider::BoxFuture;
 use caudra_storage::id::{CaudraId, SessionRef};
@@ -59,9 +60,26 @@ pub struct Publication {
     session: SessionId,
     outbound: Outbound,
     events: WeakSender<Incoming>,
+    /// The tab's mode the host last heard.
+    mode: AgentMode,
 }
 
 impl Publication {
+    /// Runs the clients' next prompts in `mode`, the tab's own since it switched.
+    pub fn follow_mode(&mut self, mode: AgentMode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode.clone();
+        if let Some(events) = self.events.upgrade() {
+            let _ = events.send(Incoming::TabMode {
+                session: self.session.clone(),
+                outbound: self.outbound.clone(),
+                mode,
+            });
+        }
+    }
+
     /// Withdraws the session for a removal of `worktree`, which each attached client hears as
     /// the reason the session closed.
     pub fn vacate(self, worktree: &Path) {
@@ -98,17 +116,19 @@ impl Publisher {
         self.claimed.hold(cwd)
     }
 
-    /// Shows the session of the tab the host runs `session` for to the host's clients.
+    /// Shows the session of the tab the host runs `session` for to the host's clients, whose
+    /// prompts run in `mode`, the tab's own, until [`Publication::follow_mode`] says otherwise.
     pub fn publish(
         &self,
         session: CaudraId,
+        mode: AgentMode,
     ) -> impl Future<Output = Result<Publication, PublishError>> + Send + use<> {
         let (reply, answer) = flume::bounded(1);
         let session = SessionId::from(session.to_string());
         let sent = self
             .events
             .upgrade()
-            .is_some_and(|events| events.send(Incoming::Publish(session, reply)).is_ok());
+            .is_some_and(|events| events.send(Incoming::Publish(session, mode, reply)).is_ok());
         async move {
             if !sent {
                 return Err(PublishError::Closed);
@@ -152,7 +172,11 @@ impl Server {
         matches!(self.ownership, SessionOwnership::Tabs(_))
     }
 
-    pub(crate) fn publish(&mut self, session: &SessionId) -> Result<Publication, PublishError> {
+    pub(crate) fn publish(
+        &mut self,
+        session: &SessionId,
+        mode: AgentMode,
+    ) -> Result<Publication, PublishError> {
         if self.stopping {
             return Err(PublishError::Closed);
         }
@@ -167,6 +191,7 @@ impl Server {
             return Err(PublishError::AlreadyPublished);
         }
         state.published = true;
+        state.follow_tab_mode(mode.clone());
         if let Some(activity) = &self.activity {
             state
                 .outbound
@@ -176,7 +201,23 @@ impl Server {
             session: session.clone(),
             outbound: state.outbound.clone(),
             events: self.events.clone(),
+            mode,
         })
+    }
+
+    /// Runs the clients' next prompts to the tab's session in `mode`, the tab's own.
+    pub(crate) fn follow_tab_mode(
+        &mut self,
+        session: &SessionId,
+        outbound: &Outbound,
+        mode: AgentMode,
+    ) {
+        if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(session)
+            && state.published
+            && state.outbound.same_as(outbound)
+        {
+            state.follow_tab_mode(mode);
+        }
     }
 
     /// Hides the session of a dropped publication from the host's clients, which the

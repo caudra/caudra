@@ -70,11 +70,11 @@ pub(super) fn start(
 ) -> Embedded {
     let handoff = TabHandoff::default();
     let status = StatusFeed::new(Arc::new(PeerTerminals));
-    let host = AcpHost::adopting(
+    let host = AcpHost::for_tabs(
         host_params(config, model, storage),
         storage.clone(),
         Some(told_to(&status)),
-        Some(handoff.new_session()),
+        Some(handoff.channel()),
     );
     let models_listed: ModelsListed = Arc::new(host.models_listed());
     let unlinked = |host| Embedded {
@@ -97,7 +97,7 @@ pub(super) fn start(
         }
     };
     let changed = handoff.link_updates();
-    let tabs = handoff.attach(host.adopter());
+    let tabs = handoff.attach(host.publisher());
     let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).open_only());
     let process = match connect(config, storage, hubs, &host, store, policy, status) {
         Ok(process) => process,
