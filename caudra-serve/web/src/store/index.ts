@@ -3,6 +3,8 @@ import { useStore } from "zustand"
 import { devtools } from "zustand/middleware"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
+import { BUNDLE_VERSION } from "@/lib/version"
+import { updateToast } from "@/lib/toast"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
 import { createBtwSlice, type BtwState } from "@/store/btw"
@@ -16,7 +18,7 @@ import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createSessionsSlice, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
-import { createStatusSlice, type StatusState } from "@/store/status"
+import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
 
 const DEVTOOLS_NAME = "caudra"
@@ -57,7 +59,9 @@ export type AppState = ShellState &
   DocsState &
   NodesState
 export type AppStore = StoreApi<AppState>
-export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket">>
+export type StoreDeps = ChatDeps &
+  Partial<Pick<TerminalDeps, "openTerminalSocket">> &
+  Partial<Pick<StatusDeps, "bundleVersion" | "announceUpdate">>
 
 export function createAppStore(deps: StoreDeps): AppStore {
   const store = createStore<AppState>()(devtools((...slice) => ({
@@ -71,7 +75,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createControlsSlice()(...slice),
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
-    ...createStatusSlice(deps)(...slice),
+    ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, announceUpdate: updateToast, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
     ...createDocsSlice(deps.fetch, deps.storage)(...slice),

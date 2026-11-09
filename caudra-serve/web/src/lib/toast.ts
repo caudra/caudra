@@ -18,6 +18,20 @@ export function undoToast(message: string, undo: () => void | Promise<void>) {
   })
 }
 
+export function updateText(version: string): string {
+  return `The server now runs Caudra ${version}. Refresh to load it.`
+}
+
+/** Stays until the page reloads, as the page was built for another version
+ * than the server runs. One toast per version, however often it is shown. */
+export function updateToast(version: string) {
+  toast(updateText(version), {
+    id: `update:${version}`,
+    duration: Infinity,
+    action: { label: "Refresh", onClick: () => location.reload() },
+  })
+}
+
 export function undoFailed(error: unknown) {
   toast.error(error instanceof Error ? error.message : "Could not undo the change")
 }

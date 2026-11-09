@@ -31,6 +31,10 @@ export interface StatusDeps {
   storage: TokenStorage
   /** Runs `run` after `ms`, unless the cancel it returns runs first. */
   setTimeout: (run: () => void, ms: number) => () => void
+  /** The version this page was built for, `null` when the build names none. */
+  bundleVersion: string | null
+  /** Tells the user the server runs `version`, which this page was not built for. */
+  announceUpdate: (version: string) => void
 }
 
 export interface StatusState {
@@ -75,6 +79,14 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     /** The session clock each node last told on this stream and the ones it
      * renewed into, so a renewed stream's opening lists nothing again. */
     const clocks = new Map<NodeId, number>()
+    /** The versions the user was told of, once each for the page's life. */
+    const announced = new Set<string>()
+
+    function announce(version: string) {
+      if (deps.bundleVersion === null || version === deps.bundleVersion || announced.has(version)) return
+      announced.add(version)
+      deps.announceUpdate(version)
+    }
 
     function nameNodes(statuses: SessionStatus[]) {
       const unnamed = statuses.map(nodeOf).filter((node) => node !== SELF_NODE && !named.has(node))
@@ -95,6 +107,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     function hear(event: StreamEvent) {
       if (event.kind === INFO_EVENT) {
         set({ info: event.info })
+        announce(event.info.version)
       } else if (event.kind === SNAPSHOT_EVENT) {
         retryMs = STATUS_RETRY_FIRST_MS
         set({

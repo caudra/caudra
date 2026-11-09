@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
@@ -7,6 +8,10 @@ const DEBUG_SERVER = "http://127.0.0.1:22838"
 const server = process.env.CAUDRA_SERVE_URL ?? DEBUG_SERVER
 const XTERM_STYLE_ATTRIBUTE = 'setAttribute("style",`${t.getAttribute("style")||""}${e};`)'
 const XTERM_STYLE_PROPERTY = "style.cssText+=`${e};`"
+/** The workspace manifest, whose `[workspace.package]` version every crate
+ * and this bundle carry. */
+const WORKSPACE_MANIFEST = resolve(import.meta.dirname, "../../Cargo.toml")
+const WORKSPACE_VERSION = /^\[workspace\.package\][^[]*?^version\s*=\s*"([^"]+)"/m
 /** The image addon's tile columns in `draw` and `extractTile`, counted on the
  * picture rescaled to the current cell size, and the same counted on the
  * picture as stored, as the tile ids are. */
@@ -78,7 +83,14 @@ function imageTiles(): Plugin {
   }
 }
 
+function workspaceVersion(): string {
+  const version = WORKSPACE_VERSION.exec(readFileSync(WORKSPACE_MANIFEST, "utf8"))?.[1]
+  if (version === undefined) throw new Error(`${WORKSPACE_MANIFEST} names no [workspace.package] version`)
+  return version
+}
+
 export default defineConfig({
+  define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
   plugins: [react(), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), domFrame()],
   optimizeDeps: { exclude: ["sonner", "@xterm/xterm", "@xterm/addon-image"] },
   // No .env file feeds the bundle; build.rs also clears VITE_* variables.

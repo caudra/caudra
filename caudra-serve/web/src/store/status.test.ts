@@ -23,6 +23,7 @@ import {
 import {
   createAppStore,
   machineOf,
+  type StoreDeps,
   STATUS_RETRY_FIRST_MS,
   STATUS_RETRY_MAX_MS,
   STREAM_SILENCE_MS,
@@ -52,6 +53,8 @@ const LINKED: LinkedNode = {
   revoked_at: null,
 }
 const INFO: ServerInfo = { version: "0.2.0", pid: 42, started_at: "2026-11-09T00:00:00Z", ephemeral: false }
+const OLD_VERSION = "0.1.9"
+const RESTARTED_AT = "2026-11-09T01:00:00Z"
 const PROJECT: Project = { id: "p1", root: "/work/p1", name: "p1", worktrees: null, sessions: [] }
 const TERMINAL: TerminalInfo = { id: 1, cwd: "/work/p1", command: null, exited: false }
 const NEWS: BrowserNews = { node: SELF_NODE, project: PROJECT.id, running: true, tabs: [], install: { state: "idle" } }
@@ -101,7 +104,7 @@ function stream() {
 /** A store whose event stream answers each request with the next of
  * `answers`, and whose timers wait for the test to run them: `silences`
  * the watchdogs of a stream's silence, `timers` its reconnects. */
-function statusStore(answers: (() => Promise<Response>)[]) {
+function statusStore(answers: (() => Promise<Response>)[], deps: Partial<StoreDeps> = {}) {
   const timers: { ms: number; run: () => void }[] = []
   const silences: { ms: number; run: () => void }[] = []
   const store = createAppStore({
@@ -123,6 +126,7 @@ function statusStore(answers: (() => Promise<Response>)[]) {
       else if (ms >= STATUS_RETRY_FIRST_MS && ms <= STATUS_RETRY_MAX_MS) timers.push({ ms, run })
       return () => undefined
     },
+    ...deps,
   })
   store.setState({ refreshProjects: async () => undefined, refreshSessions: async () => undefined })
   return { store, timers, silences }
@@ -215,6 +219,44 @@ test("what the stream tells of the server, its projects, terminals and browsers 
     terminals: [TERMINAL],
     browserNews: { [browserProjectKey(SELF_NODE, NEWS.project)]: NEWS },
   })
+})
+
+test("a server on another version is announced once, across reconnects", async () => {
+  const first = stream()
+  const second = stream()
+  const announced: string[] = []
+  const { store, timers } = statusStore([async () => first.response, async () => second.response], {
+    bundleVersion: OLD_VERSION,
+    announceUpdate: (version) => void announced.push(version),
+  })
+  store.getState().followEvents()
+  first.send(frame(INFO_EVENT, INFO))
+  first.send(frame(SNAPSHOT_EVENT, []))
+  await until(() => store.getState().statusLive)
+  first.end()
+  await until(() => timers.length === 1)
+  timers[0]!.run()
+  second.send(frame(INFO_EVENT, { ...INFO, pid: INFO.pid + 1 }))
+  second.send(frame(SNAPSHOT_EVENT, []))
+  await until(() => store.getState().info?.pid === INFO.pid + 1)
+
+  expect(announced).toEqual([INFO.version])
+})
+
+test("a server restarted on the page's version is announced nowhere", async () => {
+  const opened = stream()
+  const announced: string[] = []
+  const { store } = statusStore([async () => opened.response], {
+    bundleVersion: INFO.version,
+    announceUpdate: (version) => void announced.push(version),
+  })
+  store.getState().followEvents()
+  opened.send(frame(INFO_EVENT, { ...INFO, pid: INFO.pid + 1, started_at: RESTARTED_AT }))
+  opened.send(frame(SNAPSHOT_EVENT, []))
+  await until(() => store.getState().statusLive)
+
+  expect(store.getState().info).toMatchObject({ pid: INFO.pid + 1, started_at: RESTARTED_AT })
+  expect(announced).toEqual([])
 })
 
 test("sessions are listed again only when a node's clock moved, and not for a renewed stream's opening", async () => {

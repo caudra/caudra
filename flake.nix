@@ -273,6 +273,7 @@
               root = ./.;
               fileset = lib.fileset.unions [
                 webDir
+                ./Cargo.toml
                 ./caudra-serve/src/stamp.rs
                 ./scripts/web-ui-stamp.py
               ];

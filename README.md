@@ -604,7 +604,7 @@ make web-dev                    # hot reload against a running debug caudra serv
 
 A feature build runs bun again only when `caudra-serve/web/src`, `index.html`, `package.json`, `bun.lock`, `vite.config.ts`, `tsconfig.json`, or `components.json` changed. It hands bun no `VITE_*` variable from its environment, and Vite reads no `.env` file, so nothing outside the sources reaches the bundle.
 
-`CAUDRA_WEB_UI_DIST` takes the absolute path of a built `dist` directory, as CI and Nix build it once for every target. `python3 scripts/web-ui-stamp.py <dist>` writes the hash of those sources into it as `caudra-web-ui.sha256`, and the build refuses a directory whose hash does not match the checkout.
+`CAUDRA_WEB_UI_DIST` takes the absolute path of a built `dist` directory, as CI and Nix build it once for every target. `python3 scripts/web-ui-stamp.py <dist>` writes the hash of those sources and the workspace version into it as `caudra-web-ui.sha256`, and the build refuses a directory whose hash does not match the checkout.
 
 `make web-dev` serves the app at `http://localhost:5173` and forwards `/api` and `/auth` to the debug server at `127.0.0.1:22838`; set `CAUDRA_SERVE_URL` to reach another. Sign in by opening `http://localhost:5173/` with the `#code=` part of the link the server printed.
 

@@ -15,8 +15,9 @@ STAMP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STAMP)
 
 # `caudra-serve/src/stamp.rs` pins the same digest for the same tree.
-FIXTURE_DIGEST = "e2d2a2d852396ad208e214ecb93cc25960c6aa82512d029d6bc4368ccb46bd73"
+FIXTURE_DIGEST = "0228fcd963cb962a17726b3446b26227a040fc0e73c7d04f5179377342365988"
 FIXTURE_SOURCES = "src"
+FIXTURE_VERSION = "0.0.0-fixture"
 SOURCES = {"main.tsx": "main\n", "chat/view.tsx": "view\n"}
 
 
@@ -34,6 +35,9 @@ def fixture(root: Path) -> Path:
         path = web / FIXTURE_SOURCES / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
+    (root / "Cargo.toml").write_text(
+        f'[workspace.package]\nversion = "{FIXTURE_VERSION}"\n'
+    )
     return web
 
 
@@ -41,7 +45,17 @@ class WebUiStampTests(unittest.TestCase):
     def test_digest_matches_the_rust_stamp(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             web = fixture(Path(root))
-            self.assertEqual(STAMP.sources_digest(web, inputs()[0]), FIXTURE_DIGEST)
+            self.assertEqual(
+                STAMP.sources_digest(web, inputs()[0], FIXTURE_VERSION),
+                FIXTURE_DIGEST,
+            )
+
+    def test_reads_the_version_from_the_workspace_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            fixture(Path(root))
+            self.assertEqual(
+                STAMP.workspace_version(Path(root) / "Cargo.toml"), FIXTURE_VERSION
+            )
 
     def test_reads_the_inputs_from_the_rust_source(self) -> None:
         names, stamp_file = inputs()
@@ -55,7 +69,15 @@ class WebUiStampTests(unittest.TestCase):
             dist.mkdir()
             (dist / STAMP.INDEX).write_text("<!doctype html>")
             subprocess.run(
-                [sys.executable, SCRIPT, dist, "--web", web],
+                [
+                    sys.executable,
+                    SCRIPT,
+                    dist,
+                    "--web",
+                    web,
+                    "--manifest",
+                    Path(root) / "Cargo.toml",
+                ],
                 check=True,
                 capture_output=True,
             )

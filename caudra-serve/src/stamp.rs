@@ -26,8 +26,9 @@ pub const STAMP_FILE: &str = "caudra-web-ui.sha256";
 
 /// SHA-256 of a `sha256sum` listing of every input file, one
 /// `<hex digest>  <path>` line each, sorted by its `/`-separated path under
-/// `web`.
-pub fn sources_digest(web: &Path) -> io::Result<String> {
+/// `web`, then a `version  <version>` line for the Caudra version the bundle
+/// is built for.
+pub fn sources_digest(web: &Path, version: &str) -> io::Result<String> {
     let mut files = Vec::new();
     for input in FRONTEND_INPUTS {
         collect(web, input, &mut files)?;
@@ -38,6 +39,7 @@ pub fn sources_digest(web: &Path) -> io::Result<String> {
         let contents = fs::read(web.join(&path))?;
         listing.update(format!("{}  {path}\n", hex(&Sha256::digest(contents))));
     }
+    listing.update(format!("version  {version}\n"));
     Ok(hex(&listing.finalize()))
 }
 
@@ -74,8 +76,10 @@ mod tests {
     use super::*;
 
     /// `scripts/test-web-ui-stamp.py` pins the same digest for the same tree.
-    const FIXTURE_DIGEST: &str = "e2d2a2d852396ad208e214ecb93cc25960c6aa82512d029d6bc4368ccb46bd73";
+    const FIXTURE_DIGEST: &str = "0228fcd963cb962a17726b3446b26227a040fc0e73c7d04f5179377342365988";
     const FIXTURE_SOURCES: &str = "src";
+    const FIXTURE_VERSION: &str = "0.0.0-fixture";
+    const NEXT_VERSION: &str = "0.0.1-fixture";
 
     fn fixture() -> TempDir {
         let web = TempDir::new().unwrap();
@@ -94,13 +98,16 @@ mod tests {
 
     #[test]
     fn digest_matches_the_stamp_script() {
-        assert_eq!(sources_digest(fixture().path()).unwrap(), FIXTURE_DIGEST);
+        assert_eq!(
+            sources_digest(fixture().path(), FIXTURE_VERSION).unwrap(),
+            FIXTURE_DIGEST
+        );
     }
 
     #[test]
     fn any_source_change_changes_the_digest() {
         let web = fixture();
-        let before = sources_digest(web.path()).unwrap();
+        let before = sources_digest(web.path(), FIXTURE_VERSION).unwrap();
 
         fs::write(
             web.path().join(FIXTURE_SOURCES).join("chat/view.tsx"),
@@ -108,6 +115,16 @@ mod tests {
         )
         .unwrap();
 
-        assert_ne!(sources_digest(web.path()).unwrap(), before);
+        assert_ne!(sources_digest(web.path(), FIXTURE_VERSION).unwrap(), before);
+    }
+
+    #[test]
+    fn a_version_change_changes_the_digest() {
+        let web = fixture();
+
+        assert_ne!(
+            sources_digest(web.path(), NEXT_VERSION).unwrap(),
+            sources_digest(web.path(), FIXTURE_VERSION).unwrap()
+        );
     }
 }

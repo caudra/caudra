@@ -10,6 +10,8 @@ mod stamp;
 use stamp::{FRONTEND_INPUTS, STAMP_FILE, sources_digest};
 
 const WEB_DIR: &str = "web";
+/// The version the bundle is built for, which the stamp names too.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DIST_DIR: &str = "dist";
 const INDEX: &str = "index.html";
 /// A web UI built outside Cargo, as CI and Nix build it once for every
@@ -79,12 +81,12 @@ fn prebuilt(web: &Path, dist: PathBuf) -> Result<PathBuf, String> {
             stamp.display()
         )
     })?;
-    let sources =
-        sources_digest(web).map_err(|error| format!("reading caudra-serve/web: {error}"))?;
+    let sources = sources_digest(web, VERSION)
+        .map_err(|error| format!("reading caudra-serve/web: {error}"))?;
     if stamped.trim() != sources {
         return Err(format!(
-            "the web UI in {} was built from other sources (stamped {}, these are {sources}); \
-             rebuild it from this checkout",
+            "the web UI in {} was built from other sources or for another version than {VERSION} \
+             (stamped {}, these are {sources}); rebuild it from this checkout",
             dist.display(),
             stamped.trim()
         ));
@@ -99,8 +101,8 @@ fn built(web: &Path) -> Result<PathBuf, String> {
     let dist = Path::new(&env::var("CARGO_MANIFEST_DIR").map_err(|error| error.to_string())?)
         .join(WEB_DIR)
         .join(DIST_DIR);
-    let digest =
-        sources_digest(web).map_err(|error| format!("reading caudra-serve/web: {error}"))?;
+    let digest = sources_digest(web, VERSION)
+        .map_err(|error| format!("reading caudra-serve/web: {error}"))?;
     fs::write(dist.join(STAMP_FILE), format!("{digest}\n"))
         .map_err(|error| format!("stamping {}: {error}", dist.display()))?;
     Ok(dist)

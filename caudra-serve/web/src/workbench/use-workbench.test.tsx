@@ -3,12 +3,17 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { workbenchClient } from "./client"
+import { readDrafts } from "./drafts"
 import type { GitStatus, WorkbenchEvent } from "./schema"
 import { useWorkbench, type Workbench } from "./use-workbench"
 
 const KEY = "self:w1"
 const STATUS: GitStatus = { branch: "main", staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false }
 const STATUS_READ = "git/status"
+const DRAFT_PATH = "a.ts"
+const SAVED = "saved\n"
+const EDITED = "edited\n"
+const SAVED_HASH = "a".repeat(64)
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -71,4 +76,17 @@ test("before the watch is ready, settling reads the tree and status itself", asy
   await act(async () => { await workbench.current?.settle() })
   expect(requests).toEqual(["watch", "tree ", STATUS_READ])
   expect(workbench.current?.status).toEqual(STATUS)
+})
+
+test("a reload keeps the unsaved drafts though the backup has not run yet", async () => {
+  const { client } = fakeClient()
+  const workbench = await render(client, true)
+  act(() => {
+    workbench.current?.open(DRAFT_PATH)
+    workbench.current?.update(DRAFT_PATH, (document) => ({ ...document, snapshot: { kind: "text", contents: SAVED, hash: SAVED_HASH }, draft: EDITED }))
+  })
+
+  window.dispatchEvent(new Event("beforeunload"))
+
+  expect(readDrafts(KEY, sessionStorage)[DRAFT_PATH]?.draft).toBe(EDITED)
 })
