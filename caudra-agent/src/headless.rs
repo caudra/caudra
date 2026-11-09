@@ -146,9 +146,9 @@ use crate::session::control::{
     WorkspaceRebindTarget,
 };
 use crate::session::control::{
-    EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, GoalAdmission, PLAN_TARGET_ERR, QueueAdmission,
-    QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRemoval,
-    QueueRequest, QueuedMessage, TASK_UNAVAILABLE,
+    EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, GoalAdmission, PLAN_TARGET_ERR, QUESTION_WAITING,
+    QueueAdmission, QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
+    QueueRemoval, QueueRequest, QueuedMessage, TASK_UNAVAILABLE,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::{PeerHold, PeerRegistrar, PeerSlot};
@@ -2717,6 +2717,9 @@ pub struct InteractiveHandle {
     submission_refusal: Option<SubmissionRefusal>,
     /// See [`TabRuntime::person_prompts`].
     person_prompts: Option<Sender<()>>,
+    /// Refuses a system prompt or directory switch while a question waits, as a tab does,
+    /// so the question stays answerable once.
+    moves_wait_for_answers: bool,
     mode_route: Arc<InteractiveModeRoute>,
     transition_tx: flume::Sender<TransitionRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
@@ -4657,7 +4660,15 @@ impl InteractiveHandle {
                 .detach();
             }
             SessionCommand::Transition { transition, reply } => {
-                if let Err(SendError(request)) = self
+                if self.moves_wait_for_answers
+                    && matches!(
+                        transition,
+                        Transition::Profile { .. } | Transition::Rebind(_)
+                    )
+                    && self.answers.has_pending()
+                {
+                    reply.send(Err(ControlError::Failed(QUESTION_WAITING.into())));
+                } else if let Err(SendError(request)) = self
                     .transition_tx
                     .send(TransitionRequest::Apply { transition, reply })
                     && let TransitionRequest::Apply { reply, .. } = request
@@ -5306,6 +5317,7 @@ impl InteractiveHandle {
             vacate_hook: None,
             submission_refusal: None,
             person_prompts: None,
+            moves_wait_for_answers: false,
             mode_route: Arc::default(),
             transition_tx,
             remote_workspace: None,
@@ -9858,6 +9870,7 @@ async fn spawn_prepared_session(
         vacate_hook: params.tab.vacate_hook.clone(),
         submission_refusal: host_submission_refusal,
         person_prompts: params.tab.person_prompts.clone(),
+        moves_wait_for_answers: tab_routes,
         mode_route,
         transition_tx,
         remote_workspace,
@@ -16728,6 +16741,58 @@ return { report: first.output };
         .unwrap();
 
         person_prompts.try_recv().is_ok()
+    }
+
+    fn profile_switch() -> Transition {
+        Transition::Profile {
+            name: BUILTIN_PROFILE_NAME.into(),
+            profile: None,
+        }
+    }
+
+    fn local_rebind() -> Transition {
+        Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+            cwd: PathBuf::new(),
+            permissions: PermissionsConfig::default(),
+        }))
+    }
+
+    /// A tab refuses to switch its system prompt or directory while a question waits, so the
+    /// question stays answerable once. A session no tab drives does not refuse, nor does a tab
+    /// no question holds.
+    #[test_case(true, true, profile_switch => true ; "a_tab_switching_profile")]
+    #[test_case(true, true, local_rebind => true ; "a_tab_switching_directory")]
+    #[test_case(true, false, profile_switch => false ; "a_tab_asking_nothing")]
+    #[test_case(false, true, profile_switch => false ; "a_session_without_a_tab")]
+    fn a_tab_refuses_to_switch_while_a_question_waits(
+        handed: bool,
+        asking: bool,
+        switch: fn() -> Transition,
+    ) -> bool {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                handed,
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn(false).await;
+            let (sender, _events) = flume::unbounded();
+            let question = if asking {
+                let events = EventSender::new(sender, CONTROL_RUN_ID);
+                Some(handle.answers.ask(&events, QuestionEvent::default()).await)
+            } else {
+                None
+            };
+
+            let switched = transition(&handle, switch()).await;
+            let waiting = question
+                .as_ref()
+                .is_none_or(|question| handle.answers.is_pending(question.request_id()));
+            drop(question);
+            shutdown_interactive(handle).await;
+
+            assert!(waiting);
+            matches!(switched, Err(ControlError::Failed(message)) if message == QUESTION_WAITING)
+        })
     }
 
     #[test]

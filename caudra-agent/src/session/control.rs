@@ -51,6 +51,9 @@ pub const PLAN_TARGET_ERR: &str = "Plan target is unavailable; select Plan again
 /// Why a fork is refused while a cancelled run is still ending. The TUI refuses a revert with
 /// the same text.
 pub const FORK_WHILE_CANCELLING: &str = "Wait for the session to become idle before reverting";
+/// Why a tab refuses a system prompt or directory switch while a question waits for an answer.
+pub const QUESTION_WAITING: &str =
+    "Answer the waiting question before switching the system prompt or directory";
 /// Why a task control fails in a session that runs no background tasks.
 pub const TASK_UNAVAILABLE: &str = "Background tasks are unavailable in this session";
 

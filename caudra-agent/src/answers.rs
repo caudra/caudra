@@ -110,6 +110,10 @@ impl AnswerBroker {
         self.lock().pending.contains_key(request_id)
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.lock().pending.is_empty()
+    }
+
     pub fn is_open(&self) -> bool {
         !self.lock().closed
     }
