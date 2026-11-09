@@ -302,8 +302,7 @@ pub fn diff(path: Option<&Path>, before: &str, after: &str) -> Diff {
 }
 
 /// `diff` held to its size and work limits but not to the clock, so a test
-/// gets the same answer on a slow or unoptimised build.
-#[cfg(feature = "test-support")]
+/// or the `diff_eval` example gets the same answer on any machine or build.
 pub fn diff_untimed(path: Option<&Path>, before: &str, after: &str) -> Diff {
     diff_within(path, before, after, Budget::deterministic())
 }

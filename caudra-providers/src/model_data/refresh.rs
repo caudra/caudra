@@ -3,7 +3,7 @@ use std::fs;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Once};
+use std::sync::{Once, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -52,7 +52,7 @@ const EXTRA_AUTH_ENV: &[&str] = &[
     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
 ];
 static REFRESH_STARTED: Once = Once::new();
-static ROUTING: LazyLock<ProtectedRouting> = LazyLock::new(ProtectedRouting::bundled);
+static ROUTING: OnceLock<ProtectedRouting> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum RefreshError {
@@ -332,6 +332,7 @@ pub(super) fn startup_snapshot(bundled: Snapshot) -> Snapshot {
             return bundled;
         }
     };
+    ROUTING.get_or_init(|| ProtectedRouting::from_snapshot(&bundled));
     if let Ok(root) = paths::cache_dir() {
         match fs::remove_file(root.join(LEGACY_FILE)) {
             Ok(()) => {}
@@ -441,7 +442,7 @@ fn verified_snapshot(
     let signature: Signature = serde_json::from_slice(signature)?;
     verify(bytes, &signature, trusted)?;
     let mut snapshot = parse_bounded(bytes)?;
-    ROUTING.protect(&mut snapshot, &ProvidersConfig::load());
+    routing().protect(&mut snapshot, &ProvidersConfig::load());
     validate(&snapshot).map_err(|issues| {
         RefreshError::Validation(
             issues
@@ -461,12 +462,12 @@ struct ProtectedRouting {
     hosts: HashSet<String>,
 }
 
-impl ProtectedRouting {
-    fn bundled() -> Self {
-        Self::from_snapshot(bundled::snapshot())
-    }
+fn routing() -> &'static ProtectedRouting {
+    ROUTING.get_or_init(|| ProtectedRouting::from_snapshot(&bundled::snapshot()))
+}
 
-    fn from_snapshot(catalog: Snapshot) -> Self {
+impl ProtectedRouting {
+    fn from_snapshot(catalog: &Snapshot) -> Self {
         let mut slugs: HashSet<String> = catalog
             .payload
             .providers
@@ -549,9 +550,18 @@ impl ProtectedRouting {
         let catalog = catalog
             .payload
             .catalog
-            .into_iter()
-            .filter(|(slug, _)| slugs.contains(slug))
-            .map(|(slug, provider)| (slug, (provider.api, provider.env, provider.npm)))
+            .iter()
+            .filter(|(slug, _)| slugs.contains(*slug))
+            .map(|(slug, provider)| {
+                (
+                    slug.clone(),
+                    (
+                        provider.api.clone(),
+                        provider.env.clone(),
+                        provider.npm.clone(),
+                    ),
+                )
+            })
             .collect();
         Self {
             catalog,
@@ -863,7 +873,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        super::ROUTING.protect(&mut candidate, &config);
+        super::routing().protect(&mut candidate, &config);
         assert!(candidate.payload.catalog.is_empty());
     }
 
@@ -876,7 +886,7 @@ mod tests {
         groq.api = None;
         groq.env = vec![GROQ_KEY.into()];
         bundled.payload.catalog = BTreeMap::from([(GROQ.into(), groq.clone())]);
-        let routing = super::ProtectedRouting::from_snapshot(bundled);
+        let routing = super::ProtectedRouting::from_snapshot(&bundled);
         let mut candidate = snapshot(NEWER, true);
         candidate.payload.catalog = serde_json::from_str(CATALOG).unwrap();
         candidate.payload.catalog.get_mut("test").unwrap().api = Some(GROQ_ENDPOINT.into());

@@ -2,9 +2,9 @@
 //! connection, so peer state never waits on the database and every report
 //! reaches it in the order it was made.
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use std::convert::Infallible;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use std::path::Path;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -66,7 +66,7 @@ impl MessageHistory {
         Self::open(&state_dir, messaging)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub(super) fn open_in(
         directory: &Path,
         messaging: &MessagingConfig,
@@ -150,7 +150,7 @@ impl MessageHistory {
 
     /// Holds the writer at the job queued now until the returned sender
     /// drops, so what is queued meanwhile waits.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub(super) fn hold(&self) -> Sender<Infallible> {
         let (entered, on_entered) = flume::bounded(1);
         let (release, held) = flume::bounded(0);

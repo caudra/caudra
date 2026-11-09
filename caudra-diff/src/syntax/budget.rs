@@ -33,7 +33,6 @@ impl Default for Budget {
 }
 
 impl Budget {
-    #[cfg(any(test, feature = "test-support"))]
     pub fn deterministic() -> Self {
         Self {
             clock: None,

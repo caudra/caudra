@@ -114,7 +114,7 @@ fn stored_tools(features: FeatureFlags) -> Result<Arc<ToolRegistry>> {
 
 #[allow(
     clippy::needless_update,
-    reason = "with caudra-acp's test-support, AcpRuntime has a scripted-model field this leaves unset"
+    reason = "in debug builds, AcpRuntime has a scripted-model field this leaves unset"
 )]
 fn runtime_resolver(
     storage: StateDir,
@@ -323,8 +323,7 @@ pub(super) fn prepare(
     let thinking = config
         .always_thinking
         .clone()
-        .map(caudra_providers::ThinkingConfig::from)
-        .unwrap_or_default();
+        .map(caudra_providers::ThinkingConfig::from);
 
     plugin_host.shutdown_checked()?;
     let stored_tools = stored_tools(cli.startup.features)?;

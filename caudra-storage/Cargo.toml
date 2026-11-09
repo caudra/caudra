@@ -6,9 +6,6 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
-[features]
-test-support = []
-
 [dependencies]
 base64 = { workspace = true }
 caudra-proxy = { workspace = true }

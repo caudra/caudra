@@ -6,8 +6,7 @@
 //! no automatic input starts, so a wake that arrives with a prompt runs after it. A controller's
 //! pause holds every automatic input too.
 
-use std::future::Future;
-use std::pin::Pin;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_storage::sessions::SessionMeta;
@@ -27,24 +26,80 @@ pub const WAKES_SUPPRESSED_RUN_ERROR: &str = "run_error";
 pub const WAKES_SUPPRESSED_STOP_REQUESTED: &str = "stop_requested";
 pub const WAKES_SUPPRESSED_STOP_FAILED: &str = "stop_failed";
 pub const WAKES_SUPPRESSED_RUNTIME_FAILED: &str = "runtime_failed";
-/// The tool a run refused by its [`RunGate`] fails as.
+/// The tool a run fails as while its session refuses runs.
 pub const SESSION_STOP: &str = "session_stop";
 /// Why a session refuses its runs after its work failed to stop, until a stop goes through.
 pub const STOP_FAILED_REFUSAL: &str =
     "Session work did not stop cleanly; retry Stop before submitting more work";
 
-/// What a run holds from the moment its [`RunGate`] lets it start until it ends.
-pub type RunPass<'a> = Box<dyn Send + 'a>;
+/// Refuses a session's runs once its work failed to stop, until a later stop goes through. Its
+/// front end reads it too, to refuse what a person submits meanwhile, and through it leaves the
+/// rearm it asks for while a stop it asked for is pending to that stop.
+#[derive(Debug, Default)]
+pub struct StopLatch(Mutex<LatchState>);
 
-/// Holds a session's runs back for a front end that delivers the session's wakes and stops its
-/// work itself: no run starts while it stops that work or makes a final delivery, and none
-/// starts at all once a stop failed.
-pub trait RunGate: Send + Sync {
-    /// Resolves once a run may start.
-    fn enter(&self) -> Pin<Box<dyn Future<Output = RunPass<'_>> + Send + '_>>;
+#[derive(Debug, Default)]
+struct LatchState {
+    failed: bool,
+    /// The stops the front end asked for, counted.
+    requested: u64,
+    /// The last of those a finished stop covered.
+    settled: u64,
+    /// The stop the front end's last rearm waits on.
+    rearm_after: Option<u64>,
+}
 
-    /// Why no run may start, while none may.
-    fn admission_error(&self) -> Option<&'static str>;
+impl StopLatch {
+    /// Why no run may start, while the last stop failed.
+    pub fn refusal(&self) -> Option<&'static str> {
+        self.state().failed.then_some(STOP_FAILED_REFUSAL)
+    }
+
+    /// Notes a stop the front end asks for, which revokes a rearm waiting on an earlier one.
+    pub fn request(&self) {
+        let mut state = self.state();
+        state.requested += 1;
+        state.rearm_after = None;
+    }
+
+    /// Whether the front end may rearm the session's background work now: not while the last
+    /// stop failed. While a stop it asked for is pending, that stop rearms the work again once
+    /// it goes through.
+    pub fn rearm(&self) -> bool {
+        let mut state = self.state();
+        if state.settled < state.requested {
+            state.rearm_after = Some(state.requested);
+        }
+        !state.failed
+    }
+
+    /// The front end's stops that a stop starting now covers.
+    pub(crate) fn begin(&self) -> u64 {
+        self.state().requested
+    }
+
+    /// Settles the stop that began covering `covered`, and says whether it rearms the session's
+    /// background work for the front end.
+    pub(crate) fn settle(&self, stopped: bool, covered: u64) -> bool {
+        let mut state = self.state();
+        state.failed = !stopped;
+        state.settled = state.settled.max(covered);
+        if state.rearm_after.is_some_and(|after| after <= covered) {
+            state.rearm_after = None;
+            return stopped;
+        }
+        false
+    }
+
+    /// Settles every stop asked for so far as one that `stopped`, saying whether it rearms.
+    #[cfg(debug_assertions)]
+    pub fn settle_for_test(&self, stopped: bool) -> bool {
+        self.settle(stopped, self.begin())
+    }
+
+    fn state(&self) -> MutexGuard<'_, LatchState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A run the session starts with no prompt behind it.
@@ -255,6 +310,20 @@ pub struct Recovered {
     pub attempts: u32,
     /// Whether the user was told it was retrying.
     pub noticed: bool,
+}
+
+/// What a session's deliveries and stops came to, for the tab that tells its user.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeliveryReport {
+    /// A save holding what runs delivered failed, so delivery backs off.
+    Retrying {
+        retry: ScheduledRetry,
+        error: String,
+    },
+    /// A save went through after failing.
+    Recovered(Recovered),
+    /// The session's work failed to stop, and why.
+    StopFailed(String),
 }
 
 fn retry_delay(attempt: u32) -> Duration {

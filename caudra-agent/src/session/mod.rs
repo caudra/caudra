@@ -29,7 +29,7 @@ pub use events::{
 pub use resources::{SessionReadResources, SessionResourceSlot};
 pub use sender::{EnvelopeSender, WeakEnvelopeSender};
 pub use settings::LiveSettings;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub use sidecars::StartContextHold;
 pub use sidecars::{
     BtwPrompt, PrefixPublisher, SessionSidecars, SharedBtwPrompt, SidecarDeps, ToolsPreviewSource,

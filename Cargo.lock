@@ -1115,7 +1115,6 @@ dependencies = [
 name = "caudra-diff"
 version = "0.2.0-preview.17"
 dependencies = [
- "caudra-diff",
  "criterion",
  "serde",
  "serde_json",

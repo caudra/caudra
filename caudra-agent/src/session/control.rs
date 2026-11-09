@@ -48,6 +48,12 @@ pub const BEING_REMOVED: &str = "The worktree this session works in is being rem
 pub const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 /// Why a prompt is refused that plans for another target than the session's.
 pub const PLAN_TARGET_ERR: &str = "Plan target is unavailable; select Plan again before submitting";
+/// Why a fork is refused while a cancelled run is still ending. The TUI refuses a revert with
+/// the same text.
+pub const FORK_WHILE_CANCELLING: &str = "Wait for the session to become idle before reverting";
+/// Why a tab refuses a system prompt or directory switch while a question waits for an answer.
+pub const QUESTION_WAITING: &str =
+    "Answer the waiting question before switching the system prompt or directory";
 /// Why a task control fails in a session that runs no background tasks.
 pub const TASK_UNAVAILABLE: &str = "Background tasks are unavailable in this session";
 
@@ -487,6 +493,11 @@ pub enum GoalRequest {
         limit: u32,
         reply: ControlReply<()>,
     },
+    /// Tells every controller the goal the session pursues now, once a front end that admits
+    /// goals itself admitted one.
+    Announce {
+        reply: ControlReply<()>,
+    },
 }
 
 impl GoalRequest {
@@ -494,7 +505,9 @@ impl GoalRequest {
         match self {
             Self::Set { reply, .. } => reply.send(Err(error)),
             Self::Clear { reply } => reply.send(Err(error)),
-            Self::SetContinuationLimit { reply, .. } => reply.send(Err(error)),
+            Self::SetContinuationLimit { reply, .. } | Self::Announce { reply } => {
+                reply.send(Err(error));
+            }
         }
     }
 }
@@ -785,7 +798,7 @@ pub enum SessionCommand {
     },
     SetMode {
         mode: StoredMode,
-        reply: ControlReply<AgentMode>,
+        reply: ControlReply<ModeSelected>,
     },
     SetThinking {
         thinking: String,
@@ -946,8 +959,8 @@ impl From<ClientSpend> for AgentEvent {
 
 /// What a controller keeps that its session's runtime does not: the composer's draft, the
 /// guidance it has not sent a task yet, a mode it picked that no run has taken yet, and the
-/// prompts it recovered from a runtime that let them go or holds back itself, which the record
-/// keeps in place of the runtime's own while there are any.
+/// prompts it recovered from a runtime that let them go, which the record keeps in place of the
+/// runtime's own while there are any.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientState {
     pub draft: Option<String>,
@@ -956,7 +969,10 @@ pub struct ClientState {
     pub unsent_steers: HashMap<String, Vec<StoredQueuedDraft>>,
     pub recovered_queue: Option<RecoveredQueue>,
     pub mode: Option<StoredMode>,
-    pub held: Vec<StoredQueuedPrompt>,
+    /// The controller needs the session's row, whatever the session holds: it published the
+    /// session's permissions against it, or waits on this save to move or hand the session
+    /// off. A runtime that drops an empty record stores and keeps this one from now on.
+    pub keeps_record: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -979,9 +995,6 @@ impl ClientState {
             meta.queued_message_admissions
                 .clone_from(&recovered.admissions);
             meta.queued_messages_together = recovered.together;
-        }
-        if !self.held.is_empty() {
-            meta.held_queued_messages.clone_from(&self.held);
         }
         if let Some(mode) = self.mode {
             meta.mode = Some(mode);
@@ -1024,6 +1037,13 @@ pub struct SessionModel {
     pub model: Model,
     pub thinking: ThinkingConfig,
     pub fast: bool,
+}
+
+/// What a mode switch leaves the session on: the mode, and the model, level and speed the
+/// next run starts with.
+pub struct ModeSelected {
+    pub mode: AgentMode,
+    pub model: SessionModel,
 }
 
 #[derive(Debug, PartialEq, Eq)]

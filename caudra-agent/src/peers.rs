@@ -2,7 +2,7 @@
 //! that a peer is an authentic Caudra process or has equivalent permissions.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use std::convert::Infallible;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -42,7 +42,7 @@ pub use observe::{
     MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure, SendFailureKind,
     SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
 };
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(all(debug_assertions, unix))]
 pub use release::release_session_in;
 pub use release::{
     NOT_LISTED, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_SUPPORTED, RELEASE_TIMED_OUT,
@@ -173,7 +173,7 @@ const STATUS_DELIVERED: &str = "delivered";
 const STATUS_DROPPED: &str = "dropped";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const UNAVAILABLE: &str = "Local peer messaging is unavailable on this platform";
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(all(debug_assertions, unix))]
 const TEST_HISTORY_DIRECTORY: &str = "history";
 static REGISTRATIONS: OnceLock<Mutex<HashMap<CaudraId, Weak<SessionInner>>>> = OnceLock::new();
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1209,7 +1209,7 @@ pub async fn list_sessions() -> Result<Vec<PeerInfo>, String> {
 }
 
 /// [`list_sessions`] for the hosts started in `directory`.
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(all(debug_assertions, unix))]
 pub async fn list_sessions_in(directory: PathBuf) -> Result<Vec<PeerInfo>, String> {
     unix::discover(&unix::Directory::open(directory)?).await
 }
@@ -1701,7 +1701,7 @@ impl PeerHost {
 
     /// Keeps the message history under `directory` too, so hosts started in
     /// one directory share a history as every host on a machine does.
-    #[cfg(all(any(test, feature = "test-support"), unix))]
+    #[cfg(all(debug_assertions, unix))]
     pub fn start_in(directory: PathBuf, bytes: Arc<AtomicUsize>) -> Result<Self, String> {
         let history = MessageHistory::open_in(
             &directory.join(TEST_HISTORY_DIRECTORY),
@@ -1712,7 +1712,7 @@ impl PeerHost {
 
     /// A host in `directory` that lists its sessions and takes no message,
     /// as one started while messaging is off does.
-    #[cfg(all(any(test, feature = "test-support"), unix))]
+    #[cfg(all(debug_assertions, unix))]
     pub fn listed_in(directory: PathBuf) -> Result<Self, String> {
         Self::bind(
             directory,
@@ -1944,7 +1944,7 @@ impl PeerSession {
 
     /// Holds the message history writer this session shares with its host
     /// until the returned sender drops.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn hold_history(&self) -> flume::Sender<Infallible> {
         self.0.host.history.hold()
     }

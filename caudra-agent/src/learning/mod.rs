@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::AgentEvent;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub use pump::LearnerProbe;
 pub use pump::{Learner, LearnerDeps, LearnerHandle};
 

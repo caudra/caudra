@@ -6,9 +6,6 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
-[features]
-test-support = []
-
 [dependencies]
 caudra-agent = { workspace = true }
 caudra-automation = { workspace = true }
@@ -35,7 +32,6 @@ workspace-hack.workspace = true
 [dev-dependencies]
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
-caudra-agent = { workspace = true, features = ["test-support"] }
 caudra-link = { workspace = true }
 caudra-workcell = { workspace = true }
 futures = { workspace = true }

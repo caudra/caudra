@@ -5,6 +5,7 @@
 //! a cancelled run.
 
 use std::collections::HashMap;
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -16,7 +17,7 @@ use crate::session::control::{
     QueueItem, QueueLane, QueueListing, QueueRemoval, QueueWithdrawal, QueuedMessage,
 };
 use crate::session::queue::{QueueReceiver, QueueSender};
-use crate::{AgentInput, AgentMode, PromptAdmission, QueueDelivery, QueueItemId};
+use crate::{AgentInput, AgentMode, PromptAdmission, QueueDelivery, QueueItemId, ThinkingConfig};
 
 #[derive(Default)]
 pub struct QueueGenerations {
@@ -103,6 +104,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A prompt a host drafted, in the settings a run takes when it claims it.
+pub(crate) fn drafted_input(message: QueuedMessage) -> AgentInput {
+    AgentInput {
+        message: message.text,
+        mode: AgentMode::Build,
+        plan: None,
+        thinking: ThinkingConfig::Off,
+        fast: false,
+        images: message.images,
+        documents: Vec::new(),
+        mentions: message.mentions,
+        commits: message.commits,
+        preamble: Vec::new(),
+        prompt: None,
+        resume: false,
+        message_id: None,
+    }
+}
+
 impl SessionQueue {
     /// Prompts wait in the mode `route` selects when they are queued, so a
     /// steer reaches a run only in the mode the session was in when it came.
@@ -175,13 +195,8 @@ impl SessionQueue {
         input: AgentInput,
         controller: Option<Controller>,
     ) -> Result<QueueItemId, ControlError> {
-        let item = QueueItem::prepared(
-            self.routed(input),
-            self.generations.current(),
-            PromptAdmission::Interrupt,
-            controller,
-        );
-        self.replace_running(item).map(|(id, _)| id)
+        self.replace_running(self.interrupt_item(input, controller)?)
+            .map(|(id, _)| id)
     }
 
     /// Queues `item`, built in full by its host, to replace the running run,
@@ -193,6 +208,22 @@ impl SessionQueue {
         let replaced = self.sender.replace(generation, generation + 1, item);
         self.generations.advance_to(generation + 1);
         Ok(replaced)
+    }
+
+    /// The item [`Self::interrupt`] queues for `input`, for a host that puts it
+    /// in the running run's place itself.
+    pub fn interrupt_item(
+        &self,
+        input: AgentInput,
+        controller: Option<Controller>,
+    ) -> Result<QueueItem, ControlError> {
+        self.ensure_open()?;
+        Ok(QueueItem::prepared(
+            self.routed(input),
+            self.generations.current(),
+            PromptAdmission::Interrupt,
+            controller,
+        ))
     }
 
     /// Puts `item` in the place of the interrupt still waiting, or hands it
@@ -357,16 +388,53 @@ impl SessionQueue {
             self.sender.announce_removal(removal.clone());
             return Some(removal);
         }
-        let mut held = lock(&self.held);
-        let index = held.iter().position(|held| held.id == id)?;
-        let removal = QueueRemoval {
-            id,
-            message_id: held.remove(index).input.and_then(|input| input.message_id),
-        };
-        drop(held);
-        self.sender.revision().advance();
+        let removal = self.unhold(id)?;
         self.sender.announce_removal(removal.clone());
         Some(removal)
+    }
+
+    /// Takes the held prompt `id` back without announcing it, for a host that
+    /// announces the removal itself.
+    pub fn unhold(&self, id: QueueItemId) -> Option<QueueRemoval> {
+        let mut held = lock(&self.held);
+        let index = held.iter().position(|held| held.id == id)?;
+        let message_id = held.remove(index).input.and_then(|input| input.message_id);
+        drop(held);
+        self.sender.revision().advance();
+        Some(QueueRemoval { id, message_id })
+    }
+
+    /// The held prompt `id` and the input its sender prepared, while nobody edits it.
+    pub fn held(&self, id: QueueItemId) -> Option<(PendingPrompt, Option<AgentInput>)> {
+        lock(&self.held)
+            .iter()
+            .find(|held| held.id == id && !held.editing)
+            .map(|held| (held.prompt.clone(), held.input.clone()))
+    }
+
+    pub fn held_prompts(&self) -> Vec<PendingPrompt> {
+        lock(&self.held)
+            .iter()
+            .map(|held| held.prompt.clone())
+            .collect()
+    }
+
+    /// Drops every held prompt, as a host does that leaves the session they were held in.
+    pub fn discard_held(&self) {
+        if !mem::take(&mut *lock(&self.held)).is_empty() {
+            self.sender.revision().advance();
+        }
+    }
+
+    /// Holds what `previous` holds, under the same ids, in place of what this queue holds, as
+    /// a session that moves to a new runtime keeps the prompts it held as they were.
+    pub fn adopt_held(&self, previous: &Self) {
+        if Arc::ptr_eq(&self.held, &previous.held) {
+            return;
+        }
+        let adopted = mem::take(&mut *lock(&previous.held));
+        *lock(&self.held) = adopted;
+        self.sender.revision().advance();
     }
 
     fn holds(&self, id: QueueItemId) -> bool {
@@ -617,6 +685,30 @@ impl SessionQueue {
         true
     }
 
+    /// Sends the held prompt `id` on as a prompt queued now, in the mode the session routes
+    /// prompts to. One a reopened session restored is drafted from what it saved. A prompt
+    /// being edited stays held. Answers the id it waits under, `None` when nothing was sent.
+    pub fn release(&self, id: QueueItemId) -> Result<Option<QueueItemId>, ControlError> {
+        self.ensure_open()?;
+        let mut held = lock(&self.held);
+        let Some(index) = held.iter().position(|held| held.id == id && !held.editing) else {
+            return Ok(None);
+        };
+        let HeldPrompt { prompt, input, .. } = held.remove(index);
+        drop(held);
+        let input = input.unwrap_or_else(|| {
+            drafted_input(QueuedMessage {
+                text: prompt.text,
+                images: prompt.images,
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: prompt.paste_ranges,
+            })
+        });
+        self.submit(input, PromptAdmission::Queue, prompt.controller)
+            .map(Some)
+    }
+
     pub fn entries(&self) -> Vec<QueueEntrySnapshot> {
         let mut entries = self.sender.snapshot_entries();
         entries.extend(lock(&self.held).iter().map(|held| QueueEntrySnapshot {
@@ -709,6 +801,7 @@ mod tests {
     const IMAGE_DATA: &str = "aGVsbG8=";
     const ROUTED_PLAN: &str = "routed-plan.md";
     const DRAFTED: &str = "a held prompt being edited must hand out its draft";
+    const RELEASED: &str = "a released held prompt must wait in the queue as one queued now";
     const UNTOUCHED: &str = "a refused edit must leave the prompt and the revision as they were";
 
     fn input() -> AgentInput {
@@ -776,6 +869,35 @@ mod tests {
         let id = queue.prompt(input).unwrap();
         assert!(queue.hold(id));
         id
+    }
+
+    /// A controller's withdrawal and the runtime's claim of its prompt, in either order: exactly
+    /// one of them takes it.
+    #[test_case(true ; "a_withdrawal_before_the_claim")]
+    #[test_case(false ; "a_claim_before_the_withdrawal")]
+    fn a_withdrawal_and_a_claim_take_a_prompt_once(withdraw_first: bool) {
+        let (queue, receiver, _) = announcing();
+        let owner = Controller {
+            id: CaudraId::generate(),
+            label: PROMPT.into(),
+        };
+        let id = queue
+            .submit(prompt(PROMPT), PromptAdmission::Queue, Some(owner.clone()))
+            .unwrap();
+
+        let (withdrawn, claimed) = if withdraw_first {
+            let withdrawn = queue.withdraw_controller(owner.id);
+            (withdrawn, claimed_ids(&receiver))
+        } else {
+            let claimed = claimed_ids(&receiver);
+            (queue.withdraw_controller(owner.id), claimed)
+        };
+
+        assert_ne!(
+            withdrawn.removed.iter().any(|item| item.id == id),
+            claimed.contains(&id)
+        );
+        assert!(queue.entries().is_empty());
     }
 
     #[test]
@@ -909,6 +1031,81 @@ mod tests {
             .map(|held| held.text.as_str())
             .collect();
         assert_eq!(saved, [EDITED]);
+    }
+
+    #[test]
+    fn a_new_runtime_adopts_the_held_prompts_under_their_ids() {
+        const ADOPTED: &str =
+            "a queue adopting another's held prompts holds them alone, under their ids";
+        let (previous, _previous_receiver, _) = announcing();
+        let (next, _next_receiver, _) = announcing();
+        let id = held(&previous, prompt(PROMPT));
+        held(&next, prompt(EDITED));
+
+        next.adopt_held(&previous);
+        next.adopt_held(&next);
+
+        assert!(previous.held_prompts().is_empty(), "{ADOPTED}");
+        assert_eq!(
+            next.entries()
+                .into_iter()
+                .map(|entry| (entry.id, entry.lane))
+                .collect::<Vec<_>>(),
+            [(id, QueueLane::Held)],
+            "{ADOPTED}"
+        );
+    }
+
+    #[test]
+    fn a_held_prompt_its_host_takes_back_is_not_announced() {
+        const UNANNOUNCED: &str =
+            "a held prompt its host takes back is left for the host to announce";
+        let (queue, _receiver, announced) = announcing();
+        let id = held(&queue, prompt(PROMPT));
+        let revision = queue.sender().revision().get();
+
+        let removal = queue.unhold(id);
+
+        assert_eq!(removal.map(|removal| removal.id), Some(id), "{UNANNOUNCED}");
+        assert!(lock(&announced).is_empty(), "{UNANNOUNCED}");
+        assert!(queue.sender().revision().get() > revision, "{UNANNOUNCED}");
+    }
+
+    #[test_case(false ; "a_prompt_a_host_held")]
+    #[test_case(true ; "a_prompt_a_reopened_session_restored")]
+    fn a_released_prompt_waits_its_turn(restored: bool) {
+        let (queue, receiver, _) = announcing();
+        let mut id = held(&queue, prompt(PROMPT));
+        if restored {
+            let mut meta = SessionMeta::default();
+            queue.save(&mut meta);
+            queue.remove(id);
+            queue.restore(&meta);
+            id = queue.entries()[0].id;
+        }
+        let revision = queue.sender().revision().get();
+
+        let released = queue.release(id).unwrap().expect(RELEASED);
+
+        assert!(queue.sender().revision().get() > revision, "{RELEASED}");
+        let listed = entry(&queue, released);
+        assert_eq!(
+            (listed.lane, listed.summary.as_str()),
+            (QueueLane::Queue, PROMPT)
+        );
+        assert_eq!(claimed_ids(&receiver), [released], "{RELEASED}");
+    }
+
+    #[test]
+    fn a_held_prompt_being_edited_stays_held() {
+        let (queue, _receiver, _) = announcing();
+        let id = held(&queue, prompt(PROMPT));
+        queue.begin_edit(id).expect(DRAFTED);
+
+        let released = queue.release(id).unwrap();
+
+        assert!(released.is_none());
+        assert_eq!(entry(&queue, id).lane, QueueLane::Held);
     }
 
     #[test]

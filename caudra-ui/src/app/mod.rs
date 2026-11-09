@@ -205,9 +205,10 @@ use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
     ClientSpend, ControlError, ControlReply, GoalRequest, RunControl, SessionCommand,
-    SessionControl, UnsupportedControl,
+    SessionControl, SessionModel, UnsupportedControl,
 };
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
@@ -216,10 +217,10 @@ use caudra_agent::types::{
     QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
-    AgentEvent, AgentInput, AgentMode, CommitRef, Envelope, GoalVerdict, GuidanceOrigin,
-    ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId,
-    SharedHistory, SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput,
-    project_for_inspection,
+    AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalVerdict,
+    GuidanceOrigin, ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission,
+    QueueItemId, SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentHistoryStore,
+    SubagentInfo, ToolOutput, project_for_inspection,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::models::ModelsConfig;
@@ -759,8 +760,6 @@ pub struct App {
     task_interactions: tasks::TaskInteractions,
     task_controls: tasks::TaskControls,
     task_history: task_history::TaskHistory,
-    pub(crate) background_claims: Vec<Message>,
-    background_saved_revision: Option<u64>,
     pub(crate) background_delivery: background_delivery::BackgroundDelivery,
     pub(crate) automatic_wakes_suppressed: bool,
     /// The site that suppressed automatic wakes, kept with the session.
@@ -782,6 +781,12 @@ pub struct App {
     /// A cancel or a boundary issued [`Self::run_id`] for the next run and no run took it yet,
     /// so the next run the app starts takes it as it is.
     run_id_issued: bool,
+    /// The run the app began itself last, whose start the session reports begins nothing a
+    /// second time.
+    own_run: Option<u64>,
+    /// The condition of the goal the tab last showed set or cleared, which names a clear, since
+    /// the session announces a clear without one.
+    shown_goal: Option<String>,
     /// The last run the app heard from at the session's top level, and whether it is a
     /// compaction between runs.
     heard_run: Option<(u64, bool)>,
@@ -870,6 +875,8 @@ pub struct App {
     /// Every finished task's transcript, which a `/btw` over a task reads once
     /// the task is no longer open.
     pub(crate) subagent_history: Option<SubagentHistoryStore>,
+    /// The task records the tab last followed retargets in.
+    followed_tasks: SubagentHistorySnapshot,
     pub(super) btw: btw::Btw,
     pub(crate) context_store: Option<ContextStore>,
     /// Whether the tab attached before its session counted the main chat's
@@ -878,6 +885,9 @@ pub struct App {
     pub(crate) effective_model_slot: Option<Arc<ArcSwap<ModelSlot>>>,
     /// The main run's picks and backoff wake, while an agent loop serves it.
     pub(crate) main_control: Option<caudra_agent::ConversationControl>,
+    /// The tab's runtime runs, whose start, boundary or stop leaves a task request asked before
+    /// it stale.
+    pub(crate) run_cancels: Option<Arc<RunCancels>>,
     /// Each running task's picks and backoff wake, by task id.
     pub(crate) subagent_controls: HashMap<String, caudra_agent::ConversationControl>,
     /// The task the spent-account card came up for, `None` for the main chat.
@@ -1175,8 +1185,6 @@ impl App {
             task_interactions: tasks::TaskInteractions::default(),
             task_controls: tasks::TaskControls::default(),
             task_history: task_history::TaskHistory::default(),
-            background_claims: Vec::new(),
-            background_saved_revision: None,
             background_delivery: background_delivery::BackgroundDelivery::default(),
             queue: MessageQueue::default(),
             queue_editor: None,
@@ -1191,6 +1199,8 @@ impl App {
             pending_input: PendingInput::None,
             run_id: 0,
             run_id_issued: false,
+            own_run: None,
+            shown_goal: None,
             heard_run: None,
             cancelling_run: None,
             being_removed: false,
@@ -1238,11 +1248,13 @@ impl App {
             agent_first_run_id: 0,
             btw_prompt: None,
             subagent_history: None,
+            followed_tasks: SubagentHistorySnapshot::default(),
             btw: btw::Btw::default(),
             context_store: None,
             main_context_pending: false,
             effective_model_slot: None,
             main_control: None,
+            run_cancels: None,
             subagent_controls: HashMap::new(),
             exhausted_task: None,
             execution_mode: None,
@@ -1949,7 +1961,8 @@ impl App {
     /// Follows what the session's runtime put in force. A quota measured on another model's
     /// provider no longer answers for the session. A mode another controller picked replaces
     /// the one this tab picked and no run took yet, so the tab's client state never writes it
-    /// back over that pick. One the runtime only repeats leaves a later pick of the tab alone.
+    /// back over that pick, and the plan it planned in becomes the tab's. One the runtime only
+    /// repeats leaves a later pick of the tab alone.
     pub(crate) fn mirror_selection(&mut self, selection: &SessionSelection) {
         if selection.model != self.session_selection.model {
             self.usage_slot.store(None);
@@ -1959,8 +1972,17 @@ impl App {
         {
             self.state.mode = Mode::from(mode);
             self.state.applied_mode = self.state.mode;
+            self.state.plan.follow(mode);
         }
         self.session_selection.clone_from(selection);
+    }
+
+    /// Shows the model, level and speed another controller put in force.
+    pub(crate) fn adopt_pick(&mut self, pick: &SessionModel) {
+        self.state.update_model(&pick.model);
+        self.chats[0].context_window = pick.model.context_window;
+        self.state.thinking.clone_from(&pick.thinking);
+        self.state.fast = pick.fast;
     }
 
     pub(crate) fn record_recent_model(&mut self, spec: &str) {
@@ -5268,10 +5290,7 @@ impl App {
     }
 
     pub(crate) fn handle_cancel(&mut self) -> Vec<Action> {
-        if let Err(error) = self.poll_background_delivery() {
-            self.flash(error.to_string());
-        }
-        if self.background_delivery.fence.admission_error().is_some() {
+        if self.background_delivery.stop_latch.refusal().is_some() {
             self.stop_background_work();
             return Vec::new();
         }
@@ -5284,10 +5303,28 @@ impl App {
         }]
     }
 
+    /// Shows a cancel another controller made of the main run as the tab shows its own.
+    fn mirror_main_cancel(&mut self) {
+        self.close_all_overlays();
+        self.finish_subagents(TaskOutcome::Killed, CANCELLED_TEXT);
+        self.show_main_cancel();
+    }
+
+    fn show_main_cancel(&mut self) {
+        self.shell.cancel_all();
+        for chat in &mut self.chats {
+            chat.flush();
+            chat.cancel_in_progress();
+            chat.clear_retry();
+        }
+        self.sync_todo_panel();
+        self.main_chat()
+            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+    }
+
     pub(super) fn begin_main_cancel(&mut self, preserve_queue: bool, await_terminal: bool) -> u64 {
         self.automatic_wakes_suppressed = true;
-        self.release_background_claims();
-        self.workflow.suppress_completions();
+        self.background_delivery.invalidate();
         self.cancel_queue_edit();
         let cancelled_run = self.run_id;
         self.run_id += 1;
@@ -5303,15 +5340,7 @@ impl App {
         self.subagent_controls.clear();
         self.pending_subagent_steers.clear();
         self.subagent_replacements.clear();
-        self.shell.cancel_all();
-        for chat in &mut self.chats {
-            chat.flush();
-            chat.cancel_in_progress();
-            chat.clear_retry();
-        }
-        self.sync_todo_panel();
-        self.main_chat()
-            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+        self.show_main_cancel();
         if !preserve_queue {
             self.queue.clear();
             self.state.goal.take_kickoff();
@@ -5442,8 +5471,13 @@ impl App {
                 SessionStateChange::Title { title } if self.state.session.title != *title => {
                     self.state.session_mut().set_title(title.clone());
                 }
+                SessionStateChange::Goal { goal: Some(goal) } => {
+                    self.show_goal_set(goal.condition.clone());
+                }
+                SessionStateChange::Goal { goal: None } => self.show_goal_cleared(),
                 _ => {}
             },
+            AgentEvent::QueueItemRemoved { id, .. } => self.finish_queue_removal(*id),
             AgentEvent::QuestionResolved {
                 by: Answerer::Controller { label },
                 ..
@@ -5883,6 +5917,19 @@ impl App {
                 AgentEvent::Done { .. } | AgentEvent::Error { .. }
             );
         let run_id = envelope.run_id;
+        if run_ended
+            && envelope.task.is_none()
+            && envelope.workflow.is_none()
+            && matches!(
+                envelope.event,
+                AgentEvent::Done {
+                    reason: DoneReason::Cancelled,
+                    ..
+                }
+            )
+        {
+            self.mirror_main_cancel();
+        }
         let automation_run_end = (run_ended && envelope.task.is_none() && self.has_automations())
             .then(|| automation::run_end(&envelope.event))
             .flatten();
@@ -7055,26 +7102,32 @@ impl App {
         vec![]
     }
 
-    /// Clears the goal through the session's runtime, which tells every controller, and logs
-    /// what it cleared, as the app writes the session's log.
+    /// Clears the goal through the session's runtime, which tells every controller, the tab
+    /// among them, and logs what it cleared, as the app writes the session's log.
     pub(crate) fn clear_goal_state(&mut self) -> Result<Option<String>, ControlError> {
-        let cleared =
+        let (cleared, announced) =
             match self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Clear { reply })) {
-                Some(cleared) => cleared?,
+                Some(cleared) => (cleared?, true),
                 None => {
                     self.state.autopilot.drop_goal_ownership();
-                    self.state
+                    let cleared = self
+                        .state
                         .goal
                         .clear()
-                        .map(|goal| goal.condition.to_string())
+                        .map(|goal| goal.condition.to_string());
+                    (cleared, false)
                 }
             };
-        let message = cleared.as_ref().map_or_else(
-            || "No goal set".to_string(),
-            |condition| format!("Goal cleared: {condition}"),
-        );
         self.flush_goal_log();
-        self.flash(message);
+        match &cleared {
+            None => self.flash("No goal set".into()),
+            Some(condition) => {
+                self.shown_goal = Some(condition.clone());
+                if !announced {
+                    self.show_goal_cleared();
+                }
+            }
+        }
         Ok(cleared)
     }
 
@@ -7880,6 +7933,7 @@ impl App {
             | self.autopilot_panel.poll()
             | self.goal_panel.poll()
             | self.poll_goal_log()
+            | self.poll_retargets()
             | self.poll_main_context()
             | self.poll_context_snapshot()
             | self.poll_tools_snapshot()

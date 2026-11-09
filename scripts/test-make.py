@@ -17,6 +17,7 @@ COMPILING_TARGETS = (
     "run",
     "test-all",
     "lint",
+    "lint-all",
     "lint-fix",
     "install",
     "install-fast",
@@ -28,7 +29,9 @@ COMPILING_TARGETS = (
     "workcell-doc-test",
     "workcell-check-native",
 )
-LINT_TARGETS = ("lint",)
+LINT_TARGETS = ("lint", "lint-all")
+CHANGED_SCRIPT_TARGETS = ("lint",)
+CLIPPY_TAIL = ["--", "-D", "warnings"]
 CACHE_VARIABLES = (
     "RUSTC_WRAPPER",
     "SCCACHE_CACHE_SIZE",
@@ -54,6 +57,8 @@ SWEEP = "sweep"
 WEB_UI = ["--features", "caudra-serve/web-ui"]
 NEXTEST_RUN = ["nextest", "run", "--workspace"]
 FULL_SUITE = "running the full suite"
+JOBSERVER = "jobserver"
+JOBSERVER_FLAGS = "-j --jobserver-auth=fifo:/fixture/jobserver.fifo"
 PROBE = f"""import json, os, subprocess, sys, tempfile
 from pathlib import Path
 kind, *args = sys.argv[1:]
@@ -61,18 +66,22 @@ guest = os.environ.get('WORKCELL_JS_GUEST_WASM')
 is_guest = kind == 'python' and args == ['scripts/build-js-guest.py']
 is_guest_lint = kind == 'python' and args == ['scripts/build-js-guest.py', '--lint']
 is_sweep = kind == 'python' and args == ['scripts/sweep-incremental.py']
+is_jobserver = kind == 'python' and args == ['scripts/host-jobserver.py', 'ensure']
 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
         dir=os.environ['TEST_RECORDS'], suffix='.json', delete=False) as record:
     json.dump({{'kind': 'guest' if is_guest
-        else 'guest-lint' if is_guest_lint else 'sweep' if is_sweep else kind,
-        'args': args, 'guest': guest,
+        else 'guest-lint' if is_guest_lint else 'sweep' if is_sweep
+        else {JOBSERVER!r} if is_jobserver else kind,
+        'args': args, 'guest': guest, 'jobserver': os.environ.get('CARGO_MAKEFLAGS'),
         'env': {{name: os.environ.get(name) for name in {CACHE_VARIABLES!r}}}}}, record)
-if is_guest:
+if is_jobserver:
+    print({JOBSERVER_FLAGS!r})
+elif is_guest:
     if os.environ.get('TEST_FAIL_GUEST'):
         sys.exit(7)
     Path(guest).parent.mkdir(parents=True, exist_ok=True)
     Path(guest).write_text('fixture guest')
-elif kind == 'python' and args[:1] == ['scripts/changed-tests.py']:
+elif kind == 'python' and args[:1] in (['scripts/changed-tests.py'], ['scripts/changed-lint.py']):
     sys.exit(subprocess.run([sys.executable, *args]).returncode)
 elif kind == 'cargo' and args[0] == 'metadata':
     sys.stdout.write(Path(os.environ['TEST_METADATA']).read_text())
@@ -90,7 +99,7 @@ class MakeTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         shutil.copyfile(ROOT / "Makefile", self.root / "Makefile")
         (self.root / "scripts").mkdir()
-        for script in ("cargo-cache.mk", "changed-tests.py"):
+        for script in ("cargo-cache.mk", "changed-tests.py", "changed-lint.py"):
             shutil.copyfile(ROOT / "scripts" / script, self.root / "scripts" / script)
         self.probe = self.root / "probe.py"
         self.probe.write_text(PROBE)
@@ -99,6 +108,7 @@ class MakeTests(unittest.TestCase):
             "GIT_CEILING_DIRECTORIES": str(self.root.parent),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
+            "JOBSERVER": "",
         }
         for key in (
             "MAKEFLAGS",
@@ -108,6 +118,7 @@ class MakeTests(unittest.TestCase):
             "ARGS",
             "SCCACHE",
             "TEST_BASE",
+            "CARGO_MAKEFLAGS",
             *CACHE_VARIABLES,
             *WRAPPER_VARIABLES,
         ):
@@ -189,8 +200,9 @@ class MakeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 records = self.records()
                 lint = ["guest-lint"] if target in LINT_TARGETS else []
+                script = ["python"] if target in CHANGED_SCRIPT_TARGETS else []
                 self.assertCountEqual(
-                    [r["kind"] for r in records], ["guest", "cargo", *lint]
+                    [r["kind"] for r in records], ["guest", "cargo", *lint, *script]
                 )
                 for record in records:
                     self.assertEqual(
@@ -240,8 +252,7 @@ class MakeTests(unittest.TestCase):
             ],
         )
 
-    @unittest.skipUnless(shutil.which("git"), "git required")
-    def test_test_runs_the_changed_crate_and_its_reverse_dependencies(self):
+    def changed_leaf(self):
         metadata = self.root / "metadata.json"
         metadata.write_text(
             json.dumps(
@@ -250,10 +261,12 @@ class MakeTests(unittest.TestCase):
                         {
                             "name": "caudra",
                             "manifest_path": str(self.root / "Cargo.toml"),
+                            "dependencies": [{"name": "leaf"}],
                         },
                         {
                             "name": "leaf",
                             "manifest_path": str(self.root / "leaf/Cargo.toml"),
+                            "dependencies": [],
                         },
                     ]
                 }
@@ -270,6 +283,10 @@ class MakeTests(unittest.TestCase):
         (self.root / "leaf/src").mkdir(parents=True)
         (self.root / "leaf/src/lib.rs").touch()
         self.env |= {"TEST_BASE": "HEAD", "TEST_METADATA": str(metadata)}
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_test_runs_the_changed_crate_and_its_reverse_dependencies(self):
+        self.changed_leaf()
         result = self.run_make("test")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(FULL_SUITE, result.stderr)
@@ -280,6 +297,28 @@ class MakeTests(unittest.TestCase):
                 ["metadata", "--no-deps", "--format-version", "1"],
                 [*NEXTEST_RUN, "-E", "rdeps(leaf)", *WEB_UI],
             ],
+        )
+
+    @unittest.skipUnless(shutil.which("git"), "git required")
+    def test_lint_checks_only_the_changed_crate_and_lint_all_the_workspace(self):
+        self.changed_leaf()
+        result = self.run_make("lint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            ["clippy", "--tests", "-p", "leaf", *CLIPPY_TAIL], self.cargo_args()
+        )
+        result = self.run_make("lint-all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.cargo_args(), [["clippy", "--all", "--tests", *WEB_UI, *CLIPPY_TAIL]]
+        )
+
+    def test_lint_without_git_checks_the_whole_workspace(self):
+        result = self.run_make("lint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.cargo_args(),
+            [["clippy", "--tests", "--workspace", *WEB_UI, *CLIPPY_TAIL]],
         )
 
     def test_parallel_probe_records_preserve_unique_payloads_across_invocations(self):
@@ -390,6 +429,36 @@ class MakeTests(unittest.TestCase):
         [cargo] = self.records()
         self.assertEqual(cargo["kind"], "cargo")
         self.assertEqual(cargo["args"], ["machete"])
+
+    def test_features_lint_runs_the_parity_check_without_the_guest(self):
+        result = self.run_make("features-lint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [script] = self.records()
+        self.assertEqual(script["kind"], "python")
+        self.assertEqual(script["args"], ["scripts/feature-parity.py"])
+
+    def jobserver_runs(self, caller_flags: str | None = None):
+        if caller_flags is not None:
+            self.env["CARGO_MAKEFLAGS"] = caller_flags
+        result = self.run_make("build", "check")
+        self.env.pop("CARGO_MAKEFLAGS", None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = self.all_records()
+        return (
+            sum(record["kind"] == JOBSERVER for record in records),
+            {record["jobserver"] for record in records if record["kind"] == "cargo"},
+        )
+
+    def test_cargo_targets_share_one_host_jobserver_unless_opted_out(self):
+        self.assertEqual(self.jobserver_runs(), (0, {None}))
+        del self.env["JOBSERVER"]
+        self.assertEqual(self.jobserver_runs(), (1, {JOBSERVER_FLAGS}))
+        self.assertEqual(self.jobserver_runs("-j8"), (0, {"-j8"}))
+
+    def test_help_starts_no_jobserver(self):
+        del self.env["JOBSERVER"]
+        self.assertEqual(self.run_make().returncode, 0)
+        self.assertEqual(self.all_records(), [])
 
     def cache_environments(self, *arguments: str):
         result = self.run_make(*arguments)

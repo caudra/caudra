@@ -590,7 +590,7 @@ mod tests {
         let params = AcpParams {
             model: Model::from_spec(MODEL_SPEC).unwrap(),
             timeouts: Timeouts::default(),
-            thinking: Default::default(),
+            thinking: Some(Default::default()),
             system_prompt_profile_override: None,
             permission_mode: None,
             model_policy: Arc::default(),

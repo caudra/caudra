@@ -5,13 +5,10 @@
 //! carry a snapshot; the runtime's own read model stays the quiescence
 //! authority in `AgentHandles`.
 
-use std::collections::HashSet;
-
 use caudra_agent::Tracked;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_config::Feature;
-use caudra_providers::WorkflowEventOrigin;
 #[cfg(test)]
 use caudra_workflow::RunStatus;
 use caudra_workflow::{
@@ -58,13 +55,10 @@ const HISTORY_LIMIT: Option<usize> = None;
 const BUDGET_FLAG: &str = "--agent-budget";
 const QUERY_ARG: &str = "query";
 const OBJECTIVE_ARG: &str = "objective";
-const INVALID_ACK: &str = "Workflow completion acknowledgment returned an unexpected response";
 
 pub(crate) struct WorkflowUi {
     handle: Option<WorkflowHandle>,
     runs: Tracked<Vec<RunSnapshot>>,
-    claimed: Vec<WorkflowEventOrigin>,
-    suppressed: HashSet<String>,
     reply_tx: flume::Sender<Reply>,
     reply_rx: flume::Receiver<Reply>,
     /// What `/workflow` may start, as the catalog last listed it; `None`
@@ -117,8 +111,6 @@ impl WorkflowUi {
         Self {
             handle: None,
             runs: Tracked::default(),
-            claimed: Vec::new(),
-            suppressed: HashSet::new(),
             reply_tx,
             reply_rx,
             names: None,
@@ -134,28 +126,12 @@ impl WorkflowUi {
         self.scripted = true;
     }
 
-    /// Adopts the runtime's read model. A run the mirror already knows at the
-    /// same revision keeps its local acknowledgement, so a respawn that hands
-    /// the same runtime back cannot re-announce a completion whose ack is
-    /// still in flight.
+    /// Adopts the runtime's read model.
     pub(crate) fn set_handle(&mut self, handle: Option<WorkflowHandle>) {
-        let published = handle
+        *self.runs = handle
             .as_ref()
             .map(|handle| handle.state().runs.clone())
             .unwrap_or_default();
-        let previous = std::mem::take(&mut *self.runs);
-        *self.runs = published
-            .into_iter()
-            .map(|mut run| {
-                if let Some(known) = previous
-                    .iter()
-                    .find(|known| known.run_id == run.run_id && known.revision == run.revision)
-                {
-                    run.outbox_pending = known.outbox_pending;
-                }
-                run
-            })
-            .collect();
         self.handle = handle;
         self.names = None;
     }
@@ -262,88 +238,6 @@ impl WorkflowUi {
         true
     }
 
-    pub(super) fn delivery_snapshot(&self) -> WorkflowDelivery {
-        let pending: Vec<_> = self
-            .runs
-            .iter()
-            .filter(|run| {
-                run.outbox_pending
-                    && !self.suppressed.contains(&run.run_id)
-                    && !self.claimed.iter().any(|origin| {
-                        origin.run_id == run.run_id && origin.revision == run.revision
-                    })
-            })
-            .map(|run| WorkflowEventOrigin {
-                run_id: run.run_id.clone(),
-                revision: run.revision,
-            })
-            .collect();
-        WorkflowDelivery {
-            handle: self.handle.clone(),
-            claims: self.claimed.clone(),
-            pending,
-            #[cfg(test)]
-            scripted: self.scripted,
-        }
-    }
-
-    /// A completion a run took in, which the app accepts once its save holds the run.
-    pub(crate) fn record_claim(&mut self, origin: WorkflowEventOrigin) {
-        self.set_outbox(&origin, false);
-        if !self.claimed.contains(&origin) {
-            self.claimed.push(origin);
-        }
-    }
-
-    pub(crate) fn has_claims(&self) -> bool {
-        !self.claimed.is_empty()
-    }
-
-    pub(crate) fn has_delivery(&self) -> bool {
-        self.has_claims()
-            || self
-                .runs
-                .iter()
-                .any(|run| run.outbox_pending && !self.suppressed.contains(&run.run_id))
-    }
-
-    pub(super) fn apply_delivery(&mut self, result: WorkflowDeliveryResult) {
-        for origin in result.acked {
-            #[cfg(test)]
-            self.sent.push(WorkflowRequest::AckCompletion {
-                run_id: origin.run_id.clone(),
-                revision: origin.revision,
-            });
-            self.set_outbox(&origin, false);
-            self.claimed.retain(|claim| claim != &origin);
-        }
-        for origin in result.released {
-            self.set_outbox(&origin, true);
-            self.claimed.retain(|claim| claim != &origin);
-        }
-    }
-
-    fn set_outbox(&mut self, origin: &WorkflowEventOrigin, pending: bool) {
-        if let Some(run) = self
-            .runs
-            .iter_mut()
-            .find(|run| run.run_id == origin.run_id && run.revision == origin.revision)
-        {
-            run.outbox_pending = pending;
-        }
-    }
-
-    pub(crate) fn release_completions(&mut self) {
-        for origin in std::mem::take(&mut self.claimed) {
-            self.set_outbox(&origin, true);
-        }
-    }
-
-    pub(crate) fn suppress_completions(&mut self) {
-        self.suppressed
-            .extend(self.runs.iter().map(|run| run.run_id.clone()));
-    }
-
     fn poll(&self) -> Option<Reply> {
         self.reply_rx.try_recv().ok()
     }
@@ -351,70 +245,6 @@ impl WorkflowUi {
     #[cfg(test)]
     pub(crate) fn inject_reply(&self, reply: Reply) {
         self.reply_tx.send(reply).unwrap();
-    }
-}
-
-pub(super) struct WorkflowDelivery {
-    handle: Option<WorkflowHandle>,
-    pub claims: Vec<WorkflowEventOrigin>,
-    pub pending: Vec<WorkflowEventOrigin>,
-    #[cfg(test)]
-    scripted: bool,
-}
-
-#[derive(Default)]
-pub(super) struct WorkflowDeliveryResult {
-    acked: Vec<WorkflowEventOrigin>,
-    released: Vec<WorkflowEventOrigin>,
-}
-
-impl WorkflowDelivery {
-    pub(super) async fn run(&self, final_save: bool) -> Result<WorkflowDeliveryResult, String> {
-        let mut result = WorkflowDeliveryResult::default();
-        for origin in &self.claims {
-            if self.received(origin).await? {
-                self.ack(origin).await?;
-                result.acked.push(origin.clone());
-            } else if final_save {
-                result.released.push(origin.clone());
-            }
-        }
-        for origin in &self.pending {
-            if self.received(origin).await? {
-                self.ack(origin).await?;
-                result.acked.push(origin.clone());
-            }
-        }
-        Ok(result)
-    }
-
-    async fn received(&self, origin: &WorkflowEventOrigin) -> Result<bool, String> {
-        match &self.handle {
-            Some(handle) => handle
-                .received_completion(origin.clone())
-                .await
-                .map_err(|error| error.to_string()),
-            None => Ok(false),
-        }
-    }
-
-    async fn ack(&self, origin: &WorkflowEventOrigin) -> Result<(), String> {
-        #[cfg(test)]
-        if self.scripted {
-            return Ok(());
-        }
-        let handle = self.handle.as_ref().ok_or(UNAVAILABLE_MSG)?;
-        match handle
-            .workflow_control(WorkflowRequest::AckCompletion {
-                run_id: origin.run_id.clone(),
-                revision: origin.revision,
-            })
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            WorkflowResponse::Acked(_) => Ok(()),
-            _ => Err(INVALID_ACK.into()),
-        }
     }
 }
 
@@ -500,7 +330,6 @@ impl App {
     fn control_workflow(&mut self, control: RunControl, run_id: String, agent_budget: Option<u32>) {
         if control == RunControl::Resume {
             self.rearm_background();
-            self.workflow.suppressed.remove(&run_id);
         }
         let request = match control {
             RunControl::Pause => WorkflowRequest::Pause { run_id },
@@ -879,27 +708,18 @@ pub(crate) fn outcome_headline(run: &RunSnapshot) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use arc_swap::ArcSwap;
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use caudra_agent::agent::task_runner::{TaskFuture, TaskRequest, TaskRunner};
     use caudra_agent::types::{WORKFLOW_EVENT_RUN_ID, WorkflowProvenance};
-    use caudra_agent::workflow::{RuntimeDeps, WorkflowRuntime};
-    use caudra_agent::{
-        AgentEvent, AgentMode, CancelMap, CancelToken, Envelope, EventSender, HistorySnapshot,
-        SubagentActivity, SubagentInfo, SubagentProgress,
-    };
-    use caudra_automation::event::StartedBy;
+    use caudra_agent::{AgentEvent, Envelope, SubagentActivity, SubagentInfo, SubagentProgress};
     use caudra_automation::host::ActionKind;
     use caudra_automation::meta::TriggerKind;
     use caudra_automation::request::{AutomationRequest, AutomationResponse};
     use caudra_automation::snapshot::{
         ActionRow, ActionStatus, AutomationState, FiringDetail, FiringStatus, FiringSummary,
     };
-    use caudra_config::FeatureFlags;
-    use caudra_providers::Message;
     use caudra_workflow::{
         AgentRosterEntry, CatalogEntry, RosterState, RunDetail, RunHistoryEntry, RunUsage,
         SourceKind, WorkflowCatalog,
@@ -920,11 +740,7 @@ mod tests {
     use caudra_agent::ToolOutput;
 
     const RUN_ID: &str = "run-1";
-    const UNEXPECTED_AGENT: &str = "Receipt fixture must not launch an agent";
-    const COMPACTED: &str = "Compacted conversation without a workflow outcome.";
     const DISPLAY_NAME: &str = "deep-research-1";
-    const ONE_ANNOUNCEMENT: &str = "a pending completion is announced exactly once";
-    const ACK_AT_READ_REVISION: &str = "the ack must name the revision the notice was read at";
     const LOG_MESSAGE: &str = "searching the docs";
     const BUILTIN_SUBJECT: &str = "why is the sky blue";
     const AGENT_LABEL: &str = "change-surveyor";
@@ -1012,326 +828,6 @@ mod tests {
     #[test_case("review --agent-budget lots" => format!("{BUDGET_FLAG} needs a positive number, got \"lots\""); "non_numeric_budget")]
     fn parse_launch_rejects(args: &str) -> String {
         parse_launch(args).unwrap_err()
-    }
-
-    struct NoAgent;
-
-    impl TaskRunner for NoAgent {
-        fn run(&self, _: TaskRequest, _: CancelToken, _: EventSender) -> TaskFuture<'_> {
-            Box::pin(async { panic!("{UNEXPECTED_AGENT}") })
-        }
-    }
-
-    fn receipt_app() -> (App, WorkflowRuntime) {
-        let mut app = test_app();
-        app.storage_writer
-            .save_sync(Arc::clone(&app.state.session))
-            .unwrap();
-        let runtime = receipt_runtime(&app);
-        app.workflow.set_handle(Some(runtime.handle()));
-        app.workflow.script();
-        (app, runtime)
-    }
-
-    fn receipt_runtime(app: &App) -> WorkflowRuntime {
-        smol::block_on(WorkflowRuntime::spawn(
-            RuntimeDeps {
-                state_dir: app.storage.clone(),
-                session_id: app.state.session.id,
-                cwd: app.state.session.cwd.clone().into(),
-                user_config_dir: Some(app.storage.path().join("receipt-test-config")),
-                remote_project_context: None,
-                runner: Arc::new(NoAgent),
-                events: flume::unbounded().0.into(),
-                mode: Arc::new(AgentMode::default),
-                subagent_cancels: Arc::new(CancelMap::default()),
-                features: FeatureFlags::NONE.with(Feature::Workflows),
-            },
-            None,
-        ))
-        .unwrap()
-    }
-
-    fn snapshot_messages(app: &mut App, messages: &[Message]) {
-        app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
-            crate::history_items(messages),
-        ))));
-        app.checkpoint_now();
-    }
-
-    /// Takes in what `ui` holds pending as a run the session starts does: the run carries a
-    /// notice of each completion, and the app records its claim once it hears of the run.
-    fn take_in(ui: &mut WorkflowUi) -> Vec<Message> {
-        let pending = ui.delivery_snapshot().pending;
-        pending
-            .into_iter()
-            .map(|origin| {
-                let run = ui
-                    .runs
-                    .iter()
-                    .find(|run| run.run_id == origin.run_id)
-                    .unwrap();
-                let notice = Message::workflow_observation(outcome_headline(run), origin.clone());
-                ui.record_claim(origin);
-                notice
-            })
-            .collect()
-    }
-
-    fn claim(app: &mut App) -> Vec<Message> {
-        smol::block_on(app.flush_background_delivery(false)).unwrap();
-        take_in(&mut app.workflow)
-    }
-
-    #[test]
-    fn claiming_completions_announces_once_and_acks_at_the_read_revision() {
-        let (mut app, runtime) = receipt_app();
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        app.workflow.apply(done);
-
-        let first = claim(&mut app);
-        let second = claim(&mut app);
-
-        assert_eq!(first.len(), 1, "{ONE_ANNOUNCEMENT}");
-        assert!(first[0].is_observation());
-        assert!(second.is_empty(), "{ONE_ANNOUNCEMENT}");
-        assert!(app.workflow.sent.is_empty(), "{ACK_AT_READ_REVISION}");
-        smol::block_on(app.flush_background_delivery(false)).unwrap();
-        assert!(app.workflow.sent.is_empty(), "{ACK_AT_READ_REVISION}");
-        snapshot_messages(&mut app, &first);
-        smol::block_on(app.flush_background_delivery(false)).unwrap();
-        assert_eq!(
-            app.workflow.sent,
-            vec![WorkflowRequest::AckCompletion {
-                run_id: RUN_ID.into(),
-                revision: 7,
-            }],
-            "{ACK_AT_READ_REVISION}"
-        );
-        smol::block_on(runtime.shutdown());
-    }
-
-    #[test]
-    fn a_newer_snapshot_reopens_the_notice() {
-        let mut ui = WorkflowUi::new();
-        let mut paused = run(RunStatus::Paused);
-        paused.outbox_pending = true;
-        ui.apply(paused);
-        assert_eq!(take_in(&mut ui).len(), 1);
-
-        let mut done = run(RunStatus::Completed);
-        done.revision = 9;
-        done.outbox_pending = true;
-        ui.apply(done);
-
-        assert_eq!(take_in(&mut ui).len(), 1, "{ONE_ANNOUNCEMENT}");
-        assert_eq!(ui.runs().len(), 1);
-    }
-
-    #[test_case(false; "released_claim_is_retryable")]
-    #[test_case(true; "stop_suppresses_old_claim")]
-    fn rejected_delivery_never_acknowledges_a_workflow(stopped: bool) {
-        let mut ui = WorkflowUi::new();
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        ui.apply(done);
-        assert_eq!(take_in(&mut ui).len(), 1);
-        if stopped {
-            ui.suppress_completions();
-        }
-        ui.release_completions();
-        assert!(ui.sent.is_empty());
-        assert_eq!(take_in(&mut ui).is_empty(), stopped);
-    }
-
-    #[test]
-    fn a_completed_workflow_does_not_wait_for_its_active_sibling() {
-        let mut app = streaming_app();
-        let mut active = run(RunStatus::Active);
-        active.run_id = OTHER_DISPLAY_NAME.into();
-        app.workflow.apply(active);
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        app.workflow.apply(done);
-        end_turn(&mut app);
-        let messages = claim(&mut app);
-        let actions = app.start_mailbox_run(messages, StartedBy::Workflow);
-        assert!(
-            matches!(actions.as_slice(), [Action::SendMessage(input)] if input.message.is_empty() && input.preamble.len() == 1)
-        );
-        assert!(app.workflow.sent.is_empty());
-        assert_eq!(app.workflow.count(RunStatus::Active), 1);
-    }
-
-    #[test]
-    fn workflow_claim_is_acknowledged_only_after_durable_parent_history() {
-        let (mut app, runtime) = receipt_app();
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        app.workflow.apply(done);
-        let messages = claim(&mut app);
-        app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
-            crate::history_items(&messages),
-        ))));
-        app.checkpoint_now();
-        assert!(app.workflow.sent.is_empty());
-        smol::block_on(app.flush_background_delivery(true)).unwrap();
-        assert!(
-            matches!(app.workflow.sent.as_slice(), [WorkflowRequest::AckCompletion { run_id, .. }] if run_id == RUN_ID)
-        );
-        assert!(!app.workflow.has_claims());
-        let saved = crate::load_app_session(app.state.session.id, &app.storage).unwrap();
-        assert!(
-            caudra_providers::project_messages(saved.messages())
-                .unwrap()
-                .iter()
-                .any(|message| message.workflow_event == messages[0].workflow_event)
-        );
-        smol::block_on(runtime.shutdown());
-    }
-
-    #[test_case(false; "claim_saved_before_ack_and_compacted")]
-    #[test_case(true; "receipt_saved_before_claim_and_compacted")]
-    fn compacted_receipt_prevents_redelivery(saved_before_claim: bool) {
-        let (mut app, runtime) = receipt_app();
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        let origin = WorkflowEventOrigin {
-            run_id: done.run_id.clone(),
-            revision: done.revision,
-        };
-        let notice = outcome_headline(&done);
-        app.workflow.apply(done);
-        let messages = if saved_before_claim {
-            vec![Message::workflow_observation(notice, origin.clone())]
-        } else {
-            claim(&mut app)
-        };
-        snapshot_messages(&mut app, &messages);
-        app.storage_writer
-            .save_sync(Arc::clone(&app.state.session))
-            .unwrap();
-        app.shared_history = None;
-        app.state.session_mut().meta.history_head = None;
-        app.state
-            .session_mut()
-            .replace_messages(crate::history_items(&[Message::synthetic(
-                COMPACTED.into(),
-            )]));
-        app.storage_writer
-            .save_sync(Arc::clone(&app.state.session))
-            .unwrap();
-        if saved_before_claim {
-            assert!(claim(&mut app).is_empty());
-        } else {
-            smol::block_on(app.flush_background_delivery(true)).unwrap();
-        }
-        assert!(!app.workflow.has_claims());
-        assert!(!app.workflow.runs()[0].outbox_pending);
-        assert_eq!(
-            app.workflow.sent,
-            vec![WorkflowRequest::AckCompletion {
-                run_id: origin.run_id,
-                revision: origin.revision
-            }]
-        );
-        smol::block_on(runtime.shutdown());
-    }
-
-    #[test_case("text"; "legacy_text_does_not_ack")]
-    #[test_case("revision"; "other_revision_does_not_ack")]
-    #[test_case("run"; "other_run_does_not_ack")]
-    fn identical_text_cannot_accept_a_workflow_claim(change: &str) {
-        let (mut app, runtime) = receipt_app();
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        app.workflow.apply(done);
-        let mut messages = claim(&mut app);
-        match change {
-            "text" => messages[0].workflow_event = None,
-            "revision" => messages[0].workflow_event.as_mut().unwrap().revision += 1,
-            "run" => {
-                messages[0].workflow_event.as_mut().unwrap().run_id = OTHER_DISPLAY_NAME.into()
-            }
-            _ => unreachable!(),
-        }
-        snapshot_messages(&mut app, &messages);
-        smol::block_on(app.flush_background_delivery(false)).unwrap();
-        assert!(app.workflow.has_claims());
-        let saved_revision = app.background_saved_revision;
-        smol::block_on(app.flush_background_delivery(true)).unwrap();
-        assert_eq!(app.background_saved_revision, saved_revision);
-        assert!(!app.workflow.has_claims());
-        assert!(app.workflow.sent.is_empty());
-        assert_eq!(claim(&mut app).len(), 1);
-        smol::block_on(runtime.shutdown());
-    }
-
-    #[test]
-    fn unchanged_history_retries_failed_workflow_reconciliation() {
-        let (mut app, runtime) = receipt_app();
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        app.workflow.apply(done);
-        let messages = claim(&mut app);
-        snapshot_messages(&mut app, &messages);
-        smol::block_on(runtime.shutdown());
-        assert!(smol::block_on(app.flush_background_delivery(false)).is_err());
-        assert!(app.workflow.has_claims());
-        let saved_revision = app.background_saved_revision;
-        let runtime = receipt_runtime(&app);
-        app.workflow.handle = Some(runtime.handle());
-        smol::block_on(app.flush_background_delivery(true)).unwrap();
-        assert_eq!(app.background_saved_revision, saved_revision);
-        assert!(!app.workflow.has_claims());
-        assert_eq!(app.workflow.sent.len(), 1);
-        smol::block_on(runtime.shutdown());
-    }
-
-    #[test]
-    fn stale_worker_failure_after_stop_is_not_reported() {
-        let (mut app, runtime) = receipt_app();
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        app.workflow.apply(done);
-        smol::block_on(runtime.shutdown());
-        app.persist_background_delivery(false).unwrap();
-        let reply = smol::block_on(app.background_delivery.replies.recv_async()).unwrap();
-        app.handle_cancel();
-        assert!(app.apply_delivery_reply(reply).is_ok());
-        let stopped = smol::block_on(app.background_delivery.replies.recv_async()).unwrap();
-        app.apply_delivery_reply(stopped).unwrap();
-        assert!(!app.background_delivery.pending());
-    }
-
-    #[test]
-    fn saved_old_revision_cannot_clear_a_newer_pending_completion() {
-        let (mut app, runtime) = receipt_app();
-        let mut paused = run(RunStatus::Paused);
-        paused.outbox_pending = true;
-        app.workflow.apply(paused);
-        let messages = claim(&mut app);
-        let mut done = run(RunStatus::Completed);
-        done.revision += 1;
-        done.outbox_pending = true;
-        let latest = done.revision;
-        app.workflow.apply(done);
-        snapshot_messages(&mut app, &messages);
-        smol::block_on(app.flush_background_delivery(true)).unwrap();
-        assert!(
-            app.workflow
-                .delivery_snapshot()
-                .pending
-                .iter()
-                .any(|origin| origin.revision == latest)
-        );
-        let latest_messages = claim(&mut app);
-        assert_eq!(
-            latest_messages[0].workflow_event.as_ref().unwrap().revision,
-            latest
-        );
-        smol::block_on(runtime.shutdown());
     }
 
     #[test]
@@ -2183,7 +1679,6 @@ mod tests {
 
         app.update(snapshot_envelope(paused));
         assert_eq!(app.workflow_counts(), (0, 1));
-        assert_eq!(claim(&mut app).len(), 1);
     }
 
     #[test]

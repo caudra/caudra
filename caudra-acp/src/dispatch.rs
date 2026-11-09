@@ -13,9 +13,9 @@ use agent_client_protocol_schema::v1::{
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse,
 };
-use caudra_agent::session::control::{QueueRequest, SessionCommand, SessionModel};
+use caudra_agent::History;
+use caudra_agent::session::control::{ModeSelected, QueueRequest, SessionCommand, SessionModel};
 use caudra_agent::types::Answerer;
-use caudra_agent::{AgentMode, History};
 use caudra_providers::ThinkingConfig;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{StoredMode, mark_opened};
@@ -156,7 +156,7 @@ enum ReplaySnapshot {
 
 enum SelectedSetting {
     Model(Box<SessionModel>),
-    Mode(AgentMode),
+    Mode(Box<ModeSelected>),
     Thinking(ThinkingConfig),
     Fast(bool),
     Permissions,
@@ -1093,12 +1093,10 @@ impl Server {
             Some(SessionSlot::Active(state)) if state.outbound.same_as(&outbound) => {
                 result.map(|setting| {
                     match setting {
-                        SelectedSetting::Model(selected) => {
-                            state.model = selected.model;
-                            state.thinking = selected.thinking;
-                            state.fast = selected.fast;
-                        }
-                        SelectedSetting::Mode(mode) => {
+                        SelectedSetting::Model(selected) => state.adopt_model(*selected),
+                        SelectedSetting::Mode(selected) => {
+                            let ModeSelected { mode, model } = *selected;
+                            state.adopt_model(model);
                             state.plan = mode.plan_target();
                             state.current_mode.set(mode);
                             state.outbound.session_update(
@@ -1490,7 +1488,7 @@ fn session_setting(
             Box::pin(async move {
                 selecting
                     .await
-                    .map(SelectedSetting::Mode)
+                    .map(|selected| SelectedSetting::Mode(Box::new(selected)))
                     .map_err(control_error)
             })
         }
@@ -1580,6 +1578,7 @@ mod tests {
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
     use caudra_storage::StateDir;
     use caudra_storage::id::CaudraId;
+    use caudra_storage::prefs::SelectionPrefs;
     use caudra_storage::sessions::{
         OpenSession, PermissionMode, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, Session,
         SessionDatabase, SessionLease,
@@ -4736,6 +4735,34 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_switch_reports_the_model_it_moved_to() {
+        let (mut test, _models) = reasoning_session();
+        let sid = test.sid.clone();
+        SelectionPrefs::shared(&state_dir()).select_model(StoredMode::Plan, OFFLINE_SPEC);
+
+        test.server.handle_message(set_option(
+            &sid,
+            methods::MODE_CONFIG_ID,
+            json!({"value": methods::MODE_PLAN}),
+        ));
+        test.settle_next();
+
+        assert_eq!(
+            session_update_kind(&test.next_message()),
+            CURRENT_MODE_UPDATE
+        );
+        let update = test.next_message();
+        assert_eq!(session_update_kind(&update), CONFIG_OPTION_UPDATE);
+        let options = &test.next_message()["result"]["configOptions"];
+        assert_eq!(&update["params"]["update"]["configOptions"], options);
+        assert_eq!(current(options, methods::MODEL_CONFIG_ID), OFFLINE_SPEC);
+        assert!(
+            test.frames.is_empty(),
+            "one update carries the mode and its model"
+        );
+    }
+
+    #[test]
     fn an_unchanged_option_is_answered_but_not_announced_again() {
         let (mut test, _models) = reasoning_session();
         let sid = test.sid.clone();
@@ -4777,6 +4804,45 @@ mod tests {
 
         assert_eq!(models.try_recv().unwrap().spec(), OFFLINE_SPEC);
         assert_eq!(test.session().model.spec(), OFFLINE_SPEC);
+    }
+
+    #[test]
+    fn a_model_switch_restores_the_effort_chosen_for_it() {
+        let (mut test, _models) = reasoning_session();
+        let sid = test.sid.clone();
+        let chosen = ThinkingConfig::choices(&Model::from_spec(OFFLINE_SPEC).unwrap())
+            .into_iter()
+            .find(|level| level.to_string() != EFFORT_HIGH)
+            .expect("the model declares levels besides high");
+        SelectionPrefs::shared(&state_dir()).remember_thinking(OFFLINE_SPEC, chosen.clone().into());
+        test.server.handle_message(set_option(
+            &sid,
+            methods::EFFORT_CONFIG_ID,
+            json!({"value": EFFORT_HIGH}),
+        ));
+        test.settle_next();
+        test.next_message();
+        test.next_message();
+
+        test.server.handle_message(set_option(
+            &sid,
+            methods::MODEL_CONFIG_ID,
+            json!({"value": OFFLINE_SPEC}),
+        ));
+        test.settle_next();
+
+        assert_eq!(
+            session_update_kind(&test.next_message()),
+            CONFIG_OPTION_UPDATE
+        );
+        let answer = test.next_message();
+        assert_eq!(
+            current(
+                &answer["result"]["configOptions"],
+                methods::EFFORT_CONFIG_ID
+            ),
+            &json!(chosen.to_string())
+        );
     }
 
     #[test]

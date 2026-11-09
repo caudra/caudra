@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::control::{CancelOutcome, CancelTarget};
+use super::control::{CancelOutcome, CancelTarget, ControlError, TaskFuture};
 use crate::{CancelMap, CancelToken, ConversationControl};
 
 /// How every front end cancels its runs. A run is armed under its id before
@@ -15,7 +15,12 @@ pub struct RunCancels {
     /// Advances on every stop, so work admitted before it (a goal check-in,
     /// a workflow start) can tell it was called off.
     epoch: AtomicU64,
+    /// Advances on every run start, boundary and stop, so a task request asked before one of
+    /// them can tell the session moved on since.
+    task_epoch: AtomicU64,
     control: ConversationControl,
+    /// Only the ids the client shows are issued, never the one after the running run.
+    client_issues: bool,
 }
 
 #[derive(Default)]
@@ -40,12 +45,6 @@ struct RunState {
     boundary: u64,
 }
 
-impl RunState {
-    fn last_issued(&self) -> u64 {
-        self.issued.max(self.min_run_id)
-    }
-}
-
 /// The cancel registration of one run, retired on drop.
 pub struct ArmedRun {
     cancels: Arc<RunCancels>,
@@ -54,6 +53,15 @@ pub struct ArmedRun {
 }
 
 impl RunCancels {
+    /// The cancels of a session whose client numbers the runs it shows, as a tab does: a cancel
+    /// naming a run it has not shown yet is refused instead of waiting for that run.
+    pub fn issued_by_client() -> Self {
+        Self {
+            client_issues: true,
+            ..Self::default()
+        }
+    }
+
     /// The running conversation's live switch and retry-now wake.
     pub fn control(&self) -> &ConversationControl {
         &self.control
@@ -73,10 +81,11 @@ impl RunCancels {
         self.runs.insert(run_id, trigger);
         state.current = Some(run_id);
         state.automatic = automatic;
-        state.issued = state.issued.max(run_id + 1);
+        state.issued = state.issued.max(self.issued_after(run_id));
         state.handed_out = state.handed_out.max(run_id);
         state.reserved = None;
         drop(state);
+        self.task_epoch.fetch_add(1, Ordering::AcqRel);
         ArmedRun {
             cancels: Arc::clone(self),
             run_id,
@@ -91,7 +100,7 @@ impl RunCancels {
         let (trigger, token) = CancelToken::new();
         let mut state = self.lock();
         self.runs.insert(run_id, trigger);
-        state.issued = state.issued.max(run_id + 1);
+        state.issued = state.issued.max(self.issued_after(run_id));
         state.handed_out = state.handed_out.max(run_id);
         drop(state);
         ArmedRun {
@@ -151,7 +160,7 @@ impl RunCancels {
                     current: state.current,
                 };
             }
-            CancelTarget::Run(run_id) if run_id > state.last_issued() => {
+            CancelTarget::Run(run_id) if run_id > self.last_issued(&state) => {
                 return CancelOutcome::NotIssued;
             }
             CancelTarget::Run(run_id) => CancelOutcome::Cancelled { run_id },
@@ -182,6 +191,16 @@ impl RunCancels {
         self.lock().current
     }
 
+    /// Whether a cancel reached the running run and it has yet to end. The run's registration
+    /// is there from its arming until it ends, under the same lock, unless a cancel of every
+    /// run forgot it.
+    pub fn draining(&self) -> bool {
+        let state = self.lock();
+        state
+            .current
+            .is_some_and(|run_id| self.runs.cancelled(&run_id))
+    }
+
     /// Whether a cancel names `run_id` before it started, so it starts cancelled.
     pub fn cancel_waits(&self, run_id: u64) -> bool {
         self.runs.precancelled(&run_id)
@@ -204,6 +223,20 @@ impl RunCancels {
 
     pub fn bump_epoch(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.task_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// `task` as a request asked now, which answers `StaleTask` instead of acting once a run
+    /// started, a boundary opened or the session stopped before it runs.
+    pub fn fence_task(self: &Arc<Self>, task: TaskFuture) -> TaskFuture {
+        let cancels = Arc::clone(self);
+        let asked = cancels.task_epoch.load(Ordering::Acquire);
+        Box::pin(async move {
+            if cancels.task_epoch.load(Ordering::Acquire) != asked {
+                return Err(ControlError::StaleTask);
+            }
+            task.await
+        })
     }
 
     /// No run below `run_id` starts any more, so a cancel naming one is
@@ -230,6 +263,8 @@ impl RunCancels {
             self.runs.cancel_or_precancel(run_id);
         }
         self.runs.forget_pending(|pending| *pending < boundary);
+        drop(state);
+        self.task_epoch.fetch_add(1, Ordering::AcqRel);
         boundary
     }
 
@@ -237,6 +272,20 @@ impl RunCancels {
     /// takes up before it starts another.
     pub fn boundary(&self) -> u64 {
         self.lock().boundary
+    }
+
+    /// The last id issued once `run_id` arms: the one after it, which whatever starts next
+    /// takes, unless the client issues its own.
+    fn issued_after(&self, run_id: u64) -> u64 {
+        run_id + u64::from(!self.client_issues)
+    }
+
+    fn last_issued(&self, state: &RunState) -> u64 {
+        if self.client_issues {
+            state.issued
+        } else {
+            state.issued.max(state.min_run_id)
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, RunState> {
@@ -349,6 +398,48 @@ mod tests {
 
         assert_eq!(outcome, CancelOutcome::Cancelled { run_id: RUN });
         assert!(run.token().is_cancelled());
+    }
+
+    /// What reached the session's runs before it asks whether a cancel drains one.
+    #[derive(Debug)]
+    enum Reached {
+        Nothing,
+        Armed,
+        CancelOfIt,
+        CancelOfEvery,
+        Boundary,
+        EndAfterCancel,
+    }
+
+    #[test_case(Reached::Nothing => false ; "an_idle_session")]
+    #[test_case(Reached::Armed => false ; "a_run_going")]
+    #[test_case(Reached::CancelOfIt => true ; "a_cancelled_run")]
+    #[test_case(Reached::CancelOfEvery => true ; "a_run_every_cancel_stopped")]
+    #[test_case(Reached::Boundary => true ; "a_run_a_boundary_stopped")]
+    #[test_case(Reached::EndAfterCancel => false ; "a_cancelled_run_that_ended")]
+    fn a_cancel_drains_from_reaching_the_run_until_it_ends(reached: Reached) -> bool {
+        let cancels = cancels();
+        let mut run = match reached {
+            Reached::Nothing => None,
+            _ => Some(cancels.arm(RUN)),
+        };
+        match reached {
+            Reached::Nothing | Reached::Armed => {}
+            Reached::CancelOfIt => {
+                cancels.cancel(CancelTarget::Current);
+            }
+            Reached::CancelOfEvery => cancels.cancel_all(),
+            Reached::Boundary => {
+                cancels.open_boundary();
+            }
+            Reached::EndAfterCancel => {
+                cancels.cancel(CancelTarget::Current);
+                drop(run.take());
+            }
+        }
+        let draining = cancels.draining();
+        drop(run);
+        draining
     }
 
     #[test_case(None ; "while_idle")]

@@ -118,6 +118,19 @@ impl PlanState {
         matches!(self, Self::Ready(_) | Self::RemoteReady(_))
     }
 
+    /// Binds the plan the runtime put `mode` in force on, unless it is the one bound already.
+    pub(crate) fn follow(&mut self, mode: &SelectedMode) {
+        match mode {
+            SelectedMode::Plan { path } if self.path() != Some(path.as_path()) => {
+                *self = Self::Drafting(path.clone());
+            }
+            SelectedMode::RemotePlan { plan } if self.reference() != Some(plan) => {
+                *self = Self::RemoteDrafting(plan.clone());
+            }
+            _ => {}
+        }
+    }
+
     /// The session's plan binding, drafting or ready.
     pub(crate) fn target(&self) -> Option<PlanTarget> {
         match self {
@@ -905,7 +918,6 @@ mod tests {
         app.automatic_wakes_suppressed = suppressed;
         let execution = app.execution_agent_mode();
         let epoch = app.background_delivery.fence.epoch();
-        let jobs = app.background_delivery.jobs_started();
         let applied_model = app.state.applied_model.clone();
 
         let actions = app.toggle_mode();
@@ -930,7 +942,6 @@ mod tests {
         assert_eq!(app.execution_agent_mode(), execution);
         assert_eq!(app.automatic_wakes_suppressed, suppressed);
         assert_eq!(app.background_delivery.fence.epoch(), epoch);
-        assert_eq!(app.background_delivery.jobs_started(), jobs);
         assert_eq!(app.run_id, RUN_ID);
         assert!(app.cancelling_run.is_none());
         assert!(app.queue.is_empty());
@@ -964,6 +975,42 @@ mod tests {
             (expected, expected)
         );
         assert_eq!(app.client_state().mode, None);
+    }
+
+    fn selected_in(plan: &PlanState) -> SessionSelection {
+        selection_in(match plan.target() {
+            Some(PlanTarget::Local(path)) => SelectedMode::Plan { path },
+            Some(PlanTarget::Remote(plan)) => SelectedMode::RemotePlan { plan },
+            None => SelectedMode::ReadOnly,
+        })
+    }
+
+    #[test_case(false; "local")]
+    #[test_case(true; "remote")]
+    fn a_plan_mode_the_runtime_reports_binds_the_plan_it_plans_in(remote: bool) {
+        let mut app = app_in_mode(Mode::Build);
+        let planned = if remote {
+            PlanState::RemoteDrafting(PlanRef::new(OTHER_REMOTE_PLAN).unwrap())
+        } else {
+            PlanState::Drafting(PathBuf::from(OTHER_HOST_PLAN))
+        };
+
+        app.mirror_selection(&selected_in(&planned));
+
+        assert_eq!(app.state.plan, planned);
+    }
+
+    #[test_case(false; "local")]
+    #[test_case(true; "remote")]
+    fn a_plan_mode_the_runtime_reports_on_the_bound_plan_keeps_it_ready(remote: bool) {
+        let mut app = app_in_mode(Mode::Build);
+        app.state.plan = drafting_plan(remote);
+        app.state.plan.mark_ready();
+        let ready = app.state.plan.clone();
+
+        app.mirror_selection(&selected_in(&ready));
+
+        assert_eq!(app.state.plan, ready);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::client::Client;
 use crate::instance::{read_record, record_path};
 
 /// Longer than the longest call: a `wait_for` of a minute on a page still loading.
-const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const STOPPING: &str = "The server is stopping";
 pub(super) const NOT_SERVING: &str = "browser is unavailable: no `caudra serve` is running for this state directory. Start it with `caudra serve`, which runs the browser.";
 const UNREACHABLE: &str = "could not reach `caudra serve`";

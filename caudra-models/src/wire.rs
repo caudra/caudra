@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::catalog::CatalogProvider;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Snapshot {
     #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
@@ -16,6 +16,44 @@ pub struct Snapshot {
     pub content_sha256: String,
     #[serde(flatten)]
     pub payload: Payload,
+}
+
+/// `Snapshot`'s fields as one flat struct, to deserialize it. Through
+/// `#[serde(flatten)]`, serde buffers the whole document first, and parsing the
+/// model catalog takes about 40% longer.
+#[derive(Deserialize)]
+struct SnapshotFields {
+    #[serde(rename = "$schema", default)]
+    schema: Option<String>,
+    format: u32,
+    updated_at: Timestamp,
+    content_sha256: String,
+    #[serde(default)]
+    providers: Vec<Provider>,
+    #[serde(default)]
+    decision_models: Vec<DecisionModel>,
+    #[serde(default)]
+    image_models: Vec<ImageModel>,
+    #[serde(default)]
+    catalog: BTreeMap<String, CatalogProvider>,
+}
+
+impl<'de> Deserialize<'de> for Snapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let fields = SnapshotFields::deserialize(deserializer)?;
+        Ok(Self {
+            schema: fields.schema,
+            format: fields.format,
+            updated_at: fields.updated_at,
+            content_sha256: fields.content_sha256,
+            payload: Payload {
+                providers: fields.providers,
+                decision_models: fields.decision_models,
+                image_models: fields.image_models,
+                catalog: fields.catalog,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

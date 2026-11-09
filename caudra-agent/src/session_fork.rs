@@ -86,6 +86,8 @@ pub struct ForkStart {
     pub system_prompt_profile: Option<String>,
     pub plan: Option<ForkedPlan>,
     pub draft: Option<ForkDraft>,
+    /// Keeps the source's item ids instead of fresh ones, as a tab's fork always has.
+    pub keeps_item_ids: bool,
 }
 
 pub struct ForkedPlan {
@@ -323,7 +325,7 @@ pub fn last_prompt(items: &[HistoryItem]) -> Option<CaudraId> {
 /// and the tool outputs they reference into a new stored session, in one
 /// save that leaves no fork behind when any part fails. The caller holds
 /// `target.id`'s lease. Returns the fork's history, rebased onto fresh item
-/// ids.
+/// ids unless `target` keeps them.
 pub fn fork_stored_session(
     storage: &StateDir,
     source: &StoredSession,
@@ -375,11 +377,19 @@ fn fork_history(
     }
     ensure_fork_target_available(storage, target.id)?;
     let tasks = ReachableTasks::of(&active, source);
-    let history = rebase_history(active)?;
+    let keeps_ids = target.start.keeps_item_ids;
+    let copy = |items: Vec<HistoryItem>| {
+        if keeps_ids {
+            Ok(items)
+        } else {
+            rebase_history(items)
+        }
+    };
+    let history = copy(active)?;
     let subagent_histories = tasks
         .histories(source)
         .map(|(task_id, items)| {
-            rebase_history(items.as_ref().clone()).map(|history| (task_id.clone(), history))
+            copy(items.as_ref().clone()).map(|history| (task_id.clone(), history))
         })
         .collect::<Result<HashMap<_, _>, _>>()?;
     save_fork(storage, source, &target, &history, subagent_histories)?;
@@ -453,6 +463,7 @@ fn save_fork(
         system_prompt_profile,
         plan,
         draft,
+        keeps_item_ids: _,
     } = &target.start;
     fork.meta.mode = *mode;
     fork.meta.system_prompt_profile = system_prompt_profile

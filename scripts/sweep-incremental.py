@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LIMIT_VARIABLE = "INCREMENTAL_CACHE_SIZE"
-DEFAULT_LIMIT = "10G"
+DEFAULT_LIMIT = "25G"
 SIZE_UNITS = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 GIB = SIZE_UNITS["G"]
 IDLE_SECONDS = 2 * 24 * 60 * 60

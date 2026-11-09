@@ -3,6 +3,8 @@
 //! next request, and one waiting out a backoff or a spent quota resends at
 //! once. A stopped task keeps the change for its next continuation.
 
+use std::mem;
+
 use caudra_agent::SettingsChange;
 use caudra_agent::session::control::{LiveCommand, LiveControl, TaskSwitched};
 use caudra_providers::{Model, ThinkingConfig};
@@ -13,6 +15,7 @@ use super::{App, THINKING_UNSUPPORTED_MSG};
 use crate::agent::AgentCommand;
 use crate::chat::Chat;
 use crate::components::{Action, Status};
+use crate::repaint::Dirty;
 
 const TASK_GONE: &str = "That task is no longer in this session";
 pub(super) const NEXT_REQUEST: &str = "from its next request";
@@ -147,12 +150,53 @@ impl App {
         Ok(())
     }
 
-    fn adopt_retarget(
-        &mut self,
-        task_id: &str,
-        spec: StoredSubagentTaskSpec,
-        change: SettingsChange,
-    ) {
+    /// Follows a stopped task to the settings another controller moved it to, read from the
+    /// session's task records once they change, as the tab follows a move it made itself.
+    pub(super) fn poll_retargets(&mut self) -> Dirty {
+        let Some(store) = &self.subagent_history else {
+            return Dirty::NO;
+        };
+        let records = store.snapshot();
+        let changed = records.revision() != self.followed_tasks.revision();
+        let followed = mem::replace(&mut self.followed_tasks, records);
+        if !changed {
+            return Dirty::NO;
+        }
+        let moved: Vec<_> = self
+            .followed_tasks
+            .records()
+            .iter()
+            .filter_map(|(task_id, record)| {
+                let before = followed.records().get(task_id)?.spec()?;
+                let spec = record.spec().filter(|spec| *spec != before)?;
+                Some((task_id.clone(), spec.clone()))
+            })
+            .collect();
+        let dirty = Dirty::from(!moved.is_empty());
+        for (task_id, spec) in moved {
+            self.follow_retarget(&task_id, spec);
+        }
+        dirty
+    }
+
+    fn follow_retarget(&mut self, task_id: &str, spec: StoredSubagentTaskSpec) {
+        let model = spec.model.clone();
+        let thinking = spec.thinking.clone().map(ThinkingConfig::from);
+        self.keep_task_spec(task_id, spec);
+        let Some(&idx) = self.chat_index.get(task_id) else {
+            return;
+        };
+        if model.is_some() {
+            self.chats[idx].model_id = model;
+        }
+        if let Some(thinking) = thinking {
+            let model = self.task_model(&self.chats[idx]);
+            self.chats[idx].thinking = thinking.label_for(&model);
+        }
+        self.sync_subagents();
+    }
+
+    fn keep_task_spec(&mut self, task_id: &str, spec: StoredSubagentTaskSpec) {
         let messages = self
             .state
             .session
@@ -163,6 +207,15 @@ impl App {
         self.state
             .session_mut()
             .set_subagent_history(task_id.to_owned(), messages, Some(spec));
+    }
+
+    fn adopt_retarget(
+        &mut self,
+        task_id: &str,
+        spec: StoredSubagentTaskSpec,
+        change: SettingsChange,
+    ) {
+        self.keep_task_spec(task_id, spec);
         let Some(&idx) = self.chat_index.get(task_id) else {
             return;
         };

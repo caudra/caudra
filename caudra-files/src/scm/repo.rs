@@ -567,7 +567,7 @@ impl Repo {
     /// Leaves `relative` the way a merge that stopped on it does: no entry of
     /// its own in the index, and one for each of base, ours and theirs that
     /// `stages` has text for.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn record_conflict(
         &self,
         relative: &str,

@@ -69,9 +69,6 @@ workspace-hack.workspace = true
 [dev-dependencies]
 portable-pty = { workspace = true }
 async-lock = { workspace = true }
-caudra-acp = { workspace = true, features = ["test-support"] }
-caudra-agent = { workspace = true, features = ["test-support"] }
-caudra-sandbox = { workspace = true, features = ["test-support"] }
 futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
 tokio = { workspace = true }
@@ -432,6 +429,11 @@ lto = "off"
 # so optimizing them costs little and speeds up tests and debug runs.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
+
+# serde instantiates the model catalog's parser in this crate. At opt-level 0 the parse takes
+# three times as long, and every test process that touches the model registry runs it.
+[profile.dev.package.caudra-models]
 opt-level = 1
 
 # `cc` reads DEBUG from here and passes -g when it is on, which covers the C

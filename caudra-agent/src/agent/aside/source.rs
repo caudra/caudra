@@ -87,7 +87,7 @@ impl AsideSource {
 
     /// Binds the prefix side questions continue, as the session's next
     /// request would, for a front end's tests.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn bind(&self, prefix: Option<RequestPrefix>) {
         self.prefix.store(prefix.map(Arc::new));
     }

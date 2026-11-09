@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, StopFence, TabParams};
-#[cfg(test)]
-use caudra_agent::SubagentHistoryStore;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
@@ -20,19 +18,19 @@ use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::{ReconcileReport, RestoreReport};
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
-    AutomationControl, AutomationFuture, ControlCapabilities, ControlError, ControlReply,
-    QueueControl, RunControl, SessionCommand, SessionControl, SessionController, SessionModel,
-    SessionRequest, TaskControl, TaskFuture, TaskOperation, TaskTarget, Transition,
-    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, QueueControl,
+    RunControl, SessionCommand, SessionControl, SessionModel, Transition, TransitionReceipt,
+    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::PeerSlot;
+use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::session_queue::SessionQueue;
 pub(crate) use caudra_agent::session::sidecars::task_context;
 use caudra_agent::session::transition::{BoundarySwap, Swap};
 use caudra_agent::session::{
     BacklogLimits, ClientAutomations, EnvelopeSender, NativeSubscription, RunCancels,
-    SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSnapshot,
-    TAB_BACKLOG,
+    SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSelection,
+    SessionSnapshot, TAB_BACKLOG,
 };
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::workflow::WorkflowHandle;
@@ -42,19 +40,17 @@ use caudra_agent::{
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 #[cfg(test)]
-use caudra_providers::{Message, project_messages};
+use caudra_providers::Message;
+use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
+use caudra_storage::thinking::StoredThinking;
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use futures_lite::future;
-#[cfg(test)]
-use std::collections::HashSet;
 use tracing::{info, warn};
 
 use crate::TabOpener;
 use crate::app::automation::AutomationLink;
-use crate::app::background_delivery::DeliveryFence;
 use crate::app::{App, ClientStateSink};
 
 pub(crate) use self::shared_queue::QueuedMessage;
@@ -70,6 +66,13 @@ const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const HISTORY_RESTORE_FAILED: &str = "Failed to restore history";
 const BACKGROUND_TRANSITION_BUSY: &str =
     "Wait for background tasks to settle before changing the workspace";
+
+/// Whether `selection` announces `pick`.
+fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
+    selection.model == pick.model.spec()
+        && selection.thinking == pick.thinking.label_for(&pick.model)
+        && selection.fast == pick.fast
+}
 
 pub(crate) fn reserve_background_transition(
     tasks: &BackgroundTasks,
@@ -95,8 +98,6 @@ pub(crate) struct AgentHandles {
     /// The controller the tab holds the session's next turn as, until the app is ready for it.
     turn_gate: CaudraId,
     runtimes: SessionRuntimes,
-    pub(crate) session_control: SessionController,
-    pub(crate) control_rx: flume::Receiver<SessionRequest>,
     pub(crate) agent_rx: NativeSubscription,
     /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
     /// from the session. Off for every tab until a tab replays more than one run from its
@@ -115,6 +116,9 @@ pub(crate) struct AgentHandles {
     pub(crate) cancels: Arc<RunCancels>,
     /// Every run the session starts from when the tab attached, whoever started it.
     run_starts: flume::Receiver<InteractiveRun>,
+    /// Reports a run start to the tab as the session's runtime does.
+    #[cfg(test)]
+    pub(crate) run_publisher: RunStarts,
     pub(crate) execution_mode: SharedMode,
     pub(crate) mcp_handle: Option<McpHandle>,
     pub(crate) mcp_config_errors: McpConfigErrors,
@@ -122,7 +126,7 @@ pub(crate) struct AgentHandles {
     pub(crate) goal: caudra_agent::GoalHandle,
     autopilot: Option<AutopilotHandle>,
     /// Why the app refuses what a person submits, as it last handed it over, which the session
-    /// refuses a goal with.
+    /// refuses a prompt or a goal with.
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     subagent_cancels: Arc<CancelMap<String>>,
     /// The automation events the session held for the tab since its runtimes started.
@@ -131,7 +135,6 @@ pub(crate) struct AgentHandles {
     /// transcript.
     pub(crate) restored: RestoredInterruption,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
-    delivery_fence: Arc<DeliveryFence>,
     /// The plan the app plans in, as it last published it for the runs nobody prompted.
     client_plan: Arc<ArcSwapOption<PlanTarget>>,
     /// The mode the app's goal runs in, as it last published it for the runs nobody prompted.
@@ -147,8 +150,12 @@ pub(crate) struct AgentHandles {
     closing: Option<(smol::Task<()>, StopFence)>,
     /// What each restore the session's runtime stored left, for the tab to follow.
     restore_reports: flume::Receiver<RestoreReport>,
+    /// Wakes the tab when another controller queued a person's prompt, naming that controller.
+    pub(crate) person_prompts: flume::Receiver<Option<Controller>>,
     /// What the session's runtime left reconciling the record at start, for the tab to take up.
     reconcile_reports: flume::Receiver<ReconcileReport>,
+    /// What the session's runtime reports of its delivery saves and its stops.
+    delivery_reports: flume::Receiver<DeliveryReport>,
     /// What the tab last put in force for the runs it prompts, once it did.
     committed_selection: Option<SessionModel>,
 }
@@ -160,6 +167,11 @@ impl RunControl for AgentHandles {
 }
 
 impl AgentHandles {
+    /// The control of the session's runtime, which the tab's other controllers reach it by.
+    pub(crate) fn runtime_control(&self) -> Arc<dyn SessionControl> {
+        Arc::clone(&self.control)
+    }
+
     /// The control of a session runtime that keeps the tab's client state in its record. The
     /// tab's own control refuses client state, so only the tab sets it.
     pub(crate) fn client_state_runtime(&self) -> Option<Arc<dyn SessionControl>> {
@@ -167,22 +179,6 @@ impl AgentHandles {
             .capabilities()
             .supports(&UnsupportedControl::ClientState)
             .then(|| Arc::clone(&self.control))
-    }
-}
-
-impl SessionControl for AgentHandles {
-    fn capabilities(&self) -> ControlCapabilities {
-        self.session_control.capabilities()
-    }
-
-    fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
-        self.session_control.request(request)
-    }
-}
-
-impl TaskControl for AgentHandles {
-    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
-        self.session_control.task_control(target, operation)
     }
 }
 
@@ -221,8 +217,6 @@ impl AgentHandles {
         mcp_config_errors: McpConfigErrors,
     ) -> Result<Self, String> {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
-        let delivery_fence = Arc::new(DeliveryFence::default());
-        tab.runtime.run_gate = Some(Arc::clone(&delivery_fence) as _);
         let client_plan = Arc::<ArcSwapOption<PlanTarget>>::default();
         tab.runtime.client_plan = Some(Arc::clone(&client_plan));
         let client_mode = Arc::<ArcSwapOption<AgentMode>>::default();
@@ -234,18 +228,24 @@ impl AgentHandles {
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
         tab.runtime.submission_refusal = Some({
             let current = Arc::clone(&submission_refusal);
-            Arc::new(move || current.lock().ok()?.as_ref()?())
+            Arc::new(move |submitting| current.lock().ok()?.as_ref()?(submitting))
         });
         let cut_at_ceiling = false;
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
+        #[cfg(test)]
+        let run_publisher = tab.runtime.run_starts.clone();
         let (reports, restore_reports) = flume::unbounded();
         tab.runtime.restore_reports = Some(reports);
+        let (prompted, person_prompts) = flume::unbounded();
+        tab.runtime.person_prompts = Some(prompted);
         let (reconciled, reconcile_reports) = flume::bounded(1);
         tab.runtime.reconcile_reports = Some(reconciled);
+        let (reported, delivery_reports) = flume::unbounded();
+        tab.runtime.delivery_reports = Some(reported);
         let NativeAttachment {
             control,
-            events: agent_rx,
+            events: mut agent_rx,
             reads,
             session,
         } = smol::block_on(opener(open, tab))?;
@@ -267,24 +267,19 @@ impl AgentHandles {
             shares,
             ..
         } = reads;
+        events.hear_boundaries(&mut agent_rx);
         let session_id = agent_rx
             .snapshot
             .session_id
             .ok_or("the host attached no session")?;
         let turn_gate = CaudraId::generate();
         queue.allow_next_turn(turn_gate, true);
-        let (session_control, control_rx) =
-            SessionController::channel(ControlCapabilities::matching(|capability| {
-                *capability != UnsupportedControl::ClientState
-            }));
         let background_wake = resources.load().background.clone().map(BackgroundWake::new);
         let handles = Self {
             control,
             session: Mutex::new(session),
             turn_gate,
             runtimes,
-            session_control,
-            control_rx,
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
             cut_at_ceiling,
@@ -299,6 +294,8 @@ impl AgentHandles {
             effective_model_slot: Arc::clone(&shares.effective_model_slot),
             cancels,
             run_starts,
+            #[cfg(test)]
+            run_publisher,
             execution_mode: Arc::clone(&shares.execution_mode),
             mcp_handle,
             mcp_config_errors,
@@ -311,7 +308,6 @@ impl AgentHandles {
             restored,
             task_host: shares.task_host.clone(),
             shares,
-            delivery_fence,
             client_plan,
             client_mode,
             client_implement,
@@ -320,7 +316,9 @@ impl AgentHandles {
             background_wake,
             closing: None,
             restore_reports,
+            person_prompts,
             reconcile_reports,
+            delivery_reports,
             committed_selection: None,
         };
         handles.bound(&TAB_BACKLOG);
@@ -471,6 +469,31 @@ impl AgentHandles {
         self.committed_selection = Some(selection);
     }
 
+    /// The pick `selection` announces once it is not `shown`, the one the tab shows: another
+    /// controller's. It becomes the tab's last commit, so the tab never commits the pick it
+    /// showed before back over it.
+    pub(crate) fn adopt_selection(
+        &mut self,
+        selection: &SessionSelection,
+        shown: SessionModel,
+    ) -> Option<SessionModel> {
+        if announces(selection, &shown) {
+            return None;
+        }
+        let thinking = selection
+            .thinking
+            .as_deref()
+            .and_then(|label| StoredThinking::parse_setting(label).ok())
+            .map_or(shown.thinking, ThinkingConfig::from);
+        let picked = SessionModel {
+            model: self.model_slot.load().model.clone(),
+            thinking,
+            fast: selection.fast,
+        };
+        self.committed_selection = Some(picked.clone());
+        Some(picked)
+    }
+
     /// Stops the session's automations and workflow runtime ahead of the save that retires it,
     /// keeping the session attached: a boundary starts them again should it stay.
     pub(crate) fn quiesce(&self) {
@@ -565,10 +588,10 @@ impl AgentHandles {
             .workspace_binding()
             .and_then(|binding| binding.sandbox_record());
         let gate = app.sandbox_live.network_gate.clone();
-        let fence = Arc::clone(&self.delivery_fence);
+        let stop_latch = Arc::clone(&self.shares.stop_latch);
         self.queue.sender().set_dispatch_guard(Arc::new(move || {
             !crate::sandbox::transfer::active()
-                && fence.dispatch_allowed()
+                && stop_latch.refusal().is_none()
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));
         app.answers = Some(Arc::clone(&self.answers));
@@ -603,6 +626,7 @@ impl AgentHandles {
             .set_execution_mode(AgentMode::clone(&self.execution_mode.load()));
         app.effective_model_slot = Some(Arc::clone(&self.effective_model_slot));
         app.main_control = Some(self.cancels.control().clone());
+        app.run_cancels = Some(Arc::clone(&self.cancels));
         app.queue.set_shared(self.queue.clone());
         if self.goal.status().is_none() {
             self.goal.adopt(&app.state.goal);
@@ -617,7 +641,7 @@ impl AgentHandles {
         app.task_host = self.task_host.clone();
         app.session_runtime = Some(Arc::clone(&self.control));
         app.background_delivery.invalidate();
-        app.background_delivery.fence = Arc::clone(&self.delivery_fence);
+        app.background_delivery.stop_latch = Arc::clone(&self.shares.stop_latch);
         *self
             .submission_refusal
             .lock()
@@ -752,6 +776,10 @@ impl AgentHandles {
     /// What the last restore the session's runtime stored left, once it answered.
     pub(crate) fn take_restore_report(&self) -> Option<RestoreReport> {
         self.restore_reports.try_iter().last()
+    }
+
+    pub(crate) fn delivery_reports(&self) -> &flume::Receiver<DeliveryReport> {
+        &self.delivery_reports
     }
 
     /// The boundary the session's runtime last opened, which a restore it ran opens.
@@ -889,119 +917,6 @@ impl BackgroundWake {
 }
 
 #[cfg(test)]
-pub(crate) fn stored_subagent_history(session: &crate::AppSession) -> SubagentHistoryStore {
-    let active_history = crate::active_session_history(session).unwrap_or_else(|error| {
-        warn!(%error, "failed to resolve active history for subagent restoration");
-        Vec::new()
-    });
-    let mut versions =
-        caudra_agent::active_task_history_versions_with_outputs(&active_history, |call_id| {
-            session.tool_outputs().get(call_id).map(AsRef::as_ref)
-        });
-    let mut reachable = crate::app::reachable_subagent_ids(
-        &active_history,
-        session.subagent_messages(),
-        session.tool_outputs(),
-        session.subagents(),
-    );
-    reachable.extend(
-        versions
-            .iter()
-            .filter(|(_, version_id)| session.subagent_messages().contains_key(*version_id))
-            .map(|(task_id, _)| task_id.clone()),
-    );
-    let legacy_fallback = reachable.is_empty()
-        || active_history.iter().any(|item| {
-            matches!(
-                &item.kind,
-                caudra_providers::HistoryItemKind::AssistantText {
-                    retained_subagent_ids,
-                    is_compaction_summary: true,
-                    ..
-                } if retained_subagent_ids.is_empty()
-            )
-        });
-    let mut active_calls = caudra_agent::history_tool_call_ids(&active_history);
-    for task_id in &reachable {
-        if let Some(history) = session.subagent_messages().get(task_id) {
-            active_calls.extend(caudra_agent::history_tool_call_ids(history));
-        }
-    }
-    reachable.extend(
-        session
-            .subagent_task_specs()
-            .iter()
-            .filter(|(task_id, spec)| {
-                if !spec.is_generic() {
-                    return false;
-                }
-                let descriptor = session
-                    .subagents()
-                    .iter()
-                    .find(|subagent| subagent.tool_use_id == **task_id);
-                descriptor.is_none()
-                    || active_calls.contains(*task_id)
-                    || descriptor
-                        .and_then(|subagent| subagent.root_tool_use_id.as_ref())
-                        .is_some_and(|root| active_calls.contains(root))
-            })
-            .map(|(task_id, _)| task_id.clone()),
-    );
-    if legacy_fallback {
-        reachable.extend(
-            session
-                .subagent_messages()
-                .keys()
-                .filter(|task_id| !session.subagent_task_specs().contains_key(*task_id))
-                .filter(|task_id| {
-                    !session.subagents().iter().any(|subagent| {
-                        subagent.tool_use_id.as_str() != task_id.as_str()
-                            && subagent.parent_tool_use_id.as_ref() == Some(*task_id)
-                    })
-                })
-                .cloned(),
-        );
-    }
-    for subagent in session.subagents() {
-        if reachable.contains(&subagent.tool_use_id)
-            && !versions.contains_key(&subagent.tool_use_id)
-            && let Some(version_id) = &subagent.parent_tool_use_id
-        {
-            versions.insert(subagent.tool_use_id.clone(), version_id.clone());
-        }
-    }
-    let version_ids: HashSet<&str> = versions
-        .iter()
-        .filter_map(|(task_id, version_id)| {
-            (task_id != version_id && session.subagent_messages().contains_key(version_id))
-                .then_some(version_id.as_str())
-        })
-        .collect();
-    let histories = reachable
-        .iter()
-        .filter(|task_id| !version_ids.contains(task_id.as_str()))
-        .filter_map(|task_id| {
-            let version_id = versions.get(task_id).unwrap_or(task_id);
-            let items = session.subagent_messages().get(version_id)?;
-            match project_messages(items) {
-                Ok(messages) => Some((task_id.clone(), Arc::new(messages))),
-                Err(error) => {
-                    warn!(%error, %task_id, "failed to restore subagent history");
-                    None
-                }
-            }
-        })
-        .collect();
-    let specs = session
-        .subagent_task_specs()
-        .iter()
-        .filter(|(task_id, spec)| reachable.contains(*task_id) && !spec.is_version())
-        .map(|(task_id, spec)| (task_id.clone(), spec.clone()))
-        .collect();
-    SubagentHistoryStore::seeded_with_versions(histories, specs, versions)
-}
-
-#[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
@@ -1022,7 +937,7 @@ mod tests {
     use caudra_agent::restart::{StopCause, nudge};
     use caudra_agent::session::SessionEvent;
     use caudra_agent::session::StartContextHold;
-    use caudra_agent::session::control::Controller;
+    use caudra_agent::session::control::{Controller, QueueLane};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
     use caudra_agent::tools::test_support::NamedMock;
@@ -1030,7 +945,7 @@ mod tests {
     use caudra_agent::types::CompactOutcome;
     use caudra_agent::{
         AgentConfig, AgentEvent, AgentInput, HistorySnapshot, McpPromptRef, PromptAdmission,
-        QueueDelivery,
+        QueueDelivery, QueueItemId,
     };
     use caudra_automation::event::StartedBy;
     use caudra_automation::host::{Failure, FailureKind};
@@ -1044,7 +959,9 @@ mod tests {
         StopReason, StreamResponse,
     };
     use caudra_storage::StateDir;
-    use caudra_storage::sessions::{PermissionMode, SessionLease, hold_lease_catalog};
+    use caudra_storage::sessions::{
+        PermissionMode, SessionLease, SessionMeta, StoredQueuedPrompt, hold_lease_catalog,
+    };
     use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
     use caudra_workspace::PlanRef;
     use futures_lite::future;
@@ -1099,6 +1016,7 @@ mod tests {
     const AUTOMATION_EVENTS_STOPPED: &str = "the automation runtime stopped publishing";
     const ONE_ACTION: &str = "the firing made one call";
     const RUN_REACHED: &str = "the start reached the session's workflow runtime";
+    const EMPTY_TAB_STORED: &str = "an arming must store the empty session it binds to";
     const NO_FIRING_FOR_TEARDOWN: &str =
         "a run interrupted by the shutdown must not reach automations that are going away";
     const PLAN_KEEPS_WORK: &str = "a TUI session entering plan must keep its workflow runs going";
@@ -2087,6 +2005,49 @@ mod tests {
         );
     }
 
+    fn held_ids(handles: &AgentHandles) -> Vec<QueueItemId> {
+        handles
+            .queue
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.lane == QueueLane::Held)
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_live_respawn_keeps_each_held_prompt_once_under_its_id() {
+        const HELD_ONCE: &str =
+            "a live respawn holds what the tab held, once and under the same id";
+        let (mut app, tab) = stub_tab();
+        let mut handles = open_elsewhere(&tab, &app, &[]);
+        handles.attach_app(&mut app);
+        let held = StoredQueuedPrompt {
+            text: RESTORED_TEXT.into(),
+            mode: None,
+            images: Vec::new(),
+            paste_ranges: Vec::new(),
+        };
+        handles.queue.restore(&SessionMeta {
+            held_queued_messages: vec![held.clone()],
+            ..SessionMeta::default()
+        });
+        let ids = held_ids(&handles);
+        let meta = &mut app.state.session_mut().meta;
+        meta.held_queued_messages = vec![held];
+        meta.queued_messages = vec![StoredQueuedPrompt {
+            text: PROBE_TEXT.into(),
+            mode: None,
+            images: Vec::new(),
+            paste_ranges: Vec::new(),
+        }];
+
+        respawn(&mut handles, &tab, &mut app);
+
+        assert_eq!(held_ids(&handles), ids, "{HELD_ONCE}");
+        assert_eq!(app.queue.held_prompts().count(), 1, "{HELD_ONCE}");
+    }
+
     fn is_probe(event: &AgentEvent) -> bool {
         matches!(event, AgentEvent::TextDelta { text } if text == PROBE_TEXT)
     }
@@ -2646,6 +2607,26 @@ mod tests {
                 .iter()
                 .any(|run| run.run_id == run_id),
             "{RUN_REACHED}"
+        );
+        handles.close();
+    }
+
+    /// A tab writes nothing for a session with nothing in it, so the arming it opens with asks
+    /// for the row, and the session's runtime stores it before the arming fires.
+    #[test]
+    fn an_empty_tabs_arming_fires_once_its_runtime_stored_the_session() {
+        let (mut app, mut tab) = stub_tab();
+        app.features = FeatureFlags::all();
+        tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
+        let fixture = AutomationFixture::default();
+        fixture.script(&fixture.user_scripts(), STARTER, STARTER_FIELDS, START_BODY);
+
+        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER, true);
+        only_action(&handles, STARTER);
+
+        assert!(
+            AppSession::load(app.state.session.id, &app.storage).is_ok(),
+            "{EMPTY_TAB_STORED}"
         );
         handles.close();
     }

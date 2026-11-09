@@ -209,6 +209,12 @@ pub struct QueueReceiver {
 
 type SharedDispatchGuard = Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>;
 
+fn guard_allows(guard: &SharedDispatchGuard) -> bool {
+    guard
+        .lock()
+        .is_ok_and(|guard| guard.as_ref().is_none_or(|guard| guard()))
+}
+
 type AdoptionSlot = Arc<Mutex<Adoption>>;
 
 /// A selection the session settled on without a message to carry it, waiting
@@ -761,6 +767,12 @@ impl QueueSender {
         }
     }
 
+    /// Whether the session's own dispatch guard lets queued work go now.
+    #[cfg(debug_assertions)]
+    pub fn dispatch_guard_allows(&self) -> bool {
+        guard_allows(&self.dispatch_guard)
+    }
+
     pub fn input_mode(&self, id: QueueItemId) -> Option<AgentMode> {
         self.queue
             .entries(|candidate, item, _| {
@@ -797,7 +809,7 @@ impl QueueSender {
         self.queue.delivery()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn text_messages(&self) -> Vec<String> {
         self.pending_prompts()
             .into_iter()
@@ -838,11 +850,7 @@ impl QueueReceiver {
     }
 
     fn dispatch_allowed(&self) -> bool {
-        !(self.hold)()
-            && self
-                .dispatch_guard
-                .lock()
-                .is_ok_and(|guard| guard.as_ref().is_none_or(|guard| guard()))
+        !(self.hold)() && guard_allows(&self.dispatch_guard)
     }
 
     pub fn claim_idle(&self, min_run_id: u64) -> Vec<(QueueItemId, QueueItem)> {
@@ -971,7 +979,7 @@ impl QueueReceiver {
         self.paused.fetch_or(PAUSED_AFTER_FAILURE, Ordering::AcqRel);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn set_active_run(&self, run_id: u64) {
         *lock(&self.execution_mode) = AgentMode::Build;
         self.active_run_id.store(run_id, Ordering::Relaxed);

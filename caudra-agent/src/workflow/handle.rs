@@ -13,6 +13,7 @@ use arc_swap::ArcSwap;
 use caudra_providers::WorkflowEventOrigin;
 use caudra_workflow::{RunStatus, WorkflowError, WorkflowRequest, WorkflowResponse, WorkflowState};
 use caudra_workspace::WorkspaceSession;
+use futures_lite::future::Boxed;
 use workcell_js_runtime::PhaseSink;
 
 const INVALID_RECEIPT_RESPONSE: &str = "invalid workflow receipt response";
@@ -37,6 +38,10 @@ pub(crate) enum RuntimeRequest {
 
 /// Where a request reports what the runtime is doing while it prepares a script.
 pub type Progress = Arc<dyn PhaseSink>;
+
+/// Keeps the session's record from now on, and resolves once it is stored, or with why it
+/// could not be: a run's row refers to the session's.
+pub type KeepRecord = Arc<dyn Fn() -> Boxed<Result<(), String>> + Send + Sync>;
 
 pub(crate) type Reply = flume::Sender<Result<WorkflowResponse, WorkflowError>>;
 pub(crate) type RequestSender = flume::Sender<(RuntimeRequest, Reply)>;
@@ -77,6 +82,7 @@ pub struct WorkflowHandle {
     published: Published,
     pub(super) background: Arc<OnceLock<BackgroundTasks>>,
     pub(super) health: Arc<ArcSwap<RuntimeHealth>>,
+    pub(super) keep_record: Option<KeepRecord>,
 }
 
 impl WorkflowHandle {
@@ -86,6 +92,7 @@ impl WorkflowHandle {
             published,
             background: Arc::new(OnceLock::new()),
             health: Arc::new(ArcSwap::from_pointee(RuntimeHealth::Current)),
+            keep_record: None,
         }
     }
 
@@ -118,12 +125,16 @@ impl WorkflowHandle {
     }
 
     /// [`Self::request`], telling `progress` the runtime's phases while it
-    /// checks or prepares a script.
+    /// checks or prepares a script. A start keeps the session's record first,
+    /// in the caller's task, so the runtime never waits on the session.
     pub async fn request_with_progress(
         &self,
         request: WorkflowRequest,
         progress: Progress,
     ) -> Result<WorkflowResponse, WorkflowError> {
+        if let (WorkflowRequest::Start(_), Some(keep_record)) = (&request, &self.keep_record) {
+            keep_record().await.map_err(WorkflowError::Storage)?;
+        }
         let generation = if matches!(
             request,
             WorkflowRequest::Start(_) | WorkflowRequest::Resume { .. }

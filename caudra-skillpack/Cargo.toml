@@ -8,17 +8,14 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[features]
-checks = ["dep:regex", "dep:sha2"]
-
 [dependencies]
 caudra-docs = { workspace = true }
 include_dir = { workspace = true }
-regex = { workspace = true, optional = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-sha2 = { workspace = true, optional = true }
+sha2 = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]

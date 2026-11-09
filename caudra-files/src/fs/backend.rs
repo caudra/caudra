@@ -484,7 +484,7 @@ pub struct BackendDriver {
     child_counts: HashMap<WorkbenchPath, usize>,
     pinned: HashSet<WorkbenchPath>,
     pin_overflow: bool,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     retained_limit: usize,
     sender: flume::Sender<Envelope>,
     events: flume::Receiver<Envelope>,
@@ -515,7 +515,7 @@ impl BackendDriver {
             child_counts: HashMap::new(),
             pinned: HashSet::new(),
             pin_overflow: false,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(debug_assertions)]
             retained_limit: MAX_RETAINED_ENTRIES,
             sender,
             events,
@@ -559,17 +559,17 @@ impl BackendDriver {
     }
 
     fn retained_limit(&self) -> usize {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         {
             self.retained_limit
         }
-        #[cfg(not(any(test, feature = "test-support")))]
+        #[cfg(not(debug_assertions))]
         {
             MAX_RETAINED_ENTRIES
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn set_retained_limit(&mut self, limit: usize) {
         self.retained_limit = limit.min(MAX_RETAINED_ENTRIES);
     }
@@ -2322,7 +2322,7 @@ fn local_error(error: std::io::Error) -> BackendError {
     BackendError::Local(error.to_string())
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;

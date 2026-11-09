@@ -201,7 +201,7 @@ impl GitError {
 
 /// How long the git commands a thread runs may take together, for tests that
 /// check a budget covers them.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub mod recording {
     use std::cell::Cell;
     use std::time::Duration;
@@ -490,7 +490,7 @@ impl<'a> Git<'a> {
         args: &[S],
         timeout: Duration,
     ) -> Result<Finished, GitError> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         recording::ran(timeout);
         let mut git = Command::new(GIT);
         git.arg("-C")

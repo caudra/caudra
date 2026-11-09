@@ -3,7 +3,7 @@ mod controller;
 pub mod dto;
 pub mod local_admin;
 mod store;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub mod test_support;
 
 pub use client::{LifecycleClient, generate_api_key};

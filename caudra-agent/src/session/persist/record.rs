@@ -6,12 +6,13 @@ use caudra_providers::{
     Billing, HistoryItem, HistoryProjectionError, TokenUsage, merge_history_items,
     validate_history_items,
 };
-use caudra_storage::sessions::SessionMeta;
+use caudra_storage::sessions::{SessionMeta, StoredMode};
 use caudra_storage::tool_ledger::ToolCall;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage};
 
 use crate::automation::frontend::saved_controls;
 use crate::automation::handle::AutomationHandle;
+use crate::prompt::profile::BUILTIN_PROFILE_NAME;
 use crate::{AgentEvent, GoalHandle, HistorySnapshot, StoredSession, ToolDoneEvent, ToolOutput};
 
 /// A session's stored record as a front end brings it up to date before a
@@ -74,6 +75,47 @@ impl<'a> SessionRecord<'a> {
             meta.automations = Some(saved_controls(automations));
         }
     }
+}
+
+/// Whether `session` holds anything worth a record of its own: a tab keeps the record only
+/// while this holds, and the TUI's shutdown report reuses it to say which tabs were saved, so
+/// the report and the disk can never disagree.
+pub fn session_has_content(session: &StoredSession, default_mode: StoredMode) -> bool {
+    let meta = &session.meta;
+    !session.messages().is_empty()
+        || meta.input_draft.is_some()
+        || !meta.input_draft_images.is_empty()
+        || !meta.queued_messages.is_empty()
+        || !meta.held_queued_messages.is_empty()
+        || !meta.unsent_subagent_messages.is_empty()
+        || meta.active_goal.is_some()
+        || meta.goal_result.is_some()
+        || meta.pending_revert.is_some()
+        || !meta.structured_permission_rules.is_empty()
+        || meta
+            .system_prompt_profile
+            .as_deref()
+            .is_some_and(|profile| profile != BUILTIN_PROFILE_NAME)
+        // A new session opens in `default_mode`, so only leaving it is a
+        // choice worth keeping an otherwise empty session for.
+        || meta.mode.is_some_and(|mode| mode != default_mode)
+        // A name, a subscription, or a group membership is how peers and scripts
+        // reach the session, so it is worth keeping before the first message. An
+        // inbound policy is not.
+        || meta.peer_controls.as_ref().is_some_and(|controls| {
+            controls.handle.is_some()
+                || !controls.topics.is_empty()
+                || controls.broadcasts
+                || !controls.groups.is_empty()
+        })
+        // An armed schedule fires in a session nobody has typed in yet.
+        || meta
+            .automations
+            .as_ref()
+            .is_some_and(|controls| !controls.armed.is_empty())
+        // Engaging autopilot is a choice, and its log needs the session's row.
+        // An engagement that ended keeps nothing on its own.
+        || meta.autopilot.as_ref().is_some_and(|stored| stored.engaged)
 }
 
 impl HistoryMerge {

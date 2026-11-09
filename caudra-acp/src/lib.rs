@@ -60,7 +60,7 @@ use caudra_agent::{AgentConfig, PermissionsConfig};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 use caudra_providers::provider::Provider;
 use caudra_providers::{ThinkingConfig, Timeouts};
 use caudra_storage::local_documents::LocalDocumentStore;
@@ -93,7 +93,8 @@ pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.
     pub model: Model,
     pub timeouts: Timeouts,
-    pub thinking: ThinkingConfig,
+    /// The level a session that stored none opens on, before the one last chosen for its model.
+    pub thinking: Option<ThinkingConfig>,
     pub system_prompt_profile_override: Option<String>,
     pub permission_mode: Option<PermissionMode>,
     pub model_policy: Arc<ModelPolicy>,
@@ -155,7 +156,7 @@ pub struct AcpRuntime {
     /// peer tools and peer wakes.
     pub peer_host: Option<Arc<PeerHost>>,
     /// Answers in place of the provider the session's model names.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub provider: Option<Arc<dyn Provider>>,
 }
 

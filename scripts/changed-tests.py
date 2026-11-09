@@ -16,8 +16,14 @@ from pathlib import Path, PurePosixPath
 
 DEFAULT_BASE = "main"
 UPSTREAM = "@{upstream}"
-FULL_RUN_NAMES = ("Cargo.lock", "Cargo.toml", "build.rs")
-FULL_RUN_DIRS = (".config/", "scripts/", "workcell/crates/js-guest/")
+FULL_RUN_NAMES = (
+    "Cargo.lock",
+    "Cargo.toml",
+    "build.rs",
+    "clippy.toml",
+    "rust-toolchain.toml",
+)
+FULL_RUN_DIRS = (".cargo/", ".config/", "scripts/", "workcell/crates/js-guest/")
 NEXTEST_RUN = ("nextest", "run", "--workspace")
 PREFIX = "make test:"
 
@@ -89,15 +95,20 @@ def owning_package(path: Path, packages: dict[str, Path]) -> str | None:
     return max(owners)[1] if owners else None
 
 
-def nextest_filter(top: Path, paths: list[str], packages: dict[str, Path]) -> str:
-    """The filterset over the packages owning `paths` and their reverse dependencies."""
-    owners = set()
+def owners(top: Path, paths: list[str], packages: dict[str, Path]) -> set[str]:
+    """The packages owning `paths`."""
+    found = set()
     for path in paths:
         owner = owning_package(top / path, packages)
         if owner is None:
             raise FullRun(f"{path} belongs to no workspace package")
-        owners.add(owner)
-    return " | ".join(f"rdeps({name})" for name in sorted(owners))
+        found.add(owner)
+    return found
+
+
+def nextest_filter(top: Path, paths: list[str], packages: dict[str, Path]) -> str:
+    """The filterset over the packages owning `paths` and their reverse dependencies."""
+    return " | ".join(f"rdeps({name})" for name in sorted(owners(top, paths, packages)))
 
 
 def selection(cargo: list[str], root: Path, base: str | None) -> list[str]:

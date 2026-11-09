@@ -82,7 +82,7 @@ impl TerminalMux {
 
 /// Simulates DCS-passthrough parsing: `ESC ESC` becomes one ESC, `ESC \`
 /// ends the DCS. Panics on bad input so tests fail loudly.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub fn parse_dcs_passthrough(wrapped: &str, prefix: &str) -> String {
     let body = wrapped
         .strip_prefix(prefix)

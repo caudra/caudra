@@ -57,6 +57,7 @@ use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionWriter};
 use caudra_agent::session::work::PlanEntry;
+use caudra_agent::session::{SessionEvent, SessionSnapshot, SessionStateChange};
 use caudra_agent::tools::PathLocks;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
@@ -80,11 +81,11 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ControlError, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
-    QueueRequest, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
-    Transition, WorkspaceRebindTarget,
+    BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
+    QueueRequest, RunControl, SessionCommand as ControlRequest, Transition, TransitionReceipt,
+    WorkspaceRebindTarget,
 };
-use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
+use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::workflow::WorkflowTransition;
@@ -148,7 +149,6 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
-use crate::app::background_delivery::DeliveryReply;
 use crate::app::decisions::feature_saved;
 use crate::app::permission_editor::{
     ConversationPermissions, GrantRow, attach_session_permissions,
@@ -158,7 +158,7 @@ use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
 };
-use crate::app::step::{Landed, Restore};
+use crate::app::step::{Landed, Restore, Step};
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
     App, Msg, Notification, PreparedSessionReset, QueuedMessage, session_has_content, turn_response,
@@ -198,10 +198,6 @@ use caudra_terminal_host::workspaces::{PaneSite, Workspaces};
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const RESTORE_SAVE_LOST: &str = "The restored session's save never answered";
-const DELIVERY_SITE_REPLY: &str = "delivery_reply";
-const DELIVERY_SITE_CHECKPOINT: &str = "checkpoint";
-const DELIVERY_SITE_QUEUE_DRAINED: &str = "queue_drained";
-const DELIVERY_SITE_TERMINAL: &str = "terminal_event";
 const NO_GLOBAL_CONFIG: &str = "No global config directory to save the decision feature in";
 /// Messages from other sessions wait for the user to let them in.
 const PEER_MESSAGES_BLOCKER: &str = "Peer messages await approval";
@@ -722,7 +718,6 @@ struct SessionRuntime {
     app: Box<App>,
     lease: Arc<SessionLease>,
     handles: AgentHandles,
-    handling_control: bool,
     shell_tx: flume::Sender<ShellEvent>,
     shell_rx: flume::Receiver<ShellEvent>,
     last_status: SessionStatus,
@@ -772,6 +767,21 @@ impl SessionRuntime {
         Some(actions)
     }
 
+    /// Reloads the tab at a boundary another controller had its session open, by a rewind,
+    /// revert or transition. The tab follows each boundary it opens itself as it opens it.
+    fn follow_session_boundary(&mut self, snapshot: &SessionSnapshot) -> Option<Vec<Action>> {
+        if snapshot.first_run_id <= self.app.agent_first_run_id {
+            return None;
+        }
+        self.reset_run_notifications();
+        let receipt = TransitionReceipt {
+            boundary_run_id: snapshot.first_run_id,
+            rewrite_generation: snapshot.history_revision,
+        };
+        self.handles.follow_boundary(&receipt, &mut self.app);
+        Some(self.app.reload_after_cut(snapshot))
+    }
+
     fn handle_agent(&mut self, mut envelope: Box<Envelope>) -> Option<Vec<Action>> {
         self.app.follow_runs(&mut envelope);
         let current = is_current_top_level(self.app.run_id, &envelope);
@@ -782,21 +792,10 @@ impl SessionRuntime {
         {
             self.app.produced_in(&envelope.event);
         }
-        let terminal = current
-            && matches!(
-                &envelope.event,
-                AgentEvent::Done { .. } | AgentEvent::Error { .. }
-            );
         match &envelope.event {
             AgentEvent::QueueDrained => {
                 if current {
                     self.notifications.on_drain();
-                    let final_save = self.delivery_idle();
-                    self.app.persist_or_retry_background_delivery(
-                        final_save,
-                        DELIVERY_SITE_QUEUE_DRAINED,
-                        Instant::now(),
-                    );
                 }
                 return None;
             }
@@ -814,16 +813,12 @@ impl SessionRuntime {
             event if current => self.notifications.on_done(event),
             _ => {}
         }
-        let actions = self.app.update(Msg::Agent(envelope));
-        if terminal {
-            let final_save = self.delivery_idle();
-            self.app.persist_or_retry_background_delivery(
-                final_save,
-                DELIVERY_SITE_TERMINAL,
-                Instant::now(),
-            );
+        if let AgentEvent::SessionState(change) = &envelope.event
+            && let SessionStateChange::Selection(selection) = &**change
+        {
+            self.adopt_selection(selection);
         }
-        Some(actions)
+        Some(self.app.update(Msg::Agent(envelope)))
     }
 
     fn id(&self) -> CaudraId {
@@ -832,6 +827,14 @@ impl SessionRuntime {
 
     fn stepping(&self) -> bool {
         self.app.stepping()
+    }
+
+    /// Whether a revert, unrevert or rewind of the session's waits to land.
+    fn restore_pending(&self) -> bool {
+        matches!(
+            self.app.step,
+            Some(Step::Restore { .. } | Step::RuntimeRestore { .. })
+        )
     }
 
     /// Runs the agent of the fresh session the app reset to, under `lease`,
@@ -941,8 +944,6 @@ impl SessionRuntime {
                 .handles
                 .background()
                 .is_none_or(|background| !background.has_pending())
-            && self.app.background_claims.is_empty()
-            && !self.app.background_delivery.pending()
             && self.app.shell.active_ids().is_empty()
     }
 
@@ -1088,8 +1089,6 @@ impl SessionRuntime {
                 .handles
                 .background()
                 .is_some_and(|background| background.has_pending())
-                || !self.app.background_claims.is_empty()
-                || self.app.background_delivery.pending()
                 || (self.notifications.waiting_for_drain() && !agent_stopped),
         )
     }
@@ -1750,6 +1749,7 @@ impl SpawnCtx {
                     session: app.state.session.id,
                     requests: self.vacates.requests.clone(),
                 })),
+                drops_empty: Some(app.ui_config.default_mode),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
                 ..TabRuntime::default()
@@ -2088,7 +2088,6 @@ impl SpawnCtx {
             app,
             lease,
             handles,
-            handling_control: false,
             shell_tx,
             shell_rx,
             last_status: SessionStatus::Idle,
@@ -2439,11 +2438,12 @@ enum Wake {
     InputGone,
     Ui(UiAction),
     Agent(usize, Box<caudra_agent::Envelope>),
-    Control(usize, Box<RuntimeRequest>),
+    PersonPrompted(usize, Option<Controller>),
+    Boundary(usize, Box<SessionSnapshot>),
     Automation(usize, Box<AutomationEvent>),
     Background,
     RunFinished,
-    Delivery(usize, Box<DeliveryReply>),
+    DeliveryReport(usize, Box<DeliveryReport>),
     Shell(usize, ShellEvent),
     Warn(String),
     Title(GeneratedTitle),
@@ -3192,7 +3192,7 @@ impl<'t> EventLoop<'t> {
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
     /// already pending.
     /// While a remote open or a session's step waits, input, UI actions, linked
-    /// tabs, tab controls and config changes wait in their channels, as they
+    /// tabs and config changes wait in their channels, as they
     /// did while the loop waited on the network or the session itself. The
     /// stepping session's own events wait until its step lands.
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
@@ -3232,17 +3232,13 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
         }
         for (i, rt) in self.sessions.iter().enumerate() {
-            if !holding {
-                sel = sel.recv(&rt.handles.control_rx, move |res| {
-                    res.ok().map(|request| Wake::Control(i, Box::new(request)))
-                });
-            }
             if let Some(step) = &rt.app.step {
                 sel = step.select(sel, move |landed| Some(Wake::Stepped(i, Box::new(landed))));
                 continue;
             }
-            sel = sel.recv(&rt.app.background_delivery.replies, move |res| {
-                res.ok().map(|reply| Wake::Delivery(i, Box::new(reply)))
+            sel = sel.recv(rt.handles.delivery_reports(), move |res| {
+                res.ok()
+                    .map(|report| Wake::DeliveryReport(i, Box::new(report)))
             });
             if let Some(wake) = rt.handles.background_wake() {
                 sel = sel.recv(wake, |_| Some(Wake::Background));
@@ -3251,11 +3247,19 @@ impl<'t> EventLoop<'t> {
             if !run_finished.is_disconnected() {
                 sel = sel.recv(run_finished, |_| Some(Wake::RunFinished));
             }
+            if !rt.handles.person_prompts.is_disconnected() {
+                sel = sel.recv(&rt.handles.person_prompts, move |res| {
+                    res.ok().map(|prompter| Wake::PersonPrompted(i, prompter))
+                });
+            }
             if !rt.handles.agent_rx.is_disconnected() {
                 sel = rt.handles.agent_rx.select(sel, move |res| {
-                    res.ok()
-                        .and_then(|event| event.into_envelope())
-                        .map(|env| Wake::Agent(i, Box::new(env.into_envelope())))
+                    res.ok().map(|event| match event {
+                        SessionEvent::Envelope(envelope) => {
+                            Wake::Agent(i, Box::new(envelope.into_envelope()))
+                        }
+                        SessionEvent::Boundary(snapshot) => Wake::Boundary(i, Box::new(snapshot)),
+                    })
                 });
             }
             if let Some(events) = rt.handles.automation_events() {
@@ -3277,21 +3281,24 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
-            Wake::Control(i, request) => self.apply_session_control(i, *request),
+            Wake::PersonPrompted(i, prompter) => {
+                self.sessions[i].app.hear_person_prompt(prompter.as_ref());
+            }
+            Wake::Boundary(i, snapshot) => {
+                if let Some(actions) = self.sessions[i].follow_session_boundary(&snapshot) {
+                    self.dispatch(i, actions);
+                }
+            }
             Wake::Automation(i, event) => {
                 let session = &mut self.sessions[i];
                 session.notifications.on_automation_event(&event);
                 let _ = session.app.handle_automation_event(*event);
             }
             Wake::Background | Wake::RunFinished => {}
-            Wake::Delivery(index, reply) => {
-                if let Err(failure) = self.sessions[index].app.apply_delivery_reply(*reply) {
-                    self.sessions[index].app.delivery_failed(
-                        DELIVERY_SITE_REPLY,
-                        failure,
-                        Instant::now(),
-                    );
-                }
+            Wake::DeliveryReport(index, report) => {
+                self.sessions[index]
+                    .app
+                    .delivery_reported(*report, Instant::now());
             }
             Wake::Shell(i, event) => self.handle_shell_event(i, event),
             Wake::Warn(warning) => {
@@ -3339,7 +3346,7 @@ impl<'t> EventLoop<'t> {
                 return;
             }
         };
-        if let Err(error) = self.start_remote_cd(index, previous, Box::new(change)) {
+        if let Err(error) = self.sessions[index].start_remote_cd(previous, Box::new(change)) {
             self.sessions[index].app.flash(error.to_string());
         }
     }
@@ -3382,12 +3389,6 @@ impl<'t> EventLoop<'t> {
                     }
                 }
             }
-            let final_save = rt.delivery_idle();
-            rt.app.persist_or_retry_background_delivery(
-                final_save,
-                DELIVERY_SITE_CHECKPOINT,
-                Instant::now(),
-            );
         }
     }
 
@@ -4429,7 +4430,7 @@ impl<'t> EventLoop<'t> {
     fn set_session_title(&mut self, id: CaudraId, title: &str, asker: Asker) {
         if let Some(i) = self.position(id) {
             let outcome = self
-                .session_control(i, |reply| ControlRequest::SetTitle {
+                .apply_own(i, |reply| ControlRequest::SetTitle {
                     title: title.to_owned(),
                     reply,
                 })
@@ -4608,7 +4609,7 @@ impl<'t> EventLoop<'t> {
             paste_ranges: Vec::new(),
         };
         match self
-            .session_control(idx, |reply| {
+            .apply_own(idx, |reply| {
                 ControlRequest::Queue(QueueRequest::Submit {
                     prompt: QueuePrompt::Draft(msg),
                     admission,
@@ -4996,7 +4997,7 @@ impl<'t> EventLoop<'t> {
             .then_some(runtime.id());
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {
-                let actions = self.controlled_input(self.focused, msg);
+                let actions = self.sessions[self.focused].handle_native_input(msg);
                 self.dispatch(self.focused, actions);
             }
             let runtime = &mut self.sessions[self.focused];
@@ -5433,14 +5434,13 @@ impl<'t> EventLoop<'t> {
             idx,
             &self.ctx.permissions.project_cwd(),
         );
-        let transitions =
-            match control::prepare_workspace_rebind(&mut self.sessions, &moving, &self.ctx) {
-                Ok(transitions) => transitions,
-                Err(error) => {
-                    self.sessions[idx].app.flash(error.to_string());
-                    return false;
-                }
-            };
+        let transitions = match control::prepare_workspace_rebind(&self.sessions, &moving) {
+            Ok(transitions) => transitions,
+            Err(error) => {
+                self.sessions[idx].app.flash(error.to_string());
+                return false;
+            }
+        };
         for &index in &moving {
             self.sessions[index].close_peer();
         }
@@ -5745,7 +5745,7 @@ impl<'t> EventLoop<'t> {
             Action::SetPeerInbound(policy) => self.set_peer_inbound(idx, policy),
             Action::SendMessage(input) => {
                 if let Err(error) =
-                    self.session_control(idx, |reply| ControlRequest::SendInput { input, reply })
+                    self.apply_own(idx, |reply| ControlRequest::SendInput { input, reply })
                 {
                     self.sessions[idx].app.flash(error.to_string());
                 }
@@ -5793,7 +5793,7 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::RequestFork(item_id) => {
-                match self.session_control(idx, |reply| ControlRequest::Fork {
+                match self.apply_own(idx, |reply| ControlRequest::Fork {
                     item_id,
                     into: None,
                     reply,
@@ -5941,7 +5941,7 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::ChangeModel(spec) => {
-                match self.session_control(idx, |reply| ControlRequest::SetModel { spec, reply }) {
+                match self.apply_own(idx, |reply| ControlRequest::SetModel { spec, reply }) {
                     Ok(_) => self.adopt_default_model(idx),
                     Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }
@@ -5974,7 +5974,7 @@ impl<'t> EventLoop<'t> {
                             .ctx
                             .resolve_bound_profile(Some(&name))
                             .map_err(ControlError::Failed)?;
-                        self.session_control(idx, |reply| ControlRequest::Transition {
+                        self.apply_own(idx, |reply| ControlRequest::Transition {
                             transition: Transition::Profile { name, profile },
                             reply,
                         })
@@ -6070,9 +6070,7 @@ impl<'t> EventLoop<'t> {
                 self.set_decision_feature(idx, &feature, &mode);
             }
             Action::Compact => {
-                if let Err(error) =
-                    self.session_control(idx, |reply| ControlRequest::Compact { reply })
-                {
+                if let Err(error) = self.apply_own(idx, |reply| ControlRequest::Compact { reply }) {
                     self.sessions[idx].app.flash(error.to_string());
                 }
             }
@@ -6177,10 +6175,10 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::Btw(question) => {
-                self.start_own_aside(idx, |app| app.start_btw(question));
+                self.sessions[idx].app.start_btw(question);
             }
             Action::Catchup(focus) => {
-                self.start_own_aside(idx, |app| app.start_catchup(&focus));
+                self.sessions[idx].app.start_catchup(&focus);
             }
             Action::Extract => {
                 let chat = self.sessions[idx].handles.model_slot.load_full();
@@ -6266,7 +6264,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn change_model(&mut self, spec: &str) -> Result<(), String> {
-        self.session_control(self.focused, |reply| ControlRequest::SetModel {
+        self.apply_own(self.focused, |reply| ControlRequest::SetModel {
             spec: spec.to_owned(),
             reply,
         })
@@ -6302,9 +6300,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn control_mcp(&mut self, idx: usize, command: McpCommand) {
-        if let Err(error) =
-            self.session_control(idx, |reply| ControlRequest::Mcp { command, reply })
-        {
+        if let Err(error) = self.apply_own(idx, |reply| ControlRequest::Mcp { command, reply }) {
             self.sessions[idx].app.flash(error.to_string());
         }
     }
@@ -6740,8 +6736,10 @@ fn remove_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::queue::REMOTE_PROMPT;
     use crate::app::tests::automation_runtime::LinkedAutomations;
-    use crate::app::tests::{plan_app, private_tempdir, test_app};
+    use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
+    use crate::app::workflow::tests::run as workflow_run;
     use crate::app::{Mode, PlanState};
     use crate::components::changelog_modal::fixture as changelog_fixture;
     use crate::components::docs_modal::fixture as docs_fixture;
@@ -6753,10 +6751,13 @@ mod tests {
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
     use caudra_agent::session::BacklogLimits;
-    use caudra_agent::session::control::{ControlReply, SessionControl};
+    use caudra_agent::session::control::{CancelTarget, ControlReply, SessionCommand};
+    use caudra_agent::session::scheduler::{STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_FAILED};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
-    use caudra_agent::{AgentMode, McpSnapshotReader, QueueItemId, SubagentInfo, ToolDoneEvent};
+    use caudra_agent::{
+        AgentMode, McpSnapshotReader, PromptAdmission, QueueItemId, SubagentInfo, ToolDoneEvent,
+    };
     use caudra_automation::event::InputKind;
     use caudra_config::providers::{Protocol, ProviderDef};
     use caudra_config::sandbox::Revision;
@@ -6768,6 +6769,7 @@ mod tests {
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
+    use caudra_workflow::{RunStatus, WorkflowError};
     use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
@@ -7256,6 +7258,72 @@ mod tests {
         let moved = format!("cd {}", cwd.display());
         assert_eq!(app.status_bar.flash_text(), Some(moved.as_str()));
         assert_eq!(app.state.session.cwd, cwd.to_string_lossy());
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// A stop the session's runtime fails reaches its tab, which flashes why, holds its wakes
+    /// as a failed stop, and reads the runtime's refusal.
+    #[test]
+    fn a_failed_runtime_stop_reaches_the_tab() {
+        const STOP_FAILURE_UNSHOWN: &str = "the tab never heard that its runtime's stop failed";
+        const QUEUE_DISPATCHED_PAST_FAILED_STOP: &str =
+            "queued work would dispatch while the runtime's last stop failed";
+        const STOP_DEADLINE: Duration = Duration::from_secs(5);
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        assert!(
+            runtime.handles.workflow_handle().is_some(),
+            "{STOP_FAILURE_UNSHOWN}"
+        );
+        runtime.handles.quiesce();
+        let control = runtime
+            .app
+            .session_runtime
+            .clone()
+            .expect(STOP_FAILURE_UNSHOWN);
+        let (reply, _answer) = ControlReply::channel();
+        control
+            .request(
+                SessionCommand::CancelRun {
+                    target: CancelTarget::Current,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let deadline = Instant::now() + STOP_DEADLINE;
+        while event_loop.sessions[0]
+            .app
+            .wakes_suppressed_reason
+            .as_deref()
+            != Some(WAKES_SUPPRESSED_STOP_FAILED)
+        {
+            let wake = event_loop
+                .next_wake(deadline.saturating_duration_since(Instant::now()))
+                .expect(STOP_FAILURE_UNSHOWN);
+            event_loop.handle_wake(wake).unwrap();
+        }
+
+        let app = &event_loop.sessions[0].app;
+        let error = WorkflowError::Unavailable.to_string();
+        assert_eq!(app.status_bar.flash_text(), Some(error.as_str()));
+        assert_eq!(
+            app.background_delivery.stop_latch.refusal(),
+            Some(STOP_FAILED_REFUSAL)
+        );
+        assert!(
+            !app.queue
+                .sender()
+                .expect(STOP_FAILURE_UNSHOWN)
+                .dispatch_guard_allows(),
+            "{QUEUE_DISPATCHED_PAST_FAILED_STOP}"
+        );
         event_loop.sessions.remove(0).handles.cancel();
     }
 
@@ -8814,6 +8882,10 @@ mod tests {
     }
 
     fn start_a_queued_run(runtime: &SessionRuntime) {
+        runtime
+            .handles
+            .run_publisher
+            .publish(&queued_run(runtime.app.run_id));
         publish(
             runtime,
             AgentEvent::QueueItemConsumed {
@@ -8965,6 +9037,156 @@ mod tests {
         tab.handles.cancel();
     }
 
+    const KEPT_PROMPT: &str = "Keep this prompt.";
+    const REWOUND_PROMPT: &str = "Rewind past this prompt.";
+    const FOREIGN_REWIND_UNSHOWN: &str =
+        "a tab shows the conversation another controller rewound to, and runs on from it";
+    const CONTROL_DEADLINE: Duration = Duration::from_secs(10);
+    const WAKE_POLL: Duration = Duration::from_millis(10);
+    const NEVER_ANSWERED: &str = "the tab's session never answered another controller";
+
+    /// Has another controller send `command` to the first tab's session, running the event
+    /// loop until the session answers.
+    fn from_another_controller<T>(
+        event_loop: &mut EventLoop<'_>,
+        command: impl FnOnce(ControlReply<T>) -> ControlRequest,
+    ) -> T {
+        let (reply, answer) = ControlReply::channel();
+        event_loop.sessions[0].handles.forward(command(reply));
+        let deadline = Instant::now() + CONTROL_DEADLINE;
+        loop {
+            if let Ok(answered) = answer.try_recv() {
+                return answered.unwrap();
+            }
+            assert!(Instant::now() < deadline, "{NEVER_ANSWERED}");
+            if let Some(wake) = event_loop.next_wake(WAKE_POLL) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+        }
+    }
+
+    fn main_chat_texts(tab: &SessionRuntime) -> Vec<String> {
+        let chat = &tab.app.chats[0];
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .map(|message| message.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_rewind_another_controller_made_reloads_the_tab() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let history = crate::history_items(&[
+            caudra_providers::Message::user(KEPT_PROMPT.into()),
+            caudra_providers::Message::user(REWOUND_PROMPT.into()),
+        ]);
+        from_another_controller(&mut event_loop, |reply| ControlRequest::Transition {
+            transition: Transition::Restore {
+                history,
+                rewrite_generation: 0,
+                model: None,
+            },
+            reply,
+        });
+        from_another_controller(&mut event_loop, |reply| ControlRequest::Rewind {
+            message: None,
+            reply,
+        });
+
+        let _ = event_loop.drain_channels().unwrap();
+
+        let tab = &event_loop.sessions[0];
+        let boundary = tab.handles.events.snapshot().first_run_id;
+        assert_eq!(
+            (main_chat_texts(tab), tab.app.run_id),
+            (vec![KEPT_PROMPT.to_owned()], boundary),
+            "{FOREIGN_REWIND_UNSHOWN}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_prompt_another_controller_queues_lifts_the_hold_a_cancel_left() {
+        const HOLD_KEPT: &str =
+            "a prompt another controller queues must lift a cancel's hold as a typed one does";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        event_loop.sessions[0].app.automatic_wakes_suppressed = true;
+
+        from_another_controller(&mut event_loop, |reply| {
+            ControlRequest::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Draft(QueuedMessage {
+                    text: KEPT_PROMPT.into(),
+                    images: Vec::new(),
+                    mentions: Vec::new(),
+                    commits: Vec::new(),
+                    paste_ranges: Vec::new(),
+                }),
+                admission: PromptAdmission::Queue,
+                controller: None,
+                reply,
+            })
+        });
+        let _ = event_loop.drain_channels().unwrap();
+
+        assert!(
+            !event_loop.sessions[0].app.automatic_wakes_suppressed,
+            "{HOLD_KEPT}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const PROMPTER: &str = "Firefox on Android";
+
+    #[test_case(Some(PROMPTER); "a_named_controller")]
+    #[test_case(None; "an_unnamed_one")]
+    fn a_prompt_another_controller_queues_names_it_once(label: Option<&str>) {
+        const NOTICE_MISSED: &str =
+            "the tab must name the controller once for each prompt its runtime takes from it";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        from_another_controller(&mut event_loop, |reply| {
+            ControlRequest::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Draft(QueuedMessage {
+                    text: KEPT_PROMPT.into(),
+                    images: Vec::new(),
+                    mentions: Vec::new(),
+                    commits: Vec::new(),
+                    paste_ranges: Vec::new(),
+                }),
+                admission: PromptAdmission::Queue,
+                controller: label.map(|label| Controller {
+                    id: CaudraId::generate(),
+                    label: label.into(),
+                }),
+                reply,
+            })
+        });
+        let _ = event_loop.drain_channels().unwrap();
+
+        let notices: Vec<String> = main_chat_texts(&event_loop.sessions[0])
+            .into_iter()
+            .filter(|text| text.starts_with(REMOTE_PROMPT))
+            .collect();
+        let expected: Vec<String> = label
+            .map(|label| format!("{REMOTE_PROMPT} in ADE · {label}"))
+            .into_iter()
+            .collect();
+        assert_eq!(notices, expected, "{NOTICE_MISSED}");
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
     #[test]
     fn renaming_a_stored_session_never_waits_on_the_writer() {
         const RENAME_STALLED: &str = "renaming a stored session must not wait on the writer";
@@ -9004,6 +9226,89 @@ mod tests {
         assert_eq!(reply_rx.recv().unwrap().unwrap(), json!(true));
         assert_eq!(load_app_session(id, &storage).unwrap().title, STORED_TITLE);
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const EMPTY_SAVE_DEADLINE: Duration = Duration::from_secs(10);
+    const DRAFT_WORTH_A_ROW: &str = "a draft the tab keeps";
+    const EMPTY_TAB_LISTED: &str = "a tab with nothing in it must leave no session to resume";
+    const DRAFTED_TAB_UNLISTED: &str = "a tab holding a draft must be listed";
+    const PUBLISHED_TAB_DROPPED: &str = "a published session keeps the row its permissions use";
+
+    /// The sessions stored in `runtime`'s directory once its runtime took the state the tab's
+    /// checkpoint offers.
+    fn sessions_once_stored(runtime: &mut SessionRuntime, storage: &StateDir) -> usize {
+        let saved = runtime
+            .app
+            .offer_answered()
+            .recv_timeout(EMPTY_SAVE_DEADLINE);
+        assert!(matches!(saved, Ok(Ok(()))), "{saved:?}");
+        AppSession::list(&runtime.app.state.session.cwd, storage)
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn an_untouched_tab_leaves_no_session() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            0,
+            "{EMPTY_TAB_LISTED}"
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_tab_whose_draft_is_cleared_leaves_no_session() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.input_box.set_input(DRAFT_WORTH_A_ROW.into());
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            1,
+            "{DRAFTED_TAB_UNLISTED}"
+        );
+
+        runtime.app.input_box.set_input(String::new());
+
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            0,
+            "{EMPTY_TAB_LISTED}"
+        );
+        runtime.handles.cancel();
+    }
+
+    /// A tab that resumed a published session attaches its permissions without its runtime
+    /// hearing of it, so the tab's own state keeps the row they are fenced against.
+    #[test]
+    fn a_published_tab_whose_draft_is_cleared_keeps_its_session() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.input_box.set_input(DRAFT_WORTH_A_ROW.into());
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            1,
+            "{DRAFTED_TAB_UNLISTED}"
+        );
+        let mut session = runtime.app.state.session.as_ref().clone();
+        runtime.app.conversation_permissions = attach_session_permissions(
+            &ctx.storage,
+            &ctx.storage_writer,
+            GrantRow::Runtime,
+            &mut session,
+            &runtime.app.permissions,
+        )
+        .unwrap();
+        assert!(runtime.app.conversation_permissions.is_published());
+
+        runtime.app.input_box.set_input(String::new());
+
+        assert_eq!(
+            sessions_once_stored(&mut runtime, &ctx.storage),
+            1,
+            "{PUBLISHED_TAB_DROPPED}"
+        );
+        runtime.handles.cancel();
     }
 
     const TITLE_READ_DEADLINE: Duration = Duration::from_secs(5);
@@ -9098,9 +9403,8 @@ mod tests {
     const REMOTE_BINDING: &str = "remote";
     const REMOTE_CWD: &str = "nested";
     const REMOTE_PLATFORM: &str = "linux";
-    const HELD_TITLE: &str = "titled once the open finished";
+    const CONTROLLER_TITLE: &str = "titled while an open waits";
     const MISSING_SESSION: &str = "Failed to load session:";
-    const CLAIMED_RESULT: &str = "a background result the tab claimed";
 
     /// Where a site asked to open a session hears how it went, when not on its tab.
     type Asked = Option<flume::Receiver<UiReply>>;
@@ -9266,17 +9570,15 @@ mod tests {
     }
 
     /// Binds tab 0's session to the remote workspace, working in `REMOTE_CWD`,
-    /// and leaves a background result claimed there, so a new session opens
-    /// in a tab of its own.
+    /// and leaves a workflow run active there, so a new session opens in a
+    /// tab of its own.
     fn busy_remote_tab(event_loop: &mut EventLoop<'_>) {
         let tab = &mut event_loop.sessions[0];
         let mut session =
             AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
         session.id = tab.app.state.session.id;
         tab.app.state.session = Arc::new(session);
-        tab.app
-            .background_claims
-            .push(Message::user(CLAIMED_RESULT.into()));
+        tab.app.workflow.apply(workflow_run(RunStatus::Active));
     }
 
     /// `/new` in a busy tab, then a focus on a session nobody stored, which
@@ -9381,8 +9683,10 @@ mod tests {
         close_tabs(event_loop);
     }
 
+    /// A pending open holds the person's input, while a controller's request reaches the
+    /// session's runtime at once and shows once the open finished.
     #[test]
-    fn a_pending_remote_open_holds_input_and_controls() {
+    fn a_pending_remote_open_holds_input_but_not_controllers() {
         let mut terminal = undrawn_terminal();
         let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
         let (opened, watchdog) = hold_network(gate, None);
@@ -9392,38 +9696,34 @@ mod tests {
         let (reply, titled) = ControlReply::channel();
         event_loop.sessions[0]
             .handles
+            .runtime_control()
             .request(
                 ControlRequest::SetTitle {
-                    title: HELD_TITLE.into(),
+                    title: CONTROLLER_TITLE.into(),
                     reply,
                 }
                 .into(),
             )
             .unwrap();
+        let answered = titled.recv_timeout(OPEN_DEADLINE);
         while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
             event_loop.handle_wake(wake).unwrap();
         }
-        let held = (
-            event_loop.input.receiver().len(),
-            event_loop.sessions[0].handles.control_rx.len(),
-        );
+        let held = event_loop.input.receiver().len();
         let _ = opened.send(());
 
         assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
-        assert_eq!(held, (1, 1));
+        assert!(matches!(answered, Ok(Ok(()))));
+        assert_eq!(held, 1);
         finish_remote_open(&mut event_loop);
         let deadline = Instant::now() + OPEN_DEADLINE;
-        while Instant::now() < deadline
-            && !(event_loop.input.receiver().is_empty()
-                && event_loop.sessions[0].handles.control_rx.is_empty())
-        {
+        while Instant::now() < deadline && !event_loop.input.receiver().is_empty() {
             if let Some(wake) = event_loop.next_wake(OPEN_DEADLINE) {
                 event_loop.handle_wake(wake).unwrap();
             }
         }
         assert!(event_loop.input.receiver().is_empty());
-        assert!(matches!(titled.try_recv(), Ok(Ok(()))));
-        assert_eq!(event_loop.sessions[0].app.state.session.title, HELD_TITLE);
+        event_loop.sessions[0].follow_until(|app| app.state.session.title == CONTROLLER_TITLE);
         close_tabs(event_loop);
     }
 

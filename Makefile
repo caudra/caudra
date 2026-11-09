@@ -13,11 +13,26 @@ WEB_UI_FEATURES := $(if $(filter 1,$(WEB_UI)),--features caudra-serve/web-ui)
 
 include scripts/cargo-cache.mk
 
+# Cargo targets share one host-wide jobserver (scripts/host-jobserver.py) unless JOBSERVER is empty
+# or the caller already set CARGO_MAKEFLAGS. The flags are computed once, on the first Cargo target.
+JOBSERVER ?= 1
+CARGO_TARGETS := build check run test test-all test-mcp-servers lint lint-all lint-fix install \
+	install-fast gen-docs gen-docs-check workcell-build workcell-run workcell-release \
+	workcell-check-native workcell-doc-test
+ifeq ($(origin CARGO_MAKEFLAGS),undefined)
+ifneq ($(JOBSERVER),)
+ifneq ($(OS),Windows_NT)
+JOBSERVER_FLAGS = $(eval JOBSERVER_FLAGS := $$(shell $$(PYTHON) scripts/host-jobserver.py ensure))$(JOBSERVER_FLAGS)
+$(CARGO_TARGETS): export CARGO_MAKEFLAGS = $(JOBSERVER_FLAGS)
+endif
+endif
+endif
+
 export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-.PHONY: help hooks js-guest incremental-sweep install install-fast build check run test test-all test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest incremental-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -28,9 +43,12 @@ help:
 		'  make install-fast   Install using the release-fast profile' \
 		'  make hooks          Install the repository git hooks for every worktree' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
-		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 10G)' \
+		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 25G)' \
+		'  make jobserver-status  Show the free tokens of the build jobserver every checkout shares' \
+		'  make jobserver-reset   Restart the shared build jobserver with BUILD_JOBS tokens' \
 		'  make check          Type-check workspace tests' \
-		'  make lint           Run workspace Clippy with warnings denied' \
+		'  make lint           Run Clippy with warnings denied on the packages a change touches' \
+		'  make lint-all       Run workspace Clippy with warnings denied' \
 		'  make lint-fix       Apply Clippy fixes' \
 		'  make test           Build every test, then run those of changed crates and their dependents' \
 		'  make test-all       Run every workspace test with nextest' \
@@ -41,6 +59,7 @@ help:
 		'  make distribution-tests  Test build and distribution helpers' \
 		'  make formats-lint   Check every versioned const is listed in scripts/persisted-formats.toml' \
 		'  make formats-check  Check a patch keeps the persisted formats of its vX.Y.0' \
+		'  make features-lint  Check no dev-dependency turns on features of a workspace crate' \
 		'  make gen-docs       Regenerate canonical documentation' \
 		'  make gen-docs-check Check generated documentation' \
 		'  make sync-pstack    Refresh the bundled pstack (ARGS="--source <cursor/plugins checkout>")' \
@@ -60,7 +79,8 @@ help:
 		'Program arguments: make run ARGS="-- auth login"' \
 		'Test base: make test diffs against TEST_BASE, else the upstream branch, else main' \
 		'Web UI: Make builds embed it with bun, or from CAUDRA_WEB_UI_DIST; opt out with WEB_UI=0' \
-		'Compiler cache: Cargo runs through sccache when installed; opt out with SCCACHE='
+		'Compiler cache: Cargo runs through sccache when installed; opt out with SCCACHE=' \
+		'Build jobs: Cargo targets share BUILD_JOBS (default: CPU count) jobs across checkouts; opt out with JOBSERVER='
 
 hooks:
 	git config core.hooksPath "$$(dirname "$$(git rev-parse --path-format=absolute --git-common-dir)")/scripts/githooks"
@@ -70,6 +90,12 @@ js-guest:
 
 incremental-sweep:
 	$(PYTHON) scripts/sweep-incremental.py
+
+jobserver-status:
+	$(PYTHON) scripts/host-jobserver.py status
+
+jobserver-reset:
+	$(PYTHON) scripts/host-jobserver.py reset
 
 install: js-guest incremental-sweep
 	$(CARGO) install --locked --path . --force $(WEB_UI_FEATURES)
@@ -98,7 +124,12 @@ test-mcp-servers: export CARGO := $(CARGO)
 test-mcp-servers: js-guest incremental-sweep
 	$(PYTHON) scripts/mcp-servers.py test $(ARGS)
 
+lint: export CARGO := $(CARGO)
 lint: js-guest incremental-sweep
+	$(PYTHON) scripts/build-js-guest.py --lint
+	$(PYTHON) scripts/changed-lint.py $(WEB_UI_FEATURES)
+
+lint-all: js-guest incremental-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(CARGO) clippy --all --tests $(WEB_UI_FEATURES) -- -D warnings
 
@@ -127,11 +158,14 @@ distribution-tests:
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
 	$(PYTHON) scripts/test-changed-tests.py
+	$(PYTHON) scripts/test-changed-lint.py
+	$(PYTHON) scripts/test-host-jobserver.py
 	$(PYTHON) scripts/test-build-js-guest.py
 	$(PYTHON) scripts/test-build-attribution.py
 	$(PYTHON) scripts/test-install.py
 	$(PYTHON) scripts/test-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
+	$(PYTHON) scripts/test-feature-parity.py
 	$(PYTHON) scripts/test-web-ui-stamp.py
 	$(PYTHON) scripts/test-githooks.py
 
@@ -140,6 +174,9 @@ formats-lint:
 
 formats-check:
 	$(PYTHON) scripts/persisted-formats.py check
+
+features-lint:
+	$(PYTHON) scripts/feature-parity.py
 
 gen-docs: js-guest incremental-sweep
 	$(CARGO) run -p caudra-docgen
@@ -188,4 +225,4 @@ web-dev:
 web-e2e:
 	cd $(WEB_DIR) && $(BUN) run build && $(BUN) e2e/run.ts
 
-ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari
+ci: fmt-check lint-all pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint

@@ -178,15 +178,6 @@ impl App {
         }
     }
 
-    /// A queued prompt the agent loop picked up starts its run without
-    /// `start_run`, so it opens the run here. One it guided into a run already
-    /// open changes nothing.
-    pub(super) fn open_queued_run(&mut self) {
-        if self.state.session.meta.open_run.is_none() {
-            self.open_run(false);
-        }
-    }
-
     /// A run that ended on its own leaves nothing to resume. One a shutdown
     /// cut off stays open for the next start.
     pub(super) fn settle_open_run(&mut self) {
@@ -361,7 +352,7 @@ mod tests {
     use super::super::tasks::{
         WAKES_SUPPRESSED_RUNTIME_FAILED, WAKES_SUPPRESSED_STOP_REQUESTED, restored_wake_suppression,
     };
-    use super::super::tests::{agent_msg, streaming_app, test_app};
+    use super::super::tests::{agent_msg, start_queued_run, streaming_app, test_app};
     use super::RESUMED_NOTICE;
     use crate::components::DisplayRole;
 
@@ -593,6 +584,7 @@ mod tests {
                 images: Vec::new(),
             }
         };
+        start_queued_run(&mut app, 1);
 
         app.update(agent_msg(event));
 

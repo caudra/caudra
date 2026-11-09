@@ -94,7 +94,7 @@ type PendingPasses = Arc<Mutex<Vec<Pass>>>;
 /// Whoever shows the writer's notices: every front end sharing it.
 type Listeners = Arc<Mutex<Vec<flume::Sender<String>>>>;
 /// The pass the writer holds before, and what releases it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 type Gate = Arc<Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>>;
 
 /// Every state directory's writer this process shares, so one thread and one
@@ -253,23 +253,23 @@ pub struct SessionWriter {
     thread: JoinHandle<()>,
     generation: Arc<AtomicU64>,
     permission_mutations: flume::Sender<PermissionWrite>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     failing_save_sync: Mutex<Option<SessionError>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     gate: Gate,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     passes_asked: Mutex<Option<flume::Sender<()>>>,
 }
 
 /// Holds the writer before its next pass until dropped.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 #[must_use = "the writer resumes as soon as this drops"]
 pub struct WriterPause {
     _release: flume::Sender<()>,
     passes: flume::Receiver<()>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 impl WriterPause {
     /// Hears each pass asked of the writer since it was paused, as a save's
     /// barrier asks for one.
@@ -302,9 +302,9 @@ impl SessionWriter {
         let writer_passes = Arc::clone(&passes);
         let listeners: Listeners = Arc::new(Mutex::new(vec![warn_tx]));
         let writer_listeners = Arc::clone(&listeners);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         let gate: Gate = Arc::default();
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         let writer_gate = Arc::clone(&gate);
         let (wake, wake_rx) = flume::bounded::<()>(1);
         let wake = Arc::new(wake);
@@ -344,7 +344,7 @@ impl SessionWriter {
                     permission_mutations: permission_mutations_rx,
                 };
                 while wake_rx.recv().is_ok() {
-                    #[cfg(any(test, feature = "test-support"))]
+                    #[cfg(debug_assertions)]
                     hold_at_gate(&writer_gate);
                     writer.drain(&writer_pending, &writer_workspace_tabs, &writer_usage);
                 }
@@ -372,11 +372,11 @@ impl SessionWriter {
             thread,
             generation,
             permission_mutations,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(debug_assertions)]
             failing_save_sync: Mutex::default(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(debug_assertions)]
             gate,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(debug_assertions)]
             passes_asked: Mutex::default(),
         }
     }
@@ -427,7 +427,7 @@ impl SessionWriter {
 
     /// Holds the writer before its next pass, so what is queued meanwhile
     /// waits, until the returned guard drops.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn pause(&self) -> WriterPause {
         let (entered, on_entered) = flume::bounded(1);
         let (release, held) = flume::bounded(0);
@@ -446,7 +446,7 @@ impl SessionWriter {
 
     /// Makes the next `save_sync` fail with `error` without touching storage,
     /// as a locked database would.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn fail_next_save_sync(&self, error: SessionError) {
         *self
             .failing_save_sync
@@ -608,7 +608,7 @@ impl SessionWriter {
     /// wait on.
     pub fn save_acked(&self, session: Arc<StoredSession>) -> SaveAcknowledgment {
         let (done_tx, done_rx) = flume::bounded(1);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         if let Some(error) = self
             .failing_save_sync
             .lock()
@@ -678,7 +678,7 @@ impl SessionWriter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(pass(done));
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(debug_assertions)]
         if let Some(asked) = &*self.passes_asked.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = asked.send(());
         }
@@ -781,7 +781,7 @@ fn live(writers: &[(StateDir, Weak<SessionWriter>)], dir: &StateDir) -> Option<A
         .and_then(|(_, writer)| writer.upgrade())
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 fn hold_at_gate(gate: &Gate) {
     let held = gate.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((entered, released)) = held {

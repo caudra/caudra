@@ -494,7 +494,7 @@ impl SessionAutomations {
         self.tally().signals.input().cloned()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(debug_assertions)]
     pub fn signals<R>(&self, read: impl FnOnce(&mut SessionSignals) -> R) -> R {
         read(&mut self.tally().signals)
     }
@@ -927,6 +927,7 @@ await message("late");"#;
                     mode: Arc::new(|| AgentMode::Build),
                     subagent_cancels: Arc::new(CancelMap::new()),
                     features: FeatureFlags::all(),
+                    keep_record: None,
                 },
                 decisions: None,
             }

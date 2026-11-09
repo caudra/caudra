@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 pub type StoredSession = Session<HistoryItem, TokenUsage, ToolOutput>;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub mod testing;
 
 const RESUME_SCOPE_ERROR: &str =

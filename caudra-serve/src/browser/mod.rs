@@ -12,7 +12,7 @@ mod tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -39,6 +39,7 @@ use tokio::task;
 
 use crate::acp_socket::TicketReply;
 use crate::auth::Principal;
+use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::project_id;
@@ -46,7 +47,7 @@ use crate::projects::project_id;
 pub use reach::over_socket_reach;
 pub(crate) use service::Browsers;
 
-use reach::InProcess;
+use reach::{AGENT_CALL_TIMEOUT, InProcess};
 
 const INSTALL_PATH: &str = "/browser/install";
 const PORTS_PATH: &str = "/browser/ports";
@@ -62,6 +63,8 @@ const DOWNLOAD_PATH: &str = "/browser/{project}/downloads/{guid}";
 pub(crate) const DEVTOOLS_CSP: &str =
     "sandbox allow-scripts allow-popups allow-modals allow-downloads; frame-ancestors 'self'";
 const ASSET_CACHE: &str = "private, max-age=3600";
+/// Longer than DevTools' page takes to load its files on a busy machine.
+const DEVTOOLS_ASSET_WAIT: Duration = Duration::from_secs(60);
 /// The sandboxed frame's opaque origin loads DevTools' module scripts in CORS mode. The files are
 /// Chrome's own and hold no data, so any origin may read them.
 pub(crate) const ANY_ORIGIN: &str = "*";
@@ -261,10 +264,13 @@ async fn devtools_ticket(
 }
 
 /// Chrome's own DevTools files, from the project's running browser.
+/// Holds its connection, since the first file waits for DevTools' own page to load.
 async fn devtools_asset(
     State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
     Path((project, path)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
+    let _hold = lifetime.hold(DEVTOOLS_ASSET_WAIT);
     let browsers = state.projects.browsers();
     let browser = browsers
         .running(&project)
@@ -342,10 +348,14 @@ async fn listening(headers: HeaderMap) -> Json<Vec<ListeningPort>> {
 }
 
 /// One agent call from a terminal's session.
+/// Holds its connection past the connection's own lifetime: a call launches the browser or
+/// waits on a page, which takes seconds, longer still on a busy machine.
 async fn agent(
     State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
     Json(call): Json<AgentCall>,
 ) -> Json<AgentReply> {
+    let _hold = lifetime.hold(AGENT_CALL_TIMEOUT);
     Json(answer(state.projects.browsers(), call).await)
 }
 

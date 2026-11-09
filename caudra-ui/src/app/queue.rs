@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use caudra_agent::autopilot::ActionName;
-use caudra_agent::headless::SubmissionRefusal;
+use caudra_agent::headless::{SubmissionRefusal, Submitting};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, PLAN_TARGET_ERR, QueueControl,
-    QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval,
+    BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalRequest, PLAN_TARGET_ERR,
+    QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval, SessionCommand,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use caudra_agent::{AgentEvent, AgentInput, AgentMode};
@@ -18,7 +18,6 @@ use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_m
 use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{StoredMode, StoredPromptAdmission};
 
 use super::{Action, App, Status};
 
@@ -49,10 +48,11 @@ pub(crate) const MODE_DECISION_ERR: &str =
     "Plan submission needs a choice: keep editing, queue in Plan, or stop work and submit in Plan";
 const MODE_DECISION_STALE: &str = "Session work changed; submit again to choose how to enter Plan";
 pub(crate) const GOAL_SET: &str = "Goal set";
+const GOAL_CLEARED: &str = "Goal cleared";
 pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
 pub(super) const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
-const REMOTE_PROMPT: &str = "Prompt received";
+pub(crate) const REMOTE_PROMPT: &str = "Prompt received";
 /// The run an item names before the session queue tags it with the generation it waits under.
 pub(crate) const UNTAGGED_RUN: u64 = 0;
 
@@ -142,21 +142,11 @@ enum QueueTarget {
     Task(String),
 }
 
-/// A prompt a reopened session brought back from its saved queue. The run it
-/// waited behind is gone, so it waits for the user to send it.
-struct HeldPrompt {
-    id: QueueItemId,
-    prompt: PendingPrompt,
-    input: Option<Box<AgentInput>>,
-    editing: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct MessageQueue {
+    /// Its held lane is shown after the live lanes and never dispatched on its own, so the live
+    /// queue's emptiness, which gates every automatic run, ignores it.
     shared: Option<SessionQueue>,
-    /// Shown after the live lanes and never dispatched on their own, so the
-    /// live queue's emptiness, which gates every automatic run, ignores them.
-    held: Vec<HeldPrompt>,
     /// Set by a restore from the stored session, so the next flush holds what
     /// it brings back instead of dispatching it.
     hold_next_restore: bool,
@@ -170,72 +160,39 @@ impl MessageQueue {
         self.sender().is_some_and(QueueSender::controller_paused)
     }
 
-    fn held_changed(&self) {
-        if let Some(shared) = self.sender() {
-            shared.revision().advance();
-        }
-    }
-
     pub(super) fn hold_next_restore(&mut self) {
         self.hold_next_restore = true;
     }
 
-    fn hold(&mut self, prompts: Vec<PendingPrompt>) {
-        self.held_changed();
-        self.held = prompts
-            .into_iter()
-            .map(|prompt| HeldPrompt {
-                id: QueueItemId::new(),
-                prompt,
-                input: None,
-                editing: false,
-            })
-            .collect();
-        self.clamp_focus();
-    }
-
     pub(super) fn discard_held(&mut self) {
-        if !self.held.is_empty() {
-            self.held_changed();
+        if let Some(shared) = &self.shared {
+            shared.discard_held();
         }
-        self.held.clear();
         self.hold_next_restore = false;
     }
 
-    pub(crate) fn held_prompts(&self) -> impl Iterator<Item = &PendingPrompt> {
-        self.held.iter().map(|held| &held.prompt)
+    pub(crate) fn held_prompts(&self) -> impl Iterator<Item = PendingPrompt> {
+        self.shared.iter().flat_map(SessionQueue::held_prompts)
     }
 
-    fn held_prompt(&self, id: QueueItemId) -> Option<&PendingPrompt> {
-        self.held
-            .iter()
-            .find(|held| held.id == id)
-            .map(|held| &held.prompt)
-    }
-
-    fn take_held(&mut self, id: QueueItemId) -> Option<HeldPrompt> {
-        let index = self.held.iter().position(|held| held.id == id)?;
-        let prompt = self.held.remove(index);
-        self.held_changed();
-        self.clamp_focus();
-        Some(prompt)
-    }
-
-    fn held_entries(&self) -> impl Iterator<Item = QueueEntry<'static>> + '_ {
-        self.held.iter().map(|held| QueueEntry {
-            id: held.id,
-            text: Cow::Owned(held.prompt.text.clone()),
-            color: theme::current()
-                .tool_dim
-                .fg
-                .unwrap_or(theme::current().foreground),
-            editable: true,
-            movable: false,
-            can_move_up: false,
-            can_move_down: false,
-            admission: None,
-            held: true,
-        })
+    fn held_entries(&self) -> impl Iterator<Item = QueueEntry<'static>> {
+        self.snapshot_entries()
+            .into_iter()
+            .filter(|entry| entry.lane == QueueLane::Held)
+            .map(|held| QueueEntry {
+                id: held.id,
+                text: Cow::Owned(held.summary),
+                color: theme::current()
+                    .tool_dim
+                    .fg
+                    .unwrap_or(theme::current().foreground),
+                editable: true,
+                movable: false,
+                can_move_up: false,
+                can_move_down: false,
+                admission: None,
+                held: true,
+            })
     }
 
     /// What will run without the user sending it: every lane but the held one.
@@ -243,12 +200,14 @@ impl MessageQueue {
         self.sender().map_or(vec![], |s| s.panel_entries())
     }
 
-    pub(super) fn wake_dispatch(&self) {
-        if let Some(shared) = self.sender() {
-            shared.wake_dispatch();
-        }
-    }
+    /// Has the session's queue on `shared` from now on. A live respawn keeps holding what it
+    /// held, in place of what the new runtime restored; a restore holds what it brings back.
     pub(crate) fn set_shared(&mut self, shared: SessionQueue) {
+        if !self.hold_next_restore
+            && let Some(previous) = &self.shared
+        {
+            shared.adopt_held(previous);
+        }
         self.shared = Some(shared);
     }
 
@@ -292,48 +251,19 @@ impl MessageQueue {
         let message_id = if let Some(item) = self.take_id(id) {
             item.message_id()
         } else {
-            self.take_held(id)?.input.and_then(|input| input.message_id)
+            let removal = self.shared.as_ref()?.unhold(id)?;
+            self.clamp_focus();
+            removal.message_id
         };
         Some(QueueRemoval { id, message_id })
     }
 
     pub(crate) fn hold_item(&mut self, id: QueueItemId) -> bool {
-        if !self.live_entries().iter().any(|entry| {
-            entry.id == id && entry.editable && entry.admission != Some(PromptAdmission::Interrupt)
-        }) {
-            return false;
+        let held = self.shared.as_ref().is_some_and(|shared| shared.hold(id));
+        if held {
+            self.select(id);
         }
-        let Some(QueueItem::Message {
-            text,
-            paste_ranges,
-            input,
-            admission,
-            prepared,
-            controller,
-            ..
-        }) = self.take_id(id)
-        else {
-            return false;
-        };
-        self.held.push(HeldPrompt {
-            id,
-            prompt: PendingPrompt {
-                text,
-                paste_ranges,
-                images: input.images.clone(),
-                admission,
-                mode: Some(if input.mode.is_planning() {
-                    StoredMode::Plan
-                } else {
-                    StoredMode::Build
-                }),
-                controller,
-            },
-            input: prepared.then_some(input),
-            editing: false,
-        });
-        self.select(id);
-        true
+        held
     }
 
     pub(crate) fn take_id(&mut self, id: QueueItemId) -> Option<QueueItem> {
@@ -381,18 +311,9 @@ impl MessageQueue {
     }
 
     pub(crate) fn snapshot_entries(&self) -> Vec<QueueEntrySnapshot> {
-        let mut entries = self
-            .sender()
-            .map_or_else(Vec::new, QueueSender::snapshot_entries);
-        entries.extend(self.held.iter().map(|held| QueueEntrySnapshot {
-            id: held.id,
-            message_id: held.input.as_ref().and_then(|input| input.message_id),
-            lane: QueueLane::Held,
-            controller: held.prompt.controller.clone(),
-            summary: held.prompt.text.clone(),
-            editing: held.editing,
-        }));
-        entries
+        self.shared
+            .as_ref()
+            .map_or_else(Vec::new, SessionQueue::entries)
     }
 
     #[cfg(test)]
@@ -405,74 +326,27 @@ impl MessageQueue {
     }
 
     pub(crate) fn begin_edit(&mut self, id: QueueItemId) -> Option<InputState> {
-        if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
-            if held.editing {
-                return None;
-            }
-            held.editing = true;
-            let input = InputState::new(
-                InputDraft {
-                    text: held.prompt.text.clone(),
-                    paste_ranges: held.prompt.paste_ranges.clone(),
-                },
-                held.prompt.images.clone(),
-            );
-            self.held_changed();
-            return Some(input);
-        }
-        self.sender()?.begin_edit(id).map(Into::into)
+        self.shared.as_ref()?.begin_edit(id).map(Into::into)
     }
 
     pub(crate) fn edit_prepared(&mut self, id: QueueItemId, replacement: Box<AgentInput>) -> bool {
-        if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
-            if held.editing || replacement.is_blank() {
-                return false;
-            }
-            held.prompt.text.clone_from(&replacement.message);
-            held.prompt.images.clone_from(&replacement.images);
-            held.prompt.paste_ranges.clear();
-            match &mut held.input {
-                Some(input) => input.replace_content(*replacement),
-                None => held.input = Some(replacement),
-            }
-            self.held_changed();
-            return true;
-        }
-        self.sender()
+        self.shared
+            .as_ref()
             .is_some_and(|shared| shared.edit_prepared(id, *replacement))
     }
 
     pub(crate) fn finish_edit(&mut self, id: QueueItemId, message: QueuedMessage) -> bool {
-        if message.text.trim().is_empty() {
-            return false;
-        }
-        if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
-            if let Some(input) = &mut held.input {
-                input.message.clone_from(&message.text);
-                input.images.clone_from(&message.images);
-                input.mentions.clone_from(&message.mentions);
-                input.commits.clone_from(&message.commits);
-            }
-            held.prompt.text = message.text;
-            held.prompt.images = message.images;
-            held.prompt.paste_ranges = message.paste_ranges;
-            held.editing = false;
-            self.held_changed();
-            return true;
-        }
-        self.sender()
-            .is_some_and(|shared| shared.finish_edit(id, message))
+        !message.text.trim().is_empty()
+            && self
+                .shared
+                .as_ref()
+                .is_some_and(|shared| shared.finish_edit(id, message))
     }
 
     pub(crate) fn cancel_edit(&mut self, id: QueueItemId) -> bool {
-        if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
-            if held.editing {
-                held.editing = false;
-                self.held_changed();
-            }
-            return true;
-        }
-        self.sender().is_some_and(|shared| shared.cancel_edit(id))
+        self.shared
+            .as_ref()
+            .is_some_and(|shared| shared.cancel_edit(id))
     }
 
     pub(crate) fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
@@ -577,10 +451,10 @@ impl App {
     ) -> bool {
         let draft = self
             .queue
-            .held
-            .iter()
-            .find(|held| held.id == id && held.input.is_none() && !held.editing)
-            .map(|held| held.prompt.clone());
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.held(id))
+            .and_then(|(prompt, input)| input.is_none().then_some(prompt));
         let replacement = if let Some(draft) = draft {
             let mut input = self.restored_submission(draft).input;
             input.replace_content(*replacement);
@@ -622,7 +496,7 @@ impl App {
             .collect()
     }
 
-    fn finish_queue_removal(&mut self, id: QueueItemId) {
+    pub(super) fn finish_queue_removal(&mut self, id: QueueItemId) {
         if self.replacement_item == Some(id) {
             self.replacement_item = None;
             self.status = if self.cancelling_run.is_some() || !self.queue.live_entries().is_empty()
@@ -1461,9 +1335,9 @@ impl App {
         mem::replace(&mut self.pending_plan_submission, pending)
     }
 
-    /// Why the app refuses any submission now, as [`Self::submission_error`] checks it ahead of
-    /// what the submission holds, so the session's runtime refuses a goal alike. The delivery
-    /// fence is left out: the runtime checks it as its run gate.
+    /// Why the app refuses a submission now, as [`Self::submission_error`] checks it ahead of
+    /// what the submission holds, so the session's runtime refuses alike. A pending plan choice
+    /// refuses only a goal: a controller's prompt queues behind the choice.
     pub(crate) fn submission_refusal(&self) -> SubmissionRefusal {
         let choosing = Arc::clone(&self.plan_choice_pending);
         let sandbox = self
@@ -1472,11 +1346,14 @@ impl App {
             .workspace_binding()
             .and_then(|binding| binding.sandbox_record());
         let gate = Arc::clone(&self.sandbox_live.network_gate);
-        Arc::new(move || {
-            if choosing.load(Ordering::Relaxed) {
+        let stop_latch = Arc::clone(&self.background_delivery.stop_latch);
+        Arc::new(move |submitting| {
+            if submitting == Submitting::Goal && choosing.load(Ordering::Relaxed) {
                 return Some(MODE_DECISION_PENDING);
             }
-            sandbox.and_then(|id| NetworkGate::shared_blocker(&gate, id))
+            stop_latch
+                .refusal()
+                .or_else(|| sandbox.and_then(|id| NetworkGate::shared_blocker(&gate, id)))
         })
     }
 
@@ -1501,7 +1378,7 @@ impl App {
                 return Some(MODE_DECISION_PENDING);
             }
         }
-        if let Some(error) = self.background_delivery.fence.admission_error() {
+        if let Some(error) = self.background_delivery.stop_latch.refusal() {
             return Some(error);
         }
         if let Some(reason) = self.sandbox_network_dispatch_blocker() {
@@ -1553,6 +1430,15 @@ impl App {
         outcome
     }
 
+    /// Hears that the session's runtime took a person's prompt from another controller,
+    /// which names that controller as a prompt submitted here does.
+    pub(crate) fn hear_person_prompt(&mut self, prompter: Option<&Controller>) {
+        self.rearm_background();
+        if let Some(prompter) = prompter {
+            self.controller_notice(REMOTE_PROMPT, &prompter.label);
+        }
+    }
+
     /// True when a submitted prompt waits in the queue instead of starting a
     /// run, which is also when it can guide or replace the current one.
     pub(super) fn prompt_defers(&self) -> bool {
@@ -1600,16 +1486,12 @@ impl App {
                 return SubmitOutcome::Rejected(GOAL_SUBMISSION_ERR);
             }
             self.flush_goal_log();
-            self.flash(GOAL_SET.into());
+            self.announce_own_goal();
         }
         if submission.input.mode.is_planning() && self.state.plan.is_ready() {
             self.answer_plan_escalation(ActionName::Revise);
         }
         if deferred && submission.goal.is_some() {
-            self.main_chat().push(DisplayMessage::new(
-                DisplayRole::Notice,
-                GOAL_KICKOFF_NOTICE.into(),
-            ));
             if admission == PromptAdmission::Interrupt {
                 return SubmitOutcome::Replacing {
                     effects: self.replace_run_with_goal_kickoff(),
@@ -1791,6 +1673,42 @@ impl App {
         self.admit_submission(submission, PromptAdmission::Queue)
     }
 
+    /// Tells the session's controllers, the tab among them, the goal the tab admitted itself.
+    /// With no runtime to tell them, the tab shows it at once.
+    fn announce_own_goal(&mut self) {
+        let announced =
+            self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Announce { reply }));
+        if let Some(Err(error)) = &announced {
+            tracing::warn!(%error, "failed to announce the goal the tab set");
+        }
+        if !matches!(announced, Some(Ok(())))
+            && let Some(condition) = self.state.goal.active_condition()
+        {
+            self.show_goal_set(condition);
+        }
+    }
+
+    /// Shows the goal the session pursues now, and that its first run waits on the work in
+    /// hand when it does.
+    pub(super) fn show_goal_set(&mut self, condition: String) {
+        self.shown_goal = Some(condition);
+        self.flash(GOAL_SET.into());
+        if self.state.goal.kickoff_pending() {
+            self.main_chat().push(DisplayMessage::new(
+                DisplayRole::Notice,
+                GOAL_KICKOFF_NOTICE.into(),
+            ));
+        }
+    }
+
+    pub(super) fn show_goal_cleared(&mut self) {
+        let message = match self.shown_goal.take() {
+            Some(condition) => format!("{GOAL_CLEARED}: {condition}"),
+            None => GOAL_CLEARED.into(),
+        };
+        self.flash(message);
+    }
+
     /// Deferred path: the agent is busy, so park the message and let
     /// `QueueItemConsumed` draw it once the agent picks it up. Returns
     /// false when there is no shared queue, meaning the message was dropped.
@@ -1921,18 +1839,16 @@ impl App {
                 PendingPrompt::from_stored(prompt, admission)
             })
             .collect();
-        if mem::take(&mut self.queue.hold_next_restore) {
-            let held = meta
-                .held_queued_messages
-                .iter()
-                .map(|prompt| PendingPrompt::from_stored(prompt, StoredPromptAdmission::Queue))
-                .chain(queued.drain(..))
-                .collect();
-            self.queue.hold(held);
-        }
+        let restoring = mem::take(&mut self.queue.hold_next_restore);
         let Some(shared) = self.queue.shared.clone() else {
             return;
         };
+        if restoring {
+            shared.discard_held();
+            shared.restore(meta);
+            queued.clear();
+            self.queue.clamp_focus();
+        }
         let delivery = if self.state.session.meta.queued_messages_together {
             QueueDelivery::TogetherNextTurn
         } else {
@@ -1980,22 +1896,22 @@ impl App {
         submission
     }
 
-    /// Sends a held prompt as though it had just been typed: it starts a run
-    /// when the session is idle and waits in the queue when it is not.
+    /// Sends a held prompt on as one queued now, which the session starts at once when it is
+    /// idle. A prompt restored without its input is drafted against the session as it is now.
     pub(super) fn send_held_queue_item(&mut self, id: QueueItemId) -> Vec<Action> {
-        let Some(prompt) = self.queue.held_prompt(id).cloned() else {
+        let Some((shared, (prompt, input))) = self
+            .queue
+            .shared
+            .clone()
+            .and_then(|shared| shared.held(id).map(|held| (shared, held)))
+        else {
             self.flash(ALREADY_SENT_ERR.into());
             return Vec::new();
         };
-        let submission = match self
-            .queue
-            .held
-            .iter()
-            .find(|held| held.id == id)
-            .and_then(|held| held.input.clone())
-        {
+        let drafted = input.is_none();
+        let submission = match input {
             Some(input) => PromptSubmission {
-                input,
+                input: Box::new(input),
                 prepared: true,
                 text: prompt.text,
                 paste_ranges: prompt.paste_ranges,
@@ -2004,11 +1920,25 @@ impl App {
             },
             None => self.restored_submission(prompt),
         };
-        let outcome = self.admit_submission(submission, PromptAdmission::Queue);
-        if !matches!(outcome, SubmitOutcome::Rejected(_)) {
-            self.queue.take_held(id);
+        if let Some(error) = self.submission_error(&submission) {
+            self.flash(error.into());
+            return Vec::new();
         }
-        self.handle_submit_outcome(outcome)
+        if submission.controller.is_none() && self.plan_submission_conflicts(&submission.input) {
+            self.queue.remove_id(id);
+            return self
+                .handle_submit_outcome(SubmitOutcome::NeedsModeDecision(Box::new(submission)));
+        }
+        if drafted && !shared.edit_prepared(id, *submission.input) {
+            self.flash(ALREADY_SENT_ERR.into());
+            return Vec::new();
+        }
+        match shared.release(id) {
+            Ok(Some(_)) => self.queue.clamp_focus(),
+            Ok(None) => self.flash(ALREADY_SENT_ERR.into()),
+            Err(error) => self.flash(queue_refusal(error).into()),
+        }
+        Vec::new()
     }
 
     pub(super) fn queue_compact(&mut self) {
@@ -2020,9 +1950,8 @@ impl App {
         }
     }
 
-    /// Agent reached a deferred message: time to draw the bubble. Restored
-    /// queue items start runs without `start_run`, so this is where the app
-    /// learns the agent is busy. Immediate-dispatch items skip this event,
+    /// Agent reached a deferred message: time to draw the bubble. The run it starts already
+    /// began as the session reported starting it. Immediate-dispatch items skip this event,
     /// so no dedup needed.
     pub(super) fn on_queue_item_consumed(
         &mut self,
@@ -2030,38 +1959,24 @@ impl App {
         display: String,
         images: Arc<[ImageSource]>,
     ) {
-        if self.replacement_item == Some(id) {
-            self.replacement_item = None;
-            self.cancelling_run = None;
-            self.rearm_background();
-        }
-        self.automation_queue_consumed();
-        self.open_queued_run();
-        self.goal_deferred = false;
-        self.autopilot_checkin_due = false;
-        self.state.goal.end_wait();
+        self.settle_replacement(|replacement| replacement == id);
         self.queue.clamp_focus();
-        self.status = Status::Streaming;
         self.main_chat().show_user_prompt(display, images);
     }
 
     pub(super) fn on_queue_batch_consumed(&mut self, items: &[caudra_agent::QueueConsumedItem]) {
-        if self
-            .replacement_item
-            .is_some_and(|id| items.iter().any(|item| item.id == id))
-        {
+        self.settle_replacement(|replacement| items.iter().any(|item| item.id == replacement));
+        self.queue.clamp_focus();
+        self.main_chat().show_consumed_prompts(items);
+    }
+
+    /// Ends the cancel an interrupt started once its replacement is taken.
+    fn settle_replacement(&mut self, taken: impl Fn(QueueItemId) -> bool) {
+        if self.replacement_item.is_some_and(taken) {
             self.replacement_item = None;
             self.cancelling_run = None;
             self.rearm_background();
         }
-        self.automation_queue_consumed();
-        self.open_queued_run();
-        self.goal_deferred = false;
-        self.autopilot_checkin_due = false;
-        self.state.goal.end_wait();
-        self.queue.clamp_focus();
-        self.status = Status::Streaming;
-        self.main_chat().show_consumed_prompts(items);
     }
 
     /// Immediate path: kick off the agent and draw the bubble in the same
@@ -2204,6 +2119,7 @@ impl App {
         if !mem::take(&mut self.run_id_issued) {
             self.run_id += 1;
         }
+        self.own_run = Some(self.run_id);
         self.begin_run(
             started_by,
             !input.message.is_empty() || !input.images.is_empty() || input.resume,
@@ -2322,16 +2238,19 @@ mod tests {
     use std::time::Duration;
 
     use caudra_agent::session::control::{
-        ControlCapabilities, Controller, SessionCommand, SessionController, SessionRequest,
+        CancelTarget, ControlCapabilities, Controller, SessionCommand, SessionController,
+        SessionRequest,
     };
+    use caudra_agent::session::scheduler::STOP_FAILED_REFUSAL;
     use caudra_agent::{AgentMode, McpPromptRef, PromptAdmission};
     use caudra_providers::{DocumentSource, Message};
     use caudra_storage::id::CaudraId;
-    use caudra_storage::sessions::StoredMode;
+    use caudra_storage::sessions::{SessionMeta, StoredMode, StoredQueuedPrompt};
     use test_case::test_case;
 
-    use super::{PendingPrompt, QueueItem, QueuedMessage, SubmitOutcome};
+    use super::{QueueItem, QueueItemId, QueueLane, QueuedMessage, SubmitOutcome, Submitting};
     use crate::agent::shared_queue;
+    use crate::app::App;
     use crate::app::session::ClientStateSink;
     use crate::app::tests::test_app;
     use crate::app::{Mode, Status};
@@ -2345,6 +2264,81 @@ mod tests {
     const PROMPT: &str = "test:held";
     const EXPECTED_QUEUED: &str = "prepared input was not queued";
     const EXPECTED_MESSAGE: &str = "held input was not delivered";
+    const RUNTIME_LATCH_IGNORED: &str =
+        "while the runtime's last stop failed, a submission is refused and Esc retries the stop";
+
+    fn typed(text: &str) -> QueuedMessage {
+        QueuedMessage {
+            text: text.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }
+    }
+
+    #[test_case(false; "a_stop_that_went_through")]
+    #[test_case(true; "a_failed_stop")]
+    fn the_runtimes_failed_stop_refuses_a_submission_until_esc_retries_it(latched: bool) {
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
+        let mut app = test_app();
+        app.state.mode = Mode::Build;
+        app.session_runtime = Some(Arc::new(control));
+        if latched {
+            app.background_delivery.stop_latch.settle_for_test(false);
+        }
+
+        let outcome = app.submit_prompt(typed(TEXT));
+        let refusal = app.submission_refusal();
+        let runtime_refusals = [Submitting::Goal, Submitting::Prompt].map(|kind| refusal(kind));
+        let shown = app.run_id;
+        let cancelled = app.handle_cancel();
+
+        let refused = matches!(outcome, SubmitOutcome::Rejected(STOP_FAILED_REFUSAL));
+        let stop_targets: Vec<CancelTarget> = requests
+            .try_iter()
+            .filter_map(|request| match request {
+                SessionRequest::Command(SessionCommand::CancelRun { target, .. }) => Some(target),
+                _ => None,
+            })
+            .collect();
+        let stop_aimed_at = if latched {
+            CancelTarget::Current
+        } else {
+            CancelTarget::Run(shown)
+        };
+        assert_eq!(refused, latched, "{RUNTIME_LATCH_IGNORED}");
+        assert_eq!(
+            runtime_refusals,
+            [latched.then_some(STOP_FAILED_REFUSAL); 2],
+            "{RUNTIME_LATCH_IGNORED}"
+        );
+        assert_eq!(stop_targets, [stop_aimed_at], "{RUNTIME_LATCH_IGNORED}");
+        assert_eq!(cancelled.is_empty(), latched, "{RUNTIME_LATCH_IGNORED}");
+    }
+
+    /// Holds `text`, saved in `mode`, in the app's queue as a reopened session brings it back.
+    fn hold_restored(app: &App, text: &str, mode: Option<StoredMode>) -> QueueItemId {
+        app.queue.shared.as_ref().unwrap().restore(&SessionMeta {
+            held_queued_messages: vec![StoredQueuedPrompt {
+                text: text.into(),
+                mode,
+                images: Vec::new(),
+                paste_ranges: Vec::new(),
+            }],
+            ..SessionMeta::default()
+        });
+        held_ids(app)[0]
+    }
+
+    fn held_ids(app: &App) -> Vec<QueueItemId> {
+        app.queue
+            .snapshot_entries()
+            .into_iter()
+            .filter(|entry| entry.lane == QueueLane::Held)
+            .map(|entry| entry.id)
+            .collect()
+    }
 
     #[test_case(false; "accepted")]
     #[test_case(true; "rejected")]
@@ -2384,14 +2378,7 @@ mod tests {
         let (control, requests) = SessionController::channel(ControlCapabilities::all());
         let mut app = test_app();
         app.client_state_sink = Some(ClientStateSink::new(Arc::new(control)));
-        app.queue.hold(vec![PendingPrompt {
-            text: TEXT.into(),
-            images: Vec::new(),
-            paste_ranges: Vec::new(),
-            admission: PromptAdmission::Queue,
-            mode: None,
-            controller: None,
-        }]);
+        hold_restored(&app, TEXT, None);
         let picked = match app.state.applied_mode {
             Mode::Build => Mode::Plan,
             Mode::Plan => Mode::Build,
@@ -2410,9 +2397,11 @@ mod tests {
             .last()
             .expect(KEPT);
         assert_eq!(state.mode, Some(StoredMode::from(picked)), "{KEPT}");
+        let mut saved = SessionMeta::default();
+        app.queue.shared.as_ref().unwrap().save(&mut saved);
         assert_eq!(
-            state
-                .held
+            saved
+                .held_queued_messages
                 .iter()
                 .map(|prompt| prompt.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2426,15 +2415,7 @@ mod tests {
         let mut app = test_app();
         let (queue, _) = shared_queue::queue();
         app.queue.set_shared(queue);
-        app.queue.hold(vec![PendingPrompt {
-            text: TEXT.into(),
-            images: Vec::new(),
-            paste_ranges: Vec::new(),
-            admission: PromptAdmission::Queue,
-            mode: Some(StoredMode::Build),
-            controller: None,
-        }]);
-        let id = app.queue.held[0].id;
+        let id = hold_restored(&app, TEXT, Some(StoredMode::Build));
         let mut replacement = app.build_agent_input(&QueuedMessage {
             text: EDITED.into(),
             images: Vec::new(),
@@ -2445,7 +2426,8 @@ mod tests {
         replacement.fast = !app.state.fast;
         replacement.message_id = Some(CaudraId::generate());
         assert!(app.edit_main_queue_item(id, Box::new(replacement)));
-        let input = app.queue.held[0].input.as_ref().unwrap();
+        let (_, input) = app.queue.shared.as_ref().unwrap().held(id).unwrap();
+        let input = input.unwrap();
         assert_eq!(input.mode, AgentMode::Build);
         assert_eq!(input.fast, app.state.fast);
         assert!(input.message_id.is_none());
@@ -2500,11 +2482,11 @@ mod tests {
         let expected = replacement.clone();
         assert!(app.queue.edit_prepared(receipt.id, Box::new(replacement)));
         assert!(receiver.claim_idle(app.queue.generation()).is_empty());
-        let held = &app.queue.held[0];
-        assert_eq!(held.id, receipt.id);
-        assert_eq!(held.prompt.controller.as_ref(), Some(&controller));
-        assert_eq!(held.prompt.text, expected.message);
-        let input = held.input.as_ref().unwrap();
+        assert_eq!(held_ids(&app), [receipt.id]);
+        let (prompt, input) = app.queue.shared.as_ref().unwrap().held(receipt.id).unwrap();
+        assert_eq!(prompt.controller.as_ref(), Some(&controller));
+        assert_eq!(prompt.text, expected.message);
+        let input = input.unwrap();
         assert_eq!(input.message_id, original.message_id);
         assert_eq!(input.fast, original.fast);
         assert_eq!(input.documents, expected.documents);

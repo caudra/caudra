@@ -38,16 +38,17 @@ use caudra_agent::session::changes::{
     RestoreReport, RestoreStep, files_pending, resolve_revert_target,
 };
 use caudra_agent::session::control::{
-    BEING_REMOVED, ClientState, ControlError, ControlReply, ForkInto, RecoveredQueue,
-    RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl, TransitionReceipt,
+    BEING_REMOVED, ClientState, ControlError, ControlReply, FORK_WHILE_CANCELLING, ForkInto,
+    RecoveredQueue, RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl,
+    TransitionReceipt,
 };
+pub(crate) use caudra_agent::session::persist::session_has_content;
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionRecord};
 use caudra_agent::session_fork::{
     BeforePrompt, ForkTarget, before_prompt, fork_title, history_output_ids, last_prompt,
 };
 use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
-use caudra_automation::event::StartedBy;
 use caudra_config::Feature;
 use caudra_providers::{
     AgentError, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model,
@@ -80,7 +81,7 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 /// Below this many restored subagents a resume never pays for a thread.
 const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
-pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
+pub(crate) const REVERT_BUSY_MSG: &str = FORK_WHILE_CANCELLING;
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
 const REWIND_UNAVAILABLE: &str = "Selected turn is no longer available";
 
@@ -102,7 +103,8 @@ impl ClientStateSink {
     /// Client state is UI state only, and each save of it costs the runtime a write and an
     /// fsync, so a change reaches the runtime at most once per `soft_delay`, as the App's own
     /// writes of it do.
-    fn offer(&mut self, state: ClientState, soft_delay: Duration) {
+    fn offer(&mut self, mut state: ClientState, soft_delay: Duration) {
+        self.keep_once_kept(&mut state);
         if let Some((offered, at)) = &self.offered
             && (*offered == state || at.elapsed() < soft_delay)
         {
@@ -113,10 +115,20 @@ impl ClientStateSink {
 
     /// Hands the runtime `state` at once, answered once a save holding it, and every save the
     /// runtime queued before it, is stored.
-    fn save(&mut self, state: ClientState) -> SaveAcknowledgment {
+    fn save(&mut self, mut state: ClientState) -> SaveAcknowledgment {
+        self.keep_once_kept(&mut state);
         let (reply, saved) = ControlReply::channel();
         self.send(state, reply);
         saved.into()
+    }
+
+    /// The runtime keeps the record for good once a state asked it to, so every later state
+    /// says so too, and a checkpoint after a kept save is the state already sent.
+    fn keep_once_kept(&self, state: &mut ClientState) {
+        state.keeps_record |= self
+            .offered
+            .as_ref()
+            .is_some_and(|(offered, _)| offered.keeps_record);
     }
 
     fn send(&mut self, state: ClientState, reply: ControlReply<()>) {
@@ -283,52 +295,6 @@ fn appended_len(merged: &HistorySnapshot, snapshot: &HistorySnapshot) -> Option<
 /// Whether `envelope` comes from the session's own run, not a task, workflow or subagent's.
 fn at_top_level(envelope: &Envelope) -> bool {
     envelope.subagent.is_none() && envelope.task.is_none() && envelope.workflow.is_none()
-}
-
-/// The one content check: `App::checkpoint` saves a session only when this
-/// holds, and the shutdown report reuses it to say which tabs were saved, so
-/// the report and the disk can never disagree.
-pub(crate) fn session_has_content(session: &AppSession, default_mode: StoredMode) -> bool {
-    !session.messages().is_empty()
-        || session.meta.input_draft.is_some()
-        || !session.meta.input_draft_images.is_empty()
-        || !session.meta.queued_messages.is_empty()
-        || !session.meta.held_queued_messages.is_empty()
-        || !session.meta.unsent_subagent_messages.is_empty()
-        || session.meta.active_goal.is_some()
-        || session.meta.goal_result.is_some()
-        || session.meta.pending_revert.is_some()
-        || !session.meta.structured_permission_rules.is_empty()
-        || session
-            .meta
-            .system_prompt_profile
-            .as_deref()
-            .is_some_and(|profile| profile != caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME)
-        // A new session opens in `default_mode`, so only leaving it is a
-        // choice worth keeping an otherwise empty session for.
-        || session.meta.mode.is_some_and(|mode| mode != default_mode)
-        // A name, a subscription, or a group membership is how peers and scripts
-        // reach the session, so it is worth keeping before the first message. An
-        // inbound policy is not.
-        || session.meta.peer_controls.as_ref().is_some_and(|controls| {
-            controls.handle.is_some()
-                || !controls.topics.is_empty()
-                || controls.broadcasts
-                || !controls.groups.is_empty()
-        })
-        // An armed schedule fires in a session nobody has typed in yet.
-        || session
-            .meta
-            .automations
-            .as_ref()
-            .is_some_and(|controls| !controls.armed.is_empty())
-        // Engaging autopilot is a choice, and its log needs the session's row.
-        // An engagement that ended keeps nothing on its own.
-        || session
-            .meta
-            .autopilot
-            .as_ref()
-            .is_some_and(|stored| stored.engaged)
 }
 
 impl App {
@@ -544,10 +510,9 @@ impl App {
         self.settle_cancelled_compaction(envelope);
     }
 
-    /// Takes in the runs the session started, each before any event of it. The app accepts the
-    /// workflow completions a run took in once its save holds them, and a run no prompt started
-    /// begins here as the app begins the runs it starts. A start below the app's current run is
-    /// one the app already moved past.
+    /// Takes in the runs the session started, each before any event of it. A run the app did
+    /// not start itself begins here as the app begins the runs it starts, whoever prompted it. A
+    /// start below the app's current run is one the app already moved past.
     fn follow_run_starts(&mut self) {
         while let Some(run) = self
             .run_starts
@@ -558,10 +523,7 @@ impl App {
             if !(self.run_id..LEARNING_EVENT_RUN_ID).contains(&run.run_id) {
                 continue;
             }
-            for origin in run.workflow_events {
-                self.workflow.record_claim(origin);
-            }
-            if let Some(started_by) = run.started_by.filter(|by| *by != StartedBy::User) {
+            if let Some(started_by) = run.started_by.filter(|_| self.own_run != Some(run.run_id)) {
                 self.begin_session_run(run.run_id, started_by);
             }
         }
@@ -670,7 +632,7 @@ impl App {
             unsent_steers,
             recovered_queue,
             mode,
-            held,
+            keeps_record: _,
         } = self.client_state();
         let queued = recovered_queue.unwrap_or_else(|| {
             let prompts = self.queue.pending_prompts();
@@ -712,7 +674,11 @@ impl App {
             queued_messages: queued.prompts,
             queued_message_admissions: queued.admissions,
             queued_messages_together: queued.together,
-            held_queued_messages: held,
+            held_queued_messages: self
+                .queue
+                .held_prompts()
+                .map(|prompt| prompt.stored())
+                .collect(),
             unsent_subagent_messages: unsent_steers,
             thinking: Some(state.thinking.clone().into()),
             fast: state.fast,
@@ -751,8 +717,8 @@ impl App {
     }
 
     /// What this tab keeps that its session's runtime does not: the composer's draft, the
-    /// guidance it has not sent a task yet, a mode it picked that no run has taken yet, the
-    /// prompts it holds back, and the prompts it recovered from a runtime that let them go.
+    /// guidance it has not sent a task yet, a mode it picked that no run has taken yet, and the
+    /// prompts it recovered from a runtime that let them go.
     pub(crate) fn client_state(&self) -> ClientState {
         let draft = self.input_box.draft();
         ClientState {
@@ -794,17 +760,15 @@ impl App {
                 together: self.recoverable_queue_together,
             }),
             mode: (self.state.mode != self.state.applied_mode).then(|| self.state.mode.into()),
-            held: self
-                .queue
-                .held_prompts()
-                .map(PendingPrompt::stored)
-                .collect(),
+            keeps_record: self.conversation_permissions.is_published(),
         }
     }
 
     /// Saves the session as it stands, answered once it is stored. A runtime that writes the
     /// record saves it with the tab's client state, behind every save it queued, since a write
-    /// of the tab's own would collide with the runtime's.
+    /// of the tab's own would collide with the runtime's. The tab waits on this save before it
+    /// publishes, moves or hands the session off, so the record is stored whatever it holds
+    /// and kept from then on, as the tab's own writer stores it.
     pub(crate) fn save_answered(&mut self) -> SaveAcknowledgment {
         self.save_answered_as(Arc::clone(&self.state.session))
     }
@@ -812,10 +776,26 @@ impl App {
     /// [`Self::save_answered`], with `session` what the tab's own writer saves. A runtime that
     /// writes the record saves its own, which took the change `session` holds already.
     pub(crate) fn save_answered_as(&mut self, session: Arc<AppSession>) -> SaveAcknowledgment {
+        self.store_answered(session, true)
+    }
+
+    /// [`Self::save_answered`] with the client state a checkpoint offers: a runtime that drops
+    /// an empty record drops this one.
+    #[cfg(test)]
+    pub(crate) fn offer_answered(&mut self) -> SaveAcknowledgment {
+        self.store_answered(Arc::clone(&self.state.session), false)
+    }
+
+    fn store_answered(
+        &mut self,
+        session: Arc<AppSession>,
+        keeps_record: bool,
+    ) -> SaveAcknowledgment {
         if let Some(writer) = &self.record_writer {
             return writer.save_acked(session);
         }
-        let state = self.client_state();
+        let mut state = self.client_state();
+        state.keeps_record |= keeps_record;
         match &mut self.client_state_sink {
             Some(sink) => sink.save(state),
             None => ControlReply::<()>::channel().1.into(),
@@ -917,9 +897,8 @@ impl App {
         self.execution_mode = None;
         self.task_host = None;
         self.task_continuation = None;
-        self.release_background_claims();
+        self.background_delivery.invalidate();
         self.task_interactions = super::tasks::TaskInteractions::default();
-        self.background_saved_revision = None;
         self.automatic_wakes_suppressed = true;
         self.cancel_queue_edit();
         self.review.discard();
@@ -2928,17 +2907,25 @@ fn now_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{appended_len, reachable_subagent_ids, tool_call_ids};
+    use super::{ClientStateSink, appended_len, reachable_subagent_ids, tool_call_ids};
+    use caudra_agent::session::control::{
+        ClientState, ControlCapabilities, SessionCommand, SessionController, SessionRequest,
+    };
     use caudra_agent::{HistorySnapshot, ToolOutput};
     use caudra_providers::{ContentBlock, HistoryItem, Message, Role, expand_message};
     use caudra_storage::sessions::{StoredSubagent, StoredSubagentOutcome};
     use serde_json::{Value, json};
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use test_case::test_case;
 
     const MERGED_LEN: usize = 2;
+    const DRAFT: &str = "a draft typed after the kept save";
+    const ONLY_CLIENT_STATE: &str = "the sink sends the runtime only client state";
+    const REDUNDANT_SAVE: &str =
+        "a checkpoint equal to the kept save but for the keep must not send another save";
+    const RECORD_DROPPED: &str = "every state after a kept save must keep the record";
     const APPENDED_LEN_MSG: &str =
         "only a same-run extension of the merged ids may skip the full merge";
     const CHAIN_LENGTH: usize = 128;
@@ -3284,6 +3271,38 @@ mod tests {
             appended_len(&merged, &candidate(&merged)),
             expected,
             "{APPENDED_LEN_MSG}"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_after_a_kept_save_sends_nothing_new_and_keeps_the_record() {
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
+        let mut sink = ClientStateSink::new(Arc::new(control));
+        drop(sink.save(ClientState {
+            keeps_record: true,
+            ..ClientState::default()
+        }));
+
+        sink.offer(ClientState::default(), Duration::ZERO);
+        sink.offer(
+            ClientState {
+                draft: Some(DRAFT.into()),
+                ..ClientState::default()
+            },
+            Duration::ZERO,
+        );
+
+        let sent: Vec<ClientState> = requests
+            .try_iter()
+            .map(|request| match request {
+                SessionRequest::Command(SessionCommand::SaveClientState { state, .. }) => *state,
+                _ => panic!("{ONLY_CLIENT_STATE}"),
+            })
+            .collect();
+        assert_eq!(sent.len(), 2, "{REDUNDANT_SAVE}");
+        assert!(
+            sent.iter().all(|state| state.keeps_record),
+            "{RECORD_DROPPED}"
         );
     }
 }

@@ -28,6 +28,7 @@ Caudra is the complete coding agent: steerable subagents, built-in token savings
 - No inline magic numbers or strings
 - In tests const error/status messages and assert against the shared constant
 - Add #[derive(Copy)] only on structs with 1 primitive field
+- Gate test hooks that other crates' tests call with `#[cfg(debug_assertions)]`, never with a feature that a dev-dependency turns on. Such a feature builds the crate and every crate above it twice
 - NO TRIVIAL COMMENTS
 
 ## Testing
@@ -35,12 +36,14 @@ Caudra is the complete coding agent: steerable subagents, built-in token savings
 Cheapest first, and scope to the crate you touched while iterating:
 
 - `make check` (or `cargo check -p <crate> --tests`)
-- `make lint` - `cargo clippy --all --tests -- -D warnings`
+- `make lint` - Clippy with warnings denied on the crates that own changed files; `make lint-all` runs `cargo clippy --all --tests -- -D warnings`
 - `cargo nextest run -p <crate> -E 'test(/<pattern>/)'` while iterating
 - `make test` before handoff. It builds every test binary, then runs the tests of the crates you changed and of every crate that depends on them
 - `make test-all` - `cargo nextest run --workspace`, for CI and integration gates
 
-`make test` diffs against the merge base with `TEST_BASE`. When `TEST_BASE` is unset, it uses the branch's upstream, else `main`. It also counts uncommitted and untracked files. It runs every test when the change touches `Cargo.lock`, a `Cargo.toml`, a `build.rs`, `.config/`, `scripts/`, or `workcell/crates/js-guest/`. Its `rdeps` filter follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that spawn the binary and tests that read `docs/content`. `make test-all` still runs them.
+`make test` diffs against the merge base with `TEST_BASE`. When `TEST_BASE` is unset, it uses the branch's upstream, else `main`. It also counts uncommitted and untracked files. It runs every test when the change touches `Cargo.lock`, a `Cargo.toml`, a `build.rs`, a `clippy.toml`, a `rust-toolchain.toml`, `.cargo/`, `.config/`, `scripts/`, or `workcell/crates/js-guest/`. Its `rdeps` filter follows Cargo dependencies, so it misses tests that reach code only at run time, such as the web e2e specs that spawn the binary and tests that read `docs/content`. `make test-all` still runs them.
+
+On Unix, nextest gives each run a fresh `XDG_CACHE_HOME` (`scripts/nextest-cache-dir.py`), so tests never read the model catalog or other files cached in your own cache directory. A test binary run by hand still reads them, and starts slower.
 
 Read `Makefile` for more. It requires GNU Make, Bash, and Python 3. On Windows, use Git Bash and install GNU Make separately. Python defaults to `python3`, overridable with `make PYTHON=python <target>`. Pass Cargo flags through `ARGS='...'`, such as `make build ARGS='--release'`. `run` passes arguments to Cargo, so use `make run ARGS='-- auth login'` for Caudra arguments.
 
@@ -48,11 +51,13 @@ Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJ
 
 Make targets build with `--features caudra-serve/web-ui`, so they need bun on `PATH` or a stamped `CAUDRA_WEB_UI_DIST`. `WEB_UI=0` builds without the web UI.
 
-Dev and test builds share one profile, so never add settings under `[profile.test]`: any difference compiles every crate twice. Workspace crates build incrementally with line tables in split debuginfo; dependencies are optimized and cached by `sccache`. Compiling Make targets trim incremental caches to `INCREMENTAL_CACHE_SIZE` (default 10G per target dir; `make incremental-sweep`). For a debugger, set `CARGO_PROFILE_DEV_DEBUG=2`; to debug into a dep, set `[profile.dev.package.<name>] debug = true`.
+Dev and test builds share one profile, so never add settings under `[profile.test]`: any difference compiles every crate twice. Workspace crates build incrementally with line tables in split debuginfo; dependencies are optimized and cached by `sccache`. Compiling Make targets trim incremental caches to `INCREMENTAL_CACHE_SIZE` (default 25G per target dir; `make incremental-sweep`). For a debugger, set `CARGO_PROFILE_DEV_DEBUG=2`; to debug into a dep, set `[profile.dev.package.<name>] debug = true`.
 
 Every member depends on the hakari-managed `workspace-hack` so `-p` and `--workspace` builds resolve the same dependency features. After changing dependencies, run `cargo hakari generate` and `cargo hakari manage-deps`; a new member gets its line from `manage-deps`.
 
 Make uses `sccache` when it is installed (`scripts/cargo-cache.mk`); `SCCACHE=` opts out. Never share `CARGO_TARGET_DIR` between worktrees.
+
+Make's Cargo targets share one jobserver across every checkout on the host (`scripts/host-jobserver.py`, `BUILD_JOBS` tokens, default the CPU count). `JOBSERVER=` opts out, `make jobserver-status` shows free tokens, and `make jobserver-reset` restarts it, which applies a changed `BUILD_JOBS`. Tokens an interrupted build kept come back on the next Make target once no build has the pipe open (Linux). Plain Cargo ignores it unless you export `CARGO_MAKEFLAGS="$(python3 scripts/host-jobserver.py ensure)"`.
 
 For long, serial mutation campaigns, measure speed and disk use, and clean up campaign-created caches. Test narrowly and fail fast, but run remaining relevant tests before declaring survivors.
 

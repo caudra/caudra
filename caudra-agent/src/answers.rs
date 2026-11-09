@@ -110,6 +110,10 @@ impl AnswerBroker {
         self.lock().pending.contains_key(request_id)
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.lock().pending.is_empty()
+    }
+
     pub fn is_open(&self) -> bool {
         !self.lock().closed
     }
@@ -118,6 +122,15 @@ impl AnswerBroker {
     pub fn close(&self) {
         let mut requests = self.lock();
         requests.closed = true;
+        Self::close_pending(&mut requests);
+    }
+
+    /// Closes every question waiting for an answer, as a stop does, and keeps taking new ones.
+    pub fn withdraw_pending(&self) {
+        Self::close_pending(&mut self.lock());
+    }
+
+    fn close_pending(requests: &mut Requests) {
         for (request_id, pending) in requests.pending.drain() {
             pending
                 .events

@@ -962,10 +962,21 @@ impl<L: Listener<Addr: Into<Peer>>> Pool<L> {
                         }
                     } => {
                         connection.as_mut().graceful_shutdown();
-                        time::timeout(DRAIN_BUDGET, connection).await.unwrap_or_else(|_| {
+                        let stopped = async {
+                            stop.cancelled().await;
+                            time::sleep(DRAIN_BUDGET).await;
+                        };
+                        let dropped = async {
+                            tokio::select! {
+                                () = lifetime.drained(DRAIN_BUDGET) => {}
+                                () = stopped => {}
+                            }
                             tracing::debug!("dropped a connection that did not wind down");
-                            Ok(())
-                        })
+                        };
+                        tokio::select! {
+                            result = connection => result,
+                            () = dropped => Ok(()),
+                        }
                     }
                 };
                 if let Err(error) = result {

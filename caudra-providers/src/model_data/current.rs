@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use caudra_models::{ImageModel, Snapshot};
+use caudra_models::{ImageModel, Provider, Snapshot};
 use jiff::Timestamp;
 
 use crate::decision_pricing::DecisionModelEntry;
@@ -11,20 +11,29 @@ use crate::providers::catalog::CatalogData;
 use super::{bundled, convert};
 
 static CURRENT: OnceLock<RwLock<Arc<Current>>> = OnceLock::new();
-static BUNDLED_MANIFESTS: LazyLock<&'static [ProviderManifest]> =
-    LazyLock::new(|| convert::manifests(bundled::snapshot().payload.providers, &[]).0);
+static BUNDLED_MANIFESTS: OnceLock<&'static [ProviderManifest]> = OnceLock::new();
+
+fn bundled_manifests(providers: impl FnOnce() -> Vec<Provider>) -> &'static [ProviderManifest] {
+    BUNDLED_MANIFESTS.get_or_init(|| convert::manifests(providers(), &[]).0)
+}
 
 fn registry() -> &'static RwLock<Arc<Current>> {
-    CURRENT.get_or_init(|| RwLock::new(Arc::new(Current::from_snapshot(initial_snapshot()))))
+    CURRENT.get_or_init(|| RwLock::new(Arc::new(initial_current(initial_snapshot))))
 }
 
 /// Selects the bundled data before any lookup, for reproducible maintainer tools.
 pub fn initialize_bundled() {
-    CURRENT.get_or_init(|| RwLock::new(Arc::new(Current::from_snapshot(bundled::snapshot()))));
+    CURRENT.get_or_init(|| RwLock::new(Arc::new(initial_current(|bundled| bundled))));
 }
 
-fn initial_snapshot() -> Snapshot {
+/// Decodes the bundled snapshot once for both the incumbent manifests and the startup pick.
+fn initial_current(pick: impl FnOnce(Snapshot) -> Snapshot) -> Current {
     let bundled = bundled::snapshot();
+    let incumbent = bundled_manifests(|| bundled.payload.providers.clone());
+    Current::with_incumbent(pick(bundled), incumbent)
+}
+
+fn initial_snapshot(bundled: Snapshot) -> Snapshot {
     #[cfg(not(test))]
     return super::refresh::startup_snapshot(bundled);
     #[cfg(test)]
@@ -44,8 +53,12 @@ pub struct Current {
 }
 
 impl Current {
+    #[cfg(test)]
     pub(crate) fn from_snapshot(snapshot: Snapshot) -> Self {
-        Self::with_incumbent(snapshot, &BUNDLED_MANIFESTS)
+        Self::with_incumbent(
+            snapshot,
+            bundled_manifests(|| bundled::snapshot().payload.providers),
+        )
     }
 
     fn with_incumbent(snapshot: Snapshot, incumbent: &[ProviderManifest]) -> Self {

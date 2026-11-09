@@ -566,7 +566,7 @@ fn is_image_name(path: &str) -> bool {
         })
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(debug_assertions)]
 pub mod test_support {
     use std::borrow::Cow;
     use std::fs;
