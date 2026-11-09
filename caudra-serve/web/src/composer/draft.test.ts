@@ -23,6 +23,7 @@ import {
   largePaste,
   promptBlocks,
   fileMention,
+  worktreeFileMention,
   draftFromBlocks,
   readAttachment,
   MAX_PDF_BYTES,
@@ -211,6 +212,18 @@ test("file mention links encode paths and survive a rewind with image and docume
     uri: "file:///project%20space/src/a%20%23%3F.ts"
   })
   expect(promptBlocks(draftFromBlocks(blocks))).toEqual(blocks)
+})
+
+test.each([
+  ["/repo", "src/a.ts", "src/a.ts", "file:///repo/src/a.ts"],
+  ["/repo/web", "web/src/a.ts", "src/a.ts", "file:///repo/web/src/a.ts"],
+  ["/repo/web", "website/a.ts", null, null],
+  ["/repo/web", "README.md", null, null],
+  ["/elsewhere", "src/a.ts", null, null]
+])("a worktree file in session folder %s at %s is linked relative to it", (cwd, path, name, uri) => {
+  const mention = worktreeFileMention(cwd, "/repo", path)
+  if (name === null) expect(mention).toBeNull()
+  else expect(mention).toMatchObject({ name, block: { type: "resource_link", name, uri } })
 })
 
 test("every attachment gets an id on a page served over plain HTTP", async () => {

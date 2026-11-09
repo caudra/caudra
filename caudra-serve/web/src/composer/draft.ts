@@ -199,6 +199,15 @@ export function fileMention(cwd: string, path: string): Attachment | null {
   }
 }
 
+/** Links `path`, relative to the worktree at `root`, for a session working
+ * in `cwd`, or null when the file lies outside `cwd`. */
+export function worktreeFileMention(cwd: string, root: string, path: string): Attachment | null {
+  if (cwd === root) return fileMention(cwd, path)
+  if (!cwd.startsWith(`${root}/`)) return null
+  const prefix = `${cwd.slice(root.length + 1)}/`
+  return path.startsWith(prefix) ? fileMention(cwd, path.slice(prefix.length)) : null
+}
+
 export function draftFromBlocks(blocks: ContentBlock[]): Draft {
   const text: string[] = []
   const attachments: Attachment[] = []

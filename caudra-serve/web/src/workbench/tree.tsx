@@ -3,9 +3,12 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 import { ChevronDownIcon, ChevronRightIcon, FileIcon, FolderIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { worktreeKey } from "@/center/model"
+import { CHAT_TAB, worktreeKey } from "@/center/model"
+import { worktreeFileMention, type Attachment } from "@/composer/draft"
 import { Button } from "@/components/ui/button"
+import { usePhoneLayout } from "@/hooks/use-mobile"
 import { undoToast } from "@/lib/toast"
+import { usePanel } from "@/router"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
@@ -23,6 +26,15 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
   const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored } = workbench
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
+  const phone = usePhoneLayout()
+  const { sessionId, setPanel } = usePanel()
+  const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd : undefined)
+  const addAttachments = useApp(state => state.addAttachments)
+  const focusTab = useApp(state => state.focusCenterTab)
+  const addToChat = (attachment: Attachment) => {
+    if (sessionId && addAttachments(sessionId, [attachment])) toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(CHAT_TAB); if (phone) setPanel("chat") } } })
+    setMenu(null)
+  }
   const open = (path: string, pin = false) => openInTab.file(worktreeRefOf(worktree), path, { pin })
   const closeTabs = (from: string) => {
     const key = keyOf(worktree)
@@ -55,6 +67,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
     if (!row.expanded) void loadChildren(row.path)
   }
   const parent = menu === "root" || menu === null ? "" : menu.kind === "directory" ? `${menu.path}/` : menu.path.slice(0, menu.path.lastIndexOf("/") + 1)
+  const mention = sessionId && cwd && menu && menu !== "root" && menu.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, menu.path) : undefined
   const hasDrafts = (path: string) => Object.values(workbench.documents).some(document => (document.path === path || document.path.startsWith(`${path}/`)) && (dirty(document) || document.saving))
   const create = (directory: boolean) => {
     setAction({ title: directory ? "New folder" : "New file", description: "Enter a path relative to this worktree.", initial: parent, action: "Create", run: async path => {
@@ -108,6 +121,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
       <div className="flex flex-wrap">
         <button className="wb-action" onClick={() => create(false)}>New file</button><button className="wb-action" onClick={() => create(true)}>New folder</button>
         {menu !== "root" && <>
+          {mention !== undefined && <button className="wb-action" disabled={!mention} onClick={() => { if (mention) addToChat(mention) }}>Add to chat</button>}
           <button className="wb-action" onClick={() => { void copyText(menu.path).then(() => toast("Path copied")).catch(() => toast.error("Could not copy the path")); setMenu(null) }}>Copy path</button>
           <button className="wb-action" disabled={hasDrafts(menu.path)} onClick={() => {
             const from = menu.path
@@ -124,6 +138,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
             setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => { await client.delete(path, includeIgnored); closeTabs(path); await workbench.refresh() } })
             setMenu(null)
           }}>Delete</button>
+          {mention === null && <p className="px-2 text-xs text-muted-foreground">Add to chat works only for files in the session's directory.</p>}
           {hasDrafts(menu.path) && <p className="px-2 text-xs text-muted-foreground">Save or close unsaved tabs before renaming or deleting.</p>}
         </>}
       </div>
