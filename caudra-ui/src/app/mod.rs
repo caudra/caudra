@@ -1961,7 +1961,8 @@ impl App {
     /// Follows what the session's runtime put in force. A quota measured on another model's
     /// provider no longer answers for the session. A mode another controller picked replaces
     /// the one this tab picked and no run took yet, so the tab's client state never writes it
-    /// back over that pick. One the runtime only repeats leaves a later pick of the tab alone.
+    /// back over that pick, and the plan it planned in becomes the tab's. One the runtime only
+    /// repeats leaves a later pick of the tab alone.
     pub(crate) fn mirror_selection(&mut self, selection: &SessionSelection) {
         if selection.model != self.session_selection.model {
             self.usage_slot.store(None);
@@ -1971,6 +1972,7 @@ impl App {
         {
             self.state.mode = Mode::from(mode);
             self.state.applied_mode = self.state.mode;
+            self.state.plan.follow(mode);
         }
         self.session_selection.clone_from(selection);
     }
