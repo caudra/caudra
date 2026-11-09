@@ -122,7 +122,7 @@ impl Recorded {
     fn controller_reverts(&mut self) -> RestoreOutcome {
         let item_id = self.prompt();
         self.controls()
-            .control(0, |reply| SessionCommand::Revert {
+            .apply_own(0, |reply| SessionCommand::Revert {
                 item_id,
                 mode: RestoreMode::Files,
                 reply,
@@ -243,7 +243,7 @@ fn a_restore_releases_the_file_revert_previewed_before_it() {
 
     recorded
         .controls()
-        .control(0, |reply| SessionCommand::Transition {
+        .apply_own(0, |reply| SessionCommand::Transition {
             transition: Transition::Restore {
                 history,
                 rewrite_generation,

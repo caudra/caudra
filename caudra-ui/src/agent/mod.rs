@@ -18,10 +18,9 @@ use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::{ReconcileReport, RestoreReport};
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
-    AutomationControl, AutomationFuture, ControlCapabilities, ControlError, ControlReply,
-    Controller, QueueControl, RunControl, SessionCommand, SessionControl, SessionController,
-    SessionModel, SessionRequest, TaskControl, TaskFuture, TaskOperation, TaskTarget, Transition,
-    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, QueueControl,
+    RunControl, SessionCommand, SessionControl, SessionModel, Transition, TransitionReceipt,
+    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::PeerSlot;
 use caudra_agent::session::scheduler::DeliveryReport;
@@ -41,9 +40,9 @@ use caudra_agent::{
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 #[cfg(test)]
 use caudra_providers::Message;
+use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
 use caudra_storage::thinking::StoredThinking;
 use caudra_workflow::{WorkflowError, WorkflowRequest};
@@ -99,8 +98,6 @@ pub(crate) struct AgentHandles {
     /// The controller the tab holds the session's next turn as, until the app is ready for it.
     turn_gate: CaudraId,
     runtimes: SessionRuntimes,
-    pub(crate) session_control: SessionController,
-    pub(crate) control_rx: flume::Receiver<SessionRequest>,
     pub(crate) agent_rx: NativeSubscription,
     /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
     /// from the session. Off for every tab until a tab replays more than one run from its
@@ -182,22 +179,6 @@ impl AgentHandles {
             .capabilities()
             .supports(&UnsupportedControl::ClientState)
             .then(|| Arc::clone(&self.control))
-    }
-}
-
-impl SessionControl for AgentHandles {
-    fn capabilities(&self) -> ControlCapabilities {
-        self.session_control.capabilities()
-    }
-
-    fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
-        self.session_control.request(request)
-    }
-}
-
-impl TaskControl for AgentHandles {
-    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
-        self.session_control.task_control(target, operation)
     }
 }
 
@@ -293,18 +274,12 @@ impl AgentHandles {
             .ok_or("the host attached no session")?;
         let turn_gate = CaudraId::generate();
         queue.allow_next_turn(turn_gate, true);
-        let (session_control, control_rx) =
-            SessionController::channel(ControlCapabilities::matching(|capability| {
-                *capability != UnsupportedControl::ClientState
-            }));
         let background_wake = resources.load().background.clone().map(BackgroundWake::new);
         let handles = Self {
             control,
             session: Mutex::new(session),
             turn_gate,
             runtimes,
-            session_control,
-            control_rx,
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
             cut_at_ceiling,

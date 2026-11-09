@@ -158,7 +158,7 @@ use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
 };
-use crate::app::step::{Landed, Restore};
+use crate::app::step::{Landed, Restore, Step};
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
     App, Msg, Notification, PreparedSessionReset, QueuedMessage, session_has_content, turn_response,
@@ -718,7 +718,6 @@ struct SessionRuntime {
     app: Box<App>,
     lease: Arc<SessionLease>,
     handles: AgentHandles,
-    handling_control: bool,
     shell_tx: flume::Sender<ShellEvent>,
     shell_rx: flume::Receiver<ShellEvent>,
     last_status: SessionStatus,
@@ -828,6 +827,14 @@ impl SessionRuntime {
 
     fn stepping(&self) -> bool {
         self.app.stepping()
+    }
+
+    /// Whether a revert, unrevert or rewind of the session's waits to land.
+    fn restore_pending(&self) -> bool {
+        matches!(
+            self.app.step,
+            Some(Step::Restore { .. } | Step::RuntimeRestore { .. })
+        )
     }
 
     /// Runs the agent of the fresh session the app reset to, under `lease`,
@@ -2081,7 +2088,6 @@ impl SpawnCtx {
             app,
             lease,
             handles,
-            handling_control: false,
             shell_tx,
             shell_rx,
             last_status: SessionStatus::Idle,
@@ -3334,7 +3340,7 @@ impl<'t> EventLoop<'t> {
                 return;
             }
         };
-        if let Err(error) = self.start_remote_cd(index, previous, Box::new(change)) {
+        if let Err(error) = self.sessions[index].start_remote_cd(previous, Box::new(change)) {
             self.sessions[index].app.flash(error.to_string());
         }
     }
@@ -4985,7 +4991,7 @@ impl<'t> EventLoop<'t> {
             .then_some(runtime.id());
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {
-                let actions = self.controlled_input(self.focused, msg);
+                let actions = self.sessions[self.focused].handle_native_input(msg);
                 self.dispatch(self.focused, actions);
             }
             let runtime = &mut self.sessions[self.focused];
@@ -5422,14 +5428,13 @@ impl<'t> EventLoop<'t> {
             idx,
             &self.ctx.permissions.project_cwd(),
         );
-        let transitions =
-            match control::prepare_workspace_rebind(&mut self.sessions, &moving, &self.ctx) {
-                Ok(transitions) => transitions,
-                Err(error) => {
-                    self.sessions[idx].app.flash(error.to_string());
-                    return false;
-                }
-            };
+        let transitions = match control::prepare_workspace_rebind(&self.sessions, &moving) {
+            Ok(transitions) => transitions,
+            Err(error) => {
+                self.sessions[idx].app.flash(error.to_string());
+                return false;
+            }
+        };
         for &index in &moving {
             self.sessions[index].close_peer();
         }
@@ -6164,10 +6169,10 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::Btw(question) => {
-                self.start_own_aside(idx, |app| app.start_btw(question));
+                self.sessions[idx].app.start_btw(question);
             }
             Action::Catchup(focus) => {
-                self.start_own_aside(idx, |app| app.start_catchup(&focus));
+                self.sessions[idx].app.start_catchup(&focus);
             }
             Action::Extract => {
                 let chat = self.sessions[idx].handles.model_slot.load_full();
