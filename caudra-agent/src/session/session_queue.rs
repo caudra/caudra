@@ -871,6 +871,35 @@ mod tests {
         id
     }
 
+    /// A controller's withdrawal and the runtime's claim of its prompt, in either order: exactly
+    /// one of them takes it.
+    #[test_case(true ; "a_withdrawal_before_the_claim")]
+    #[test_case(false ; "a_claim_before_the_withdrawal")]
+    fn a_withdrawal_and_a_claim_take_a_prompt_once(withdraw_first: bool) {
+        let (queue, receiver, _) = announcing();
+        let owner = Controller {
+            id: CaudraId::generate(),
+            label: PROMPT.into(),
+        };
+        let id = queue
+            .submit(prompt(PROMPT), PromptAdmission::Queue, Some(owner.clone()))
+            .unwrap();
+
+        let (withdrawn, claimed) = if withdraw_first {
+            let withdrawn = queue.withdraw_controller(owner.id);
+            (withdrawn, claimed_ids(&receiver))
+        } else {
+            let claimed = claimed_ids(&receiver);
+            (queue.withdraw_controller(owner.id), claimed)
+        };
+
+        assert_ne!(
+            withdrawn.removed.iter().any(|item| item.id == id),
+            claimed.contains(&id)
+        );
+        assert!(queue.entries().is_empty());
+    }
+
     #[test]
     fn a_steer_after_moving_past_the_running_run_waits_for_the_next() {
         let (queue, receiver, _) = announcing();
