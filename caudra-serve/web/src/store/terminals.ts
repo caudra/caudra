@@ -16,6 +16,9 @@ import {
   type TerminalSocket,
 } from "@/terminal/link"
 import type { Progress } from "@/terminal/osc"
+import { DEFAULT_PREDICT, PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
+
+export const PREDICT_KEY = "caudra-terminal-predict"
 
 /** Opens the socket of `node`'s terminal `id` with a ticket. */
 export type OpenNodeTerminalSocket = (id: number, ticket: string, events: SocketEvents, node: NodeId) => TerminalSocket
@@ -62,6 +65,10 @@ export interface TerminalsState {
   /** Keyed by [`terminalKey`]; a terminal nothing was said of has none. */
   terminalStatus: Record<string, TerminalStatus>
   updateTerminalStatus: (id: number, node: NodeId, change: Partial<TerminalStatus>) => void
+  /** When every terminal shows typing before the shell echoes it, kept
+   * in this browser. */
+  terminalPredict: PredictSetting
+  setTerminalPredict: (setting: PredictSetting) => void
 }
 
 export const NOT_LINKED_REFUSAL = "This machine is not linked now."
@@ -123,6 +130,15 @@ export function terminalRefusal(
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function savedPredict(storage: TokenStorage): PredictSetting {
+  try {
+    const saved = storage.getItem(PREDICT_KEY)
+    return PREDICT_SETTINGS.find((setting) => setting === saved) ?? DEFAULT_PREDICT
+  } catch {
+    return DEFAULT_PREDICT
+  }
 }
 
 const defaultSocket: OpenNodeTerminalSocket = (id, ticket, events, node) =>
@@ -244,6 +260,15 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
         const after = { ...before, ...change }
         if (Object.entries(change).every(([field, value]) => before[field as keyof TerminalStatus] === value)) return
         set({ terminalStatus: { ...get().terminalStatus, [key]: after } })
+      },
+      terminalPredict: savedPredict(deps.storage),
+      setTerminalPredict: (setting) => {
+        set({ terminalPredict: setting })
+        try {
+          deps.storage.setItem(PREDICT_KEY, setting)
+        } catch {
+          // Private browsing and full storage keep the setting for this page only.
+        }
       },
     }
   }

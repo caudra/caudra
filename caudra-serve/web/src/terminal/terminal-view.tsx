@@ -14,6 +14,8 @@ import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/e
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { webLinkHandler } from "@/terminal/links"
 import { attachOsc, PromptMarks, type TerminalNotification } from "@/terminal/osc"
+import { PredictionOverlay } from "@/terminal/overlay"
+import { type Grid, type PredictEvent, shown as predicted, startPredictor, step } from "@/terminal/predict"
 import { pageRenderer } from "@/terminal/renderer"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
@@ -34,6 +36,9 @@ const DEFAULT_TITLE = "Terminal"
 const PROMPT_JUMPS: Record<string, -1 | 1> = { ArrowUp: -1, ArrowDown: 1 }
 /** How often a terminal that shows checks how long the server was silent. */
 const SILENCE_CHECK_MS = 1000
+/** How often a terminal ages its predictions and reads the round trip. */
+const PREDICT_TICK_MS = 250
+const ALTERNATE_BUFFER = "alternate"
 
 /** Whether the page coming back may hand the keyboard to the terminal on
  * `screen`: not while a dialog is open, nor away from a field the reader was
@@ -106,6 +111,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const control = useRef(false)
   const visible = useRef(shown)
   const linked = useRef<TerminalLink | null>(null)
+  const predict = useRef<(event: PredictEvent) => void>(() => undefined)
   const [controlHeld, setControlHeld] = useState(false)
   const [silence, setSilence] = useState<string | null>(null)
   const [touch] = useState(() => matchMedia(COARSE_POINTER).matches)
@@ -113,6 +119,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const updateStatus = useApp((state) => state.updateTerminalStatus)
   const focusTab = useApp((state) => state.focusCenterTab)
+  const predictSetting = useApp((state) => state.terminalPredict)
+  const latestSetting = useRef(predictSetting)
   useEffect(() => {
     const element = host.current
     if (element === null) {
@@ -132,6 +140,26 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     xterm.loadAddon(fit)
     openWithNonce(xterm, element)
     drawWithWebgl(xterm)
+    element.style.setProperty("--terminal-font", FONT_FAMILY)
+    element.style.setProperty("--terminal-font-size", `${FONT_SIZE}px`)
+    let predictor = startPredictor(latestSetting.current)
+    const overlay = new PredictionOverlay(xterm)
+    predict.current = (event) => {
+      predictor = step(predictor, event)
+      overlay.draw(predicted(predictor, performance.now()))
+    }
+    const grid: Grid = {
+      get cols() {
+        return xterm.cols
+      },
+      char: ({ x, y }) => xterm.buffer.active.getLine(y)?.getCell(x)?.getChars() ?? "",
+    }
+    const typedIn = (data: string, seq: number | null) => {
+      if (seq === null) return
+      const buffer = xterm.buffer.active
+      const cursor = { x: buffer.cursorX, y: buffer.baseY + buffer.cursorY }
+      predict.current({ kind: "typed", data, seq, cursor, grid, now: performance.now() })
+    }
     let title = DEFAULT_TITLE
     let lastNotified = -Infinity
     const alert = (notification: TerminalNotification | null) => {
@@ -165,7 +193,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
           }
         },
         cwd: (cwd) => updateStatus(id, node, { cwd }),
-        prompt: () => undefined,
+        prompt: (state) => predict.current({ kind: "prompt", state }),
       },
       marks
     )
@@ -178,15 +206,30 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       if (line !== null) xterm.scrollToLine(line)
       return false
     })
-    const link = linkTerminal(id, { write: (output, drawn) => xterm.write(output, drawn) }, node)
+    const link = linkTerminal(
+      id,
+      {
+        write: (output, drawn) => xterm.write(output, drawn),
+        echoed: (seq) => predict.current({ kind: "echoed", seq, grid }),
+      },
+      node
+    )
     link.show(seen(visible.current))
     linked.current = link
     const typed = xterm.onData((data) => {
-      link.input(control.current ? withControl(data) : data)
+      const input = control.current ? withControl(data) : data
+      typedIn(input, link.input(input))
       control.current = false
       setControlHeld(false)
     })
-    const binary = xterm.onBinary((data) => link.input(Uint8Array.from(data, (char) => char.charCodeAt(0))))
+    const binary = xterm.onBinary((data) => typedIn(data, link.input(Uint8Array.from(data, (char) => char.charCodeAt(0)))))
+    const switched = xterm.buffer.onBufferChange((buffer) => predict.current({ kind: "screen", alternate: buffer.type === ALTERNATE_BUFFER }))
+    const resized = xterm.onResize(() => predict.current({ kind: "resize" }))
+    const ticking = window.setInterval(() => {
+      const rtt = link.rtt
+      if (rtt !== null) predict.current({ kind: "rtt", srtt: rtt.srtt })
+      predict.current({ kind: "tick", now: performance.now() })
+    }, PREDICT_TICK_MS)
     let size = ""
     const refit = () => {
       if (element.clientWidth === 0 || element.clientHeight === 0) {
@@ -215,14 +258,23 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       linked.current = null
       focus.current = () => undefined
       press.current = () => undefined
+      predict.current = () => undefined
       observer.disconnect()
+      window.clearInterval(ticking)
       typed.dispose()
       binary.dispose()
+      switched.dispose()
+      resized.dispose()
+      overlay.dispose()
       osc.dispose()
       link.dispose()
       xterm.dispose()
     }
   }, [id, node, linkTerminal, resizeTerminal, updateStatus, focusTab])
+  useEffect(() => {
+    latestSetting.current = predictSetting
+    predict.current({ kind: "setting", setting: predictSetting })
+  }, [predictSetting])
   useEffect(() => {
     visible.current = shown
     linked.current?.show(seen(shown))

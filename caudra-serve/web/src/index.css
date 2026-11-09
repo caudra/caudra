@@ -135,6 +135,17 @@ body { overflow: hidden; }
 .app-header { padding-top: env(safe-area-inset-top); }
 .bottom-bar { padding-bottom: env(safe-area-inset-bottom); }
 button, [role="button"] { touch-action: manipulation; }
+.terminal-prediction {
+  display: flex;
+  align-items: center;
+  background: #000;
+  color: #fff;
+  font-family: var(--terminal-font);
+  font-size: var(--terminal-font-size);
+  white-space: pre;
+  pointer-events: none;
+}
+.terminal-prediction-underlined { text-decoration: underline; }
 :where(a, button, summary, [role="button"], [role="tab"], [role="treeitem"], [role="option"], [role="combobox"], [role="separator"], [tabindex]):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;

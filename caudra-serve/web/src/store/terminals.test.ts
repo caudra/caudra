@@ -10,6 +10,7 @@ import {
   NO_TERMINALS_REFUSAL,
   NOT_LINKED_REFUSAL,
   NO_STATUS,
+  PREDICT_KEY,
   shownTerminals,
   terminalKey,
   terminalTab,
@@ -18,6 +19,7 @@ import {
 } from "@/store"
 import { terminalPath, terminalsPath, type TerminalInfo } from "@/terminal/api"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
+import { DEFAULT_PREDICT } from "@/terminal/predict"
 
 const TERMINALS_PATH = terminalsPath()
 
@@ -247,4 +249,16 @@ test("a new terminal starts on the machine of the picked row, else of the open s
   store.setState({ group: { root: PICKED, sessions: PICKED_SESSIONS } })
 
   expect([session, node()]).toEqual([NODE, SELF_NODE])
+})
+
+test("local echo starts adaptive, and the setting a page picks holds for the next page", () => {
+  const storage = memoryStorage()
+  storage.setItem(PREDICT_KEY, "sometimes")
+  const { store } = rig([], storage)
+  const before = store.getState().terminalPredict
+
+  store.getState().setTerminalPredict("never")
+
+  expect(before).toBe(DEFAULT_PREDICT)
+  expect(rig([], storage).store.getState().terminalPredict).toBe("never")
 })

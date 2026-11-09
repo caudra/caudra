@@ -642,6 +642,24 @@ test("input the server did not acknowledge goes again on the next socket, which 
   expect(inputsOn(next)).toEqual([MORE])
 })
 
+test("input returns its number, and an echo ack reaches the screen once the output before it drew", async () => {
+  const draws: (() => void)[] = []
+  const echoed: number[] = []
+  const { link, opened, settled } = rig(undefined, false, { write: (_, drawn) => draws.push(drawn), echoed: (seq) => echoed.push(seq) })
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+
+  const numbers = [link.input(TYPED), link.input(MORE)]
+  opened[0]!.events.frame(output(TYPED))
+  opened[0]!.events.frame(notice({ echoAck: FIRST_INPUT }))
+  const beforeDrawn = [...echoed]
+  for (const drawn of draws) drawn()
+
+  expect(numbers).toEqual([FIRST_INPUT, FIRST_INPUT + 1])
+  expect(beforeDrawn).toEqual([])
+  expect(echoed).toEqual([FIRST_INPUT])
+})
+
 test("input typed before the socket opens goes once it does, after the hello", async () => {
   const { link, opened, settled } = rig(undefined, false, undefined, true)
   await settled()

@@ -29,6 +29,8 @@ export interface Screen {
   /** Draws `output` after what it was handed before, then calls `drawn`,
    * which may come later. */
   write: (output: Uint8Array, drawn: () => void) => void
+  /** It drew all the output the shell sent for input up to `seq`. */
+  echoed?: (seq: number) => void
 }
 
 export interface SocketEvents {
@@ -64,6 +66,7 @@ type Control =
 
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
+const NOTHING = new Uint8Array(0)
 
 export function terminalSocketUrl(location: Pick<Location, "protocol" | "host">, id: number, node?: NodeId): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:"
@@ -174,14 +177,19 @@ export class TerminalLink {
     return this.deps.now() - Math.max(this.heardAt, this.seenAt)
   }
 
-  input(text: string | Uint8Array<ArrayBuffer>) {
+  /** Sends `text` to the shell, or keeps it until a socket opens, and
+   * returns the number of its last input, or `null` once it was dropped. */
+  input(text: string | Uint8Array<ArrayBuffer>): number | null {
     const bytes = typeof text === "string" ? encoder.encode(text) : text
     const taken = this.inputs.take(bytes, this.deps.now(), this.open)
     if (taken === null) {
       this.saidDropped()
-    } else if (this.open) {
+      return null
+    }
+    if (this.open) {
       this.sendInputs(taken)
     }
+    return taken.at(-1)?.seq ?? null
   }
 
   /** Whether the person can see the terminal. While they can, the link
@@ -303,8 +311,13 @@ export class TerminalLink {
       case "inputAck":
         this.inputs.acked(control.seq)
         break
-      case "echoAck":
+      case "echoAck": {
+        const { seq } = control
+        if (this.flow.replay === null && this.flow.held === null) {
+          this.screen.write(NOTHING, () => this.screen.echoed?.(seq))
+        }
         break
+      }
       case "pong":
         if (control.clock <= this.heardAt) {
           this.roundTrip = sampled(this.roundTrip, this.heardAt - control.clock)

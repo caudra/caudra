@@ -28,12 +28,28 @@ import {
   type TabId,
 } from "@/center/model"
 import { Button } from "@/components/ui/button"
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuRadioGroup,
+  ContextMenuRadioItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
@@ -44,11 +60,18 @@ import { usePanel } from "@/router"
 import { NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, terminalKey, useApp } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
+import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 
 export const EXITED = "Exited"
 export const NEEDS_ATTENTION = "Rang the bell"
 export const NOTIFY_ME = "Notify me when terminals ring"
 export const NEW_TERMINAL_HERE = "New terminal here"
+export const LOCAL_ECHO = "Local echo"
+export const PREDICT_LABELS: Record<PredictSetting, string> = {
+  adaptive: "On slow connections",
+  always: "Always",
+  never: "Never",
+}
 const PROGRESS_FAILED = 2
 const PROGRESS_PAUSED = 4
 export const NO_DIRECTORY = "Pick a project or open a session first, so the terminal knows where to start."
@@ -229,10 +252,19 @@ function mayAskToNotify(): boolean {
   return typeof Notification !== "undefined" && Notification.permission === "default"
 }
 
-/** A terminal tab's own items: a new terminal where its shell is, and the
- * one-time request to notify when a hidden terminal rings or notifies. */
+/** A terminal tab's own items: a new terminal where its shell is, the
+ * one-time request to notify when a hidden terminal rings or notifies, and
+ * when every terminal shows typing before the shell echoes it. */
 function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
-  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const context = kind === "context"
+  const Item = context ? ContextMenuItem : DropdownMenuItem
+  const Sub = context ? ContextMenuSub : DropdownMenuSub
+  const SubTrigger = context ? ContextMenuSubTrigger : DropdownMenuSubTrigger
+  const SubContent = context ? ContextMenuSubContent : DropdownMenuSubContent
+  const RadioGroup = context ? ContextMenuRadioGroup : DropdownMenuRadioGroup
+  const RadioItem = context ? ContextMenuRadioItem : DropdownMenuRadioItem
+  const predict = useApp((state) => state.terminalPredict)
+  const setPredict = useApp((state) => state.setTerminalPredict)
   const cwd = useApp((state) => state.terminalStatus[terminalKey(id, node)]?.cwd ?? state.terminals.find((listed) => listed.id === id && nodeOf(listed) === node)?.cwd)
   const refusal = useApp((state) => newTerminalRefusal(state, node))
   const openTerminal = useApp((state) => state.openTerminal)
@@ -245,6 +277,18 @@ function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: Men
       {askToNotify && (
         <Item onSelect={() => void Notification.requestPermission().finally(() => setAskToNotify(mayAskToNotify()))}>{NOTIFY_ME}</Item>
       )}
+      <Sub>
+        <SubTrigger>{LOCAL_ECHO}</SubTrigger>
+        <SubContent>
+          <RadioGroup value={predict} onValueChange={(value) => setPredict(PREDICT_SETTINGS.find((setting) => setting === value) ?? predict)}>
+            {PREDICT_SETTINGS.map((setting) => (
+              <RadioItem key={setting} value={setting}>
+                {PREDICT_LABELS[setting]}
+              </RadioItem>
+            ))}
+          </RadioGroup>
+        </SubContent>
+      </Sub>
     </>
   )
 }
