@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, StopFence, TabParams};
-#[cfg(test)]
-use caudra_agent::SubagentHistoryStore;
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
@@ -45,13 +43,11 @@ use caudra_automation::request::{AutomationError, AutomationRequest, SessionSign
 use caudra_automation::snapshot::AutomationEvent;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 #[cfg(test)]
-use caudra_providers::{Message, project_messages};
+use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use caudra_storage::thinking::StoredThinking;
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use futures_lite::future;
-#[cfg(test)]
-use std::collections::HashSet;
 use tracing::{info, warn};
 
 use crate::TabOpener;
@@ -943,119 +939,6 @@ impl BackgroundWake {
             _notifier: notifier,
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn stored_subagent_history(session: &crate::AppSession) -> SubagentHistoryStore {
-    let active_history = crate::active_session_history(session).unwrap_or_else(|error| {
-        warn!(%error, "failed to resolve active history for subagent restoration");
-        Vec::new()
-    });
-    let mut versions =
-        caudra_agent::active_task_history_versions_with_outputs(&active_history, |call_id| {
-            session.tool_outputs().get(call_id).map(AsRef::as_ref)
-        });
-    let mut reachable = crate::app::reachable_subagent_ids(
-        &active_history,
-        session.subagent_messages(),
-        session.tool_outputs(),
-        session.subagents(),
-    );
-    reachable.extend(
-        versions
-            .iter()
-            .filter(|(_, version_id)| session.subagent_messages().contains_key(*version_id))
-            .map(|(task_id, _)| task_id.clone()),
-    );
-    let legacy_fallback = reachable.is_empty()
-        || active_history.iter().any(|item| {
-            matches!(
-                &item.kind,
-                caudra_providers::HistoryItemKind::AssistantText {
-                    retained_subagent_ids,
-                    is_compaction_summary: true,
-                    ..
-                } if retained_subagent_ids.is_empty()
-            )
-        });
-    let mut active_calls = caudra_agent::history_tool_call_ids(&active_history);
-    for task_id in &reachable {
-        if let Some(history) = session.subagent_messages().get(task_id) {
-            active_calls.extend(caudra_agent::history_tool_call_ids(history));
-        }
-    }
-    reachable.extend(
-        session
-            .subagent_task_specs()
-            .iter()
-            .filter(|(task_id, spec)| {
-                if !spec.is_generic() {
-                    return false;
-                }
-                let descriptor = session
-                    .subagents()
-                    .iter()
-                    .find(|subagent| subagent.tool_use_id == **task_id);
-                descriptor.is_none()
-                    || active_calls.contains(*task_id)
-                    || descriptor
-                        .and_then(|subagent| subagent.root_tool_use_id.as_ref())
-                        .is_some_and(|root| active_calls.contains(root))
-            })
-            .map(|(task_id, _)| task_id.clone()),
-    );
-    if legacy_fallback {
-        reachable.extend(
-            session
-                .subagent_messages()
-                .keys()
-                .filter(|task_id| !session.subagent_task_specs().contains_key(*task_id))
-                .filter(|task_id| {
-                    !session.subagents().iter().any(|subagent| {
-                        subagent.tool_use_id.as_str() != task_id.as_str()
-                            && subagent.parent_tool_use_id.as_ref() == Some(*task_id)
-                    })
-                })
-                .cloned(),
-        );
-    }
-    for subagent in session.subagents() {
-        if reachable.contains(&subagent.tool_use_id)
-            && !versions.contains_key(&subagent.tool_use_id)
-            && let Some(version_id) = &subagent.parent_tool_use_id
-        {
-            versions.insert(subagent.tool_use_id.clone(), version_id.clone());
-        }
-    }
-    let version_ids: HashSet<&str> = versions
-        .iter()
-        .filter_map(|(task_id, version_id)| {
-            (task_id != version_id && session.subagent_messages().contains_key(version_id))
-                .then_some(version_id.as_str())
-        })
-        .collect();
-    let histories = reachable
-        .iter()
-        .filter(|task_id| !version_ids.contains(task_id.as_str()))
-        .filter_map(|task_id| {
-            let version_id = versions.get(task_id).unwrap_or(task_id);
-            let items = session.subagent_messages().get(version_id)?;
-            match project_messages(items) {
-                Ok(messages) => Some((task_id.clone(), Arc::new(messages))),
-                Err(error) => {
-                    warn!(%error, %task_id, "failed to restore subagent history");
-                    None
-                }
-            }
-        })
-        .collect();
-    let specs = session
-        .subagent_task_specs()
-        .iter()
-        .filter(|(task_id, spec)| reachable.contains(*task_id) && !spec.is_version())
-        .map(|(task_id, spec)| (task_id.clone(), spec.clone()))
-        .collect();
-    SubagentHistoryStore::seeded_with_versions(histories, specs, versions)
 }
 
 #[cfg(test)]

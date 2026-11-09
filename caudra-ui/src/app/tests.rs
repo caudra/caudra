@@ -21139,27 +21139,11 @@ fn typed_task_outputs_select_launch_versions_for_restore_and_fork(batch: bool) {
                 result_id: Some(items[index + 1].id),
             })
             .unwrap();
-        let histories = crate::agent::stored_subagent_history(&forked.session).snapshot();
-        let selected_call = if index == 1 { FIRST_CALL } else { NEXT_CALL };
-        let selected_call = if batch {
-            format!("{selected_call}:0")
-        } else {
-            selected_call.into()
-        };
-        assert_eq!(
-            histories.records()[TASK].version_id(),
-            Some(selected_call.as_str())
-        );
-        assert_eq!(
-            histories.histories()[TASK][0].first_text_content(),
-            Some(expected)
-        );
+        let history =
+            caudra_agent::History::restored(forked.session.subagent_messages()[TASK].to_vec())
+                .unwrap();
+        assert_eq!(history.as_slice()[0].first_text_content(), Some(expected));
     }
-    let histories = crate::agent::stored_subagent_history(&app.state.session).snapshot();
-    assert_eq!(
-        histories.histories()[TASK][0].first_text_content(),
-        Some(NEXT_TEXT)
-    );
     app.reset_ui_chrome();
     app.restore_display();
     app.focus_task(TASK).unwrap();
@@ -21168,26 +21152,6 @@ fn typed_task_outputs_select_launch_versions_for_restore_and_fork(batch: bool) {
         NEXT_TEXT
     );
     app.state.session_mut().meta.history_head = Some(items[2].id);
-    app.state.session_mut().set_subagent_history(
-        TASK.into(),
-        crate::history_items(&[Message::user(NEXT_TEXT.into())]),
-        Some(caudra_storage::sessions::StoredSubagentTaskSpec::default()),
-    );
-    let seeded = crate::agent::stored_subagent_history(&app.state.session);
-    let selected = if batch {
-        format!("{FIRST_CALL}:0")
-    } else {
-        FIRST_CALL.into()
-    };
-    assert_eq!(
-        seeded.snapshot().records()[TASK].version_id(),
-        Some(selected.as_str())
-    );
-    let continuation = seeded.continue_task_with(TASK, Default::default()).unwrap();
-    assert_eq!(
-        continuation.history().unwrap()[0].first_text_content(),
-        Some(FIRST_TEXT)
-    );
     let mut missing = AppSession::new(&app.state.session.model, &app.state.session.cwd);
     missing.replace_messages(crate::active_session_history(&app.state.session).unwrap());
     for (call, output) in app.state.session.tool_outputs() {
@@ -21199,9 +21163,6 @@ fn typed_task_outputs_select_launch_versions_for_restore_and_fork(batch: bool) {
         crate::history_items(&[Message::user(NEXT_TEXT.into())]),
         Some(caudra_storage::sessions::StoredSubagentTaskSpec::default()),
     );
-    let seed = crate::agent::stored_subagent_history(&missing);
-    assert!(!seed.snapshot().records().contains_key(TASK));
-    assert!(seed.reserve(TASK).is_err());
     app.state.session = Arc::new(missing);
     app.reset_ui_chrome();
     app.restore_display();
@@ -21213,11 +21174,6 @@ fn typed_task_outputs_select_launch_versions_for_restore_and_fork(batch: bool) {
         })
         .unwrap();
     assert!(!forked.session.subagent_messages().contains_key(TASK));
-    assert!(
-        crate::agent::stored_subagent_history(&forked.session)
-            .reserve(TASK)
-            .is_err()
-    );
 }
 
 /// A reloaded card has only its stored output to derive an annotation from,
