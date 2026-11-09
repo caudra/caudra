@@ -1028,7 +1028,6 @@ impl SessionRuntime {
         let run_id = self.latest_run(run_id);
         self.issue_app_runs();
         let _ = self.handles.run_command(AgentCommand::Cancel { run_id });
-        self.app.stop_background_work();
     }
 
     /// The run a cancel the app issued for `run_id` stops: one the session started since, which

@@ -3193,6 +3193,8 @@ mod background_runtime {
     const LATE: &str = "An answer the cancelled run sent late.";
     const AFTER_CANCEL: &str = "The prompt after the cancel.";
     const RACED: &str = "An answer of the run a boundary opened beside.";
+    const NEXT_RUN_STOPPED: &str =
+        "an Esc for a run the session ended already leaves the run it started next going";
     const AFTER_BOUNDARY: &str = "The first answer after the boundary.";
     const HOST_RUN_HIDDEN: &str = "a run the session starts on its own reaches the tab";
     const HOST_RUN_UNBEGUN: &str =
@@ -4298,6 +4300,68 @@ mod background_runtime {
             assert!(!queue_left, "{QUEUE_KEPT}");
             assert!(asked, "{QUEUE_KEPT}");
             assert!(!kept, "{QUEUE_KEPT}");
+        }));
+    }
+
+    /// A person presses Esc on the run the tab shows after the session ended it and picked the
+    /// next one, which the tab has not heard of: the stop names the shown run, so it is stale and
+    /// the next run goes on.
+    #[test]
+    fn an_esc_for_a_run_the_session_ended_leaves_its_next_run_going() {
+        smol::block_on(bounded(async {
+            let hold = Arc::new(PickHold::default());
+            let (mut app, handles, _history, requests, _tab) =
+                live_app_with(false, |tab| tab.pick_hold = Some(Arc::clone(&hold)), |_| {});
+            submit(&mut app, &handles, PARENT);
+            let first = requests.recv_async().await.unwrap();
+            let (picked, release) = hold.arm();
+            submit(&mut app, &handles, CHILD);
+            let ended = answer(&mut app, &handles, first, FINAL).await;
+            let_next_turn_go(&handles).await;
+            picked.recv_async().await.unwrap();
+            let shows_ended = app.status == Status::Streaming && app.run_id == ended;
+            for action in app.handle_cancel() {
+                let Action::CancelAgent { run_id } = action else {
+                    panic!("{NEXT_RUN_STOPPED}");
+                };
+                handles
+                    .run_command(AgentCommand::Cancel { run_id })
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+            let next = futures_lite::future::or(
+                async { Some(requests.recv_async().await.unwrap()) },
+                async {
+                    read_until(&mut app, &handles, |envelope| {
+                        at_top_level(envelope)
+                            && envelope.run_id > ended
+                            && matches!(
+                                envelope.event,
+                                AgentEvent::Done { .. } | AgentEvent::Error { .. }
+                            )
+                    })
+                    .await;
+                    None
+                },
+            )
+            .await
+            .expect(NEXT_RUN_STOPPED);
+            let asked = mentions(&next, CHILD);
+            let _ = next.reply.send(final_response());
+            let reason = loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                if at_top_level(&envelope) && envelope.run_id > ended {
+                    match envelope.event {
+                        AgentEvent::Done { reason, .. } => break Some(reason),
+                        AgentEvent::Error { .. } => break None,
+                        _ => {}
+                    }
+                }
+            };
+
+            assert!(shows_ended, "{NEXT_RUN_STOPPED}");
+            assert!(asked, "{NEXT_RUN_STOPPED}");
+            assert_eq!(reason, Some(DoneReason::EndTurn), "{NEXT_RUN_STOPPED}");
         }));
     }
 

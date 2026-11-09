@@ -243,11 +243,6 @@ impl MessageQueue {
         self.sender().map_or(vec![], |s| s.panel_entries())
     }
 
-    pub(super) fn wake_dispatch(&self) {
-        if let Some(shared) = self.sender() {
-            shared.wake_dispatch();
-        }
-    }
     pub(crate) fn set_shared(&mut self, shared: SessionQueue) {
         self.shared = Some(shared);
     }
@@ -1504,12 +1499,7 @@ impl App {
                 return Some(MODE_DECISION_PENDING);
             }
         }
-        if let Some(error) = self
-            .background_delivery
-            .fence
-            .admission_error()
-            .or_else(|| self.background_delivery.stop_latch.refusal())
-        {
+        if let Some(error) = self.background_delivery.stop_latch.refusal() {
             return Some(error);
         }
         if let Some(reason) = self.sandbox_network_dispatch_blocker() {
@@ -2333,6 +2323,7 @@ mod tests {
         CancelTarget, ControlCapabilities, Controller, SessionCommand, SessionController,
         SessionRequest,
     };
+    use caudra_agent::session::scheduler::STOP_FAILED_REFUSAL;
     use caudra_agent::{AgentMode, McpPromptRef, PromptAdmission};
     use caudra_providers::{DocumentSource, Message};
     use caudra_storage::id::CaudraId;
@@ -2341,7 +2332,6 @@ mod tests {
 
     use super::{PendingPrompt, QueueItem, QueuedMessage, SubmitOutcome};
     use crate::agent::shared_queue;
-    use crate::app::background_delivery::STOP_FAILED_ERR;
     use crate::app::session::ClientStateSink;
     use crate::app::tests::test_app;
     use crate::app::{Mode, Status};
@@ -2381,32 +2371,29 @@ mod tests {
 
         let outcome = app.submit_prompt(typed(TEXT));
         let goal_refusal = app.submission_refusal()();
+        let shown = app.run_id;
         let cancelled = app.handle_cancel();
 
-        let refused = matches!(outcome, SubmitOutcome::Rejected(STOP_FAILED_ERR));
-        let stops_retried = requests
+        let refused = matches!(outcome, SubmitOutcome::Rejected(STOP_FAILED_REFUSAL));
+        let stop_targets: Vec<CancelTarget> = requests
             .try_iter()
-            .filter(|request| {
-                matches!(
-                    request,
-                    SessionRequest::Command(SessionCommand::CancelRun {
-                        target: CancelTarget::Current,
-                        ..
-                    })
-                )
+            .filter_map(|request| match request {
+                SessionRequest::Command(SessionCommand::CancelRun { target, .. }) => Some(target),
+                _ => None,
             })
-            .count();
+            .collect();
+        let stop_aimed_at = if latched {
+            CancelTarget::Current
+        } else {
+            CancelTarget::Run(shown)
+        };
         assert_eq!(refused, latched, "{RUNTIME_LATCH_IGNORED}");
         assert_eq!(
             goal_refusal,
-            latched.then_some(STOP_FAILED_ERR),
+            latched.then_some(STOP_FAILED_REFUSAL),
             "{RUNTIME_LATCH_IGNORED}"
         );
-        assert_eq!(
-            stops_retried,
-            usize::from(latched),
-            "{RUNTIME_LATCH_IGNORED}"
-        );
+        assert_eq!(stop_targets, [stop_aimed_at], "{RUNTIME_LATCH_IGNORED}");
         assert_eq!(cancelled.is_empty(), latched, "{RUNTIME_LATCH_IGNORED}");
     }
 

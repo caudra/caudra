@@ -1,20 +1,18 @@
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use async_lock::{Mutex, MutexGuard};
+use caudra_agent::AgentEvent;
 use caudra_agent::background::BackgroundTasks;
-use caudra_agent::session::control::WorkflowControl;
+use caudra_agent::session::control::{CancelTarget, ControlReply, SessionCommand};
 use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session::scheduler::{
-    DeliveryReport, DeliveryRetry, RunGate, RunPass, STOP_FAILED_REFUSAL, ScheduledRetry, StopLatch,
+    DeliveryReport, DeliveryRetry, RunGate, RunPass, ScheduledRetry, StopLatch,
 };
-use caudra_agent::workflow::WorkflowHandle;
-use caudra_agent::{AgentEvent, Nudge};
 use caudra_providers::{Message, WorkflowEventOrigin};
 use caudra_storage::id::CaudraId;
-use caudra_workflow::{RunStatus, WorkflowRequest};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -23,9 +21,8 @@ use super::tasks::{
     WAKES_SUPPRESSED_RUNTIME_FAILED, WAKES_SUPPRESSED_STOP_FAILED, WAKES_SUPPRESSED_STOP_REQUESTED,
 };
 use super::workflow::{WorkflowDelivery, WorkflowDeliveryResult};
-use crate::components::{DisplayMessage, DisplayRole};
+use crate::components::{DisplayMessage, DisplayRole, Status};
 
-pub(crate) const STOP_FAILED_ERR: &str = STOP_FAILED_REFUSAL;
 pub(crate) const DELIVERY_RETRY_FLASH: &str = "Background results could not be saved, retrying";
 pub(crate) const DELIVERY_RETRY_NOTICE: &str = "Background results could not be saved; retrying. Automatic continuation resumes when a save succeeds.";
 pub(crate) const DELIVERY_RECOVERED_NOTICE: &str =
@@ -54,36 +51,11 @@ pub(crate) enum DeliveryFailure {
 pub(crate) struct DeliveryFence {
     pub(crate) parent: Mutex<()>,
     epoch: AtomicU64,
-    stopping: AtomicBool,
-    failed_stop: AtomicBool,
-    stopped: Nudge,
 }
 
 impl DeliveryFence {
-    pub(crate) fn dispatch_allowed(&self) -> bool {
-        !self.stopping.load(Ordering::Acquire) && self.admission_error().is_none()
-    }
-
-    pub(crate) fn admission_error(&self) -> Option<&'static str> {
-        self.failed_stop
-            .load(Ordering::Acquire)
-            .then_some(STOP_FAILED_ERR)
-    }
-
     pub(crate) async fn enter(&self) -> MutexGuard<'_, ()> {
-        loop {
-            let stopped = self.stopped.listen();
-            if self.stopping.load(Ordering::Acquire) {
-                stopped.await;
-                continue;
-            }
-            let parent = self.parent.lock().await;
-            if !self.stopping.load(Ordering::Acquire) {
-                return parent;
-            }
-            drop(parent);
-            stopped.await;
-        }
+        self.parent.lock().await
     }
 
     pub(super) fn epoch(&self) -> u64 {
@@ -97,7 +69,7 @@ impl RunGate for DeliveryFence {
     }
 
     fn admission_error(&self) -> Option<&'static str> {
-        DeliveryFence::admission_error(self)
+        None
     }
 }
 
@@ -125,7 +97,6 @@ pub(super) struct DeliveryJob {
 
 pub(crate) struct DeliveryReply {
     id: u64,
-    stop: bool,
     key: DeliveryKey,
     messages: Vec<Message>,
     /// Whether the session save the job waited on committed; `None` when it
@@ -136,14 +107,12 @@ pub(crate) struct DeliveryReply {
 
 pub(crate) struct BackgroundDelivery {
     pub(crate) fence: Arc<DeliveryFence>,
-    /// Refuses the session's runs while its runtime's last stop failed.
+    /// Refuses the session's runs while its runtime's last stop failed, and holds a rearm
+    /// back until a stop the tab asked for went through.
     pub(crate) stop_latch: Arc<StopLatch>,
     pub(crate) replies: flume::Receiver<DeliveryReply>,
     sender: flume::Sender<DeliveryReply>,
     task: Option<smol::Task<()>>,
-    stop_task: Option<smol::Task<()>>,
-    stop_id: Option<u64>,
-    rearm_after_stop: bool,
     running: Option<(u64, DeliveryKey)>,
     queued: Option<DeliveryJob>,
     completed: Option<DeliveryKey>,
@@ -169,9 +138,6 @@ impl Default for BackgroundDelivery {
             queued: None,
             completed: None,
             sequence: 0,
-            stop_task: None,
-            stop_id: None,
-            rearm_after_stop: false,
             retry: DeliveryRetry::default(),
             halted_generation: None,
             terminal_saves_busy: false,
@@ -182,7 +148,6 @@ impl Default for BackgroundDelivery {
 impl BackgroundDelivery {
     pub(crate) fn invalidate(&mut self) {
         self.fence.epoch.fetch_add(1, Ordering::AcqRel);
-        self.rearm_after_stop = false;
         self.task = None;
         self.running = None;
         self.queued = None;
@@ -198,7 +163,7 @@ impl BackgroundDelivery {
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.running.is_some() || self.queued.is_some() || self.stop_id.is_some()
+        self.running.is_some() || self.queued.is_some()
     }
 
     #[cfg(test)]
@@ -224,15 +189,11 @@ impl BackgroundDelivery {
     pub(super) fn rearm(&mut self) -> bool {
         self.invalidate();
         self.retry.clear();
-        if self.stop_id.is_some() {
-            self.rearm_after_stop = true;
-            return false;
-        }
-        self.fence.admission_error().is_none()
+        self.stop_latch.rearm()
     }
 
     pub(super) fn schedule(&mut self, job: DeliveryJob) {
-        if self.running.is_some() || self.stop_id.is_some() {
+        if self.running.is_some() {
             self.queued = Some(job);
         } else {
             self.start(job);
@@ -282,7 +243,6 @@ impl BackgroundDelivery {
             .await;
             let _ = sender.send(DeliveryReply {
                 id,
-                stop: false,
                 key: job.key,
                 messages: job.messages,
                 saved,
@@ -291,79 +251,7 @@ impl BackgroundDelivery {
         }));
     }
 
-    fn stop(
-        &mut self,
-        key: DeliveryKey,
-        background: Option<BackgroundTasks>,
-        workflow: Option<WorkflowHandle>,
-    ) {
-        self.rearm_after_stop = false;
-        self.retry.clear();
-        if self.stop_id.is_some() {
-            return;
-        }
-        self.fence.stopping.store(true, Ordering::Release);
-        self.sequence += 1;
-        let id = self.sequence;
-        self.stop_id = Some(id);
-        let fence = Arc::clone(&self.fence);
-        let sender = self.sender.clone();
-        self.stop_task = Some(smol::spawn(async move {
-            let _parent = fence.parent.lock().await;
-            let mut result = match &background {
-                Some(background) => background.stop().await,
-                None => Ok(()),
-            };
-            if let Some(workflow) = workflow {
-                for run in &workflow.state().runs {
-                    if matches!(
-                        run.status,
-                        RunStatus::Active | RunStatus::Paused | RunStatus::BudgetLimited
-                    ) && let Err(error) = workflow
-                        .workflow_control(WorkflowRequest::Stop {
-                            run_id: run.run_id.clone(),
-                        })
-                        .await
-                        && result.is_ok()
-                    {
-                        result = Err(error.to_string());
-                    }
-                }
-            }
-            let _ = sender.send(DeliveryReply {
-                id,
-                stop: true,
-                key,
-                messages: Vec::new(),
-                saved: None,
-                result: result.map(|()| WorkflowDeliveryResult::default()),
-            });
-        }));
-    }
-
-    fn finish(&mut self, reply: &DeliveryReply, background: Option<&BackgroundTasks>) -> bool {
-        if reply.stop {
-            if self.stop_id != Some(reply.id) {
-                return false;
-            }
-            self.stop_id = None;
-            self.stop_task = None;
-            self.fence
-                .failed_stop
-                .store(reply.result.is_err(), Ordering::Release);
-            if std::mem::take(&mut self.rearm_after_stop)
-                && reply.result.is_ok()
-                && let Some(background) = background
-            {
-                background.rearm();
-            }
-            self.fence.stopping.store(false, Ordering::Release);
-            self.fence.stopped.notify();
-            if let Some(job) = self.queued.take() {
-                self.start(job);
-            }
-            return true;
-        }
+    fn finish(&mut self, reply: &DeliveryReply) -> bool {
         if self.running.as_ref().is_none_or(|(id, _)| *id != reply.id) {
             return false;
         }
@@ -380,57 +268,53 @@ impl BackgroundDelivery {
 }
 
 impl App {
+    /// Asks the session's runtime to stop the run the tab shows, which stops its background work
+    /// once that run ends. With no run shown, or a failed stop to retry, it stops its current
+    /// run, or with none its background work, before it takes up anything queued since. A shown
+    /// run the runtime ended already is left alone, so the stop never reaches a run it started
+    /// after it.
     pub(crate) fn stop_background_work(&mut self) {
         self.drop_questions();
         self.suppress_background_wakes(WAKES_SUPPRESSED_STOP_REQUESTED);
-        let key = DeliveryKey {
-            session: self.state.session.id,
-            run: self.run_id,
-            revision: self.state.session.content_revision(),
-            epoch: self.background_delivery.fence.epoch(),
-            generation: self.background.as_ref().map(BackgroundTasks::generation),
-            final_save: false,
-            claims: Vec::new(),
-            pending: Vec::new(),
+        self.background_delivery.retry.clear();
+        let Some(runtime) = self.session_runtime.clone() else {
+            return;
         };
-        self.background_delivery
-            .stop(key, self.background.clone(), self.workflow.runtime_handle());
+        let latch = &self.background_delivery.stop_latch;
+        let target = if self.status == Status::Streaming && latch.refusal().is_none() {
+            CancelTarget::Run(self.run_id)
+        } else {
+            CancelTarget::Current
+        };
+        latch.request();
+        let (reply, _outcome) = ControlReply::channel();
+        let request = SessionCommand::CancelRun { target, reply };
+        if let Err(error) = runtime.request(request.into()) {
+            self.flash(error.to_string());
+        }
     }
 
     pub(crate) fn apply_delivery_reply(
         &mut self,
         reply: DeliveryReply,
     ) -> Result<(), DeliveryFailure> {
-        let background = self
-            .background
-            .as_ref()
-            .filter(|_| reply.key.session == self.state.session.id);
         if reply.saved == Some(true) && reply.key.session == self.state.session.id {
             self.background_saved_revision = Some(
                 self.background_saved_revision
                     .map_or(reply.key.revision, |saved| saved.max(reply.key.revision)),
             );
         }
-        if !self.background_delivery.finish(&reply, background) {
+        if !self.background_delivery.finish(&reply) {
             return Ok(());
-        }
-        if reply.stop && reply.key.session == self.state.session.id {
-            self.queue.wake_dispatch();
-            return reply.result.map(|_| ()).map_err(DeliveryFailure::Stop);
         }
         if reply.key.session != self.state.session.id
             || reply.key.run != self.run_id
             || reply.key.epoch != self.background_delivery.fence.epoch()
-            || (!reply.stop
-                && reply.key.generation
-                    != self.background.as_ref().map(BackgroundTasks::generation))
+            || reply.key.generation != self.background.as_ref().map(BackgroundTasks::generation)
         {
             return Ok(());
         }
         let current_revision = self.state.session.content_revision();
-        if reply.stop {
-            return reply.result.map(|_| ()).map_err(DeliveryFailure::Stop);
-        }
         if reply.key.revision > current_revision {
             return Ok(());
         }
@@ -650,18 +534,21 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use caudra_agent::session::control::QueueControl;
+    use caudra_agent::session::control::{
+        CancelTarget, ControlCapabilities, QueueControl, SessionCommand, SessionController,
+        SessionRequest,
+    };
     use caudra_agent::session::scheduler::{
         DELIVERY_NOTICE_AFTER, DELIVERY_RETRY_MAX, DeliveryReport, DeliveryRetry, Recovered,
+        STOP_FAILED_REFUSAL,
     };
     use caudra_agent::{AgentEvent, AgentMode, DoneReason, EventSender, PromptAdmission};
-    use futures_lite::future::poll_once;
     use test_case::test_case;
 
     use super::{
         App, BackgroundDelivery, BackgroundTasks, DELIVERY_HALTED_NOTICE, DELIVERY_HALTED_RECOVERY,
         DELIVERY_RECOVERED_NOTICE, DELIVERY_RETRY_FLASH, DELIVERY_RETRY_NOTICE, DeliveryFailure,
-        DeliveryKey, DeliveryReply, STOP_FAILED_ERR, WorkflowDeliveryResult,
+        DeliveryKey, DeliveryReply,
     };
     use crate::agent::QueuedMessage;
     use crate::agent::shared_queue::{self, QueueItem};
@@ -704,98 +591,89 @@ mod tests {
     }
 
     #[test_case(false, false; "undispatched_replacement")]
-    #[test_case(false, true; "unpolled_failure")]
+    #[test_case(false, true; "unreported_failure")]
     #[test_case(true, false; "original_still_processing")]
-    #[test_case(true, true; "processing_with_unpolled_failure")]
-    fn failed_stop_retry_preserves_replacement(processing: bool, unpolled: bool) {
-        smol::block_on(async {
-            let mut app = test_app();
-            app.run_id = ORIGINAL_RUN;
-            app.status = Status::Streaming;
-            app.state.mode = Mode::Build;
-            app.state.applied_mode = Mode::Build;
-            app.state.plan =
-                PlanState::Drafting(PathBuf::from(&app.state.session.cwd).join(PLAN_FILE));
-            let (shared, receiver) = shared_queue::queue();
-            let sender = shared.sender().clone();
-            let fence = Arc::clone(&app.background_delivery.fence);
-            let dispatch = Arc::clone(&fence);
-            sender.set_dispatch_guard(Arc::new(move || dispatch.dispatch_allowed()));
-            app.queue.set_shared(shared);
-            if processing {
-                sender.push(item(&app));
-                assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
-            }
-            app.state.mode = Mode::Plan;
-            app.stop_background_work();
-            let (replacement, active) = sender.replace(ORIGINAL_RUN, REPLACEMENT_RUN, item(&app));
-            app.begin_main_cancel(true, active);
-            app.replacement_item = Some(replacement);
-            let prompts = app.queue.pending_prompts();
-            let mut failed = app.background_delivery.replies.recv_async().await.unwrap();
-            let stale = DeliveryReply {
-                id: failed.id,
-                stop: true,
-                key: failed.key.clone(),
-                messages: Vec::new(),
-                saved: None,
-                result: Ok(WorkflowDeliveryResult::default()),
-            };
-            failed.result = Err(STOP_ERROR.into());
-            if unpolled {
-                app.background_delivery.sender.send(failed).unwrap();
-            } else {
-                assert_eq!(
-                    app.apply_delivery_reply(failed),
-                    Err(DeliveryFailure::Stop(STOP_ERROR.into()))
-                );
-                assert!(matches!(
-                    app.submit_prompt(prompt()),
-                    SubmitOutcome::Rejected(STOP_FAILED_ERR)
-                ));
-            }
-
-            let parent = fence.parent.lock().await;
-            assert!(app.handle_cancel().is_empty());
-            assert_eq!(app.run_id, REPLACEMENT_RUN);
-            assert_eq!(app.cancelling_run, processing.then_some(ORIGINAL_RUN));
-            assert_eq!(app.replacement_item, Some(replacement));
-            assert_eq!(app.queue.pending_prompts(), prompts);
-            assert_eq!(app.status, Status::Streaming);
-            assert!(!fence.dispatch_allowed());
-            assert!(receiver.claim_idle(REPLACEMENT_RUN).is_empty());
-            let retry_id = app.background_delivery.stop_id;
-            app.apply_delivery_reply(stale).unwrap();
-            assert_eq!(app.background_delivery.stop_id, retry_id);
-            assert_eq!(fence.admission_error(), Some(STOP_FAILED_ERR));
-            assert!(!fence.dispatch_allowed());
-            drop(parent);
-
-            let reply = app.background_delivery.replies.recv_async().await.unwrap();
-            assert!(!fence.dispatch_allowed());
-            assert!(receiver.claim_idle(REPLACEMENT_RUN).is_empty());
-            app.apply_delivery_reply(reply).unwrap();
-            assert!(fence.dispatch_allowed());
-            assert_eq!(fence.admission_error(), None);
-            assert_eq!(app.cancelling_run, processing.then_some(ORIGINAL_RUN));
-            receiver.clear_active_run();
-            let claimed = receiver.claim_idle(REPLACEMENT_RUN);
-            assert_eq!(claimed.len(), 1);
-            assert_eq!(claimed[0].0, replacement);
-            assert!(matches!(
-                &claimed[0].1,
-                QueueItem::Message { input, run_id: REPLACEMENT_RUN, .. }
-                    if matches!(input.mode, AgentMode::Plan(_))
-            ));
-            app.on_queue_item_consumed(replacement, PROMPT.into(), Arc::default());
-            app.state.applied_mode = Mode::Plan;
-            assert_eq!(app.cancelling_run, None);
-            assert_eq!(app.replacement_item, None);
+    #[test_case(true, true; "processing_with_unreported_failure")]
+    fn failed_stop_retry_preserves_replacement(processing: bool, unreported: bool) {
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
+        let mut app = test_app();
+        app.session_runtime = Some(Arc::new(control));
+        app.run_id = ORIGINAL_RUN;
+        app.status = Status::Streaming;
+        app.state.mode = Mode::Build;
+        app.state.applied_mode = Mode::Build;
+        app.state.plan = PlanState::Drafting(PathBuf::from(&app.state.session.cwd).join(PLAN_FILE));
+        let (shared, receiver) = shared_queue::queue();
+        let sender = shared.sender().clone();
+        let latch = Arc::clone(&app.background_delivery.stop_latch);
+        let dispatch = Arc::clone(&latch);
+        sender.set_dispatch_guard(Arc::new(move || dispatch.refusal().is_none()));
+        app.queue.set_shared(shared);
+        if processing {
+            sender.push(item(&app));
+            assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
+        }
+        app.state.mode = Mode::Plan;
+        app.stop_background_work();
+        let (replacement, active) = sender.replace(ORIGINAL_RUN, REPLACEMENT_RUN, item(&app));
+        app.begin_main_cancel(true, active);
+        app.replacement_item = Some(replacement);
+        let prompts = app.queue.pending_prompts();
+        assert!(!latch.settle_for_test(false));
+        if !unreported {
+            app.delivery_reported(
+                DeliveryReport::StopFailed(STOP_ERROR.into()),
+                Instant::now(),
+            );
             assert!(matches!(
                 app.submit_prompt(prompt()),
-                SubmitOutcome::Queued(_)
+                SubmitOutcome::Rejected(STOP_FAILED_REFUSAL)
             ));
-        });
+        }
+
+        assert!(app.handle_cancel().is_empty());
+        assert_eq!(app.run_id, REPLACEMENT_RUN);
+        assert_eq!(app.cancelling_run, processing.then_some(ORIGINAL_RUN));
+        assert_eq!(app.replacement_item, Some(replacement));
+        assert_eq!(app.queue.pending_prompts(), prompts);
+        assert_eq!(app.status, Status::Streaming);
+        assert!(receiver.claim_idle(REPLACEMENT_RUN).is_empty());
+        assert_eq!(
+            stop_targets(&requests),
+            [CancelTarget::Run(ORIGINAL_RUN), CancelTarget::Current]
+        );
+        assert_eq!(latch.refusal(), Some(STOP_FAILED_REFUSAL));
+
+        assert!(!latch.settle_for_test(true));
+        assert_eq!(latch.refusal(), None);
+        assert_eq!(app.cancelling_run, processing.then_some(ORIGINAL_RUN));
+        receiver.clear_active_run();
+        let claimed = receiver.claim_idle(REPLACEMENT_RUN);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].0, replacement);
+        assert!(matches!(
+            &claimed[0].1,
+            QueueItem::Message { input, run_id: REPLACEMENT_RUN, .. }
+                if matches!(input.mode, AgentMode::Plan(_))
+        ));
+        app.on_queue_item_consumed(replacement, PROMPT.into(), Arc::default());
+        app.state.applied_mode = Mode::Plan;
+        assert_eq!(app.cancelling_run, None);
+        assert_eq!(app.replacement_item, None);
+        assert!(matches!(
+            app.submit_prompt(prompt()),
+            SubmitOutcome::Queued(_)
+        ));
+    }
+
+    fn stop_targets(requests: &flume::Receiver<SessionRequest>) -> Vec<CancelTarget> {
+        requests
+            .try_iter()
+            .filter_map(|request| match request {
+                SessionRequest::Command(SessionCommand::CancelRun { target, .. }) => Some(target),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test_case(false; "streaming_but_not_dispatched")]
@@ -830,8 +708,6 @@ mod tests {
                     Status::Idle
                 }
             );
-            let reply = app.background_delivery.replies.recv_async().await.unwrap();
-            app.apply_delivery_reply(reply).unwrap();
             if !processing {
                 assert!(matches!(
                     app.submit_prompt(prompt()),
@@ -875,8 +751,6 @@ mod tests {
             assert_eq!(app.cancelling_run, None);
             assert_eq!(app.status, Status::Idle);
             assert!(receiver.finish_run(ORIGINAL_RUN, false));
-            let reply = app.background_delivery.replies.recv_async().await.unwrap();
-            app.apply_delivery_reply(reply).unwrap();
             assert!(matches!(
                 app.submit_prompt(prompt()),
                 SubmitOutcome::Started(_)
@@ -893,16 +767,14 @@ mod tests {
             app.status = Status::Streaming;
             let (shared, receiver) = shared_queue::queue();
             let sender = shared.sender().clone();
-            let fence = Arc::clone(&app.background_delivery.fence);
             sender.push(item(&app));
             app.queue.set_shared(shared);
             assert_eq!(receiver.claim_idle(ORIGINAL_RUN).len(), 1);
             receiver.hold_next_turn();
-            let dispatch = Arc::clone(&fence);
             let processing = sender.clone();
             sender.set_dispatch_guard(Arc::new(move || {
                 assert!(processing.is_processing());
-                dispatch.dispatch_allowed()
+                true
             }));
             let (advance, next) = flume::bounded(0);
             let (finalized, finished) = flume::bounded(0);
@@ -935,7 +807,6 @@ mod tests {
                 app.cancelling_run,
                 (!finish_before_stop).then_some(ORIGINAL_RUN)
             );
-            assert!(!fence.dispatch_allowed());
             if !finish_before_stop {
                 advance.send(()).unwrap();
                 assert!(!finished.recv().unwrap());
@@ -950,9 +821,7 @@ mod tests {
             app.update(Msg::Agent(Box::new(terminal)));
             assert_eq!(app.cancelling_run, None);
             assert_eq!(app.status, Status::Idle);
-            let reply = app.background_delivery.replies.recv_async().await.unwrap();
-            app.apply_delivery_reply(reply).unwrap();
-            sender.set_dispatch_guard(Arc::new(move || fence.dispatch_allowed()));
+            sender.set_dispatch_guard(Arc::new(|| true));
             assert!(matches!(
                 app.submit_prompt(prompt()),
                 SubmitOutcome::Started(_)
@@ -964,53 +833,32 @@ mod tests {
         });
     }
 
-    #[test_case(false, false, false; "rearm_during_drain")]
-    #[test_case(true, false, false; "failed_drain_does_not_rearm")]
-    #[test_case(false, true, false; "rearm_after_drain_before_reply")]
-    #[test_case(true, true, false; "rearm_before_failure_is_applied")]
-    #[test_case(false, true, true; "second_stop_revokes_pending_rearm")]
-    #[test_case(true, true, true; "second_stop_cannot_hide_failed_drain")]
-    fn stop_reply_serializes_rearm(failed: bool, rearm_after_reply: bool, stop_again: bool) {
-        smol::block_on(async {
-            let mut app = test_app();
-            let fence = Arc::clone(&app.background_delivery.fence);
-            let parent = fence.parent.lock().await;
+    /// A rearm while a stop the tab asked for is pending waits on that stop, which the
+    /// session's runtime makes, and only a stop that went through carries it out.
+    #[test_case(false, false; "rearm_waits_on_the_stop")]
+    #[test_case(true, false; "failed_stop_does_not_rearm")]
+    #[test_case(false, true; "second_stop_revokes_pending_rearm")]
+    #[test_case(true, true; "second_stop_cannot_hide_failed_stop")]
+    fn a_rearm_during_a_requested_stop_waits_on_it(failed: bool, stop_again: bool) {
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
+        let mut app = test_app();
+        app.session_runtime = Some(Arc::new(control));
+        app.stop_background_work();
+        app.rearm_background();
+        if stop_again {
             app.stop_background_work();
-            if !rearm_after_reply {
-                app.rearm_background();
-            }
-            assert!(!fence.dispatch_allowed());
-            assert!(poll_once(fence.enter()).await.is_none());
-            drop(parent);
-            let mut reply = app.background_delivery.replies.recv_async().await.unwrap();
-            if rearm_after_reply {
-                app.rearm_background();
-            }
-            assert!(app.background_delivery.rearm_after_stop);
-            assert!(!fence.dispatch_allowed());
-            assert!(poll_once(fence.enter()).await.is_none());
-            if stop_again {
-                app.stop_background_work();
-                assert_eq!(app.background_delivery.stop_id, Some(reply.id));
-                assert!(!app.background_delivery.rearm_after_stop);
-            }
-            if failed {
-                reply.result = Err(STOP_ERROR.into());
-            }
-            assert_eq!(
-                app.apply_delivery_reply(reply),
-                if failed {
-                    Err(DeliveryFailure::Stop(STOP_ERROR.into()))
-                } else {
-                    Ok(())
-                }
-            );
-            assert!(!app.background_delivery.rearm_after_stop);
-            assert_eq!(fence.admission_error(), failed.then_some(STOP_FAILED_ERR));
-            assert_eq!(fence.dispatch_allowed(), !failed);
-            assert_eq!(app.background_delivery.rearm(), !failed);
-            assert_eq!(fence.dispatch_allowed(), !failed);
-        });
+        }
+
+        let latch = Arc::clone(&app.background_delivery.stop_latch);
+        assert_eq!(latch.settle_for_test(!failed), !failed && !stop_again);
+        assert_eq!(latch.refusal(), failed.then_some(STOP_FAILED_REFUSAL));
+        assert_eq!(app.background_delivery.rearm(), !failed);
+        assert_eq!(
+            stop_targets(&requests),
+            (0..=usize::from(stop_again))
+                .map(|_| CancelTarget::Current)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test_case(1, Duration::from_secs(1); "first_failure_waits_a_second")]
@@ -1063,7 +911,7 @@ mod tests {
             app.delivery_failed(SAVE_SITE, DeliveryFailure::Save(SAVE_ERROR.into()), now);
         }
         assert!(!app.automatic_wakes_suppressed);
-        assert!(app.background_delivery.fence.dispatch_allowed());
+        assert_eq!(app.background_delivery.stop_latch.refusal(), None);
         assert!(app.background_delivery.retry_pending(now));
         assert_eq!(
             app.status_bar.flash_text(),
@@ -1103,7 +951,7 @@ mod tests {
             }
         }
         assert!(!app.automatic_wakes_suppressed);
-        assert!(app.background_delivery.fence.dispatch_allowed());
+        assert_eq!(app.background_delivery.stop_latch.refusal(), None);
         assert!(app.background_delivery.retry_pending(now));
         assert_eq!(
             app.status_bar.flash_text(),
@@ -1204,7 +1052,6 @@ mod tests {
         app.background_delivery.running = Some((ORIGINAL_RUN, key.clone()));
         let reply = DeliveryReply {
             id: ORIGINAL_RUN,
-            stop: false,
             key,
             messages: Vec::new(),
             saved: None,

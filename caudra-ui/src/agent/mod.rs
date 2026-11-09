@@ -571,11 +571,9 @@ impl AgentHandles {
             .workspace_binding()
             .and_then(|binding| binding.sandbox_record());
         let gate = app.sandbox_live.network_gate.clone();
-        let fence = Arc::clone(&self.delivery_fence);
         let stop_latch = Arc::clone(&self.shares.stop_latch);
         self.queue.sender().set_dispatch_guard(Arc::new(move || {
             !crate::sandbox::transfer::active()
-                && fence.dispatch_allowed()
                 && stop_latch.refusal().is_none()
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));

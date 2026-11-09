@@ -1291,22 +1291,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_worker_failure_after_stop_is_not_reported() {
-        let (mut app, runtime) = receipt_app();
-        let mut done = run(RunStatus::Completed);
-        done.outbox_pending = true;
-        app.workflow.apply(done);
-        smol::block_on(runtime.shutdown());
-        app.persist_background_delivery(false).unwrap();
-        let reply = smol::block_on(app.background_delivery.replies.recv_async()).unwrap();
-        app.handle_cancel();
-        assert!(app.apply_delivery_reply(reply).is_ok());
-        let stopped = smol::block_on(app.background_delivery.replies.recv_async()).unwrap();
-        app.apply_delivery_reply(stopped).unwrap();
-        assert!(!app.background_delivery.pending());
-    }
-
-    #[test]
     fn saved_old_revision_cannot_clear_a_newer_pending_completion() {
         let (mut app, runtime) = receipt_app();
         let mut paused = run(RunStatus::Paused);
