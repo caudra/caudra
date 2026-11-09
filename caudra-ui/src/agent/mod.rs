@@ -1068,7 +1068,7 @@ mod tests {
     use caudra_agent::restart::{StopCause, nudge};
     use caudra_agent::session::SessionEvent;
     use caudra_agent::session::StartContextHold;
-    use caudra_agent::session::control::Controller;
+    use caudra_agent::session::control::{Controller, QueueLane};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
     use caudra_agent::tools::test_support::NamedMock;
@@ -1076,7 +1076,7 @@ mod tests {
     use caudra_agent::types::CompactOutcome;
     use caudra_agent::{
         AgentConfig, AgentEvent, AgentInput, HistorySnapshot, McpPromptRef, PromptAdmission,
-        QueueDelivery,
+        QueueDelivery, QueueItemId,
     };
     use caudra_automation::event::StartedBy;
     use caudra_automation::host::{Failure, FailureKind};
@@ -1090,7 +1090,9 @@ mod tests {
         StopReason, StreamResponse,
     };
     use caudra_storage::StateDir;
-    use caudra_storage::sessions::{PermissionMode, SessionLease, hold_lease_catalog};
+    use caudra_storage::sessions::{
+        PermissionMode, SessionLease, SessionMeta, StoredQueuedPrompt, hold_lease_catalog,
+    };
     use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
     use caudra_workspace::PlanRef;
     use futures_lite::future;
@@ -2132,6 +2134,49 @@ mod tests {
             app.queue.text_messages().is_empty(),
             "no duplicate of the restored item is left queued"
         );
+    }
+
+    fn held_ids(handles: &AgentHandles) -> Vec<QueueItemId> {
+        handles
+            .queue
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.lane == QueueLane::Held)
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_live_respawn_keeps_each_held_prompt_once_under_its_id() {
+        const HELD_ONCE: &str =
+            "a live respawn holds what the tab held, once and under the same id";
+        let (mut app, tab) = stub_tab();
+        let mut handles = open_elsewhere(&tab, &app, &[]);
+        handles.attach_app(&mut app);
+        let held = StoredQueuedPrompt {
+            text: RESTORED_TEXT.into(),
+            mode: None,
+            images: Vec::new(),
+            paste_ranges: Vec::new(),
+        };
+        handles.queue.restore(&SessionMeta {
+            held_queued_messages: vec![held.clone()],
+            ..SessionMeta::default()
+        });
+        let ids = held_ids(&handles);
+        let meta = &mut app.state.session_mut().meta;
+        meta.held_queued_messages = vec![held];
+        meta.queued_messages = vec![StoredQueuedPrompt {
+            text: PROBE_TEXT.into(),
+            mode: None,
+            images: Vec::new(),
+            paste_ranges: Vec::new(),
+        }];
+
+        respawn(&mut handles, &tab, &mut app);
+
+        assert_eq!(held_ids(&handles), ids, "{HELD_ONCE}");
+        assert_eq!(app.queue.held_prompts().count(), 1, "{HELD_ONCE}");
     }
 
     fn is_probe(event: &AgentEvent) -> bool {
