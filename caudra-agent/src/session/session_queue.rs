@@ -5,6 +5,7 @@
 //! a cancelled run.
 
 use std::collections::HashMap;
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -387,16 +388,53 @@ impl SessionQueue {
             self.sender.announce_removal(removal.clone());
             return Some(removal);
         }
-        let mut held = lock(&self.held);
-        let index = held.iter().position(|held| held.id == id)?;
-        let removal = QueueRemoval {
-            id,
-            message_id: held.remove(index).input.and_then(|input| input.message_id),
-        };
-        drop(held);
-        self.sender.revision().advance();
+        let removal = self.unhold(id)?;
         self.sender.announce_removal(removal.clone());
         Some(removal)
+    }
+
+    /// Takes the held prompt `id` back without announcing it, for a host that
+    /// announces the removal itself.
+    pub fn unhold(&self, id: QueueItemId) -> Option<QueueRemoval> {
+        let mut held = lock(&self.held);
+        let index = held.iter().position(|held| held.id == id)?;
+        let message_id = held.remove(index).input.and_then(|input| input.message_id);
+        drop(held);
+        self.sender.revision().advance();
+        Some(QueueRemoval { id, message_id })
+    }
+
+    /// The held prompt `id` and the input its sender prepared, while nobody edits it.
+    pub fn held(&self, id: QueueItemId) -> Option<(PendingPrompt, Option<AgentInput>)> {
+        lock(&self.held)
+            .iter()
+            .find(|held| held.id == id && !held.editing)
+            .map(|held| (held.prompt.clone(), held.input.clone()))
+    }
+
+    pub fn held_prompts(&self) -> Vec<PendingPrompt> {
+        lock(&self.held)
+            .iter()
+            .map(|held| held.prompt.clone())
+            .collect()
+    }
+
+    /// Drops every held prompt, as a host does that leaves the session they were held in.
+    pub fn discard_held(&self) {
+        if !mem::take(&mut *lock(&self.held)).is_empty() {
+            self.sender.revision().advance();
+        }
+    }
+
+    /// Holds what `previous` holds, under the same ids, in place of what this queue holds, as
+    /// a session that moves to a new runtime keeps the prompts it held as they were.
+    pub fn adopt_held(&self, previous: &Self) {
+        if Arc::ptr_eq(&self.held, &previous.held) {
+            return;
+        }
+        let adopted = mem::take(&mut *lock(&previous.held));
+        *lock(&self.held) = adopted;
+        self.sender.revision().advance();
     }
 
     fn holds(&self, id: QueueItemId) -> bool {
@@ -964,6 +1002,44 @@ mod tests {
             .map(|held| held.text.as_str())
             .collect();
         assert_eq!(saved, [EDITED]);
+    }
+
+    #[test]
+    fn a_new_runtime_adopts_the_held_prompts_under_their_ids() {
+        const ADOPTED: &str =
+            "a queue adopting another's held prompts holds them alone, under their ids";
+        let (previous, _previous_receiver, _) = announcing();
+        let (next, _next_receiver, _) = announcing();
+        let id = held(&previous, prompt(PROMPT));
+        held(&next, prompt(EDITED));
+
+        next.adopt_held(&previous);
+        next.adopt_held(&next);
+
+        assert!(previous.held_prompts().is_empty(), "{ADOPTED}");
+        assert_eq!(
+            next.entries()
+                .into_iter()
+                .map(|entry| (entry.id, entry.lane))
+                .collect::<Vec<_>>(),
+            [(id, QueueLane::Held)],
+            "{ADOPTED}"
+        );
+    }
+
+    #[test]
+    fn a_held_prompt_its_host_takes_back_is_not_announced() {
+        const UNANNOUNCED: &str =
+            "a held prompt its host takes back is left for the host to announce";
+        let (queue, _receiver, announced) = announcing();
+        let id = held(&queue, prompt(PROMPT));
+        let revision = queue.sender().revision().get();
+
+        let removal = queue.unhold(id);
+
+        assert_eq!(removal.map(|removal| removal.id), Some(id), "{UNANNOUNCED}");
+        assert!(lock(&announced).is_empty(), "{UNANNOUNCED}");
+        assert!(queue.sender().revision().get() > revision, "{UNANNOUNCED}");
     }
 
     #[test_case(false ; "a_prompt_a_host_held")]
