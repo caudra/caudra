@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize};
 use std::sync::mpsc::{Receiver, channel};
 #[cfg(unix)]
 use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 #[cfg(unix)]
 use std::thread::JoinHandle;
@@ -68,11 +68,13 @@ use crate::removals::{Working, judged};
 use crate::roots::Roots;
 
 mod acks;
+mod boundary;
 mod screen;
 
 use acks::{
     Hello, InputSource, InputSources, MAX_CLIENT_ID, Mode, PageControl, PageLink, QUEUED_PONGS,
 };
+use boundary::Boundaries;
 use screen::{Poll, Screen, Syncing};
 
 pub(crate) const TERMINALS_PATH: &str = "/terminals";
@@ -117,6 +119,14 @@ const REFUSE_FROM_LEFT_RUNNING: usize = 8;
 /// How often the reaper asks each shell it holds whether it exited.
 #[cfg(unix)]
 const REAP_POLL: Duration = Duration::from_millis(100);
+/// How often a terminal asks its program to draw its screen again for pages
+/// that lost theirs, at most.
+const REDRAW_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a program gets to take the row a redraw takes away before it
+/// gets it back, and how long the redraw then waits for the program to
+/// write, at most.
+const REDRAW_SETTLE: Duration = Duration::from_millis(100);
+const REDRAW_WAIT: Duration = Duration::from_millis(500);
 const START_SIZE: PtySize = PtySize {
     rows: 24,
     cols: 80,
@@ -345,6 +355,7 @@ impl RingBuffer {
 
 struct Output {
     ring: RingBuffer,
+    boundaries: Boundaries,
     exited: bool,
 }
 
@@ -386,8 +397,14 @@ pub(crate) struct Input {
 pub(crate) struct Resume {
     pub from: u64,
     pub until: u64,
-    /// The page's cursor is no longer in the ring, so it clears its screen.
+    /// The page's cursor is no longer in the ring, so it clears its screen,
+    /// and the replay starts at a place outside any sequence.
     pub truncated: bool,
+    /// What a truncated replay sends first: the modes at `from`.
+    pub restore: Vec<u8>,
+    /// The program shows the alternate screen, which the replay may lack
+    /// most of, so it is asked to draw it again.
+    pub redraw: bool,
 }
 
 #[derive(Serialize)]
@@ -407,13 +424,19 @@ struct Shared {
     changes: watch::Sender<()>,
     /// Sync sockets: the screen changed, and whether the terminal exited.
     screen_changes: watch::Sender<bool>,
+    /// The pseudo terminal a redraw resizes, while the terminal holds it.
+    master: Weak<Master>,
+    redrawn: Mutex<Option<Instant>>,
 }
+
+type Master = Mutex<Option<Box<dyn MasterPty + Send>>>;
 
 impl Shared {
     fn new() -> Self {
         Self {
             output: Mutex::new(Output {
                 ring: RingBuffer::new(RING_BYTES),
+                boundaries: Boundaries::default(),
                 exited: false,
             }),
             screen: Mutex::new(Drawing {
@@ -423,6 +446,8 @@ impl Shared {
             }),
             changes: watch::Sender::new(()),
             screen_changes: watch::Sender::new(false),
+            master: Weak::new(),
+            redrawn: Mutex::new(None),
         }
     }
 
@@ -441,6 +466,9 @@ impl Shared {
         let end = {
             let mut held = self.output();
             held.ring.push(output);
+            held.boundaries.feed(output);
+            let start = held.ring.start_offset();
+            held.boundaries.forget_before(start);
             held.ring.end_offset()
         };
         self.changes.send_replace(());
@@ -466,31 +494,37 @@ impl Shared {
     }
 
     /// Keeps the screen drawn until the watch drops, starting it when no
-    /// other sync socket shows it.
-    fn watch_screen(self: &Arc<Self>) -> ScreenWatch {
+    /// other sync socket shows it, and says whether the program should draw
+    /// it again.
+    fn watch_screen(self: &Arc<Self>) -> (ScreenWatch, bool) {
         let mut drawing = self.screen();
         drawing.watchers += 1;
-        if drawing.drawn.is_none() {
-            self.start_screen(&mut drawing);
-        }
-        ScreenWatch(Arc::clone(self))
+        let redraw = drawing.drawn.is_none() && self.start_screen(&mut drawing);
+        (ScreenWatch(Arc::clone(self)), redraw)
     }
 
-    /// Draws a copy of what the ring holds, taken under a brief hold of
-    /// the ring, with only the screen's lock held while it draws.
-    fn start_screen(&self, drawing: &mut Drawing) {
-        let (held, at) = {
+    /// Draws a copy of what the ring holds from its first place outside any
+    /// sequence, with the modes there, taken under a brief hold of the
+    /// ring, with only the screen's lock held while it draws. Says whether
+    /// the ring lacks output of the alternate screen the program shows.
+    fn start_screen(&self, drawing: &mut Drawing) -> bool {
+        let (held, at, redraw) = {
             let output = self.output();
             let ring = &output.ring;
-            let mut held = Vec::new();
-            let len =
-                usize::try_from(ring.end_offset() - ring.start_offset()).unwrap_or(RING_BYTES);
-            ring.copy(ring.start_offset(), len, &mut held);
-            (held, ring.end_offset())
+            let start = output.boundaries.start(ring.start_offset());
+            let mut held = start.restore;
+            let len = usize::try_from(ring.end_offset() - start.at).unwrap_or(RING_BYTES);
+            ring.copy(start.at, len, &mut held);
+            (
+                held,
+                ring.end_offset(),
+                start.alternate && ring.start_offset() > 0,
+            )
         };
         let mut screen = Screen::new(drawing.size.rows, drawing.size.cols);
         screen.feed(&held);
         drawing.drawn = Some(Drawn { screen, at });
+        redraw
     }
 
     fn finish(&self) {
@@ -508,27 +542,80 @@ impl Shared {
     }
 
     /// A cursor of `None` asks for output from now on. One outside the ring
-    /// replays what it holds.
+    /// replays what it holds from its first place outside any sequence.
     fn resume(&self, cursor: Option<u64>) -> Resume {
         let output = self.output();
         let (start, end) = (output.ring.start_offset(), output.ring.end_offset());
-        match cursor {
-            None => Resume {
-                from: end,
-                until: end,
-                truncated: false,
-            },
-            Some(cursor) if (start..=end).contains(&cursor) => Resume {
-                from: cursor,
-                until: end,
-                truncated: false,
-            },
-            Some(_) => Resume {
-                from: start,
-                until: end,
-                truncated: true,
-            },
+        let (from, truncated) = match cursor {
+            None => (end, false),
+            Some(cursor) if (start..=end).contains(&cursor) => (cursor, false),
+            Some(_) => {
+                let start = output.boundaries.start(start);
+                return Resume {
+                    from: start.at,
+                    until: end,
+                    truncated: true,
+                    restore: start.restore,
+                    redraw: start.alternate,
+                };
+            }
+        };
+        Resume {
+            from,
+            until: end,
+            truncated,
+            restore: Vec::new(),
+            redraw: false,
         }
+    }
+
+    /// Asks the program to draw its screen again, as a program on the
+    /// alternate screen does when its size changes: takes a row away, and
+    /// gives it back once the program wrote or [`REDRAW_WAIT`] passed. At
+    /// most once each [`REDRAW_INTERVAL`].
+    async fn redraw(self: Arc<Self>) {
+        {
+            let mut redrawn = lock(&self.redrawn);
+            if redrawn.is_some_and(|at| at.elapsed() < REDRAW_INTERVAL) {
+                return;
+            }
+            *redrawn = Some(Instant::now());
+        }
+        let mut changes = self.changes.subscribe();
+        let shrinking = Arc::clone(&self);
+        let shrunk = task::spawn_blocking(move || {
+            shrinking.resize_master(|size| PtySize {
+                rows: if size.rows > 1 {
+                    size.rows - 1
+                } else {
+                    size.rows + 1
+                },
+                ..size
+            })
+        });
+        if !matches!(shrunk.await, Ok(true)) {
+            return;
+        }
+        time::sleep(REDRAW_SETTLE).await;
+        let _ = time::timeout(REDRAW_WAIT, changes.changed()).await;
+        let _ = task::spawn_blocking(move || self.resize_master(|size| size)).await;
+    }
+
+    /// Resizes the pseudo terminal to `size` of the screen's, under the
+    /// master's lock as [`Terminal::resize`] does, so a page's resize
+    /// meanwhile is never undone.
+    fn resize_master(&self, size: impl FnOnce(PtySize) -> PtySize) -> bool {
+        let Some(master) = self.master.upgrade() else {
+            return false;
+        };
+        let master = lock(&master);
+        let Some(master) = master.as_ref() else {
+            return false;
+        };
+        master
+            .resize(size(self.screen().size))
+            .inspect_err(|error| tracing::debug!(%error, "a terminal could not redraw"))
+            .is_ok()
     }
 
     fn read(&self, cursor: u64, limit: u64) -> Reading {
@@ -659,7 +746,11 @@ impl Terminal {
             .spawn_command(program)
             .map_err(TerminalRefusal::start)?;
         drop(pair.slave);
-        let shared = Arc::new(Shared::new());
+        let master = Arc::new(Mutex::new(Some(pair.master)));
+        let shared = Arc::new(Shared {
+            master: Arc::downgrade(&master),
+            ..Shared::new()
+        });
         let (input, inputs) = mpsc::channel(QUEUED_INPUT);
         #[cfg(windows)]
         let process = Process::of(shell.as_ref(), &shared);
@@ -671,7 +762,7 @@ impl Terminal {
             command,
             process,
             shared: Arc::clone(&shared),
-            master: Arc::new(Mutex::new(Some(pair.master))),
+            master,
             input: Mutex::new(Some(input)),
             sources: InputSources::default(),
             #[cfg(unix)]
@@ -2473,7 +2564,7 @@ fn hello_cursor(cursor: Option<i64>) -> Option<u64> {
 /// What ends the socket on the server's side, or `None` once the page did.
 async fn pump<S: SocketRead + SocketWrite + Unpin>(
     sink: &mut SplitSink<WebSocketStream<S>, Message>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     cursor: Option<u64>,
     limits: &SocketLimits,
     ended: &CancellationToken,
@@ -2481,6 +2572,15 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
 ) -> Option<CloseCode> {
     let mut changes = shared.changes.subscribe();
     let resume = shared.resume(cursor);
+    if resume.redraw {
+        task::spawn(Arc::clone(shared).redraw());
+    }
+    if !resume.restore.is_empty() {
+        let restore = [&[OUTPUT_TAG], resume.restore.as_slice()].concat();
+        if !deliver(sink, Message::Binary(restore.into()), limits, ended).await {
+            return None;
+        }
+    }
     let mut cursor = resume.from;
     let mut replaying = true;
     let mut next_ping = time::Instant::now() + limits.ping_interval;
@@ -2547,9 +2647,12 @@ async fn sync_pump<S: SocketRead + SocketWrite + Unpin>(
     acks: &mut watch::Receiver<(u32, Instant)>,
 ) -> Option<CloseCode> {
     let watching = Arc::clone(shared);
-    let Ok(_watch) = task::spawn_blocking(move || watching.watch_screen()).await else {
+    let Ok((_watch, redraw)) = task::spawn_blocking(move || watching.watch_screen()).await else {
         return Some(CloseCode::Error);
     };
+    if redraw {
+        task::spawn(Arc::clone(shared).redraw());
+    }
     let mut changes = shared.screen_changes.subscribe();
     let mut syncing = Syncing::default();
     let mut next_ping = time::Instant::now() + limits.ping_interval;
@@ -3136,6 +3239,7 @@ mod tests {
     use caudra_terminal_host::PANE_ENVIRONMENT;
     use portable_pty::ChildKiller;
 
+    use super::boundary::CHECKPOINT_BYTES;
     use super::screen::{FRAME_PART_TAG, FRAMES_IN_FLIGHT, SYNC_TAG};
     use super::*;
     use crate::SERVE_LIMITS;
@@ -3337,6 +3441,15 @@ mod tests {
     /// More output than the ring and the loopback buffers between server and
     /// page hold together.
     const FLOOD_BYTES: usize = 32 * 1024 * 1024;
+    /// The alternate screen, mouse reports and bracketed paste, as `printf`
+    /// reads them and as a page gets them back.
+    const ALTERNATE_MODES_SET: &str = "\\033[?1049h\\033[?1000h\\033[?2004h";
+    const ALTERNATE_MODES_RESTORED: &[u8] = b"\x1b[?1049h\x1b[?1000h\x1b[?2004h";
+    const PICTURE_BYTES: usize = RING_BYTES + RING_BYTES / 2;
+    const PICTURE_BYTE: char = 'A';
+    const PICTURE_DRAWN: &str = "drawn";
+    const REDRAWN: &str = "redrawn";
+    const SLEEP_SECONDS: f32 = 0.05;
     /// Prime, so each byte of the stream says where it is.
     const STREAM_MODULUS: usize = 251;
     const ODD_WRITE: usize = 7_919;
@@ -3345,6 +3458,7 @@ mod tests {
     const TINY_PIPE: usize = 1024;
     const REPLAY_CHUNKS: usize = 4;
     const LIVE_OUTPUT: &[u8] = b"live";
+    const PASTE_ON: &[u8] = b"\x1b[?2004h";
     #[cfg(target_os = "linux")]
     const EXITS_AT_ONCE: &str = "/bin/true";
     const TOUCHES: &str = "touch";
@@ -3899,17 +4013,19 @@ mod tests {
     #[test_case(Asked::PastTheEnd ; "past_the_end")]
     fn page_resumes_where_the_ring_still_holds_its_cursor(asked: Asked) {
         let shared = Shared::new();
-        shared.push(&stream(RING_BYTES + ODD_WRITE));
+        let text = vec![b'x'; RING_BYTES + ODD_WRITE - PASTE_ON.len()];
+        shared.push(&[PASTE_ON, &text].concat());
         let (start, end) = (ODD_WRITE as u64, (RING_BYTES + ODD_WRITE) as u64);
         let in_the_ring = start + 1;
+        let checkpoint = start.next_multiple_of(CHECKPOINT_BYTES);
 
         let (cursor, expected) = match asked {
             Asked::End => (None, (end, false)),
             Asked::AtTheStart => (Some(start), (start, false)),
             Asked::InTheRing => (Some(in_the_ring), (in_the_ring, false)),
             Asked::AtTheEnd => (Some(end), (end, false)),
-            Asked::BeforeTheRing => (Some(start - 1), (start, true)),
-            Asked::PastTheEnd => (Some(end + 1), (start, true)),
+            Asked::BeforeTheRing => (Some(start - 1), (checkpoint, true)),
+            Asked::PastTheEnd => (Some(end + 1), (checkpoint, true)),
         };
 
         let (from, truncated) = expected;
@@ -3918,14 +4034,20 @@ mod tests {
             Resume {
                 from,
                 until: end,
-                truncated
+                truncated,
+                restore: if truncated {
+                    PASTE_ON.to_vec()
+                } else {
+                    Vec::new()
+                },
+                redraw: false,
             }
         );
     }
 
     #[test]
     fn replay_ends_at_the_output_it_started_with_though_more_arrives_meanwhile() {
-        let shared = Shared::new();
+        let shared = Arc::new(Shared::new());
         let replay = stream(REPLAY_CHUNKS * CHUNK_BYTES);
         shared.push(&replay);
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
@@ -5641,8 +5763,42 @@ mod tests {
         assert_eq!(dropped.close, Some(FELL_BEHIND_CLOSE));
         let (control, replayed) = resumed.resumed.as_ref().unwrap();
         assert_eq!(control["truncated"], true);
-        assert_eq!(*replayed, RING_BYTES);
+        assert!(
+            (RING_BYTES - CHECKPOINT_BYTES as usize..=RING_BYTES).contains(replayed),
+            "{replayed}"
+        );
         assert_eq!(resumed.close, Some(EXITED_CLOSE));
+    }
+
+    /// The program shows the alternate screen and wrote a picture longer
+    /// than the ring.
+    #[cfg(unix)]
+    #[test]
+    fn page_that_lost_a_picture_longer_than_the_ring_gets_the_modes_and_a_redraw() {
+        let dir = TempDir::new().unwrap();
+        let draws = format!(
+            "trap 'printf {REDRAWN}' WINCH; printf '{ALTERNATE_MODES_SET}\\033]1337;File=inline=1:'; \
+             head -c {PICTURE_BYTES} /dev/zero | tr '\\0' {PICTURE_BYTE}; printf '\\007{PICTURE_DRAWN}'; \
+             while :; do sleep {SLEEP_SECONDS}; done"
+        );
+        let terminal = start_in(dir.path(), program(Some(&draws)));
+        output_until(&terminal, |held| contains(held, PICTURE_DRAWN));
+
+        let resume = terminal.shared.resume(Some(0));
+        let mut replay = Vec::new();
+        let mut cursor = resume.from;
+        while let Reading::Output(frame) = terminal.shared.read(cursor, resume.until) {
+            cursor += frame.len() as u64 - 1;
+            replay.extend_from_slice(&frame[1..]);
+        }
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(Arc::clone(&terminal.shared).redraw());
+        let redrawn = output_until(&terminal, |held| contains(held, REDRAWN));
+
+        assert!(resume.truncated && resume.redraw);
+        assert_eq!(resume.restore, ALTERNATE_MODES_RESTORED);
+        assert!(replay.starts_with(PICTURE_DRAWN.as_bytes()));
+        assert!(contains(&redrawn, REDRAWN));
     }
 
     /// The shell reads no input, so the socket waits on the terminal's input

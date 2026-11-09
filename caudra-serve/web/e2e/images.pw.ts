@@ -1,5 +1,6 @@
 import { test, expect, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import { mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -30,6 +31,15 @@ const GPU_CANVAS = ".xterm-screen canvas:not(.xterm-image-layer)"
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 const RGB_COLOUR_TYPE = 2
 const BIT_DEPTH = 8
+const RGB_CHANNELS = 3
+/** A noise picture this wide and high is 3.2 MB of base64, more than the
+ * 2 MiB of output a terminal keeps for pages that reconnect. */
+const NOISE_SIDE = 900
+/** A run of base64 this long on screen is a picture printed as text. */
+const BASE64_RUN = /[A-Za-z0-9+/]{200}/
+const NOISE_TIMEOUT_MS = 60_000
+const MOUSE_ON = "\\033[?1000h"
+const MOUSE_CLASS = /enable-mouse-events/
 
 type Renderer = "webgl" | "dom"
 type ProbeWindow = Window & { violations: string[]; contexts: WebGL2RenderingContext[] }
@@ -72,6 +82,21 @@ function png(side: number, colour: number[]): Buffer {
 function inlineImage(picture: Buffer, columns: number, rows: number): string {
   const options = `inline=1;size=${picture.length};width=${columns};height=${rows};preserveAspectRatio=0`
   return `\x1b]1337;File=${options}:${picture.toString("base64")}\x07`
+}
+
+/** A PNG of noise, which deflate cannot shrink. */
+function noisePng(side: number): Buffer {
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(side, 0)
+  header.writeUInt32BE(side, 4)
+  header.set([BIT_DEPTH, RGB_COLOUR_TYPE], 8)
+  const rows = Array.from({ length: side }, () => Buffer.concat([Buffer.of(0), randomBytes(side * RGB_CHANNELS)]))
+  return Buffer.concat([
+    Buffer.from(PNG_SIGNATURE),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(Buffer.concat(rows))),
+    chunk("IEND", new Uint8Array()),
+  ])
 }
 
 /** Files that print a red inline image and a blue sixel when `cat` reads them. */
@@ -181,6 +206,31 @@ for (const renderer of ["webgl", "dom"] as const) {
       expect(errors).toEqual([])
     })
   }
+}
+
+for (const mode of ["raw", "sync"]) {
+  test(`a page that reloads after a picture larger than the kept output shows no base64 in ${mode} mode, and keeps the modes`, async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop", "one viewport covers images")
+    const errors: string[] = []
+    page.on("pageerror", (error) => errors.push(error.message))
+    await openPage(page, "dom", mode)
+    const noise = join(await mkdtemp(join(tmpdir(), "e2e-images-")), "noise.iip")
+    await writeFile(noise, inlineImage(noisePng(NOISE_SIDE), IIP_COLUMNS, IIP_ROWS))
+    const rows = page.locator(".xterm-rows")
+
+    await run(page, `clear; printf '${MOUSE_ON}'; cat ${noise}; echo drawn-$((6*7))`)
+    await expect(rows).toContainText("drawn-42", { timeout: NOISE_TIMEOUT_MS })
+    await page.reload()
+    await expect(rows).toContainText("drawn-42")
+
+    expect(await rows.textContent()).not.toMatch(BASE64_RUN)
+    await expect(page.locator(".xterm")).toHaveClass(MOUSE_CLASS)
+    await page.locator(".xterm-helper-textarea").focus()
+    await run(page, "echo answer-$((6*7))")
+    await expect(rows).toContainText("answer-42")
+    await closeTerminal(page)
+    expect(errors).toEqual([])
+  })
 }
 
 test("pictures stay on screen after WebGL loses its context", async ({ page }, info) => {
