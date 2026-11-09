@@ -6,8 +6,6 @@
 //! no automatic input starts, so a wake that arrives with a prompt runs after it. A controller's
 //! pause holds every automatic input too.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,7 +26,7 @@ pub const WAKES_SUPPRESSED_RUN_ERROR: &str = "run_error";
 pub const WAKES_SUPPRESSED_STOP_REQUESTED: &str = "stop_requested";
 pub const WAKES_SUPPRESSED_STOP_FAILED: &str = "stop_failed";
 pub const WAKES_SUPPRESSED_RUNTIME_FAILED: &str = "runtime_failed";
-/// The tool a run refused by its [`RunGate`] fails as.
+/// The tool a run fails as while its session refuses runs.
 pub const SESSION_STOP: &str = "session_stop";
 /// Why a session refuses its runs after its work failed to stop, until a stop goes through.
 pub const STOP_FAILED_REFUSAL: &str =
@@ -102,20 +100,6 @@ impl StopLatch {
     fn state(&self) -> MutexGuard<'_, LatchState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// What a run holds from the moment its [`RunGate`] lets it start until it ends.
-pub type RunPass<'a> = Box<dyn Send + 'a>;
-
-/// Holds a session's runs back for a front end that delivers the session's wakes and stops its
-/// work itself: no run starts while it stops that work or makes a final delivery, and none
-/// starts at all once a stop failed.
-pub trait RunGate: Send + Sync {
-    /// Resolves once a run may start.
-    fn enter(&self) -> Pin<Box<dyn Future<Output = RunPass<'_>> + Send + '_>>;
-
-    /// Why no run may start, while none may.
-    fn admission_error(&self) -> Option<&'static str>;
 }
 
 /// A run the session starts with no prompt behind it.

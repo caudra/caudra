@@ -157,8 +157,8 @@ use crate::session::persist::{
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold, TurnHold};
 use crate::session::scheduler::{
-    AutomaticInput, DeliveryReport, DeliveryRetry, RunGate, SESSION_STOP, SessionFacts, StopLatch,
-    Verdict, WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
+    AutomaticInput, DeliveryReport, DeliveryRetry, SESSION_STOP, SessionFacts, StopLatch, Verdict,
+    WAKES_SUPPRESSED_RUN_ERROR, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
     suppression_after_done,
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
@@ -2520,11 +2520,6 @@ pub struct TabRuntime {
     /// it resumes the turn even without background tasks, and a main chat that waited on work
     /// none of which restarts.
     pub handed_resume: bool,
-    /// Holds back the runs of a session whose client delivers its wakes and stops its work: each
-    /// run but a compaction waits for it before it starts and fails as `session_stop` while it
-    /// refuses runs, and a settled selection is not adopted meanwhile. Strangler step: RT5-10
-    /// deletes it with the tab's delivery fence, once the runtime stops the tab's work.
-    pub run_gate: Option<Arc<dyn RunGate>>,
     /// Holds the session's workspace siblings still for a rewind, revert or unrevert, which
     /// refuses as busy while one of them works. A host running several sessions over one
     /// workspace supplies it.
@@ -2700,8 +2695,6 @@ pub struct InteractiveHandle {
     writer: Weak<SessionWriter>,
     /// The pick every save of the session's record keeps; see [`SessionStore::selection`].
     selection: Arc<ArcSwapOption<SessionModel>>,
-    /// See [`TabRuntime::run_gate`].
-    run_gate: Option<Arc<dyn RunGate>>,
     /// See [`TabRuntime::restore_guard`].
     restore_guard: Option<Arc<dyn RestoreGuard>>,
     /// See [`TabRuntime::vacate_hook`].
@@ -5257,7 +5250,6 @@ impl InteractiveHandle {
             store: Weak::new(),
             writer: Weak::new(),
             selection: Arc::default(),
-            run_gate: None,
             restore_guard: None,
             vacate_hook: None,
             submission_refusal: None,
@@ -5635,7 +5627,6 @@ impl InteractiveHandle {
             .submission_refusal
             .as_ref()
             .and_then(|refusal| refusal())
-            .or_else(|| self.run_gate.as_deref().and_then(RunGate::admission_error))
         {
             return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal.into()));
         }
@@ -7226,7 +7217,6 @@ async fn spawn_prepared_session(
     let store_cwd = store.session.cwd.clone();
     let host_writer = Arc::downgrade(&store.writer);
     let host_selection = Arc::clone(&store.selection);
-    let host_run_gate = params.tab.run_gate.clone();
     let host_submission_refusal = params.tab.submission_refusal.clone();
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
@@ -7790,7 +7780,6 @@ async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
-            let run_gate = params.tab.run_gate.clone();
             let client_plan = params.tab.client_plan.clone();
             let client_mode = params.tab.client_mode.clone();
             let client_implement = params.tab.client_implement.clone();
@@ -7807,12 +7796,7 @@ async fn spawn_prepared_session(
                     .as_ref()
                     .is_none_or(|mode| mode.load().is_some())
             };
-            let run_refusal = || {
-                run_gate
-                    .as_deref()
-                    .and_then(RunGate::admission_error)
-                    .or_else(|| work_stop.latch.refusal())
-            };
+            let run_refusal = || work_stop.latch.refusal();
             let mut run_id: u64 = 0;
             let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
             // The control epoch the last run started under: a stop, an
@@ -8313,14 +8297,6 @@ async fn spawn_prepared_session(
                 // Bound after `queued_run`, so it is dropped first: a pick that runs nothing lets
                 // its run go before the queue shows the session idle.
                 let armed = armed;
-                let _pass = match &run_gate {
-                    Some(gate)
-                        if next.starts_run() && !matches!(next, NextInput::Compact { .. }) =>
-                    {
-                        Some(gate.enter().await)
-                    }
-                    _ => None,
-                };
                 let admission = mode_route.admission.lock().await;
                 let _turn = mode_route.turn.lock().await;
                 adopt_mode(&mode_route, &cancels, &permissions, &work, &host_events).await;
@@ -9706,7 +9682,6 @@ async fn spawn_prepared_session(
         store: host_store,
         writer: host_writer,
         selection: host_selection,
-        run_gate: host_run_gate,
         restore_guard: params.tab.restore_guard.clone(),
         vacate_hook: params.tab.vacate_hook.clone(),
         submission_refusal: host_submission_refusal,
@@ -10296,9 +10271,7 @@ mod tests {
         TaskGuideState,
     };
     use crate::session::control::{Controller, RecoveredQueue, SessionSettings};
-    use crate::session::scheduler::{
-        DELIVERY_NOTICE_AFTER, Recovered, RunPass, STOP_FAILED_REFUSAL,
-    };
+    use crate::session::scheduler::{DELIVERY_NOTICE_AFTER, Recovered, STOP_FAILED_REFUSAL};
     use crate::session::transition::SwapRuntimes;
     use crate::session::turn::refreshed_environment;
     use crate::session_fork::last_prompt;
@@ -22980,67 +22953,20 @@ return { report: first.output };
         });
     }
 
-    const GATE_WAITED: &str = "a run waits for its client's gate before it starts";
-    const GATE_REFUSED: &str =
-        "while its client refuses runs, a run fails as session_stop and nothing settled is adopted";
-    const STOP_REFUSED: &str = "the session's work could not be stopped";
+    const LATCH_REFUSED: &str =
+        "while its last stop failed, a run fails as session_stop and nothing settled is adopted";
     const PICKED_THINKING: &str = "high";
     const STALE_PICK: &str = "a tab holding the model slot drops a pick still pending as a run starts, and any other session applies it";
 
-    /// A client's gate: a run waits while `held` is locked, and none may start while `refusal`
-    /// names why.
-    struct ClientGate {
-        held: smol::lock::Mutex<()>,
-        entered: flume::Sender<()>,
-        refusal: Option<&'static str>,
-    }
-
-    impl RunGate for ClientGate {
-        fn enter(&self) -> Pin<Box<dyn Future<Output = RunPass<'_>> + Send + '_>> {
-            Box::pin(async {
-                let _ = self.entered.send(());
-                Box::new(self.held.lock().await) as RunPass<'_>
-            })
-        }
-
-        fn admission_error(&self) -> Option<&'static str> {
-            self.refusal
-        }
-    }
-
-    fn client_gate(refusal: Option<&'static str>) -> (Arc<ClientGate>, flume::Receiver<()>) {
-        let (entered, entries) = flume::unbounded();
-        let gate = ClientGate {
-            held: smol::lock::Mutex::new(()),
-            entered,
-            refusal,
-        };
-        (Arc::new(gate), entries)
-    }
-
-    #[test_case(true ; "while_a_person_chooses")]
-    #[test_case(false ; "while_its_client_refuses_runs")]
-    fn a_tab_refuses_a_goal_as_its_client_does(choosing: bool) {
+    #[test]
+    fn a_tab_refuses_a_goal_as_its_client_does() {
         smol::block_on(async {
-            let (refusal, tab) = if choosing {
-                let choice: SubmissionRefusal = Arc::new(|| Some(CHOICE_PENDING));
-                (
-                    CHOICE_PENDING,
-                    TabRuntime {
-                        submission_refusal: Some(choice),
-                        ..TabRuntime::default()
-                    },
-                )
-            } else {
-                (
-                    STOP_REFUSED,
-                    TabRuntime {
-                        run_gate: Some(client_gate(Some(STOP_REFUSED)).0),
-                        ..TabRuntime::default()
-                    },
-                )
-            };
-            let session = tab_session(tab);
+            let refusal = CHOICE_PENDING;
+            let choice: SubmissionRefusal = Arc::new(|| Some(CHOICE_PENDING));
+            let session = tab_session(TabRuntime {
+                submission_refusal: Some(choice),
+                ..TabRuntime::default()
+            });
             let handle = session.spawn(false).await;
             handle.goal.set(GOAL).unwrap();
 
@@ -23286,47 +23212,17 @@ return { report: first.output };
     }
 
     #[test]
-    fn a_run_waits_while_its_client_holds_the_gate() {
-        smol::block_on(async {
-            let (gate, entries) = client_gate(None);
-            let session = tab_session(TabRuntime {
-                run_gate: Some(Arc::clone(&gate) as Arc<dyn RunGate>),
-                ..TabRuntime::default()
-            });
-            let handle = session.spawn(false).await;
-            let held = gate.held.lock().await;
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            let entered =
-                futures_lite::future::or(async { entries.recv_async().await.is_ok() }, async {
-                    wait_for_turn(&handle.event_rx).await;
-                    false
-                })
-                .await;
-            assert!(entered, "{GATE_WAITED}");
-            let asked_while_held = session.provider.user_prompts();
-            drop(held);
-            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
-            shutdown_interactive(handle).await;
-
-            assert!(asked_while_held.is_empty(), "{GATE_WAITED}");
-            assert_eq!(session.provider.user_prompts(), [PROMPT], "{GATE_WAITED}");
-        });
-    }
-
-    #[test]
     fn a_refused_run_fails_as_session_stop_and_adopts_nothing() {
         smol::block_on(async {
-            let (gate, _entries) = client_gate(Some(STOP_REFUSED));
-            let session = tab_session(TabRuntime {
-                run_gate: Some(gate),
-                ..TabRuntime::default()
-            });
-            let handle = session.spawn(false).await;
+            let session = tab_session(TabRuntime::default());
+            let handle = session.spawn(true).await;
+            handle.runtimes().retire_workflow().await;
+            handle.cancel_tx.send(()).unwrap();
             handle.queue.sender().request_adoption(AgentInput {
                 thinking: ThinkingConfig::Adaptive,
                 ..prompt(PROMPT)
             });
-            // The loop claims an adoption before it answers a transition.
+            // The loop takes a stop, then claims an adoption, before it answers a transition.
             let _ = handle.rewind(None).await;
             let thinking = handle.btw_prompt().load().opts.thinking.clone();
             let adoption_pending = handle.queue.sender().adoption_pending();
@@ -23342,12 +23238,15 @@ return { report: first.output };
 
             let refused = AgentError::Tool {
                 tool: SESSION_STOP.into(),
-                message: STOP_REFUSED.into(),
+                message: STOP_FAILED_REFUSAL.into(),
             };
-            assert_eq!(errors, [refused.user_message()], "{GATE_REFUSED}");
-            assert!(session.provider.user_prompts().is_empty(), "{GATE_REFUSED}");
-            assert!(!adoption_pending, "{GATE_REFUSED}");
-            assert_eq!(thinking, ThinkingConfig::Off, "{GATE_REFUSED}");
+            assert_eq!(errors, [refused.user_message()], "{LATCH_REFUSED}");
+            assert!(
+                session.provider.user_prompts().is_empty(),
+                "{LATCH_REFUSED}"
+            );
+            assert!(!adoption_pending, "{LATCH_REFUSED}");
+            assert_eq!(thinking, ThinkingConfig::Off, "{LATCH_REFUSED}");
         });
     }
 
@@ -23905,14 +23804,10 @@ return { report: first.output };
         });
     }
 
-    #[test_case(false ; "headless")]
-    #[test_case(true ; "behind_a_client_gate_that_admits_it")]
-    fn a_failed_stop_refuses_the_next_run(gated: bool) {
+    #[test]
+    fn a_failed_stop_refuses_the_next_run() {
         smol::block_on(async {
-            let session = tab_session(TabRuntime {
-                run_gate: gated.then(|| client_gate(None).0 as Arc<dyn RunGate>),
-                ..TabRuntime::default()
-            });
+            let session = tab_session(TabRuntime::default());
             let handle = session.spawn(true).await;
             handle.runtimes().retire_workflow().await;
             handle.cancel_tx.send(()).unwrap();
