@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use crate::structured::{self, OutputRequest};
 use agent_client_protocol_schema::v1::{
-    AgentResponse, CancelRequestNotification, CloseSessionRequest, CurrentModeUpdate,
-    DeleteSessionRequest, Error as AcpError, ExtResponse, ForkSessionRequest, InitializeRequest,
-    ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, RequestId,
-    ResumeSessionRequest, SessionConfigOptionValue, SessionId, SessionUpdate,
+    AgentResponse, CancelRequestNotification, CloseSessionRequest, CloseSessionResponse,
+    CurrentModeUpdate, DeleteSessionRequest, Error as AcpError, ExtResponse, ForkSessionRequest,
+    InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
+    RequestId, ResumeSessionRequest, SessionConfigOptionValue, SessionId, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse,
 };
@@ -57,6 +57,7 @@ use crate::prompt_queue::{
 use crate::restore::{replay, replay_stored};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
+use crate::tabs::{TAB_SESSION, withdraw_clients};
 use crate::translate::META_NAMESPACE;
 use crate::{btw, changes, controls, locked, mcp_resources, rename, rewind, tasks};
 
@@ -829,6 +830,9 @@ impl Server {
         if let Err(error) = self.require_served(&request.session_id) {
             return self.respond(caller, Err(error));
         }
+        if self.serves_tabs() {
+            return self.fork_tab(caller, request, before);
+        }
         if matches!(self.sessions.get(&request.session_id), Some(SessionSlot::Active(state)) if matches!(state.owner, Owner::Adopted { .. }))
         {
             return self.fork_adopted(caller, request, before);
@@ -876,10 +880,10 @@ impl Server {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        if matches!(self.ownership, SessionOwnership::Adopted(_)) {
+        if !matches!(self.ownership, SessionOwnership::Spawned) {
             return self.respond(
                 caller,
-                self.list_adopted(&request)
+                self.list_served(&request)
                     .map(AgentResponse::ListSessionsResponse),
             );
         }
@@ -924,6 +928,20 @@ impl Server {
         };
         let session = match target(&mut self.sessions, &self.failed, &sid, queued) {
             Ok(Target::Queued) => return,
+            Ok(Target::Active(state))
+                if state.outbound.attached(caller.connection) && state.stop_fence.is_some() =>
+            {
+                let result = match closing {
+                    Closing::Close => {
+                        withdraw_clients(state);
+                        Ok(AgentResponse::CloseSessionResponse(
+                            CloseSessionResponse::new(),
+                        ))
+                    }
+                    Closing::Delete => Err(invalid_request(TAB_SESSION)),
+                };
+                return connection.respond(caller.request, result);
+            }
             Ok(Target::Active(state)) if state.outbound.attached(caller.connection) => {
                 state.owner.session().clone()
             }
@@ -958,7 +976,7 @@ impl Server {
     /// Each start holds a thread until it settles, so past
     /// [`MAX_STARTS_IN_FLIGHT`] the caller is asked to try again instead.
     fn start(&mut self, caller: Caller, session: SessionRef, request: StartRequest) {
-        if matches!(self.ownership, SessionOwnership::Adopted(_))
+        if !matches!(self.ownership, SessionOwnership::Spawned)
             && !matches!(request, StartRequest::New(_))
         {
             return self.respond(caller, Err(not_served()));
@@ -968,6 +986,12 @@ impl Server {
         }
         let Some(ctx) = self.start_context(caller.connection) else {
             return self.respond(caller, Err(internal(SHUTTING_DOWN)));
+        };
+        let request = match (&self.ownership, request) {
+            (SessionOwnership::Tabs(channel), StartRequest::New(request)) => {
+                return self.create_tab(ctx, caller, session, request, channel.clone());
+            }
+            (_, request) => request,
         };
         self.sessions.insert(
             SessionId::from(session.to_string()),

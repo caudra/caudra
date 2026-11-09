@@ -19,6 +19,8 @@ use crate::outbound::Caller;
 use crate::owner::{AdoptError, AdoptedSession, Adoption, Owner};
 use crate::policy::{NEW_SESSIONS_OFF, capped_mode};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
+use crate::session::SessionState;
+use crate::tabs::TabChannel;
 
 /// A validated request to open a native session. The owner creates `session`
 /// on `model`, applies the permission cap before running it, and retains its adoption.
@@ -39,9 +41,12 @@ impl NewSession {
 
 pub type NewSessionFuture = BoxFuture<'static, Result<AdoptedSession, NewSessionError>>;
 
+/// The model the owner's new sessions open on, unless the client asks for another.
+pub type OwnerModel = Arc<dyn Fn() -> BoxFuture<'static, Result<Model, String>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct NewSessionHandoff {
-    pub model: Arc<dyn Fn() -> BoxFuture<'static, Result<Model, String>> + Send + Sync>,
+    pub model: OwnerModel,
     pub open: Arc<dyn Fn(NewSession, Receiver<Adoption>) -> NewSessionFuture + Send + Sync>,
 }
 
@@ -52,7 +57,7 @@ pub enum NewSessionError {
 }
 
 impl NewSessionError {
-    fn into_acp(self) -> AcpError {
+    pub(crate) fn into_acp(self) -> AcpError {
         match self {
             Self::Failed(error) => internal(&error),
         }
@@ -62,6 +67,9 @@ impl NewSessionError {
 pub(crate) enum SessionOwnership {
     Spawned,
     Adopted(Option<NewSessionHandoff>),
+    /// Every session is a tab's, which clients see only while it is published, and a client's
+    /// new session or fork opens as a tab through the channel.
+    Tabs(Option<TabChannel>),
 }
 
 pub(crate) struct Created {
@@ -73,16 +81,26 @@ pub(crate) struct Created {
 
 impl Server {
     pub(crate) fn require_served(&self, session: &SessionId) -> Result<(), AcpError> {
-        if matches!(self.ownership, SessionOwnership::Adopted(_))
+        if !matches!(self.ownership, SessionOwnership::Spawned)
             && !matches!(self.sessions.get(session), Some(SessionSlot::Active(state))
-                if matches!(state.owner, Owner::Adopted { .. }))
+                if self.serves(state))
         {
             return Err(not_served());
         }
         Ok(())
     }
 
-    pub(crate) fn list_adopted(
+    /// Whether the host shows `state` to its clients: every session it spawned, an owner's
+    /// while adopted, and a tab's while published.
+    pub(crate) fn serves(&self, state: &SessionState) -> bool {
+        match self.ownership {
+            SessionOwnership::Spawned => true,
+            SessionOwnership::Adopted(_) => matches!(state.owner, Owner::Adopted { .. }),
+            SessionOwnership::Tabs(_) => state.published,
+        }
+    }
+
+    pub(crate) fn list_served(
         &self,
         request: &ListSessionsRequest,
     ) -> Result<ListSessionsResponse, AcpError> {
@@ -102,8 +120,7 @@ impl Server {
                 let SessionSlot::Active(state) = slot else {
                     return None;
                 };
-                if !matches!(state.owner, Owner::Adopted { .. })
-                    || request.cwd.as_ref().is_some_and(|cwd| *cwd != state.cwd)
+                if !self.serves(state) || request.cwd.as_ref().is_some_and(|cwd| *cwd != state.cwd)
                 {
                     return None;
                 }
@@ -174,13 +191,15 @@ impl Server {
     }
 }
 
-async fn create(
+/// Admits a client's new session for its owner to open: refused where the client's policy or a
+/// removal says no, or with no owner to open it, and opened on the model the client asked for,
+/// else on the owner's.
+pub(crate) async fn admit_new(
     mut ctx: StartContext,
     session: SessionRef,
     request: NewSessionRequest,
-    handoff: Option<NewSessionHandoff>,
-    adoption: Receiver<Adoption>,
-) -> Result<AdoptedSession, AcpError> {
+    model: Option<OwnerModel>,
+) -> Result<NewSession, AcpError> {
     let policy = ctx.policy.clone();
     let claimed = ctx.claimed.clone();
     let request = smol::unblock(move || {
@@ -193,29 +212,42 @@ async fn create(
         Ok(request)
     })
     .await?;
-    let handoff = handoff.ok_or_else(|| invalid_request(NEW_SESSIONS_OFF))?;
-    ctx.default_model = (handoff.model)().await.map_err(|error| internal(&error))?;
+    let owner_model = model.ok_or_else(|| invalid_request(NEW_SESSIONS_OFF))?;
+    ctx.default_model = owner_model().await.map_err(|error| internal(&error))?;
     let model = requested_model(&ctx, request.meta.as_ref())?;
     require_credentials(&ctx, &model).await?;
+    Ok(NewSession {
+        session,
+        request,
+        model,
+        max_permission_mode: ctx
+            .policy
+            .as_ref()
+            .map(|policy| policy.max_permission_mode.clone()),
+    })
+}
+
+async fn create(
+    ctx: StartContext,
+    session: SessionRef,
+    request: NewSessionRequest,
+    handoff: Option<NewSessionHandoff>,
+    adoption: Receiver<Adoption>,
+) -> Result<AdoptedSession, AcpError> {
+    let policy = ctx.policy.clone();
     let expected = session.id();
-    let session = (handoff.open)(
-        NewSession {
-            session,
-            request,
-            model,
-            max_permission_mode: ctx
-                .policy
-                .as_ref()
-                .map(|policy| policy.max_permission_mode.clone()),
-        },
-        adoption,
-    )
-    .await
-    .map_err(NewSessionError::into_acp)?;
+    let model = handoff.as_ref().map(|handoff| Arc::clone(&handoff.model));
+    let admitted = admit_new(ctx, session, request, model).await?;
+    let Some(handoff) = handoff else {
+        return Err(invalid_request(NEW_SESSIONS_OFF));
+    };
+    let session = (handoff.open)(admitted, adoption)
+        .await
+        .map_err(NewSessionError::into_acp)?;
     if session.resources.session.id() != expected {
         return Err(internal(&AdoptError::WrongSession));
     }
-    if let Some(policy) = &ctx.policy {
+    if let Some(policy) = &policy {
         policy.admit_mode(&session.resources.permissions.mode())?;
     }
     Ok(session)
@@ -333,7 +365,7 @@ mod tests {
         let adoption = test.server.adopt(session).unwrap();
         assert_eq!(
             test.server
-                .list_adopted(&ListSessionsRequest::new())
+                .list_served(&ListSessionsRequest::new())
                 .unwrap()
                 .sessions
                 .len(),
@@ -343,7 +375,7 @@ mod tests {
         test.settle_next();
         assert!(
             test.server
-                .list_adopted(&ListSessionsRequest::new())
+                .list_served(&ListSessionsRequest::new())
                 .unwrap()
                 .sessions
                 .is_empty()
@@ -545,7 +577,7 @@ mod tests {
         assert!(test.server.attached(&sid, ConnectionId::TEST).is_ok());
         let listed = test
             .server
-            .list_adopted(&ListSessionsRequest::new())
+            .list_served(&ListSessionsRequest::new())
             .unwrap();
         assert_eq!(listed.sessions.len(), 1);
         assert_eq!(listed.sessions[0].session_id, sid);

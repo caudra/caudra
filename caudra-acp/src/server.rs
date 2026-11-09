@@ -58,12 +58,15 @@ use crate::fork::{Forked, WriteFork};
 use crate::lifecycle::{
     CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LiveFork, STOP_WITHIN, StartContext,
     StartOutcome, StartRequest, Started, close_session, close_unrun, spawn_quiet_close,
-    spawn_start, stop_on,
+    spawn_start, spawn_tab_close, stop_on,
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
-use crate::owner::{AdoptError, AdoptedSession, Adopter, Adoption, NativeAttachment, Owner};
+use crate::owner::{
+    AdoptError, AdoptedSession, Adopter, Adoption, AttachedSession, NativeAttachment, Owner,
+};
 use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::session::SessionState;
+use crate::tabs::{Publication, PublishError, Publisher, TabChannel, TabOpened};
 use crate::transport::{
     Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
 };
@@ -94,6 +97,20 @@ pub(crate) enum Incoming {
         session: SessionId,
         outbound: Outbound,
     },
+    /// A tab shows the session it runs in a slot to the host's clients.
+    Publish(SessionId, Sender<Result<Publication, PublishError>>),
+    /// A tab dropped the publication of the session `outbound` serves.
+    Unpublish {
+        session: SessionId,
+        outbound: Outbound,
+    },
+    /// A tab closed the session `outbound` serves, waiting until `closed` goes.
+    CloseTab {
+        session: SessionId,
+        outbound: Outbound,
+        closed: Sender<()>,
+    },
+    TabOpened(Box<TabOpened>),
     /// A client the host serves from now on, which takes lines of at most
     /// `max_line` bytes, held by whom its hub names and to that hub's policy
     /// when it is one.
@@ -598,6 +615,27 @@ impl AcpHost {
         )
     }
 
+    /// Serves the sessions of a front end's tabs, each in a slot the tab opens with
+    /// [`Open::Attach`], which clients see only while the tab publishes it. New sessions and
+    /// forks open as tabs through `tabs`. Stored sessions cannot be opened, and it runs no model
+    /// discovery of its own, as [`AcpHost::adopting`].
+    pub fn for_tabs(
+        params: AcpParams,
+        storage: StateDir,
+        activity: Option<ActivitySink>,
+        tabs: Option<TabChannel>,
+    ) -> Self {
+        Self::start_as(
+            params,
+            storage,
+            Discovery::Off,
+            CONNECTION_BUDGET_BYTES,
+            STOP_WITHIN,
+            activity,
+            SessionOwnership::Tabs(tabs),
+        )
+    }
+
     #[cfg(debug_assertions)]
     pub fn without_discovery(params: AcpParams, storage: StateDir) -> Self {
         Self::start(
@@ -785,6 +823,13 @@ impl AcpHost {
             if let Some(events) = events.upgrade() {
                 let _ = events.send(Incoming::Models(specs));
             }
+        }
+    }
+
+    pub fn publisher(&self) -> Publisher {
+        Publisher {
+            events: self.events.downgrade(),
+            claimed: self.claimed.clone(),
         }
     }
 
@@ -1083,6 +1128,10 @@ impl Server {
                 let _ = reply.send(Err(AdoptError::Closed));
             }
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
+            Incoming::Publish(_, reply) => {
+                let _ = reply.send(Err(PublishError::Closed));
+            }
+            Incoming::TabOpened(outcome) => self.settle_tab_opened(*outcome),
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
             Incoming::SettingsSelected(outcome) => self.settle_settings(*outcome),
@@ -1136,6 +1185,16 @@ impl Server {
             Incoming::WriteFork(write) => self.write_fork(*write),
             Incoming::Created(outcome) => self.settle_created(*outcome),
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
+            Incoming::Publish(session, reply) => {
+                let _ = reply.send(self.publish(&session));
+            }
+            Incoming::Unpublish { session, outbound } => self.unpublish(&session, &outbound),
+            Incoming::CloseTab {
+                session,
+                outbound,
+                closed,
+            } => self.close_tab(session, &outbound, closed),
+            Incoming::TabOpened(outcome) => self.settle_tab_opened(*outcome),
             Incoming::Connected {
                 connection,
                 streams,
@@ -1563,12 +1622,13 @@ impl Server {
         started: Started,
         native: Option<NativeReply>,
     ) {
-        let native = match native {
+        let (native, leased) = match native {
             Some(NativeReply {
                 reply,
                 attaches: true,
-            }) => return self.hand_over(session, started.state, &reply),
-            native => native.map(|native| native.reply),
+            }) if !self.serves_tabs() => return self.hand_over(session, started.state, &reply),
+            Some(NativeReply { reply, attaches }) => (Some(reply), attaches),
+            None => (None, false),
         };
         let Started {
             mut state,
@@ -1585,7 +1645,7 @@ impl Server {
             if let Some(handle) = state.owner.spawned() {
                 state.outbound.keep_runs(handle.saved_run.clone());
             }
-            if let Some(activity) = &self.activity {
+            if let Some(activity) = self.activity.as_ref().filter(|_| !self.serves_tabs()) {
                 state
                     .outbound
                     .report_activity(session, Arc::clone(activity));
@@ -1609,10 +1669,14 @@ impl Server {
         }
         // Before the pump takes the first subscription, so the client's starts beside it.
         let deserted = native.is_some_and(|native| {
-            state
-                .owner
-                .attach_native()
-                .is_none_or(|attachment| native.send(Ok(attachment)).is_err())
+            let attachment = state.owner.attach_native().map(|mut attachment| {
+                if leased {
+                    attachment.session =
+                        Some(AttachedSession::slot(&mut state, self.events.clone()));
+                }
+                attachment
+            });
+            attachment.is_none_or(|attachment| native.send(Ok(attachment)).is_err())
         });
         state.start_pump(self.events.clone(), initial_cost);
         if deserted && let Some(events) = self.events.upgrade() {
@@ -2022,6 +2086,25 @@ impl Server {
         spawn_quiet_close(events, state, self.stop_within, incarnation);
     }
 
+    /// Closes the slot of a tab's session as [`Self::close_quietly`] does, letting `closed` go
+    /// once the close ended.
+    pub(crate) fn close_tab_slot(
+        &mut self,
+        session: SessionId,
+        state: SessionState,
+        events: Sender<Incoming>,
+        closed: Sender<()>,
+    ) {
+        let incarnation = self.incarnation.take();
+        let slot = SessionSlot::Closing {
+            cwd: Some(state.cwd.clone()),
+            queued: Vec::new(),
+            incarnation,
+        };
+        self.sessions.insert(session, slot);
+        spawn_tab_close(events, state, self.stop_within, incarnation, closed);
+    }
+
     fn answer_sessions(&self, reply: &Sender<Vec<OpenSession>>) {
         let _ = reply.send(self.open_sessions());
     }
@@ -2068,6 +2151,7 @@ impl Server {
             .filter_map(|(id, slot)| {
                 let cwd = match slot {
                     SessionSlot::Starting { cwd, .. } => Some(cwd),
+                    SessionSlot::Active(state) if !self.serves(state) => return None,
                     SessionSlot::Active(state) => Some(&state.cwd),
                     SessionSlot::Closing { cwd, .. } | SessionSlot::Stopping { cwd, .. } => {
                         cwd.as_ref()

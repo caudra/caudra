@@ -44,8 +44,10 @@ use serde_json::{Value, json};
 use smol::Unblock;
 use tempfile::TempDir;
 
+use crate::activity::ActivitySink;
 use crate::lifecycle::STOP_WITHIN;
 use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Discovery, serve_on};
+use crate::tabs::TabChannel;
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestAccounts};
 use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
@@ -55,6 +57,7 @@ mod native;
 mod reverts;
 mod start_stack;
 mod tab_inputs;
+mod tabs;
 mod tool_paths;
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
@@ -796,6 +799,23 @@ impl Host {
         }
     }
 
+    /// A host serving a front end's tabs, asking it for each tab a client opens through
+    /// `tabs`, and telling `activity` what each published session does.
+    fn for_tabs(tabs: Option<TabChannel>, activity: Option<ActivitySink>) -> Self {
+        let models = Models::default();
+        let host = AcpHost::for_tabs(
+            params(SELECTED_SPEC, &models),
+            StateDir::resolve().unwrap(),
+            activity,
+            tabs,
+        );
+        Self {
+            host,
+            models,
+            projects: Arc::new(TempDir::new().unwrap()),
+        }
+    }
+
     /// A client past `initialize`.
     fn connect(&self) -> Client {
         self.connect_as(&json!({}))
@@ -1105,6 +1125,7 @@ mod methods {
     pub(super) const SESSION_LIST: &str = "session/list";
     pub(super) const SESSION_FORK: &str = "session/fork";
     pub(super) const SESSION_CLOSE: &str = "session/close";
+    pub(super) const SESSION_DELETE: &str = "session/delete";
     pub(super) const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
     pub(super) const SESSION_REWIND: &str = "_caudra/session/rewind";
     pub(super) const SESSION_REWOUND: &str = "_caudra/session/rewound";

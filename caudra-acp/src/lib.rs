@@ -35,6 +35,7 @@ mod rewind;
 mod server;
 mod session;
 mod structured;
+mod tabs;
 mod tasks;
 #[cfg(all(test, unix))]
 mod test_link;
@@ -74,7 +75,7 @@ use flume::Sender;
 use lifecycle::{StartHook, ThreadHook};
 
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
-pub use adopting::{NewSession, NewSessionError, NewSessionFuture, NewSessionHandoff};
+pub use adopting::{NewSession, NewSessionError, NewSessionFuture, NewSessionHandoff, OwnerModel};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use errors::still_stopping_notice;
@@ -88,6 +89,7 @@ pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 pub use server::{
     AcpHost, Open, SharedMcp, SharedMcpStart, TabAutomations, TabMcp, TabParams, TabWorkspace, host,
 };
+pub use tabs::{Publication, PublishError, Publisher, TabChannel, TabFuture, TabOpen};
 
 pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.

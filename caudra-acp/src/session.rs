@@ -50,7 +50,7 @@ use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
 use caudra_workspace::ProjectIdentity;
-use flume::{Receiver, WeakSender};
+use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
 use tracing::warn;
@@ -145,6 +145,12 @@ pub(crate) struct SessionState {
     pub(crate) shares_mcp: bool,
     /// A native tab opened the session, so its agent asks its questions itself.
     pub(crate) tab: bool,
+    /// The tab holds a [`crate::tabs::Publication`] for the session, so a host serving tabs
+    /// shows it to its clients.
+    pub(crate) published: bool,
+    /// `Some` while a tab holds the session's lease: held until the session's runtime has
+    /// stopped, for the tab's [`crate::owner::StopFence`].
+    pub(crate) stop_fence: Option<Sender<()>>,
     pub(crate) current_mode: LiveMode,
     /// Outlives mode switches, so each return to Plan revises the same plan.
     pub(crate) plan: Option<PlanTarget>,
@@ -186,6 +192,8 @@ impl SessionState {
             mcp: Live::from(session.mcp),
             shares_mcp: false,
             tab: false,
+            published: false,
+            stop_fence: None,
             current_mode: LiveMode::new(session.mode),
             plan: None,
             model: session.model,

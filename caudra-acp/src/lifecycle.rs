@@ -188,26 +188,15 @@ impl Closed {
 }
 
 /// Stops `state` and the runtime it ran on, which may take a while, so off
-/// the executor the server and its connections share, for up to `within`.
-pub(crate) async fn close_session(state: SessionState, within: Duration) -> Closed {
-    close_releasing(state, within, LeaseRelease::Awaited, None).await
-}
-
-/// How a stopped session lets go of its lease, which waits on the lock every lease takes.
-enum LeaseRelease {
-    /// The close ends once the lease is free, so no other process resumes the session meanwhile.
-    Awaited,
-    /// The close ends without waiting, for a native tab that never waits on another process.
-    Detached,
-}
-
-/// `in_flight`, when given, goes only once the stop has ended, however long it outlasts `within`.
-async fn close_releasing(
-    state: SessionState,
-    within: Duration,
-    release: LeaseRelease,
-    in_flight: Option<Sender<()>>,
-) -> Closed {
+/// the executor the server and its connections share, for up to `within`. A session whose
+/// tab holds its lease lets its stop fence go only once the stop has ended, however long it
+/// outlasts `within`.
+pub(crate) async fn close_session(mut state: SessionState, within: Duration) -> Closed {
+    let in_flight = state.stop_fence.take();
+    let release = match in_flight {
+        Some(_) => LeaseRelease::Detached,
+        None => LeaseRelease::Awaited,
+    };
     let mut stopping = smol::spawn(async move {
         let failure = stop_session(state.id(), state, release).await;
         drop(in_flight);
@@ -222,6 +211,14 @@ async fn close_releasing(
         Some(failure) => Closed::Stopped(failure),
         None => Closed::StillStopping(stopping),
     }
+}
+
+/// How a stopped session lets go of its lease, which waits on the lock every lease takes.
+enum LeaseRelease {
+    /// The close ends once the lease is free, so no other process resumes the session meanwhile.
+    Awaited,
+    /// The close ends without waiting, for a native tab that never waits on another process.
+    Detached,
 }
 
 /// Tells the server's loop how the close `of` a session went. One still
@@ -296,10 +293,37 @@ pub(crate) async fn close_unrun(state: SessionState) {
     settle(close_session(state, STOP_WITHIN).await);
 }
 
-/// Stops a session a native tab attached without waiting for its lease to come free, holding
-/// `in_flight` until its runtime has stopped.
-pub(crate) async fn close_attached(state: SessionState, in_flight: Sender<()>) {
-    settle(close_releasing(state, STOP_WITHIN, LeaseRelease::Detached, Some(in_flight)).await);
+/// Stops a session a native tab attached, which the tab still holds the lease of.
+pub(crate) async fn close_attached(state: SessionState) {
+    settle(close_session(state, STOP_WITHIN).await);
+}
+
+/// Stops the session a tab's slot runs, telling the server how it went. `closed` goes once
+/// the server was told the slot closed, or once `within` passed while it still stops.
+pub(crate) fn spawn_tab_close(
+    events: Sender<Incoming>,
+    state: SessionState,
+    within: Duration,
+    incarnation: Incarnation,
+    closed: Sender<()>,
+) {
+    smol::spawn(async move {
+        let of = CloseOf {
+            session: state.id(),
+            incarnation,
+        };
+        match close_session(state, within).await {
+            outcome @ Closed::StillStopping(_) => {
+                drop(closed);
+                report_closed(events, of, outcome).await;
+            }
+            outcome => {
+                report_closed(events, of, outcome).await;
+                drop(closed);
+            }
+        }
+    })
+    .detach();
 }
 
 fn settle(closed: Closed) {
@@ -1335,6 +1359,8 @@ impl Starter<'_> {
             mcp,
             shares_mcp,
             tab: self.ctx.tab.is_some(),
+            published: false,
+            stop_fence: None,
             current_mode: mode,
             plan: None,
             model,

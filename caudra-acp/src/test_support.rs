@@ -764,6 +764,8 @@ impl TestServer {
             mcp: Live::default(),
             shares_mcp: false,
             tab: false,
+            published: false,
+            stop_fence: None,
             current_mode: LiveMode::default(),
             plan: None,
             model: Model::from_spec(SELECTED_SPEC).unwrap(),

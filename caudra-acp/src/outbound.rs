@@ -470,6 +470,20 @@ impl Rendering {
 }
 
 impl Audience {
+    fn detach(&mut self, gone: impl Fn(ConnectionId) -> bool) {
+        self.members.retain(|&id, _| !gone(id));
+        self.told_unshown.retain(|&id| !gone(id));
+        for ask in self.asks.values_mut() {
+            if let Ask::Open {
+                sent_to, replaced, ..
+            } = ask
+            {
+                sent_to.retain(|&id| !gone(id));
+                replaced.retain(|&id| !gone(id));
+            }
+        }
+    }
+
     fn tell_activity(&mut self) {
         let Some(activity) = self.activity.as_mut() else {
             return;
@@ -1313,18 +1327,15 @@ impl Outbound {
 
     /// Detaches every connection `gone` names.
     pub(crate) fn detach(&self, gone: impl Fn(ConnectionId) -> bool) {
+        locked(&self.0).detach(gone);
+    }
+
+    /// Detaches every connection a [`Self::close`] told, and opens the session to the
+    /// connections that attach from now on, which the session outlives.
+    pub(crate) fn release(&self) {
         let mut audience = locked(&self.0);
-        audience.members.retain(|&id, _| !gone(id));
-        audience.told_unshown.retain(|&id| !gone(id));
-        for ask in audience.asks.values_mut() {
-            if let Ask::Open {
-                sent_to, replaced, ..
-            } = ask
-            {
-                sent_to.retain(|&id| !gone(id));
-                replaced.retain(|&id| !gone(id));
-            }
-        }
+        audience.detach(|_| true);
+        audience.closed = false;
     }
 
     /// Stops each connection's writer once what is queued ahead is written.

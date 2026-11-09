@@ -276,10 +276,38 @@ pub struct AttachedSession {
 }
 
 impl AttachedSession {
-    fn new(state: SessionState) -> Self {
+    fn new(mut state: SessionState) -> Self {
         let (in_flight, stopped) = flume::bounded(0);
+        state.stop_fence = Some(in_flight);
         Self {
-            close: Some(Box::pin(close_attached(state, in_flight))),
+            close: Some(Box::pin(close_attached(state))),
+            stopped,
+        }
+    }
+
+    /// A tab's session the host runs in a slot under the tab's lease, which closing asks the
+    /// host to close.
+    pub(crate) fn slot(state: &mut SessionState, events: WeakSender<Incoming>) -> Self {
+        let (in_flight, stopped) = flume::bounded(0);
+        state.stop_fence = Some(in_flight);
+        let (session, outbound) = (state.id(), state.outbound.clone());
+        let close = async move {
+            let (closed, ended) = flume::bounded(0);
+            let sent = events.upgrade().is_some_and(|events| {
+                events
+                    .send(Incoming::CloseTab {
+                        session,
+                        outbound,
+                        closed,
+                    })
+                    .is_ok()
+            });
+            if sent {
+                let _ = ended.recv_async().await;
+            }
+        };
+        Self {
+            close: Some(Box::pin(close)),
             stopped,
         }
     }
