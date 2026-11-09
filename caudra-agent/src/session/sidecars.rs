@@ -37,6 +37,7 @@ use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile, TaskProf
 use crate::template::{self, Vars};
 #[cfg(any(test, feature = "test-support"))]
 use crate::test_gate::{Gates, Held};
+use crate::tools::native::plan::PlanTarget;
 use crate::tools::{ToolAudience, ToolContext, ToolDefinitions, ToolFilter, ToolRegistry};
 use crate::types::{LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID};
 use crate::workflow::WorkflowHandle;
@@ -77,6 +78,8 @@ pub struct BtwPrompt {
     /// The profile `system` was built from. An edit on disk moves past it, and
     /// `system` keeps it until the prompt is rebuilt.
     pub profile: Option<Arc<SystemPromptProfile>>,
+    /// The plan the run works on, which a side question reads.
+    pub plan: Option<PlanTarget>,
 }
 
 impl BtwPrompt {
@@ -103,6 +106,7 @@ impl BtwPrompt {
             tools: self.tools.clone(),
             opts: self.opts.clone(),
             cache_key,
+            plan: self.plan.clone(),
         }
     }
 }
@@ -116,6 +120,7 @@ impl From<&RequestPrefix> for BtwPrompt {
             tools: prefix.tools.clone(),
             opts: prefix.opts.clone(),
             profile: None,
+            plan: prefix.plan.clone(),
         }
     }
 }
@@ -142,6 +147,7 @@ impl PrefixPublisher {
                 tools: Value::Null,
                 opts: RequestOptions::default(),
                 profile: None,
+                plan: None,
             })),
             main: MainPrefix::default(),
             cache_key,
@@ -156,6 +162,7 @@ impl PrefixPublisher {
     pub fn hook(&self) -> PrefixHook {
         let publisher = self.clone();
         Arc::new(move |prefix: BoundPrefix| {
+            let plan = publisher.prompt.load().plan.clone();
             publisher.store(BtwPrompt {
                 provider: prefix.provider,
                 model: prefix.model,
@@ -163,6 +170,7 @@ impl PrefixPublisher {
                 tools: prefix.tools,
                 opts: prefix.opts,
                 profile: prefix.profile,
+                plan,
             });
         })
     }
@@ -191,6 +199,10 @@ impl PrefixPublisher {
             tools,
             opts,
             profile: assembler.bound_profile().cloned(),
+            plan: assembler
+                .mode()
+                .plan_target()
+                .or_else(|| assembler.plan().cloned()),
         });
     }
 

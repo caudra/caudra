@@ -18,6 +18,7 @@ use crate::code::hosted::hosted_module;
 use crate::mcp::{McpSession, McpToolStatus};
 use crate::memory::tree::Block;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, TaskProfileBindings};
+use crate::tools::native::plan::PlanTarget;
 use crate::tools::native::{memory, skill};
 use crate::tools::{
     CODE_TOOL_NAME, DescriptionContext, MEMORY_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
@@ -54,6 +55,8 @@ pub struct RequestPrefix {
     pub tools: Value,
     pub opts: RequestOptions,
     pub cache_key: Option<CacheKey>,
+    /// The plan the request's run works on, which a side question reads.
+    pub plan: Option<PlanTarget>,
 }
 
 /// Where a headless host keeps the main conversation's [`RequestPrefix`],
@@ -2425,6 +2428,7 @@ mod tests {
             tools: json!([]),
             opts: RequestOptions::default(),
             cache_key: Some(CacheKey::task(None, TASK_A)),
+            plan: None,
         }
     }
 

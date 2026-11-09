@@ -61,7 +61,7 @@ use crate::automation::handle::AutomationHandle;
 use crate::automation::outbox::claim_message;
 use crate::autopilot::review::{self, Stall, TurnEnd, Verdict};
 use crate::autopilot::{self, AutopilotHandle, AutopilotSnapshot, ChatSession, DelegateAction};
-use crate::background::{BackgroundTasks, JobScope, SessionWork};
+use crate::background::{BackgroundTasks, JobScope, JobView, SessionWork};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::context::{
@@ -639,6 +639,7 @@ pub struct Agent<'h> {
     workflow: Option<WorkflowHandle>,
     background: Option<crate::background::BackgroundTasks>,
     jobs: Option<JobScope>,
+    job_view: Option<JobView>,
     task_id: Option<String>,
     terminal_report: Option<Arc<AtomicBool>>,
     goal: GoalHandle,
@@ -809,6 +810,7 @@ impl<'h> Agent<'h> {
             workflow: params.workflow,
             background: params.background,
             jobs,
+            job_view: None,
             task_id: params.task_id,
             terminal_report: None,
             goal: GoalHandle::default(),
@@ -832,6 +834,13 @@ impl<'h> Agent<'h> {
 
     pub fn with_mcp(mut self, mcp: Option<McpSession>) -> Self {
         self.mcp = mcp.map(|mcp| mcp.with_actor_policy(Arc::clone(&self.profile_tool_policy)));
+        self
+    }
+
+    /// Jobs the run's tools may list and inspect without owning them: its
+    /// shells stay its own, and nothing it runs becomes one of these jobs.
+    pub fn with_job_view(mut self, view: Option<JobView>) -> Self {
+        self.job_view = view;
         self
     }
 
@@ -2571,6 +2580,7 @@ impl<'h> Agent<'h> {
             tools: self.tools.clone(),
             opts: self.opts.clone(),
             cache_key: self.cache_key.clone(),
+            plan: self.mode.plan_target().or_else(|| self.plan.clone()),
         };
         if let Some(slot) = slot {
             slot.store(Some(Arc::new(prefix)));
@@ -4653,6 +4663,7 @@ impl<'h> Agent<'h> {
             workflow: self.workflow.clone(),
             background: self.background.clone(),
             jobs: self.jobs.clone(),
+            job_view: self.job_view.clone(),
             shell_live: None,
             speculative: None,
             decision_focus: self.decision_focus(),

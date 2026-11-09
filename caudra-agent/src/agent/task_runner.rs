@@ -862,6 +862,7 @@ impl WorkflowHostContext {
             workflow: None,
             background: None,
             jobs: self.jobs.clone(),
+            job_view: None,
             shell_live: None,
             steering_observations: None,
             steering_order: Vec::new(),

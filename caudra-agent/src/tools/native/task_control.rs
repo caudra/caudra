@@ -8,7 +8,7 @@ use crate::{
     GuidanceOrigin, TaskCard, ToolOutput,
     background::{GuidanceAttachments, MAX_REQUEST_BYTES, guidance_queued},
     tools::{
-        DescriptionContext, ToolContext,
+        DescriptionContext, TASK_CONTROL_TOOL_NAME, ToolContext,
         registry::{
             ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolEffect, ToolError,
             ToolExecResult, ToolFailure, ToolInvocation,
@@ -22,6 +22,7 @@ const PROMOTION_GUIDANCE: &str =
 const GUIDE_GUIDANCE: &str = "The guide action sends a running agent task a message, such as updated requirements or a reply to its report, which it reads at its next step; interrupt stops its current turn and its jobs first. Guidance it never reads comes back with its result.";
 const PROMOTION_DENIED: &str = "task promotion requires a session that supports background tasks";
 const GUIDANCE_DENIED: &str = "guidance requires a session that runs agent tasks";
+const UNSUPPORTED_SESSION: &str = "task controls require a supported session";
 const GUIDANCE_RECEIPT: &str = "Accepted, not yet read: the task reads it at its next step. Guidance it never reads comes back with its result.";
 const MESSAGE_REQUIRED: &str = "guide requires a nonempty message";
 const MESSAGE_TOO_LARGE: &str = "guidance message is too large";
@@ -75,7 +76,7 @@ struct ControlCall {
 
 impl Tool for TaskControl {
     fn name(&self) -> &str {
-        "task_control"
+        TASK_CONTROL_TOOL_NAME
     }
     fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
         Cow::Owned(main_description())
@@ -233,14 +234,16 @@ impl ToolInvocation for ControlCall {
                             if first { jobs.list() } else { Vec::new() },
                             jobs.history_page(self.before, self.limit).await?,
                         )
-                    } else {
-                        let tasks = ctx
-                            .background
-                            .as_ref()
-                            .ok_or("task controls require a supported session")?;
+                    } else if let Some(tasks) = &ctx.background {
                         (
                             if first { tasks.list() } else { Vec::new() },
                             tasks.history_page(self.before, self.limit).await?,
+                        )
+                    } else {
+                        let view = ctx.job_view.as_ref().ok_or(UNSUPPORTED_SESSION)?;
+                        (
+                            if first { view.list() } else { Vec::new() },
+                            view.history_page(self.before, self.limit).await?,
                         )
                     };
                     if page.tasks.is_empty() && page.next.is_none() {
@@ -273,10 +276,16 @@ impl ToolInvocation for ControlCall {
                     };
                     return Ok(ToolOutput::Tasks(cards));
                 }
-                let tasks = ctx
-                    .background
-                    .as_ref()
-                    .ok_or("task controls require a supported session")?;
+                if ctx.background.is_none()
+                    && let Some(view) = &ctx.job_view
+                {
+                    if self.action != "status" {
+                        return Err(UNSUPPORTED_SESSION.into());
+                    }
+                    let card = view.status_async(id).await.map_err(invisible)?;
+                    return Ok(ToolOutput::Tasks(vec![card]));
+                }
+                let tasks = ctx.background.as_ref().ok_or(UNSUPPORTED_SESSION)?;
                 let cards = match self.action.as_str() {
                     "list" => tasks.list(),
                     "status" => vec![tasks.status_async(id).await.map_err(invisible)?],
@@ -309,17 +318,21 @@ mod tests {
     use super::{
         DESCRIPTION, GUIDANCE_DENIED, GUIDE, GUIDE_FIELDS_REQUIRE_GUIDE, INTERRUPT_NOT_BOOLEAN,
         MAX_REQUEST_BYTES, MESSAGE_REQUIRED, MESSAGE_TOO_LARGE, PROMOTION_DENIED, TaskControl,
-        configure_execution,
+        UNSUPPORTED_SESSION, configure_execution,
     };
-    use crate::AgentMode;
+    use crate::background::{BackgroundTasks, JobView};
     use crate::tools::ToolEffect;
+    use crate::tools::native::tests::tempdir;
     use crate::tools::registry::{Tool, ToolFailure};
     use crate::tools::schema::ToolInputErrorKind;
     use crate::tools::test_support::stub_ctx;
+    use crate::{AgentMode, StoredSession};
+    use caudra_storage::StateDir;
     use serde_json::{Value, json};
     use test_case::test_case;
 
     const GUIDANCE: &str = "Also cover the error path.";
+    const UNKNOWN_TASK: &str = "shell-1";
 
     #[test_case(false; "shell_only")]
     #[test_case(true; "tasks_supported")]
@@ -397,6 +410,29 @@ mod tests {
     fn malformed_guidance_is_refused(input: Value, expected: &str) {
         let error = TaskControl.parse(&input).err().unwrap();
         assert!(matches!(&error.kind, ToolInputErrorKind::Custom { detail } if detail == expected));
+    }
+
+    /// A context that only views the session's jobs lists and inspects them,
+    /// and has nothing to cancel with.
+    #[test_case(json!({"action":"list"}), None; "list")]
+    #[test_case(json!({"action":"status", "task_id":UNKNOWN_TASK}), Some(ToolFailure::NotFound); "status")]
+    #[test_case(json!({"action":"cancel", "task_id":UNKNOWN_TASK}), Some(ToolFailure::Other); "cancel")]
+    fn a_job_view_only_reads(input: Value, failure: Option<ToolFailure>) {
+        smol::block_on(async {
+            let root = tempdir();
+            let dir = StateDir::from_path(root.path().to_owned());
+            let mut session = StoredSession::new(GUIDANCE, root.path().to_str().unwrap());
+            session.save(&dir).unwrap();
+            let tasks = BackgroundTasks::spawn(dir, session.id).await.unwrap();
+            let mut ctx = stub_ctx(&AgentMode::Build);
+            ctx.job_view = Some(JobView::new(tasks.main_scope()));
+            let result = TaskControl.parse(&input).unwrap().execute(&ctx).await;
+            assert_eq!(result.failure, failure);
+            if failure == Some(ToolFailure::Other) {
+                assert_eq!(result.output.err().as_deref(), Some(UNSUPPORTED_SESSION));
+            }
+            tasks.shutdown().await.unwrap();
+        });
     }
 
     #[test]

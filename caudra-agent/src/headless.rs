@@ -5133,6 +5133,7 @@ impl InteractiveHandle {
                 tools: Value::Null,
                 opts: RequestOptions::default(),
                 profile: None,
+                plan: None,
             })),
             shares,
             session_id: SessionRef::from(session_lease.id()),

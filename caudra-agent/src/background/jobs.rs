@@ -152,6 +152,33 @@ impl fmt::Debug for JobScope {
     }
 }
 
+/// The jobs of a scope, as something that only reads them: it lists and
+/// inspects, and has no call that starts, cancels, guides or promotes one.
+#[derive(Clone, Debug)]
+pub struct JobView(JobScope);
+
+impl JobView {
+    pub fn new(scope: JobScope) -> Self {
+        Self(scope)
+    }
+
+    pub fn list(&self) -> Vec<TaskCard> {
+        self.0.list()
+    }
+
+    pub async fn history_page(
+        &self,
+        before: Option<BackgroundCursor>,
+        limit: usize,
+    ) -> Result<TaskHistoryPage, String> {
+        self.0.history_page(before, limit).await
+    }
+
+    pub async fn status_async(&self, task_id: &str) -> Result<TaskCard, String> {
+        self.0.status_async(task_id).await
+    }
+}
+
 impl BackgroundTasks {
     pub fn main_scope(&self) -> JobScope {
         JobScope {

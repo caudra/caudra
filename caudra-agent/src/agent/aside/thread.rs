@@ -304,6 +304,7 @@ mod tests {
             tools: json!([]),
             opts: RequestOptions::default(),
             cache_key: None,
+            plan: None,
         })
     }
 

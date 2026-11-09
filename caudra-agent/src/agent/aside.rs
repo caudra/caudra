@@ -15,15 +15,18 @@ use thiserror::Error;
 use super::budget::{Overrun, RunBudget, Spend};
 use super::{Agent, AgentParams, AgentRunParams, History};
 use crate::AnswerBroker;
+use crate::background::JobView;
 use crate::cancel::CancelTrigger;
 use crate::commits::CommitRef;
 use crate::context::RequestPrefix;
 use crate::mentions::Mention;
+use crate::tools::profile_policy::PLAN_TOOL_NAME;
 use crate::tools::{
     AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME,
-    FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME,
-    SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolContext,
-    ToolFilter, VIEW_IMAGE_TOOL_NAME, WEBFETCH_TOOL_NAME, WEBSEARCH_TOOL_NAME,
+    FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME,
+    SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME, TASK_CONTROL_TOOL_NAME,
+    TOOL_OUTPUT_TOOL_NAME, ToolContext, ToolFilter, VIEW_IMAGE_TOOL_NAME, WEBFETCH_TOOL_NAME,
+    WEBSEARCH_TOOL_NAME,
 };
 use crate::types::{AgentEvent, Envelope};
 use crate::{AgentError, AgentInput, AgentMode, DoneReason};
@@ -44,11 +47,12 @@ pub use session::{
 pub use source::{AsideReply, AsideSource, answer_aside};
 pub use thread::{AsideThread, ConversationMark, final_answer, message_text};
 
-/// What a side question may call. Each call is also held to read-only
-/// effects when it runs, so `shell` and `code` reach only their reads. The
-/// last is never declared: `code`'s `automation` module calls it. The `host`
-/// module's `execution_environment` is not here: its probes can refresh
-/// credentials or run sudo policy hooks, so it is no pure read.
+/// What a side question may call. Each call is also held to calls whose own
+/// effect is a read when it runs, so `shell`, `code`, `task_control`, `memory`
+/// and `plan` reach only their reads. `automation` is never declared: `code`'s
+/// `automation` module calls it. The `host` module's `execution_environment`
+/// is not here: its probes can refresh credentials or run sudo policy hooks,
+/// so it is no pure read.
 pub const ASIDE_TOOLS: &[&str] = &[
     FILE_READ_TOOL_NAME,
     FILE_GLOB_TOOL_NAME,
@@ -64,6 +68,9 @@ pub const ASIDE_TOOLS: &[&str] = &[
     BATCH_TOOL_NAME,
     TOOL_OUTPUT_TOOL_NAME,
     VIEW_IMAGE_TOOL_NAME,
+    TASK_CONTROL_TOOL_NAME,
+    MEMORY_TOOL_NAME,
+    PLAN_TOOL_NAME,
     AUTOMATION_TOOL_NAME,
 ];
 /// Tool calls one side question may make before it is stopped, each call a
@@ -168,6 +175,7 @@ pub async fn run_aside(
         },
     )
     .with_mcp(ctx.mcp.clone())
+    .with_job_view(ctx.job_scope().map(JobView::new))
     .with_cancel(cancel)
     .with_auto_compact(false)
     .with_answers(answers);
@@ -175,7 +183,7 @@ pub async fn run_aside(
         message: question.text,
         message_id: None,
         mode: AgentMode::ReadOnly,
-        plan: None,
+        plan: prefix.plan.clone(),
         images: question.images,
         documents: Vec::new(),
         mentions: question.mentions,
@@ -220,12 +228,12 @@ pub async fn run_aside(
 }
 
 /// The allowlist, narrowed by the configuration and the session's ceiling,
-/// and held to read-only effects.
+/// and held to calls that only read.
 fn aside_filter(ctx: &ToolContext, model: &Model) -> ToolFilter {
     ToolFilter::Only(ASIDE_TOOLS.iter().map(|name| (*name).to_owned()).collect())
         .intersect(&ToolFilter::from_config(&ctx.config, model, &[]))
         .intersect(&ctx.tool_ceiling)
-        .for_mode(&AgentMode::ReadOnly)
+        .reads_only()
 }
 
 /// Relays the run's events, settling each request's spend on the way and
@@ -274,7 +282,10 @@ mod tests {
         ModelInfo, ProviderEvent, RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
     };
     use caudra_storage::StateDir;
+    use caudra_storage::background::ShellJobMetadata;
+    use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::media::MediaStore;
+    use caudra_storage::plans::PlanFile;
     use serde_json::{Map, Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -282,6 +293,7 @@ mod tests {
     use super::*;
     use crate::agent::task_runner::WorkflowHostContext;
     use crate::agent::tool_dispatch::{MCP_NAME_SEPARATOR, MCP_THROUGH_CODE, TOOL_DISABLED_SUFFIX};
+    use crate::background::BackgroundTasks;
     use crate::cancel::{CancelMap, CancelToken};
     use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
     use crate::code::runner::{
@@ -295,6 +307,7 @@ mod tests {
     use crate::permissions::{PermissionManager, PermissionMode};
     use crate::prompt::TASK_MODE_MARKER;
     use crate::tools::execution::configure_declared;
+    use crate::tools::native::plan::{CWD as PLAN_CWD, PlanTarget};
     use crate::tools::native::skill::{BuiltinSkill, install_builtin_skill};
     use crate::tools::native::{self, peers};
     use crate::tools::registry::{
@@ -308,7 +321,7 @@ mod tests {
         ToolEffect, standalone_tool_ctx,
     };
     use crate::types::ToolOutput;
-    use crate::{Envelope, EventSender};
+    use crate::{Envelope, EventSender, StoredSession, SubagentHistoryStore, ToolDoneEvent};
 
     const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const WINDOW: u32 = 50_000;
@@ -348,6 +361,28 @@ mod tests {
     const IMAGE_DATA: &str = "aGVsbG8=";
     const PDF_URL: &str = "https://example.com/paper.pdf";
     const PDF_DATA: &str = "JVBERi0xLjc=";
+    const STATE_DIR: &str = "state";
+    const JOB_CALL: &str = "toolu_job";
+    const JOB_COMMAND: &str = "cargo test";
+    const JOB_TIMEOUT_MS: u64 = 600_000;
+    const JOB_MODE: &str = "build";
+    const JOB_RUNNING: &str = "running";
+    const ACTION_FIELD: &str = "action";
+    const TASK_ID_FIELD: &str = "task_id";
+    const GUIDE_MESSAGE_FIELD: &str = "message";
+    const PATH_FIELD: &str = "path";
+    const CONTENT_FIELD: &str = "content";
+    const LIST_ACTION: &str = "list";
+    const STATUS_ACTION: &str = "status";
+    const CANCEL_ACTION: &str = "cancel";
+    const BACKGROUND_ACTION: &str = "background";
+    const GUIDE_ACTION: &str = "guide";
+    const READ_ACTION: &str = "read";
+    const WRITE_ACTION: &str = "write";
+    const DELETE_ACTION: &str = "delete";
+    const NOTE: &str = "aside.md";
+    const PLAN_FILE: &str = "plan.md";
+    const PLAN_BODY: &str = "the plan the conversation works on";
     const MOCKS: &[(&str, ToolEffect, bool)] = &[
         (FILE_READ_TOOL_NAME, ToolEffect::ReadOnly, false),
         (EXECUTION_ENVIRONMENT_TOOL_NAME, ToolEffect::Mutating, false),
@@ -640,6 +675,7 @@ mod tests {
             tools: main_tools(),
             opts: RequestOptions::default(),
             cache_key: Some(CacheKey::task(None, CACHE_TASK)),
+            plan: None,
         }
     }
 
@@ -1002,6 +1038,161 @@ mod tests {
         let (content, _) = result(&history);
         assert!(content.contains(READ_ONLY_UNAVAILABLE), "{content}");
         assert!(!content.contains(RAN), "{content}");
+    }
+
+    /// A session with one job running in its main scope.
+    struct RunningJob {
+        _root: TempDir,
+        tasks: BackgroundTasks,
+        session: CaudraId,
+        task_id: String,
+    }
+
+    impl RunningJob {
+        fn start() -> Self {
+            smol::block_on(async {
+                let root = TempDir::new().unwrap();
+                let dir = StateDir::from_path(root.path().join(STATE_DIR));
+                let mut session = StoredSession::new(JOB_COMMAND, root.path().to_str().unwrap());
+                session.save(&dir).unwrap();
+                let tasks = BackgroundTasks::spawn(dir, session.id).await.unwrap();
+                let scope = tasks.main_scope();
+                let card = scope
+                    .admit_shell(
+                        ShellJobMetadata {
+                            call_id: JOB_CALL.into(),
+                            root_call_id: JOB_CALL.into(),
+                            command: JOB_COMMAND.into(),
+                            workdir: PROJECT.into(),
+                            timeout_ms: JOB_TIMEOUT_MS,
+                            mode: JOB_MODE.into(),
+                            eta: None,
+                        },
+                        &SubagentHistoryStore::default(),
+                        |cancel, _| async move {
+                            cancel.cancelled().await;
+                            ToolDoneEvent::error(JOB_CALL.into(), JOB_COMMAND)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                while scope.status(&card.task_id).unwrap().state != JOB_RUNNING {
+                    scope.wait_for_change(scope.revision()).await.unwrap();
+                }
+                Self {
+                    _root: root,
+                    tasks,
+                    session: session.id,
+                    task_id: card.task_id,
+                }
+            })
+        }
+
+        /// Gives `ctx` the session's jobs, as the conversation's own context
+        /// carries them.
+        fn attach(&self, ctx: &mut ToolContext) {
+            ctx.jobs = Some(self.tasks.main_scope());
+            ctx.session_id = Some(SessionRef::from_id(self.session));
+        }
+
+        fn state(&self) -> String {
+            self.tasks.status(&self.task_id).unwrap().state
+        }
+    }
+
+    impl Drop for RunningJob {
+        fn drop(&mut self) {
+            let _ = smol::block_on(self.tasks.shutdown());
+        }
+    }
+
+    #[test_case(json!({ACTION_FIELD: LIST_ACTION}) ; "list")]
+    #[test_case(json!({ACTION_FIELD: STATUS_ACTION}) ; "status")]
+    fn a_side_question_inspects_the_sessions_jobs(mut input: Value) {
+        let job = RunningJob::start();
+        if input[ACTION_FIELD] == STATUS_ACTION {
+            input[TASK_ID_FIELD] = json!(job.task_id);
+        }
+        let mut fixture = Fixture::new(
+            calling(TASK_CONTROL_TOOL_NAME, input, 0),
+            PermissionMode::Ask,
+        );
+        job.attach(&mut fixture.ctx);
+        let mut history = forked();
+        fixture.ask(&mut history, QUESTION).unwrap();
+
+        let (content, is_error) = result(&history);
+        assert!(!is_error && content.contains(&job.task_id), "{content}");
+        assert_eq!(job.state(), JOB_RUNNING);
+    }
+
+    fn steering(action: &str, task_id: &str) -> Value {
+        let mut input = json!({ACTION_FIELD: action, TASK_ID_FIELD: task_id});
+        if action == GUIDE_ACTION {
+            input[GUIDE_MESSAGE_FIELD] = json!(FOLLOW_UP);
+        }
+        input
+    }
+
+    #[test_case(CANCEL_ACTION, false ; "cancel")]
+    #[test_case(BACKGROUND_ACTION, false ; "background")]
+    #[test_case(GUIDE_ACTION, false ; "guide")]
+    #[test_case(CANCEL_ACTION, true ; "cancel_in_a_batch")]
+    fn a_side_question_never_steers_a_job(action: &str, batched: bool) {
+        let job = RunningJob::start();
+        let control = steering(action, &job.task_id);
+        let (tool, input) = match batched {
+            true => (
+                BATCH_TOOL_NAME,
+                json!({"tool_calls": [{"tool": TASK_CONTROL_TOOL_NAME, "parameters": control}]}),
+            ),
+            false => (TASK_CONTROL_TOOL_NAME, control),
+        };
+        let mut fixture = Fixture::new(calling(tool, input, 0), PermissionMode::Yolo);
+        job.attach(&mut fixture.ctx);
+        let mut history = forked();
+        fixture.ask(&mut history, QUESTION).unwrap();
+
+        let (content, _) = result(&history);
+        assert!(content.contains(READ_ONLY_TOOL_RESTRICTED), "{content}");
+        assert_eq!(job.state(), JOB_RUNNING);
+    }
+
+    #[test_case(json!({COMMAND_FIELD: WRITE_ACTION, PATH_FIELD: NOTE, CONTENT_FIELD: ANSWER}) ; "write")]
+    #[test_case(json!({COMMAND_FIELD: DELETE_ACTION, PATH_FIELD: NOTE}) ; "delete")]
+    fn a_side_question_never_changes_a_memory_note(input: Value) {
+        let fixture = Fixture::new(calling(MEMORY_TOOL_NAME, input, 0), PermissionMode::Yolo);
+        let mut history = forked();
+        fixture.ask(&mut history, QUESTION).unwrap();
+
+        let (content, is_error) = result(&history);
+        assert!(
+            is_error && content.contains(READ_ONLY_TOOL_RESTRICTED),
+            "{content}"
+        );
+    }
+
+    #[test_case(json!({ACTION_FIELD: READ_ACTION}), true ; "read")]
+    #[test_case(json!({ACTION_FIELD: WRITE_ACTION, CONTENT_FIELD: ANSWER}), false ; "write")]
+    fn a_side_question_reads_the_plan_but_never_writes_it(input: Value, reads: bool) {
+        let project = native::tests::tempdir();
+        let plan = project.path().join(PLAN_FILE);
+        PlanFile::new(plan.clone())
+            .unwrap()
+            .write(PLAN_BODY)
+            .unwrap();
+        let mut fixture = Fixture::new(calling(PLAN_TOOL_NAME, input, 0), PermissionMode::Yolo);
+        fixture.ctx.task_environment = fixture
+            .ctx
+            .task_environment
+            .set(PLAN_CWD, project.path().to_str().unwrap());
+        fixture.prefix.plan = Some(PlanTarget::Local(plan.clone()));
+        let mut history = forked();
+        fixture.ask(&mut history, QUESTION).unwrap();
+
+        let (content, is_error) = result(&history);
+        assert_eq!(!is_error && content.contains(PLAN_BODY), reads, "{content}");
+        assert_eq!(fs::read_to_string(&plan).unwrap(), PLAN_BODY);
     }
 
     #[test]

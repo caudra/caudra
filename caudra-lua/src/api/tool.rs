@@ -95,14 +95,14 @@ fn dctx_json(ctx: &DescriptionContext) -> Value {
         "policy": if ctx.policy().is_read_only() { "read_only" } else { "standard" },
     });
     let mut filter = ctx.filter;
-    while let ToolFilter::ReadOnly(inner) = filter {
+    while let ToolFilter::ReadOnly(inner) | ToolFilter::Reads(inner) = filter {
         filter = inner;
     }
     match filter {
         ToolFilter::All => {}
         ToolFilter::Only(names) => obj["only"] = json!(names),
         ToolFilter::AllExcept(names) => obj["except"] = json!(names),
-        ToolFilter::ReadOnly(_) => unreachable!(),
+        ToolFilter::ReadOnly(_) | ToolFilter::Reads(_) => unreachable!(),
     }
     obj
 }

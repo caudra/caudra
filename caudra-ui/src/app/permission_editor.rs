@@ -418,7 +418,8 @@ fn same_tool_filter(left: &ToolFilter, right: &ToolFilter) -> bool {
         (ToolFilter::All, ToolFilter::All) => true,
         (ToolFilter::Only(left), ToolFilter::Only(right))
         | (ToolFilter::AllExcept(left), ToolFilter::AllExcept(right)) => left == right,
-        (ToolFilter::ReadOnly(left), ToolFilter::ReadOnly(right)) => same_tool_filter(left, right),
+        (ToolFilter::ReadOnly(left), ToolFilter::ReadOnly(right))
+        | (ToolFilter::Reads(left), ToolFilter::Reads(right)) => same_tool_filter(left, right),
         _ => false,
     }
 }

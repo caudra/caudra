@@ -24215,6 +24215,7 @@ fn ready_for_btw(app: &mut App, provider: Arc<dyn Provider>) {
         tools: btw_tools(),
         opts: RequestOptions::default(),
         profile: None,
+        plan: None,
     })));
     let host = btw_host();
     app.task_host = Some(Arc::clone(&host));
@@ -25135,6 +25136,7 @@ fn task_btw_source_over(
             tools: serde_json::json!([]),
             opts: RequestOptions::default(),
             cache_key: Some(CacheKey::task(None, TASK_ID)),
+            plan: None,
         });
     }
     let live = match source {

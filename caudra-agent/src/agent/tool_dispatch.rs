@@ -36,9 +36,10 @@ use crate::tools::registry::{
     TrustedToolSource,
 };
 use crate::tools::{
-    CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey, PLAN_WRITE_RESTRICTED,
-    PathGuards, READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect,
-    ToolError, ToolExecResult, ToolFailure, ToolSource, humanize_duration, output_so_far,
+    CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey,
+    PLAN_WRITE_RESTRICTED, PathGuards, READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED,
+    ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolSource, humanize_duration,
+    output_so_far,
 };
 use crate::{
     AgentError, AgentEvent, AgentMode, CancelToken, LuaToolProvenance, ToolAccounting,
@@ -890,16 +891,17 @@ async fn run_inner(
         .into()
     };
 
-    if ctx.policy().is_read_only() {
-        // A registry entry is gated once its input parses, so a tool whose
-        // commands differ in effect is judged per call, not per registration.
-        if !local.is_none_or(|local| local.effect.is_safe_in_read_only()) {
-            warn!(tool = %name, "blocked tool in strict read-only mode");
-            return done_error(
-                ToolFailure::Denied,
-                format!("{READ_ONLY_TOOL_RESTRICTED}: {name}"),
-            );
-        }
+    // A registry entry is gated once its input parses, so a tool whose
+    // commands differ in effect is judged per call, not per registration.
+    if let Some(local) = local
+        && ((ctx.policy().is_read_only() && !local.effect.is_safe_in_read_only())
+            || (ctx.tool_filter.admits_only_reads() && local.effect != ToolEffect::ReadOnly))
+    {
+        warn!(tool = %name, "blocked tool in strict read-only mode");
+        return done_error(
+            ToolFailure::Denied,
+            format!("{READ_ONLY_TOOL_RESTRICTED}: {name}"),
+        );
     }
 
     if !available_for_dispatch(registry, name, ctx) {
@@ -1000,7 +1002,12 @@ async fn run_inner(
             })
             .detach();
         }
-        if ctx.policy().is_read_only() && !entry.is_safe_in_read_only_with(call_effect) {
+        let beyond_reads = ctx.tool_filter.admits_only_reads()
+            && call_effect != ToolEffect::ReadOnly
+            && !CHILD_GATED_TOOL_NAMES.contains(&name);
+        if (ctx.policy().is_read_only() && !entry.is_safe_in_read_only_with(call_effect))
+            || beyond_reads
+        {
             warn!(tool = %name, effect = call_effect.as_str(), "blocked tool in strict read-only mode");
             invocation.abandon(ctx).await;
             return done_error(

@@ -47,7 +47,7 @@ use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
 use crate::agent::change_recording::ChangeRecorder;
-use crate::background::{JobScope, ShellLive};
+use crate::background::{JobScope, JobView, ShellLive};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::code::hosted::HostedCall;
@@ -112,6 +112,11 @@ pub enum ToolFilter {
     Only(Vec<String>),
     AllExcept(Vec<String>),
     ReadOnly(Box<ToolFilter>),
+    /// Stricter than [`Self::ReadOnly`]: admits only calls whose own effect is
+    /// [`ToolEffect::ReadOnly`], so no call orchestrates or keeps state
+    /// either. A container in [`CHILD_GATED_TOOL_NAMES`] runs, and each call it
+    /// makes is held to the same rule.
+    Reads(Box<ToolFilter>),
 }
 
 impl ToolFilter {
@@ -120,13 +125,24 @@ impl ToolFilter {
             Self::All => true,
             Self::Only(allowed) => allowed.iter().any(|n| n == name),
             Self::AllExcept(blocked) => !blocked.iter().any(|n| n == name),
-            Self::ReadOnly(inner) => inner.matches(name),
+            Self::ReadOnly(inner) | Self::Reads(inner) => inner.matches(name),
         }
+    }
+
+    pub fn reads_only(self) -> Self {
+        match self {
+            Self::ReadOnly(inner) | Self::Reads(inner) => Self::Reads(inner),
+            filter => Self::Reads(Box::new(filter)),
+        }
+    }
+
+    pub fn admits_only_reads(&self) -> bool {
+        matches!(self, Self::Reads(_))
     }
 
     pub fn for_mode(self, mode: &AgentMode) -> Self {
         if mode.is_read_only() {
-            Self::ReadOnly(Box::new(self))
+            self.read_only()
         } else {
             self
         }
@@ -134,14 +150,21 @@ impl ToolFilter {
 
     pub fn for_mcp_mode(self, mode: &AgentMode) -> Self {
         if mode.is_planning() || mode.is_read_only() {
-            Self::ReadOnly(Box::new(self))
+            self.read_only()
         } else {
             self
         }
     }
 
+    fn read_only(self) -> Self {
+        match self {
+            Self::ReadOnly(_) | Self::Reads(_) => self,
+            filter => Self::ReadOnly(Box::new(filter)),
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
-        matches!(self, Self::ReadOnly(_))
+        matches!(self, Self::ReadOnly(_) | Self::Reads(_))
     }
 
     pub fn excluding(self, names: &[&str]) -> Self {
@@ -165,6 +188,7 @@ impl ToolFilter {
                 Self::AllExcept(blocked)
             }
             Self::ReadOnly(inner) => Self::ReadOnly(Box::new(inner.excluding(names))),
+            Self::Reads(inner) => Self::Reads(Box::new(inner.excluding(names))),
         }
     }
 
@@ -184,10 +208,17 @@ impl ToolFilter {
                 Self::AllExcept(blocked)
             }
             Self::ReadOnly(inner) => Self::ReadOnly(Box::new(inner.with_internal_companions())),
+            Self::Reads(inner) => Self::Reads(Box::new(inner.with_internal_companions())),
         }
     }
 
     pub fn intersect(self, inherited: &Self) -> Self {
+        if self.admits_only_reads() || inherited.admits_only_reads() {
+            return self
+                .into_unrestricted()
+                .intersect(inherited.unrestricted())
+                .reads_only();
+        }
         if let Self::ReadOnly(requested) = self {
             return Self::ReadOnly(Box::new(requested.intersect(inherited.unrestricted())));
         }
@@ -224,20 +255,31 @@ impl ToolFilter {
                 }
                 Self::AllExcept(blocked)
             }
-            (Self::ReadOnly(_), _) | (_, Self::ReadOnly(_)) => unreachable!(),
+            (Self::ReadOnly(_) | Self::Reads(_), _) | (_, Self::ReadOnly(_) | Self::Reads(_)) => {
+                unreachable!()
+            }
         }
     }
 
     fn unrestricted(&self) -> &Self {
         match self {
-            Self::ReadOnly(inner) => inner.unrestricted(),
+            Self::ReadOnly(inner) | Self::Reads(inner) => inner.unrestricted(),
             _ => self,
         }
     }
 
+    fn into_unrestricted(self) -> Self {
+        match self {
+            Self::ReadOnly(inner) | Self::Reads(inner) => inner.into_unrestricted(),
+            filter => filter,
+        }
+    }
+
     pub fn including(self, names: impl IntoIterator<Item = String>) -> Self {
-        if let Self::ReadOnly(inner) = self {
-            return Self::ReadOnly(Box::new(inner.including(names)));
+        match self {
+            Self::ReadOnly(inner) => return Self::ReadOnly(Box::new(inner.including(names))),
+            Self::Reads(inner) => return Self::Reads(Box::new(inner.including(names))),
+            _ => {}
         }
         let mut filter = self;
         match &mut filter {
@@ -254,7 +296,7 @@ impl ToolFilter {
                     blocked.retain(|blocked| blocked != &name);
                 }
             }
-            Self::ReadOnly(_) => unreachable!(),
+            Self::ReadOnly(_) | Self::Reads(_) => unreachable!(),
         }
         filter
     }
@@ -352,6 +394,7 @@ pub const SKILL_TOOL_NAME: &str = "skill";
 pub const SOURCE_CODE_CONTEXT_TOOL_NAME: &str = "source_code_context";
 pub const SOURCE_CODE_REFS_TOOL_NAME: &str = "source_code_refs";
 pub const TASK_TOOL_NAME: &str = "task";
+pub const TASK_CONTROL_TOOL_NAME: &str = "task_control";
 pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
 pub const TOOL_OUTPUT_TOOL_NAME: &str = "tool_output";
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
@@ -371,6 +414,11 @@ const EXPERIMENTAL_TOOLS: &[(Feature, &[&str])] = &[
 pub fn is_container_tool(name: &str) -> bool {
     matches!(name, TASK_TOOL_NAME | BATCH_TOOL_NAME)
 }
+
+/// Tools that only run other calls, each of which dispatch judges on its own,
+/// so [`ToolFilter::Reads`] admits them and gates their calls instead. `task`
+/// is not among them: the agent it starts has a mode of its own.
+pub const CHILD_GATED_TOOL_NAMES: &[&str] = &[BATCH_TOOL_NAME, CODE_TOOL_NAME];
 
 pub const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
 pub const READ_ONLY_TOOL_RESTRICTED: &str = "tool is not available in strict read-only mode";
@@ -514,6 +562,9 @@ where
 pub struct ToolContext {
     pub background: Option<crate::background::BackgroundTasks>,
     pub jobs: Option<JobScope>,
+    /// Jobs this context may list and inspect but never owns, such as a side
+    /// question's view of its session's. [`Self::job_scope`] never reads it.
+    pub job_view: Option<JobView>,
     pub steering_observations: Option<ResponseObservations>,
     pub steering_order: Vec<usize>,
     pub provider: Arc<dyn Provider>,
@@ -863,6 +914,7 @@ pub fn standalone_tool_ctx(
         LazyLock::new(|| Arc::new(Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()));
     ToolContext {
         provider: Arc::clone(&PROVIDER),
+        job_view: None,
         steering_observations: None,
         steering_order: Vec::new(),
         speculative: None,
@@ -1303,6 +1355,27 @@ mod tests {
 
         let filter = ToolFilter::AllExcept(vec![SHELL_TOOL_NAME.into()])
             .intersect(&ToolFilter::AllExcept(vec![FILE_WRITE_TOOL_NAME.into()]));
+        assert!(filter.matches(FILE_READ_TOOL_NAME));
+        assert!(!filter.matches(SHELL_TOOL_NAME));
+        assert!(!filter.matches(FILE_WRITE_TOOL_NAME));
+    }
+
+    fn reads_of_read_and_shell() -> ToolFilter {
+        ToolFilter::Only(vec![FILE_READ_TOOL_NAME.into(), SHELL_TOOL_NAME.into()]).reads_only()
+    }
+
+    #[test_case(reads_of_read_and_shell(), ToolFilter::All ; "over_all")]
+    #[test_case(reads_of_read_and_shell(), ToolFilter::All.for_mode(&AgentMode::ReadOnly) ; "over_read_only")]
+    #[test_case(ToolFilter::All.for_mode(&AgentMode::ReadOnly), reads_of_read_and_shell() ; "under_read_only")]
+    #[test_case(ToolFilter::All, reads_of_read_and_shell() ; "inherited")]
+    fn the_strictest_level_survives_an_intersection(requested: ToolFilter, inherited: ToolFilter) {
+        let filter = requested
+            .intersect(&inherited)
+            .excluding(&[SHELL_TOOL_NAME])
+            .for_mode(&AgentMode::ReadOnly);
+
+        assert!(filter.admits_only_reads());
+        assert!(filter.is_read_only());
         assert!(filter.matches(FILE_READ_TOOL_NAME));
         assert!(!filter.matches(SHELL_TOOL_NAME));
         assert!(!filter.matches(FILE_WRITE_TOOL_NAME));

@@ -598,6 +598,7 @@ mod tests {
                 tools: Value::Array(tools),
                 opts: RequestOptions::default(),
                 profile: None,
+                plan: None,
             }),
             messages,
             running_calls,
