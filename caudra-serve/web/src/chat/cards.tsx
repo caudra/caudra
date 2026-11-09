@@ -64,8 +64,8 @@ export function FileLink({
   children?: ReactNode
 }) {
   const router = useRouter({ warn: false })
-  const search = { panel: "files" as const, file: line === undefined ? path : `${path}:${line}` }
-  const href = `?${new URLSearchParams(search)}`
+  const file = line === undefined ? path : `${path}:${line}`
+  const href = `?${new URLSearchParams({ file })}`
   return (
     <a
       className="break-all font-mono text-xs underline decoration-muted-foreground/50 underline-offset-4"
@@ -73,7 +73,7 @@ export function FileLink({
       onClick={(event) => {
         if (router && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.button === 0) {
           event.preventDefault()
-          void router.navigate({ to: ".", search })
+          void router.navigate({ to: ".", search: (previous) => ({ ...previous, file }), replace: true })
         }
       }}
     >

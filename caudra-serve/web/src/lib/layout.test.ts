@@ -1,15 +1,19 @@
 import { expect, test } from "bun:test"
 
-import { DEFAULT_LAYOUT, panelSearch, readLayout, saveLayout } from "@/lib/layout"
+import { DEFAULT_LAYOUT, panelSearch, readLayout, saveLayout, type PanelSearch } from "@/lib/layout"
 
 test("deep links accept only known panels and bounded string selections", () => {
-  expect(panelSearch({ panel: "files", file: "src/main.ts", diff: "working", browser: "tab-1", cwd: "/untrusted" }))
-    .toEqual({ panel: "files", file: "src/main.ts", diff: "working", browser: "tab-1" })
-  expect(panelSearch({ panel: "unknown", file: {}, diff: "x".repeat(4097) })).toEqual({})
+  expect(panelSearch({ panel: "files", file: "src/main.ts", cwd: "/untrusted" })).toEqual({ panel: "files", file: "src/main.ts" })
+  expect(panelSearch({ panel: "terminal", file: {}, diff: "x".repeat(4097) })).toEqual({})
 })
 
-test.each(["terminal", "browser"] as const)("an older %s panel link names the center tab it opens", (panel) => {
-  expect(panelSearch({ panel })).toEqual({ center: panel })
+test.each<[Record<string, unknown>, PanelSearch]>([
+  [{ file: 42 }, { file: "42" }],
+  [{ diff: "src/a.ts", staged: 1 }, { diff: "src/a.ts", staged: true }],
+  [{ diff: "src/a.ts", staged: "yes" }, { diff: "src/a.ts" }],
+  [{ file: "src/a.ts", staged: true }, { file: "src/a.ts" }],
+])("file and diff links %j read as %j", (search, expected) => {
+  expect(panelSearch(search)).toEqual(expected)
 })
 
 test("preview links accept only lowercase SHA-256 selections", () => {

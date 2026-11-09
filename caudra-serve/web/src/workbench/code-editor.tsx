@@ -8,7 +8,8 @@ import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
 
-type Props = { path: string; value: string; line: number; onChange: (value: string) => void; save: () => void }
+/** `reveal` scrolls to `line` again whenever it changes. */
+type Props = { path: string; value: string; line: number; reveal: number; onChange: (value: string) => void; save: () => void }
 
 async function language(path: string) {
   const extension = path.split(".").at(-1)?.toLowerCase()
@@ -84,6 +85,6 @@ export default function CodeEditor(props: Props) {
     if (!editor) return
     const position = editor.state.doc.line(Math.min(props.line, editor.state.doc.lines)).from
     editor.dispatch({ selection: { anchor: position }, effects: EditorView.scrollIntoView(position, { y: "center" }) })
-  }, [props.line, props.path])
+  }, [props.line, props.reveal, props.path])
   return <div className="wb-editor min-h-0 flex-1" ref={host} data-cite={props.path} />
 }

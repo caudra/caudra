@@ -13,7 +13,9 @@ import {
   moveTab,
   openTab,
   parseLayout,
+  pinTab,
   reconcileTabs,
+  replaceTab,
   resize,
   splitWith,
   tabId,
@@ -30,10 +32,17 @@ const T2 = tabId(terminal(2))
 const T3 = tabId(terminal(3))
 const PAGE: CenterTab = { kind: "browser", node: SELF_NODE, project: "web/app", page: "page-1" }
 const NEW_PAGE: CenterTab = { kind: "browser-new", node: SELF_NODE, project: "web/app", nonce: "n1" }
+const WORKTREE = { node: SELF_NODE, worktree: "main" }
+const file = (path: string): CenterTab => ({ kind: "file", ...WORKTREE, path })
+const diff = (path: string, target: "working" | "staged" = "working"): CenterTab => ({ kind: "diff", ...WORKTREE, path, target })
+const A = tabId(file("a.ts"))
+const B = tabId(file("b.ts"))
+const C = tabId(file("c.ts"))
+const PREVIEW = { preview: true, focus: true }
 
-function ids() {
+function ids(prefix = "g") {
   let next = 0
-  return () => `g${++next}`
+  return () => `${prefix}${++next}`
 }
 
 function withTerminals(...numbers: number[]): CenterLayout {
@@ -162,6 +171,87 @@ test("reconciling drops what is gone and opens what is new behind the shown tab"
   const next = reconcileTabs(layout, (tab) => tab.kind === "terminal" && tab.id === 1, [terminal(3)])
   expect(next.groups.main!.tabs).toEqual([CHAT_TAB, T3, T2])
   expect(next.groups.main!.active).toBe(CHAT_TAB)
+})
+
+test("file and diff ids name the worktree, the target and the path", () => {
+  expect(A).toBe(`file:${SELF_NODE}//main/a.ts`)
+  expect(tabId({ kind: "file", node: SELF_NODE, instance: "i/1", worktree: "w 1", path: "src/a.ts" })).toBe(`file:${SELF_NODE}/i%2F1/w%201/src/a.ts`)
+  expect(tabId(diff("a.ts", "staged"))).toBe(`diff:${SELF_NODE}//main/staged/a.ts`)
+  expect(tabId(diff("a.ts"))).not.toBe(tabId(diff("a.ts", "staged")))
+})
+
+test("a preview takes the place, focus and history of the preview before it", () => {
+  const first = openTab(openTab(withTerminals(1), file("a.ts"), PREVIEW), terminal(1), { focus: true })
+  const layout = focusTab(first, A)
+  const replaced = openTab(layout, file("b.ts"), PREVIEW)
+  expect(replaced.groups.main).toEqual({ tabs: [CHAT_TAB, B, T1], active: B, recent: [B, T1, CHAT_TAB], preview: B })
+  expect(replaced.tabs[A]).toBeUndefined()
+})
+
+test("a kept tab is not replaced: the next preview opens beside it", () => {
+  const kept = pinTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), A)
+  expect(kept.groups.main!.preview).toBeUndefined()
+  const next = openTab(kept, file("b.ts"), PREVIEW)
+  expect(next.groups.main!.tabs).toEqual([CHAT_TAB, A, B])
+  expect(next.groups.main!.preview).toBe(B)
+})
+
+test("opening a tab already open focuses it, and keeps it unless opened as a preview", () => {
+  const layout = focusTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), CHAT_TAB)
+  const previewed = openTab(layout, file("a.ts"), PREVIEW)
+  expect(previewed.groups.main).toMatchObject({ active: A, preview: A })
+  const opened = openTab(layout, file("a.ts"), { focus: true })
+  expect(opened.groups.main!.active).toBe(A)
+  expect(opened.groups.main!.preview).toBeUndefined()
+})
+
+test("each group has its own preview", () => {
+  const split = splitWith(withTerminals(1), T1, "main", "right", ids())
+  const layout = openTab(openTab(split, file("a.ts"), { ...PREVIEW, group: "main" }), file("b.ts"), { ...PREVIEW, group: "g1" })
+  expect(layout.groups.main!.preview).toBe(A)
+  expect(layout.groups.g1!.preview).toBe(B)
+})
+
+test("closing the preview clears it, closing another tab leaves it", () => {
+  const layout = openTab(withTerminals(1), file("a.ts"), PREVIEW)
+  expect(closeTab(layout, T1).groups.main!.preview).toBe(A)
+  expect(closeTab(layout, A).groups.main!.preview).toBeUndefined()
+})
+
+test.each<[string, (layout: CenterLayout) => CenterLayout, string]>([
+  ["reordering", (layout) => moveTab(layout, A, "main", 0), "main"],
+  ["moving to another group", (layout) => moveTab(layout, A, "g1", 0), "g1"],
+  ["splitting", (layout) => splitWith(layout, A, "g1", "bottom", ids("n")), "n1"],
+])("%s keeps a preview", (_, change, group) => {
+  const layout = openTab(splitWith(withTerminals(1), T1, "main", "right", ids()), file("a.ts"), { ...PREVIEW, group: "main" })
+  const changed = change(layout)
+  expect(groupOf(changed, A)).toBe(group)
+  expect(Object.values(changed.groups).some((current) => current.preview === A)).toBe(false)
+})
+
+test("replacing a tab keeps its place, focus and preview", () => {
+  const layout = openTab(withTerminals(1), diff("a.ts"), PREVIEW)
+  const replaced = replaceTab(layout, tabId(diff("a.ts")), diff("b.ts"))
+  expect(replaced.groups.main).toEqual({ tabs: [CHAT_TAB, tabId(diff("b.ts")), T1], active: tabId(diff("b.ts")), recent: [tabId(diff("b.ts")), CHAT_TAB], preview: tabId(diff("b.ts")) })
+  expect(replaced.tabs[tabId(diff("a.ts"))]).toBeUndefined()
+})
+
+test("replacing a tab with one open elsewhere shows that one and closes the first", () => {
+  const split = splitWith(openTab(DEFAULT_LAYOUT, file("c.ts")), C, "main", "right", ids())
+  const layout = openTab(split, file("a.ts"), { ...PREVIEW, group: "main" })
+  const replaced = replaceTab(layout, A, file("c.ts"))
+  expect(replaced.tabs[A]).toBeUndefined()
+  expect(replaced.groups.main!.preview).toBeUndefined()
+  expect(replaced.activeGroup).toBe("g1")
+  expect(replaced.groups.g1!.active).toBe(C)
+  expect(replaceTab(layout, A, file("a.ts"))).toBe(layout)
+})
+
+test("a stored preview round trips, and one no longer in its group is dropped", () => {
+  const layout = openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW)
+  expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+  const stale = { ...layout, groups: { main: { ...layout.groups.main!, preview: B } } }
+  expect(parseLayout(JSON.stringify(stale)).groups.main!.preview).toBeUndefined()
 })
 
 test("flat tabs follow the tree", () => {

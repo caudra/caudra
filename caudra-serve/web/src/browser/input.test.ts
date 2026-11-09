@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test"
-import { panelSearch } from "@/lib/layout"
 import {
   CLICK_INTERVAL_MS,
   CLICK_SLOP_PX,
@@ -13,7 +12,7 @@ import {
   wheelDelta
 } from "./input"
 import { ownership, selectedProject } from "./model"
-import type { ClientMessage, Tab } from "./schema"
+import type { ClientMessage } from "./schema"
 
 const RECT = { left: 30, top: 60, width: 640, height: 400 }
 const VIEWPORT = { width: 1280, height: 800 }
@@ -31,19 +30,6 @@ const KEY = {
 const PRESS = { type: "pointerdown", button: 0, clientX: 0, clientY: 0, timeStamp: 0 }
 const RELEASE = { ...PRESS, type: "pointerup" }
 const MOVE = { ...PRESS, type: "pointermove" }
-const TAB: Tab = {
-  id: "first",
-  owner: "agent",
-  url: "about:blank",
-  title: "First",
-  loading: false,
-  favicon: null,
-  active: true,
-  canBack: false,
-  canForward: false,
-  dialog: null,
-  fileChooser: null
-}
 
 describe("browser input coordinates", () => {
   test("scales the CSS box, independent of JPEG pixels and device DPR", () => {
@@ -117,14 +103,6 @@ describe("browser input coordinates", () => {
 })
 
 describe("server-owned browser state", () => {
-  test("browser tab deep links keep only bounded string IDs", () => {
-    expect(panelSearch({ panel: "browser", tab: TAB.id })).toEqual({
-      center: "browser",
-      tab: TAB.id
-    })
-    expect(panelSearch({ panel: "browser", tab: "x".repeat(4097) })).toEqual({ center: "browser" })
-    expect(panelSearch({ panel: "browser", tab: { id: TAB.id } })).toEqual({ center: "browser" })
-  })
   test.each(["user", "unclaimed"] as const)(
     "allows input on a %s tab without optimistic ownership",
     (owner) => {

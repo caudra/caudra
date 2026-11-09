@@ -108,6 +108,7 @@ test("composer highlights tokens, quotes a selection and sends the quote with th
   if (phone) await expect(page.getByText(CITED_OUT_OF_VIEW, { exact: true })).toBeVisible()
   await page.evaluate(() => localStorage.setItem("caudra-theme", "dark"))
   await page.goto(`${session}?panel=chat`)
+  await page.getByTestId("center-pane").getByRole("tab", { name: /^Chat/ }).click()
   await expect(chips).toHaveCount(2)
   await expect(chips.filter({ hasText: FILE_CHIP })).toContainText(FILE_TEXT)
   await expect(reply).toBeVisible()

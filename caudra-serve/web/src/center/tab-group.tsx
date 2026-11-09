@@ -2,6 +2,8 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState, type Keyboard
 import { cn } from "cn"
 import {
   EllipsisIcon,
+  FileDiffIcon,
+  FileIcon,
   GlobeIcon,
   LoaderCircleIcon,
   MessageSquareIcon,
@@ -20,8 +22,11 @@ import {
   activeTab,
   browserProjectKey,
   flatTabs,
+  groupOf,
   groupOrder,
+  isWorktreeTab,
   MAX_GROUPS,
+  worktreeKey,
   type CenterTab,
   type Edge,
   type GroupId,
@@ -62,6 +67,9 @@ import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import type { TerminalInfo } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
+import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
+import { dirty } from "@/workbench/model"
+import { keyOf, useWorktree } from "@/workbench/use-worktree"
 
 export const EXITED = "Exited"
 export const NEEDS_ATTENTION = "Rang the bell"
@@ -86,6 +94,8 @@ const PROGRESS_PAUSED = 4
 export const NO_DIRECTORY = "Pick a project or open a session first, so the terminal knows where to start."
 export const NO_BROWSER_PROJECT = "Pick a project or open a session first, so the browser knows which project it serves."
 export const ADDS_PROJECT = "Adds this directory as a project first."
+export const KEEP_OPEN = "Keep open"
+export const UNSAVED = "Unsaved changes"
 const SPLITS: { edge: Edge; label: string }[] = [
   { edge: "right", label: "Split right" },
   { edge: "bottom", label: "Split down" },
@@ -141,8 +151,11 @@ function moveTabFocus(event: KeyboardEvent<HTMLElement>) {
 interface TabFace {
   icon: ReactNode
   label: string
+  title?: string
   extra?: ReactNode
   data?: Record<string, string | boolean | undefined>
+  /** Whether closing waits, as a file does while it saves. */
+  busy?: boolean
 }
 
 /** What a tab shows of itself: an icon, a name, and a note on its state. */
@@ -155,6 +168,8 @@ function useTabFace(tab: CenterTab): TabFace {
   const page = useApp((state) =>
     tab.kind === "browser" ? state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page) : undefined
   )
+  const hosted = useHostedWorkbench(isWorktreeTab(tab) ? worktreeKey(tab) : null)
+  const current = useWorktree()
   switch (tab.kind) {
     case "chat":
       return { icon: <MessageSquareIcon aria-hidden />, label: "Chat" }
@@ -194,12 +209,34 @@ function useTabFace(tab: CenterTab): TabFace {
       }
     case "browser-new":
       return { icon: <GlobeIcon aria-hidden />, label: "New tab", data: { "data-testid": "browser-tab" } }
+    case "file":
+    case "diff": {
+      const documents = hosted?.workbench.documents
+      const document = tab.kind === "file" && documents && Object.hasOwn(documents, tab.path) ? documents[tab.path] : undefined
+      const edited = document !== undefined && dirty(document)
+      const elsewhere = hosted && current && keyOf(current) !== worktreeKey(tab) ? baseName(hosted.worktree.root) : null
+      const name = baseName(tab.path)
+      return {
+        icon: tab.kind === "file" ? <FileIcon aria-hidden /> : <FileDiffIcon aria-hidden />,
+        label: tab.kind === "file" ? name : `${name} (${tab.target === "staged" ? "staged" : "diff"})`,
+        title: tab.path,
+        extra: (
+          <>
+            {elsewhere !== null && <span className="max-w-24 truncate text-xs text-muted-foreground" data-testid="tab-worktree">{elsewhere}</span>}
+            {edited && <span role="img" aria-label={UNSAVED} className="size-2 shrink-0 rounded-full bg-foreground" />}
+          </>
+        ),
+        data: { "data-testid": `${tab.kind}-tab`, "data-path": tab.path },
+        busy: document?.saving,
+      }
+    }
   }
 }
 
 function useCloseTab(): (id: TabId, tab: CenterTab) => void {
   const closeTerminal = useApp((state) => state.closeTerminal)
   const drop = useApp((state) => state.dropCenterTab)
+  const confirm = useApp((state) => state.setClosingTab)
   return (id, tab) => {
     switch (tab.kind) {
       case "chat":
@@ -211,7 +248,14 @@ function useCloseTab(): (id: TabId, tab: CenterTab) => void {
         closeBrowserPage(tab.project, tab.node, tab.page)
         drop(id)
         return
+      case "file": {
+        const documents = hostedWorkbench(worktreeKey(tab))?.workbench.documents
+        if (documents && Object.hasOwn(documents, tab.path) && dirty(documents[tab.path]!)) confirm(id)
+        else drop(id)
+        return
+      }
       case "browser-new":
+      case "diff":
         drop(id)
     }
   }
@@ -230,11 +274,14 @@ function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: 
   const others = useApp(useShallow((state) => groupOrder(state.center.root)))
   const split = useApp((state) => state.splitCenterTab)
   const move = useApp((state) => state.moveCenterTab)
+  const preview = usePreview(id)
+  const pin = useApp((state) => state.pinCenterTab)
   const close = useCloseTab()
   if (tab === undefined) return null
   const full = others.length >= MAX_GROUPS
   return (
     <>
+      {preview && <Item onSelect={() => pin(id)}>{KEEP_OPEN}</Item>}
       {!flat &&
         SPLITS.map(({ edge, label }) => (
           <Item key={edge} disabled={lone || full} onSelect={() => split(id, group, edge)}>
@@ -389,6 +436,14 @@ function NewTabMenu({ group }: { group: GroupId }) {
   )
 }
 
+/** Whether `id` is its pane's preview, which the next file opened there replaces. */
+function usePreview(id: TabId): boolean {
+  return useApp((state) => {
+    const group = groupOf(state.center, id)
+    return group !== undefined && state.center.groups[group]!.preview === id
+  })
+}
+
 /** How many attachments wait in the open chat's draft while `hidden`. */
 function useWaiting(hidden: boolean): number {
   const { sessionId } = usePanel()
@@ -401,6 +456,8 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
   const face = useTabFace(tab)
   const waiting = useWaiting(tab.kind === "chat" && !shown)
   const focus = useApp((state) => state.focusCenterTab)
+  const preview = usePreview(id)
+  const pin = useApp((state) => state.pinCenterTab)
   const close = useCloseTab()
   const [coarse] = useState(() => matchMedia(COARSE_POINTER).matches)
   return (
@@ -423,12 +480,15 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
             onDragStart={(event) => startTabDrag(event.dataTransfer, id)}
             onDragEnd={endTabDrag}
             onClick={() => focus(id)}
+            onDoubleClick={() => pin(id)}
             className="flex min-h-9 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
             aria-label={waiting ? `${face.label}, ${attachmentsWaiting(waiting)}` : undefined}
+            title={face.title}
+            data-preview={preview || undefined}
             {...face.data}
           >
             {face.icon}
-            <span className="truncate">{face.label}</span>
+            <span className={cn("truncate", preview && "italic")}>{face.label}</span>
             {face.extra}
             {waiting > 0 && (
               <span className="rounded-full bg-primary px-1.5 text-[0.65rem] text-primary-foreground tabular-nums" data-testid="chat-waiting">
@@ -441,6 +501,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
               type="button"
               aria-label={`Close ${face.label}`}
               title={`Close ${face.label}`}
+              disabled={face.busy}
               onClick={() => close(id, tab)}
               data-testid={tab.kind === "terminal" ? "close-terminal" : "close-tab"}
               className="flex min-h-9 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"

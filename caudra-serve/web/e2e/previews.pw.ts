@@ -135,8 +135,8 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
     })
 
   for (const extension of ["csv", "svg", "wav", "md"]) {
-    await page.goto(`${session}?panel=files&file=preview.${extension}`)
-    const panel = page.getByTestId("workbench-files")
+    await page.goto(`${session}?file=preview.${extension}`)
+    const panel = page.getByTestId("center-pane")
     await checkPreview(panel, extension)
     if (extension !== "wav") {
       await panel.getByRole("button", { name: "Source", exact: true }).click()
@@ -159,24 +159,25 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   }
 
   await writeFile(join(root, "preview.tsv"), 'Name\tValue\nQuoted\t"one\ttwo"\n')
-  await page.goto(`${session}?panel=files&file=preview.tsv`)
+  await page.goto(`${session}?file=preview.tsv`)
   await expect(page.getByRole("cell", { name: "one\ttwo", exact: true })).toBeVisible()
   await writeFile(join(root, "capped.csv"), `Name,Value\n${"row,1\n".repeat(10_100)}`)
-  await page.goto(`${session}?panel=files&file=capped.csv`)
+  await page.goto(`${session}?file=capped.csv`)
   await expect(
     page.getByRole("status").filter({ hasText: "Showing the first 10,000 rows" })
   ).toBeVisible()
   await writeFile(join(root, "preview.mp4"), "Text bytes do not turn a video into a source editor.")
-  await page.goto(`${session}?panel=files&file=preview.mp4`)
-  await expect(page.getByTestId("workbench-files").locator("video")).toHaveAttribute("controls", "")
+  await page.goto(`${session}?file=preview.mp4`)
+  await expect(page.getByTestId("center-pane").locator("video")).toHaveAttribute("controls", "")
   await expect(
-    page.getByTestId("workbench-files").getByRole("button", { name: "Source", exact: true })
+    page.getByTestId("center-pane").getByRole("button", { name: "Source", exact: true })
   ).toHaveCount(0)
   await expect(
     page.getByRole("textbox", { name: "Editor for preview.mp4", exact: true })
   ).toHaveCount(0)
 
-  await page.getByRole("button", { name: "Close panel", exact: true }).click()
+  await page.goto(`${session}?panel=chat`)
+  await page.getByTestId("center-pane").getByRole("tab", { name: "Chat", exact: true }).click()
   for (const extension of ["csv", "svg", "wav", "md"]) {
     await expandPreviews(page)
     await page

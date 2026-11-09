@@ -3,20 +3,31 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 import { ChevronDownIcon, ChevronRightIcon, FileIcon, FolderIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { worktreeKey } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { undoToast } from "@/lib/toast"
-import type { workbenchClient } from "./client"
+import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
+import type { HostedWorkbench } from "./editors"
 import { dirty, projectTree, statusDecorations, type TreeRow } from "./model"
-import type { Workbench } from "./use-workbench"
+import { useOpenInTab } from "./open"
+import { keyOf, worktreeRefOf } from "./use-worktree"
 import { copyText } from "@/lib/clipboard"
 
 const ROW_HEIGHT = 44
 const INDENT = 14
 const TREE_MOVES = new Map<string, number | "first" | "last">([["ArrowDown", 1], ["ArrowUp", -1], ["Home", "first"], ["End", "last"]])
 
-export function FileTree({ workbench, client, open }: { workbench: Workbench; client: ReturnType<typeof workbenchClient>; open: (path: string) => void }) {
+/** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds. */
+export function FileTree({ hosted: { worktree, client, workbench }, current }: { hosted: HostedWorkbench; current: string | null }) {
   const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored } = workbench
+  const openInTab = useOpenInTab()
+  const reconcile = useApp(state => state.reconcileCenterTabs)
+  const open = (path: string, pin = false) => openInTab.file(worktreeRefOf(worktree), path, { pin })
+  const closeTabs = (from: string) => {
+    const key = keyOf(worktree)
+    reconcile(tab => tab.kind === "file" && worktreeKey(tab) === key && (tab.path === from || tab.path.startsWith(`${from}/`)), [])
+  }
   const rows = useMemo(() => projectTree(children, expanded), [children, expanded])
   const decoration = useMemo(() => statusDecorations(workbench.status), [workbench.status])
   const scroll = useRef<HTMLDivElement>(null)
@@ -49,7 +60,7 @@ export function FileTree({ workbench, client, open }: { workbench: Workbench; cl
     setAction({ title: directory ? "New folder" : "New file", description: "Enter a path relative to this worktree.", initial: parent, action: "Create", run: async path => {
       await client.create(path, directory)
       await workbench.refresh()
-      if (!directory) open(path)
+      if (!directory) open(path, true)
     } })
     setMenu(null)
   }
@@ -70,9 +81,10 @@ export function FileTree({ workbench, client, open }: { workbench: Workbench; cl
             className="absolute left-0 flex w-full items-center hover:bg-accent" style={{ top: item.start, height: ROW_HEIGHT, paddingLeft: row.depth * INDENT }}
             onContextMenu={event => { event.preventDefault(); setMenu(row) }}>
             <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
-              tabIndex={item.index === activeIndex ? 0 : -1}
-              className="flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring" title={row.path}
+              tabIndex={item.index === activeIndex ? 0 : -1} aria-current={row.path === current ? "true" : undefined}
+              className="flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring aria-[current]:font-medium" title={row.path}
               onClick={() => { setActive(row.path); if (row.kind === "directory") toggle(row); else open(row.path) }}
+              onDoubleClick={() => { if (row.kind !== "directory") open(row.path, true) }}
               onKeyDown={event => {
                 const move = TREE_MOVES.get(event.key)
                 if (move !== undefined) { event.preventDefault(); focusRow(move === "first" ? 0 : move === "last" ? rows.length - 1 : item.index + move) }
@@ -101,7 +113,7 @@ export function FileTree({ workbench, client, open }: { workbench: Workbench; cl
             const from = menu.path
             setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: from, action: "Rename", run: async to => {
               await client.rename(from, to)
-              for (const path of Object.keys(workbench.documents)) if (path === from || path.startsWith(`${from}/`)) workbench.close(path)
+              closeTabs(from)
               await workbench.refresh()
               undoToast("Renamed", () => { void client.rename(to, from).then(() => workbench.refresh()).catch(error => toast.error(error.message)) })
             } })
@@ -109,7 +121,7 @@ export function FileTree({ workbench, client, open }: { workbench: Workbench; cl
           }}>Rename</button>
           <button className="wb-action text-destructive" disabled={hasDrafts(menu.path)} onClick={() => {
             const path = menu.path
-            setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => { await client.delete(path, includeIgnored); workbench.close(path); await workbench.refresh() } })
+            setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => { await client.delete(path, includeIgnored); closeTabs(path); await workbench.refresh() } })
             setMenu(null)
           }}>Delete</button>
           {hasDrafts(menu.path) && <p className="px-2 text-xs text-muted-foreground">Save or close unsaved tabs before renaming or deleting.</p>}

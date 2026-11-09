@@ -12,7 +12,6 @@ import { docsApi, hitPlace, hitTitle, PALETTE_HITS, type DocsHit } from "@/docs/
 import { useDocsNavigation } from "@/docs/navigation"
 import { SELF_NODE } from "@/lib/node"
 import { rankSessions, readVisits } from "@/palette/ranking"
-import { usePanel } from "@/router"
 import {
   sessionsApi,
   type ListedSession,
@@ -22,7 +21,8 @@ import {
 } from "@/sessions/api"
 import { INDEXING, Snippet } from "@/sessions/session-list"
 import { useApp } from "@/store"
-import { useWorkbenchClient, useWorktree } from "@/workbench/use-worktree"
+import { useOpenInTab } from "@/workbench/open"
+import { useWorkbenchClient, useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
 
 const SEARCH_DELAY = 180
 const GROUP_LIMIT = 20
@@ -46,7 +46,7 @@ export default function Palette({
   const list = useApp((state) => state.listSessions)
   const worktree = useWorktree()
   const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
-  const { setPanel } = usePanel()
+  const openInTab = useOpenInTab()
   const docs = useDocsNavigation()
   const [query, setQuery] = useState("")
   const [selection, setSelection] = useState(0)
@@ -174,7 +174,7 @@ export default function Palette({
           results: paths.map((path) => ({
             id: `file-${path}`,
             label: path,
-            run: () => setPanel("files", { file: `${path}:1` }),
+            run: () => worktree && openInTab.file(worktreeRefOf(worktree), path),
           })),
         },
       ]

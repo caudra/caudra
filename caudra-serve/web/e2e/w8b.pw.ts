@@ -129,8 +129,9 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
   await expect(page).not.toHaveURL(/search=/)
   await screenshot("search-link")
   await picker.getByRole("button", { name: new RegExp(`${SEARCH_TOKEN} is here`) }).click()
-  await expect(page).toHaveURL(/panel=files&file=docs%2Fnotes\.txt%3A1/)
   await expect(picker).toHaveCount(0)
+  await expect(page.getByTestId("file-tab").filter({ hasText: "notes.txt" })).toHaveAttribute("aria-selected", "true")
+  await expect(page.getByRole("textbox", { name: "Editor for docs/notes.txt", exact: true })).toContainText(SEARCH_TOKEN)
 
   if (info.project.name === "desktop") {
     for (const size of DESKTOP_SIZES) {

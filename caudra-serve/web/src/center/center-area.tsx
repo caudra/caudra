@@ -1,20 +1,21 @@
-import { Fragment, lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef } from "react"
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react"
 import { createPortal } from "react-dom"
 import { useShallow } from "zustand/react/shallow"
 
-import { useBrowserDiscovery, useSessionBrowserProject } from "@/browser/discovery"
+import { useBrowserDiscovery } from "@/browser/discovery"
 import type { BrowserTab } from "@/browser/page"
 import { CenterContext, useCenter } from "@/center/context"
-import { activeTab, flatTabs, groupOf, type CenterTab, type LayoutNode, type TabId } from "@/center/model"
+import { activeTab, groupOf, type CenterTab, type LayoutNode, type TabId } from "@/center/model"
 import { TabGroupView } from "@/center/tab-group"
 import { MainPane } from "@/components/main-pane"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { nodeOf } from "@/lib/node"
-import { usePanel } from "@/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
 const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
 const BrowserPage = lazy(() => import("@/browser/page"))
+const FileTab = lazy(() => import("@/workbench/file-tab"))
+const DiffTab = lazy(() => import("@/workbench/diff-tab"))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
 const MIN_PANE = "160px"
 const LOADING = "p-6 text-sm text-muted-foreground"
@@ -85,7 +86,8 @@ function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
 }
 
 /** A tab's content. A browser page streams only while its pane shows it,
- * except a new one, which stays until the page it asked for exists. */
+ * except a new one, which stays until the page it asked for exists. A file's
+ * editor stays, so its undo history does, and a diff loads when shown. */
 function TabContent({ id }: { id: TabId }) {
   const tab = useApp((state) => state.center.tabs[id])
   const { shown, focused } = useTabShown(id)
@@ -99,29 +101,19 @@ function TabContent({ id }: { id: TabId }) {
       return shown ? <BrowserContent id={id} tab={tab} /> : null
     case "browser-new":
       return <BrowserContent id={id} tab={tab} />
+    case "file":
+      return (
+        <Suspense fallback={<p className={LOADING}>Loading editor…</p>}>
+          <FileTab id={id} tab={tab} shown={shown} focused={focused} />
+        </Suspense>
+      )
+    case "diff":
+      return shown ? (
+        <Suspense fallback={<p className={LOADING}>Loading diff…</p>}>
+          <DiffTab id={id} tab={tab} />
+        </Suspense>
+      ) : null
   }
-}
-
-/** Opens the tab an older `?panel=terminal` or `?panel=browser&tab=` link
- * names, then drops the link's panel. */
-function useCenterLink() {
-  const { search, panel, setPanel } = usePanel()
-  const { node, project } = useSessionBrowserProject()
-  const focusTab = useApp((state) => state.focusCenterTab)
-  const openTab = useApp((state) => state.openCenterTab)
-  const layout = useApp((state) => state.center)
-  const follow = useEffectEvent(() => {
-    if (search.center === undefined) return
-    if (search.center === "terminal") {
-      const terminal = flatTabs(layout).find((id) => layout.tabs[id]?.kind === "terminal")
-      if (terminal !== undefined) focusTab(terminal)
-    } else if (search.tab !== undefined) {
-      if (project === null) return
-      openTab({ kind: "browser", node, project, page: search.tab }, { focus: true })
-    }
-    setPanel(panel, { tab: undefined })
-  })
-  useEffect(() => follow(), [search.center, search.tab, project])
 }
 
 /** The tabs beside the chat: terminals, browser pages and the chat itself,
@@ -161,7 +153,6 @@ export function CenterArea({ flat = false }: { flat?: boolean }) {
     }
   }, [ids])
   useBrowserDiscovery()
-  useCenterLink()
   return (
     <CenterContext.Provider value={context}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">

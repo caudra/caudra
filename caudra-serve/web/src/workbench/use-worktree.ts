@@ -1,8 +1,10 @@
 import { useMemo } from "react"
 
+import { worktreeKey, worktreeRef, type WorktreeRef } from "@/center/model"
 import { nodeOf, type NodeId } from "@/lib/node"
+import type { Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
-import { projectsOf, sessionNode, useApp } from "@/store"
+import { projectsOf, sessionNode, useApp, type AppState } from "@/store"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { workbenchClient } from "./client"
 import { selectedWorktree } from "./model"
@@ -18,4 +20,19 @@ export function useWorktree() {
 
 export function useWorkbenchClient(id: string, node?: NodeId, instance?: string) {
   return useMemo(() => workbenchClient(id, { node, instance, token: () => localStorage.getItem(DEVICE_TOKEN) }), [id, node, instance])
+}
+
+export function worktreeRefOf(tree: Worktree): WorktreeRef {
+  return worktreeRef({ node: nodeOf(tree), instance: tree.instance, worktree: tree.id })
+}
+
+export function keyOf(tree: Worktree): string {
+  return worktreeKey(worktreeRefOf(tree))
+}
+
+/** The listed worktree `ref` names, or null while its machine has not listed it. */
+export function findWorktree(state: AppState, ref: WorktreeRef): Worktree | null {
+  return projectsOf(state, ref.node)?.filter(project => project.instance === ref.instance)
+    .flatMap(project => project.worktrees ?? [])
+    .find(tree => tree.id === ref.worktree) ?? null
 }

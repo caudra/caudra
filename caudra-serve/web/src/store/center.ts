@@ -10,26 +10,52 @@ import {
   moveTab,
   openTab,
   parseLayout,
+  pinTab,
   reconcileTabs,
+  replaceTab,
   resize,
   splitWith,
+  tabId,
   targetTab,
+  worktreeRef,
   type CenterLayout,
   type CenterTab,
+  type DiffTarget,
   type Edge,
   type GroupId,
   type OpenOptions,
   type TabId,
+  type WorktreeRef,
 } from "@/center/model"
 import { randomId } from "@/lib/random-id"
 import type { AppState } from "@/store"
 import type { TokenStorage } from "@/store/shell"
 
+/** Where a file tab's editor scrolls to: a new `nonce` scrolls again to the same line. */
+export interface Reveal {
+  line: number
+  nonce: number
+}
+
+export interface OpenFileOptions {
+  line?: number
+  /** Keeps the tab open rather than opening it as the preview. */
+  pin?: boolean
+}
+
 /** The tabs beside the chat, in groups the page splits and sizes, kept in
  * this browser for every session. */
 export interface CenterState {
   center: CenterLayout
+  reveal: Record<TabId, Reveal>
+  /** The file tab whose unsaved edits wait on the user before it closes. */
+  closingTab: TabId | null
   openCenterTab: (tab: CenterTab, options?: OpenOptions) => void
+  openFile: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => void
+  openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: Pick<OpenFileOptions, "pin">) => void
+  pinCenterTab: (id: TabId) => void
+  replaceCenterTab: (from: TabId, tab: CenterTab) => void
+  setClosingTab: (id: TabId | null) => void
   focusCenterTab: (id: TabId) => void
   focusCenterGroup: (group: GroupId) => void
   /** Takes the tab out of the layout. What it shows stays open. */
@@ -69,7 +95,22 @@ export function createCenterSlice(
 
     return {
       center,
+      reveal: {},
+      closingTab: null,
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
+      openFile: (worktree, path, options = {}) => {
+        const tab: CenterTab = { kind: "file", ...worktreeRef(worktree), path }
+        update((layout) => openTab(layout, tab, { focus: true, preview: !options.pin }))
+        if (options.line === undefined) return
+        const id = tabId(tab)
+        const nonce = (get().reveal[id]?.nonce ?? 0) + 1
+        set({ reveal: { ...get().reveal, [id]: { line: options.line, nonce } } })
+      },
+      openDiff: (worktree, path, target, options = {}) =>
+        update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target }, { focus: true, preview: !options.pin })),
+      pinCenterTab: (id) => update((layout) => pinTab(layout, id)),
+      replaceCenterTab: (from, tab) => update((layout) => replaceTab(layout, from, tab)),
+      setClosingTab: (id) => set({ closingTab: id }),
       focusCenterTab: (id) => update((layout) => focusTab(layout, id)),
       focusCenterGroup: (group) => update((layout) => focusGroup(layout, group)),
       dropCenterTab: (id) => update((layout) => closeTab(layout, id)),

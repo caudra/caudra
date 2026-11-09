@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react"
 import { BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, MessageSquareIcon, PanelRightIcon, ViewIcon, XIcon } from "lucide-react"
 import type { GroupImperativeHandle } from "react-resizable-panels"
 
 import { CenterArea } from "@/center/center-area"
+import { isWorktreeTab } from "@/center/model"
 import { AppSidebar } from "@/components/app-sidebar"
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
@@ -15,8 +16,12 @@ import { isEdgeSwipe, type Point } from "@/lib/edge-swipe"
 import { PANEL_IDS, readLayout, saveLayout, type PanelSelection } from "@/lib/layout"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
+import { useApp } from "@/store"
+import { fileLocation } from "@/workbench/model"
+import { useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
 
 const WorkbenchPanel = lazy(() => import("@/workbench/panel"))
+const WorkbenchHosts = lazy(() => import("@/workbench/hosts"))
 const PreviewPanel = lazy(() => import("@/media/preview-panel"))
 const OrchestrationPanel = lazy(() => import("@/orchestration/panel"))
 const DocsPanel = lazy(() => import("@/docs/panel"))
@@ -62,10 +67,8 @@ function PanelTab({ id, phone, current, select }: { id: PanelSelection; phone: b
   </Tooltip>
 }
 
-function RightPanel({ phone = false }: { phone?: boolean }) {
+function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workbenchLoaded: boolean }) {
   const { panel, setPanel } = usePanel()
-  const [workbenchLoaded, setWorkbenchLoaded] = useState(panel === "files" || panel === "changes")
-  useEffect(() => { if (panel === "files" || panel === "changes") setWorkbenchLoaded(true) }, [panel])
   const close = () => {
     setPanel("chat")
     undoToast("Panel closed", () => setPanel(panel))
@@ -76,7 +79,7 @@ function RightPanel({ phone = false }: { phone?: boolean }) {
       {isHelpTopic(panel) && <HelpButton topic={panel} label={PANELS[panel].label} className="min-h-11 min-w-11 rounded-none" />}
       <Button className="min-h-11 min-w-11 rounded-none" variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
     </div>
-    {workbenchLoaded && <div className={panel === "files" || panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+    {workbenchLoaded && <div className={isWorkbenchPanel(panel) ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
       <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
     </div>}
     {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading preview…</p>}><PreviewPanel /></Suspense>}
@@ -85,7 +88,7 @@ function RightPanel({ phone = false }: { phone?: boolean }) {
   </section>
 }
 
-function DesktopWorkspace() {
+function DesktopWorkspace({ workbenchLoaded }: { workbenchLoaded: boolean }) {
   const { open, setOpen } = useSidebar()
   const { panel, setPanel, sessionId } = usePanel()
   const group = useRef<GroupImperativeHandle>(null)
@@ -112,7 +115,7 @@ function DesktopWorkspace() {
     <ResizableHandle aria-label="Resize sidebar" disabled={!open} />
     <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize="45%" className="flex min-h-0 flex-col"><CenterArea /></ResizablePanel>
     <ResizableHandle aria-label="Resize right panel" disabled={!rightOpen} />
-    <ResizablePanel id="right" defaultSize="35%" minSize="240px" maxSize="65%" collapsible inert={!rightOpen}><RightPanel /></ResizablePanel>
+    <ResizablePanel id="right" defaultSize="35%" minSize="240px" maxSize="65%" collapsible inert={!rightOpen}><RightPanel workbenchLoaded={workbenchLoaded} /></ResizablePanel>
   </ResizablePanelGroup>
 }
 
@@ -140,9 +143,43 @@ function useSwipeBack(enabled: boolean, back: () => void) {
   }, [enabled])
 }
 
+/** Opens the tab a `?file=` or `?diff=` link names in the session's
+ * worktree, then drops it from the address. A phone shows the tab. */
+function useFileLinks(phone: boolean) {
+  const { search, panel, setPanel } = usePanel()
+  const worktree = useWorktree()
+  const openFile = useApp((state) => state.openFile)
+  const openDiff = useApp((state) => state.openDiff)
+  const follow = useEffectEvent(() => {
+    if (worktree === null || (search.file === undefined && search.diff === undefined)) return
+    const ref = worktreeRefOf(worktree)
+    if (search.file !== undefined) {
+      const { path, line } = fileLocation(search.file)
+      openFile(ref, path, { line })
+    }
+    if (search.diff !== undefined) openDiff(ref, search.diff, search.staged ? "staged" : "working")
+    setPanel(phone ? "chat" : panel, { file: undefined, diff: undefined, staged: undefined })
+  })
+  useEffect(() => follow(), [search.file, search.diff, search.staged, worktree])
+}
+
+/** Whether the Files or Changes panel has opened on this page. */
+function useWorkbenchVisited(panel: PanelSelection): boolean {
+  const [visited, setVisited] = useState(isWorkbenchPanel(panel))
+  useEffect(() => { if (isWorkbenchPanel(panel)) setVisited(true) }, [panel])
+  return visited
+}
+
+function isWorkbenchPanel(panel: PanelSelection): boolean {
+  return panel === "files" || panel === "changes"
+}
+
 export function Workspace() {
   const { isMobile, setOpenMobile } = useSidebar()
   const { panel, setPanel, sessionId } = usePanel()
+  const workbenchVisited = useWorkbenchVisited(panel)
+  const tabbed = useApp((state) => Object.values(state.center.tabs).some(isWorktreeTab))
+  useFileLinks(isMobile)
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
   useEffect(() => { setOpenMobile(false) }, [sessionId, setOpenMobile])
   useSwipeBack(isMobile, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))
@@ -151,8 +188,9 @@ export function Workspace() {
     {isMobile ? <>
       <AppSidebar />
       <div className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat /></div>
-      <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone /></div>
+      <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone workbenchLoaded={workbenchVisited} /></div>
       <PanelNavigation phone />
-    </> : <div className="min-h-0 flex-1"><DesktopWorkspace /></div>}
+    </> : <div className="min-h-0 flex-1"><DesktopWorkspace workbenchLoaded={workbenchVisited} /></div>}
+    {(workbenchVisited || tabbed) && <Suspense fallback={null}><WorkbenchHosts withCurrent={workbenchVisited} /></Suspense>}
   </DocsLinks.Provider>
 }

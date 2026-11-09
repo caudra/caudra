@@ -17,17 +17,32 @@ export type GroupId = string
 export type Orientation = "horizontal" | "vertical"
 export type Edge = "left" | "right" | "top" | "bottom"
 
+/** A checkout files and diffs come from, on the machine and instance that listed it. */
+export interface WorktreeRef {
+  node: NodeId
+  instance?: string
+  worktree: string
+}
+
+export type DiffTarget = "working" | "staged"
+
 export type CenterTab =
   | { kind: "chat" }
   | { kind: "terminal"; id: number; node: NodeId }
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
   | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string }
+  | ({ kind: "file"; path: string } & WorktreeRef)
+  | ({ kind: "diff"; path: string; target: DiffTarget } & WorktreeRef)
+
+export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" }>
 
 export interface TabGroup {
   tabs: TabId[]
   active: TabId
   /** Most recently shown first, so closing a tab shows the one shown before it. */
   recent: TabId[]
+  /** The tab the next file opened here replaces, until it is kept. */
+  preview?: TabId
 }
 
 export type LayoutNode =
@@ -54,6 +69,18 @@ export function browserProjectKey(node: NodeId, project: string): string {
   return `${node}/${encodeURIComponent(project)}`
 }
 
+export function worktreeKey({ node, instance, worktree }: WorktreeRef): string {
+  return [node, instance ?? "", worktree].map(encodeURIComponent).join("/")
+}
+
+export function isWorktreeTab(tab: CenterTab): tab is WorktreeTab {
+  return tab.kind === "file" || tab.kind === "diff"
+}
+
+export function worktreeRef({ node, instance, worktree }: WorktreeRef): WorktreeRef {
+  return instance === undefined ? { node, worktree } : { node, instance, worktree }
+}
+
 export function tabId(tab: CenterTab): TabId {
   switch (tab.kind) {
     case "chat":
@@ -64,6 +91,10 @@ export function tabId(tab: CenterTab): TabId {
       return `browser:${browserProjectKey(tab.node, tab.project)}/${encodeURIComponent(tab.page)}`
     case "browser-new":
       return `${NEW_BROWSER_PREFIX}${tab.nonce}`
+    case "file":
+      return `file:${worktreeKey(tab)}/${tab.path}`
+    case "diff":
+      return `diff:${worktreeKey(tab)}/${tab.target}/${tab.path}`
   }
 }
 
@@ -108,19 +139,64 @@ export function focusTab(layout: CenterLayout, id: TabId): CenterLayout {
 export interface OpenOptions {
   group?: GroupId
   focus?: boolean
+  /** Opens it in the group's preview tab, which the next preview replaces.
+   * Without it, a preview tab it is already in is kept. */
+  preview?: boolean
 }
 
 /** Adds `tab` after the shown tab of the active group, or of `group`, unless
  * it is open already. Either way it comes to the front when `focus`. */
 export function openTab(layout: CenterLayout, tab: CenterTab, options: OpenOptions = {}): CenterLayout {
   const id = tabId(tab)
-  if (layout.tabs[id] !== undefined) return options.focus ? focusTab(layout, id) : layout
+  if (layout.tabs[id] !== undefined) {
+    const kept = options.preview ? layout : pinTab(layout, id)
+    return options.focus ? focusTab(kept, id) : kept
+  }
   const group = options.group !== undefined && layout.groups[options.group] ? options.group : layout.activeGroup
   const current = layout.groups[group]!
+  if (options.preview && current.preview !== undefined) {
+    const replaced = renameTab(layout, current.preview, id, tab)
+    return options.focus ? focusTab(replaced, id) : replaced
+  }
   const index = current.tabs.indexOf(current.active) + 1
   const tabs = [...current.tabs.slice(0, index), id, ...current.tabs.slice(index)]
-  const opened = withGroup({ ...layout, tabs: { ...layout.tabs, [id]: tab } }, group, { ...current, tabs })
+  const opened = withGroup({ ...layout, tabs: { ...layout.tabs, [id]: tab } }, group, options.preview ? { ...current, tabs, preview: id } : { ...current, tabs })
   return options.focus ? focusTab(opened, id) : opened
+}
+
+/** Keeps `id` open when the next preview opens. */
+export function pinTab(layout: CenterLayout, id: TabId): CenterLayout {
+  const group = groupOf(layout, id)
+  if (group === undefined || layout.groups[group]!.preview !== id) return layout
+  return withGroup(layout, group, unpinned(layout.groups[group]!))
+}
+
+function unpinned({ preview: _preview, ...group }: TabGroup): TabGroup {
+  return group
+}
+
+/** Gives `from` the identity of `tab` where it stands: its place, focus and
+ * whether it is the preview. */
+function renameTab(layout: CenterLayout, from: TabId, id: TabId, tab: CenterTab): CenterLayout {
+  const rename = (other: TabId) => (other === from ? id : other)
+  const groups = Object.fromEntries(
+    Object.entries(layout.groups).map(([group, current]) => {
+      const renamed: TabGroup = { tabs: current.tabs.map(rename), active: rename(current.active), recent: current.recent.map(rename) }
+      return [group, current.preview === undefined ? renamed : { ...renamed, preview: rename(current.preview) }]
+    })
+  )
+  const tabs = { ...layout.tabs, [id]: tab }
+  delete tabs[from]
+  return { ...layout, groups, tabs }
+}
+
+/** Shows `tab` in place of `from`, keeping its place, focus and preview, or
+ * shows the copy of `tab` already open and closes `from`. */
+export function replaceTab(layout: CenterLayout, from: TabId, tab: CenterTab): CenterLayout {
+  const id = tabId(tab)
+  if (layout.tabs[from] === undefined || from === id) return layout
+  if (layout.tabs[id] !== undefined) return focusTab(closeTab(layout, from), id)
+  return renameTab(layout, from, id, tab)
 }
 
 function clampIndex(index: number, length: number): number {
@@ -137,7 +213,8 @@ function detach(layout: CenterLayout, id: TabId): CenterLayout {
   const recent = current.recent.filter((other) => other !== id && tabs.includes(other))
   const index = current.tabs.indexOf(id)
   const active = current.active !== id ? current.active : (recent[0] ?? tabs[Math.min(index, tabs.length - 1)]!)
-  return withGroup(layout, group, { tabs, active, recent: remember(recent, active) })
+  const kept: TabGroup = { tabs, active, recent: remember(recent, active) }
+  return withGroup(layout, group, current.preview === undefined || current.preview === id ? kept : { ...kept, preview: current.preview })
 }
 
 /** Closes `id`. Chat never closes. */
@@ -158,12 +235,12 @@ function removeGroup(layout: CenterLayout, group: GroupId): CenterLayout {
   return { ...layout, root, groups, activeGroup }
 }
 
-/** Moves `id` into `group` at `index`, or reorders it there. */
+/** Moves `id` into `group` at `index`, or reorders it there, and keeps it. */
 export function moveTab(layout: CenterLayout, id: TabId, group: GroupId, index: number): CenterLayout {
   const source = groupOf(layout, id)
   if (source === undefined || !layout.groups[group]) return layout
   if (source === group) {
-    const current = layout.groups[group]!
+    const current = pinTab(layout, id).groups[group]!
     const without = current.tabs.filter((other) => other !== id)
     const at = clampIndex(index > current.tabs.indexOf(id) ? index - 1 : index, without.length)
     const tabs = [...without.slice(0, at), id, ...without.slice(at)]
@@ -276,17 +353,7 @@ export function bindTab(layout: CenterLayout, from: TabId, created: CenterTab): 
   const placeholder = layout.tabs[from]
   if (placeholder === undefined || from === id) return layout
   const tab = placeholder.kind === "browser-new" && placeholder.target !== undefined && created.kind === "browser" ? { ...created, target: placeholder.target } : created
-  const cleared = layout.tabs[id] === undefined ? layout : closeTab(layout, id)
-  const rename = (other: TabId) => (other === from ? id : other)
-  const groups = Object.fromEntries(
-    Object.entries(cleared.groups).map(([group, current]) => [
-      group,
-      { tabs: current.tabs.map(rename), active: rename(current.active), recent: current.recent.map(rename) },
-    ])
-  )
-  const tabs = { ...cleared.tabs, [id]: tab }
-  delete tabs[from]
-  return { ...cleared, groups, tabs }
+  return renameTab(layout.tabs[id] === undefined ? layout : closeTab(layout, id), from, id, tab)
 }
 
 /** Closes the tabs `drop` names and opens `add` behind the shown ones. */
@@ -297,11 +364,14 @@ export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => bo
   return next
 }
 
+const worktreeFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1), path: z.string().min(1) }
 const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("chat") }),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),
+  z.strictObject({ kind: z.literal("file"), ...worktreeFields }),
+  z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged"]) }),
 ])
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>
   z.union([
@@ -318,7 +388,10 @@ const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>
 const layoutSchema = z.strictObject({
   version: z.literal(LAYOUT_VERSION),
   root: nodeSchema,
-  groups: z.record(z.string(), z.strictObject({ tabs: z.array(z.string()), active: z.string(), recent: z.array(z.string()) })),
+  groups: z.record(
+    z.string(),
+    z.strictObject({ tabs: z.array(z.string()), active: z.string(), recent: z.array(z.string()), preview: z.string().optional() })
+  ),
   tabs: z.record(z.string(), tabSchema),
   activeGroup: z.string(),
 })
@@ -350,7 +423,8 @@ export function parseLayout(text: string | null): CenterLayout {
     if (kept.length === 0) continue
     const recent = stored.recent.filter((id) => kept.includes(id))
     const active = kept.includes(stored.active) ? stored.active : (recent[0] ?? kept[0]!)
-    groups[group] = { tabs: kept, active, recent: remember(recent, active) }
+    const repaired: TabGroup = { tabs: kept, active, recent: remember(recent, active) }
+    groups[group] = stored.preview !== undefined && kept.includes(stored.preview) ? { ...repaired, preview: stored.preview } : repaired
   }
   const placed = new Set<GroupId>()
   const placeOnce = (group: GroupId) => {

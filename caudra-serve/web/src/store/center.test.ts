@@ -7,6 +7,8 @@ import { createAppStore, terminalTab, type TokenStorage } from "@/store"
 const TERMINAL = terminalTab(4, SELF_NODE)
 const PAGE: CenterTab = { kind: "browser", node: SELF_NODE, project: "app", page: "page-1" }
 const SESSION = "s1"
+const WORKTREE = { node: SELF_NODE, worktree: "main" }
+const FILE = "src/app.ts"
 
 function memoryStorage(): TokenStorage & { items: Map<string, string> } {
   const items = new Map<string, string>()
@@ -59,6 +61,30 @@ test("the session a browser tab adds to comes back in the next page", () => {
   first.getState().setBrowserTarget(tabId(PAGE), SESSION)
 
   expect(store(storage).getState().center.tabs[tabId(PAGE)]).toEqual({ ...PAGE, target: SESSION })
+})
+
+test("opening a file at a line scrolls there again each time, and opening it plainly does not", () => {
+  const center = store(memoryStorage())
+  const id = tabId({ kind: "file", ...WORKTREE, path: FILE })
+
+  center.getState().openFile(WORKTREE, FILE, { line: 12 })
+  center.getState().openFile(WORKTREE, FILE, { line: 12 })
+  expect(center.getState().reveal[id]).toEqual({ line: 12, nonce: 2 })
+
+  center.getState().openFile(WORKTREE, FILE)
+  expect(center.getState().reveal[id]).toEqual({ line: 12, nonce: 2 })
+})
+
+test("a preview comes back in the next page, and a kept file or diff is no preview", () => {
+  const storage = memoryStorage()
+  const first = store(storage)
+  first.getState().openFile(WORKTREE, FILE)
+  first.getState().openDiff(WORKTREE, FILE, "staged", { pin: true })
+
+  const second = store(storage).getState().center
+
+  expect(second.groups.main!.preview).toBe(tabId({ kind: "file", ...WORKTREE, path: FILE }))
+  expect(second.groups.main!.active).toBe(tabId({ kind: "diff", ...WORKTREE, path: FILE, target: "staged" }))
 })
 
 test("storage that refuses leaves the layout working for this page", () => {

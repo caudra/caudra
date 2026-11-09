@@ -1,3 +1,4 @@
+import type { DiffTarget } from "@/center/model"
 import type { Project, Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
@@ -25,6 +26,14 @@ export function selectedWorktree(projects: Project[] | null, sessionId: string |
 export function fileLocation(value: string): { path: string; line: number } {
   const match = /^(.*):(\d+)$/.exec(value)
   return match && match[1] ? { path: match[1], line: Math.max(1, Math.min(Number(match[2]), Number.MAX_SAFE_INTEGER)) } : { path: value, line: 1 }
+}
+
+/** Every changed file with the diff it opens, in the order the Changes panel lists them. */
+export function changedFiles(status: GitStatus | null): { path: string; target: DiffTarget }[] {
+  return [
+    ...(status?.staged ?? []).map(entry => ({ path: entry.path, target: "staged" as const })),
+    ...[...status?.unstaged ?? [], ...status?.untracked ?? []].map(entry => ({ path: entry.path, target: "working" as const })),
+  ]
 }
 
 export function projectTree(children: Record<string, Tree>, expanded: ReadonlySet<string>): TreeRow[] {

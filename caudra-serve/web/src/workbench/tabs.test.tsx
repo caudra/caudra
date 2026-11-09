@@ -1,0 +1,131 @@
+import { afterEach, expect, mock, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { CHAT_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "@/center/model"
+import { SELF_NODE } from "@/lib/node"
+import { appRouter } from "@/router"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+import DiffTab from "./diff-tab"
+import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
+import FileTab from "./file-tab"
+import type { Document } from "./model"
+import type { GitStatus } from "./schema"
+
+const WORKTREE = { node: SELF_NODE, worktree: "w1" }
+const KEY = worktreeKey(WORKTREE)
+const PATH = "README.md"
+const FILE: Extract<WorktreeTab, { kind: "file" }> = { kind: "file", ...WORKTREE, path: PATH }
+const FILE_ID = tabId(FILE)
+const STAGED: Extract<WorktreeTab, { kind: "diff" }> = { kind: "diff", ...WORKTREE, path: "a.ts", target: "staged" }
+const WORKING: CenterTab = { ...STAGED, path: "b.ts", target: "working" }
+const STATUS = { staged: [{ path: "a.ts", status: "M" }], unstaged: [{ path: "b.ts", status: "M" }], untracked: [] } as unknown as GitStatus
+const CLOSE_TITLE = "Close without saving?"
+const CLOSE_ACTION = "Close without saving"
+const PREVIOUS = '[aria-label="Previous changed file"]'
+const NEXT = '[aria-label="Next changed file"]'
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  retractWorkbench(KEY)
+  document.body.replaceChildren()
+})
+
+function onlineStore(): AppStore {
+  const store = createAppStore({
+    fetch: async () => Response.json([]),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  store.setState({ connection: "online" })
+  return store
+}
+
+function host(draft: string) {
+  const document: Document = { path: PATH, snapshot: { kind: "text", contents: "# Saved", hash: "h1" }, draft, saving: false, issue: null, error: null }
+  const close = mock((_path: string) => undefined)
+  const workbench = { documents: { [PATH]: document }, status: STATUS, revision: 0, includeIgnored: false, close, save: async () => undefined, update: () => undefined, read: async () => undefined }
+  const client = { worktreeId: WORKTREE.worktree, diff: () => new Promise(() => undefined) }
+  publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
+  return close
+}
+
+async function mount(store: AppStore, tab: ReactNode) {
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  await router.load()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <StoreContext.Provider value={store}>{tab}</StoreContext.Provider>
+      </RouterContextProvider>
+    )
+  )
+}
+
+const mountFile = (store: AppStore) => mount(store, <FileTab id={FILE_ID} tab={FILE} shown={false} focused={false} />)
+
+test("an edited preview is kept", async () => {
+  const store = onlineStore()
+  store.getState().openFile(WORKTREE, PATH)
+  host("# Edited")
+
+  await mountFile(store)
+
+  expect(store.getState().center.groups.main!.preview).toBeUndefined()
+})
+
+test("an unedited preview stays a preview", async () => {
+  const store = onlineStore()
+  store.getState().openFile(WORKTREE, PATH)
+  host("# Saved")
+
+  await mountFile(store)
+
+  expect(store.getState().center.groups.main!.preview).toBe(FILE_ID)
+})
+
+test("closing an edited file asks first, then drops its edits and its tab", async () => {
+  const store = onlineStore()
+  store.getState().openFile(WORKTREE, PATH)
+  const close = host("# Edited")
+  await mountFile(store)
+
+  await act(async () => store.getState().setClosingTab(FILE_ID))
+  expect(document.body.textContent).toContain(CLOSE_TITLE)
+  const confirm = [...document.querySelectorAll("button")].find((button) => button.textContent === CLOSE_ACTION)!
+  await act(async () => confirm.click())
+
+  expect(close).toHaveBeenCalledWith(PATH)
+  expect(store.getState().center.tabs[FILE_ID]).toBeUndefined()
+})
+
+test("the next changed file takes the diff's place and stays a preview", async () => {
+  const store = onlineStore()
+  store.getState().openDiff(WORKTREE, STAGED.path, STAGED.target)
+  host("# Saved")
+  await mount(store, <DiffTab id={tabId(STAGED)} tab={STAGED} />)
+  expect(document.querySelector<HTMLButtonElement>(PREVIOUS)!.disabled).toBe(true)
+
+  await act(async () => document.querySelector<HTMLButtonElement>(NEXT)!.click())
+
+  const main = store.getState().center.groups.main!
+  expect(main.tabs).toEqual([CHAT_TAB, tabId(WORKING)])
+  expect(main.active).toBe(tabId(WORKING))
+  expect(main.preview).toBe(tabId(WORKING))
+})

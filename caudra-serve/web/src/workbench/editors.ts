@@ -1,24 +1,34 @@
 import { useSyncExternalStore } from "react"
 
-import type { Document } from "./model"
+import type { Worktree } from "@/projects/api"
+import type { workbenchClient } from "./client"
+import type { Workbench } from "./use-workbench"
 
-type Editors = {
-  documents: Record<string, Document>
-  read: (path: string) => Promise<void>
-  refresh: (paths?: ReadonlySet<string>) => Promise<void>
+/** A worktree's open files and tree, which its host keeps for the tabs and panels that show them. */
+export interface HostedWorkbench {
+  worktree: Worktree
+  client: ReturnType<typeof workbenchClient>
+  workbench: Workbench
 }
 
-const editors = new Map<string, Editors>()
+const hosted = new Map<string, HostedWorkbench>()
 const listeners = new Set<() => void>()
 const notify = () => { for (const listener of listeners) listener() }
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
 
-export function registerEditors(id: string, value: Editors) {
-  editors.set(id, value)
+export function publishWorkbench(key: string, value: HostedWorkbench) {
+  hosted.set(key, value)
   notify()
-  return () => { if (editors.get(id) === value) { editors.delete(id); notify() } }
 }
 
-export function useEditors(id: string) {
-  return useSyncExternalStore(subscribe, () => editors.get(id))
+export function retractWorkbench(key: string) {
+  if (hosted.delete(key)) notify()
+}
+
+export function hostedWorkbench(key: string): HostedWorkbench | undefined {
+  return hosted.get(key)
+}
+
+export function useHostedWorkbench(key: string | null): HostedWorkbench | undefined {
+  return useSyncExternalStore(subscribe, () => (key === null ? undefined : hosted.get(key)))
 }

@@ -3,13 +3,13 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import type { SearchLink } from "@/lib/layout"
-import type { NodeId } from "@/lib/node"
-import { usePanel } from "@/router"
+import type { Worktree } from "@/projects/api"
 import { sendSearch } from "./client"
 import { errorMessage } from "./model"
+import { useOpenInTab } from "./open"
 import { Replacements } from "./replace"
 import type { SearchRequest, WorkbenchEvent } from "./schema"
-import { useWorkbenchClient, useWorktree } from "./use-worktree"
+import { keyOf, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
 import "./workbench.css"
 
 const SEARCH_DELAY = 180
@@ -24,14 +24,14 @@ export default function WorkbenchPicker({ kind, link, close }: { kind: PickerKin
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="workbench wb-picker flex max-h-[85dvh] flex-col sm:max-w-xl" showCloseButton={!busy}>
       <DialogHeader className="shrink-0"><DialogTitle>{title}</DialogTitle><DialogDescription className="break-all">{worktree ? worktree.root : "Choose a session in a Git worktree to browse its files."}</DialogDescription></DialogHeader>
-      {worktree && <Picker key={`${worktree.node}/${worktree.instance}/${worktree.id}`} id={worktree.id} node={worktree.node} instance={worktree.instance} kind={kind} link={link} close={close} busy={busy} setBusy={setBusy} />}
+      {worktree && <Picker key={keyOf(worktree)} worktree={worktree} kind={kind} link={link} close={close} busy={busy} setBusy={setBusy} />}
     </DialogContent>
   </Dialog>
 }
 
-function Picker({ id, node, instance, kind, link = {}, close, busy, setBusy }: { id: string; node?: NodeId; instance?: string; kind: PickerKind; link?: SearchLink; close: () => void; busy: boolean; setBusy: (busy: boolean) => void }) {
-  const client = useWorkbenchClient(id, node, instance)
-  const { setPanel } = usePanel()
+function Picker({ worktree, kind, link = {}, close, busy, setBusy }: { worktree: Worktree; kind: PickerKind; link?: SearchLink; close: () => void; busy: boolean; setBusy: (busy: boolean) => void }) {
+  const client = useWorkbenchClient(worktree.id, worktree.node, worktree.instance)
+  const openInTab = useOpenInTab()
   const [query, setQuery] = useState(link.search ?? "")
   const [replacing, setReplacing] = useState(false)
   const [replacement, setReplacement] = useState("")
@@ -52,7 +52,7 @@ function Picker({ id, node, instance, kind, link = {}, close, busy, setBusy }: {
     return grouped
   }, [hits])
   const locations = kind === "quick" ? paths.map(path => ({ path, line: 1 })) : [...groups.values()].flat()
-  const open = (path: string, line = 1) => { setPanel("files", { file: `${path}:${line}` }); close() }
+  const open = (path: string, line = 1) => { openInTab.file(worktreeRefOf(worktree), path, { line }); close() }
   const replacementRequest = { query, replacement, include_ignored: ignored, ...options }
 
   useEffect(() => {
@@ -131,7 +131,7 @@ function Picker({ id, node, instance, kind, link = {}, close, busy, setBusy }: {
     </div>
     {kind === "search" && <div className="flex gap-2"><Input aria-label="Include glob" placeholder="Include, e.g. **/*.rs" value={options.include ?? ""} onChange={event => setOptions(options => ({ ...options, include: event.target.value }))} /><Input aria-label="Exclude glob" placeholder="Exclude, e.g. target/**" value={options.exclude ?? ""} onChange={event => setOptions(options => ({ ...options, exclude: event.target.value }))} /></div>}
     </fieldset>
-    {replacing ? <Replacements key={JSON.stringify(replacementRequest)} client={client} request={replacementRequest} busy={busy} setBusy={setBusy} close={close} /> : <>
+    {replacing ? <Replacements key={JSON.stringify(replacementRequest)} hostKey={keyOf(worktree)} client={client} request={replacementRequest} busy={busy} setBusy={setBusy} close={close} /> : <>
     <div className="flex items-center justify-between text-xs text-muted-foreground"><span role="status">{phase}{hits.length > 0 ? ` · ${hits.length} matches` : ""}</span>{kind === "search" && phase === "Searching…" && <button className="wb-action" onClick={() => { if (socket.current?.readyState === WebSocket.OPEN) sendSearch(socket.current, { op: "cancel", id: run.current }) }}>Cancel search</button>}</div>
     {error && <p role="alert" className="wb-error">{error}</p>}
     <div ref={results} className="min-h-0 overflow-auto overscroll-contain" aria-label="Search results">

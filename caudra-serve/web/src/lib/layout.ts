@@ -4,9 +4,6 @@ import { mediaHashSchema } from "@/media/schema"
 export const PANEL_IDS = ["files", "changes", "preview", "tasks", "docs"] as const
 export type PanelId = (typeof PANEL_IDS)[number]
 export type PanelSelection = PanelId | "chat"
-/** Panels that moved into the center tabs, which older links still name. */
-const CENTER_PANELS = ["terminal", "browser"] as const
-export type CenterLink = (typeof CENTER_PANELS)[number]
 const SEARCH_FLAGS = ["regex", "case", "word", "ignored"] as const
 type SearchFlag = (typeof SEARCH_FLAGS)[number]
 export interface SearchLink extends Partial<Record<SearchFlag, true>> {
@@ -25,12 +22,11 @@ export const CLEARED_SEARCH_LINK: Record<keyof SearchLink, undefined> = {
 }
 export interface PanelSearch extends SearchLink {
   panel?: PanelSelection
-  /** An older link's terminal or browser panel, which opens a center tab. */
-  center?: CenterLink
+  /** A file to open in a tab, with an optional `:line`. */
   file?: string
+  /** A changed file whose diff opens in a tab, staged with `staged`. */
   diff?: string
-  browser?: string
-  tab?: string
+  staged?: true
   media?: string
   task?: string
   /** The docs page and section the Docs panel shows. Never the fragment,
@@ -55,14 +51,17 @@ export function isPanel(value: unknown): value is PanelSelection {
 export function panelSearch(search: Record<string, unknown>): PanelSearch {
   const result: PanelSearch = {}
   if (isPanel(search.panel)) result.panel = search.panel
-  const center = CENTER_PANELS.find((panel) => panel === search.panel)
-  if (center !== undefined) result.center = center
   const media = mediaHashSchema.safeParse(search.media)
   if (media.success) result.media = media.data
-  for (const key of ["file", "diff", "browser", "tab", "task", "doc", "section"] as const) {
+  for (const key of ["task", "doc", "section"] as const) {
     const value = search[key]
     if (typeof value === "string" && value.length <= MAX_LINK_VALUE) result[key] = value
   }
+  for (const key of ["file", "diff"] as const) {
+    const value = linkText(search[key])
+    if (value) result[key] = value
+  }
+  if (result.diff !== undefined && isFlag(search.staged)) result.staged = true
   const query = linkText(search.search)
   if (!query) return result
   result.search = query
@@ -71,8 +70,12 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
     const value = linkText(search[key])
     if (value) result[key] = value
   }
-  for (const flag of SEARCH_FLAGS) if (search[flag] === true || search[flag] === 1) result[flag] = true
+  for (const flag of SEARCH_FLAGS) if (isFlag(search[flag])) result[flag] = true
   return result
+}
+
+function isFlag(value: unknown): boolean {
+  return value === true || value === 1
 }
 
 /** `value` as link text. The router reads `?search=42` as a number. */

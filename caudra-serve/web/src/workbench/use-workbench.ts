@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { WorkbenchError, type workbenchClient } from "./client"
 import { readDrafts, writeDrafts } from "./drafts"
-import { registerEditors } from "./editors"
 import { dirty, errorMessage, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "./model"
 import type { GitStatus, Tree, WorkbenchEvent } from "./schema"
 
@@ -12,12 +11,14 @@ const WATCH_COALESCE = 100
 const MAX_COMPRESSED_DEPTH = 32
 const DRAFT_BACKUP_DELAY = 300
 
-export function useWorkbench(client: ReturnType<typeof workbenchClient>, active: boolean) {
+/** The tree, status and open files of the worktree `key` names, with drafts
+ * kept in this tab's session storage under that key. */
+export function useWorkbench(key: string, client: ReturnType<typeof workbenchClient>, active: boolean) {
   const [children, setChildren] = useState<Record<string, Tree>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [includeIgnored, setIncludeIgnored] = useState(false)
   const [status, setStatus] = useState<GitStatus | null>(null)
-  const [documents, setDocuments] = useState<Record<string, Document>>(() => readDrafts(client.worktreeId, sessionStorage))
+  const [documents, setDocuments] = useState<Record<string, Document>>(() => readDrafts(key, sessionStorage))
   const [backupFailed, setBackupFailed] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [watch, setWatch] = useState("Connecting to file watcher…")
@@ -185,20 +186,18 @@ export function useWorkbench(client: ReturnType<typeof workbenchClient>, active:
   }, [active, client, includeIgnored, read, refresh])
 
   useEffect(() => {
-    const timer = setTimeout(() => setBackupFailed(!writeDrafts(client.worktreeId, docs.current, sessionStorage)), DRAFT_BACKUP_DELAY)
+    const timer = setTimeout(() => setBackupFailed(!writeDrafts(key, docs.current, sessionStorage)), DRAFT_BACKUP_DELAY)
     return () => clearTimeout(timer)
-  }, [client.worktreeId, documents])
+  }, [key, documents])
 
   useEffect(() => {
     const prevent = (event: BeforeUnloadEvent) => {
-      writeDrafts(client.worktreeId, docs.current, sessionStorage)
+      writeDrafts(key, docs.current, sessionStorage)
       if (Object.values(docs.current).some(document => dirty(document) || document.saving)) { event.preventDefault(); event.returnValue = "" }
     }
     window.addEventListener("beforeunload", prevent)
-    return () => { window.removeEventListener("beforeunload", prevent); writeDrafts(client.worktreeId, docs.current, sessionStorage) }
-  }, [client.worktreeId])
-
-  useEffect(() => registerEditors(client.worktreeId, { documents, read, refresh }), [client.worktreeId, documents, read, refresh])
+    return () => { window.removeEventListener("beforeunload", prevent); writeDrafts(key, docs.current, sessionStorage) }
+  }, [key])
 
   return { children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, watch, revision, backupFailed, open, close, read, save, update, loadChildren, refresh }
 }

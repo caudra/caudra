@@ -1,0 +1,68 @@
+import { lazy, Suspense, useEffect, useState } from "react"
+import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
+
+import type { TabId, WorktreeTab } from "@/center/model"
+import { Button } from "@/components/ui/button"
+import { useSmallScreen } from "@/hooks/use-mobile"
+import { useApp } from "@/store"
+import type { HostedWorkbench } from "./editors"
+import { HostedTab } from "./hosted-tab"
+import { changedFiles, errorMessage } from "./model"
+import { useOpenInTab } from "./open"
+import type { FileDiff } from "./schema"
+
+const DiffView = lazy(() => import("./diff-view"))
+type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; value: FileDiff }
+type DiffTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "diff" }> }
+
+/** A changed file's diff in a tab, against the index when staged. */
+export default function DiffTab(props: DiffTabProps) {
+  return <HostedTab id={props.id} tab={props.tab}>{hosted => <Diff {...props} hosted={hosted} />}</HostedTab>
+}
+
+function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hosted: HostedWorkbench }) {
+  const { path, target } = tab
+  const staged = target === "staged"
+  const smallScreen = useSmallScreen()
+  const replace = useApp(state => state.replaceCenterTab)
+  const open = useOpenInTab()
+  const [split, setSplit] = useState(false)
+  const [diff, setDiff] = useState<DiffState>({ kind: "loading" })
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const status = workbench.status
+  const files = changedFiles(status)
+  const index = files.findIndex(file => file.path === path && file.target === target)
+  const show = (file: { path: string; target: typeof target }) => replace(id, { ...tab, ...file })
+  useEffect(() => {
+    let disposed = false
+    setDiff({ kind: "loading" })
+    void client.diff({ path, target }).then(value => { if (!disposed) setDiff({ kind: "ready", value }) }).catch(error => { if (!disposed) setDiff({ kind: "error", error: errorMessage(error) }) })
+    return () => { disposed = true }
+  }, [client, path, target, workbench.revision, status])
+  const stage = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await (staged ? client.unstage([path]) : client.stage([path]))
+      show({ path, target: staged ? "working" : "staged" })
+    } catch (error) { setError(errorMessage(error)) }
+    finally { await workbench.refresh(); setBusy(false) }
+  }
+  return <>
+    <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
+      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={path}><span className="font-mono">{path}</span> · {staged ? "Staged" : "Working tree"}</span>
+      <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>
+      <button className="wb-action" onClick={() => open.file(tab, path)}>Open file</button>
+      {!smallScreen && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>{split ? "Unified" : "Split"}</button>}
+      <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous changed file" disabled={index <= 0} onClick={() => show(files[index - 1]!)}><ChevronLeftIcon /></Button>
+      <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next changed file" disabled={index < 0 || index >= files.length - 1} onClick={() => show(files[index + 1]!)}><ChevronRightIcon /></Button>
+    </div>
+    {error && <p role="alert" className="wb-error">{error}</p>}
+    {diff.kind === "loading" ? <p className="wb-empty">Loading diff…</p>
+      : diff.kind === "error" ? <p role="alert" className="wb-error">{diff.error}</p>
+      : diff.value.binary ? <p className="wb-empty">Binary file changed. A text diff is not available.</p>
+      : diff.value.old === diff.value.new ? <p className="wb-empty">No changes in this file.</p>
+      : <Suspense fallback={<p className="wb-empty">Loading diff…</p>}><DiffView path={path} old={diff.value.old} next={diff.value.new} split={!smallScreen && split} /></Suspense>}
+  </>
+}

@@ -1,22 +1,49 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { readFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
 const DRAG_STEPS = 8
 const EDGE_INSET = 12
 const SIZE_TOLERANCE = 2
+const DRAFT = "// kept across a reload"
+const exec = promisify(execFile)
 
-async function signIn(page: Page) {
+async function signIn(page: Page, cwd?: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
   if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("cwd").fill(cwd ?? runtime.project)
   await page.getByTestId("new-session").click()
   await expect(page.getByTestId("prompt")).toBeVisible()
+}
+
+async function repository(name: string, files: string[]): Promise<string> {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const root = join(runtime.project, name)
+  const git = (...args: string[]) => exec("git", args, { cwd: root, env: runtime.env })
+  await mkdir(root, { recursive: true })
+  for (const file of files) await writeFile(join(root, file), `export const name = "${file}"\n`)
+  await git("init", "-b", "main")
+  await git("config", "user.name", "Center test")
+  await git("config", "user.email", "center@example.invalid")
+  await git("config", "commit.gpgsign", "false")
+  await git("add", ".")
+  await git("commit", "-m", "test: fixture")
+  return root
+}
+
+async function dragToRightEdge(page: Page, tab: Locator, pane: Locator) {
+  const box = (await pane.boundingBox())!
+  await tab.hover()
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: DRAG_STEPS })
+  await expect(page.getByTestId("pane-drop-target")).toBeVisible()
+  await page.mouse.move(box.x + box.width - EDGE_INSET, box.y + box.height / 2, { steps: DRAG_STEPS })
+  await page.mouse.up()
 }
 
 test("a tab dragged to a pane's edge splits it, the split resizes and survives a reload, and the menu joins it back", async ({ page }, info) => {
@@ -32,13 +59,7 @@ test("a tab dragged to a pane's edge splits it, the split resizes and survives a
   await expect(terminalTab).toHaveAttribute("aria-selected", "true")
   await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
 
-  const box = (await panes.boundingBox())!
-  await terminalTab.hover()
-  await page.mouse.down()
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: DRAG_STEPS })
-  await expect(page.getByTestId("pane-drop-target")).toBeVisible()
-  await page.mouse.move(box.x + box.width - EDGE_INSET, box.y + box.height / 2, { steps: DRAG_STEPS })
-  await page.mouse.up()
+  await dragToRightEdge(page, terminalTab, panes)
   await expect(panes).toHaveCount(2)
   const first = page.getByRole("region", { name: "Pane 1", exact: true })
   const second = page.getByRole("region", { name: "Pane 2", exact: true })
@@ -68,5 +89,71 @@ test("a tab dragged to a pane's edge splits it, the split resizes and survives a
   await page.getByTestId("close-terminal").click()
   await expect(terminalTab).toHaveCount(0)
   await expect(page.getByRole("tab", { name: "Chat", exact: true })).toHaveAttribute("aria-selected", "true")
+  expect(errors).toEqual([])
+})
+
+test("files and diffs open as preview tabs that edits keep, split beside the chat, and stay through a reload and a session switch", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "dragging tabs needs a fine pointer")
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const root = await repository(`center-files-${info.project.name}`, ["a.ts", "b.ts", "c.ts"])
+  await signIn(page, root)
+  const session = new URL(page.url()).pathname
+  await page.goto(`${session}?panel=files`)
+  const tree = page.getByRole("tree", { name: "Worktree files" })
+  const fileTab = (path: string) => page.locator(`[data-testid="file-tab"][data-path="${path}"]`)
+  const diffTab = (path: string) => page.locator(`[data-testid="diff-tab"][data-path="${path}"]`)
+
+  await tree.getByRole("treeitem", { name: "a.ts", exact: true }).click()
+  await expect(fileTab("a.ts")).toHaveAttribute("data-preview", "true")
+  await expect(tree.getByRole("treeitem", { name: "a.ts", exact: true })).toHaveAttribute("aria-current", "true")
+  await tree.getByRole("treeitem", { name: "b.ts", exact: true }).click()
+  await expect(fileTab("a.ts")).toHaveCount(0)
+  await expect(fileTab("b.ts")).toHaveAttribute("aria-selected", "true")
+  await fileTab("b.ts").dblclick()
+  await expect(fileTab("b.ts")).not.toHaveAttribute("data-preview")
+  await tree.getByRole("treeitem", { name: "a.ts", exact: true }).click()
+  await expect(fileTab("b.ts")).toHaveCount(1)
+  const editor = page.getByRole("textbox", { name: "Editor for a.ts", exact: true })
+  await editor.press("Control+End")
+  await page.keyboard.type(DRAFT)
+  await expect(fileTab("a.ts")).not.toHaveAttribute("data-preview")
+  await expect(fileTab("a.ts").getByLabel("Unsaved changes", { exact: true })).toBeVisible()
+
+  const panes = page.getByTestId("center-pane")
+  await dragToRightEdge(page, fileTab("a.ts"), panes)
+  await expect(panes).toHaveCount(2)
+  const second = page.getByRole("region", { name: "Pane 2", exact: true })
+  await expect(second.locator('[data-testid="file-tab"][data-path="a.ts"]')).toBeVisible()
+  await page.getByRole("region", { name: "Pane 1", exact: true }).getByRole("tab", { name: "Chat", exact: true }).click()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+  await expect(editor).toBeVisible()
+  await page.reload()
+  await expect(panes).toHaveCount(2)
+  await expect(editor).toContainText(DRAFT)
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, "center-file-split.png"), animations: "disabled" })
+
+  await writeFile(join(root, "b.ts"), "export const name = 'changed b'\n")
+  await writeFile(join(root, "c.ts"), "export const name = 'changed c'\n")
+  await page.getByRole("navigation", { name: "Right panel", exact: true }).getByRole("button", { name: "Changes", exact: true }).click()
+  await page.getByRole("region", { name: "Changes", exact: true }).getByRole("button", { name: "Git status M b.ts", exact: true }).click()
+  await expect(diffTab("b.ts")).toHaveAttribute("data-preview", "true")
+  await expect(page.getByLabel("Diff for b.ts", { exact: true }).locator("diffs-container")).toContainText("changed b")
+  await page.getByRole("button", { name: "Next changed file", exact: true }).click()
+  await expect(diffTab("b.ts")).toHaveCount(0)
+  await expect(diffTab("c.ts")).toHaveAttribute("data-preview", "true")
+  await expect(page.getByLabel("Diff for c.ts", { exact: true }).locator("diffs-container")).toContainText("changed c")
+
+  const other = await repository(`center-other-${info.project.name}`, ["z.ts"])
+  await page.getByRole("button", { name: "New session", exact: true }).click()
+  const flow = page.getByRole("dialog", { name: "New session", exact: true })
+  if (!await flow.getByTestId("cwd").isVisible()) await flow.getByText("Advanced directory", { exact: true }).click()
+  await flow.getByTestId("cwd").fill(other)
+  await flow.getByTestId("new-session").click()
+  await expect(flow).not.toBeVisible()
+  await expect.poll(() => new URL(page.url()).pathname).not.toBe(session)
+  await expect(fileTab("a.ts").getByTestId("tab-worktree")).toHaveText(`center-files-${info.project.name}`)
+  await fileTab("a.ts").click()
+  await expect(editor).toContainText(DRAFT)
   expect(errors).toEqual([])
 })

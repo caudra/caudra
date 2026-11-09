@@ -153,7 +153,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await tabs.getByRole("button", { name: "Changes", exact: true }).click()
   await page.getByRole("button", { name: /wide\.ts/ }).first().click()
   await expect(page.getByLabel("Diff for wide.ts")).toBeVisible()
-  await expect.soft(page.getByTestId("workbench-changes").getByRole("button", { name: "Split", exact: true })).toHaveCount(phone ? 0 : 1)
+  await expect.soft(page.getByTestId("center-pane").getByRole("button", { name: "Split", exact: true })).toHaveCount(phone ? 0 : 1)
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot("changes")
   if (phoneLayout) await tabs.getByRole("button", { name: "Chat", exact: true }).click()

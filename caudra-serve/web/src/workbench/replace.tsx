@@ -5,12 +5,13 @@ import { usePanel } from "@/router"
 import type { workbenchClient } from "./client"
 import { WorkbenchDialog } from "./dialogs"
 import { readDrafts } from "./drafts"
-import { useEditors } from "./editors"
+import { useHostedWorkbench } from "./editors"
 import { errorMessage } from "./model"
 import { defaultSelection, hasDraft, replacementResult, selectedFiles, selectedMatches, type ReplacementPreview, type ReplacementState } from "./replace-model"
 import type { ReplaceRequest } from "./schema"
 
-export function Replacements({ client, request, busy, setBusy, close }: {
+export function Replacements({ hostKey, client, request, busy, setBusy, close }: {
+  hostKey: string
   client: ReturnType<typeof workbenchClient>
   request: ReplaceRequest
   busy: boolean
@@ -19,8 +20,8 @@ export function Replacements({ client, request, busy, setBusy, close }: {
 }) {
   const [state, setState] = useState<ReplacementState>({ phase: "idle" })
   const running = useRef(false)
-  const editors = useEditors(client.worktreeId)
-  const restored = useMemo(() => readDrafts(client.worktreeId, sessionStorage), [client.worktreeId])
+  const editors = useHostedWorkbench(hostKey)?.workbench
+  const restored = useMemo(() => readDrafts(hostKey, sessionStorage), [hostKey])
   const documents = editors?.documents ?? restored
   const latestDocuments = useRef(documents)
   latestDocuments.current = documents

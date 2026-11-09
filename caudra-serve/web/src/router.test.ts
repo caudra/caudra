@@ -7,7 +7,7 @@ const storage = { getItem: () => null, setItem: () => undefined, removeItem: () 
 
 test.each([
   ["/", null],
-  ["/sessions/session-1?panel=terminal", "session-1"],
+  ["/sessions/session-1?panel=changes", "session-1"],
   ["/sessions/a%20b?file=src%2Fmain.ts", "a b"],
   ["/unrelated/path", null],
 ] as const)("the router reads %s", async (path, id) => {
