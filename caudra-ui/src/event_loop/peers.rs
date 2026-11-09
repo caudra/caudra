@@ -1966,7 +1966,7 @@ impl EventLoop<'_> {
             leave,
             reply,
         };
-        self.apply_session_control(index, vacate.into());
+        self.start_own(index, vacate);
     }
 
     /// Moves each session leaving a worktree being removed one step, as

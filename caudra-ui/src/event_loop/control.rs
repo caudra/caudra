@@ -354,8 +354,9 @@ impl EventLoop<'_> {
         self.controls().apply_own(index, command)
     }
 
-    pub(super) fn apply_session_control(&mut self, index: usize, request: SessionRequest) {
-        self.controls().start(index, request);
+    /// Starts the tab's own `command`, whose step lands later.
+    pub(super) fn start_own(&mut self, index: usize, command: SessionCommand) {
+        self.controls().start(index, command.into());
     }
 
     /// Starts the tab's own revert, unrevert or rewind once the requests queued ahead of it
@@ -3824,14 +3825,14 @@ mod tests {
     fn a_controller_revert_never_waits_on_the_change_service(asked: Asked) {
         let (runtime, ctx, turns, changes) = scripted_tab();
         let (reply, answer) = ControlReply::channel();
-        let request = asked.request(&turns, reply).into();
+        let request = asked.request(&turns, reply);
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
         asked.prepare(&mut event_loop, &turns);
         let (returned, watchdog) = release_after(changes.hold.hold());
 
-        event_loop.apply_session_control(0, request);
+        event_loop.start_own(0, request);
         let held = event_loop.sessions[0].stepping() && event_loop.sessions[0].handling_control;
         let early = answer.try_recv();
         let _ = returned.send(());
@@ -4271,14 +4272,14 @@ mod tests {
             .spawn_fresh_runtime(&runtime.app.state.session, None)
             .unwrap();
         let (reply, restored) = ControlReply::channel();
-        let request = Asked::Revert.request(&turns, reply).into();
+        let request = Asked::Revert.request(&turns, reply);
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime, other], ctx, reload);
         let order = matches!(peer, Peer::Removal).then(|| agreed_to_leave(&mut event_loop));
         let (returned, watchdog) = release_after(changes.hold.hold());
 
-        event_loop.apply_session_control(0, request);
+        event_loop.start_own(0, request);
         let taken = order.is_none().then(|| take_over_first(&mut event_loop));
         let gone = order.map(LeaveOrder::go);
         advance_departures(&mut event_loop);
