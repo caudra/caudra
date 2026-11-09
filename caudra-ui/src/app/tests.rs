@@ -4251,15 +4251,22 @@ mod background_runtime {
             let cancelled = app.run_id;
             let held = requests.recv_async().await.unwrap();
             submit(&mut app, &handles, QUEUED_BEHIND);
-            let actions = app.handle_cancel();
             held.events
                 .send(ProviderEvent::TextDelta { text: LATE.into() })
                 .unwrap();
-            read_until(&mut app, &handles, |envelope| {
-                envelope.run_id == cancelled
+            // Esc cancels the run in the session at once, so its answer is read off the session
+            // first and reaches the tab after Esc, as a late answer does.
+            let late = loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                if envelope.run_id == cancelled
                     && matches!(envelope.event, AgentEvent::TextDelta { .. })
-            })
-            .await;
+                {
+                    break envelope;
+                }
+                app.update(Msg::Agent(Box::new(envelope)));
+            };
+            let actions = app.handle_cancel();
+            app.update(Msg::Agent(Box::new(late)));
             let late_shown = shown(&mut app, LATE);
             for action in actions {
                 let Action::CancelAgent { run_id } = action else {
