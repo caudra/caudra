@@ -55,7 +55,6 @@ use tracing::{info, warn};
 
 use crate::TabOpener;
 use crate::app::automation::AutomationLink;
-use crate::app::background_delivery::DeliveryFence;
 use crate::app::{App, ClientStateSink};
 
 pub(crate) use self::shared_queue::QueuedMessage;
@@ -132,7 +131,6 @@ pub(crate) struct AgentHandles {
     /// transcript.
     pub(crate) restored: RestoredInterruption,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
-    delivery_fence: Arc<DeliveryFence>,
     /// The plan the app plans in, as it last published it for the runs nobody prompted.
     client_plan: Arc<ArcSwapOption<PlanTarget>>,
     /// The mode the app's goal runs in, as it last published it for the runs nobody prompted.
@@ -224,8 +222,6 @@ impl AgentHandles {
         mcp_config_errors: McpConfigErrors,
     ) -> Result<Self, String> {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
-        let delivery_fence = Arc::new(DeliveryFence::default());
-        tab.runtime.run_gate = Some(Arc::clone(&delivery_fence) as _);
         let client_plan = Arc::<ArcSwapOption<PlanTarget>>::default();
         tab.runtime.client_plan = Some(Arc::clone(&client_plan));
         let client_mode = Arc::<ArcSwapOption<AgentMode>>::default();
@@ -316,7 +312,6 @@ impl AgentHandles {
             restored,
             task_host: shares.task_host.clone(),
             shares,
-            delivery_fence,
             client_plan,
             client_mode,
             client_implement,
@@ -624,7 +619,6 @@ impl AgentHandles {
         app.task_host = self.task_host.clone();
         app.session_runtime = Some(Arc::clone(&self.control));
         app.background_delivery.invalidate();
-        app.background_delivery.fence = Arc::clone(&self.delivery_fence);
         app.background_delivery.stop_latch = Arc::clone(&self.shares.stop_latch);
         *self
             .submission_refusal

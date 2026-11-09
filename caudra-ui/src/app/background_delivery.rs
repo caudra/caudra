@@ -1,15 +1,11 @@
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use async_lock::{Mutex, MutexGuard};
 use caudra_agent::AgentEvent;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::{CancelTarget, ControlReply, SessionCommand};
-use caudra_agent::session::scheduler::{
-    DeliveryReport, DeliveryRetry, RunGate, RunPass, ScheduledRetry, StopLatch,
-};
+use caudra_agent::session::scheduler::{DeliveryReport, DeliveryRetry, ScheduledRetry, StopLatch};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -42,29 +38,16 @@ pub(crate) enum DeliveryFailure {
     Halted(String),
 }
 
+/// Counts the invalidations that leave the task controls and continuations asked for before
+/// them stale.
 #[derive(Default)]
 pub(crate) struct DeliveryFence {
-    pub(crate) parent: Mutex<()>,
     epoch: AtomicU64,
 }
 
 impl DeliveryFence {
-    pub(crate) async fn enter(&self) -> MutexGuard<'_, ()> {
-        self.parent.lock().await
-    }
-
     pub(super) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
-    }
-}
-
-impl RunGate for DeliveryFence {
-    fn enter(&self) -> Pin<Box<dyn Future<Output = RunPass<'_>> + Send + '_>> {
-        Box::pin(async { Box::new(DeliveryFence::enter(self).await) as RunPass<'_> })
-    }
-
-    fn admission_error(&self) -> Option<&'static str> {
-        None
     }
 }
 

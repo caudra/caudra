@@ -1457,8 +1457,7 @@ impl App {
     }
 
     /// Why the app refuses any submission now, as [`Self::submission_error`] checks it ahead of
-    /// what the submission holds, so the session's runtime refuses a goal alike. The delivery
-    /// fence is left out: the runtime checks it as its run gate.
+    /// what the submission holds, so the session's runtime refuses a goal alike.
     pub(crate) fn submission_refusal(&self) -> SubmissionRefusal {
         let choosing = Arc::clone(&self.plan_choice_pending);
         let sandbox = self
