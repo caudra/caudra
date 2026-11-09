@@ -29,7 +29,7 @@ import { HelpButton } from "@/docs/help-button"
 import { formatTime } from "@/devices/devices-panel"
 import type { LinkedNode, NodeInstance, NodePolicy } from "@/nodes/api"
 import { PairDialog } from "@/nodes/pair-dialog"
-import type { ProcessKind } from "@/status/stream"
+import type { ProcessKind } from "@/events/stream"
 import { OFFLINE, PAUSED, useApp } from "@/store"
 
 export const NODES_DETAIL =

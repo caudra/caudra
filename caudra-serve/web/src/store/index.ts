@@ -80,10 +80,10 @@ export function createAppStore(deps: StoreDeps): AppStore {
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()
-      state.followStatus()
+      state.followEvents()
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
-      state.stopStatus()
+      state.stopEvents()
       store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, search: null })
     }
   })

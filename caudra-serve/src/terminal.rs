@@ -3244,8 +3244,8 @@ mod tests {
     use super::*;
     use crate::SERVE_LIMITS;
     use crate::acp_socket::{ACP_PROTOCOL, SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
+    use crate::events::EVENTS_PATH;
     use crate::slow_link::{LinkSpec, SlowLink};
-    use crate::status::STATUS_PATH;
     use crate::test_server::{
         RAW_MODE, Reply, SYNC_MODE, TestServer, echo, own_acp_path,
         pongs_buffered_for_a_ping_flood, reads_watched, self_path, short_page_frame_bytes,
@@ -3493,9 +3493,9 @@ mod tests {
     /// that the sign-out left open.
     const SIGNED_OUT_WITHIN: Duration = Duration::from_secs(5);
     const SOCKET_OUTLIVED_SIGN_OUT: &str = "a socket outlived its device's sign-out";
-    const STREAM_OUTLIVED_SIGN_OUT: &str = "a status stream outlived its device's sign-out";
+    const STREAM_OUTLIVED_SIGN_OUT: &str = "an event stream outlived its device's sign-out";
     const SNAPSHOT_EVENT_LINE: &str = "event: snapshot";
-    const NO_SNAPSHOT: &str = "the status stream sent no snapshot";
+    const NO_SNAPSHOT: &str = "the event stream sent no snapshot";
     const STILL_READING: &str = "the server read past input the shell never took";
     const UNBOUNDED_PONGS: &str = "the server buffered pongs past its write buffer cap";
     /// Long enough for a socket to fill the buffers it writes to.
@@ -5842,7 +5842,7 @@ mod tests {
     }
 
     /// One sign-out ends all that its device holds open: the chat socket, a
-    /// terminal's socket, and the session status stream.
+    /// terminal's socket, and the event stream.
     #[test]
     fn signing_a_device_out_closes_its_chat_terminal_and_status_stream() {
         let rig = Rig::start();
@@ -5855,7 +5855,7 @@ mod tests {
         let mut chat = rig.open_chat(&rig.ticket_for(TICKET_PATH, &token));
         let request = rig
             .server
-            .request(Method::GET, STATUS_PATH)
+            .request(Method::GET, EVENTS_PATH)
             .bearer_auth(&token);
         let mut status = rig.server.block_on(async { request.send().await.unwrap() });
         assert_eq!(status.status(), StatusCode::OK);

@@ -60,12 +60,12 @@ use crate::acp_socket::{
 };
 use crate::auth::{Auth, Secret};
 use crate::devices::{DEVICES_PATH, Devices};
+use crate::events::{EVENTS_PATH, NODE_EVENT, NODES_EVENT};
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
 use crate::projects::PROJECTS_PATH;
 use crate::roots::Roots;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
-use crate::status::{NODE_EVENT, NODES_EVENT, STATUS_PATH};
 use crate::take_over::TakeOvers;
 use crate::terminal::{
     OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
@@ -126,7 +126,7 @@ const LOCAL_KIND: &str = "local";
 const HEADLESS_KIND: &str = "headless";
 const NEVER_ONLINE: &str = "the node never showed as linked";
 const NEVER_OFFLINE: &str = "the node never showed as unlinked";
-const NEVER_TOLD: &str = "the status stream never told what the test waited for";
+const NEVER_TOLD: &str = "the event stream never told what the test waited for";
 const NEVER_ENDED: &str = "the node's link did not end";
 const NEVER_ECHOED: &str = "the terminal never echoed what was typed";
 const PAGE_ID: &str = "page-1";
@@ -742,12 +742,12 @@ impl SessionSource for NoSessions {
     }
 }
 
-/// Reads `/api/status` until a session status it tells passes `wanted`.
+/// Reads `/api/events` until a session status it tells passes `wanted`.
 fn told_status(rig: &Rig, wanted: impl Fn(&Value) -> bool) -> Value {
     StatusStream::open(rig).until(rig, |_, status| wanted(status))
 }
 
-/// One `GET /api/status` stream of the signed-in browser, read event by
+/// One `GET /api/events` stream of the signed-in browser, read event by
 /// event.
 struct StatusStream {
     reply: HttpReply,
@@ -758,7 +758,7 @@ impl StatusStream {
     fn open(rig: &Rig) -> Self {
         let request = rig
             .hub
-            .request(Method::GET, STATUS_PATH)
+            .request(Method::GET, EVENTS_PATH)
             .bearer_auth(&rig.token);
         let reply = rig.hub.block_on(async { request.send().await }).unwrap();
         assert_eq!(reply.status(), StatusCode::OK);

@@ -16,7 +16,7 @@ import { linkedMachines, useApp } from "@/store"
 /** Lists the sessions and projects again once the server is reachable,
  * once the chat reconnects, and when the page comes back into focus, so a
  * session a terminal let go of, or a worktree it made, shows; the nodes
- * once the server is reachable, which the status stream then keeps
+ * once the server is reachable, which the event stream then keeps
  * current; the projects when a machine links; and the sessions when one
  * opens that the list does not hold. */
 function useListedSessions() {

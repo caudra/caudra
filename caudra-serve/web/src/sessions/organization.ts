@@ -1,7 +1,7 @@
 import type { ChatSession } from "@/chat/types"
 import type { Project } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import type { SessionStatus } from "@/status/stream"
+import type { SessionStatus } from "@/events/stream"
 
 export type Attention = "approval" | "input" | "working" | "failed" | "plan" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {

@@ -8,14 +8,14 @@ import {
   RENEW_EVENT,
   SNAPSHOT_EVENT,
   STATUS_EVENT,
-  STATUS_PATH,
+  EVENTS_PATH,
   type NodePresence,
   type SessionStatus,
-} from "@/status/stream"
+} from "@/events/stream"
 import { createAppStore, machineOf, STATUS_RETRY_FIRST_MS, STATUS_RETRY_MAX_MS, UNAUTHORIZED } from "@/store"
 
 const SERVER_BUSY = 503
-const BUSY_REASON = "too many session status streams are open"
+const BUSY_REASON = "too many Caudra tabs are open on this server. Close one and reload"
 /** Enough turns of the event loop for a read to reach the store. */
 const TURNS = 50
 const NOT_REACHED = "the store never got there"
@@ -77,13 +77,13 @@ function stream() {
   }
 }
 
-/** A store whose status stream answers each request with the next of
+/** A store whose event stream answers each request with the next of
  * `answers`, and whose timers wait for the test to run them. */
 function statusStore(answers: (() => Promise<Response>)[]) {
   const timers: { ms: number; run: () => void }[] = []
   const store = createAppStore({
     fetch: (async (path: string) => {
-      expect(path).toBe(STATUS_PATH)
+      expect(path).toBe(EVENTS_PATH)
       const answer = answers.shift()
       if (answer === undefined) {
         return new Promise(() => undefined)
@@ -124,7 +124,7 @@ test("a reconnect's snapshot replaces what was heard before the stream dropped",
   const first = stream()
   const second = stream()
   const { store, timers } = statusStore([async () => first.response, async () => second.response])
-  store.getState().followStatus()
+  store.getState().followEvents()
   first.send(frame(SNAPSHOT_EVENT, [status("s1", "working"), status("s2", { blocked: "permission" })]))
   first.send(frame(STATUS_EVENT, status("s1", "idle")))
   await until(() => store.getState().statuses.s1?.state === "idle")
@@ -144,7 +144,7 @@ test("a stream the server renews opens again at once and stays live until the ne
   const second = stream()
   const answers = [async () => first.response, async () => second.response]
   const { store, timers } = statusStore(answers)
-  store.getState().followStatus()
+  store.getState().followEvents()
   first.send(frame(SNAPSHOT_EVENT, [status("s1", "working")]))
   await until(() => store.getState().statusLive)
 
@@ -164,7 +164,7 @@ test("a stream the server renews opens again at once and stays live until the ne
 test("a session open nowhere drops out", async () => {
   const opened = stream()
   const { store } = statusStore([async () => opened.response])
-  store.getState().followStatus()
+  store.getState().followEvents()
   opened.send(frame(SNAPSHOT_EVENT, [status("s1", "working")]))
   await until(() => store.getState().statusLive)
 
@@ -182,7 +182,7 @@ test("holder changes refresh session and project lists, ordinary activity does n
     refreshProjects: async () => { projects++ },
     refreshSessions: async () => { sessions++ },
   })
-  store.getState().followStatus()
+  store.getState().followEvents()
   opened.send(frame(SNAPSHOT_EVENT, [status("s1", "working")]))
   opened.send(frame(STATUS_EVENT, status("s1", "idle")))
   await until(() => store.getState().statuses.s1?.state === "idle")
@@ -193,7 +193,7 @@ test("holder changes refresh session and project lists, ordinary activity does n
   opened.send(frame(STATUS_EVENT, status("s1", "idle", "terminal")))
   await until(() => store.getState().statuses.s1?.holder === "terminal")
   expect([projects, sessions]).toEqual([2, 2])
-  store.getState().stopStatus()
+  store.getState().stopEvents()
 })
 
 test("a session told open before it was saved refreshes the lists again once it is saved", async () => {
@@ -205,7 +205,7 @@ test("a session told open before it was saved refreshes the lists again once it 
     refreshProjects: async () => { projects++ },
     refreshSessions: async () => { sessions++ },
   })
-  store.getState().followStatus()
+  store.getState().followEvents()
   opened.send(frame(SNAPSHOT_EVENT, []))
   opened.send(frame(STATUS_EVENT, status("s1", "idle", "terminal")))
   await until(() => store.getState().statuses.s1?.holder === "terminal")
@@ -217,14 +217,14 @@ test("a session told open before it was saved refreshes the lists again once it 
   opened.send(frame(STATUS_EVENT, { ...status("s1", "working", "terminal"), saved: true }))
   await until(() => store.getState().statuses.s1?.state === "working")
   expect([projects, sessions]).toEqual([2, 2])
-  store.getState().stopStatus()
+  store.getState().stopEvents()
 })
 
 test("reconnects back off to a cap, and start over once a stream opens", async () => {
   const opened = stream()
   const refusals = Array.from({ length: 6 }, () => async () => new Response(BUSY_REASON, { status: SERVER_BUSY }))
   const { store, timers } = statusStore([...refusals, async () => opened.response])
-  store.getState().followStatus()
+  store.getState().followEvents()
 
   for (let attempt = 1; attempt <= refusals.length; attempt++) {
     await until(() => timers.length === attempt)
@@ -255,14 +255,14 @@ test("a signed-out browser stops asking", async () => {
     },
   ])
 
-  store.getState().followStatus()
+  store.getState().followEvents()
   await until(() => asked)
   await settled()
 
   expect(timers).toEqual([])
 })
 
-/** A store following an open status stream, whose hub lists `nodes`, or
+/** A store following an open event stream, whose hub lists `nodes`, or
  * answers with `listed` when given, and counts how often it was asked to. */
 async function presenceStore(nodes: LinkedNode[], listed?: Promise<LinkedNode[]>) {
   const opened = stream()
@@ -273,7 +273,7 @@ async function presenceStore(nodes: LinkedNode[], listed?: Promise<LinkedNode[]>
         listings++
         return Response.json(await (listed ?? nodes))
       }
-      expect(path).toBe(STATUS_PATH)
+      expect(path).toBe(EVENTS_PATH)
       return opened.response
     }) as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -284,7 +284,7 @@ async function presenceStore(nodes: LinkedNode[], listed?: Promise<LinkedNode[]>
     setTimeout: () => () => undefined,
   })
   store.setState({ nodeListing: { kind: "listed", nodes } })
-  store.getState().followStatus()
+  store.getState().followEvents()
   opened.send(frame(SNAPSHOT_EVENT, []))
   await until(() => store.getState().statusLive)
   return {

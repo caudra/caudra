@@ -2,14 +2,14 @@ import type { StateCreator } from "zustand/vanilla"
 
 import {
   NODE_EVENT,
-  readStatus,
+  readEvents,
   RENEW_EVENT,
   SNAPSHOT_EVENT,
   STATUS_EVENT,
-  StatusRefused,
+  StreamRefused,
   type SessionStatus,
-  type StatusEvent,
-} from "@/status/stream"
+  type StreamEvent,
+} from "@/events/stream"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import { UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
@@ -32,10 +32,10 @@ export interface StatusState {
   /** Whether `statuses` is live, rather than what was last heard before the
    * stream dropped. */
   statusLive: boolean
-  /** Follows the status stream, reconnecting with backoff, until
-   * `stopStatus`. */
-  followStatus: () => void
-  stopStatus: () => void
+  /** Follows the event stream, reconnecting with backoff, until
+   * `stopEvents`. */
+  followEvents: () => void
+  stopEvents: () => void
 }
 
 function applied(
@@ -79,7 +79,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       }
     }
 
-    function hear(event: StatusEvent) {
+    function hear(event: StreamEvent) {
       if (event.kind === SNAPSHOT_EVENT) {
         retryMs = STATUS_RETRY_FIRST_MS
         set({
@@ -121,24 +121,24 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
 
     /** A signed-out browser waits for its next sign-in instead. */
     function retry(error: unknown) {
-      if (error instanceof StatusRefused && error.status === UNAUTHORIZED) {
+      if (error instanceof StreamRefused && error.status === UNAUTHORIZED) {
         return
       }
       cancelRetry = deps.setTimeout(() => {
         cancelRetry = null
-        followStatus()
+        followEvents()
       }, retryMs)
       retryMs = Math.min(retryMs * 2, STATUS_RETRY_MAX_MS)
     }
 
-    function followStatus() {
+    function followEvents() {
       if (following !== null || cancelRetry !== null) {
         return
       }
       const attempt = new AbortController()
       following = attempt
       renewed = false
-      readStatus(deps.fetch, deps.storage, attempt.signal, hear).then(
+      readEvents(deps.fetch, deps.storage, attempt.signal, hear).then(
         () => settle(attempt, null),
         (error: unknown) => settle(attempt, error)
       )
@@ -150,12 +150,12 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       }
       following = null
       if (error === null && renewed) {
-        followStatus()
+        followEvents()
         return
       }
       set({ statusLive: false })
       if (error !== null) {
-        console.debug("session status stream dropped", error)
+        console.debug("event stream dropped", error)
       }
       retry(error)
     }
@@ -170,8 +170,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       },
       statuses: {},
       statusLive: false,
-      followStatus,
-      stopStatus: () => {
+      followEvents,
+      stopEvents: () => {
         following?.abort()
         following = null
         cancelRetry?.()

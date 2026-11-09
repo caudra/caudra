@@ -30,12 +30,12 @@ use crate::auth::{
 };
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
+use crate::events::{self, EVENTS_PATH, EventHub};
 use crate::lifetime::Lifetime;
 use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
-use crate::status::{self, STATUS_PATH, StatusHub};
 use crate::{Peer, SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -100,7 +100,7 @@ pub(crate) struct AppState {
     pub stop: CancellationToken,
     pub sockets: Arc<Sockets>,
     pub nodes: Nodes,
-    pub status: StatusHub,
+    pub events: EventHub,
     pub hosts: Hosts,
     pub allowed_origins: Vec<String>,
     /// Where other devices reach the server: none for one on loopback.
@@ -119,7 +119,7 @@ pub(crate) fn router(state: AppState) -> Router {
     let api = Router::new()
         .route(INFO_PATH, get(info))
         .route(TICKET_PATH, post(acp_socket::ticket))
-        .route(STATUS_PATH, get(status::stream))
+        .route(EVENTS_PATH, get(events::stream))
         .route(
             DEVICES_PATH,
             get(devices::list).delete(devices::sign_out_all),

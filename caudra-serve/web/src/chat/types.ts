@@ -18,7 +18,7 @@ import type { StructuredTool, StructuredEvent, StructuredNotification } from "@/
 import type { TaskReport } from "@/acp/tasks"
 import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
-import type { ProcessKind } from "@/status/stream"
+import type { ProcessKind } from "@/events/stream"
 
 export type RequestId = string | number | null
 export type Role = "user" | "agent" | "thought"

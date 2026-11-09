@@ -8,7 +8,7 @@ import { expect, test } from "@playwright/test"
 import { loggedEffects } from "./actions"
 import { instanceKey } from "../src/nodes/routing"
 import { IMAGE_PROMPT, IMAGE_REPLY, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
-import type { SessionStatus } from "../src/status/stream"
+import type { SessionStatus } from "../src/events/stream"
 
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
@@ -90,7 +90,7 @@ allow_new_sessions = false
     observed.linkStatuses = {}
     window.fetch = new Proxy(window.fetch, { async apply(fetch, receiver, args) {
       const response: Response = await Reflect.apply(fetch, receiver, args)
-      if (String(args[0]).endsWith("/api/status") && response.ok && response.body) {
+      if (String(args[0]).endsWith("/api/events") && response.ok && response.body) {
         const reader = response.clone().body!.pipeThrough(new TextDecoderStream()).getReader()
         void (async () => {
           let pending = ""

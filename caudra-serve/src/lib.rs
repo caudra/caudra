@@ -9,6 +9,7 @@ mod browser;
 mod client;
 mod devices;
 mod docs;
+mod events;
 mod grouped;
 mod holder;
 mod instance;
@@ -27,7 +28,6 @@ mod sessions;
 #[cfg(test)]
 mod slow_link;
 pub mod stamp;
-mod status;
 mod take_over;
 mod terminal;
 #[cfg(test)]
@@ -84,6 +84,7 @@ use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, s
 use acp_socket::{SocketLimits, Sockets};
 use auth::{Auth, Hosts, Secret, reachable_addresses};
 use devices::Devices;
+use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
 use instance::{SERVE_DIRECTORY, ServerUrl};
 use lifetime::Lifetime;
@@ -91,12 +92,12 @@ use link::LinkHub;
 use node::{LocalNode, NodeState, Nodes, SELF_PREFIX};
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
-use status::StatusHub;
 use take_over::TakeOvers;
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError};
 pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
 pub use browser::over_socket_reach;
+pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
@@ -112,7 +113,6 @@ pub use removals::{Holders, HostClaim, IdleClose};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::{HostSessions, SessionVisibility};
-pub use status::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 
 /// "CAUDR" on a phone keypad. Unassigned at IANA and below the ephemeral
 /// ranges of Linux (32768 and up), macOS and Windows (49152 and up), so an
@@ -170,7 +170,7 @@ const FINISHING_CHANGES_LINE: &str = "Finishing a worktree change before the ser
 /// once the upgrade is answered, and lives by the socket's own pings. One
 /// creating or removing a worktree, which runs git over a whole tree, holds
 /// its connection until it answers, one that signs a device in or out until
-/// the device list is written, and one that carries a session status stream
+/// the device list is written, and one that carries an event stream
 /// until the stream ends.
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
 /// Far below a default descriptor limit of 1024, so the process never runs
@@ -411,8 +411,8 @@ impl Server {
     /// With a `claim`, it also listens on the claim's socket on Unix, and
     /// then publishes both. Port 0 picks a free port. Each ACP socket is one
     /// more client of `acp`. The session routes read `state_dir`, which also
-    /// keeps the signed-in devices, and the status stream learns from
-    /// `status`. The Docs panel reads `docs`.
+    /// keeps the signed-in devices, and the event stream learns session status
+    /// from `status`. The Docs panel reads `docs`.
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is one independent part the server is built from"
@@ -474,9 +474,9 @@ impl Server {
             .enable_all()
             .build()?;
         let take_overs = TakeOvers::new(status.terminals());
-        let (serving, signals, status) = {
+        let (serving, signals, events) = {
             let _context = runtime.enter();
-            let status = StatusHub::start(
+            let events = EventHub::start(
                 status,
                 Arc::clone(&acp),
                 state_dir.clone(),
@@ -495,7 +495,7 @@ impl Server {
                 sockets: Arc::clone(&sockets),
                 stop: stop.clone(),
             };
-            (serving, StopSignals::register()?, status)
+            (serving, StopSignals::register()?, events)
         };
         let changing = projects.changing();
         let browsers = projects.browsers();
@@ -530,7 +530,7 @@ impl Server {
             stop: stop.clone(),
             sockets,
             nodes: Nodes::new(Arc::new(own_node), links),
-            status,
+            events,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
             pair_addresses: pair_addresses.clone(),

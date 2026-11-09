@@ -85,7 +85,7 @@ afterEach(() => {
 })
 
 /** The server's manual: its contents, two pages and one search answer.
- * Anything else, such as the status stream, never answers. */
+ * Anything else, such as the event stream, never answers. */
 async function serveDocs(path: string): Promise<Response> {
   if (path === DOCS_PATH) return Response.json(CONTENTS)
   if (path.startsWith(`${DOCS_PATH}/search?`)) return Response.json(path.includes("nothing") ? NOTHING_FOUND : FOUND)

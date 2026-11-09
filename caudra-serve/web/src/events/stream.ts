@@ -4,7 +4,7 @@ import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { instanceSchema } from "@/nodes/api"
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 
-export const STATUS_PATH = "/api/status"
+export const EVENTS_PATH = "/api/events"
 export const SNAPSHOT_EVENT = "snapshot"
 export const STATUS_EVENT = "status"
 /** A node linked, dropped its link, was revoked, or told its policy. */
@@ -71,7 +71,7 @@ const nodePresenceSchema = z.object({
 /** Whether a node is linked, whether it was revoked, and each instance's policy. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>
 
-export type StatusEvent =
+export type StreamEvent =
   | { kind: typeof SNAPSHOT_EVENT; sessions: SessionStatus[] }
   | { kind: typeof STATUS_EVENT; status: SessionStatus }
   | { kind: typeof NODE_EVENT; presences: NodePresence[] }
@@ -79,7 +79,7 @@ export type StatusEvent =
 
 /** The presences among `values` that have a node event's shape, as one
  * event, or none when no value has it. */
-function presenceEvents(values: unknown[]): StatusEvent[] {
+function presenceEvents(values: unknown[]): StreamEvent[] {
   const presences = values.flatMap((value) => {
     const presence = nodePresenceSchema.safeParse(value)
     return presence.success ? [presence.data] : []
@@ -91,10 +91,10 @@ function presenceEvents(values: unknown[]): StatusEvent[] {
  * an event still arriving. Comments, such as keep-alives, events of other
  * names, and node presences of another shape are skipped. A `node` and a
  * `nodes` event both tell presences. */
-export function parseEvents(text: string): { events: StatusEvent[]; rest: string } {
+export function parseEvents(text: string): { events: StreamEvent[]; rest: string } {
   const blocks = text.split(EVENT_END)
   const rest = blocks.pop() ?? ""
-  const events: StatusEvent[] = []
+  const events: StreamEvent[] = []
   for (const block of blocks) {
     let name = ""
     const data: string[] = []
@@ -125,7 +125,7 @@ export function parseEvents(text: string): { events: StatusEvent[]; rest: string
 }
 
 /** A stream refused before it opened, with the server's reason. */
-export class StatusRefused extends Error {
+export class StreamRefused extends Error {
   readonly status: number
 
   constructor(status: number, reason: string) {
@@ -134,22 +134,22 @@ export class StatusRefused extends Error {
   }
 }
 
-/** Reads `GET /api/status` as the signed-in browser until it ends or
+/** Reads `GET /api/events` as the signed-in browser until it ends or
  * `signal` aborts, handing on each event. EventSource cannot send the
  * device token, so the stream is read with fetch. */
-export async function readStatus(
+export async function readEvents(
   fetch: Fetch,
   storage: TokenStorage,
   signal: AbortSignal,
-  onEvent: (event: StatusEvent) => void
+  onEvent: (event: StreamEvent) => void
 ): Promise<void> {
   const token = storage.getItem(DEVICE_TOKEN)
-  const response = await fetch(STATUS_PATH, {
+  const response = await fetch(EVENTS_PATH, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     signal,
   })
   if (!response.ok || response.body === null) {
-    throw new StatusRefused(response.status, (await response.text()) || response.statusText)
+    throw new StreamRefused(response.status, (await response.text()) || response.statusText)
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   let pending = ""

@@ -4,7 +4,7 @@ import type { ReactNode } from "react"
 import { SidebarMenuSub, SidebarMenuSubItem } from "@/components/ui/sidebar"
 import type { NodeId } from "@/lib/node"
 import { OFFLINE } from "@/nodes/nodes-panel"
-import type { PaneState, SessionStatus as Status } from "@/status/stream"
+import type { PaneState, SessionStatus as Status } from "@/events/stream"
 import { nodeLabel, useApp, type AppState } from "@/store"
 import { TaskLink } from "@/orchestration/task-link"
 
@@ -57,7 +57,7 @@ function statusOf(statuses: Record<string, Status>, id: string): Status | undefi
 }
 
 /** Whether the last list of held sessions says another process holds `id`.
- * A live status stream knows better, as that list is only as fresh as the
+ * A live event stream knows better, as that list is only as fresh as the
  * last refresh. */
 function heldWhileNotLive(state: AppState, id: string): boolean {
   return !state.statusLive && Object.hasOwn(state.held, id)

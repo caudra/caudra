@@ -1,10 +1,11 @@
-//! `GET /api/status`: what every live session does, as server-sent events. A
-//! stream opens with a snapshot of every session open anywhere, the ones the
-//! server hosts and the ones a terminal of this user holds, then tells only
-//! what changed. The server's own sessions are told by its host as they
-//! change; terminals, leases, and whether the store saved each session are
-//! asked once a second, and only while a stream is open. A stream also tells
-//! each time a node links, unlinks, or is revoked.
+//! `GET /api/events`: the page's event stream, as server-sent events. It tells
+//! what every live session does: a stream opens with a snapshot of every
+//! session open anywhere, the ones the server hosts and the ones a terminal
+//! of this user holds, then tells only what changed. The server's own
+//! sessions are told by its host as they change; terminals, leases, and
+//! whether the store saved each session are asked once a second, and only
+//! while a stream is open. A stream also tells each time a node links,
+//! unlinks, or is revoked.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
@@ -42,7 +43,7 @@ use crate::node::SELF_NODE;
 use crate::routes::AppState;
 use crate::sessions::{SessionVisibility, split_holders};
 
-pub(crate) const STATUS_PATH: &str = "/api/status";
+pub(crate) const EVENTS_PATH: &str = "/api/events";
 /// The most subagents a session lists; the rest it only counts.
 pub const MAX_LISTED_SUBAGENTS: usize = 8;
 const POLL_EVERY: Duration = Duration::from_secs(1);
@@ -71,7 +72,7 @@ const RENEW_EVENT: &str = "renew";
 const RENEW_DATA: &str = "{}";
 const CLOSE: &str = "close";
 pub(crate) const TOO_MANY_STREAMS: &str =
-    "too many session status streams are open; close another Caudra tab and reload";
+    "too many Caudra tabs are open on this server. Close one and reload";
 pub(crate) const STOPPING: &str = "the server is stopping";
 
 /// What a session does.
@@ -133,7 +134,7 @@ pub trait TerminalSessions: Send + Sync {
     }
 }
 
-/// Where the status stream learns what each session does: the server's host
+/// Where the event stream learns what each session does: the server's host
 /// tells it, and it asks the terminals.
 #[derive(Clone)]
 pub struct StatusFeed(Arc<Feed>);
@@ -327,7 +328,7 @@ impl SessionStatus {
 }
 
 /// The streams open and the task that tells them.
-pub(crate) struct StatusHub {
+pub(crate) struct EventHub {
     joins: mpsc::UnboundedSender<Joined>,
     streams: Arc<Semaphore>,
 }
@@ -365,7 +366,7 @@ impl Joined {
     fn signed_in(&self) -> bool {
         let signed_in = !self.closed.is_cancelled();
         if !signed_in {
-            tracing::debug!("dropped a session status stream whose device was signed out");
+            tracing::debug!("dropped an event stream whose device was signed out");
         }
         signed_in
     }
@@ -402,7 +403,7 @@ struct Seen {
     saved: HashSet<CaudraId>,
 }
 
-impl StatusHub {
+impl EventHub {
     /// Starts the hub on the current runtime. It asks nothing until a stream
     /// opens, and stops with `stop`. The sessions of the nodes linked to
     /// `links` are told as they announce them.
@@ -459,7 +460,7 @@ impl Sources {
                 _ = keep_alive.tick(), if open => streams.retain(|stream| {
                     let kept = stream.keep_alive();
                     if !kept {
-                        tracing::debug!("dropped a quiet session status stream that fell behind or closed");
+                        tracing::debug!("dropped a quiet event stream that fell behind or closed");
                     }
                     kept
                 }),
@@ -473,7 +474,7 @@ impl Sources {
                         young
                     });
                     waiting.retain(|stream| stream.ends_at > now);
-                    tracing::debug!("ended the session status streams that reached their age");
+                    tracing::debug!("ended the event streams that reached their age");
                 }
                 () = time::sleep_until(next_poll), if open && polls.is_empty() => {}
                 () = self.feed.0.changed.notified(), if open => {}
@@ -743,7 +744,7 @@ fn tell(streams: &mut Vec<Joined>, sent: &Told, current: &Told) {
         let told =
             events.is_some_and(|events| events.iter().all(|(name, data)| stream.send(name, data)));
         if !told {
-            tracing::debug!("dropped a session status stream that fell behind or closed");
+            tracing::debug!("dropped an event stream that fell behind or closed");
         }
         told
     });
@@ -759,7 +760,7 @@ struct Streamed {
     closed: CancellationToken,
 }
 
-/// `GET /api/status`: a snapshot of every session open anywhere, then each
+/// `GET /api/events`: a snapshot of every session open anywhere, then each
 /// change, until the client goes or falls behind, the stream reaches
 /// [`MAX_STREAM_AGE`], the server stops, or the device that opened it is
 /// signed out or expires.
@@ -771,12 +772,12 @@ pub(crate) async fn stream(
     let Some(closed) = state.auth.closer(&holder) else {
         return unauthorized();
     };
-    let Ok(slot) = Arc::clone(&state.status.streams).try_acquire_owned() else {
+    let Ok(slot) = Arc::clone(&state.events.streams).try_acquire_owned() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_STREAMS).into_response();
     };
     let (events, received) = mpsc::channel(STREAM_BUFFER);
     let joined = Joined::new(events, slot, lifetime.hold_open(), closed.clone());
-    if state.status.joins.send(joined).is_err() {
+    if state.events.joins.send(joined).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, STOPPING).into_response();
     }
     let streamed = Streamed {
@@ -995,7 +996,7 @@ mod tests {
         socket.set_recv_buffer_size(TINY_RECEIVE_BUFFER).unwrap();
         let mut stream = socket.connect(server.server.url().addr()).await.unwrap();
         let request = format!(
-            "GET {STATUS_PATH} HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer {token}\r\n\r\n"
+            "GET {EVENTS_PATH} HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer {token}\r\n\r\n"
         );
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut read = Vec::new();
@@ -1015,7 +1016,7 @@ mod tests {
         while stream.read(&mut chunk).await.is_ok_and(|length| length > 0) {}
     }
 
-    /// An open status stream, read an event at a time.
+    /// An open event stream, read an event at a time.
     struct Events {
         reply: Reply,
         read: String,
@@ -1024,7 +1025,7 @@ mod tests {
     impl Events {
         fn open(server: &TestServer) -> Self {
             let token = server.device_token();
-            let request = server.request(Method::GET, STATUS_PATH).bearer_auth(token);
+            let request = server.request(Method::GET, EVENTS_PATH).bearer_auth(token);
             let reply = server.block_on(async { request.send().await.unwrap() });
             assert_eq!(reply.status(), StatusCode::OK);
             Self {
@@ -1520,7 +1521,7 @@ mod tests {
     }
 
     fn open_status(server: &TestServer, token: &str) -> StatusCode {
-        let request = server.request(Method::GET, STATUS_PATH).bearer_auth(token);
+        let request = server.request(Method::GET, EVENTS_PATH).bearer_auth(token);
         server.block_on(async { request.send().await.unwrap().status() })
     }
 
@@ -1668,7 +1669,7 @@ mod tests {
         let _open: Vec<Events> = (0..MAX_STREAMS).map(|_| Events::open(&server)).collect();
         let token = server.device_token();
 
-        let reply = server.send(Method::GET, STATUS_PATH, |request| {
+        let reply = server.send(Method::GET, EVENTS_PATH, |request| {
             request.bearer_auth(token)
         });
 
@@ -1680,7 +1681,7 @@ mod tests {
     fn a_stream_needs_a_credential() {
         let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
 
-        let reply = server.send(Method::GET, STATUS_PATH, |request| request);
+        let reply = server.send(Method::GET, EVENTS_PATH, |request| request);
 
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     }

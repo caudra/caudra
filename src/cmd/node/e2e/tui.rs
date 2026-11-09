@@ -676,7 +676,7 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     let hello: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
     assert_eq!(hello["type"], "hello", "{hello}");
 
-    let request = Request::get(format!("{}/api/status", hub.origin()))
+    let request = Request::get(format!("{}/api/events", hub.origin()))
         .header(AUTHORIZATION, format!("Bearer {}", hub.token))
         .header(ORIGIN, hub.origin())
         .body(())

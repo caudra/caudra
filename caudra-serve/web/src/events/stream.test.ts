@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { nodeIdSchema } from "@/lib/node"
-import { NODE_EVENT, NODES_EVENT, parseEvents, RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, type SessionStatus } from "@/status/stream"
+import { NODE_EVENT, NODES_EVENT, parseEvents, RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
 
 const WORKING: SessionStatus = { session: "s1", state: "working", subagents: [], more: 0, holder: "server" }
 const KEEP_ALIVE = ":\n\n"

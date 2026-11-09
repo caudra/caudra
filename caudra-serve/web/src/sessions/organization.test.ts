@@ -10,7 +10,7 @@ import {
   type Attention,
   type Section,
 } from "@/sessions/organization"
-import type { SessionStatus } from "@/status/stream"
+import type { SessionStatus } from "@/events/stream"
 
 const ROW: ListedSession = { id: "session", cwd: "/work/app", title: "Title", name: "Prompt" }
 const status = (state: SessionStatus["state"]): SessionStatus => ({

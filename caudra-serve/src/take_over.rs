@@ -25,12 +25,12 @@ use tokio::task::{self, JoinError};
 use tokio::time::{self, Instant};
 
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
+use crate::events::TerminalSessions;
 use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::{ProjectError, SessionDirectories};
 use crate::removals::Unsettled;
-use crate::status::TerminalSessions;
 
 pub(crate) const TAKE_OVER_PATH: &str = "/sessions/{id}/take-over";
 /// How long the terminal holding a session gets to let go of it; shorter
@@ -661,9 +661,9 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::events::{ListedSession, StatusFeed};
     use crate::sessions::HostSessions;
     use crate::sessions::tests::{LeaseHolder, seed};
-    use crate::status::{ListedSession, StatusFeed};
     use crate::test_server::{Reply, TestServer, projects_of, self_path};
     use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, IdleClose, Projects};
 

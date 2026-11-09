@@ -1,7 +1,7 @@
 //! How long a connection lasts. Most requests take milliseconds and live by
 //! the connection's own lifetime; one that runs git over a whole tree holds
 //! the connection open until it answers, up to as long as git may take, and
-//! a session status stream holds it until the stream ends.
+//! an event stream holds it until the stream ends.
 
 use std::future;
 use std::sync::Arc;

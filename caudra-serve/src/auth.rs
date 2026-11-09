@@ -802,12 +802,12 @@ mod tests {
     use crate::acp_socket::TICKET_PATH;
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
     use crate::docs::{DOCS_PATH, DOCS_SEARCH_PATH};
+    use crate::events::EVENTS_PATH;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::instance::SERVE_DIRECTORY;
     use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
-    use crate::status::STATUS_PATH;
     use crate::take_over::TAKE_OVER_PATH;
     use crate::terminal::{
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
@@ -851,7 +851,7 @@ mod tests {
         (Method::GET, DOCS_GUIDE_PAGE),
         (Method::GET, DOCS_SEARCH_PATH),
         (Method::POST, TICKET_PATH),
-        (Method::GET, STATUS_PATH),
+        (Method::GET, EVENTS_PATH),
         (Method::GET, DEVICES_PATH),
         (Method::DELETE, DEVICES_PATH),
         (Method::DELETE, DEVICE_PATH),

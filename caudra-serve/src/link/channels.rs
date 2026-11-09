@@ -40,13 +40,13 @@ use super::{
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
 use crate::auth::Principal;
+use crate::events::StatusFeed;
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node};
-use crate::status::StatusFeed;
 use tokio::task::JoinSet;
 
 /// How often a node asks its sources what its sessions do, as the hub's
-/// own status stream asks its terminals.
+/// own event stream asks its terminals.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
 
 /// One session a node holds, as it tells its hub.

@@ -4,7 +4,7 @@ import type { LinkEnd } from "@/lib/link-end"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { LinkingUnavailable, nodesApi, type Invitation, type LinkedNode } from "@/nodes/api"
 import { instanceKey, instancePolicy, NO_INSTANCE, sessionTarget } from "@/nodes/routing"
-import type { NodePresence } from "@/status/stream"
+import type { NodePresence } from "@/events/stream"
 import type { AppState } from "@/store"
 import { chatOpenFor, sessionNode } from "@/store/chat"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
@@ -118,7 +118,7 @@ export interface NodesState {
   /** What the hub last refused, beside the list it keeps. */
   nodesError: string | null
   refreshNodes: () => Promise<void>
-  /** Applies what the status stream told of nodes on top of the list,
+  /** Applies what the event stream told of nodes on top of the list,
    * listing again for a node it does not hold yet, one that linked, whose
    * processes may have changed, or one that told another policy. */
   hearNodes: (presences: NodePresence[]) => void

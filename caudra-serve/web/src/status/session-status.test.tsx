@@ -15,7 +15,7 @@ import {
   STOPPING,
   WORKING,
 } from "@/status/session-status"
-import type { PaneState, SessionStatus as Status } from "@/status/stream"
+import type { PaneState, SessionStatus as Status } from "@/events/stream"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const ID = "s1"

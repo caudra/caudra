@@ -4,7 +4,7 @@ import { copyFile, mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { Page } from "@playwright/test"
 
-import type { SessionStatus } from "../src/status/stream"
+import type { SessionStatus } from "../src/events/stream"
 
 const STOP_TIMEOUT = 5_000
 const KEPT_SCREEN_BYTES = 262_144
@@ -48,7 +48,7 @@ declare global {
   interface Window { linkStatuses: Record<string, SessionStatus> }
 }
 
-/** Keeps every session's status the page's status stream says, by session,
+/** Keeps every session's status the page's event stream says, by session,
  * in `window.linkStatuses`. */
 export async function watchLinkStatuses(page: Page) {
   await page.addInitScript(() => {
@@ -56,7 +56,7 @@ export async function watchLinkStatuses(page: Page) {
     observed.linkStatuses = {}
     window.fetch = new Proxy(window.fetch, { async apply(fetch, receiver, args) {
       const response: Response = await Reflect.apply(fetch, receiver, args)
-      if (String(args[0]).endsWith("/api/status") && response.ok && response.body) {
+      if (String(args[0]).endsWith("/api/events") && response.ok && response.body) {
         const reader = response.clone().body!.pipeThrough(new TextDecoderStream()).getReader()
         void (async () => {
           let pending = ""
