@@ -16,6 +16,7 @@ import { frameTicket, mediaError, mediaRequest } from "./client"
 import { previewLink, type HtmlMedia } from "./model"
 import { mediaUrl } from "./schema"
 import { frameHeight, frameTheme, FRAME_DEFAULT_HEIGHT } from "./frame-messages"
+import { copyText } from "@/lib/clipboard"
 
 const RESIZE_CORNER = 24
 
@@ -134,10 +135,8 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
         <button
           className="media-action"
           aria-label={copied ? "Preview link copied" : "Copy preview link"}
-          disabled={!navigator.clipboard?.writeText}
           onClick={() => {
-            void navigator.clipboard
-              .writeText(new URL(previewLink(location.pathname, hash), location.origin).href)
+            void copyText(new URL(previewLink(location.pathname, hash), location.origin).href)
               .then(
                 () => setCopied(true),
                 () => setCopied(false)

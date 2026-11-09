@@ -13,6 +13,7 @@ import { SessionSubagents } from "@/status/session-status"
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
+import { copyText } from "@/lib/clipboard"
 
 const MENU_ITEM =
   "flex min-h-11 cursor-default items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
@@ -181,8 +182,7 @@ export default function SessionActions({
             <DropdownMenu.Item
               className={MENU_ITEM}
               onSelect={() =>
-                void navigator.clipboard
-                  .writeText(new URL(href, location.origin).href)
+                void copyText(new URL(href, location.origin).href)
                   .then(() => toast("Session link copied"))
                   .catch(actionFailed)
               }

@@ -16,6 +16,7 @@ import { documentMedia, mediaKey } from "@/media/model"
 import { EditPromptAction, PromptAttribution, RetryPromptAction, RevertPromptAction } from "@/composer/prompt-actions"
 import { ForkButton } from "@/sessions/fork-button"
 import { TaskLink } from "@/orchestration/task-link"
+import { copyText } from "@/lib/clipboard"
 
 function ToolWithDocuments({ item }: { item: ToolItem }) {
   return <><ToolCard item={item} />{documentMedia(item.call.structured?.documents).map(document => <MediaRow key={mediaKey(document)} item={document} />)}</>
@@ -179,7 +180,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
             className="mt-1 px-1 text-xs text-muted-foreground"
             aria-label={`Copy ${item.role === "user" ? "prompt" : "response"}`}
             onClick={() => {
-              void navigator.clipboard.writeText(item.text).then(
+              void copyText(item.text).then(
                 () => setCopied(true),
                 () => setCopied(false)
               )

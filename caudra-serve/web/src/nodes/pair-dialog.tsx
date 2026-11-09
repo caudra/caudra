@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dialog"
 import { linkCommand, type Invitation } from "@/nodes/api"
 import { useApp } from "@/store"
+import { copyText } from "@/lib/clipboard"
 
 export const PAIR_DETAIL =
   "Run one of these commands where the Caudra process to link runs. A command links one node, once."
@@ -49,9 +50,8 @@ function CopyCommand({ command }: { command: string }) {
       <Button
         size="sm"
         variant="outline"
-        disabled={!navigator.clipboard?.writeText}
         onClick={() =>
-          void navigator.clipboard.writeText(command).then(
+          void copyText(command).then(
             () => setCopied(true),
             () => setCopied(false)
           )

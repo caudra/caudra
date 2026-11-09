@@ -10,6 +10,7 @@ import {
   type Draft
 } from "@/composer/draft"
 import { emptySession, reduce } from "@/chat/reducer"
+import { insecureOrigin } from "@/test/insecure"
 import { promptBlocks } from "@/composer/draft"
 import {
   COMPOSER_STORAGE,
@@ -134,6 +135,12 @@ test("quotes join the draft once, survive store creation and are refused past th
   expect(quotes(store.getState())).toEqual([reply, file])
   expect(quotes(fixture(saved).store.getState())).toEqual([reply, file])
   expect(store.getState().draftStorageError).toBeNull()
+})
+
+test("a quote joins the draft on a page served over plain HTTP", async () => {
+  const { store } = fixture()
+  expect(await insecureOrigin(() => store.getState().addContext(SESSION, { label: "Reply", text: FIRST }))).toBe(true)
+  expect(store.getState().drafts[SESSION].attachments.map((item) => item.name)).toEqual(["Reply"])
 })
 
 test("attachments added together join the draft together or not at all", () => {

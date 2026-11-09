@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { MAX_CONTEXT_BYTES, contextAttachment, type Attachment, type Context } from "@/composer/draft"
+import { randomId } from "@/lib/random-id"
 import {
   MAX_FIELD_CHARS,
   MAX_GRAB_LABEL_CHARS,
@@ -118,7 +119,7 @@ export function receiveScreenshot(
   if (message.error || !shot) return { error: message.error ?? SHOT_FAILED }
   const name = `Screenshot of ${hostOf(url)}, ${AREA_NAMES[area.kind]}`
   const image: Attachment = {
-    id: crypto.randomUUID(),
+    id: randomId(),
     kind: "image",
     name,
     size: base64Bytes(shot.data),

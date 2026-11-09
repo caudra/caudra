@@ -1,5 +1,6 @@
 import { DropdownMenu } from "radix-ui"
 import { toast } from "sonner"
+import { copyText } from "@/lib/clipboard"
 import type { FrameMenu } from "./dom-messages"
 import type { DomTarget } from "./schema"
 
@@ -10,7 +11,7 @@ export const COPIED_TEXT = "Copied the text"
 export const COPY_FAILED = "Could not copy. The browser did not allow access to the clipboard."
 
 function copy(text: string, done: string) {
-  navigator.clipboard.writeText(text).then(
+  copyText(text).then(
     () => toast.success(done),
     () => toast.error(COPY_FAILED)
   )

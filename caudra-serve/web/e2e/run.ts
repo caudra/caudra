@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { chmod, mkdir, mkdtemp, writeFile, appendFile, rm } from "node:fs/promises"
-import { homedir, tmpdir } from "node:os"
+import { homedir, networkInterfaces, tmpdir } from "node:os"
 import { resolve, join } from "node:path"
 import { once } from "node:events"
 import { preview, type PreviewServer } from "vite"
@@ -38,7 +38,24 @@ await writeFile(join(project, "fixture.txt"), "Hello from the local fixture.\n")
 const config = join(env.XDG_CONFIG_HOME!, NAMESPACE)
 await mkdir(config, { mode: 0o700 })
 const model = scriptedModel((entry) => { void appendFile(join(ROOT, "model.jsonl"), JSON.stringify(entry) + "\n") })
-let vite: PreviewServer | undefined
+const servers: PreviewServer[] = []
+/** An address of this machine other than loopback, where the page is not a secure context. */
+const LAN_ADDRESS = Object.values(networkInterfaces()).flat().find((entry) => entry?.family === "IPv4" && !entry.internal)?.address
+
+async function serveWeb(host: string, server: URL) {
+  const web = await preview({
+    root: WEB,
+    preview: {
+      host, port: 0,
+      proxy: { "/api": { target: server.origin, ws: true }, "/auth": { target: server.origin } },
+      headers: { "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; style-src 'self' 'nonce-__CAUDRA_STYLE_NONCE__'" },
+    },
+  })
+  servers.push(web)
+  const address = web.httpServer.address()
+  if (!address || typeof address === "string") throw new Error("Vite did not bind a TCP port")
+  return `http://${host}:${address.port}`
+}
 
 function child(args: string[], options: { env: NodeJS.ProcessEnv; cwd: string }) {
   const process = spawn(args[0], args.slice(1), { ...options, stdio: ["ignore", "pipe", "pipe"] })
@@ -70,7 +87,7 @@ async function cleanup() {
     await exited
     clearTimeout(force)
   }))
-  await vite?.close()
+  await Promise.all(servers.map((server) => server.close()))
   model.stop(true)
   await Promise.all([env.HOME!, env.XDG_CONFIG_HOME!, env.XDG_STATE_HOME!, env.XDG_DATA_HOME!, env.XDG_CACHE_HOME!, project]
     .map((path) => rm(path, { recursive: true, force: true })))
@@ -83,24 +100,15 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => 
 
 try {
   await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\nsupports_vision = true\n`)
-  await writeFile(join(config, "caudra.toml"), `version = 6\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[browser]\nexecutable = ${JSON.stringify(process.env.CAUDRA_E2E_BROWSER_EXECUTABLE ?? chromium.executablePath())}\nallow_unsandboxed = true\n`)
+  await writeFile(join(config, "caudra.toml"), `version = 6\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[browser]\nexecutable = ${JSON.stringify(process.env.CAUDRA_E2E_BROWSER_EXECUTABLE ?? chromium.executablePath())}\nallow_unsandboxed = true\n${LAN_ADDRESS ? `[serve]\nallowed_hosts = ["${LAN_ADDRESS}"]\n` : ""}`)
   const server = child([BINARY, "serve", "--port", "0", "--yolo"], { env, cwd: project })
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
   const login = await printedLink(server)
   process.env.CAUDRA_SERVE_URL = login.origin
-  vite = await preview({
-    root: WEB,
-    preview: {
-      host: "127.0.0.1", port: 0,
-      proxy: { "/api": { target: login.origin, ws: true }, "/auth": { target: login.origin } },
-      headers: { "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; style-src 'self' 'nonce-__CAUDRA_STYLE_NONCE__'" },
-    },
-  })
-  const address = vite.httpServer.address()
-  if (!address || typeof address === "string") throw new Error("Vite did not bind a TCP port")
-  const origin = `http://127.0.0.1:${address.port}`
+  const origin = await serveWeb("127.0.0.1", login)
+  const insecureOrigin = LAN_ADDRESS ? await serveWeb(LAN_ADDRESS, login) : null
   const runtime = join(ROOT, "runtime.json")
-  await writeFile(runtime, JSON.stringify({ binary: BINARY, env, project, origin, modelOrigin: `http://127.0.0.1:${model.port}` }), { mode: 0o600 })
+  await writeFile(runtime, JSON.stringify({ binary: BINARY, env, project, origin, insecureOrigin, modelOrigin: `http://127.0.0.1:${model.port}` }), { mode: 0o600 })
   console.log(`Web e2e artifacts: ${ROOT}`)
   const tests = child([process.execPath, "x", "--no-install", "playwright", "test", ...process.argv.slice(2)], {
     cwd: WEB,

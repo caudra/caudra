@@ -4,6 +4,7 @@ import type { ThemedTokenWithVariants } from "shiki"
 import { clipText } from "@/chat/budget"
 import { More } from "@/chat/show-more"
 import { Button } from "@/components/ui/button"
+import { copyText } from "@/lib/clipboard"
 
 export const CodeBlock = memo(function CodeBlock({
   text,
@@ -55,7 +56,7 @@ export const CodeBlock = memo(function CodeBlock({
           variant="ghost"
           size="sm"
           onClick={() => {
-            void navigator.clipboard.writeText(text).then(
+            void copyText(text).then(
               () => setCopied(true),
               () => setCopied(false)
             )

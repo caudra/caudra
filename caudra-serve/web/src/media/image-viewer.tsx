@@ -102,7 +102,7 @@ export default function ImageViewer({
                   "image/png"
                 )
               )
-              void navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
+              void navigator.clipboard?.write([new ClipboardItem({ "image/png": png })]).then(
                 () => setCopyStatus("Copied"),
                 () => setCopyStatus("Copy unavailable. Use Download.")
               )

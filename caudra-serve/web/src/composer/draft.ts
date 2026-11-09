@@ -1,6 +1,7 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { NEWER_SERVER } from "@/acp/composer"
 import type { QueuedDelivery } from "@/acp/controls"
+import { randomId } from "@/lib/random-id"
 
 export const LARGE_PASTE_BYTES = 32 * 1024
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -126,7 +127,7 @@ export function contextUri({ name, source }: ContextAttachment): string {
 }
 
 export function contextAttachment({ label, text, source }: Context): ContextAttachment {
-  return { id: crypto.randomUUID(), kind: "context", name: label, size: byteLength(text), text, source }
+  return { id: randomId(), kind: "context", name: label, size: byteLength(text), text, source }
 }
 
 export function promptLabel(draft: Draft): string {
@@ -140,7 +141,7 @@ export async function imageAttachment(file: File): Promise<Attachment> {
   if (refusal) throw new Error(refusal)
   const data = await fileBase64(file)
   return {
-    id: crypto.randomUUID(),
+    id: randomId(),
     kind: "image",
     name: file.name || "Pasted image",
     size: file.size,
@@ -162,7 +163,7 @@ export async function readAttachment(file: File, pdf: boolean): Promise<Attachme
   if (file.type !== "application/pdf") return imageAttachment(file)
   if (!pdf) throw new Error(NEWER_SERVER)
   if (file.size > MAX_PDF_BYTES) throw new Error(PDF_TOO_LARGE)
-  const id = crypto.randomUUID()
+  const id = randomId()
   return {
     id,
     kind: "resource",
@@ -190,7 +191,7 @@ export function fileMention(cwd: string, path: string): Attachment | null {
     return null
   const uri = `file://${cwd.replace(/\/$/, "").split("/").map(encodeURIComponent).join("/")}/${path.split("/").map(encodeURIComponent).join("/")}`
   return {
-    id: crypto.randomUUID(),
+    id: randomId(),
     kind: "resource",
     name: path,
     size: 0,
@@ -202,7 +203,7 @@ export function draftFromBlocks(blocks: ContentBlock[]): Draft {
   const text: string[] = []
   const attachments: Attachment[] = []
   for (const block of blocks) {
-    const id = crypto.randomUUID()
+    const id = randomId()
     if (block.type === "text") text.push(block.text)
     else if (block.type === "image")
       attachments.push({
@@ -242,5 +243,5 @@ function resourceName(uri: string): string {
 }
 
 export function textAttachment(text: string): Attachment {
-  return { id: crypto.randomUUID(), kind: "text", name: "Pasted text.txt", size: byteLength(text), text }
+  return { id: randomId(), kind: "text", name: "Pasted text.txt", size: byteLength(text), text }
 }

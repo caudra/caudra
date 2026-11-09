@@ -9,6 +9,7 @@ import type { workbenchClient } from "./client"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import { dirty, projectTree, statusDecorations, type TreeRow } from "./model"
 import type { Workbench } from "./use-workbench"
+import { copyText } from "@/lib/clipboard"
 
 const ROW_HEIGHT = 44
 const INDENT = 14
@@ -95,7 +96,7 @@ export function FileTree({ workbench, client, open }: { workbench: Workbench; cl
       <div className="flex flex-wrap">
         <button className="wb-action" onClick={() => create(false)}>New file</button><button className="wb-action" onClick={() => create(true)}>New folder</button>
         {menu !== "root" && <>
-          <button className="wb-action" onClick={() => { void navigator.clipboard.writeText(menu.path).then(() => toast("Path copied")).catch(() => toast.error("Could not copy the path")); setMenu(null) }}>Copy path</button>
+          <button className="wb-action" onClick={() => { void copyText(menu.path).then(() => toast("Path copied")).catch(() => toast.error("Could not copy the path")); setMenu(null) }}>Copy path</button>
           <button className="wb-action" disabled={hasDrafts(menu.path)} onClick={() => {
             const from = menu.path
             setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: from, action: "Rename", run: async to => {
