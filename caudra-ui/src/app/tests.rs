@@ -433,7 +433,7 @@ const HELD_PROMPT: &str = "queued before the reopen";
 const QUEUED_PROMPT: &str = "queued after the reopen";
 const EDITED_PROMPT: &str = "edited while held";
 const RESTORE_HOLDS: &str = "a restore from the stored session must hold its queued prompts";
-const SEND_NOW_DELIVERS: &str = "Send now must deliver a held prompt as though it were typed";
+const SEND_NOW_QUEUES: &str = "Send now must queue a held prompt as one queued now";
 const GOAL_NOT_QUEUED: &str = "a goal set while busy must owe its kickoff, not queue it";
 const GOAL_KICKS_OFF_ONCE: &str = "an owed goal must kick off once, as its condition";
 const GOAL_CHIP_PREFIX: &str = "[goal \u{b7}";
@@ -1362,9 +1362,9 @@ mod background_runtime {
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
         ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, QueueControl,
-        QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl, SessionCommand,
-        SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
-        TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
+        QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
+        SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
+        TaskGuideState, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
     };
     use caudra_agent::session::transition::Swap;
     use caudra_agent::session::{
@@ -1374,8 +1374,8 @@ mod background_runtime {
     use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID};
     use caudra_agent::workflow::WorkflowHandle;
     use caudra_agent::{
-        AgentConfig, AgentEvent, DoneReason, Envelope, PromptAdmission, SessionMailbox,
-        SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
+        AgentConfig, AgentEvent, DoneReason, Envelope, PromptAdmission, QueueItemId,
+        SessionMailbox, SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
     };
     use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
     use caudra_automation::event::StartedBy;
@@ -1421,6 +1421,7 @@ mod background_runtime {
     use crate::chat::Chat;
     use crate::components::goal_panel::{PanelAction, PanelCommand};
     use crate::components::mode_submission::{ModeSubmissionAction, ModeSubmissionChoice};
+    use crate::components::queue_actions::QueueActionKind;
     use crate::components::status_bar::StatusBarHitTarget;
     use crate::components::{Action, DisplayRole, key};
     use crate::repaint::{
@@ -3618,6 +3619,94 @@ mod background_runtime {
             assert_eq!(app.queue.held_prompts().count(), 1, "{HELD_LEAVES_RESUME}");
             assert!(mentions(&request, RESUMED_HEADING), "{HELD_LEAVES_RESUME}");
             assert!(!mentions(&request, CHILD), "{HELD_LEAVES_RESUME}");
+        }));
+    }
+
+    const LISTED_ONCE: &str =
+        "a resumed session lists each held prompt once, in the tab and to controllers";
+    const SENT_FROM_THE_TAB: &str =
+        "a prompt another controller holds is sent from the tab's panel";
+
+    fn held_rows(app: &App, handles: &AgentHandles) -> (usize, usize) {
+        let panel = app
+            .queue
+            .panel_entries()
+            .iter()
+            .filter(|entry| entry.held)
+            .count();
+        let listed = handles
+            .queue
+            .listing()
+            .entries
+            .iter()
+            .filter(|entry| entry.lane == QueueLane::Held)
+            .count();
+        (panel, listed)
+    }
+
+    #[test]
+    fn a_resumed_session_lists_each_held_prompt_once() {
+        let (mut app, handles, _history, _requests, _tab) = live_app_with(
+            false,
+            |_| {},
+            |app| {
+                app.state.session_mut().meta.held_queued_messages = vec![StoredQueuedPrompt {
+                    text: CHILD.into(),
+                    mode: None,
+                    images: Vec::new(),
+                    paste_ranges: Vec::new(),
+                }];
+                app.storage_writer
+                    .save_sync(Arc::clone(&app.state.session))
+                    .unwrap();
+            },
+        );
+
+        app.restore_resumed_session();
+
+        assert_eq!(held_rows(&app, &handles), (1, 1), "{LISTED_ONCE}");
+    }
+
+    /// Holds the prompt `id` in the tab's runtime as another controller does.
+    async fn controller_hold(app: &App, id: QueueItemId) -> bool {
+        let (reply, answer) = ControlReply::channel();
+        app.session_runtime
+            .as_ref()
+            .unwrap()
+            .request(
+                SessionCommand::Queue(QueueRequest::Hold {
+                    id,
+                    expected_revision: None,
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        answer.recv_async().await.unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_held_prompt_another_controller_holds_can_be_sent_from_the_tab() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _history, requests, _tab) = live_app(false);
+            submit(&mut app, &handles, PARENT);
+            let first = requests.recv_async().await.unwrap();
+            let QueueOutcome::Queued(receipt) = controller_prompt(&app, CHILD).await else {
+                panic!("{SENT_FROM_THE_TAB}");
+            };
+            assert!(
+                controller_hold(&app, receipt.id).await,
+                "{SENT_FROM_THE_TAB}"
+            );
+            let run_id = answer(&mut app, &handles, first, WOKEN).await;
+            finish(&mut app, &handles, run_id).await;
+            assert_eq!(held_rows(&app, &handles), (1, 1), "{SENT_FROM_THE_TAB}");
+
+            super::queue_menu_action(&mut app, QueueActionKind::Send);
+
+            assert_eq!(held_rows(&app, &handles), (0, 0), "{SENT_FROM_THE_TAB}");
+            let sent = requests.recv_async().await.unwrap();
+            assert!(mentions(&sent, CHILD), "{SENT_FROM_THE_TAB}");
         }));
     }
 
@@ -17863,7 +17952,7 @@ fn restore_resumed_session_holds_complete_queued_prompts_and_round_trips() {
     app.restore_resumed_session();
     assert!(app.queue.pending_prompts().is_empty());
     assert_eq!(
-        app.queue.held_prompts().cloned().collect::<Vec<_>>(),
+        app.queue.held_prompts().collect::<Vec<_>>(),
         [
             shared_queue::PendingPrompt {
                 mode: Some(StoredMode::Plan),
@@ -17894,7 +17983,7 @@ fn restore_resumed_session_holds_complete_queued_prompts_and_round_trips() {
     assert_eq!(
         app.queue
             .held_prompts()
-            .map(|prompt| prompt.text.as_str())
+            .map(|prompt| prompt.text)
             .collect::<Vec<_>>(),
         ["q1", "q2"]
     );
@@ -17939,7 +18028,7 @@ fn every_restore_from_the_stored_session_holds_queued_prompts(restore: StoredRes
     assert_eq!(
         app.queue
             .held_prompts()
-            .map(|prompt| prompt.text.as_str())
+            .map(|prompt| prompt.text)
             .collect::<Vec<_>>(),
         [HELD_PROMPT],
         "{RESTORE_HOLDS}"
@@ -17977,9 +18066,9 @@ fn held_app() -> App {
     app
 }
 
-#[test_case(false ; "idle_starts_a_run")]
-#[test_case(true ; "busy_queues_it")]
-fn send_now_delivers_a_held_prompt_as_though_typed(busy: bool) {
+#[test_case(false ; "idle")]
+#[test_case(true ; "busy")]
+fn send_now_queues_a_held_prompt_as_one_queued_now(busy: bool) {
     let mut app = held_app();
     if busy {
         app.status = Status::Streaming;
@@ -17988,28 +18077,15 @@ fn send_now_delivers_a_held_prompt_as_though_typed(busy: bool) {
 
     let actions = queue_menu_action(&mut app, QueueActionKind::Send);
 
-    assert_eq!(app.queue.held_prompts().count(), 0, "{SEND_NOW_DELIVERS}");
-    let sent: Vec<_> = actions
-        .iter()
-        .filter_map(|action| match action {
-            Action::SendMessage(input) => Some(input.message.as_str()),
-            _ => None,
-        })
-        .collect();
+    assert_eq!(app.queue.held_prompts().count(), 0, "{SEND_NOW_QUEUES}");
+    assert!(actions.is_empty(), "{SEND_NOW_QUEUES}");
     let queued: Vec<_> = app
         .queue
         .pending_prompts()
         .into_iter()
         .map(|prompt| prompt.text)
         .collect();
-    if busy {
-        assert!(sent.is_empty(), "{SEND_NOW_DELIVERS}");
-        assert_eq!(queued, [HELD_PROMPT], "{SEND_NOW_DELIVERS}");
-    } else {
-        assert_eq!(sent, [HELD_PROMPT], "{SEND_NOW_DELIVERS}");
-        assert!(queued.is_empty(), "{SEND_NOW_DELIVERS}");
-        assert!(app.state.session.meta.open_run.is_some());
-    }
+    assert_eq!(queued, [HELD_PROMPT], "{SEND_NOW_QUEUES}");
 }
 
 #[test]
@@ -18040,7 +18116,7 @@ fn editing_a_held_prompt_keeps_it_held() {
     assert_eq!(
         app.queue
             .held_prompts()
-            .map(|prompt| prompt.text.as_str())
+            .map(|prompt| prompt.text)
             .collect::<Vec<_>>(),
         [EDITED_PROMPT]
     );

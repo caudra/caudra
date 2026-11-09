@@ -760,7 +760,7 @@ impl App {
             held: self
                 .queue
                 .held_prompts()
-                .map(PendingPrompt::stored)
+                .map(|prompt| prompt.stored())
                 .collect(),
             keeps_record: self.conversation_permissions.is_published(),
         }
