@@ -1,5 +1,5 @@
 import type { FrameMessage, Hover } from "../dom-messages"
-import { keyMessage, modifiers, mouseButton, wheelDelta } from "../input"
+import { clickCounter, keyMessage, modifiers, mouseButton, wheelDelta } from "../input"
 import type { DomInput, DomTarget } from "../schema"
 import { MAX_HOVER_LABEL_CHARS, MAX_LINK_CHARS, MAX_MENU_TEXT_CHARS } from "./limits"
 
@@ -182,6 +182,7 @@ export function installInput(options: {
   const targetOf = (event: Event) => event.composedPath()[0] as Node | undefined
   let drag: DomTarget | null = null
   let escape = 0
+  const countClick = clickCounter()
   const heldKeys = new Map<string, KeyInput>()
   const press = (key: KeyFields, down: Partial<KeyFields> = {}) => {
     input({ kind: "key", event: "keyDown", ...key, ...down })
@@ -230,9 +231,9 @@ export function installInput(options: {
           kind: "mouse",
           target,
           event: POINTER_EVENTS[type],
-          button: mouseButton(event.button),
+          button: mouseButton(event),
           buttons: event.buttons,
-          clickCount: event.detail || 1,
+          clickCount: countClick(event),
           modifiers: modifiers(event)
         })
       if (type === "pointerup") select(node)

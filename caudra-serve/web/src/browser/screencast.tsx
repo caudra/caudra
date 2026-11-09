@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import type { Frame } from "./client"
 import {
+  clickCounter,
   keyMessage,
   modifiers,
   mouseButton,
@@ -60,6 +61,7 @@ export default function Screencast({
   const composing = useRef(false)
   const heldKeys = useRef(new Map<string, ReturnType<typeof keyMessage>>())
   const escape = useRef(0)
+  const [countClick] = useState(clickCounter)
   const selectionRef = useRef(selection)
   selectionRef.current = selection
 
@@ -246,9 +248,9 @@ export default function Screencast({
         event.currentTarget.getBoundingClientRect(),
         viewport.current
       ),
-      button: kind === "mouseMoved" ? "none" : mouseButton(event.button),
+      button: mouseButton(event),
       buttons: event.buttons,
-      clickCount: Math.max(1, event.detail),
+      clickCount: countClick(event),
       modifiers: modifiers(event)
     })
   }

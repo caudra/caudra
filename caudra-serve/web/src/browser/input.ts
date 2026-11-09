@@ -5,6 +5,15 @@ type Rect = Size & { left: number; top: number }
 type Modifiers = Pick<KeyboardEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey">
 type Key = Pick<KeyboardEvent, "key" | "code" | "keyCode" | "location" | "repeat"> & Modifiers
 const MOUSE_BUTTONS = ["left", "middle", "right", "back", "forward"] as const
+const HELD_BUTTONS = [
+  ["left", 1],
+  ["right", 2],
+  ["middle", 4],
+  ["back", 8],
+  ["forward", 16]
+] as const
+export const CLICK_INTERVAL_MS = 500
+export const CLICK_SLOP_PX = 4
 const LINE_HEIGHT = 20
 const MIN_SIDE = 64
 const MAX_SIDE = 4096
@@ -28,8 +37,32 @@ export function modifiers(event: Modifiers) {
   )
 }
 
-export function mouseButton(button: number) {
-  return MOUSE_BUTTONS[button] ?? "none"
+/** The button a press or release changed, or the one a move holds down: Chromium drags, as when
+ * selecting text, only on moves that name the held button. */
+export function mouseButton(event: Pick<PointerEvent, "button" | "buttons">) {
+  if (event.button >= 0) return MOUSE_BUTTONS[event.button] ?? "none"
+  return HELD_BUTTONS.find(([, bit]) => event.buttons & bit)?.[0] ?? "none"
+}
+
+/** Counts clicks the way a browser does, because pointer events leave `detail` at 0: a press of
+ * the same button soon after the last and close to it counts one more, a release carries its
+ * press's count, and a move none. */
+export function clickCounter() {
+  let last: Pick<PointerEvent, "button" | "clientX" | "clientY" | "timeStamp"> | null = null
+  let count = 0
+  return (event: Pick<PointerEvent, "type" | "button" | "clientX" | "clientY" | "timeStamp">) => {
+    if (event.type === "pointermove") return 0
+    if (event.type !== "pointerdown") return count
+    const again =
+      last !== null &&
+      last.button === event.button &&
+      event.timeStamp - last.timeStamp <= CLICK_INTERVAL_MS &&
+      Math.hypot(event.clientX - last.clientX, event.clientY - last.clientY) <= CLICK_SLOP_PX
+    const { button, clientX, clientY, timeStamp } = event
+    count = again ? count + 1 : 1
+    last = { button, clientX, clientY, timeStamp }
+    return count
+  }
 }
 
 export function keyMessage(
