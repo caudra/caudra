@@ -607,15 +607,15 @@ pub(super) mod tests {
 
     /// A host serving a TUI's tabs as its embedded host does, the tabs linked to it, and the
     /// channel its clients' new sessions and forks reach the tabs through.
-    pub(super) struct Served {
-        pub(super) host: Arc<AcpHost>,
-        pub(super) linked: LinkedTabs,
+    pub(in crate::event_loop) struct Served {
+        pub(in crate::event_loop) host: Arc<AcpHost>,
+        pub(in crate::event_loop) linked: LinkedTabs,
         channel: TabChannel,
     }
 
     impl Served {
         /// Opens `ctx`'s tabs on a host serving them.
-        pub(super) fn on(ctx: &mut SpawnCtx) -> Self {
+        pub(in crate::event_loop) fn on(ctx: &mut SpawnCtx) -> Self {
             let handoff = TabHandoff::default();
             let channel = handoff.channel();
             let host = test_host::tab_host(
@@ -631,7 +631,7 @@ pub(super) mod tests {
             }
         }
 
-        pub(super) async fn shut_down(self) {
+        pub(in crate::event_loop) async fn shut_down(self) {
             Self::stop(self.host).await;
         }
 
@@ -689,7 +689,7 @@ pub(super) mod tests {
 
     /// Waits for the tab's publication, which `sync_link` already holds when the
     /// host answered before it settled.
-    async fn published(runtime: &mut SessionRuntime) {
+    pub(in crate::event_loop) async fn published(runtime: &mut SessionRuntime) {
         let registration = runtime.link.registration.as_mut().unwrap();
         if let Some(pending) = registration.pending.take() {
             registration.guard = Some(within(pending.recv_async()).await.unwrap());
@@ -716,6 +716,16 @@ pub(super) mod tests {
         spawn: impl FnOnce(TabOpen) -> SessionRuntime,
     ) -> (SessionRuntime, CaudraId) {
         let opening = smol::spawn((served.channel.open)(open));
+        let child = hub_tab_opened(served, spawn).await;
+        (child, within(opening).await.unwrap())
+    }
+
+    /// Opens the tab a hub client asked `served`'s host for with `spawn`, as the event loop
+    /// opens it, and publishes its session, which answers the host.
+    pub(in crate::event_loop) async fn hub_tab_opened(
+        served: &Served,
+        spawn: impl FnOnce(TabOpen) -> SessionRuntime,
+    ) -> SessionRuntime {
         let TabRequest::Open(open, answer) =
             within(served.linked.incoming.recv_async()).await.unwrap()
         else {
@@ -723,9 +733,8 @@ pub(super) mod tests {
         };
         let mut child = spawn(open);
         child.publish(&served.linked, Some(answer));
-        let opened = within(opening).await.unwrap();
         published(&mut child).await;
-        (child, opened)
+        child
     }
 
     #[test_case(false; "close_exposure")]

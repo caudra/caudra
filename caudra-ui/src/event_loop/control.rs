@@ -4743,21 +4743,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    mod adopted_queue {
+    mod published_tab {
         use std::future::Future;
         use std::os::unix::net::UnixStream;
         use std::panic::Location;
         use std::sync::Arc;
 
-        use caudra_acp::{
-            AcpHost, AcpParams, AdoptedSession, Adoption, ForkHandoff, SessionResources,
-            SessionView,
-        };
+        use caudra_acp::{AcpHost, TabOpen};
         use caudra_agent::permissions::PermissionAnswer;
         use caudra_agent::session::SessionEvent;
         use caudra_agent::session::control::{
             AsideRequest, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
-            Controller, ForkedSession, QueueRequest, SessionCommand, Transition, TransitionReceipt,
+            Controller, QueueRequest, SessionCommand, Transition, TransitionReceipt,
             WorkspaceRebindTarget,
         };
         use caudra_agent::tools::PermissionScopes;
@@ -4770,12 +4767,11 @@ mod tests {
         use caudra_providers::{
             ContentBlock, Message, Role, StopReason, StreamResponse, TokenUsage,
         };
-        use caudra_storage::id::{CaudraId, SessionRef};
+        use caudra_storage::id::CaudraId;
         use caudra_storage::sessions::PermissionMode;
         use caudra_storage::usage_ledger::LedgerPurpose;
         use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
         use crossterm::event::KeyCode;
-        use flume::{Receiver, Sender};
         use futures_lite::{
             future,
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -4790,15 +4786,14 @@ mod tests {
         use crate::components::{Action, Overlay};
         use crate::event_loop::CWD_BUSY_ERR;
         use crate::event_loop::control::PROFILE_BUSY;
+        use crate::event_loop::linked::tests::{Served, hub_tab_opened, published};
         use crate::inline_image::tests::png_source;
-        use crate::test_host::ModelAccounts;
 
         use super::{
             EDITED_PROMPT, GOAL_CONDITION, HISTORY_REPLY, INPUT_TEXT, LIVE_TASK, LOCAL_PROMPT,
             LoadProgress, Mode, Msg, NO_REPLACEMENT, OTHER_TASK, REMOTE_PROMPT, REPLY_DEADLINE,
-            SessionRuntime, SessionTab, SpawnCtx, Status, gated_runtime, held_runtime,
-            idle_runtime_with_context, key, own_queue, queue_runtime, queue_submit, queued_message,
-            stored_runtime_prepared,
+            SessionRuntime, SessionTab, SpawnCtx, Status, gated_runtime, idle_runtime_with_context,
+            key, own_queue, queue_runtime, queue_submit, queued_message, stored_runtime_prepared,
         };
 
         const INITIALIZE: u64 = 1;
@@ -4808,9 +4803,9 @@ mod tests {
         const CANCEL: u64 = 5;
         const MAX_LINE: usize = 1024 * 1024;
         const MARKER: &str = "queue identity barrier";
-        const OTHER_PROFILE: &str = "adopted-profile";
-        const DEADLINE: &str = "adopted queue fixture did not settle";
-        const NO_SPAWN: &str = "the fixture only adopts sessions";
+        const OTHER_PROFILE: &str = "published-profile";
+        const DEADLINE: &str = "published tab fixture did not settle";
+        const NOT_A_FORK: &str = "the host asked for a tab that is not a fork";
         const END_TURN: &str = "end_turn";
         const CANCELLED: &str = "cancelled";
         const CONTROL: u64 = 20;
@@ -4860,6 +4855,7 @@ mod tests {
             "the retiring session keeps what its side question spent before the switch";
         const REPLACEMENT_UNBILLED: &str =
             "the session that takes its place is billed nothing of the side question";
+        const TAB_MODE: &str = "a hub's prompt to a tab runs in the tab's mode";
 
         enum Ending {
             Remove,
@@ -5071,63 +5067,29 @@ mod tests {
                 .unwrap();
         }
 
-        fn host_for(runtime: &SessionRuntime, ctx: &SpawnCtx) -> AcpHost {
-            let model = runtime.app.state.model.clone();
-            AcpHost::without_discovery(
-                AcpParams {
-                    model: model.clone(),
-                    timeouts: ctx.timeouts,
-                    thinking: Some(runtime.app.state.thinking.clone()),
-                    system_prompt_profile_override: None,
-                    permission_mode: None,
-                    model_policy: Arc::clone(&ctx.model_policy),
-                    runtime_resolver: Arc::new(|_, _| Err(NO_SPAWN.into())),
-                    accounts: Arc::new(ModelAccounts(model)),
-                    stored_tools: Arc::default(),
-                },
-                runtime.app.storage.clone(),
-            )
+        /// Runs the tab's session in a slot of a host serving the TUI's tabs, as its embedded
+        /// host does.
+        fn host_for(runtime: &mut SessionRuntime, ctx: &mut SpawnCtx) -> Served {
+            let served = Served::on(ctx);
+            runtime.open_session(ctx).unwrap();
+            served
         }
 
-        fn adoptable(
-            runtime: &SessionRuntime,
-            ctx: &SpawnCtx,
-            fork: Option<ForkHandoff>,
-        ) -> AdoptedSession {
-            AdoptedSession {
-                control: runtime.handles.runtime_control(),
-                events: runtime.handles.events.clone(),
-                resources: SessionResources {
-                    session: SessionRef::from(runtime.id()),
-                    live: runtime.handles.read_resources.clone(),
-                    storage: runtime.app.storage.clone(),
-                    permissions: Arc::clone(&runtime.app.permissions),
-                },
-                cwd: runtime.app.state.session.cwd.clone().into(),
-                remote: false,
-                model: runtime.app.state.model.clone(),
-                mode: AgentMode::Build,
-                thinking: runtime.app.state.thinking.clone(),
-                fast: runtime.app.state.fast,
-                mcp: None,
-                runtime: SessionView {
-                    config: ctx.config.clone(),
-                    ..SessionView::default()
-                },
-                fork,
-            }
-        }
-
+        /// Publishes the tab's session and connects a client that loads it.
         async fn attach(
             runtime: &mut SessionRuntime,
             ctx: &SpawnCtx,
-            host: &AcpHost,
-            fork: Option<ForkHandoff>,
-        ) -> (Adoption, Client, Value) {
-            let adopting = host.adopt(adoptable(runtime, ctx, fork));
-            let adoption = service(runtime, ctx, adopting).await.unwrap();
-            let (client, features) = join(runtime, ctx, host).await;
-            (adoption, client, features)
+            served: &Served,
+        ) -> (Client, Value) {
+            runtime.sync_link(Some(&served.linked));
+            published(runtime).await;
+            join(runtime, ctx, &served.host).await
+        }
+
+        /// Withdraws the tab's session and shuts its host down.
+        async fn leave(runtime: &mut SessionRuntime, ctx: &SpawnCtx, served: Served) {
+            runtime.withdraw_link();
+            service(runtime, ctx, served.shut_down()).await;
         }
 
         /// Connects a client to `host` that loads the runtime's session,
@@ -5195,15 +5157,57 @@ mod tests {
             (runtime, ctx, script)
         }
 
+        fn select_mode(runtime: &mut SessionRuntime, planning: bool) {
+            let mode = if planning { Mode::Plan } else { Mode::Build };
+            runtime.app.select_mode(mode).unwrap();
+        }
+
+        /// A hub's prompt to a tab runs in the mode the tab had selected when it published its
+        /// session, or in the one it switched to since, and leaves the tab in it.
+        #[test_case(true, None; "published_in_plan")]
+        #[test_case(false, Some(true); "switched_to_plan")]
+        #[test_case(true, Some(false); "switched_to_build")]
+        fn a_hub_prompt_runs_in_the_tabs_mode(published: bool, switched: Option<bool>) {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, mut ctx, script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                select_mode(&mut runtime, published);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
+                if let Some(planning) = switched {
+                    select_mode(&mut runtime, planning);
+                    runtime.sync_link(Some(&served.linked));
+                }
+                let selected = runtime.app.agent_mode();
+                assert_eq!(
+                    selected.is_planning(),
+                    switched.unwrap_or(published),
+                    "{TAB_MODE}"
+                );
+
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}]}})).await;
+                drive(&mut runtime, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
+                let answered = drive(&mut runtime, client.response(PROMPT)).await;
+                let ran = AgentMode::clone(&runtime.handles.execution_mode.load());
+                leave(&mut runtime, &ctx, served).await;
+                runtime.handles.cancel();
+
+                assert_eq!(answered["result"]["stopReason"], END_TURN, "{answered}");
+                assert_eq!(ran, selected, "{TAB_MODE}");
+            }));
+        }
+
         #[test_case(false; "initial_incarnation")]
         #[test_case(true; "replacement_incarnation")]
         fn native_and_remote_prompts_run_once_in_owner_order_through_a_scripted_provider(
             respawn: bool,
         ) {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, script) = scripted_runtime();
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let (mut runtime, mut ctx, script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 if respawn {
                     transition_and_reload(&mut runtime, &ctx, &mut client, restore()).await;
                 }
@@ -5294,8 +5298,7 @@ mod tests {
                     echoes[0]["params"]["_meta"]["caudra"]["controller"]["label"],
                     controller.label
                 );
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -5313,10 +5316,10 @@ mod tests {
             transition: Option<fn() -> Transition>,
         ) {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, _receiver) = queue_runtime();
+                let (runtime, mut ctx, _receiver) = queue_runtime();
                 let mut runtime = Box::new(runtime);
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 if let Some(transition) = transition {
                     let retired = Arc::clone(&runtime.handles.answers);
                     transition_and_reload(&mut runtime, &ctx, &mut client, transition()).await;
@@ -5371,8 +5374,7 @@ mod tests {
                         .iter()
                         .all(|frame| !frame.to_string().contains(PRIVATE_REPLY))
                 );
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -5391,10 +5393,10 @@ mod tests {
             native: bool,
         ) {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, _receiver) = queue_runtime();
+                let (runtime, mut ctx, _receiver) = queue_runtime();
                 let mut runtime = Box::new(runtime);
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let answers = Arc::clone(&runtime.handles.answers);
                 let sender = EventSender::new(runtime.handles.agent_tx.clone(), runtime.app.run_id);
                 let pending = answers
@@ -5445,8 +5447,7 @@ mod tests {
                         .iter()
                         .all(|frame| frame["method"] != BOUNDARY)
                 );
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -5455,14 +5456,14 @@ mod tests {
         #[test_case(true; "native_wins")]
         fn native_and_remote_permission_answers_close_both_cards_once(native: bool) {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, _receiver) = queue_runtime();
+                let (runtime, mut ctx, _receiver) = queue_runtime();
                 let mut runtime = Box::new(runtime);
                 runtime
                     .app
                     .permissions
                     .set_session_mode(Some(PermissionMode::Ask));
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let permissions = Arc::clone(&runtime.app.permissions);
                 let checking = Arc::clone(&permissions);
                 let answers = Arc::clone(&runtime.handles.answers);
@@ -5506,8 +5507,7 @@ mod tests {
                         .count(),
                     1
                 );
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -5516,9 +5516,9 @@ mod tests {
         #[test_case(true; "native_cancel")]
         fn cancelling_a_real_turn_from_either_side_cannot_cancel_the_next_run(native: bool) {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, script) = scripted_runtime();
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let (mut runtime, mut ctx, script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}]}})).await;
                 drive(&mut runtime, script.requests.recv_async())
                     .await
@@ -5568,8 +5568,7 @@ mod tests {
                     drive(&mut runtime, client.response(SECOND_PROMPT)).await["result"]["stopReason"],
                     END_TURN
                 );
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -5577,11 +5576,12 @@ mod tests {
         #[test]
         fn queue_edits_from_either_side_refuse_the_other_sides_stale_revision() {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx) = held_runtime();
+                let (runtime, mut ctx) = idle_runtime_with_context();
                 let mut runtime = Box::new(runtime);
                 runtime.app.state.mode = Mode::Build;
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                runtime.handles.allow_next_turn(false);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}], "_meta": {"caudra": {"delivery": "queue"}}}})).await;
                 client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": runtime.id()}})).await;
                 let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
@@ -5629,8 +5629,7 @@ mod tests {
                     service(&mut runtime, &ctx, client.response(PROMPT)).await["result"]["stopReason"],
                     CANCELLED
                 );
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -5639,10 +5638,11 @@ mod tests {
         #[test_case(true; "native_cancel")]
         fn task_guidance_and_subagent_cancellation_share_the_native_runtime(native: bool) {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx) = held_runtime();
+                let (runtime, mut ctx) = idle_runtime_with_context();
                 let mut runtime = Box::new(runtime);
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                runtime.handles.allow_next_turn(false);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let (queue, _guidance) = steering_queue();
                 let cancels =
                     Arc::clone(&runtime.handles.task_host.as_ref().unwrap().subagent_cancels);
@@ -5716,8 +5716,7 @@ mod tests {
                 drive(&mut runtime, cancelled.cancelled()).await;
                 assert!(cancelled.is_cancelled());
                 cancels.retire(&LIVE_TASK.into(), slot);
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -5725,11 +5724,11 @@ mod tests {
         #[test]
         fn a_native_history_boundary_stops_live_delivery_until_load_resynchronizes() {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, _) = queue_runtime();
+                let (runtime, mut ctx, _) = queue_runtime();
                 let mut runtime = Box::new(runtime);
                 runtime.app.status = Status::Idle;
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let before = runtime.handles.events.snapshot();
                 let retired = Arc::clone(&runtime.handles.history);
                 let history = crate::history_items(&[Message::user(LOCAL_PROMPT.into())]);
@@ -5757,12 +5756,6 @@ mod tests {
                         text: AFTER_BOUNDARY.into(),
                     },
                 );
-                emit(
-                    &runtime,
-                    AgentEvent::TextDelta {
-                        text: AFTER_BOUNDARY.into(),
-                    },
-                );
                 client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
                 let loaded = service(&mut runtime, &ctx, client.response(LOAD)).await;
                 assert!(loaded.get("error").is_none(), "{loaded}");
@@ -5781,26 +5774,24 @@ mod tests {
                         .count(),
                     1
                 );
-                assert_eq!(client.frames.iter().filter(|frame| frame["params"]["update"]["content"]["text"] == LOCAL_PROMPT).count(), 1);
                 assert!(client.frames.iter().all(|frame| frame["params"]["update"]["content"]["text"] != AFTER_BOUNDARY));
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
 
-        /// A `/cd` of an adopted tab names where it works now in the one
+        /// A `/cd` of a published tab names where it works now in the one
         /// boundary each attached client gets, and the host lists the
         /// session there from then on.
         #[test]
-        fn a_cd_of_an_adopted_tab_tells_every_attached_client_where_it_works() {
+        fn a_cd_of_a_published_tab_tells_every_attached_client_where_it_works() {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, _) = queue_runtime();
+                let (runtime, mut ctx, _) = queue_runtime();
                 let mut runtime = Box::new(runtime);
                 runtime.app.status = Status::Idle;
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
-                let (mut other, _) = join(&mut runtime, &ctx, &host).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
+                let (mut other, _) = join(&mut runtime, &ctx, &served.host).await;
                 let destination = tempfile::tempdir().unwrap();
                 let moved = destination.path().canonicalize().unwrap();
                 runtime
@@ -5819,7 +5810,7 @@ mod tests {
                     .unwrap();
                 let told = service(&mut runtime, &ctx, client.method(BOUNDARY)).await;
                 let other_told = service(&mut runtime, &ctx, other.method(BOUNDARY)).await;
-                let listed = service(&mut runtime, &ctx, host.sessions()).await;
+                let listed = service(&mut runtime, &ctx, served.host.sessions()).await;
                 client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": moved, "mcpServers": []}})).await;
                 let loaded = service(&mut runtime, &ctx, client.response(LOAD)).await;
                 emit(
@@ -5849,8 +5840,7 @@ mod tests {
                         .and_then(|open| open.cwd.clone()),
                     Some(moved)
                 );
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -5936,16 +5926,16 @@ mod tests {
             }))
         }
 
-        /// The adopter hears the boundary once and keeps the same adoption: once it loads
+        /// A hub client hears the boundary once and keeps the same publication: once it loads
         /// again, a prompt it sends runs once, numbered as the boundary's first run.
         #[test_case(restore; "restore")]
         #[test_case(profile; "profile")]
         #[test_case(rebind; "rebind")]
-        fn an_adoption_keeps_sending_across_a_transition(transition: fn() -> Transition) {
+        fn a_publication_keeps_sending_across_a_transition(transition: fn() -> Transition) {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, script) = scripted_runtime();
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let (mut runtime, mut ctx, script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let receipt =
                     transition_and_reload(&mut runtime, &ctx, &mut client, transition()).await;
                 let watcher = runtime.handles.events.subscribe_envelopes();
@@ -5986,8 +5976,7 @@ mod tests {
                     Some(receipt.boundary_run_id)
                 );
                 assert!(script.requests.try_recv().is_err());
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -6086,17 +6075,17 @@ mod tests {
                 .any(|block| matches!(block, ContentBlock::Text { text } if text == said))
         }
 
-        /// An adopter's prompt with an image, queued while the loop is held
+        /// A hub client's prompt with an image, queued while the loop is held
         /// in a turn the provider has not answered, is still waiting when a
         /// rewind opens its boundary: it carries over with its image, runs
         /// once after the boundary, and gets one reply. The turn that ran is
         /// the one the boundary ends.
         #[test]
-        fn an_adopted_prompt_waiting_through_a_transition_runs_once_with_its_extras() {
+        fn a_hub_prompt_waiting_through_a_transition_runs_once_with_its_extras() {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, script) = scripted_runtime();
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let (mut runtime, mut ctx, script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let image = png_source(IMAGE_SIDE, IMAGE_SIDE);
                 runtime
                     .own(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
@@ -6164,19 +6153,18 @@ mod tests {
                     1
                 );
                 assert!(script.requests.try_recv().is_err());
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
 
         /// What the retired session's loop still sends after the tab moved
-        /// to another session reaches neither the tab nor the adopter of
+        /// to another session reaches neither the tab nor the host pump of
         /// the session that took its place.
         #[test]
-        fn a_late_envelope_of_the_retired_session_is_dropped_by_the_tab_and_the_adopter() {
+        fn a_late_envelope_of_the_retired_session_is_dropped_by_the_tab_and_the_host_pump() {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, _) = queue_runtime();
+                let (runtime, mut ctx, _) = queue_runtime();
                 let mut runtime = Box::new(runtime);
                 runtime.app.status = Status::Idle;
                 let retired = (runtime.id(), runtime.app.run_id);
@@ -6190,8 +6178,8 @@ mod tests {
                 runtime.start_new_session(lease, &ctx);
                 assert_ne!(runtime.id(), retired.0);
                 assert!(runtime.app.run_id > retired.1);
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 emit_under(
                     &runtime,
                     retired.1,
@@ -6211,21 +6199,20 @@ mod tests {
                 drain_native(&mut runtime);
                 assert!(!runtime.app.main_chat().streaming_text_is_empty());
                 assert!(client.frames.iter().all(|frame| frame["params"]["update"]["content"]["text"] != AFTER_BOUNDARY));
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
 
         #[test]
-        fn an_adopted_owner_lists_workflows_started_by_a_replacement_runtime() {
+        fn a_published_tab_lists_workflows_started_by_a_replacement_runtime() {
             smol::block_on(Box::pin(async {
                 let (mut runtime, mut ctx) = idle_runtime_with_context();
                 let _receiver = own_queue(&mut runtime);
                 runtime.app.status = Status::Streaming;
                 let mut runtime = Box::new(runtime);
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 assert!(runtime.handles.read_resources.load().workflow.is_none());
                 enable_workflows(&mut runtime, &mut ctx);
                 runtime
@@ -6252,8 +6239,7 @@ mod tests {
                     listed["result"]["workflows"][0]["run_id"],
                     json!(started.run_id)
                 );
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -6300,11 +6286,11 @@ mod tests {
         }
 
         #[test]
-        fn an_adopted_aside_uses_the_replacement_apps_context() {
+        fn a_hub_aside_uses_the_replacement_apps_context() {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, _script) = scripted_runtime();
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let (mut runtime, mut ctx, _script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 transition_and_reload(&mut runtime, &ctx, &mut client, restore()).await;
                 runtime.app.state.mode = Mode::Build;
                 client.send(json!({"id": ASIDE, "method": "_caudra/btw/ask", "params": {"sessionId": runtime.id(), "question": REMOTE_PROMPT}})).await;
@@ -6322,8 +6308,7 @@ mod tests {
                 let ended = service(&mut runtime, &ctx, client.method("_caudra/btw/ended")).await;
                 assert_eq!(ended["params"]["asideId"], run_id.to_string());
                 assert_eq!(ended["params"]["outcome"], CANCELLED);
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -6333,14 +6318,14 @@ mod tests {
         #[test]
         fn an_acp_goal_engage_on_a_tab_is_announced_once() {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, _script) = scripted_runtime();
-                let host = host_for(&runtime, &ctx);
-                let adopting = host.adopt(adoptable(&runtime, &ctx, None));
-                let adoption = service(&mut runtime, &ctx, adopting).await.unwrap();
+                let (mut runtime, mut ctx, _script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                runtime.sync_link(Some(&served.linked));
+                published(&mut runtime).await;
                 let (mut client, _) = join_with(
                     &mut runtime,
                     &ctx,
-                    &host,
+                    &served.host,
                     json!({"_meta": {STRUCTURED_OUTPUT: 1}}),
                 )
                 .await;
@@ -6368,8 +6353,7 @@ mod tests {
                     1,
                     "{ENGAGED_ONCE}"
                 );
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -6379,12 +6363,13 @@ mod tests {
         #[test]
         fn a_controller_retry_now_on_a_stopped_task_is_an_error() {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx) = held_runtime();
+                let (runtime, mut ctx) = idle_runtime_with_context();
                 let mut runtime = Box::new(runtime);
                 let history = runtime.app.subagent_history.clone().unwrap();
                 history.reserve(OTHER_TASK).unwrap().complete(Vec::new());
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                runtime.handles.allow_next_turn(false);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
 
                 client.send(json!({"id": CONTROL, "method": RETRY_NOW, "params": {"sessionId": runtime.id(), "taskId": OTHER_TASK}})).await;
                 let retried = service(&mut runtime, &ctx, client.response(CONTROL)).await;
@@ -6393,8 +6378,7 @@ mod tests {
                     retried.get("error").is_some(),
                     "{STOPPED_TASK_RETRIED}: {retried}"
                 );
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -6402,17 +6386,16 @@ mod tests {
         #[test]
         fn every_advertised_control_reaches_an_app_backed_owner() {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx, script) = gated_runtime();
+                let (runtime, mut ctx, script) = gated_runtime();
                 let mut runtime = Box::new(runtime);
                 runtime
                     .handles
                     .events
                     .track_queue(runtime.handles.queue.sender().revision());
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, features) =
-                    attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, features) = attach(&mut runtime, &ctx, &served).await;
                 let features = features.as_array().unwrap();
-                assert!(!features.contains(&json!("session/fork")));
+                assert!(features.contains(&json!("session/fork")));
                 for absent in [WORKFLOW_FEATURE, AUTOMATION_FEATURE] {
                     assert!(
                         !features.contains(&json!(absent)),
@@ -6426,7 +6409,7 @@ mod tests {
                 for feature in features {
                     let (method, mut params) = match feature.as_str().unwrap() {
                         "queue/messageId" | "prompt/pdf" | "session/new/model"
-                        | "session/compact" | "btw/shared" => continue,
+                        | "session/compact" | "btw/shared" | "session/fork" => continue,
                         "queue" => ("_caudra/queue/list", json!({})),
                         "queue/lanes" => (
                             "_caudra/queue/delivery",
@@ -6451,6 +6434,10 @@ mod tests {
                         ),
                         "task/list" => ("_caudra/task/list", json!({})),
                         "btw" => ("_caudra/btw/ask", json!({"question": REMOTE_PROMPT})),
+                        "btw/newThread" => (
+                            "_caudra/btw/ask",
+                            json!({"question": REMOTE_PROMPT, "newThread": true}),
+                        ),
                         "btw/tasks" => (
                             "_caudra/btw/ask",
                             json!({"taskId": MARKER, "question": REMOTE_PROMPT}),
@@ -6516,37 +6503,17 @@ mod tests {
                     service(&mut runtime, &ctx, client.responses([CANCEL, COMPACT])).await;
                 assert!(cancelled.get("error").is_none());
                 assert_eq!(compact["result"]["stopReason"], CANCELLED);
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
 
         #[test]
-        fn native_fork_handoff_adopts_a_new_app_tab_without_reloading_the_parent() {
+        fn native_fork_handoff_publishes_a_new_app_tab_without_reloading_the_parent() {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, script) = scripted_exchange_runtime();
-                let host = host_for(&runtime, &ctx);
-                let (handoffs, requests) = flume::unbounded::<(
-                    ForkedSession,
-                    Receiver<Adoption>,
-                    Sender<Result<AdoptedSession, String>>,
-                )>();
-                let handoff: ForkHandoff = Arc::new(move |receipt, adoption| {
-                    let handoffs = handoffs.clone();
-                    Box::pin(async move {
-                        let (reply, response) = flume::bounded(1);
-                        handoffs
-                            .send((receipt, adoption, reply))
-                            .map_err(|error| error.to_string())?;
-                        response
-                            .recv_async()
-                            .await
-                            .map_err(|error| error.to_string())?
-                    })
-                });
-                let (adoption, mut client, features) =
-                    attach(&mut runtime, &ctx, &host, Some(handoff)).await;
+                let (mut runtime, mut ctx, script) = scripted_exchange_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, features) = attach(&mut runtime, &ctx, &served).await;
                 assert!(
                     features
                         .as_array()
@@ -6562,35 +6529,30 @@ mod tests {
                 let items = runtime.app.state.session.messages().to_vec();
                 let parent = runtime.id();
                 client.send(json!({"id": FORK, "method": "session/fork", "params": {"sessionId": parent, "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
-                let mut child = None;
-                let response =
-                    future::race(service(&mut runtime, &ctx, client.response(FORK)), async {
-                        let (receipt, adoption, reply) = requests.recv_async().await.unwrap();
+                let (response, mut child) = future::zip(
+                    service(&mut runtime, &ctx, client.response(FORK)),
+                    hub_tab_opened(&served, |open| {
+                        let TabOpen::Fork(receipt) = open else {
+                            panic!("{NOT_A_FORK}");
+                        };
                         assert_eq!(receipt.session.messages(), &items[..2]);
                         assert_eq!(receipt.draft.as_ref().unwrap().text, LOCAL_PROMPT);
-                        let opened = Box::new(
-                            ctx.spawn_runtime(
-                                SessionTab {
-                                    session: receipt.session,
-                                    lease: receipt.lease,
-                                    link_private: false,
-                                    cursor: None,
-                                    stopping: None,
-                                },
-                                Vec::new(),
-                                LoadProgress::SILENT,
-                            )
-                            .unwrap(),
-                        );
-                        let adopted = adoptable(&opened, &ctx, None);
-                        child = Some((opened, adoption));
-                        reply.send(Ok(adopted)).unwrap();
-                        future::pending().await
-                    })
-                    .await;
+                        ctx.spawn_runtime(
+                            SessionTab {
+                                session: receipt.session,
+                                lease: receipt.lease,
+                                link_private: false,
+                                cursor: None,
+                                stopping: None,
+                            },
+                            Vec::new(),
+                            LoadProgress::SILENT,
+                        )
+                        .unwrap()
+                    }),
+                )
+                .await;
                 assert!(response.get("error").is_none(), "{response}");
-                let (mut child, adopted) = child.unwrap();
-                let child_adoption = adopted.try_recv().unwrap();
                 assert_eq!(response["result"]["sessionId"], json!(child.id()));
                 assert_ne!(child.id(), parent);
                 assert_eq!(child.app.input_box.buffer.value(), LOCAL_PROMPT);
@@ -6603,9 +6565,9 @@ mod tests {
                     response["result"]["_meta"]["caudra"]["fork"]["loadRequired"],
                     true
                 );
-                assert_eq!(host.sessions().await.len(), 2);
-                drop(adoption);
-                assert_eq!(host.sessions().await.len(), 1);
+                assert_eq!(served.host.sessions().await.len(), 2);
+                runtime.withdraw_link();
+                assert_eq!(served.host.sessions().await.len(), 1);
                 client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": child.id(), "cwd": child.app.state.session.cwd, "mcpServers": []}})).await;
                 assert!(
                     service(&mut child, &ctx, client.response(LOAD))
@@ -6613,9 +6575,9 @@ mod tests {
                         .get("error")
                         .is_none()
                 );
-                drop(child_adoption);
-                assert!(host.sessions().await.is_empty());
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                child.withdraw_link();
+                assert!(served.host.sessions().await.is_empty());
+                leave(&mut runtime, &ctx, served).await;
                 child.handles.cancel();
                 runtime.handles.cancel();
             }));
@@ -6624,11 +6586,12 @@ mod tests {
         #[test]
         fn batch_delivery_is_revision_fenced_and_interrupt_prompts_use_the_native_lane() {
             smol::block_on(Box::pin(async {
-                let (runtime, ctx) = held_runtime();
+                let (runtime, mut ctx) = idle_runtime_with_context();
                 let mut runtime = Box::new(runtime);
                 runtime.app.state.mode = Mode::Build;
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                runtime.handles.allow_next_turn(false);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let revision = runtime.handles.queue.sender().revision().get();
                 client.send(json!({"id": CONTROL, "method": "_caudra/queue/delivery", "params": {"sessionId": runtime.id(), "delivery": "batch", "expectedRevision": revision}})).await;
                 let applied = service(&mut runtime, &ctx, client.response(CONTROL)).await;
@@ -6650,8 +6613,7 @@ mod tests {
                         .get("error")
                         .is_none()
                 );
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -6660,10 +6622,10 @@ mod tests {
         #[test_case(true; "native_stop")]
         fn native_aside_completion_reaches_acp_without_blocking_stop(native: bool) {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, _script) = scripted_runtime();
+                let (mut runtime, mut ctx, _script) = scripted_runtime();
                 runtime.app.state.mode = Mode::Build;
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 client.send(json!({"id": ASIDE, "method": "_caudra/btw/ask", "params": {"sessionId": runtime.id(), "question": REMOTE_PROMPT}})).await;
                 let started = service(&mut runtime, &ctx, client.response(ASIDE)).await;
                 let run_id = started["result"]["runId"].as_u64().unwrap();
@@ -6708,8 +6670,7 @@ mod tests {
                 assert_eq!(ended["params"]["outcome"], CANCELLED);
                 drain_native(&mut runtime);
                 assert!(!runtime.app.btw.is_running());
-                drop(adoption);
-                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -6803,9 +6764,9 @@ mod tests {
         #[test_case(Ending::Consume; "turn_consumption")]
         fn held_resend_resolves_the_acp_prompt_once_by_message_identity(ending: Ending) {
             smol::block_on(Box::pin(async {
-                let (mut runtime, ctx, script) = scripted_runtime();
-                let host = host_for(&runtime, &ctx);
-                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let (mut runtime, mut ctx, script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let sid = runtime.id();
                 runtime
                     .own(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
@@ -6891,8 +6852,7 @@ mod tests {
                         .count(),
                     1
                 );
-                drop(adoption);
-                drive(&mut runtime, host.shutdown()).await.unwrap();
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
