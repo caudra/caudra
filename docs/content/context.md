@@ -3,7 +3,7 @@ title: "Context"
 description: "What enters the model's context and when, and where to put project knowledge."
 ---
 
-Everything the model knows about your project passes through one context window, and every token in it costs money and attention. This page covers what Caudra puts there, when, and where you should put things so they land well.
+Everything the model knows about your project passes through one context window. Each token adds to the cost and the material the model must process. This page explains what Caudra loads, when it loads it, and where to put project knowledge.
 
 ## Inspect the active window
 
@@ -11,7 +11,7 @@ Everything the model knows about your project passes through one context window,
 
 The summary shows the active model and window size, estimated tokens grouped by source, the compaction reserve, and the space available before automatic compaction. Once a call has been billed it also shows the size the provider measured, which is the figure the status bar draws and the one automatic compaction decides on. `/context all` adds item-level built-in tool, MCP tool, profile, memory, and skill inventories. Opening either view does not add its report to the transcript.
 
-`/tools` lists every built-in and MCP tool with its state, token cost, and the rule behind that state. Tools turned off by configuration appear there and nowhere else, because they cost no context.
+`/tools` lists every built-in and MCP tool with its state, token cost, and the rule behind that state. Tools turned off by configuration appear only in this inventory and cost no context.
 
 While Main is idle, the inventory previews the selected Plan or Build mode for the next user message. During an active turn, including a permission wait, it shows the committed execution mode and labels a different composer selection as pending. A task view uses that task's own snapshot. Queued messages and automatic continuations retain their captured or committed mode, so the idle preview does not change their tools or permissions. Once Main settles with no background work left, the selected mode becomes the execution mode. Opening `/tools` does not create a plan, load a tool, or change execution mode.
 
@@ -46,13 +46,13 @@ skill names + descriptions           MCP tool defs   mcp.search()
 MCP server list (about 2k tokens)
 ```
 
-The left column is the fixed overhead of every single request, so Caudra keeps it small on purpose. A selected [system prompt profile](/docs/system-prompts/) changes the effective system prompt and its overhead. A skill contributes one description line, memory a [view of its notes](/docs/memory/#the-view) capped at 32 KiB, and your MCP servers a [server list](/docs/mcp/#the-server-list) of about 2,000 tokens, which the `code` tool reaches. The bodies stay on disk until the agent asks.
+The left column is the fixed overhead of every request. A selected [system prompt profile](/docs/system-prompts/) changes the effective system prompt and its overhead. A skill contributes one description line. Memory contributes a [view of its notes](/docs/memory/#the-view) capped at 32 KiB. Your MCP servers contribute a [server list](/docs/mcp/#the-server-list) of about 2,000 tokens, which the `code` tool reaches. The bodies stay on disk until the agent asks.
 
 The `/context` views report what currently contributes without loading deferred material to size it. MCP servers contribute their server list, and a tool's full description arrives only when `mcp.search()` returns it. A `code` module's full reference arrives only when `help()` returns it. Memory contributes its view and skills contribute their names and descriptions. A note or a skill body enters the transcript only when its tool reads it. These loads belong to the Main or task context that requested them.
 
 ## Mention a file with @
 
-Typing `@` in the composer opens a path completion popup drawn from the same project walk as the file picker, so it honours your ignore rules and skips `.git`. Arrow keys move, Enter picks, Tab drills into a directory, Esc dismisses. You can also type the path yourself. The pointer works the same way: moving over a row marks it, the wheel walks the list, and a click takes the row under it, drilling into a directory the way `Tab` does. A file chosen in the file picker (`Ctrl+S`) is inserted as a mention too.
+Typing `@` in the composer opens a path completion popup drawn from the same project walk as the file picker, so it honours your ignore rules and skips `.git`. Arrow keys move through the list, Enter selects a path, Tab opens a directory, and Esc closes the popup. You can also type the path yourself. Moving the pointer over a row highlights it, the wheel scrolls the list, and a click selects the row or opens a directory as `Tab` does. A file chosen in the file picker (`Ctrl+S`) is inserted as a mention too.
 
 A mention names a file, and optionally a line range:
 
@@ -75,15 +75,15 @@ A mention only resolves when the path exists in your working directory. That is 
 
 Caudra records a whole-file mention as a read, so a later edit is blocked if the file changed in between. A line range is not recorded, because seeing part of a file is not enough to edit the rest of it safely.
 
-A mention marks itself as the pointer passes over it, the way a paste label does. Click it to open the file in the [workbench](/docs/workbench/), scrolled to the lines it names, with the explorer expanded to it and the row selected. `Ctrl+X Enter` in the workbench goes the other way, sending the file and the selected lines to the composer as a mention.
+A mention is highlighted when you hover over it, like a paste label. Click it to open the file in the [workbench](/docs/workbench/), scrolled to the lines it names, with the explorer expanded to it and the row selected. `Ctrl+X Enter` in the workbench sends the file and the selected lines to the composer as a mention.
 
-A mention you already sent stays clickable in the transcript. Hovering one puts the path in the status bar, the way a hovered link does, and clicking it opens the same workbench view. Only your own messages answer, so a path the model writes with an `@` is left as text. A mention wrapped in emphasis, a code span, or link text is left as text too: what reaches the screen there is no longer the path you typed.
+A mention you already sent stays clickable in the transcript. Hovering one puts the path in the status bar, the way a hovered link does, and clicking it opens the same workbench view. Only mentions in your own messages are clickable. A path the model writes with an `@` stays as text. A mention wrapped in emphasis, a code span, or link text also stays as text because its displayed form differs from the path you typed.
 
 ## Mention a commit with #
 
 Typing `#` opens a completion popup over the project's recent log. The fuzzy match runs across the hash, the subject, and the author together, so `#login` finds the commit that fixed login and `#ada` finds the ones Ada wrote. The keys and the pointer behave as they do in the file popup. Picking a row writes the abbreviated hash into your message.
 
-The `#` is also what asks for the log. Caudra re-reads it each time the popup opens, so a commit the agent made during the session is there without restarting or changing directory. The read happens off the drawing thread, and the popup opens at once: on a spinner the first time, and on the window it already holds every time after, which it then replaces when the fresh one arrives.
+Typing `#` also requests the log. Caudra re-reads it each time the popup opens, so commits made during the session appear without restarting or changing directory. The read happens off the drawing thread, so the popup opens immediately. It shows a spinner the first time. On later openings it shows the previous log window until the new one arrives.
 
 At send time Caudra reads the commit and puts it in the request ahead of your message:
 
@@ -104,17 +104,17 @@ The file list carries the same letters git uses: `A` added, `D` deleted, `M` mod
 
 A `#` resolves only when the hash names a commit in the loaded log window, and the check runs against that list rather than the repository. So a `#` in prose costs nothing, and `# Heading`, `#1234` and a CSS colour such as `#a1b2c3` stay text. The hash itself must be 7 to 40 hex characters. Symbolic revisions like `HEAD~3`, branch names, tags, and ranges are not mentions, because they mean different things on different days.
 
-Before the first window arrives there is nothing to check against, so a hash spelled out to all 40 characters resolves on its own. Forty hex characters in a row is not something you type by accident, and send time can look it up for real. An abbreviation waits for the window. In a project with no repository at all, every `#` stays text.
+Before the first window arrives, a full 40-character hash resolves without a log-window check. It is unlikely to occur by accident, and Caudra can look it up when you send the message. An abbreviation waits for the window. In a project with no repository, every `#` stays text.
 
 Mentioned files and mentioned commits share one budget per turn, so a message carrying both cannot send more than a message carrying either. A commit past the budget, or one the log no longer holds, is reported to the model as a short note rather than dropped in silence.
 
-A sent hash stays clickable in the transcript. Hovering one puts the commit subject, author, and date in the status bar, which is more use than the hash you are already looking at, and clicking it opens [source control](/docs/workbench/) in the workbench with the cursor on that commit. Only your own messages answer, so a hash the model quotes back is left as text.
+A sent hash stays clickable in the transcript. Hovering one puts the commit subject, author, and date in the status bar. Clicking it opens [source control](/docs/workbench/) in the workbench with the cursor on that commit. Only hashes in your own messages are clickable. A hash the model quotes back stays as text.
 
-In a [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/), `#` works the same way. The history lives on the far side, so the popup lists the log source control already read from the workspace rather than walking a repository on your machine, and the commit itself is fetched from the workspace when you send. That is one round trip, not two: the same read serves the popup and the source control pane.
+In a [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/), `#` works the same way. The popup uses the log that source control already read from the workspace rather than reading a repository on your machine. The same read supplies both the popup and the source control pane in one round trip. Caudra fetches the commit itself from the workspace when you send.
 
 ## Instruction files
 
-At session start Caudra walks from the project git root down to the working directory (no `.git` root, only the cwd). In each directory it loads **one** project instruction file, first match wins:
+At session start Caudra walks from the project git root down to the working directory. If there is no `.git` root, it checks only the working directory. In each directory it loads the first project instruction file it finds in this order:
 
 | Order | File |
 |------|------|
@@ -129,7 +129,7 @@ At session start Caudra walks from the project git root down to the working dire
 | 9 | `GEMINI.md` |
 | 10 | `CODING_AGENT.md` |
 
-After the match it always loads `AGENTS.local.md` from the same directory if present: that one is yours, keep it gitignored. Closer directories win on conflicts. Finally one global `~/.config/caudra/AGENTS.md` for preferences that follow you across projects.
+After the match it always loads `AGENTS.local.md` from the same directory if present. Use that file for your own rules and keep it gitignored. Closer directories win on conflicts. Finally, Caudra loads the global `~/.config/caudra/AGENTS.md` for preferences that apply across projects.
 
 ```
 ~/repo/AGENTS.md           loaded (root)
@@ -139,7 +139,7 @@ After the match it always loads `AGENTS.local.md` from the same directory if pre
 ~/.config/caudra/AGENTS.md   loaded (global)
 ```
 
-That `web/AGENTS.md` is not dead weight. The first time `file_read` opens a file under a subdirectory whose instruction file was never loaded, Caudra pulls it in. Monorepo rules live next to the code they govern and cost nothing until someone works there.
+Caudra loads `web/AGENTS.md` the first time `file_read` opens a file under that subdirectory. The same rule applies to any subdirectory whose instructions have not been loaded. Monorepo rules can stay next to the code they govern without adding to context until the agent works there.
 
 Each file arrives in the system prompt wrapped in a tag naming where it came from, so your rules cannot be mistaken for Caudra's own and a file that opens with a heading cannot read as a new prompt section:
 
@@ -165,7 +165,7 @@ The workspace goes first, walked with the same table and the same one-per-direct
 
 Most files arrive twice, since the host checkout usually seeded the workspace. Caudra compares the text of each host file against every workspace file, ignoring trailing whitespace, and drops the ones that already arrived. The comparison is on content rather than path, because two filesystems have no reason to agree on where a file sits.
 
-What survives is what the workspace does not have. `AGENTS.local.md` is the common case: keeping it gitignored is the recommendation above, and transfers respect gitignore, so it never reaches the workspace. A host file that has drifted from its workspace copy also survives, and you will see both versions.
+Caudra keeps host files whose content differs from every workspace file. A common example is `AGENTS.local.md`. If you keep it gitignored as recommended above, transfers exclude it from the workspace. When a host file differs from its workspace copy, you will see both versions.
 
 Blocks carry one extra attribute in these sessions:
 
@@ -206,7 +206,7 @@ Part of what the model reads was written by Caudra rather than typed by you. The
 
 These runtime snapshots arrive as messages, keeping the cached system prefix stable. Most are sent only when their content changes. Background-work snapshots can also repeat at a configured interval or after compaction.
 
-Where one lands depends on whether anything else still holds a copy. A standing reminder — the environment, a mode announcement, an instruction change — is appended after the message it steers, and rewinding that message takes the reminder with it, because Caudra re-sends it on the next turn anyway. A one-shot notice — a finished background task, a settled workflow, the output of a `/!` command, an MCP prompt's canned exchange — is appended before the message, because it happened first and the transcript is the only place it still exists, so a rewind has to spare it.
+The position of a reminder depends on whether another copy exists. Caudra appends standing reminders, such as the environment, a mode announcement, or an instruction change, after the message they apply to. Rewinding that message also removes the reminder because Caudra sends it again on the next turn. One-shot notices include a finished background task, a settled workflow, the output of a `/!` command, and an MCP prompt's predefined exchange. Caudra appends them before the message so a rewind preserves them. They happened before the message, and the transcript holds their only copy.
 
 Compaction keeps standing reminders in force. When the summarized turns hold the latest block of a kind and the turns kept after the summary hold none, Caudra restates that block after them. A planning turn that compacts midway keeps its plan rules, and switching to build afterwards is still announced.
 
@@ -301,7 +301,7 @@ All four end up in context, but at different times and prices:
 | [Memory](/docs/memory/) | a summary view every session, a whole note on demand | the view, up to 32 KiB, on every request | gotchas the agent learns while working |
 | [Commands](/docs/commands/) | when you type `/name` | nothing until invoked | prompts you keep retyping |
 
-Rule of thumb: when `AGENTS.md` grows past a screen, the new material probably wants to be a skill. `AGENTS.md` is a tax on every request; a skill is a tax only on the sessions that need it.
+When `AGENTS.md` grows past a screen, consider putting new material in a skill. `AGENTS.md` adds tokens to every request. A skill body adds tokens only in sessions that load it.
 
 ## Provider request projection
 
@@ -351,4 +351,4 @@ The model can still find what a summary left out. In the `code` tool, `history.s
 
 `CAUDRA_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
 
-Related: [Token Economy](/docs/token-economy/) for why all this frugality exists, [Configuration](/docs/configuration/) for the knobs.
+See [Token Economy](/docs/token-economy/) for token costs and savings, and [Configuration](/docs/configuration/) for the available settings.

@@ -118,7 +118,7 @@ impl LinkConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Lets a hub start sessions here, each in one of `roots`. Off, a hub only reaches sessions this process already runs",
+            description: "Lets a hub start sessions here, each in one of `roots`. When off, a hub reaches only the sessions this process already runs",
         },
         ConfigField {
             name: ROOTS_FIELD,

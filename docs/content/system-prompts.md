@@ -31,9 +31,9 @@ Do not edit files unless the user explicitly asks.
 
 `layout: overlay` is the default, so the frontmatter is optional. Caudra inserts the profile after runtime context and before the mode section.
 
-The system prompt is identical in plan and build mode, and carries no working directory, date, or model. All of those are announced in the conversation instead, and re-announced only when they change, so switching mode, crossing midnight, or changing model leaves the system prompt as it was. A model switch still starts a new cache. See [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Editing an instruction file mid-session is announced the same way, as a diff against the copy the prompt already carries. Task prompts follow the same rule: a subagent is told its environment and the mode it was granted in the conversation.
+The system prompt is identical in plan and build mode and contains no working directory, date, or model. Caudra announces these in the conversation and repeats them only when they change. Switching mode, crossing midnight, or changing model therefore leaves the system prompt unchanged. A model switch still starts a new cache. See [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Caudra announces edits to an instruction file mid-session the same way, as a diff against the copy in the prompt. Task prompts follow the same rule. Caudra tells a subagent its environment and granted mode in the conversation.
 
-Those announcements arrive wrapped in `<system-reminder>`. They are appended to the conversation and never edited, so a kind is restated only when its content changes or a compaction summarized the block in force, and earlier blocks of the same kind remain as history. The most recent block of a kind is the only one in force; the system prompt tells the model this, and that a reminder is not the user talking.
+Those announcements arrive wrapped in `<system-reminder>`. Caudra appends them to the conversation without editing earlier blocks. It repeats a kind of reminder only when its content changes or compaction summarized the active block. Earlier blocks of the same kind remain as history. The system prompt tells the model that only the most recent block of each kind applies and that reminders come from Caudra rather than the user.
 
 ## Control the layout
 
@@ -96,7 +96,7 @@ tools:
 | `tools.groups` | Group name mapped to `eager` or `disabled` | Empty |
 | `tools.overrides` | Tool selector mapped to `eager` or `disabled` | Empty |
 
-An `eager` tool is available: its schema is in the request, or for a tool the model reaches from [`code`](/docs/code/#tools-reached-from-code), its module answers. A `disabled` tool is absent, and calls are refused before argument repair, permission prompts, or execution. `lazy` was removed with `tool_search`, and a profile that uses it fails to load.
+An `eager` tool is available. Its schema is in the request, or its module answers if the model reaches it from [`code`](/docs/code/#tools-reached-from-code). A `disabled` tool is absent, and Caudra refuses calls before argument repair, permission prompts, or execution. `lazy` was removed with `tool_search`, and a profile that uses it fails to load.
 
 MCP tools never put a schema in the request, because the model calls them through [code mode](/docs/mcp/#code-mode). For them, `disabled` refuses their calls. Restored history and MCP reconnects cannot re-enable disabled tools.
 
@@ -125,7 +125,7 @@ MCP selectors use `server.tool` names, with the server's configured name and the
 | `images` | `view_image`, `image_generate` (`image` in `code`) |
 | `messaging` | `list_sessions`, `send_message`, `publish_message`, `read_topic` |
 
-Select `memory` and `skill` individually. `code` is always available, so a profile that disables it fails to load. A group that turns off a tool reached from `code` makes its module raise with the reason. Messaging is optional and separate from support and delegation. It still requires its experimental opt-in, an eligible main-session runtime, peer inbound controls, and outgoing permissions.
+Select `memory` and `skill` individually. `code` is always available, so a profile that disables it fails to load. When a group turns off a tool reached from `code`, its module throws an error with the reason. Messaging is optional and separate from support and delegation. It still requires its experimental opt-in, an eligible main-session runtime, peer inbound controls, and outgoing permissions.
 
 Groups are authoring shortcuts. They do not guarantee that every member exists in a runtime or cause members to load together. A custom tool using a built-in name does not acquire that built-in's group or infrastructure privileges.
 
@@ -133,7 +133,7 @@ Groups are authoring shortcuts. They do not guarantee that every member exists i
 
 A profile cannot restore tools removed by global or CLI restrictions, disabled experimental features, model compatibility, audience, or mode. A task in plan mode stays read-only. Permissions still authorize each call, and explicit denies remain effective.
 
-The trusted `tool_output` pager stays available for truncated results, and `code` stays available as the home of the modules. Host-required task-report and structured-output sinks also remain where their protocol needs them. These are infrastructure exceptions, identified by their trusted bindings. `todo_write`, `question`, `batch`, `plan`, `memory`, `skill`, `task`, and `workflow` require normal opt-in under `default: disabled`.
+The trusted `tool_output` pager stays available for truncated results, and `code` stays available to run module calls. Task-report and structured-output tools also remain available where the host protocol requires them. These are infrastructure exceptions, identified by their trusted bindings. `todo_write`, `question`, `batch`, `plan`, `memory`, `skill`, `task`, and `workflow` require normal opt-in under `default: disabled`.
 
 Tool availability is not a sandbox. Permitted shell commands, trusted plugins, and delegated tasks can perform broader work. Profiles do not isolate prompt history or sandbox plugin code.
 
@@ -174,7 +174,7 @@ Delegate research and implementation to appropriate task profiles.
 Coordinate results, maintain the todo list, and keep the session plan current.
 ```
 
-This actor cannot call file, web, or shell tools directly. It can delegate to a task using `profile: researcher`, another coding profile, or `profile: builtin`. Each task resolves its own selected profile against the inherited CLI, config, mode, and security restrictions. The parent's profile-local mask is not inherited as a global restriction. Tool compatibility is recalculated for the worker's model. Omitting `profile` still selects the parent's profile, so an omitted profile keeps the scheduler's tool choices.
+The scheduler cannot call file, web, or shell tools directly. It can delegate to a task using `profile: researcher`, another coding profile, or `profile: builtin`. Each task resolves its selected profile against the inherited CLI, config, mode, and security restrictions. The parent's profile-specific tool restrictions do not become global restrictions for the task. Caudra recalculates tool compatibility for the worker's model. Omitting `profile` selects the parent's profile and keeps the scheduler's tool choices.
 
 This independence applies to Caudra's audited task delegation path, including workflow-created tasks and nested `task` calls. Ordinary Lua tool calls retain the current actor's policy. Generic/custom subagent APIs can only narrow their caller's effective access.
 
@@ -217,14 +217,14 @@ The task API no longer accepts `subagent_type` or `model_tier`. Replace `subagen
 
 ### Built-in task profiles
 
-With the [pstack skill](/docs/skills/#pstack) on, two more profiles appear in the task profile list:
+With the [pstack skill](/docs/skills/#pstack) enabled, two more profiles appear in the task profile list:
 
 | Profile | Does |
 |---|---|
 | `pstack-poteto-agent` | Writes code or runs a helper step that a poteto-mode run delegates. It loads `pstack/poteto-mode` before any work |
 | `pstack-comment-sicko` | Deletes comments in a diff or a set of files, apart from a short list of exceptions such as license headers and API docs, and marks code that needs a rename or refactor instead. It never writes application code |
 
-Their text is pstack's own agent files, translated for Caudra. A file of the same name in `system-prompts/` replaces one, even a file that fails to load. With `pstack = false` they are gone, and a task that names one fails as a missing profile does.
+These profiles use pstack's own agent files, translated for Caudra. A file of the same name in `system-prompts/` replaces one, even if the file fails to load. Setting `pstack = false` removes them, and a task that names one fails with a missing-profile error.
 
 ## Select a profile
 
@@ -249,11 +249,11 @@ caudra --system-prompt-profile scheduler prompt --plan --tools
 
 `caudra tools` reports which tools are on and which are off. `caudra tools --schemas` and `caudra prompt --tools` show the request schemas. Inside a session, `/tools` provides a [mode-aware inventory](/docs/context/#inspect-the-active-window).
 
-Inside the TUI, run `/system-prompt` to read the prompt the current session is sending. The modal shows the text the agent bound, so it matches what the provider received rather than a fresh assembly of it. After you edit the session's profile, it keeps that text until the prompt is rebuilt, under a notice that the profile changed. Run `/reload` to rebuild it now. Press `r` to swap between rendered markdown and the source, `y` to copy, and `p` to open the profile picker.
+Inside the TUI, run `/system-prompt` to read the prompt the current session is sending. The modal shows the session's current prompt text, matching what the provider received rather than rebuilding it. After you edit the session's profile, the modal keeps that text until the prompt is rebuilt and shows a notice that the profile changed. Run `/reload` to rebuild it now. Press `r` to switch between rendered markdown and the source, `y` to copy, and `p` to open the profile picker.
 
-Drag the pointer to select a passage, and releasing the mouse button copies it without the line numbers. Press `Ctrl+A` to select everything. With a selection standing, `y` and `Ctrl+C` copy it the same way. With nothing selected, `y` copies the whole prompt source and `Ctrl+C` closes the modal.
+Drag the pointer to select a passage. Releasing the mouse button copies it without the line numbers. Press `Ctrl+A` to select everything. When text is selected, `y` and `Ctrl+C` copy it the same way. With nothing selected, `y` copies the whole prompt source and `Ctrl+C` closes the modal.
 
-Line numbers count source lines in both views. A rendered row is numbered by the line it draws from, so a heading row and the code inside a fence point at the text you would find at that line in the profile file. A line too long for the modal is folded across several rows and numbered once, at its head.
+Line numbers count source lines in both views. Each rendered row uses its source line number, so headings and fenced code point to the corresponding text in the profile file. A line too long for the modal wraps across several rows and shows its number only on the first row.
 
 Switching a profile from that picker stores the selected name with the session and rebuilds the system prompt, so the next request reads the whole conversation at full price. Profile content stays in the config directory. In the TUI, a saved edit applies from the next turn, and the model reads the change as a reminder until its system prompt is rebuilt. See [Edit a system prompt profile](/docs/configuration/#edit-a-system-prompt-profile). Elsewhere, edits apply when the session is resumed. A profile deleted or broken while a session uses it stays loaded in that session as it was. A profile that fails to load shows a red `[system prompts invalid]` chip in the status bar until it loads again.
 

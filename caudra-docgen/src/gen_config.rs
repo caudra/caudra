@@ -337,7 +337,7 @@ fn write_theme_section(out: &mut String) {
         out,
         "Themes use 24-bit colors, but not every terminal can show them. Caudra \
          checks the environment, terminfo, and the terminal itself, and when \
-         truecolor is missing it quietly falls back to the closest of the 256 \
+         truecolor is missing it falls back to the closest of the 256 \
          classic terminal colors. If detection gets it wrong, set \
          `CAUDRA_TRUECOLOR=1` to force truecolor or `CAUDRA_TRUECOLOR=0` to force \
          the fallback.\n"
@@ -818,7 +818,7 @@ A mixed batch with useful successful siblings proceeds normally. It is not repla
 
 At most one supplemental steering message is added per request. Recovery takes priority, then repetition, tool planning, and relative paths. Advisory exhaustion only suppresses hints. Recovery exhaustion with an unmet output contract reports a failure and retains partial output, except for `abandoned_turn`, which stops intervening and lets the turn end. A valid captured structured task report remains usable after an empty tail, but cancellation, transport/permission failures, and hard outer-limit failures do not become success.
 
-`abandoned_turn` reads the tail of a response that called no tool and would otherwise end the turn. It fires on a text stopping at a bare colon, or on a last sentence that opens on an intent to act. It does not fire on a question, an offer, a completion, or a promise deferred behind another event, and code spans and quoted prose are removed before any of that is matched. It also stays quiet while a task, background job, or workflow is still running, because that work's report wakes the agent to continue. Tool-looking prose is not executed here either; the rule only decides whether to ask for one more response.
+`abandoned_turn` reads the tail of a response that called no tool and would otherwise end the turn. It fires on a text stopping at a bare colon, or on a last sentence that opens on an intent to act. It does not fire on a question, an offer, a completion, or a promise deferred behind another event, and code spans and quoted prose are removed before any of that is matched. It also stays quiet while a task, background job, or workflow is still running, because that work's report wakes the agent to continue. Tool-looking prose is not executed here either. The rule only decides whether to ask for one more response.
 
 The resolved `enabled = false` disables automatic recovery, including truncation, advisories, and repeat-policy blocking. It leaves malformed-input rejection, schema validation, permissions, mode restrictions, cancellation, explicit goals, manual steering, and compaction policy intact. A rule-level switch disables only that rule. Zero budgets prevent the corresponding continuations or hints without bypassing input validation or repeat-policy enforcement.
 
@@ -942,7 +942,7 @@ fn write_decisions_section(out: &mut String) {
          probability it returns. The feature table above lists what each one sends.\n\n\
          One request holds up to 64 candidates, each with an opaque ID such as `c00`, so the \
          engine reads the shared question and query once. `memory_search`, `history_search`, and \
-         `source_code_context` judge up to 64 candidates; the others judge up to 16. A request \
+         `source_code_context` judge up to 64 candidates, and the others judge up to 16. A request \
          waits one `rerank_timeout_ms` for every 16 candidates it holds. Candidate text is redacted and cut to a \
          fixed size before it is sent, and every question tells the engine to treat the candidate as \
          data rather than instructions. The request state, such as the query, task, or goal, stays \
@@ -1479,8 +1479,7 @@ For every setting in one file, with its type, default, and description, see [Ref
          them. All bundled features are on by default. Set \
          `enabled = false` to turn one off.\n\n\
          Each feature checks its own options at startup. A typo, a wrong \
-         type, or an unknown plugin name gives you a clear error right \
-         away.\n\n\
+         type, or an unknown plugin name is an error at startup.\n\n\
          `enabled = false` turns off the tools that key produced, under the \
          names they are registered with today, so `plugins.bash` turns off \
          `shell` and `plugins.edit` turns off `file_edit` and \
@@ -1531,11 +1530,11 @@ Caudra follows platform directory conventions. On Linux and macOS that is XDG. O
 | Cache | `~/.cache/caudra/` | `%LOCALAPPDATA%\\caudra\\` |
 | Scratch | `$TMPDIR/caudra/` | `%TEMP%\\caudra\\` |
 
-Config holds {config_files}. State holds sessions, the images and PDFs they refer to in `media/`, auth tokens, memories, plans, model-job bindings, sandbox lifecycle records, transfer recovery journals, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\\caudra` on Windows; that is separate from these runtime dirs.
+Config holds {config_files}. State holds sessions, the images and PDFs they refer to in `media/`, auth tokens, memories, plans, model-job bindings, sandbox lifecycle records, transfer recovery journals, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\\caudra` on Windows, separate from these runtime directories.
 
 Scratch holds work that belongs outside your project, such as a file the model writes while thinking or a temporary a command leaves behind. Each project gets its own subdirectory, named by the project directory plus a three-word phrase derived from its path, as in `caudra-heroic-easy-grouse`. Two checkouts sharing a name get different phrases, so they cannot overwrite each other. The phrase is derived rather than drawn at random, so a project returns to the same directory on every run. Caudra creates it at startup and points `TMPDIR`, `TMP`, and `TEMP` at it, so every command Caudra runs puts its own temporary files there instead of the shared temp root. The model is told the path, and writing anywhere under the scratch root needs no approval. Paths beside the root still ask.
 
-The choice of subdirectory is fixed when Caudra starts. `/cd` moves the project without moving it, which is why approval covers the whole root rather than one project's share of it. Directories are owner-only, and Caudra refuses to use one that turns out to be a symlink. Nothing sweeps them, so they live as long as your system keeps its temp root.
+The choice of subdirectory is fixed when Caudra starts. `/cd` changes the project but keeps the subdirectory, which is why approval covers the whole root rather than one project's share of it. Directories are owner-only, and Caudra refuses to use one that turns out to be a symlink. Caudra never deletes them, so they last as long as your system keeps its temp root.
 
 State that belongs to one project sits under `…/state/caudra/projects/<project-id>/`, where the id is the project directory name plus a hash of its path. Memory notes and plan-mode documents both live there, so removing that directory clears everything Caudra kept for the project.
 
@@ -1601,7 +1600,7 @@ cp ~/.local/state/caudra/backups/config/global/caudra.toml.v1.20261020T101500Z.b
 
 ## Personal Instructions
 
-On top of the project instruction files Caudra loads from the git root down to the cwd (`AGENTS.md`, `CLAUDE.md`, and friends; see [Context](/docs/context/#instruction-files)), you can add:
+Caudra loads project instruction files such as `AGENTS.md` and `CLAUDE.md` from the git root down to the working directory, see [Context](/docs/context/#instruction-files). On top of those, you can add:
 
 - `AGENTS.local.md` in any of those project directories for per-directory preferences (gitignored)
 - `~/.config/caudra/AGENTS.md` for preferences that apply to all projects

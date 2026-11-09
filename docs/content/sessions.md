@@ -5,9 +5,9 @@ description: "Fork conversation points and revert chat or file changes."
 
 Caudra stores conversation history as parent-linked items. User prompts, assistant text, reasoning, tool calls, and tool results are separate items. A session head selects the active path through those items. Moving the head keeps the abandoned path available for unrevert and later forks.
 
-For remote sessions, transcripts stay on the client and [file change records](#file-revert) stay on the Workcell host. Resume requires the original remote workspace identity and generation. See [Remote session identity and recovery](/docs/remote-workspaces/#cwd-and-resume) before moving an endpoint, replacing a workspace, or recovering an interrupted mutation. The `storage` subcommand is disabled when a remote Workcell selector is supplied.
+For remote sessions, transcripts stay on the client and [file change records](#file-revert) stay on the Workcell host. Resume requires the original remote workspace identity and generation. See [Remote session identity and recovery](/docs/remote-workspaces/#cwd-and-resume) before moving an endpoint, replacing a workspace, or recovering an interrupted mutation. Caudra disables the `storage` subcommand when you supply a remote Workcell selector.
 
-Managed sandbox sessions retain their sandbox source. `caudra --session ID` resolves it before validating the remote workspace, and a paused VM requires explicit resume approval. See [sandbox conversation and VM resume](/docs/sandboxes/#resume-a-conversation-or-vm). Saving or deleting conversation history does not delete the VM or extend its disk-retention deadline.
+Managed sandbox sessions keep their sandbox source. `caudra --session ID` resolves it before it validates the remote workspace, and a paused VM resumes only after you approve it. See [sandbox conversation and VM resume](/docs/sandboxes/#resume-a-conversation-or-vm). Saving or deleting conversation history does not delete the VM or extend its disk-retention deadline.
 
 Resuming a session bound to a managed sandbox needs `experimental.sandboxes`, and one bound to a direct remote workspace needs `experimental.remote_workcell`. The rule covers `--continue`, `--session`, the session picker, the SDK, and ACP. Without the switch, resume fails with an error and never falls back to local execution. The session data stays intact, so the session resumes once the switch is on. See [Experimental features](/docs/configuration/#experimental-features).
 
@@ -20,8 +20,8 @@ another Caudra process fails before the agent starts or executes tools. Sessions
 with different IDs can run together, including background tabs in one TUI.
 
 Caudra releases ownership on normal exit, process termination, or a crash. A
-running process that has stopped responding still owns its session. Forking an
-active session remains available because the child receives a new ID.
+running process that has stopped responding still owns its session. You can
+still fork an active session, because the child gets a new ID.
 
 On Linux and macOS, with the experimental
 [web server](/docs/serve/#take-over-a-session) on, a browser signed in to it
@@ -30,7 +30,7 @@ its tab with a notice, and the server opens it at once, so `caudra --session <id
 then reports the session in use. When no browser opens the session within a
 minute, the server closes it again, and the TUI can open it. Unsaved workbench
 edits, and a sandbox transfer or workspace change under way, keep the session in
-the TUI, also when they start while the TUI saves the session. Other programs
+the TUI, even when they start while the TUI saves the session. Other programs
 that hold a session, such as `caudra acp`, cannot be asked to let go of it.
 
 A session is recorded once it holds something worth keeping, such as a prompt, a
@@ -49,7 +49,7 @@ In the TUI and [stream-JSON SDK](/docs/headless/#background-tasks), tasks and sh
 
 Tasks wait for their final result by default. The model passes `background: true` for independent work, and you can promote a running task with `/tasks background`. A `batch` still waits for tasks that wait, so each task that should return early needs its own `background: true`.
 
-A shell command waits for up to 10 minutes. A command still running then moves to the background as a shell job: it is not restarted or stopped, the call returns a receipt with the output so far, filtered like a final result, and the result arrives like any other background result. The command keeps its `timeoutSec` deadline, so `timeoutSec` only says how long the command may run. The model passes `background: true` to start a server, a watcher, or a long build in the background at once. Change the wait with:
+A shell command waits for up to 10 minutes. A command still running then moves to the background as a shell job. Caudra does not restart or stop it. The call returns a receipt with the output so far, filtered like a final result, and the result arrives like any other background result. The command keeps its `timeoutSec` deadline, so `timeoutSec` only says how long the command may run. The model passes `background: true` to start a server, a watcher, or a long build in the background at once. Change the wait with:
 
 ```toml
 [agent]
@@ -60,7 +60,7 @@ One Caudra process runs at most 32 foreground shell commands at once, across eve
 
 A moved command keeps its row in `/shells`, and `/tasks cancel <task_id>` stops it. Every 30 minutes a background shell runs, the agent waiting on it is asked whether the command [still deserves the wait](/docs/context/#long-running-background-shells).
 
-One-shot `--print` always waits: tasks and shell commands have no `background` argument, and every shell command waits for termination with no limit. Use the TUI, [ACP](/docs/acp/#subagents-and-background-tasks), or the persistent stream-JSON SDK for background work.
+One-shot `--print` always waits. Its tasks and shell commands have no `background` argument, and every shell command waits until it ends, with no limit. Use the TUI, [ACP](/docs/acp/#subagents-and-background-tasks), or the persistent stream-JSON SDK for background work.
 
 ### Results and continuation
 
@@ -94,7 +94,7 @@ The main agent can send a running agent task a message with `task_control` `guid
 
 Settled tasks and background shell jobs are archived with the session once delivery is complete. Finished history does not consume live admission capacity. In either modal, `Ctrl+O` loads older archived entries and `Ctrl+R` returns to recent history. Details and task transcripts load on demand. Old IDs, results, and continuation history remain available until the session is deleted or removed by retention. The model can page history with the `next` cursor returned by `task_control list`, passing it as `before` on the next call.
 
-Shell results retain Workcell's output bounds and filtering. A truncated result can include a `tool_output` reference for the retained output, which is not an unlimited process log. Saved references remain usable after history reloads and forks.
+Shell results keep Workcell's output bounds and filtering. A truncated result can include a `tool_output` reference for the retained output, which is not an unlimited process log. Saved references remain usable after history reloads and forks.
 
 ### Deferred questions
 
@@ -138,7 +138,7 @@ Subagents and workflow agents can own asynchronous shell jobs, even when their p
 
 Stopping all session tasks and workflows cancels owned work and suppresses automatic continuation, including late reports and completion notices. A new user turn re-enables continuation. See [Stop and replace](/docs/queue/#stop-and-replace) for TUI controls.
 
-Switching TUI tabs leaves the owning session open. Quitting Caudra stops a session's turn, children, and shell commands, marks them interrupted, and then saves and releases the session. Background work is session-owned, not a daemon or a promise to keep executing after exit. See [Resuming after a restart](#resuming-after-a-restart) for what happens when the session opens again.
+Switching TUI tabs leaves the owning session open. Quitting Caudra stops a session's turn, children, and shell commands, marks them interrupted, and then saves and releases the session. Background work belongs to the session, so it stops when Caudra exits rather than running on as a daemon. See [Resuming after a restart](#resuming-after-a-restart) for what happens when the session opens again.
 
 ## Resuming after a restart
 
@@ -183,7 +183,7 @@ A single-session move retains that session's own counters but leaves the shared 
 
 Before a whole-project rename, stop other Caudra processes using the source directory, including ephemeral runs. Caudra drains the invoking runtime's usage writes before committing the move and aborts if that drain fails. Only ledger rows present at the relocation transaction are reattributed. There is no permanent redirect, so new work started at the old directory records usage there again.
 
-Session IDs and conversations are preserved. Active source plans and approvals are detached. A running [automation](/docs/automations/#storage) firing blocks the move. So does a pending revert of a moving session, or a pending [file revert](#file-revert) of another session in the source directory. Another session's conversation revert does not block it, and pending reverts of sessions already in the destination never do. The move interrupts the session's waiting firings and disarms its project automations, whose scripts belong to the old directory. User automations stay armed. Files are not moved, and file changes made before the move can no longer be reverted. If moving live tabs requires a project environment reload, Caudra exits after committing and asks you to run `caudra --continue` from the destination.
+The move keeps session IDs and conversations, and detaches active source plans and approvals. A running [automation](/docs/automations/#storage) firing blocks the move. So does a pending revert of a moving session, or a pending [file revert](#file-revert) of another session in the source directory. Another session's conversation revert does not block it, and pending reverts of sessions already in the destination never do. The move interrupts the session's waiting firings and disarms its project automations, whose scripts belong to the old directory. User automations stay armed. Files are not moved, and file changes made before the move can no longer be reverted. If moving live tabs requires a project environment reload, Caudra exits after committing and asks you to run `caudra --continue` from the destination.
 
 ### Other checkouts of a repository
 
@@ -193,7 +193,7 @@ Checkouts of one git repository share memory notes and plans. `/sessions` lists 
 
 Run `caudra --ephemeral` for a session that leaves no session record behind. Set `storage.ephemeral = true` to make this the default.
 
-Caudra creates a private temporary state root under `XDG_RUNTIME_DIR` or the [scratch directory](/docs/configuration/#directory-layout). Session rows, tool outputs, file change records, input history, and stashed prompts use that root. It is removed when Caudra exits through its normal success or error paths. A forced process kill can leave the temporary root for the operating system to clean up.
+Caudra creates a private temporary state root under `XDG_RUNTIME_DIR` or the [scratch directory](/docs/configuration/#directory-layout). Session rows, tool outputs, file change records, input history, and stashed prompts use that root. Caudra removes it when it exits, whether the run succeeded or ended with an error. A forced process kill can leave the temporary root for the operating system to clean up.
 
 Credentials, configuration, trust, model preferences, plans, memory notes, and logs keep their normal persistent locations. Project and global permission decisions remain durable. Ephemeral mode starts with an empty session store, so saved sessions and the persisted tab layout are unavailable during that run. The [automation inspector](/docs/automations/#other-sessions) lists other sessions from that store too, so an ephemeral run and the sessions outside it never see each other's automations.
 
@@ -205,9 +205,9 @@ What the run spends is still recorded in the persistent [usage ledger](/docs/tok
 
 A new session is named from its first prompt right away, trimmed to 100 characters at a word boundary, so it is findable in the session picker before the first reply arrives.
 
-While the turn runs, the Title job asks its resolved model for a better name and replaces the trimmed text in place. Title follows Fast when unbound. That request is detached from the turn: it never delays a reply, and a failure or timeout leaves the trimmed title standing. It happens once per session, on the first prompt only.
+While the turn runs, the Title job asks its resolved model for a better name and replaces the trimmed text in place. When Title has no binding of its own, it follows the Fast job. That request runs apart from the turn. It never delays a reply, and a failure or timeout leaves the trimmed title in place. It happens once per session, on the first prompt only.
 
-A title you set yourself is never overwritten. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
+Caudra never overwrites a title you set yourself. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
 
 Choose its assignment from the Title row in `/model`, described in [Providers](/docs/providers/#model-jobs). Set `agent.generate_titles = false` to keep the trimmed prompt and skip the request.
 
@@ -225,7 +225,7 @@ The session picker lists pinned sessions right after the current one, in their p
 
 Click `⋮` in the gutter beside a prompt, a reply, reasoning, or a tool call to open Message Actions. Right-clicking the message also works when the terminal forwards it. Clicks in the message body still select text, expand reasoning, and interact with tool output.
 
-The first line of the menu says when the message was sent, or when the tool call started, with its date when that was not today. A tool call that ended a model request also shows the request's tokens and cost, such as `136k↑ 872↓ $0.055`. Card headers do not show either. A restored session reads each time from the message's saved ID. Usage shows only for requests made since the session was opened.
+The first line of the menu says when the message was sent, or when the tool call started, with its date when that was not today. A tool call that ended a model request also shows the request's tokens and cost, such as `136k↑ 872↓ $0.055`. Card headers do not show either. In a restored session, the time comes from the message's saved ID. Usage shows only for requests made since the session was opened.
 
 For a reply, reasoning, or tool call, the next line names the model that wrote it and the thinking level its request carried, such as `anthropic/claude-opus-5-5 · thinking high`. A model without thinking levels shows only its name. Messages saved before Caudra recorded the model have no model line. See [Switch models while work runs](/docs/commands/#switch-models-while-work-runs) for the rows that mark a change.
 
@@ -239,7 +239,7 @@ In the main chat, the menu offers:
 
 **Revert both** and **Revert files** appear only when a [file revert](#file-revert) can run from that message. Otherwise the menu title says why. Revert and unrevert require every live session in the workspace to be idle. Active shell commands and subagents also block them. Forking never starts a model request.
 
-`/fork` forks without the menu. When the session is idle, it forks at the latest message, so the child gets the whole conversation. While a turn is running, it forks at the prompt that started the turn: the child stops before that prompt and gets it in its composer, and the running turn carries on in the parent. A prompt you send to steer the turn counts as a new prompt, so the fork stops before it. With no message to fork at, `/fork` says `Nothing to fork yet`.
+`/fork` forks without the menu. When the session is idle, it forks at the latest message, so the child gets the whole conversation. While a turn is running, it forks at the prompt that started the turn. The child stops before that prompt and gets it in its composer, and the running turn carries on in the parent. A prompt you send to steer the turn counts as a new prompt, so the fork stops before it. With no message to fork at, `/fork` says `Nothing to fork yet`.
 
 A message from the turn that is still running shows its details now, and the actions once the turn is saved. A subagent's transcript has the same `⋮` on its messages, with the details and no actions, because fork and revert work from the main chat.
 
@@ -251,9 +251,9 @@ A message from the turn that is still running shows its details now, and the act
 | Assistant text | Includes the selected text item | Empty |
 | Reasoning | Includes the selected reasoning item | Empty |
 | Completed tool | Includes the call and result | Empty |
-| Incomplete tool call | Includes the call; history repair supplies an unavailable result | Empty |
+| Incomplete tool call | Includes the call, and history repair supplies an unavailable result | Empty |
 
-The child receives a new session ID and a title such as `Original title (fork #1)`. It copies the selected ancestor path, reachable tool outputs and subagent histories, and model and execution settings, including the current permission mode (Ask, Auto, or YOLO). That mode stays with the child when it opens in another tab or moves to another worktree. It also holds the parent's [file change records](#file-revert), so the child can revert files too, and it copies no file data. It gets its own copy of the parent's [plan](/docs/tools/#plan), ready to implement if the parent's was. If that copy fails, the child starts without a plan and Caudra shows a warning. Usage totals, goals, queues, pending revert state, and conversation permission rules start clean. So do [automations](/docs/automations/#storage): the child copies none of their bindings, args, state, or firings. [Autopilot](/docs/autopilot/) starts disengaged in the child, with an empty decision log.
+The child receives a new session ID and a title such as `Original title (fork #1)`. It copies the selected ancestor path, reachable tool outputs and subagent histories, and model and execution settings, including the current permission mode (Ask, Auto, or YOLO). That mode stays with the child when it opens in another tab or moves to another worktree. It also holds the parent's [file change records](#file-revert), so the child can revert files too, and it copies no file data. It gets its own copy of the parent's [plan](/docs/tools/#plan), ready to implement if the parent's was. If that copy fails, the child starts without a plan and Caudra shows a warning. Usage totals, goals, queues, pending revert state, and conversation permission rules start clean. So do [automations](/docs/automations/#storage). The child copies none of their bindings, args, state, or firings. [Autopilot](/docs/autopilot/) starts disengaged in the child, with an empty decision log.
 
 Subtasks are different from user-created forks. They share the root conversation's permission rules. Resuming that root restores its rules, while `/new` starts a clean root.
 
@@ -271,7 +271,7 @@ The new Caudra starts with only `--session` and the environment of the host's sh
 
 Retained tool output belongs to one session and is stored compressed in the session database, `caudra.db`. An output ID can be read or searched only from its owning session. Retained outputs expire only through [retention](#retention).
 
-Each retained output is capped at 32 MiB. Deleting or trimming a session deletes its retained outputs in the same transaction. A fork copies the outputs referenced by its selected ancestor path and reachable subagent histories into the child session as part of the child's first save, preserving their opaque IDs there. If an output cannot be copied, the fork is not saved.
+Each retained output is capped at 32 MiB. Deleting or trimming a session deletes its retained outputs in the same transaction. A fork copies the outputs referenced by its selected ancestor path and reachable subagent histories into the child session as part of the child's first save, and keeps their opaque IDs there. If an output cannot be copied, the fork is not saved.
 
 An output that nothing in its session's conversation, subagent transcripts, or rewind archives refers to, such as one saved by a turn that was cancelled before it recorded the call, is deleted by the [sweep](#retention) seven days after it was saved.
 
@@ -306,7 +306,7 @@ Policies use the vocabulary of `restic forget`. A session is kept when any rule 
 | `keep_within = "90d"` | every session active within the duration |
 | `keep_within_hourly` ... `keep_within_yearly = "7d"` | one session per period within the duration |
 
-Activity is the later of the last write and the last open. Calendar rules use natural boundaries in the local time zone: hours on the hour, days at midnight, ISO weeks from Monday. Durations are a sequence of `y`, `m`, `d`, and `h` parts, for example `2y5m7d3h`. `w` is not accepted, write `7d`.
+Activity is the later of the last write and the last open. Calendar rules use natural boundaries in the local time zone: hours on the hour, days at midnight, ISO weeks from Monday. Durations are a sequence of `y`, `m`, `d`, and `h` parts, for example `2y5m7d3h`. `w` is not accepted, so write `7d`.
 
 The policy is evaluated per working directory by default, so one busy project cannot starve another project of its kept sessions. Pinned sessions, sessions open in any Caudra process, sessions with a pending revert, and sessions with activity in the future are always kept.
 
@@ -322,7 +322,7 @@ forget = {}
 
 To keep the twenty most recently active sessions of every directory in full and strip the artifacts of anything older than ninety days, set `trim = { keep_last = 20, keep_within = "90d" }`. To delete sessions after two years, set `forget = { keep_within = "2y" }`. Set `sweep_interval_hours = 0` to run retention only through the CLI.
 
-The sweep runs on a background thread once per interval while the TUI is open. It trims, forgets, and then prunes: due cleanup jobs run, orphaned artifact directories, unreferenced tool outputs, and image and PDF files no saved session, archive, or backup refers to are removed once seven days old, the file change records of deleted sessions older than seven days are released, each change store is trimmed to its size budget, the write-ahead log is checkpointed, and free pages are returned to the filesystem. With the policies left empty the sweep only prunes, which reclaims space and leaves session data alone. Every step is transactional or idempotent, so an interrupted sweep leaves nothing inconsistent.
+The sweep runs on a background thread once per interval while the TUI is open. It trims, forgets, and then prunes. Pruning runs due cleanup jobs and removes orphaned artifact directories, unreferenced tool outputs, and image and PDF files that no saved session, archive, or backup refers to, once they are seven days old. It also releases the file change records of deleted sessions older than seven days, trims each change store to its size budget, checkpoints the write-ahead log, and returns free pages to the filesystem. With the policies left empty the sweep only prunes, which reclaims space and leaves session data alone. Every step is transactional or idempotent, so an interrupted sweep leaves nothing inconsistent.
 
 A schema migration prunes as its last step. Rewriting rows puts the pages they occupied on the free list, so an upgrade that skipped this could leave the file larger than the data it holds until the next sweep came due.
 
@@ -334,7 +334,7 @@ Retention never removes spending records. What a session cost is written to a se
 
 ## Search past sessions
 
-`Ctrl+F` opens the search on the current chat, and `/search [words]` opens it on this project's past sessions with the words already typed, and `/search chat` or `/search all` opens it on This chat or All projects instead. One modal holds three tabs, and `Tab` or `Shift+Tab` moves between them while keeping what you typed. `Alt+1` to `Alt+3` jump straight to a tab.
+`Ctrl+F` opens the search on the current chat. `/search [words]` opens it on this project's past sessions with the words already typed, and `/search chat` or `/search all` opens it on This chat or All projects instead. One modal holds three tabs, and `Tab` or `Shift+Tab` moves between them while keeping what you typed. `Alt+1` to `Alt+3` jump straight to a tab.
 
 | Tab | Searches | Matching |
 |-----|----------|----------|
@@ -363,13 +363,13 @@ The index fills lazily. While the TUI is open, a background thread indexes saved
 
 ## What the state directory holds
 
-`/storage` shows where the disk went. A proportional bar splits the state directory between the session database, which holds retained tool outputs too, file change records, archives, and the images and PDFs in the media store, and a legend gives each one its exact size. Below it, the database section reports file and write-ahead log sizes, free pages that a prune would reclaim, and the session and item counts behind them.
+`/storage` shows what uses the disk space. A proportional bar splits the state directory between the session database, file change records, archives, and the images and PDFs in the media store, and a legend gives each part its exact size. The session database also holds retained tool outputs. Below it, the database section reports file and write-ahead log sizes, free pages that a prune would reclaim, and the session and item counts behind them.
 
 The change record section lists the stores largest first, one per workspace directory, with their size, object count, records, holding sessions, open records, and pending reverts. A store whose directory is gone, or that no session works in any more, shows its key instead. A store that no existing session holds is marked as orphaned rather than hidden. `/storage all` lists every store instead of the largest few, and the footer command toggles between them. When file revert is unavailable for the current session, the modal says why.
 
 Measuring walks the stores on disk, so the modal opens immediately and fills in when the walk finishes. The same figures are available without the TUI from `caudra storage stats` and `caudra storage snapshots`.
 
-Recording keeps each store near its [size budget](#limits) on its own. To reclaim more, trim the sessions that use a store: `caudra storage trim <ID>`. Trimming releases the session's local file change records and drops its retained tool outputs, rewind archives, the journals and timelines of its workflow runs, and the firings, actions, and script versions of its [automations](/docs/automations/#storage). The conversation stays and stays resumable, and the automations keep their bindings and state. Records that another session still holds, such as a fork, stay in the store, and the rest are deleted. Pinned sessions are refused and a session open in another process is skipped, so the command is safe to run while Caudra is up. Add `--dry-run` to see the session and its artifact size first.
+Recording keeps each store near its [size budget](#limits) on its own. To reclaim more, trim the sessions that use a store: `caudra storage trim <ID>`. Trimming releases the session's local file change records and drops its retained tool outputs, rewind archives, the journals and timelines of its workflow runs, and the firings, actions, and script versions of its [automations](/docs/automations/#storage). The conversation stays and can still be resumed. The automations keep their bindings and state. Records that another session still holds, such as a fork, stay in the store, and the rest are deleted. Pinned sessions are refused and a session open in another process is skipped, so the command is safe to run while Caudra is running. Add `--dry-run` to see the session and its artifact size first.
 
 ## Conversation revert
 

@@ -5,11 +5,11 @@ description: "File explorer, editor, source control, and search beside the trans
 
 The workbench combines a file explorer, tabbed editor, source control, project search, and sandbox file transfers. It takes over the terminal beside the transcript, so you can read a file, stage a change, or point the agent at an exact line without leaving Caudra.
 
-Press `Ctrl+X w` to open it, or run `/workbench`. `Esc` or `Ctrl+X w` goes back to the transcript. `Esc` drops a live selection in the editor first, so leaving from one takes a second press. Leaving an active Transfer view waits for cancellation and cleanup. The session keeps running while the workbench is on screen.
+Press `Ctrl+X w` to open it, or run `/workbench`. `Esc` or `Ctrl+X w` goes back to the transcript. If the editor has a selection, the first `Esc` clears it and a second press returns to the transcript. Leaving an active Transfer view waits for cancellation and cleanup. The session keeps running while the workbench is on screen.
 
 ## Layout
 
-A sidebar on the left, tabs and a buffer on the right, one status row along the bottom.
+The sidebar is on the left, tabs and a buffer are on the right, and a status row runs along the bottom.
 
 ```
 ┌─────────────────┬───────────────────────────────┐
@@ -22,13 +22,13 @@ A sidebar on the left, tabs and a buffer on the right, one status row along the 
 └─────────────────────────────────────────────────┘
 ```
 
-`Ctrl+X b` hides the sidebar. `Ctrl+X -` and `Ctrl+X =` change its width, and you can drag the divider with the mouse. On a terminal too narrow for both panes the sidebar drops out and the editor keeps the room.
+`Ctrl+X b` hides the sidebar. `Ctrl+X -` and `Ctrl+X =` change its width, and you can drag the divider with the mouse. On a terminal too narrow for both panes, the sidebar is hidden and the editor uses the available width.
 
 `Tab` and `Shift+Tab` move between the sidebar and the editor. `Ctrl+X 1`, `Ctrl+X 2`, and `Ctrl+X 3` switch the sidebar to the explorer, source control, or search, and put the cursor there. The `FILES`, `GIT`, and `FIND` labels in the sidebar header do the same thing with the mouse.
 
 ## Mouse
 
-The workbench takes the mouse the way an IDE does.
+Use the mouse to open files, select text, and control the panes:
 
 | Action | Result |
 |--------|--------|
@@ -60,21 +60,21 @@ The workbench takes the mouse the way an IDE does.
 
 In the buffer, click to place the cursor and drag to select. A drag that runs past the top or bottom edge scrolls the buffer and keeps the selection growing. Click twice to take the word under the pointer, three times to take the whole line. Letting go puts whatever is selected on the system clipboard, so `Ctrl+C` is a second way rather than the only one. `Shift+Delete` and `Backspace` also work on that selection.
 
-In source control, in search, and in the `Ctrl+P` file picker, one click does whatever `Enter` would have done to that row, so a folder or a section folds and everything else opens for good.
+In source control, search, and the `Ctrl+P` file picker, one click has the same effect as `Enter` on that row. A folder or section folds, and everything else opens in a persistent tab.
 
 Whatever the pointer rests on is highlighted, so you can see what a click would hit. A row that is already selected is left as it is.
 
 A pane whose content runs past its bottom gives up its last column to a scrollbar, so you can see how much is off screen. Panes that fit keep their full width, and setting `ui.scrollbar` to `false` turns the bars off here as it does everywhere else.
 
-The bar is also a handle. Press the thumb and drag it and the pane follows. Press the track anywhere else and the thumb jumps there and stays held, so one press covers both the coarse move and the fine one. Sliding off the column does not drop the drag. A short track over a long file is hundreds of lines per row, so hold `Alt` while dragging to cover an eighth of the distance and land on the line you wanted. The editor shows which line the thumb is on while you drag it.
+Drag the scrollbar thumb to scroll the pane. Press elsewhere on the track to move the thumb there, then keep dragging to adjust the position. Moving the pointer outside the column does not stop the drag. On a long file, each track row can represent hundreds of lines. Hold `Alt` while dragging to cover an eighth of the distance for finer control. The editor shows which line the thumb is on while you drag it.
 
 Dragging a bar moves the window and leaves the cursor where it was, the way scrolling a buffer does. The next arrow key pulls the window back to it.
 
 ### Touch
 
-Touch handling widens the strip a press on a scrollbar may land on to three columns, so a fingertip can reach a bar that is still painted one column wide. It also moves the content one line per wheel event rather than `ui.mouse_scroll_lines`, which keeps the text under your finger as you drag.
+Touch handling widens the scrollbar's touch target to three columns while keeping the visible bar one column wide. It also moves the content one line per wheel event rather than `ui.mouse_scroll_lines`, which keeps the text under your finger as you drag.
 
-Caudra turns it on by itself when it finds Termux around it, which works when Caudra runs on the phone. Reaching Caudra on another machine by SSH is the more common way to use a phone as a terminal, and no Termux variable survives that trip, so set `ui.touch` to `on` in the config on the host you connect to. Set it to `off` for a Bluetooth mouse in Termux.
+Caudra turns touch handling on automatically when it detects Termux, which works when Caudra runs on the phone. Using SSH to reach Caudra on another machine is more common, but the Termux variable is not passed through SSH. Set `ui.touch` to `on` in the config on the host you connect to. Set it to `off` for a Bluetooth mouse in Termux.
 
 Termux reports a finger drag as wheel events, so a thumb cannot be dragged with a finger. Tap the track and the pane jumps to that point. Text selection stays with the terminal, where a long press already handles it, so Caudra starts no selection of its own while touch handling is on.
 
@@ -82,9 +82,9 @@ Termux reports a finger drag as wheel events, so a thumb cannot be dragged with 
 
 Every explorer row and every tab carries a `⋮` at its left. Click it to open a menu for that row or tab. The right button does the same from anywhere on the row or the tab, and `Ctrl+X .` opens the menu over whatever the cursor is already on. Opening a tab menu leaves the file on screen alone.
 
-Arrow keys walk the menu, `Home` and `End` jump to either end, `Enter` takes the highlighted item, and `Esc` closes it. A press off the panel closes the menu and is swallowed, so the press that dismisses a menu does not also act on what is under it.
+Arrow keys move through the menu, `Home` and `End` jump to either end, `Enter` selects the highlighted item, and `Esc` closes it. Clicking outside the panel closes the menu without acting on what is underneath.
 
-An explorer row offers Open, New File, New Folder, Copy Path, Copy Relative Path, Send to Composer, Rename, and Delete. A folder has no Open, because pressing one expands it. Something new lands inside the folder you asked from, and beside the file you asked from. A row under [files outside the project](#files-outside-the-project) can offer less, as that section explains. The header of an explorer section offers [Add Folder](#folders-of-your-own).
+An explorer row offers Open, New File, New Folder, Copy Path, Copy Relative Path, Send to Composer, Rename, and Delete. A folder has no Open, because pressing one expands it. New files and folders are created inside the selected folder, or beside the selected file. A row under [files outside the project](#files-outside-the-project) can offer fewer actions, as that section explains. The header of an explorer section offers [Add Folder](#folders-of-your-own).
 
 Rename, New File, and New Folder ask for a name in the status row, and a rename starts from the name the path already has. `Enter` commits and `Esc` cancels. A name that is empty, holds a path separator, or is already taken is refused with the reason in the status row, and what you typed stays in the box to be corrected.
 
@@ -92,7 +92,7 @@ Delete is permanent, with no trash to recover from. The question says what goes:
 
 A tab offers Close, Close Others, Close to the Right, Close Saved, and Close All, along with Keep Open for a preview tab, Save for a tab with unsaved edits, and Reveal in Explorer. A diff tab has no file behind it, so it offers none of the items that name one.
 
-A batch close stops at the first tab with unsaved changes and asks about that tab alone. Answering the question carries on through the rest. Cancelling it, or a save that fails, drops the tabs still queued behind it.
+A batch close stops at the first tab with unsaved changes and asks about that tab alone. Answering the question continues closing the remaining tabs. Cancelling it, or a save that fails, leaves the remaining tabs open.
 
 ## Explorer
 
@@ -100,9 +100,9 @@ Arrow keys walk the tree. `Right` and `Enter` expand a directory or open a file,
 
 A rule runs down each level of indent, so a name three folders deep says which folder it belongs to. Folders holding nothing but one folder share a row, the way `src/main/java` reads as one step rather than three. Opening that row opens the last folder on it.
 
-Rows carry three marks. On the left, a `⋮` that opens the [context menu](#context-menu) for that path. It sits ahead of the indent rules, so the marks line up in one column however deep the tree runs. On the right, the source control letter for that path: `M` modified, `A` added, `D` deleted, `U` untracked, `!` conflicted. The name takes the colour of that letter, and a folder you have closed carries the loudest mark under it, so a conflict is visible before you open anything. Files that changed on disk while the workbench was open are marked as well, which in practice means the ones Caudra wrote.
+Rows carry three marks. On the left, a `⋮` opens the [context menu](#context-menu) for that path. It sits before the indent lines, so the marks line up in one column at every tree depth. On the right, a source control letter shows the path's state: `M` modified, `A` added, `D` deleted, `U` untracked, `!` conflicted. The name takes the colour of that letter, and a closed folder shows the highest-priority mark among its contents, so a conflict is visible before you open it. Files that changed on disk while the workbench was open are marked as well, which in practice means the ones Caudra wrote.
 
-Paths the repository ignores are listed and drawn back, so a build directory is somewhere you can still look without it competing with your source.
+Paths the repository ignores are listed but dimmed, so you can still browse a build directory while source files remain more visible.
 
 In a remote workspace, the top-level entries arrive first and the rest of the tree fills in as listing pages arrive. Listing reads file metadata rather than file contents, so a large binary or source map cannot prevent other files from appearing. A partial listing keeps the entries already received and reports that the result is incomplete. Opening or changing a file performs its own checks.
 
@@ -125,7 +125,7 @@ A folder that does not exist yet is left out until it does.
 
 The section starts folded. Click its header, or press `Enter` on it, to unfold it. Once there is more than one section, the project has a header as well, and every section folds, resizes, and scrolls on its own. Drag a header to resize the section above it, the way [source control](#source-control) works, or press `Ctrl+X ↑` and `Ctrl+X ↓` to resize the section the cursor is in. `Up` and `Down` walk from the last row of one section onto the next header, and `Left` and `Right` on a header fold and unfold it. `C` and `FOLD` fold only the section the cursor is in.
 
-A file opens as what it is. A policy file Caudra has loaded opens in the editor that checks it, as [Edit source](/docs/permissions/#editing-policy-sources) does. This session's plan opens in a tab named `Plan`, and a note in a tab named after the note, as they do from `Ctrl+O` and `/memory`. Anything else opens as an ordinary file. These folders are watched like the project, so a change made elsewhere reaches the tree and any open tab.
+A policy file Caudra has loaded opens in the editor that checks it, as [Edit source](/docs/permissions/#editing-policy-sources) does. This session's plan opens in a tab named `Plan`, and a note in a tab named after the note, as they do from `Ctrl+O` and `/memory`. Anything else opens as an ordinary file. These folders are watched like the project, so a change made elsewhere reaches the tree and any open tab.
 
 A folder at the top of the section cannot be renamed or deleted, because Caudra decides where it is. Search, `Ctrl+P`, and source control cover only the project.
 
@@ -151,7 +151,7 @@ Cut is `Shift+Delete`, not `Ctrl+X`. `Ctrl+X` is Caudra's leader everywhere, inc
 
 `Ctrl+X z` wraps long lines onto more rows instead of leaving them off to the right. A wrapped line breaks between words, keeps its number in the gutter on the first row only, and ignores the sideways pan, because the pane is already showing every column it has. The workbench remembers the setting per project.
 
-Files the editor cannot take still open. Binaries, files over 8 MiB, and files that are not valid UTF-8 open read-only, and the status row says which of the three it is.
+Binaries, files over 8 MiB, and files that are not valid UTF-8 open read-only. The status row explains which restriction applies.
 
 Supported local image files open as pictures. Use `+` and `-` to zoom, `0` to fit, `1` for actual-size inspection, and the arrow keys to pan. The wheel zooms around the pointer, and dragging pans. Press `s` to switch between smooth and nearest-neighbour sampling. Each image tab keeps its own view while open. See [Images](/docs/markdown/#images) for rendering modes and the limits of character graphics.
 
@@ -161,7 +161,7 @@ The workbench watches the project while it is open. A file that changes on disk 
 
 A tab with unsaved edits keeps them and raises a conflict instead. The status row says so, and `Ctrl+R` resolves it by throwing the buffer away and taking what is on disk. `Ctrl+S` refuses a stale save instead of overwriting the other writer's changes. Copy any edits you want to keep before reloading.
 
-Bursts of writes settle before the panes react, so a build or a `git checkout` costs one refresh rather than one per file.
+The workbench waits for a burst of writes to finish before refreshing the panes, so a build or a `git checkout` causes one refresh rather than one per file.
 
 The watch covers the project and stops while the workbench is closed. A file outside the project, such as the [plan](#plans-memory-notes-and-prompt-drafts), reloads when the agent's own tool call writes it, under the same rules. Reopening the workbench rereads every tab whose file changed while it was closed, and so does opening a file that already has a tab.
 
@@ -169,9 +169,9 @@ If a remote watch cannot start, browsing and manual refresh remain available. Th
 
 ## Rendered Markdown
 
-A Markdown file can be read the way the transcript shows Markdown, with headings, lists, tables, and code blocks drawn out and the syntax gone. `Ctrl+X v` switches the active tab between its source and its rendered view. The tab's [context menu](#context-menu) does the same with `Show Rendered` or `Show Source`, whichever view is hidden. Files ending in `.md` or `.markdown` have a rendered view, and so does the [prompt draft](#plans-memory-notes-and-prompt-drafts).
+A Markdown file can use the same rendering as the transcript, with headings, lists, tables, and code blocks displayed without their Markdown syntax. `Ctrl+X v` switches the active tab between its source and its rendered view. The tab's [context menu](#context-menu) does the same with `Show Rendered` or `Show Source`, whichever view is hidden. Files ending in `.md` or `.markdown` have a rendered view, and so does the [prompt draft](#plans-memory-notes-and-prompt-drafts).
 
-The rendered view is for reading. The arrow keys, `PageUp`, `PageDown`, `Home`, `End`, the wheel, and the scrollbar move it, and typing flashes that it is read-only. Each view opens at the same point through the document that the other one showed, and the cursor stays where you left it in the source. A reload, a theme change, or a resize shows up in the view at once. On a file, `Ctrl+X Enter` sends a mention without a line number, because the rendered view has no cursor.
+The rendered view is for reading. Use the arrow keys, `PageUp`, `PageDown`, `Home`, `End`, the wheel, or the scrollbar to scroll. Typing shows a read-only notice. Each view opens at the same point in the document as the other view, and the cursor stays where you left it in the source. A reload, theme change, or resize updates the view immediately. On a file, `Ctrl+X Enter` sends a mention without a line number, because the rendered view has no cursor.
 
 Select in the rendered view the way you select in the source: drag, click twice for a word, or click three times for a drawn row. Letting go copies the [Markdown source](/docs/markdown/#copying) behind the selection, as in the transcript, and `Ctrl+C` copies it again. After `Ctrl+A`, a copy gives back the tab's text exactly as it stands, with unsaved edits and its own line endings. `Esc` drops the selection. `Shift+Delete` and `Ctrl+X x` flash that the view is read-only, because a cut would delete source you cannot see.
 
@@ -213,7 +213,7 @@ Rows in `GRAPH` carry a rail glyph: `●` for a commit on the chain of first par
 
 `Enter` on a commit opens it into the paths it changed, laid out as a tree under it and marked with the same git letters the change sections use. `Enter` on one of those paths opens the diff for that path alone, read against the commit's first parent. Only the path you open is read, so a commit touching hundreds of files costs one tree walk to list and one file to show. The listing stops at 100 paths and says so.
 
-A row has width for a subject and no more, so a commit whose message says more than its subject carries a `¶` after it. `D` on a commit opens the whole message as a read-only tab: the hash, who wrote it and when, the parents it was built on, the message laid out as it was written, and the paths it touched. The tab is ordinary text, so `Ctrl+F` searches it and `Ctrl+C` copies from it. Long lines are left alone rather than rewrapped, because a message may hold a code fence or a table; `Ctrl+X z` wraps them if you would rather read it that way.
+Each row shows only the commit subject. A commit with a longer message has a `¶` after its subject. `D` on a commit opens the whole message as a read-only tab: the hash, who wrote it and when, the parents it was built on, the message laid out as it was written, and the paths it touched. The tab is ordinary text, so `Ctrl+F` searches it and `Ctrl+C` copies from it. Long lines are left alone rather than rewrapped, because a message may hold a code fence or a table. `Ctrl+X z` wraps them if you prefer.
 
 Clicking a closed commit does both at once: it lists the paths and opens the message. Clicking an open one only closes it, and leaves whatever tab you are reading where it is.
 
@@ -251,7 +251,7 @@ A directory outside a repository says so rather than failing.
 
 The first `Enter` runs the search. Once results are current, `Enter` opens the selected row: a file heading opens the top of the file, a match opens that line. Editing the query or a toggle makes the results stale again, so the next `Enter` searches.
 
-The walk respects `.gitignore` and skips `.git`, binaries, and files above the size limit. Results stream in as they are found and stop at 5000 matches, which the pane says out loud rather than pretending the list is complete.
+The walk respects `.gitignore` and skips `.git`, binaries, and files above the size limit. Results stream in as they are found and stop at 5000 matches. The pane reports when it reaches that limit.
 
 ## Transfer
 
@@ -334,7 +334,7 @@ Transfers do not delete destination-only files or synchronize automatically. Ear
 - From the editor with the cursor on a line: `@path/to/file:L42`
 - From the editor with a selection: `@path/to/file:L10-L20`
 
-This is the fastest way to say "look at this" without typing the path or the line numbers. When you send the prompt, Caudra reads the lines a mention names and puts them in the request, so the agent starts with them rather than calling `file_read`.
+This sends a reference without requiring you to type the path or line numbers. When you send the prompt, Caudra reads the lines a mention names and puts them in the request, so the agent starts with them rather than calling `file_read`.
 
 ## Plans, memory notes, and prompt drafts
 
@@ -358,7 +358,7 @@ Two clones of the same repository keep separate layouts.
 
 ## Limits
 
-The workbench is an editor beside an agent, not a replacement for your own. There is no language server, no completion, no split panes, and no modal editing. Search does not replace. Staging is per file. The rendered view is read-only, so edit in the source.
+The workbench provides editing beside the agent. It has no language server, completion, split panes, or modal editing, so keep your own editor for those features. Search does not support replacement. Staging is per file. The rendered view is read-only, so edit in the source.
 
 ## Keys
 

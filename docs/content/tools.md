@@ -5,7 +5,7 @@ description: "Every built-in tool and its parameters."
 
 Caudra ships with 29 built-in tools in this reference. Availability depends on the selected workspace backend.
 
-First-party file, web, shell, index, code, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation. Release builds pin an exact Workcell revision.
+First-party file, web, shell, index, code, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation.
 
 Remote Workcell selection replaces the first-party execution backend. Startup requires the complete compatible catalog and workspace capabilities, even when a tool is disabled for the model. A missing or incompatible remote tool never falls back to local execution. Direct Workcell connections are experimental and require `experimental.remote_workcell = true` and a server compatible with Caudra's pinned Workcell contracts. A matching version label alone does not establish compatibility. See [Remote Workspaces](/docs/remote-workspaces/).
 

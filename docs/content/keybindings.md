@@ -15,11 +15,11 @@ Leader chords are written as two keys below, and every one of them is reachable 
 
 Typing anything takes the focus back, and so does `Esc`. Clicking the transcript gives it the focus, and clicking the composer returns it. The wheel scrolls whatever the pointer is over and leaves the focus where it is. `Ctrl+U`, `Ctrl+G`, and `Ctrl+X b` scroll the transcript wherever the focus sits, and an open modal claims all four navigation keys for itself.
 
-Anywhere a scrollbar is shown it can be dragged. Press the thumb and the surface follows the pointer, press the track anywhere else and the thumb jumps there and stays held. Hold `Alt` while dragging to cover an eighth of the distance, which is what makes a long transcript landable. Dragging the transcript bar shows which message the thumb is on.
+Anywhere a scrollbar is shown it can be dragged. Press the thumb and the surface follows the pointer. Press the track anywhere else and the thumb jumps there and stays held. Hold `Alt` while dragging to cover an eighth of the distance, so you can stop at an exact place in a long transcript. Dragging the transcript bar shows which message the thumb is on.
 
-A modal whose lines run wider than the screen wears a second bar along its bottom border, and drags the same way. `Shift+Left` and `Shift+Right` move it by a column of a table at a time, and a sideways wheel over the modal moves it too. The bar appears only while there is something off the edge to reach.
+A modal whose lines run wider than the screen has a second bar along its bottom border, which drags the same way. `Shift+Left` and `Shift+Right` move it by a column of a table at a time, and a sideways wheel over the modal moves it too. The bar appears only while there is something off the edge to reach.
 
-That bar carries an arrow at each end, and pressing one moves half a screen; an arrow dims once its direction is spent. The arrows are the way across on a phone: Android terminals send no sideways wheel at all, so a swipe that way reports nothing, and a tap is the only gesture left. They are deliberately easy to hit, so a press just above one still counts.
+That bar carries an arrow at each end, and pressing one moves half a screen. An arrow dims once there is nothing more in its direction. On a phone the arrows are the way across: Android terminals send no sideways wheel, so a sideways swipe reports nothing, and a tap is the only gesture left. Their hit area is large, so a press just above one still counts.
 
 Holding `Alt` while turning the wheel scrolls four times as far. A middle-click anchors the view and scrolls it on its own, faster the further you then move the pointer from the mark, until you middle-click again or touch anything else. `ui.scrollbar` set to `false` hides the bars and with them the drag.
 
@@ -441,7 +441,7 @@ Precedence, high to low:
 
 Only single-key bindings can be overridden. Multi-key combinations and non-key rows (like `Type` to filter) cannot.
 
-The `/help` modal and the splash show default labels, not live overrides, but pressing the key still runs the override.
+The `/help` modal and the splash show the default labels rather than live overrides. Pressing the key still runs the override.
 
 ### Recovering from a bad keymap
 

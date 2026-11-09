@@ -7,7 +7,7 @@ Caudra writes one structured JSON record per line to a rotating file. It is on b
 default, stays on your machine, and is the first thing to read when a run does
 something you did not expect.
 
-Read it three ways:
+You can read the log in three ways:
 
 - `/logs` in the TUI, for a live view with fuzzy filtering and expansion.
 - `caudra logs` in a shell, for piping into `jq` or pasting into a bug report.
@@ -20,13 +20,13 @@ separates terms and a record has to match all of them, so `provider retry` finds
 a retry from the provider.
 
 A record shows every field it carries, so a wide one runs past the right margin.
-`w` wraps it onto as many rows as it needs and the arrow keys pan across it, the
-same pair of answers the [Workbench](/docs/workbench/) editor gives a long line.
-The arrow hint appears only while there is something out there to reach.
+`w` wraps it onto as many rows as it needs and the arrow keys scroll horizontally,
+as in the [Workbench](/docs/workbench/) editor.
+The arrow hint appears only when some content is outside the visible area.
 
-`Tab` on a selected record keeps only the records sharing its narrowest id, which
-turns a scattered turn or tool call into a readable sequence. A hint row lists
-the rest. See [Commands](/docs/commands/#logs) for the keys.
+`Tab` on a selected record keeps only the records sharing its narrowest id, so
+you can follow one turn or tool call. A hint row lists the rest. See
+[Commands](/docs/commands/#logs) for the keys.
 
 ## Where the file lives
 
@@ -63,13 +63,13 @@ The `session_id` field tells them apart.
 }
 ```
 
-`target` says which part of Caudra spoke. Events Caudra raises on purpose use one
-of `caudra::agent`, `caudra::provider`, `caudra::tool`, `caudra::mcp`,
+`target` identifies which part of Caudra wrote the record. Events that Caudra
+explicitly logs use one of `caudra::agent`, `caudra::provider`, `caudra::tool`, `caudra::mcp`,
 `caudra::permission`, or `caudra::session`, and those are the ones worth
 filtering on. Anything else, including records from dependencies, carries the
 Rust module path it came from, such as `isahc::handler`.
 
-`fields.event` names the specific thing that happened, and `fields.outcome` is
+`fields.event` names what happened, and `fields.outcome` is
 one of `ok`, `error`, `cancelled`, or `timeout`.
 
 `spans` carries the correlation ids. A record produced while a turn was running
@@ -103,13 +103,13 @@ RUST_LOG=caudra::provider=debug caudra
 
 ## Privacy
 
-Prompt text, model output, and tool input are not written. A prompt is recorded
+Caudra does not write prompt text, model output, or tool input. It records a prompt
 as `prompt_length` and a tool call as its name, its source, and how long it took.
 
-Provider error messages are written in full, because they are usually the only
-thing that explains a failed run and they stay on your machine. A provider that
+Caudra writes provider error messages in full, because they are usually the only
+explanation for a failed run and they stay on your machine. A provider that
 echoes the request back in an error body puts that body in the log, so read the
-file before pasting it into an issue. The collector only ever receives the status
+file before pasting it into an issue. The collector receives only the status
 code.
 
 The opt-ins live under `telemetry`: `log_user_prompts` adds the prompt and
@@ -120,10 +120,11 @@ never written anywhere. Turn them on while debugging and off afterwards.
 
 ## Writing
 
-The writer runs on its own thread and the agent never waits for it. When a burst
-outruns the disk, the newest records are dropped and a warning records how many,
-which keeps a slow disk from slowing a run. Caudra flushes the queue on a clean
-exit and on a panic, so the record that explains a crash reaches the file.
+The writer runs on its own thread and the agent never waits for it. When records
+arrive faster than the disk can write them, the writer drops the newest records
+and logs a warning with the count. This keeps a slow disk from slowing a run.
+Caudra flushes the queue on a clean exit and on a panic, so the record that
+explains a crash reaches the file.
 
 Lua plugins write to the same file through `caudra.log.info|warn|error`. They
 run only when `experimental.lua_plugins` is on. See

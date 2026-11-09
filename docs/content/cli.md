@@ -3,7 +3,7 @@ title: "CLI"
 description: "Flags and subcommands (auth, models, acp, prompt, ...)."
 ---
 
-`caudra` without a subcommand starts the TUI. Subcommands cover auth, models, MCP OAuth, updates, and a few debug helpers. Many flags only apply to one of three run paths: **TUI**, one-shot **`--print`**, or **SDK** (`--print --input-format stream-json`).
+`caudra` without a subcommand starts the TUI. Subcommands cover auth, models, MCP OAuth, updates, and debug helpers. Many flags only apply to one of three run paths: TUI, one-shot `--print`, or SDK (`--print --input-format stream-json`).
 
 ```bash
 caudra [OPTIONS]
@@ -24,7 +24,7 @@ Some flags and subcommands belong to [experimental features](/docs/configuration
 
 ## caudra decisions
 
-Manages [decision endpoints](/docs/providers/#decision-endpoints) and the decision log, and does not start an agent:
+Manage [decision endpoints](/docs/providers/#decision-endpoints) and the decision log without starting an agent:
 
 ```bash
 caudra decisions list
@@ -36,7 +36,7 @@ caudra decisions export --feature permission > decisions.jsonl
 caudra decisions purge --yes
 ```
 
-`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, names any problem, and makes it active, and `use off` turns decisions off. The choice is saved globally, and Caudra processes that are already running keep their endpoint until they restart.
+`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart.
 
 `status` shows effective configuration without contacting the endpoint, including the active `endpoint` name. Reachability is `not_probed`. `stats` prints JSON with counts, errors, latency percentiles and labelled agreement, using the currently configured thresholds. `acted_count` counts the rows whose effect is not `none`, and `last_timestamp` is the newest row's time in epoch seconds. `export` writes JSONL with only labelled questions in laya-evals format. These commands do not enable logging or create a database. The decision log uses tables in `caudra.db`. `purge --yes` deletes recorded decisions and labels from those live tables, leaving sessions, messages, and the shell runs behind shell ETAs intact. It does not erase copies in SQLite free pages, WAL files, or backups.
 
@@ -46,7 +46,7 @@ Labels are partial evidence, not a complete evaluation dataset. Tool-search actu
 
 ## caudra message
 
-Sends and reads [cross-session messages](/docs/messaging/#messages-from-scripts) from scripts. It needs `experimental.cross_session_messaging`, runs on Linux and macOS, and does not start an agent:
+Send and read [cross-session messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.cross_session_messaging` and runs on Linux and macOS:
 
 ```bash
 caudra message publish --topic ci.failures "Build 1042 failed"
@@ -62,7 +62,7 @@ caudra message log --topic 'ci.*' --limit 50 --json
 | `--from <LABEL>` | The sender name recipients see, `script` by default. Rate limits and duplicate checks count each label as one sender |
 | `--json` | Print the receipt as one JSON object |
 
-Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message still serves catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2. Other failures exit 1, such as a disabled experiment, an unknown name, or a history that cannot record the message.
+Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2. Other failures exit 1, such as a disabled experiment, an unknown name, or a history that cannot record the message.
 
 `log` prints recorded messages oldest first, the newest 20 by default:
 
@@ -74,7 +74,7 @@ Each send prints a receipt with one line per recipient and its [delivery status]
 | `-n`, `--limit <COUNT>` | How many of the newest messages to print, from 1 to 1000 |
 | `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients` |
 
-The filters exclude each other. Without one, `log` prints messages of every kind, direct messages included. JSON output leaves out session ids. `caudra message` uses this machine's persistent storage, so it rejects `--ephemeral` and remote Workcell selectors.
+The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. JSON output leaves out session ids. `caudra message` uses this machine's persistent storage, so it rejects `--ephemeral` and remote Workcell selectors.
 
 A topic publication that feeds [consumer groups](/docs/messaging/#consumer-groups) also lists the work item it queued for each group. Its `--json` receipt holds them in `queued`.
 
@@ -148,7 +148,7 @@ A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed
 | `--ephemeral` | Store the session, outputs, file change records, input history, and stash in a temporary root removed at exit. Credentials, trust, and preferences remain persistent |
 | `--no-snapshots` | Turn off file change recording and file revert for this process, locally and remotely. Also applies to ACP. Records already made stay stored, and an existing file revert can still be unreverted. See [Disable change recording](/docs/sessions/#disable-change-recording) |
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
-| `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used → `provider.default_model` in config → a signed-in built-in provider → a custom provider with an account, see [Default model](/docs/quick-start/#default-model-optional) |
+| `-m`, `--model <SPEC>` | Model as `provider/model-id`. Falls back to the last used model, then `provider.default_model` in config, then a signed-in built-in provider, then a custom provider with an account. See [Default model](/docs/quick-start/#default-model-optional) |
 | `--account <PROVIDER:NAME>` | Use one [account](/docs/accounts/#choose-the-account) of a provider for this run, or `PROVIDER:auto` to let Caudra choose (repeatable, once per provider). Nothing is saved. `CAUDRA_ACCOUNT` takes the same values separated by commas, and the flag wins over it |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
 | `-c`, `--continue` | Resume the most recent session in this directory (TUI / SDK only) |
@@ -224,7 +224,7 @@ These selectors also work with ACP. `--session ID` restores a saved sandbox sour
 |------|--------|
 | `default` | Normal permission prompts |
 | `auto` | Same as `--auto` for the SDK path |
-| `acceptEdits` | Accepted for Claude Code compatibility; currently same as `default` |
+| `acceptEdits` | Accepted for Claude Code compatibility. Currently the same as `default` |
 | `plan` | Agent mode plan with plan file `./plan.md` under cwd |
 | `bypassPermissions` | Same as `--yolo` for the SDK path |
 
@@ -256,7 +256,7 @@ Set this on the Workcell host for remote execution. It is host configuration, no
 
 ### Forwarding more variables
 
-Run `/env` to see every variable Caudra can see, which ones reach shell commands, and to change that. The same settings live in the global `caudra.toml`:
+Run `/env` to see the variables available to Caudra and choose which ones reach shell commands. The same settings live in the global `caudra.toml`:
 
 ```toml
 [agent.shell_env]
@@ -573,7 +573,7 @@ caudra link status [<hub>]
 caudra link remove <hub>
 ```
 
-Pairs this machine with the hub whose invitation `<url>` is, as `caudra serve pair --node` prints it there. `--label` names the hub, which is its host and port otherwise. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, and URL. `caudra link status` prints each hub's label and whether it is `paired`, `pending`, `expired`, or `revoked`, with the time. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and never dials it again. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub. `--label` names the hub. Otherwise, its name is its host and port. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, and URL. `caudra link status` prints each hub's label and whether it is `paired`, `pending`, `expired`, or `revoked`, with the time. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
 
 ### `caudra node`
 
@@ -605,7 +605,7 @@ caudra prompt --tools          # tool definitions as JSON
 caudra prompt --tools --names  # tool names only, one per line
 ```
 
-Debug helper for inspecting the prompt and tool surface the agent sees. The `research` and `general` variants include the selected system prompt profile and their final host mode contract. `--plan` previews an active main-agent plan target without creating a document or changing session mode. It is rejected on non-system variants.
+Inspect the prompt and tools the agent sees. The `research` and `general` variants include the selected system prompt profile and their final host mode contract. `--plan` previews an active main-agent plan target without creating a document or changing session mode. It is rejected on non-system variants.
 
 `--tools` applies the selected profile, model, audience, and tool flags. It connects MCP servers and prints the request schemas. MCP tools and the [tools reached from `code`](/docs/code/#tools-reached-from-code) appear only through the [`code`](/docs/code/) tool, which is always declared. `--names` lists the declared schemas.
 

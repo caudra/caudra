@@ -3,7 +3,7 @@ title: "Workflows"
 description: "Durable multi-agent scripts that pause, resume, and report back (experimental)."
 ---
 
-A workflow is a script that runs a plan of subagents and keeps the results. It is the trusted part of the system: plain code that fans work out to agents, validates what comes back, drops what does not hold up, and assembles the result. The agents are untrusted workers. The script decides.
+A workflow is a script that runs a plan of subagents and keeps the results. It is the trusted part of the system: plain code that fans work out to agents, validates what comes back, drops what does not hold up, and assembles the result. The agents are untrusted workers, and the script makes the decisions.
 
 Caudra ships three workflows and discovers the ones you write. Runs are durable. A run that pauses, fails, or is stopped can resume from its journal instead of starting over.
 
@@ -16,14 +16,14 @@ Workflows are experimental and off by default. Turn them on with `workflows = tr
 | Workflow | Use it for | Phases |
 |----------|------------|--------|
 | `deep-research` | A question that needs sourced claims rather than an answer from memory | Plan, Research, Verify, Report |
-| `review-changes` | A diff, branch, or pull request you want read by more than one pair of eyes | Survey, Review, Refute, Report |
+| `review-changes` | A diff, branch, or pull request you want more than one reviewer to read | Survey, Review, Refute, Report |
 | `root-cause` | A failure whose cause is not obvious from the error alone | Evidence, Hypothesize, Refute, Report |
 
 All three are read-only. They inspect the workspace and the web, and they write their report to a scratch file. None of them edits your code.
 
-They share a shape. Work fans out to agents that cannot see each other, a second wave attacks what the first wave produced, and the script throws away whatever does not survive. `deep-research` verifies claims against independent sources. `review-changes` hands each finding to a refuter that tries to show the defect is not there. `root-cause` proposes rival causes from separate stances and rules out the ones the code contradicts. What reaches the report has been through an adversary.
+They share a shape. Work fans out to agents that cannot see each other, a second wave attacks what the first wave produced, and the script throws away whatever does not survive. `deep-research` verifies claims against independent sources. `review-changes` hands each finding to a refuter that tries to show the defect is not there. `root-cause` proposes rival causes from separate stances and rules out the ones the code contradicts.
 
-Each one degrades rather than failing. A reviewer that returns nothing costs you that angle and a line in the coverage section. A run with too little budget left to refute says so in the report and labels its findings unchallenged.
+Each one degrades rather than failing. When a reviewer returns nothing, the run loses that angle and says so in the coverage section. A run with too little budget left to refute says so in the report and labels its findings unchallenged.
 
 ## Run one
 
@@ -50,44 +50,44 @@ An [automation](/docs/automations/#workflows) can start a run with `start_workfl
 
 ## Watching a run
 
-A launch draws a card in the transcript, whether you typed the command or the model called `workflow.start()`. The header names the run and reads its status, phase, agents admitted against the budget, and tokens spent. Below it sits the phase strip, the agents working right now, and the last three log lines. When the run settles the log lines give way to the report, the scratch file path, and any error. The report is markdown a model wrote, and the card draws it the way the transcript draws every other model answer. A run that spent its budget says so on the card and asks for a higher one. Click the scratch file path to open it in the [workbench](/docs/workbench/). Click anywhere else on the card to open the inspector on that run. A card the tool drew is part of the tool result and comes back on restore, brought up to date from the runtime, because the stored copy is frozen at the moment of launch and the run is not. The card of a slash launch is not saved with the session, so a resumed transcript keeps a one line notice of what the run came to instead.
+A launch draws a card in the transcript, whether you typed the command or the model called `workflow.start()`. The header names the run and reads its status, phase, agents admitted against the budget, and tokens spent. Below it are the phase strip, the agents working right now, and the last three log lines. When the run settles, the report, the scratch file path, and any error replace the log lines. The report is Markdown that a model wrote, and the card renders it as the transcript renders any other model answer. A run that spent its budget says so on the card and asks for a higher one. Click the scratch file path to open it in the [workbench](/docs/workbench/). Click anywhere else on the card to open the inspector on that run. A card that the tool drew is part of the tool result. It comes back on restore and Caudra updates it from the runtime, because the stored copy shows the run as it was at launch. The card of a slash launch is not saved with the session, so a resumed transcript keeps a one-line notice of how the run ended instead.
 
 The status bar keeps a chip while any run is going. One active run shows as `[wf: deep-research · Research 2/4]`, with its phase and where that phase sits among the ones the script declared. Several runs, or runs parked waiting on someone, show as `[wf:2+1 · Research]` with the newest run's phase. A narrow bar drops the phase before it drops the chip. Click the chip to open the inspector.
 
-Workflow agents are ordinary subagents. They ask for permission through the normal prompts, respect the current permission mode as a ceiling, share `task_max_concurrent` with `task` calls, and open in the same transcript viewer. They do not appear as task cards in the main transcript. A prompt raised by a workflow agent names the run, the phase, and the agent label, because a run outlives the turn that started it and the task id alone identifies nothing you can see.
+Workflow agents are ordinary subagents. They ask for permission through the normal prompts, respect the current permission mode as a ceiling, share `task_max_concurrent` with `task` calls, and open in the same transcript viewer. They do not appear as task cards in the main transcript. A prompt raised by a workflow agent names the run, the phase, and the agent label, because a run can outlive the turn that started it, and the task id alone does not point to anything you can see.
 
 `Esc Esc` stops the main turn and all session tasks and workflows and suppresses automatic continuation. Stop one run from the inspector when other work should continue. See [Stop and replace](/docs/queue/#stop-and-replace).
 
 ## The inspector
 
-`/workflow` (or `/workflow runs`, or the leader key followed by `k`) opens the inspector. Clicking a run card or the status bar chip opens it on that run. The left pane lists runs grouped as running, waiting, finished, and earlier sessions. Each row names the run, then its phase or the session that ran it, and holds its clock at the right edge. Type `/` to filter by name or session title. The pointer marks whatever it rests on: a run row or a section tab marks itself without acting, and a row inside a section takes the cursor, so a single click opens it. The wheel scrolls the pane under the pointer and leaves the selected run where it is. The right pane has four sections, reached with Tab, Shift+Tab, or the digits `1` to `4`:
+`/workflow` (or `/workflow runs`, or the leader key followed by `k`) opens the inspector. Clicking a run card or the status bar chip opens it on that run. The left pane lists runs grouped as running, waiting, finished, and earlier sessions. Each row names the run, then its phase or the session that ran it, and holds its clock at the right edge. Type `/` to filter by name or session title. The pointer highlights what it rests on. A run row or a section tab is only highlighted, and a row inside a section also takes the cursor, so a single click opens it. The wheel scrolls the pane under the pointer and leaves the selected run where it is. The right pane has four sections, reached with Tab, Shift+Tab, or the digits `1` to `4`:
 
 | Section | Contents |
 |---------|----------|
 | Overview | One line in the card's shape carrying status, phase and where it sits among the declared ones, agents landed against the roster, agents admitted against the budget, tokens, and elapsed time, then the objective, the phase strip, and the last log lines |
 | Timeline | Everything the run did, in the order it did it |
 | Agents | The roster gathered under the phase that dispatched each agent, as a ledger of who ran and what they cost |
-| Result | The report, drawn as the markdown it is, or a result with no report as a JSON tree, then the scratch file path and the pause message or error. Enter, or a click on the path, opens the scratch file in the workbench |
+| Result | The report, rendered as Markdown, or a result with no report as a JSON tree, then the scratch file path and the pause message or error. Enter, or a click on the path, opens the scratch file in the workbench |
 
 ### Narrow terminals
 
-Two panes split out of too few columns are two panes too narrow to read, so below the width both need the inspector shows one at a time and Left and Right move between the run list and the detail. A tab strip without room for the section names shows the digits that select them. A footer without room to gloss its keys shows the keys alone, because a footer wider than its row answers no clicks at all.
+When the terminal is too narrow for both panes, the inspector shows one at a time, and Left and Right move between the run list and the detail. A tab strip without room for the section names shows the digits that select them. A footer without room to describe its keys shows only the keys, because clicks do not work on a footer wider than its row.
 
 ### The timeline
 
-The timeline is the record. It puts the phases a run entered, the agents, decisions, and scratch files it asked for, the lines it logged, and how it settled onto one clock, so reading what happened does not mean matching timestamps across several lists by eye.
+The timeline puts the phases a run entered, the agents, decisions, and scratch files it asked for, the lines it logged, and how it settled onto one clock. You do not have to match timestamps across several lists to see what happened.
 
-Calls and log lines are indented under the phase that was open when they happened. A call belongs to the phase that held the clock at the moment it started, so a phase the run entered twice counts each visit separately. Phases the script declares and the run never reached trail the walked ones, dimmed. The final row is how the run ended.
+Calls and log lines are indented under the phase that was open when they happened. A call belongs to the phase that held the clock at the moment it started, so a phase the run entered twice counts each visit separately. Phases that the script declares but the run never reached follow the visited ones, dimmed. The final row is how the run ended.
 
-Every row reads in the same columns: when it happened on the run's clock, then what it is called, then how long it took, then its bar. A label too long for its column is cut instead of pushing the columns along, so the clocks and the durations stack down the section rather than wandering with the length of the names beside them.
+Every row reads in the same columns: when it happened on the run's clock, then what it is called, then how long it took, then its bar. A label too long for its column is cut rather than shifting the other columns, so the clocks and the durations line up down the section whatever the length of the names.
 
-Every phase and every call carries a bar scaled to the whole run. A phase that took most of the run looks like it, and a fan-out whose agents ran at the same time shows overlapping bars while one that serialised shows a staircase. A pane too narrow for a useful bar leaves it out, along with the counts that follow it, and spends the columns on the names instead.
+Every phase and every call carries a bar scaled to the whole run. A phase that took most of the run has a bar across most of the width. A fan-out whose agents ran at the same time shows overlapping bars, and one that serialised shows a staircase. A pane too narrow for a useful bar leaves it out, along with the counts that follow it, and gives the columns to the names instead.
 
 Enter opens the row under the cursor. On a phase it moves to the first agent that phase dispatched. On a `write_scratch_file` call it opens the file. On an agent call it opens what that agent was asked and what it answered, fetched in full from the journal rather than cut to a preview.
 
-A prompt or a result that is JSON opens as a tree rather than as a dump. Every object and every array is a row of its own and Enter on one closes it and says how many keys or items it took with it. Everything starts open, so a body that is small reads without a keystroke and one that is large can be cut down to the part being read. Each part of a call folds on its own, so closing a node in the prompt leaves the result as it was. The nodes take their place in the same cursor the rest of the section uses, so the arrows walk into a body and out the other side.
+A prompt or a result that is JSON opens as a tree rather than as raw text. Every object and every array is a row of its own. Enter on one closes it and shows how many keys or items it hides. Everything starts open, so you can read a small body without a keystroke and fold a large one down to the part you need. Each part of a call folds on its own, so closing a node in the prompt leaves the result as it was. The nodes share the cursor with the rest of the section, so the arrow keys move into a body and out of it.
 
-Keys carry a colour of their own. A JSON grammar scopes a key and a string value alike, which leaves every theme painting both the same, so the key is painted rather than parsed. Strings, numbers and literals keep the colours the syntax theme gives them.
+Keys have a colour of their own. A JSON grammar gives a key and a string value the same scope, so every theme would colour them alike. Caudra therefore colours keys itself rather than through the syntax theme. Strings, numbers and literals keep the colours the syntax theme gives them.
 
 ### Agent rows
 
@@ -113,11 +113,11 @@ A transcript is a chat rather than an overlay, so opening one closes the inspect
 
 Runs of earlier sessions can be read but not controlled. Resume one from the session that launched it.
 
-The same controls exist as text: `/workflow pause <name>`, `/workflow resume <name> [budget]`, `/workflow stop <name>`. A name can be a prefix of the run name or of its id, and a prefix that several runs answer to lists them instead of picking one. Launch the same workflow twice and the second run is `deep-research-2`.
+The same controls exist as text: `/workflow pause <name>`, `/workflow resume <name> [budget]`, `/workflow stop <name>`. A name can be a prefix of the run name or of its id, and a prefix that several runs answer to lists them instead of picking one. When you launch the same workflow twice, the second run gets a number, such as `deep-research-2`.
 
 ## Where definitions live
 
-`/workflows` opens the catalog. Each entry shows its source, description, phases, path, and whether it is trusted. Invalid files stay visible with the reason, so a typo in a script is found in the catalog rather than at launch.
+`/workflows` opens the catalog. Each entry shows its source, description, phases, path, and whether it is trusted. Invalid files stay visible with the reason, so you find a typo in a script in the catalog rather than at launch.
 
 | Scope | Location | Trust |
 |-------|----------|-------|
@@ -190,7 +190,7 @@ Caudra type-checks the script against the host declarations when you validate it
 
 ### Choosing a model
 
-`model_job` names a job rather than a model. The job resolves against the model bindings configured on the machine the workflow runs on, so a script shared between two people picks each person's fast model rather than pinning one they may not have. Naming a model directly, as `anthropic/claude-haiku-4-5`, is a type error.
+`model_job` names a job rather than a model. The job resolves against the model bindings configured on the machine the workflow runs on, so a script shared between two people picks each person's fast model rather than pinning one they may not have. Naming a model directly, such as `anthropic/claude-haiku-4-5`, is a type error.
 
 Use `fast` for bulk work over a fixed packet, such as a shard of findings to rule on. Use `best` for the one call whose output the user reads. Leave it off, or pass `subagent`, for everything else, and the call runs on whatever the session uses for subagents.
 
@@ -290,15 +290,15 @@ The three built-in workflows are worth reading as worked examples. These are the
 
 ### Fan out, then attack
 
-One agent is a single opinion. Two agents asked the same question are two correlated opinions. The useful shape is a wide first pass followed by a second pass whose only job is to destroy what the first pass produced.
+One agent gives a single opinion. Two agents asked the same question give two correlated opinions. A better shape is a wide first pass followed by a second pass whose only job is to disprove what the first pass produced.
 
 Give the second pass a packet and a narrow ruling. `review-changes` asks its refuters to rule `upheld`, `refuted`, or `uncertain`, and forbids them to repair a finding or add one. A refuter allowed to improve a claim will improve it, which is how a weak finding survives.
 
-Drop what loses. Keeping a refuted item with a warning label puts the judgement back on the reader.
+Drop the findings that lose. Keeping a refuted item with a warning label puts the judgement back on the reader.
 
 ### Make the angles disjoint
 
-Independence comes from the topology rather than from asking for it in the prompt. Agents that can see each other's work converge, so each one gets its own slice and no sight of the others.
+Agents stay independent when the script keeps them apart, rather than when a prompt asks for it. Agents that can see each other's work converge, so each one gets its own slice and no sight of the others.
 
 `review-changes` splits by dimension: correctness, security, performance, tests, API compatibility. `root-cause` splits its evidence pass by strand and its hypothesis pass by stance, which is the same idea applied to explanation rather than observation. Each prompt names its slice and says another agent covers the rest.
 
@@ -322,7 +322,7 @@ if (spend.remaining <= shards.length) {
 }
 ```
 
-A report that says which pass it skipped is worth more than one that quietly skipped it. Both review workflows carry a coverage section listing every angle that failed and every item dropped.
+A report should say which pass it skipped. Both review workflows have a coverage section listing every angle that failed and every item dropped.
 
 ### Frame every interpolation
 

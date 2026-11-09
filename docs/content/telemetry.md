@@ -4,37 +4,37 @@ description: "Opt-in OpenTelemetry metrics and events, to a collector you run."
 ---
 
 Caudra can export OpenTelemetry metrics and events to a collector you run. It is
-off by default, and once enabled it only ever sends data to the endpoint you
+off by default. Once enabled, it sends data only to the endpoint you
 configure.
 
-The format matches Claude Code's telemetry, down to the environment variable
-names, so a dashboard you already built mostly works.
+The format and environment variable names match Claude Code's telemetry,
+so an existing dashboard mostly works.
 
 ## What gets exported
 
-Two signals:
+Caudra exports two signals:
 
-- **Metrics**: counters for sessions, tokens, cost, lines changed, permission
+- Metrics count sessions, tokens, cost, lines changed, permission
   decisions, commits, pull requests, and time spent working.
-- **Events**: one OTLP log record per prompt, API call, API error, tool result
+- Events contain one OTLP log record per prompt, API call, API error, tool result
   and permission decision.
 
 ## What does not
 
-- No prompt text and no tool input, unless you ask with `log_user_prompts` or
-  `log_tool_details`. Tool input is the whole
-  input: `shell` commands, `file_write` content, `file_edit` strings, and file paths. Only
+- No prompt text or tool input, unless you enable `log_user_prompts` or
+  `log_tool_details`. Tool input includes the full
+  `shell` commands, `file_write` content, `file_edit` strings, and file paths. Only
   turn these on while debugging.
-- No model output, and no provider error bodies: an API failure reports its
-  status code, because the body is often the request echoed back.
+- No model output or provider error bodies. An API failure reports its
+  status code because the body often repeats the request.
 - No environment variables.
-- No user or organisation identity. Caudra has no idea who you are and does not
-  invent an id either. If you want team labels, add them yourself through
+- No user or organisation identity. Caudra does not know your identity or
+  generate an id for you. If you want team labels, add them through
   `resource_attributes`.
 
 ## Quick start
 
-Run a collector on the usual ports, then in `caudra.toml`:
+Run a collector on the usual ports, then add this to `caudra.toml`:
 
 ```toml
 [telemetry]
@@ -49,10 +49,10 @@ For HTTP instead of gRPC, set `protocol = "http/protobuf"` and
 `endpoint = "http://localhost:4318"`.
 
 Caudra appends `/v1/metrics` and `/v1/logs` to that endpoint, as the OTLP spec
-says to. A per-signal endpoint is used exactly as written.
+requires. It uses a per-signal endpoint exactly as written.
 
-No collector yet? Set `metrics_exporter = "console"` and everything is
-written to the caudra log file as OTLP/JSON instead.
+Without a collector, set `metrics_exporter = "console"` to write everything
+to the Caudra log file as OTLP/JSON instead.
 
 ## How it works
 
@@ -63,17 +63,17 @@ call sites --try_send --> bounded queues --> background task --> collector
     when disabled)                             retry
 ```
 
-A call site does one relaxed atomic load, and when telemetry is off that is
-the whole cost. When it is on, the value goes into a bounded channel with
-`try_send`. If the channel is full the value is dropped and counted, and the
-count is logged once per export interval. Exports run on a background task, so
-a slow collector cannot stall a turn, and a failed export ends up as a line in
-the log file.
+A call site does one relaxed atomic load. When telemetry is off, that is
+the only operation. When it is on, the value goes into a bounded channel with
+`try_send`. If the channel is full, Caudra drops the value and counts it, then
+logs the count once per export interval. Exports run on a background task, so
+a slow collector cannot stall a turn. Caudra records each failed export as a line
+in the log file.
 
 ## Configuration
 
 Every setting lives in the `[telemetry]` table of `caudra.toml` and also has a
-matching environment variable. **The environment variable wins.** The full
+matching environment variable. The environment variable takes precedence. The full
 list of keys, their variables, types and defaults is in the generated
 [Configuration](/docs/configuration/#telemetry) reference.
 
@@ -93,22 +93,21 @@ team = "core"
 env = "dev"
 ```
 
-All durations are in milliseconds and floored at 100ms, so a zero cannot make
-the export loop busy-spin. Exporter values are `otlp`, `console`, `none`, or
-a comma-separated mix, and a repeat is ignored. Protocols are `grpc`,
+All durations are in milliseconds with a minimum of 100ms, so zero cannot make
+the export loop run without a pause. Exporter values are `otlp`, `console`, `none`, or
+a comma-separated mix. Repeated values are ignored. Protocols are `grpc`,
 `http/protobuf` and `http/json`.
 
-One setting exists only in the environment: `OTEL_SDK_DISABLED=true` turns
-telemetry off no matter what anything else says, so you can disable it across
+The environment-only setting `OTEL_SDK_DISABLED=true` turns
+telemetry off regardless of other settings, so you can disable it across
 a whole team without editing anyone's `caudra.toml`.
 
 Per-signal settings like `metrics_endpoint` override the generic one, but only
 within the same source: the environment always beats the config file, so a
 generic endpoint set in the environment overrides a `metrics_endpoint` written
 in `caudra.toml`.
-Headers merge instead: a
-per-signal header replaces the generic one with the same key and the rest
-stay. That is a deliberate departure from the spec, where per-signal headers
+Headers merge. A per-signal header replaces the generic one with the same key,
+and the rest stay. This differs from the spec, where per-signal headers
 replace the generic list outright.
 
 `service_name` wins over a `service.name` key in `resource_attributes`. If
@@ -134,7 +133,7 @@ is not.
 
 ## Metrics
 
-All of them are monotonic sums with delta temporality by default.
+All metrics are monotonic sums with delta temporality by default.
 
 | Metric | Unit | Attributes |
 | --- | --- | --- |
@@ -163,9 +162,8 @@ moment a prompt is accepted until the run ends, whether it succeeded or not.
 There is no keyboard-idle tracking yet, so no `type=user`.
 
 Subagents are excluded from this metric and from `caudra.user_prompt`. They run
-inside their parent's time window and nobody typed their prompt, so counting
-them would inflate busy time past wall clock and count prompts that were never
-written.
+inside their parent's time window, so counting them would make busy time exceed
+elapsed time. Their prompts are not user-written and do not count as user prompts.
 
 ## Events
 
@@ -180,27 +178,27 @@ attributes, and the body is empty.
 | `caudra.tool_result` | `tool_name`, `tool_source`, `success`, `duration_ms`, `error_type`, and `tool_input` only with `log_tool_details` |
 | `caudra.tool_decision` | `tool_name`, `decision`, `source` |
 
-`duration_ms` on `caudra.tool_result` is wall clock time: a tool that sat behind
-a permission prompt includes the wait for your answer.
+`duration_ms` on `caudra.tool_result` is elapsed time, including any wait
+for your answer to a permission prompt.
 
-`error_type` is a coarse bucket (`timeout`, `not_found`, `permission_denied`,
-`invalid_input`, `cancelled`, `error`) rather than the raw message, so it
-stays useful as a group-by. The failing tool picks the bucket from what
-actually happened, and its output text plays no part. A `shell` command that
+`error_type` is a category (`timeout`, `not_found`, `permission_denied`,
+`invalid_input`, `cancelled`, `error`) rather than the raw message, so you can
+group errors by type. The failing tool chooses the category from the cause
+of the failure, without using its output text. A `shell` command that
 prints "not found" and exits non-zero is `error`, and a stopped one is
 `cancelled`. A failure the tool cannot place is `error`.
 
-`error` follows the same idea. A provider's error body often just echoes your
-request back, so an HTTP failure reports `API error (429)` plus the status
-code. Errors raised by caudra itself, like a stream timeout, are reported
+`error` also avoids exposing the provider's error body, which often repeats your
+request. An HTTP failure reports `API error (429)` plus the status
+code. Errors raised by Caudra itself, like a stream timeout, are reported
 verbatim.
 
-There is no `request_id`: caudra's providers do not expose response headers yet.
+There is no `request_id` because Caudra's providers do not expose response headers yet.
 
 ## Verifying
 
-The cheapest check is the console exporter. Run caudra with
-`metrics_exporter = "console"`, do something, quit, and look for
+To check the console exporter, run Caudra with
+`metrics_exporter = "console"`, run a prompt, quit, and look for
 `otel console export` in the log file.
 
 Against a real collector, `caudra.session.count` should appear within one metrics

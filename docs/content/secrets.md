@@ -17,11 +17,11 @@ The agent calls the `request_secret` tool with a variable name, such as `CLOUDFL
 
 If the name already holds a secret, the card says that saving replaces it. The model reads only the variable's name and whether you saved it.
 
-A name must be a valid variable name. Caudra refuses names that decide how Bash starts, such as `BASH_ENV`, and names that shell commands already get from Caudra, such as `PATH` and `HOME`, before any card appears.
+The name must be a valid variable name. Before showing a card, Caudra refuses names that control how Bash starts, such as `BASH_ENV`, and names that shell commands already get from Caudra, such as `PATH` and `HOME`.
 
 ## How commands receive a secret
 
-Every shell command that the session or one of its subagents runs on this machine gets the secret as `$NAME`. So do the commands that [pstack's scripts](/docs/code/#pstack-scripts) run. The agent writes `$CLOUDFLARE_API_TOKEN` in the command, and Bash expands it. A session secret wins over an `[agent.shell_env]` value with the same name.
+Every shell command that the session or one of its subagents runs on this machine gets the secret as `$NAME`. Commands that [pstack's scripts](/docs/code/#pstack-scripts) run also receive it. The agent writes `$CLOUDFLARE_API_TOKEN` in the command, and Bash expands it. A session secret takes precedence over an `[agent.shell_env]` value with the same name.
 
 When a command prints the value, Caudra replaces it with `${NAME}` before it shows the output, saves it, or sends it to the model. This applies to the final output, to live output while the command runs, and to the output of a cancelled command.
 
@@ -29,7 +29,7 @@ The `execution_environment` tool lists `NAME (session secret)` among the forward
 
 ## Session and remembered secrets
 
-A session secret lasts 24 hours from when it was last saved. Each `r` in `/secrets` adds another 24 hours. It survives quitting and resuming. When it runs out, shell commands stop receiving it, and `/env` marks it `expired`. Caudra keeps it in an owner-only file under `sessions/<id>/secrets/` in the [state directory](/docs/configuration/#directory-layout), and deleting the session deletes it.
+A session secret lasts 24 hours from when it was last saved. Each press of `r` in `/secrets` adds another 24 hours. It survives quitting and resuming. When it expires, shell commands stop receiving it, and `/env` marks it `expired`. Caudra keeps it in an owner-only file under `sessions/<id>/secrets/` in the [state directory](/docs/configuration/#directory-layout), and deleting the session deletes it.
 
 A remembered secret is an owner-only file, `secrets/<NAME>` in the state directory. Caudra adds an `[agent.shell_env] set` entry to the global `caudra.toml` that reads it:
 
@@ -38,7 +38,7 @@ A remembered secret is an owner-only file, `secrets/<NAME>` in the state directo
 set = { CLOUDFLARE_API_TOKEN = "{file:/home/me/.local/state/caudra/secrets/CLOUDFLARE_API_TOKEN}" }
 ```
 
-It reaches every local session from the next shell command, as any [forwarded variable](/docs/cli/#forwarding-more-variables) does. If `set` already holds a different value for that name, Caudra saves the secret for this session only and tells the agent why. You can then move it in `/secrets`, which asks before it replaces the entry.
+Every local session receives it from the next shell command, as it does any [forwarded variable](/docs/cli/#forwarding-more-variables). If `set` already holds a different value for that name, Caudra saves the secret for this session only and tells the agent why. You can then move it in `/secrets`, which asks before it replaces the entry.
 
 ## Manage secrets
 

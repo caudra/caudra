@@ -3,19 +3,19 @@ title: "Continual learning"
 description: "How Caudra learns from your conversations in the background, where it writes what it learned, and how to review, revert, or turn it off."
 ---
 
-Caudra learns from how you work with it. When you correct the agent, cut an answer off, refuse a call, or repeat a preference, a background learner notices. It writes what will still hold next month into your instruction files and the project's [memory](/docs/memory/), so later sessions start out knowing it.
+Caudra's background learner reviews your corrections, interrupted answers, refused calls, and repeated preferences. It records lasting information in your instruction files and the project's [memory](/docs/memory/) for later sessions to use.
 
 The learner never takes a turn of your conversation, and nothing it reads or writes enters the context of the session it runs beside. Running sessions see an instruction file change as the usual [instructions changed](/docs/context/#instruction-files) notice, and a new note as a memory update.
 
 ## When it runs
 
-Each interactive session (the TUI, the SDK and ACP) runs a learner for its project. It runs when all of these hold:
+Each interactive session (the TUI, the SDK and ACP) runs a learner for its project. It runs when all of these conditions hold:
 
-- At least 10 messages you typed arrived since the last run, across every session in the project. Messages from automations, autopilot, and other sessions do not count.
-- At least 2 hours passed since the last run. When the last run had more history than it could read, the next one can start after 10 minutes.
+- At least 10 messages you typed have arrived since the last run, across every session in the project. Messages from automations, autopilot, and other sessions do not count.
+- At least 2 hours have passed since the last run. When the last run had more history than it could read, the next one can start after 10 minutes.
 - The session has been idle for a minute, so the learner does not compete with a turn for rate limits.
 
-While a project has no [memory notes](/docs/memory/), its first 2 runs of the day need only 3 typed messages and 10 minutes since the last run. Later sessions then start with notes to build on.
+While a project has no [memory notes](/docs/memory/), its first 2 runs of the day need only 3 typed messages and 10 minutes since the last run. The notes from these runs are available to later sessions.
 
 A project runs at most 8 times a day. A lease in the state database keeps two Caudra processes from learning the same project at once. `--print` runs, ephemeral sessions, and remote workspaces never learn.
 
@@ -23,7 +23,7 @@ The first run in a project reads the last 7 days. Each later run reads from wher
 
 ## What it reads
 
-The learner starts from a digest of the project's conversations since its last run: every message you typed, the answer it replied to, and whether you cut that answer off, refused a call, or a tool failed. The digest is redacted before the model sees it and holds at most 48 KiB. Each exchange carries a history reference.
+The learner starts from a digest of the project's conversations since its last run. It includes every message you typed, the answer you replied to, and whether you cut that answer off, refused a call, or a tool failed. Caudra redacts the digest before the model sees it. The digest holds at most 48 KiB, and each exchange carries a history reference.
 
 The learner is a read-only subagent on the **Learn** model job. It checks each candidate against the project's history with `history.search` and `history.read` in [`code`](/docs/code/), and against what memory and the instruction files already say. Its history access is held to the current project, so a fact from another project can never reach a committed file. Its own conversation is kept in memory only, and later runs never read it.
 
@@ -55,12 +55,12 @@ Caudra applies these rules:
 - A block holds at most 12 bullets. Each is one line of at most 240 bytes.
 - Every new or changed bullet and every note cites history references from this project.
 - A bullet in the committed project file needs evidence from at least two sessions.
-- Text that looks like a secret, and text that holds a block marker, is refused.
+- Caudra refuses text that looks like a secret or contains a block marker.
 - A note is at most 4 KiB.
 - A file is created only when the learner has something to write to it.
-- Before it writes `AGENTS.local.md`, Caudra adds the file to the `.gitignore` beside it, creating `.gitignore` if there is none, even outside a git repository. It skips this when git already ignores the file. The line stays when you revert a change, and `/learn` doesn't list it.
+- Before it writes `AGENTS.local.md`, Caudra adds the file to the `.gitignore` beside it, creating `.gitignore` if there is none, even outside a git repository. It skips this when git already ignores the file. The line stays when you revert a change, and `/learn` does not list it.
 
-An item that breaks a rule is dropped with its reason, and the rest still apply. Before each write Caudra compares the file with the copy the learner was shown. A file you changed meanwhile is left alone, and that history is read again on the next run.
+Caudra drops an item that breaks a rule, records the reason, and applies the remaining items. Before each write, it compares the file with the copy the learner was shown. If you changed the file meanwhile, Caudra leaves it alone and reads that history again on the next run.
 
 Memory notes the learner writes are journaled with the origin `learner:<run>`, so the [`/memory` inspector](/docs/memory/#the-inspector) shows where they came from.
 
@@ -68,7 +68,7 @@ Memory notes the learner writes are journaled with the origin `learner:<run>`, s
 
 When a run changes something, the status bar says so briefly. SDK clients receive a `learning_notice` system message.
 
-`/learn` lists the project's runs, newest first, with what each one changed and what it dropped and why.
+`/learn` lists the project's runs, newest first, with each run's changes and the items it dropped, including the reasons.
 
 | Key | Action |
 | --- | --- |
@@ -93,6 +93,6 @@ continual_learning = false
 learning_targets = ["local", "global", "memory"]
 ```
 
-A project's `.caudra/caudra.toml` can turn learning off for that project or narrow its targets, and never turn it on. See [Configuration](/docs/configuration/) for every key.
+A project's `.caudra/caudra.toml` can turn learning off for that project or narrow its targets. It cannot turn learning on. See [Configuration](/docs/configuration/) for every key.
 
 The learner runs on the **Learn** model job, which follows your chat model until you bind it to another in `/model`. Its spend is recorded under the `learning` purpose in `/usage`. See [Model jobs](/docs/providers/#model-jobs).

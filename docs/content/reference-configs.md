@@ -36,13 +36,13 @@ description: "Every TOML config file in full, with each key commented out and de
 
 version = 6
 
-# Start every session with YOLO mode (skip permission prompts, deny rules still
-# apply); global config only.
+# Start every session with YOLO mode, which skips permission prompts while deny
+# rules still apply. Global config only.
 # Type: bool.
 # always_yolo = false
 
-# Start every session with Auto permission mode (preserve required prompts and
-# screen unmatched calls); global config only. Screening runs only while a
+# Start every session with Auto permission mode, which keeps required prompts
+# and screens unmatched calls. Global config only. Screening runs only while a
 # decision endpoint is active.
 # Type: bool.
 # always_auto = false
@@ -130,7 +130,7 @@ version = 6
 # terminal supports them, coloured quadrant blocks anywhere else), kitty,
 # blocks, sextants (sharper blocks, for fonts and terminals that draw Unicode
 # 13 sextants, such as Ghostty, kitty, WezTerm, and foot), or off (show only
-# the caption; `false` also turns them off). Markdown images are read from
+# the caption, and `false` also turns them off). Markdown images are read from
 # local files only and never fetched.
 # Type: string.
 # inline_images = "auto"
@@ -195,7 +195,7 @@ version = 6
 # sits above and below. Click inside a window to give it the wheel, which
 # passes back to the transcript at either edge, and drag the bar in its last
 # column to move it directly. Click the footer to follow again. A finished
-# block rests on its last rows until you move it. `0` draws every block whole.
+# block stays on its last rows until you move it. `0` draws every block whole.
 # Type: u32.
 # thinking_lines = 10
 
@@ -339,7 +339,7 @@ version = 6
 # compaction_requirements = true
 
 # Committed main-agent response groups between unchanged active background-work
-# reminders; 0 disables periodic refresh only, not state-change or
+# reminders. 0 disables only the periodic refresh and keeps state-change and
 # post-compaction reminders.
 # Type: u32.
 # background_reminder_turns = 0
@@ -379,7 +379,7 @@ version = 6
 # deferred_questions = true
 
 # How long a shell call waits for its command before a command still running
-# moves to the background and the call returns a receipt; the command keeps
+# moves to the background and the call returns a receipt. The command keeps
 # running until it exits or reaches its own timeout.
 # Type: u64, at least 1.
 # shell_foreground_limit_secs = 600
@@ -419,8 +419,8 @@ version = 6
 # Type: bool.
 # stale_read_check = true
 
-# Repair malformed tool JSON syntax locally, with one bounded isolated model
-# fallback; independent of eager dispatch.
+# Repair malformed tool JSON syntax locally, with one bounded, isolated model
+# fallback. This works independently of eager dispatch.
 # Type: bool.
 # tool_json_repair = true
 
@@ -449,13 +449,13 @@ version = 6
 # Keep the prompt cache from expiring by re-sending the last request with no
 # output, on the Anthropic API only: `running` while a run waits on a long
 # tool, subagent, question or permission prompt, `idle` also for up to 30
-# minutes after it ends, `off` never. Each refresh is billed as a cache read;
-# global config only.
+# minutes after it ends, `off` never. Each refresh is billed as a cache read.
+# Global config only.
 # Type: string.
 # cache_warming = "off"
 
-# What reopening a session does with work Caudra stopping cut off (a crash, a
-# kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at
+# What reopening a session does with work cut off when Caudra stopped (a crash,
+# a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at
 # once, `ask` offers to, `off` only says what was interrupted. `auto` asks
 # instead when a resume already crashed once, when the work is older than
 # `resume_max_age_hours`, or when automatic wakes are suppressed.
@@ -490,7 +490,7 @@ version = 6
 # Inbound cross-session messages: `auto` accepts only compatible trusted peers,
 # `accept` allows wider delivery, `hold` requires approval, `refuse` rejects
 # messages. Project settings may only tighten policy: accept < auto < hold <
-# refuse. Needs `experimental.cross_session_messaging`; accepting messages can
+# refuse. Needs `experimental.cross_session_messaging`. Accepting messages can
 # start billable turns.
 # Type: string.
 # inbound = "auto"
@@ -521,8 +521,8 @@ version = 6
 # Type: u64, at least 1.
 # history_days = 30
 
-# Most messages the shared message history keeps; the oldest go first. Global
-# config only.
+# Most messages the shared message history keeps, dropping the oldest first.
+# Global config only.
 # Type: u64, at least 1.
 # history_max_messages = 50000
 
@@ -536,8 +536,8 @@ version = 6
 # Type: string[].
 # pass = []
 
-# Values set for local shell commands; {env:NAME} reads Caudra's environment
-# and {file:PATH} a file. Wins over pass.
+# Values set for local shell commands. {env:NAME} reads Caudra's environment
+# and {file:PATH} reads a file. A value here wins over pass.
 # Type: table.
 # set = {}
 
@@ -581,8 +581,8 @@ version = 6
 # Type: string. Default: unset.
 # prompt = <string>
 
-# Actual truncation-correction requests per externally initiated invocation,
-# shared across truncation episodes.
+# Truncation-correction requests per externally initiated invocation, shared
+# across truncation episodes.
 # Type: integer, 1 to 1024.
 # max_attempts = 3
 
@@ -608,7 +608,8 @@ version = 6
 # max_idle = 2
 
 # Continuations per episode after a response that carried no content at all.
-# Clamped by the limit above; repeating an unchanged request is not a retry.
+# The limit above clamps it. Repeating an unchanged request does not count as a
+# retry.
 # Type: integer, 1 to 1024.
 # max_barren = 1
 
@@ -776,11 +777,12 @@ version = 6
 # Type: String. Default: unset.
 # default_model = <String>
 
-# Glob patterns for permitted qualified model specs; empty permits all models.
+# Glob patterns for permitted qualified model specs. An empty list permits all
+# models.
 # Type: string[].
 # allowed_models = []
 
-# Glob patterns for excluded qualified model specs; exclusions take precedence.
+# Glob patterns for excluded qualified model specs. Exclusions take precedence.
 # Type: string[].
 # excluded_models = []
 
@@ -817,9 +819,9 @@ version = 6
 # Type: u32, at least 1.
 # max_log_files = 10
 
-# Largest session Caudra will hydrate when opening one (MB), counted in
-# uncompressed payload bytes rather than disk or memory. A session past this
-# refuses to load; trim it or raise this.
+# Largest session Caudra loads when opening one (MB), counted in uncompressed
+# payload bytes rather than disk or memory. A larger session refuses to load,
+# so trim it or raise this.
 # Type: u64, at least 64. Env: CAUDRA_MAX_EAGER_LOAD_MB.
 # max_eager_load_mb = 1024
 
@@ -847,7 +849,7 @@ version = 6
 # group_by = "directory"
 
 # Hours between background sweeps. A sweep reclaims freed space, and applies
-# `trim` and `forget` when they are set. `0` disables the sweep;
+# `trim` and `forget` when they are set. `0` disables the sweep, and
 # `caudra storage` commands still work.
 # Type: u64.
 # sweep_interval_hours = 24
@@ -992,7 +994,7 @@ version = 6
 # Type: string. Env: OTEL_SERVICE_NAME.
 # service_name = "caudra"
 
-# Extra resource attributes, your place for team or environment labels.
+# Extra resource attributes, such as team or environment labels.
 # Type: table. Env: OTEL_RESOURCE_ATTRIBUTES.
 # resource_attributes = {}
 
@@ -1094,9 +1096,9 @@ version = 6
 
 # Screen web, MCP and `code` output for text that tries to instruct the agent.
 # `advise` adds caution to a flagged result and tightens upload/credential Auto
-# screening for the session; the content stays available. `enforce` does the
-# same, and also withholds from the model a flagged result, or one it could not
-# screen in full, with a notice saying why. You still see the result on its
+# screening for the session, and the content stays available. `enforce` does
+# the same, and also withholds from the model a flagged result, or one it could
+# not screen in full, with a notice saying why. You still see the result on its
 # card. Modes: off, shadow, advise, enforce.
 # Type: string.
 # content_screening = "off"
@@ -1122,7 +1124,7 @@ version = 6
 # At a main-session handoff with a usable question tool, advise adds one
 # visible reminder per user-input episode to ask a live user question through
 # that tool. Shadow only evaluates. Uses a redacted, bounded request and reply
-# excerpt; uncertainty and failures leave the reply unchanged. Modes: off,
+# excerpt. Uncertainty and failures leave the reply unchanged. Modes: off,
 # shadow, advise.
 # Type: string.
 # question_tool_nudge = "off"
@@ -1220,13 +1222,13 @@ version = 6
 # goal_skip_below = 0.05
 
 # Optional project-write warning threshold. Omission leaves the warning
-# disabled. No built-in enforcement threshold.
+# disabled. There is no built-in enforcement threshold.
 # Type: float. Default: unset.
 # shell_writes = <float>
 
-# Minimum noul score for a question-tool reminder. Provisional, not a
-# calibrated probability; advise only, and errors or uncertainty never reopen
-# the turn.
+# Minimum noul score for a question-tool reminder. The score is provisional
+# rather than a calibrated probability. It applies only in `advise`, and errors
+# or uncertainty never reopen the turn.
 # Type: float.
 # question_tool_nudge = 0.85
 
@@ -1337,8 +1339,8 @@ version = 6
 # Type: string[].
 # hubs = []
 
-# Lets a hub start sessions here, each in one of `roots`. Off, a hub only
-# reaches sessions this process already runs.
+# Lets a hub start sessions here, each in one of `roots`. When off, a hub
+# reaches only the sessions this process already runs.
 # Type: bool. Default: `true` for `caudra node`, `false` for the TUI.
 # allow_new_sessions = <bool>
 
@@ -1370,7 +1372,7 @@ version = 6
 # applies when the server starts.
 
 # Chrome or Chromium executable the built-in browser of `caudra serve` runs. A
-# full build includes DevTools; `chrome-headless-shell` does not.
+# full build includes DevTools, and `chrome-headless-shell` does not.
 # Type: string. Default: the first Chrome, Chromium, Edge or Brave found on
 # this machine, then Chrome for Testing in Caudra's cache, then Playwright's.
 # executable = <string>
@@ -1386,7 +1388,7 @@ version = 6
 # Backends of the websearch tool. Only the global caudra.toml may hold this
 # table and its backend tables, because they hold credentials and decide where
 # search queries go. A key left unset reads the variable in its Env column,
-# from Caudra's environment or the global .env; prefer {env:NAME} references
+# from Caudra's environment or the global .env. Prefer {env:NAME} references
 # over credentials written out. Changes apply at once.
 
 # How the ready backends answer: `single` uses the first ready one, `fallback`
@@ -1411,7 +1413,7 @@ version = 6
 # Type: string. Default: unset. Env: SEARXNG_URL.
 # url = <string>
 
-# API key sent to SearXNG; set at most one of api_key, bearer_token, or user
+# API key sent to SearXNG. Set at most one of api_key, bearer_token, or user
 # and password.
 # Type: string. Default: unset. Env: SEARXNG_API_KEY.
 # api_key = <string>
@@ -2343,7 +2345,7 @@ version = 1
 # on_exit = "detach"
 
 # Guest variables forwarded to shell commands in this sandbox, resolved inside
-# the guest: pass takes names, NAME_* or *; set takes literal non-secret
+# the guest: pass takes names, NAME_* or *, and set takes literal non-secret
 # values. Workcell's own settings, Bash startup names, and proxies are never
 # forwarded.
 # Type: table. Default: pass everything.

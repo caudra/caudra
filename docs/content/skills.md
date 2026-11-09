@@ -3,15 +3,15 @@ title: "Skills"
 description: "Write Markdown playbooks the agent loads on demand."
 ---
 
-A skill is a short Markdown how-to that the agent loads only when it needs it. The `skill` tool shows the agent what is available, and when it picks one, the file drops into the conversation and the agent follows it.
+A skill is a short Markdown how-to that the agent loads only when it needs it. The `skill` tool shows the agent what is available. When the agent picks one, the tool adds the file to the conversation for the agent to follow.
 
-Write one for anything you keep explaining: how you cut a release, how you write a caudra plugin, how a PR should look in this repo. `AGENTS.md` is always in context and always costs tokens. A skill costs nothing until it is loaded, only its name and description sit in the tool list. So big skills are fine.
+Write one for instructions you keep repeating, such as how to cut a release, write a Caudra plugin, or format a PR in this repository. `AGENTS.md` is always in context and always costs tokens. Until a skill loads, only its name and description cost tokens in the tool list. Its body can be large without adding tokens to every request.
 
 ## Where skills live
 
 A skill is a directory with a `SKILL.md` inside. Caudra looks for them every time the `skill` tool runs. It builds the list the model reads at startup and again when a skill directory changes. The model sees a changed list as a reminder until its tools are next rebuilt, see [Add a skill](/docs/configuration/#add-a-skill).
 
-Personal skills come from one directory. Caudra takes the first of these that exists and reads nothing below it:
+Personal skills come from one directory. Caudra uses the first directory in this list that exists and skips the rest:
 
 1. `~/.config/caudra/skills/` (Windows: `%APPDATA%\caudra\skills\`)
 2. `~/.claude/skills/`
@@ -22,7 +22,7 @@ Project skills work the same way at each level of the walk from the session's di
 
 The `.claude`, `.opencode` and `.agents` directories are there so skills you already wrote for other agents keep working. Once you make a `.caudra/skills/` next to them, they stop being read. An empty `~/.config/caudra/skills/` counts as existing, so it switches the compatibility directories off. Delete it if you want them back.
 
-Levels still combine: a skill at the repo root and a skill in a subdirectory both load. When two skills share a name, the one found last wins, so project skills beat personal ones and the repo root beats a nested directory. The builtins `caudra-docs`, `caudra-workflow-dev`, `caudra-automation-dev` and `caudra-plugin-dev` sit below all of them and any file of the same name replaces one.
+A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `caudra-workflow-dev`, `caudra-automation-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
 
 Run `caudra skills --dirs` or `/skills` to see every candidate directory and which one won.
 
@@ -53,7 +53,7 @@ The frontmatter is optional. Without it, the directory name is the skill name an
 
 ## How it gets used
 
-The `skill` tool lists every skill it found, the agent calls it with a name and gets the body back. A wrong name errors and reprints the list so the model can pick again.
+The `skill` tool lists every skill it found. The agent calls it with a name and gets the body back. A wrong name returns an error and the list so the model can pick again.
 
 The model receives the body with each line numbered, so it can cite a line and read on from it. The card in your transcript shows the file the skill came from, then the body as rendered Markdown. An open card shows the first `ui.tool_output_lines.other` rows of it, and a click shows the rest.
 
@@ -61,7 +61,7 @@ Skills are not slash commands: typing `/git-release` does nothing unless you als
 
 ## Seeing what the agent has
 
-`/skills` opens a report with every skill, where its file lives, whether its body is already in the window, and every candidate directory with the state precedence gave it. It reads the disk when it opens, so it works before the first request.
+`/skills` opens a report with every skill, its file location, and whether its body is already in the context window. It also lists every candidate directory and whether it is selected, superseded, or missing. The report reads the disk when it opens, so it works before the first request.
 
 The same report is on the command line:
 
@@ -106,7 +106,7 @@ The agent validates the script with [`automation.validate()`](/docs/code/#tools-
 
 ### caudra-plugin-dev
 
-It needs `experimental.lua_plugins`. With Lua on, it is still off by default. It teaches the agent how to write caudra Lua plugins, and on load it writes the full Lua API reference to a file in the state dir, so the agent can read it in pieces instead of swallowing it whole. It carries the same guide you can read in [Plugins](/docs/plugins/), so "write me a plugin that ..." is usually enough.
+It needs `experimental.lua_plugins`. With Lua on, it is still off by default. It teaches the agent how to write Caudra Lua plugins. On load, it writes the full Lua API reference to a file in the state directory so the agent can read it in sections. It includes the same guide you can read in [Plugins](/docs/plugins/), so you can ask the agent to "write me a plugin that ...".
 
 ### pstack
 
@@ -127,11 +127,11 @@ The skill uses addresses the way `caudra-docs` does:
 | `pstack/poteto-mode/playbooks/bug-fix.md` | a file inside a skill |
 | `pstack?flaky test` | the 8 best pages that contain every word, ranked like a `caudra-docs` search, each with its address and a snippet |
 
-Upstream wrote the skills for Cursor. Caudra ships them translated: the pages name Caudra's tools, paths, models and commands, so the agent follows them as written. Pages that need an automation say how to arm it and with which args, such as `pstack-watch-pr`, which watches a pull request and messages the session when its checks or reviews change. There is nothing to write or trust: you arm the bundled script in `/automations`. A user or project script of the same name replaces it.
+Upstream wrote the skills for Cursor. Caudra translates the pages to use its tools, paths, models and commands, so the agent follows them as written. Pages that need an automation say how to arm it and which arguments to use. For example, `pstack-watch-pr` watches a pull request and messages the session when its checks or reviews change. Arm the bundled script in `/automations` without writing a script or granting trust. A user or project script of the same name replaces it.
 
 #### Model roles
 
-The pages never name a model. They name six kinds of work, and every page that starts tasks ends with a **Model roles** table that gives each kind's `model` and `thinking` for the `task` call:
+The pages refer to six kinds of work rather than specific models. Every page that starts tasks ends with a **Model roles** table that gives each kind's `model` and `thinking` for the `task` call:
 
 | Kind | Used for | Unless you set it |
 |---|---|---|
@@ -144,7 +144,7 @@ The pages never name a model. They name six kinds of work, and every page that s
 
 The lane is the one `caudra models` and the `# Model favorites` reminder show. A provider flagship is the Best-lane model Caudra starts on for a provider you are signed in to, such as `claude-opus-5-5` for Anthropic and `gpt-6-astra` for OpenAI, never a pricier model beside it such as Fable. Caudra checks Anthropic, OpenAI, xAI, Copilot, Copilot Enterprise, Z.AI, Synthetic and DeepSeek, in that order, and Hardest and Judgment take the first flagship. Short of Best-lane favorites on two providers, the Panel fills its second seat from your other favorites, then from the flagships on another provider. With every candidate on one provider, the table repeats one model and says the panel is not diverse. With no favorites and none of those providers signed in, every kind is `inherit`. Each value gets the default effort, `xhigh` unless you change it, lowered to the highest level the model supports.
 
-Open `/settings` and its **pstack** tab, the last one, shown while pstack is on, to choose a kind's model. `Enter` opens the model list with `inherit` and your favorites first, `t` changes a row's thinking level, and `R` returns the kind to automatic. On the Effort row, `Enter` steps the default effort and `R` restores `xhigh`. A Panel or Cross-judge pool has a line per seat, `+ add seat` adds one, and `d` removes one. The choices are saved globally with your model jobs and apply the next time a page loads, in every session, including `--print` and ACP. A saved model you can no longer use, because it is unstarred and Caudra cannot resolve it or `allowed_models` rules it out, is replaced by the automatic choice, and the table says so. With `agent.task_model_choice = false`, `task` has no `model` or `thinking`, so every kind runs as `inherit`.
+To choose a kind's model, open `/settings` and its **pstack** tab. It is the last tab and appears while pstack is on. `Enter` opens the model list with `inherit` and your favorites first, `t` changes a row's thinking level, and `R` returns the kind to automatic. On the Effort row, `Enter` steps the default effort and `R` restores `xhigh`. A Panel or Cross-judge pool has a line per seat. `+ add seat` adds one, and `d` removes one. Caudra saves the choices globally with your model jobs. They apply the next time a page loads, in every session, including `--print` and ACP. If a saved model is unstarred and Caudra cannot resolve it, or `allowed_models` rules it out, Caudra uses the automatic choice and says so in the table. With `agent.task_model_choice = false`, `task` has no `model` or `thinking`, so every kind runs as `inherit`.
 
 ### mattpocock
 
@@ -172,7 +172,7 @@ Upstream wrote the skills for Claude Code. Caudra translates them and adapts a f
 
 #### mattpocock and pstack
 
-Both packs can be on at once, and each keeps its own commands, so `/pstack:tdd` and `/mattpocock:tdd` sit side by side. pstack is one opinionated way of working, with orchestration, playbooks and model roles. mattpocock is a set of disciplines you pick one at a time.
+Both packs can be on at once, and each keeps its own commands, including `/pstack:tdd` and `/mattpocock:tdd`. pstack is one opinionated way of working, with orchestration, playbooks and model roles. mattpocock is a set of disciplines you pick one at a time.
 
 | Work | pstack | mattpocock |
 |---|---|---|

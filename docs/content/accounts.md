@@ -5,7 +5,7 @@ description: "Sign in to one provider with several subscriptions and API keys, a
 
 An account is one credential for one provider: a subscription login, an API key that `caudra auth login` saved, or a key read from an environment variable. A provider can have several, each with a name such as `personal` or `work`. A conversation uses one account at a time. While the provider's selection is Auto, Caudra moves a conversation to another account before its account runs out.
 
-With one account, nothing changes. The status bar shows no account and the transcript records no switches until a provider has a second one.
+While no provider has more than one account, the status bar shows no account and the transcript records no switches. Both appear once a provider has a second account.
 
 ## Add an account
 
@@ -54,7 +54,7 @@ caudra auth logout anthropic --all
 
 Sessions using a renamed account stay on it and keep its prompt cache, including sessions in other Caudra windows.
 
-`logout` deletes the credential and its quota readings. An entry in `providers.toml` stays, listed as signed out, so the next login fills it. The name can be left out when the provider has one signed-in account. Signing out of the pinned account turns Auto back on. An account read from the environment is removed by unsetting its variable.
+`logout` deletes the credential and its quota readings. An entry in `providers.toml` stays, listed as signed out, so the next login fills it. The name can be left out when the provider has one signed-in account. Signing out of the pinned account turns Auto back on. To remove an account read from the environment, unset its variable.
 
 ## Choose the account
 
@@ -128,7 +128,7 @@ When every subscription of one provider runs out, Auto can move the conversation
 providers = ["anthropic", "openai"]
 ```
 
-The list needs two or more providers. A conversation moves only while its provider is on Auto. A pinned provider is never left, and a provider the list leaves out is never left or entered. Only subscriptions take a moved conversation, never API keys.
+The list needs two or more providers. A conversation moves only while its provider is on Auto. Auto never moves a conversation off a pinned provider, and never moves one onto or off a provider the list leaves out. Only subscriptions take a moved conversation, never API keys.
 
 A conversation leaves its provider at its next request when every subscription there is Spent, refused, or rate limited for longer than 30 seconds. At a cold point, it also leaves when none of them is Healthy. It goes to the first provider in the list with a Healthy subscription, else the first with a Low one. When no provider has room, it stays and waits as before.
 

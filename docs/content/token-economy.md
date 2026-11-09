@@ -1,9 +1,9 @@
 ---
 title: "Token Economy"
-description: "Where tokens go in an agent loop, and every trick Caudra uses to spend fewer of them."
+description: "Where tokens go in an agent loop and how Caudra reduces their cost."
 ---
 
-Caudra's whole design falls out of one fact about agent loops: the conversation is re-sent to the model on every turn.
+An agent loop re-sends the conversation to the model on every turn.
 
 ```
 turn 1   [system + prompt]                      ─► model ─► tool call
@@ -11,9 +11,9 @@ turn 2   [system + prompt + result 1]           ─► model ─► tool call
 turn 3   [system + prompt + result 1 + 2]       ─► model ─► ...
 ```
 
-A tool result does not cost its tokens once. It costs them again on every turn until the session ends or history is compacted. `cat` a 2000-line file on turn 2 of a 40-turn session and you pay for it 38 more times. Prompt caching softens the price, not the principle: cache reads still cost, and a bloated context also makes models measurably dumber.
+A tool result costs tokens on every turn until the session ends or history is compacted. If you use `cat` to read a 2000-line file on turn 2 of a 40-turn session, you pay for it 38 more times. Prompt caching reduces that price, but cache reads still cost money. Excess context also reduces model accuracy.
 
-So Caudra attacks the two multipliers: how much each step adds to context, and how many steps there are.
+Caudra reduces both the amount each step adds to context and the number of steps.
 
 ## Smaller results
 
@@ -23,7 +23,7 @@ A rule that would replace output with a success summary applies only when the co
 
 **Progress bars collapse to one row.** A download or training run that redraws its bar with carriage returns writes a single line that can run to hundreds of kilobytes. Workcell decodes that stream into the rows a terminal would show and adds a line counting the redraws it absorbed. This decoding applies to every command, even with filtering disabled. Progress printed one frame per line, as a CI log collector writes it, is collapsed by filtering and announced as `[filtered: progress]`.
 
-**file_index instead of file_read.** The native `file_index` tool returns a tree-sitter skeleton of a source file: imports, types, signatures, line numbers. Usually much smaller than the file itself. The agent indexes first, then reads only the ranges it needs.
+**file_index instead of file_read.** The native `file_index` tool uses tree-sitter to return a source file's imports, types, signatures, and line numbers. This is usually much smaller than the file itself. The agent indexes first, then reads only the ranges it needs.
 
 Directory indexing follows Workcell's generic listing contract. Instruction files appear as ordinary visible entries, and the call does not discover their contents.
 
@@ -36,7 +36,7 @@ file_read main.rs            file_index main.rs
 
 **Source-code graph instead of exploring.** `source_code_context` finds the code a task touches, and `source_code_refs` lists who calls a symbol and from which lines. With `depth`, `source_code_refs` also shows what a change could reach and which tests cover it. One call replaces a round of grep and whole-file reads. They build their symbol graph from the source when called, and a repeat call parses only the files that changed. There is no index to build or maintain, and they work without configuration. See [Code Intelligence](/docs/tools/#code-intelligence).
 
-**Subagents as garbage collectors.** A `task` subagent gets its own isolated context. It can search, read files, and hit dead ends without adding its whole transcript to the main conversation. The parent receives its final summary and any intentional [child reports](/docs/sessions/#child-reports). Its transcript stays attached to the task for later `task_id` continuation without inflating the main context. System prompt profiles can assign a different model to their subagents when a task needs a cheaper or stronger model.
+**Separate subagent contexts.** A `task` subagent gets its own isolated context. It can search, read files, and explore unsuccessful approaches without adding its whole transcript to the main conversation. The parent receives its final summary and any intentional [child reports](/docs/sessions/#child-reports). Its transcript stays attached to the task for later `task_id` continuation without adding to the main context. System prompt profiles can assign a different model to their subagents when a task needs a cheaper or stronger model.
 
 ```
 main context                subagent context (isolated)
@@ -56,13 +56,13 @@ Successful text results larger than 8 KiB are retained. This lets Caudra prune o
 
 Use [`tool_output`](/docs/tools/#tool_output) with that ID as `output_id` and a regex `pattern` to find relevant lines. Its `offset` is the first line to search, `limit` caps matches, and `context_before` and `context_after` add nearby lines. Omit `pattern` to page through the needed range with a 1-indexed `offset` and line `limit`. The tool includes an exact next-call hint when more results remain. IDs belong to the current session. [Sessions](/docs/sessions/#managed-tool-outputs) covers retention and cleanup.
 
-**Interrupted work is not wasted.** Press Esc on a long tool, or let its deadline hit, and whatever it printed so far still reaches the model, tagged as partial: `shell` keeps its streamed lines, a `task` subagent its half transcript. Otherwise the next turn starts from nothing and you pay to run it all again.
+**Partial results from interrupted tools.** If you press Esc during a long tool call or it reaches its deadline, the model still receives what it printed, tagged as partial. `shell` keeps its streamed lines, and a `task` subagent keeps its partial transcript. The next turn can use those results without repeating the whole call.
 
 ## Fewer round-trips
 
 Every round-trip re-sends the context, so round-trips are the other half of the bill.
 
-**batch** runs independent tool calls in one turn: one request, N results.
+**batch** uses one request to run independent tool calls in one turn and returns a result for each call.
 
 With `agent.eager_tool_dispatch = true` (the default), tools and batch children start as soon as their complete JSON arguments arrive. They still pass through permission checks, mode restrictions, and file locks. Later argument fragments cannot reset a running or completed child to queued. The old `agent.eager_batch_dispatch` setting remains a fallback when the new setting is absent.
 
@@ -78,21 +78,21 @@ Repair accepts at most 64 KiB of complete argument text and refuses truncated va
 
 Model repair adds usage charged under `tool_json_repair`. Its separate request leaves the main conversation prefix and tool catalog unchanged, avoiding an unnecessary prompt-cache invalidation. Cache hits still depend on the provider.
 
-**code** runs JavaScript and TypeScript in a runtime with no host file system or network access. It can reshape JSON, aggregate values, process text, and perform calculations, and `store()` keeps a value for later runs, so a large result is loaded once and questioned many times. It also [searches past conversations](/docs/code/#search-past-conversations), so the model finds an earlier decision with one call instead of re-reading old sessions.
+**code** runs JavaScript and TypeScript in a runtime with no host file system or network access. It can reshape JSON, aggregate values, process text, and perform calculations. `store()` keeps a value for later runs, so the model can load a large result once and query it repeatedly. It also [searches past conversations](/docs/code/#search-past-conversations), so the model finds an earlier decision with one call instead of re-reading old sessions.
 
 ```
 manual calculation              with code
 ─────────────────────            ─────────────────────────────
-inspect a large JSON result      data = json.loads(source)
-reason over every value          print(sum(row["cost"] for row in data))
+inspect a large JSON result      const rows = JSON.parse(source)
+reason over every value          return rows.reduce((sum, row) => sum + row.cost, 0)
 more context and mistakes        one bounded result
 ```
 
-**Compaction** resets the multiplier when a session runs long: older turns are summarized and dropped. [Context](/docs/context/#when-the-window-fills) has the details.
+**Compaction** reduces context in long sessions by summarizing and dropping older turns. [Context](/docs/context/#when-the-window-fills) has the details.
 
 ## Watching it work
 
-`/usage` shows the token breakdown of the current session, and `--output-format json` in [Headless Mode](/docs/headless/) reports `total_cost_usd` per run. Cheap is a feature you can measure.
+`/usage` shows the token breakdown of the current session, and `--output-format json` in [Headless Mode](/docs/headless/) reports `total_cost_usd` per run.
 
 A tool card that loads text into the context says about how many tokens that text costs, after what it found: `209 lines · ~2.1k tokens` on a file read or a skill, `exit 0 · ~840 tokens` on a command, `12 matches in 3 files · ~610 tokens` on a search. File reads and searches, file indexes, commands, `code` runs, skills, subagent answers, source-code lookups, web pages and MCP results all say it. An instruction file a read pulls in, such as an `AGENTS.md`, gets a row of its own with its own count. The count is an estimate of what the model reads. Inside a `code` card, the model reads only what the snippet printed or returned, so the `code` card's own count is what the run cost, whatever a call's row inside it says.
 
@@ -122,7 +122,7 @@ Routing finds the right machine. Whether that machine holds a usable prefix is a
 
 Custom endpoints that speak the Responses protocol get the breakpoint when a model declares `supports_cache_breakpoints = true` in `providers.toml`. Leave it unset unless the server documents support, since a strict endpoint rejects the unknown field.
 
-Cache writes on GPT-5.6 and later cost more than plain input, and `/usage` books them as cache creation so the hit column and the cost stay honest.
+Cache writes on GPT-5.6 and later cost more than plain input. `/usage` records them as cache creation so the hit column and cost reflect those writes.
 
 ## Cache warming
 
@@ -141,15 +141,15 @@ cache_warming = "running"
 | `running` | While a run waits on a tool, a subagent, a question, or a permission prompt. |
 | `idle` | Also for up to 30 minutes after a run ends, so a reply after a short break still reads the cache. |
 
-A project `caudra.toml` cannot set it, because it spends your quota. In the terminal UI an edit to it applies as soon as you save, so turning it off also stops warming already under way; a subagent already running keeps its mode until it ends. Headless runs and ACP read it at startup. Subagents warm their own conversations, and in `idle` mode they stop when their run ends.
+A project `caudra.toml` cannot set it, because it spends your quota. In the terminal UI an edit applies as soon as you save, so turning it off also stops warming already under way. A subagent already running keeps its mode until it ends. Headless runs and ACP read it at startup. Subagents warm their own conversations, and in `idle` mode they stop when their run ends.
 
 Warming covers requests sent straight to the Anthropic API. Bedrock, Vertex, other gateways, and a custom base URL never warm. A request also never warms when it has a fixed thinking budget, structured output, or a forced tool choice, because the provider either refuses `max_tokens: 0` for it or caches it under a different key.
 
 Caudra warms only when it is likely to pay off:
 
 - The prompt has at least 4,096 tokens, and one avoided cache write is worth at least $0.05 more than a warm.
-- Each warm goes to the account that served the request, never to another one, and never refreshes a login. An account that is spent, or that has less than 10% of its quota left, is not warmed.
-- Warming stops when the conversation changes underneath it: a new model, thinking level, or effort, a compaction, a revert, a rewind, `/clear`, a fork, or a session switch. It also stops 30 minutes after the last real request (in `idle` mode, 30 minutes after the run ends), and when Caudra exits.
+- Each warm uses the account that served the request and does not refresh its login. An account that is spent, or that has less than 10% of its quota left, is not warmed.
+- Warming stops when the conversation changes, including a new model, thinking level, or effort, a compaction, a revert, a rewind, `/clear`, a fork, or a session switch. It also stops 30 minutes after the last real request (in `idle` mode, 30 minutes after the run ends), and when Caudra exits.
 - Each real request cancels the pending warm. Compaction, titles, goal checks, and other side requests never start one.
 - One warm is in flight at a time, and a failed warm is not retried. A refused request turns warming off for the rest of the session.
 - A warm that wrote the prompt again instead of reading it means the cache was already gone, so warming stops for the session. Warms since the last real request never cost more than the write they protect.
@@ -162,7 +162,7 @@ While warming is off, Caudra still works out what it would have done and shows t
 
 ## Spend on a subscription
 
-A Claude, ChatGPT, or Copilot login pays a flat monthly fee, so its turns never reach an invoice. Caudra still prices them at the provider's published API rates and files the figure separately, marked `≈`. That is what the same work would have cost through the API.
+A Claude, ChatGPT, or Copilot login pays a flat monthly fee, so its turns never reach an invoice. Caudra still prices them at the provider's published API rates and files the figure separately, marked `≈`. That is what the same work would have cost through the API. [Claude subscription sign-in](/docs/providers/#anthropic) is experimental, and Anthropic's terms limit Pro and Max subscriptions to official clients.
 
 The status bar shows billed spend first and the subscription figure beside it: `$0.01 ≈$9.05`. A session on a subscription often has both, because [decision engine](/docs/permissions/#decision-engine-advice) calls bill to an API key. When the bar runs short of room, it keeps the larger figure, then drops spend. Hovering the figure shows both payers for the chat and the whole session. Clicking it opens `/usage`. When both figures are present, its session and lifetime totals place subscription spend below billed spend, aligned at the decimal point, with the legend on the same row. A single figure stays on the headline. The two amounts are never added together.
 
@@ -170,7 +170,7 @@ Turns recorded before Caudra tracked the two apart are filed as billed spend, so
 
 ## Lifetime spend
 
-Deleting a session deletes its transcript. The record of what it cost lives in a separate ledger that no session owns, so trimming and forgetting leave your spending history intact.
+Deleting a session deletes its transcript. Costs are recorded in a separate ledger, so trimming and forgetting sessions leave your spending history intact.
 
 Project totals use the exact directory recorded for each turn. [Bulk session migration](/docs/sessions/#moving-sessions-to-another-directory) includes historical project usage by default, with an option to leave it unchanged. Moving one session preserves its own counters without reattributing the shared ledger.
 
@@ -207,7 +207,7 @@ Every row records why the model was called, so you can separate the conversation
 
 The model cannot answer that question on its own, because goals, compaction, and titles often run on the model already in use.
 
-Two things worth knowing about the numbers:
+The totals also account for these cases:
 
 - Runs started with `--ephemeral` leave no session behind, and their spend is still recorded and labelled, so the totals stay complete.
 - A model with no published price contributes tokens but no cost. Caudra reports how many turns those were rather than counting them as free, so the total is a floor.
@@ -217,7 +217,7 @@ The ledger holds one row per hour, model, project, and purpose, so it stays smal
 
 ## What the tools cost
 
-Spend answers which models you paid for. `/tools` answers which tools filled the window they were paid for. It opens on the inventory, and `g`, or a click on the `g` hint on its top border, cycles through three recorded views before returning there.
+Spending records show which models you paid for. `/tools` shows how much context each tool used. It opens on the inventory, and `g`, or a click on the `g` hint on its top border, cycles through three recorded views before returning there.
 
 | Scope | What it counts |
 | --- | --- |

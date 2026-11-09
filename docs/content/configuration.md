@@ -328,8 +328,8 @@ To keep using `init.lua`, set `lua_plugins = true` under `[experimental]`. Its `
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `always_yolo` | bool | `false` | Start every session with YOLO mode (skip permission prompts, deny rules still apply); global config only |
-| `always_auto` | bool | `false` | Start every session with Auto permission mode (preserve required prompts and screen unmatched calls); global config only. Screening runs only while a decision endpoint is active |
+| `always_yolo` | bool | `false` | Start every session with YOLO mode, which skips permission prompts while deny rules still apply. Global config only |
+| `always_auto` | bool | `false` | Start every session with Auto permission mode, which keeps required prompts and screens unmatched calls. Global config only. Screening runs only while a decision endpoint is active |
 | `always_fast` | bool | `false` | Start every session with fast mode, on the models that sell a fast tier (ignored otherwise) |
 | `always_thinking` | bool \| string | unset | Start every session with extended thinking (true/"adaptive", "off", an effort level ("minimal" to "max"), or a token budget) |
 
@@ -343,7 +343,7 @@ To keep using `init.lua`, set `lua_plugins = true` under `[experimental]`. Its `
 | `notifications` | string | `auto` | - | - | Terminal notification method: auto, osc9, bell, or off. Auto reports OSC 7501 program status when supported, otherwise uses OSC 9 or BEL. Native Herdr or Orca reporting takes precedence in their panes. Explicit osc9, bell, and off skip program status detection |
 | `math` | string | `unicode` | - | - | How LaTeX maths renders: unicode (approximate with Unicode) or raw (show the LaTeX source) |
 | `mermaid` | string | `unicode` | - | - | How mermaid flowcharts render: unicode (draw them with box-drawing characters) or off (leave the fence as code) |
-| `inline_images` | string | `auto` | - | - | How the transcript draws images that `view_image` reads, `image_generate` saves, and markdown names with `![alt](path)`: auto (Kitty graphics where the terminal supports them, coloured quadrant blocks anywhere else), kitty, blocks, sextants (sharper blocks, for fonts and terminals that draw Unicode 13 sextants, such as Ghostty, kitty, WezTerm, and foot), or off (show only the caption; `false` also turns them off). Markdown images are read from local files only and never fetched |
+| `inline_images` | string | `auto` | - | - | How the transcript draws images that `view_image` reads, `image_generate` saves, and markdown names with `![alt](path)`: auto (Kitty graphics where the terminal supports them, coloured quadrant blocks anywhere else), kitty, blocks, sextants (sharper blocks, for fonts and terminals that draw Unicode 13 sextants, such as Ghostty, kitty, WezTerm, and foot), or off (show only the caption, and `false` also turns them off). Markdown images are read from local files only and never fetched |
 | `flash_duration_ms` | u64 | `10000` | - | - | Duration of ordinary status-bar messages (ms). Confirmation prompts use a fixed 3-second window |
 | `which_key_delay_ms` | u64 | `250` | - | - | How long Ctrl+X waits before listing the chords it can still reach (ms). 0 shows the list at once |
 | `tooltips` | bool | `true` | - | - | Show a tooltip when the mouse rests on a footer chip, a composer, queue or permission prompt control, an icon, a cut-off name or a paste token |
@@ -353,7 +353,7 @@ To keep using `init.lua`, set `lua_plugins = true` under `[experimental]`. Its `
 | `always_collapsed` | string[] | `["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "automation", "memory_read", "plan_read", "workflow_read", "task_control_read"]` | - | - | Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, `workflow_read`, and `task_control_read` cover only the calls of `memory`, `plan`, `workflow`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out |
 | `max_input_lines` | u32 | `20` | - | 1 | Maximum visible input lines |
 | `show_thinking` | bool | `true` | - | - | Show full model reasoning live and persisted. Turn this off to start every reasoning block collapsed behind a Thinking or Thought header that can be clicked to expand |
-| `thinking_lines` | u32 | `10` | - | - | Rows of body an open reasoning block draws. The window follows the reasoning while it streams and pauses when scrolled up, and a footer reports how much sits above and below. Click inside a window to give it the wheel, which passes back to the transcript at either edge, and drag the bar in its last column to move it directly. Click the footer to follow again. A finished block rests on its last rows until you move it. `0` draws every block whole |
+| `thinking_lines` | u32 | `10` | - | - | Rows of body an open reasoning block draws. The window follows the reasoning while it streams and pauses when scrolled up, and a footer reports how much sits above and below. Click inside a window to give it the wheel, which passes back to the transcript at either edge, and drag the bar in its last column to move it directly. Click the footer to follow again. A finished block stays on its last rows until you move it. `0` draws every block whole |
 | `show_reminders` | bool | `true` | - | - | Show the messages Caudra writes into the conversation on your behalf: standing reminders, goal check-ins, nudges, and continuations. Each is one dim row that expands on click to the exact text the model was sent. Turn this off to keep the transcript to the conversation alone |
 | `show_decisions` | bool | `true` | - | - | Show what the decision engine changed or is deciding. A decision about a tool call is a chip on the call's card, such as `◆ reranking…` while the engine works and `◆ reranked` once it answers, and clicking the chip shows the candidates and scores behind it under the card's header. A decision about a turn, such as a skill suggestion or a skipped goal check, is a row that expands on click. Failures say the default applied, and `shadow` marks what a feature in shadow mode would have done. The model never sees them |
 | `clock_format` | String | `system` | - | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
@@ -372,7 +372,7 @@ Available themes: `ayu_dark`, `ayu_light`, `ayu_mirage`, `carbonfox`, `catppucci
 
 You can add your own themes too. Drop a `<name>.toml` file into `themes/` inside your Caudra config directory, for example `~/.config/caudra/themes/`. If it reuses a built-in name, yours wins.
 
-Themes use 24-bit colors, but not every terminal can show them. Caudra checks the environment, terminfo, and the terminal itself, and when truecolor is missing it quietly falls back to the closest of the 256 classic terminal colors. If detection gets it wrong, set `CAUDRA_TRUECOLOR=1` to force truecolor or `CAUDRA_TRUECOLOR=0` to force the fallback.
+Themes use 24-bit colors, but not every terminal can show them. Caudra checks the environment, terminfo, and the terminal itself, and when truecolor is missing it falls back to the closest of the 256 classic terminal colors. If detection gets it wrong, set `CAUDRA_TRUECOLOR=1` to force truecolor or `CAUDRA_TRUECOLOR=0` to force the fallback.
 
 Some themes ship as a light and dark pair: `ayu_dark` and `ayu_light`, `catppuccin_mocha` and `catppuccin_latte`, `caudra-dark` and `caudra-light`, `gruvbox` and `gruvbox_light`, `rose_pine` and `rose_pine_dawn`, `solarized_dark` and `solarized_light`. Choosing either half makes Caudra ask the terminal whether it is in light or dark mode and show the half that matches. Caudra changes halves as soon as the terminal reports a new mode, for example when your desktop switches to dark mode. A terminal that cannot report its mode is asked for its background color instead. Themes outside these pairs stay as you left them.
 
@@ -449,26 +449,26 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `compaction_instructions` | String | unset | - | Extra instructions appended to the compaction summary prompt |
 | `post_compaction_instructions` | String | unset | - | Extra instructions the agent receives after any compaction (e.g. re-read plan.md) |
 | `compaction_requirements` | bool | `true` | - | Append a `# User requirements` section to every compaction summary: what the user asked for, constrained, and decided, read from their own messages and answered questions across every earlier compaction, and extracted by the Extract model so the conversation model never sees the request |
-| `background_reminder_turns` | u32 | `0` | - | Committed main-agent response groups between unchanged active background-work reminders; 0 disables periodic refresh only, not state-change or post-compaction reminders |
+| `background_reminder_turns` | u32 | `0` | - | Committed main-agent response groups between unchanged active background-work reminders. 0 disables only the periodic refresh and keeps state-change and post-compaction reminders |
 | `todo_reminder` | bool | `true` | - | Before the main agent hands control back with pending or in-progress todos and no background work running, remind it once per run, repeating the full todo list, to verify the work and update the list |
 | `work_nudge_compactions` | u32 | `2` | - | Compactions within one request, with no work started since it, before Caudra reminds the agent to act: make a change or delegate one in build mode, write the plan or ask in plan mode, report in a read-only task. Repeated at every compaction after that. 0 disables |
 | `shell_wait_nudge_minutes` | u32 | `30` | - | Minutes a background shell may run before Caudra asks the agent waiting on it whether to keep waiting or to check whether the command hangs. Repeated at every further interval while it runs. Foreground shells are never nudged. 0 disables |
 | `task_model_choice` | bool | `true` | - | Let the main agent choose a model and reasoning level for each `task` call, such as when you ask it to run work on a named model. When off, `task` has no `model` or `thinking` argument and tasks run on the Subagent model or a profile's pin |
 | `deferred_questions` | bool | `true` | - | Let the main agent ask a `question` without waiting for the answer, so it keeps working while the form waits for you. The answer reaches it later, and you can also put a waiting question off with F4. When off, every question waits for its answer |
-| `shell_foreground_limit_secs` | u64 | `600` | 1 | How long a shell call waits for its command before a command still running moves to the background and the call returns a receipt; the command keeps running until it exits or reaches its own timeout |
+| `shell_foreground_limit_secs` | u64 | `600` | 1 | How long a shell call waits for its command before a command still running moves to the background and the call returns a receipt. The command keeps running until it exits or reaches its own timeout |
 | `shell_max_concurrent` | usize | `32` | 1 | Most foreground shell commands this Caudra process runs at once, across every session, subagent, and workflow. Another call waits, and its card says so, until one finishes or moves to the background. Background commands do not count |
 | `shell_eta` | bool | `true` | - | Show an ETA on a shell card and in `/shells`, from a small model trained on this machine's past shell runs. It only labels the command: timeouts and delivery never change. When off, nothing is predicted or recorded |
 | `generate_titles` | bool | `true` | - | Name a new session by summarizing its first prompt with the Title model |
 | `summarize_memory` | bool | `true` | - | Summarize memory notes in the background with the Memory model, so the memory view in the system prompt stays within its budget. When off, new notes reach the view only as titles and `memory search` still finds them |
 | `memory_nudges` | bool | `true` | - | Remind the main agent to save a memory note after a failed command passes, a long search ends in an edit, the user corrects it, or the context nears compaction. Reminders thin out as the project's notes grow and stop once the agent saves notes without them |
 | `stale_read_check` | bool | `true` | - | Block a write to a file that changed on disk since it was read, and point a failed edit or patch at the change |
-| `tool_json_repair` | bool | `true` | - | Repair malformed tool JSON syntax locally, with one bounded isolated model fallback; independent of eager dispatch |
+| `tool_json_repair` | bool | `true` | - | Repair malformed tool JSON syntax locally, with one bounded, isolated model fallback. This works independently of eager dispatch |
 | `eager_tool_dispatch` | bool | `true` | - | Start tools and batch children as soon as their complete arguments arrive, instead of waiting for the whole message |
 | `shell_output_filter` | bool | `true` | - | Filter completed model-facing shell output with built-in rules |
 | `shell_workdir_redirect` | bool | `true` | - | Refuse shell commands with a leading literal `cd ... &&` in favor of the shell `workdir` parameter. Set to `false` to disable this nudge independently of `shell_native_redirect` |
 | `shell_native_redirect` | string | `enforce` | - | What happens when a shell command only re-implements a native tool, such as bare `rg` or `cat`: `enforce` refuses it and names the tool to call instead, `annotate` only logs the finding, `off` disables the check. A command using any flag the native tool cannot express is never affected |
-| `cache_warming` | string | `off` | - | Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read; global config only |
-| `resume_interrupted` | string | `auto` | - | What reopening a session does with work Caudra stopping cut off (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed |
+| `cache_warming` | string | `off` | - | Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read. Global config only |
+| `resume_interrupted` | string | `auto` | - | What reopening a session does with work cut off when Caudra stopped (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed |
 | `resume_max_age_hours` | u64 | `24` | 1 | Hours after which `resume_interrupted = "auto"` asks before resuming interrupted work instead of resuming it |
 | `continual_learning` | bool | `true` | - | Learn from your conversations in the background: after enough new prompts, the Learn model reads them and keeps durable conventions, setup facts and preferences in the instruction files and memory notes. A project config can turn it off, never on |
 | `learning_targets` | string[] | `["project", "local", "global", "memory"]` | - | Where continual learning may write: `project` (the committed AGENTS.md), `local` (AGENTS.local.md), `global` (~/.config/caudra/AGENTS.md), `memory` (memory notes). A project list can only narrow the global one |
@@ -478,20 +478,20 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `inbound` | string | `auto` | - | Inbound cross-session messages: `auto` accepts only compatible trusted peers, `accept` allows wider delivery, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.cross_session_messaging`; accepting messages can start billable turns |
+| `inbound` | string | `auto` | - | Inbound cross-session messages: `auto` accepts only compatible trusted peers, `accept` allows wider delivery, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.cross_session_messaging`. Accepting messages can start billable turns |
 | `inbound_per_minute` | usize | `64` | 1 | Most peer messages a session admits per minute from all senders together. Project settings may only lower it |
 | `sender_per_minute` | usize | `16` | 1 | Most peer messages a session admits per minute from one sending session. Project settings may only lower it |
 | `publish_per_minute` | usize | `16` | 1 | Most topic and broadcast publications a session sends per minute. Project settings may only lower it |
 | `max_fanout` | usize | `32` | 1 | Most live sessions one topic or broadcast publication reaches. Extra recipients are skipped and counted. Project settings may only lower it |
 | `history_days` | u64 | `30` | 1 | Days the shared message history keeps a message. The newest message on each topic outlives this until `history_max_messages` evicts it. Global config only |
-| `history_max_messages` | u64 | `50000` | 1 | Most messages the shared message history keeps; the oldest go first. Global config only |
+| `history_max_messages` | u64 | `50000` | 1 | Most messages the shared message history keeps, dropping the oldest first. Global config only |
 
 ### `agent.shell_env`
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `pass` | string[] | `[]` | Host variables forwarded to local shell commands: exact names or NAME_* prefixes, never a bare *. Values come from Caudra's environment and the global .env, never a project .env |
-| `set` | table | `{}` | Values set for local shell commands; {env:NAME} reads Caudra's environment and {file:PATH} a file. Wins over pass |
+| `set` | table | `{}` | Values set for local shell commands. {env:NAME} reads Caudra's environment and {file:PATH} reads a file. A value here wins over pass |
 
 These choose which host variables reach local [shell commands](/docs/cli/#forwarding-more-variables), and `/env` edits them. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot forward your credentials to the commands it asks for. A [sandbox](/docs/sandboxes/#shell-environment) forwards its guest's variables instead, set per profile.
 
@@ -547,10 +547,10 @@ The remaining fields are integers. All ranges are inclusive. Set `enabled = fals
 
 | Field under `rules` | Default | Range | Unit and meaning |
 |---------------------|---------|-------|------------------|
-| `truncation.max_attempts` | `3` | 1–1024 | Actual truncation-correction requests per externally initiated invocation, shared across truncation episodes. |
+| `truncation.max_attempts` | `3` | 1–1024 | Truncation-correction requests per externally initiated invocation, shared across truncation episodes. |
 | `empty_response.max_after_tools` | `3` | 1–1024 | Empty-output continuations per episode after recent tool results. |
 | `empty_response.max_idle` | `2` | 1–1024 | Empty-output continuations per episode without recent tool results. |
-| `empty_response.max_barren` | `1` | 1–1024 | Continuations per episode after a response that carried no content at all. Clamped by the limit above; repeating an unchanged request is not a retry. |
+| `empty_response.max_barren` | `1` | 1–1024 | Continuations per episode after a response that carried no content at all. The limit above clamps it. Repeating an unchanged request does not count as a retry. |
 | `empty_response.recent_tool_window` | `5` | 1–4096 | Non-padding history messages inspected for recent tool results. |
 | `repeated_tool_call.threshold` | `3` | 2–1024 | Consecutive identical top-level calls. Refuse the call reaching this threshold. |
 | `protocol_mismatch.max_attempts` | `2` | 1–1024 | Protocol corrective continuations per episode. |
@@ -618,7 +618,7 @@ A mixed batch with useful successful siblings proceeds normally. It is not repla
 
 At most one supplemental steering message is added per request. Recovery takes priority, then repetition, tool planning, and relative paths. Advisory exhaustion only suppresses hints. Recovery exhaustion with an unmet output contract reports a failure and retains partial output, except for `abandoned_turn`, which stops intervening and lets the turn end. A valid captured structured task report remains usable after an empty tail, but cancellation, transport/permission failures, and hard outer-limit failures do not become success.
 
-`abandoned_turn` reads the tail of a response that called no tool and would otherwise end the turn. It fires on a text stopping at a bare colon, or on a last sentence that opens on an intent to act. It does not fire on a question, an offer, a completion, or a promise deferred behind another event, and code spans and quoted prose are removed before any of that is matched. It also stays quiet while a task, background job, or workflow is still running, because that work's report wakes the agent to continue. Tool-looking prose is not executed here either; the rule only decides whether to ask for one more response.
+`abandoned_turn` reads the tail of a response that called no tool and would otherwise end the turn. It fires on a text stopping at a bare colon, or on a last sentence that opens on an intent to act. It does not fire on a question, an offer, a completion, or a promise deferred behind another event, and code spans and quoted prose are removed before any of that is matched. It also stays quiet while a task, background job, or workflow is still running, because that work's report wakes the agent to continue. Tool-looking prose is not executed here either. The rule only decides whether to ask for one more response.
 
 The resolved `enabled = false` disables automatic recovery, including truncation, advisories, and repeat-policy blocking. It leaves malformed-input rejection, schema validation, permissions, mode restrictions, cancellation, explicit goals, manual steering, and compaction policy intact. A rule-level switch disables only that rule. Zero budgets prevent the corresponding continuations or hints without bypassing input validation or repeat-policy enforcement.
 
@@ -631,8 +631,8 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `default_model` | String | unset | - | Default model identifier (e.g. `anthropic/claude-sonnet-4-6`) |
-| `allowed_models` | string[] | `[]` | - | Glob patterns for permitted qualified model specs; empty permits all models |
-| `excluded_models` | string[] | `[]` | - | Glob patterns for excluded qualified model specs; exclusions take precedence |
+| `allowed_models` | string[] | `[]` | - | Glob patterns for permitted qualified model specs. An empty list permits all models |
+| `excluded_models` | string[] | `[]` | - | Glob patterns for excluded qualified model specs. Exclusions take precedence |
 | `connect_timeout_secs` | u64 | `10` | 1 | HTTP connect timeout (seconds) |
 | `stream_timeout_secs` | u64 | `300` | 10 | Longest the server may send nothing before the request is abandoned (seconds) |
 
@@ -649,7 +649,7 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 |-------|------|---------|-----|-----|-------------|
 | `max_log_bytes_mb` | u64 | `200` | - | 1 | Max total log size (MB) |
 | `max_log_files` | u32 | `10` | - | 1 | Max number of log files to keep |
-| `max_eager_load_mb` | u64 | `1024` | `CAUDRA_MAX_EAGER_LOAD_MB` | 64 | Largest session Caudra will hydrate when opening one (MB), counted in uncompressed payload bytes rather than disk or memory. A session past this refuses to load; trim it or raise this |
+| `max_eager_load_mb` | u64 | `1024` | `CAUDRA_MAX_EAGER_LOAD_MB` | 64 | Largest session Caudra loads when opening one (MB), counted in uncompressed payload bytes rather than disk or memory. A larger session refuses to load, so trim it or raise this |
 | `log_level` | string | `info` | - | - | Minimum severity written to the log file: trace, debug, info, warn, or error. RUST_LOG overrides it |
 | `input_history_size` | usize | `100` | - | 10 | Number of input history entries to retain |
 | `ephemeral` | bool | `false` | - | - | Store session data in a temporary directory removed when Caudra exits |
@@ -659,7 +659,7 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `group_by` | string | `directory` | Evaluate policies per working directory (`directory`) or across every session (`none`) |
-| `sweep_interval_hours` | u64 | `24` | Hours between background sweeps. A sweep reclaims freed space, and applies `trim` and `forget` when they are set. `0` disables the sweep; `caudra storage` commands still work |
+| `sweep_interval_hours` | u64 | `24` | Hours between background sweeps. A sweep reclaims freed space, and applies `trim` and `forget` when they are set. `0` disables the sweep, and `caudra storage` commands still work |
 | `trim` | table | `{}` | Sessions outside this policy lose file revert, retained tool outputs, archives, and large rich outputs but stay resumable. Empty means never trim automatically |
 | `forget` | table | `{}` | Sessions outside this policy are deleted. Empty means never delete automatically |
 
@@ -704,7 +704,7 @@ A change record that would cover more than `max_files` files or `max_bytes_mb` o
 | `logs_export_timeout_ms` | integer | `30000` | `OTEL_BLRP_EXPORT_TIMEOUT` | Deadline for one events export, retries included (ms) |
 | `metrics_temporality` | string | `delta` | `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | Metric temporality: `delta` or `cumulative` |
 | `service_name` | string | `caudra` | `OTEL_SERVICE_NAME` | `service.name` on the exported resource |
-| `resource_attributes` | table | `{}` | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, your place for team or environment labels |
+| `resource_attributes` | table | `{}` | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, such as team or environment labels |
 | `metrics_include_session_id` | bool | `true` | `OTEL_METRICS_INCLUDE_SESSION_ID` | Attach `session.id` to metrics. Turn off to keep metric cardinality low |
 | `metrics_include_version` | bool | `false` | `OTEL_METRICS_INCLUDE_VERSION` | Attach `app.version` to metrics |
 | `log_user_prompts` | bool | `false` | `OTEL_LOG_USER_PROMPTS` | Include prompt text in `caudra.user_prompt` events. Off by default |
@@ -746,7 +746,7 @@ Global-only: a project `caudra.toml` that sets `[websearch]` fails to load, beca
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
 | `url` | string | unset | `SEARXNG_URL` | SearXNG base URL, HTTPS when a credential is set and never with credentials in it |
-| `api_key` | string | unset | `SEARXNG_API_KEY` | API key sent to SearXNG; set at most one of api_key, bearer_token, or user and password |
+| `api_key` | string | unset | `SEARXNG_API_KEY` | API key sent to SearXNG. Set at most one of api_key, bearer_token, or user and password |
 | `bearer_token` | string | unset | `SEARXNG_BEARER_TOKEN` | Bearer token sent to SearXNG |
 | `user` | string | unset | `SEARXNG_USER` | Basic authentication user, set with password |
 | `password` | string | unset | `SEARXNG_PASSWORD` | Basic authentication password, set with user |
@@ -789,7 +789,7 @@ These settings are global-only. Projects may set individual features to `"off"`,
 | `log` | boolean | `false` | Retain bounded decision records in the local `caudra.db`. |
 | `log_retention_days` | integer | `90` | Positive retention period for decision records. |
 | `features` | table | `{}` | Per-feature modes below. |
-| `thresholds` | table | `{}` | Probability thresholds, all finite and within 0–1 inclusive. |
+| `thresholds` | table | `{}` | Probability thresholds, all finite and from 0 to 1 inclusive. |
 
 Both protocols send text only. OpenAI maps native boolean questions to predicates, retaining the true and false criteria in the instruction text. Answers normalize to the same typed results, so workflows and MCP snippets read the same answers under either protocol. A refusal fails the whole evaluation without applying partial answers.
 
@@ -808,11 +808,11 @@ Redaction is best effort. Decision context can include commands, task text, tool
 | `permission_advice` | `off` | `off`, `shadow`, `advise` | Add warnings to an existing permission prompt without delaying the answer. |
 | `auto_screening` | `off` | `off`, `shadow`, `enforce` | Escalate an eligible Auto call to a prompt on a flag or engine failure. Only `enforce` lets Auto run scripts and other lines that cannot be checked command by command. No answer channel means denial. |
 | `shell_effect` | `off` | `off`, `shadow`, `advise` | Warn about possible project writes during Plan review only when `shell_writes` is configured. Never establish read-only authority. |
-| `content_screening` | `off` | `off`, `shadow`, `advise`, `enforce` | Screen web, MCP and `code` output for text that tries to instruct the agent. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session; the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card. |
+| `content_screening` | `off` | `off`, `shadow`, `advise`, `enforce` | Screen web, MCP and `code` output for text that tries to instruct the agent. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session, and the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card. |
 | `skill_suggestions` | `off` | `off`, `shadow`, `advise` | Suggest a shortlisted skill. The agent still chooses whether to load it. |
 | `goal_prescreen` | `off` | `off`, `shadow`, `enforce` | Skip an unlikely-to-pass goal evaluation within the continuation budget and continue work. Only the normal evaluator can certify completion. |
 | `subagent_routing` | `off` | `off`, `shadow`, `enforce` | Choose a model job for a new unpinned subagent from its task label, mode, profile, and a redacted prompt excerpt. Explicit jobs, models chosen on the `task` call, profile pins, and continuations keep their routing. |
-| `question_tool_nudge` | `off` | `off`, `shadow`, `advise` | At a main-session handoff with a usable question tool, advise adds one visible reminder per user-input episode to ask a live user question through that tool. Shadow only evaluates. Uses a redacted, bounded request and reply excerpt; uncertainty and failures leave the reply unchanged. |
+| `question_tool_nudge` | `off` | `off`, `shadow`, `advise` | At a main-session handoff with a usable question tool, advise adds one visible reminder per user-input episode to ask a live user question through that tool. Shadow only evaluates. Uses a redacted, bounded request and reply excerpt. Uncertainty and failures leave the reply unchanged. |
 | `memory_search` | `off` | `off`, `shadow`, `enforce` | Rerank the memory tool's keyword matches against the agent's query and omit those judged unrelated, saying how many were omitted. Sends the query and each candidate note's name, heading, and a redacted body excerpt. |
 | `history_search` | `off` | `off`, `shadow`, `enforce` | Rerank session history search's keyword matches against the agent's query, drop those judged unrelated, and return the rest best first. Sends the query and each candidate's kind, tool, date, session title, and a redacted excerpt. |
 | `memory_recall` | `off` | `off`, `shadow`, `advise` | Remind the agent of at most three saved notes likely relevant to a new user message, a todo step it starts, an unmet goal, or the work after compaction, without loading them. Sends a redacted excerpt of the request and of the open todos, the previous request when this one is short, and an unmet goal with the evaluator's reason, and each keyword-matched note's name, heading, and redacted excerpt. |
@@ -834,8 +834,8 @@ Flag thresholds trigger at or above the configured value. Goal prescreening uses
 | `content_addressed_to_agent` | float | `0.9` | Probability that sampled content addresses the agent. |
 | `routing_confidence` | float | `0.9` | Confidence required for skill suggestions. Subagent routing picks the Fast model when this much difficulty probability is at or below routine work, and the Best model when this much is on open-ended work. Memory duplicates and output pointers name a candidate only at or above this relevance probability. |
 | `goal_skip_below` | float | `0.05` | Skip an evaluator at or below this completion probability, within the continuation budget. |
-| `shell_writes` | float | unset | Optional project-write warning threshold. Omission leaves the warning disabled. No built-in enforcement threshold. |
-| `question_tool_nudge` | float | `0.85` | Minimum noul score for a question-tool reminder. Provisional, not a calibrated probability; advise only, and errors or uncertainty never reopen the turn. |
+| `shell_writes` | float | unset | Optional project-write warning threshold. Omission leaves the warning disabled. There is no built-in enforcement threshold. |
+| `question_tool_nudge` | float | `0.85` | Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn. |
 | `relevance_floor` | float | `0.1` | Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied. |
 | `recall_confidence` | float | `0.75` | Relevance probability a note needs before memory recall names it in a reminder. |
 
@@ -851,7 +851,7 @@ The request contains redacted excerpts of the current visible reply and relevant
 
 Tool search, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, and `source_code_context` use the engine as a reranker. A cheap first pass, such as keyword matching, picks the candidates. The engine then answers one true or false relevance question per candidate, and Caudra orders, prunes, or names candidates by the probability it returns. The feature table above lists what each one sends.
 
-One request holds up to 64 candidates, each with an opaque ID such as `c00`, so the engine reads the shared question and query once. `memory_search`, `history_search`, and `source_code_context` judge up to 64 candidates; the others judge up to 16. A request waits one `rerank_timeout_ms` for every 16 candidates it holds. Candidate text is redacted and cut to a fixed size before it is sent, and every question tells the engine to treat the candidate as data rather than instructions. The request state, such as the query, task, or goal, stays within the 1,500-byte state limit.
+One request holds up to 64 candidates, each with an opaque ID such as `c00`, so the engine reads the shared question and query once. `memory_search`, `history_search`, and `source_code_context` judge up to 64 candidates, and the others judge up to 16. A request waits one `rerank_timeout_ms` for every 16 candidates it holds. Candidate text is redacted and cut to a fixed size before it is sent, and every question tells the engine to treat the candidate as data rather than instructions. The request state, such as the query, task, or goal, stays within the 1,500-byte state limit.
 
 Enforcing features compare each probability with `thresholds.relevance_floor` (default `0.1`). Tool search only reorders, putting candidates at or above the floor first. `source_code_context` keeps the rows at or above the floor, best first, and leaves out the rest and the rows past the first 64, unless none clears the floor. `memory_search` omits matches below the floor and names them. `history_search` drops matches below the floor and returns the rest best first, as [Ranking](/docs/code/#ranking) describes. `compaction_retention` keeps the same number of tool results as without the engine, choosing them by relevance, and never drops a result it could not otherwise drop. Advisory features name a candidate only at or above `thresholds.routing_confidence` (default `0.9`).
 
@@ -936,7 +936,7 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `hubs` | string[] | `[]` | The hubs paired with `caudra link` that this process links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked |
-| `allow_new_sessions` | bool | `true` for `caudra node`, `false` for the TUI | Lets a hub start sessions here, each in one of `roots`. Off, a hub only reaches sessions this process already runs |
+| `allow_new_sessions` | bool | `true` for `caudra node`, `false` for the TUI | Lets a hub start sessions here, each in one of `roots`. When off, a hub reaches only the sessions this process already runs |
 | `roots` | string[] | the directory the process starts in | Absolute paths of the directories a hub may start sessions in and reach files, searches, terminals, and browser file URLs under. A symlink that leads out of them is refused. `caudra node --root` replaces them |
 | `max_permission_mode` | string | `auto` | The highest permission mode a session a hub starts or changes runs in. A hub asking for more is refused, and `caudra serve --yolo` or `--auto` never raises it |
 | `services` | string[] | `["workbench", "terminal", "browser"]` | What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, and `browser`. A hub asking for one left out gets 403 |
@@ -955,7 +955,7 @@ services = ["workbench", "terminal"]
 
 The `plugins` table turns bundled features and plugins on or off and passes options to them. All bundled features are on by default. Set `enabled = false` to turn one off.
 
-Each feature checks its own options at startup. A typo, a wrong type, or an unknown plugin name gives you a clear error right away.
+Each feature checks its own options at startup. A typo, a wrong type, or an unknown plugin name is an error at startup.
 
 `enabled = false` turns off the tools that key produced, under the names they are registered with today, so `plugins.bash` turns off `shell` and `plugins.edit` turns off `file_edit` and `file_apply_patch`. To name a tool directly, use `agent.disabled_tools`, described in [Disabling tools](/docs/tools/#disabling-tools).
 
@@ -1016,11 +1016,11 @@ Caudra follows platform directory conventions. On Linux and macOS that is XDG. O
 | Cache | `~/.cache/caudra/` | `%LOCALAPPDATA%\caudra\` |
 | Scratch | `$TMPDIR/caudra/` | `%TEMP%\caudra\` |
 
-Config holds `caudra.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`, `workcell.toml`, `sandboxes.toml`, `init.lua`, `.env` and `commands/`. State holds sessions, the images and PDFs they refer to in `media/`, auth tokens, memories, plans, model-job bindings, sandbox lifecycle records, transfer recovery journals, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\caudra` on Windows; that is separate from these runtime dirs.
+Config holds `caudra.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`, `workcell.toml`, `sandboxes.toml`, `init.lua`, `.env` and `commands/`. State holds sessions, the images and PDFs they refer to in `media/`, auth tokens, memories, plans, model-job bindings, sandbox lifecycle records, transfer recovery journals, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\caudra` on Windows, separate from these runtime directories.
 
 Scratch holds work that belongs outside your project, such as a file the model writes while thinking or a temporary a command leaves behind. Each project gets its own subdirectory, named by the project directory plus a three-word phrase derived from its path, as in `caudra-heroic-easy-grouse`. Two checkouts sharing a name get different phrases, so they cannot overwrite each other. The phrase is derived rather than drawn at random, so a project returns to the same directory on every run. Caudra creates it at startup and points `TMPDIR`, `TMP`, and `TEMP` at it, so every command Caudra runs puts its own temporary files there instead of the shared temp root. The model is told the path, and writing anywhere under the scratch root needs no approval. Paths beside the root still ask.
 
-The choice of subdirectory is fixed when Caudra starts. `/cd` moves the project without moving it, which is why approval covers the whole root rather than one project's share of it. Directories are owner-only, and Caudra refuses to use one that turns out to be a symlink. Nothing sweeps them, so they live as long as your system keeps its temp root.
+The choice of subdirectory is fixed when Caudra starts. `/cd` changes the project but keeps the subdirectory, which is why approval covers the whole root rather than one project's share of it. Directories are owner-only, and Caudra refuses to use one that turns out to be a symlink. Caudra never deletes them, so they last as long as your system keeps its temp root.
 
 State that belongs to one project sits under `…/state/caudra/projects/<project-id>/`, where the id is the project directory name plus a hash of its path. Memory notes and plan-mode documents both live there, so removing that directory clears everything Caudra kept for the project.
 
@@ -1115,7 +1115,7 @@ cp ~/.local/state/caudra/backups/config/global/caudra.toml.v1.20261020T101500Z.b
 
 ## Personal Instructions
 
-On top of the project instruction files Caudra loads from the git root down to the cwd (`AGENTS.md`, `CLAUDE.md`, and friends; see [Context](/docs/context/#instruction-files)), you can add:
+Caudra loads project instruction files such as `AGENTS.md` and `CLAUDE.md` from the git root down to the working directory, see [Context](/docs/context/#instruction-files). On top of those, you can add:
 
 - `AGENTS.local.md` in any of those project directories for per-directory preferences (gitignored)
 - `~/.config/caudra/AGENTS.md` for preferences that apply to all projects

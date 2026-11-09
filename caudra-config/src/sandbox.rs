@@ -767,7 +767,7 @@ impl SandboxProfile {
             max: None,
             env: None,
             choices: &[],
-            description: "Guest variables forwarded to shell commands in this sandbox, resolved inside the guest: pass takes names, NAME_* or *; set takes literal non-secret values. Workcell's own settings, Bash startup names, and proxies are never forwarded",
+            description: "Guest variables forwarded to shell commands in this sandbox, resolved inside the guest: pass takes names, NAME_* or *, and set takes literal non-secret values. Workcell's own settings, Bash startup names, and proxies are never forwarded",
         },
     ];
 

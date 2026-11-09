@@ -447,7 +447,7 @@ The instruction files, skills, and MCP servers you already have, and a model for
 
 **Can it break my repository?** Caudra opens in Plan mode, where it writes only its plan until you approve. In Build mode, file edits inside the repository run freely, shell and web tools [ask first](https://caudra.ai/docs/permissions/), and deny rules always win. Caudra keeps a record of the file changes its tool calls make, so you can [revert](https://caudra.ai/docs/sessions/#file-revert) them from any message.
 
-**Where does it come from?** Caudra is an independent fork of [Maki](https://github.com/tontinton/maki). It keeps Maki's native Rust core and adds many features such as completion goals, durable subagents, steering, revert, and the workbench. [Changes from Maki](https://caudra.ai/docs/changes-from-maki/) lists the work in detail.
+**Where does it come from?** Caudra is an independent fork of [Maki](https://github.com/tontinton/maki). It keeps Maki's native Rust core, and the two projects have since diverged.
 
 **How stable is it?** Caudra is in preview and releases often. When an upgrade changes the session database or a config file, it saves a backup first, and older releases may not read the upgraded files. Close other Caudra sessions before you start such a release, because the upgrade needs the database to itself. The [release notes](https://caudra.ai/docs/release-notes/) say what each upgrade changes.
 
@@ -567,7 +567,6 @@ The manual lives at [caudra.ai/docs](https://caudra.ai/docs/). The same pages sh
 - [Sessions, forks, and revert](https://caudra.ai/docs/sessions/)
 - [Permissions](https://caudra.ai/docs/permissions/)
 - [Providers](https://caudra.ai/docs/providers/)
-- [Changes from Maki](https://caudra.ai/docs/changes-from-maki/)
 
 [Reference configs](https://caudra.ai/docs/reference-configs/) lists every key of each config file with its default, and the [gallery](https://caudra.ai/gallery/) shows real sessions by topic.
 

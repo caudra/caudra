@@ -20,7 +20,7 @@ automations = true
 
 Triggers and actions that reach other sessions also need `cross_session_messaging = true`, and those that start or watch workflows need `workflows = true`. Each switch is independent. A script that uses a feature that is off stays in the catalog as invalid, with a reason such as `needs experimental.workflows`. See [Experimental features](/docs/configuration/#experimental-features).
 
-While the switch is off, Caudra offers no `/automations` command, `--automation` flag, or status chip, the `code` tool's `automation` module is unavailable, and it arms nothing. Turning it off keeps the automations, args, and state that sessions saved.
+While the switch is off, Caudra offers no `/automations` command, `--automation` flag, or status chip. The `code` tool's `automation` module is unavailable, and Caudra arms nothing. Turning the switch off keeps the automations, args, and state that sessions saved.
 
 The session limits live in the global [`[automations]`](/docs/configuration/#automations) table. The builtin `caudra-automation-dev` skill teaches the agent to write automations, and it is on by default while automations are on. Set `automation_dev = false` under [`[plugins.skill]`](/docs/configuration/#plugins-skill) to remove it.
 
@@ -62,9 +62,9 @@ Debug builds use `~/.config/caudra-debug/automations/` instead, following the pl
 
 `automation.list()` reports the resolved `session_dir`, `project_dir`, and `user_dir`. Use these paths rather than guessing. A session script survives closing and reopening that session, and deleting the session removes it. When tools run remotely, `session_dir` is absent. The agent must report that session scripts are unavailable rather than write the script into another scope.
 
-A script ends in `.ts` or `.js`, and its name without the extension must equal `meta.name`. It is a regular UTF-8 file of at most 64 KiB, and a symlink is refused. Caudra no longer runs `.rhai` files: the list shows one as invalid with a link to this page, so rewrite it as `<name>.ts`. A file that breaks a rule stays in the list as invalid, with the reason. Caudra reads the directories again whenever it lists the catalog, arms a script, or starts a session, so a fixed file shows up without a restart. When scopes hold the same name, session wins over project, then user, then bundled. The winner lists the scopes it hides, so a file of a bundled script's name replaces it.
+A script ends in `.ts` or `.js`, and its name without the extension must equal `meta.name`. It is a regular UTF-8 file of at most 64 KiB, and a symlink is refused. Caudra no longer runs `.rhai` files. The list shows one as invalid with a link to this page, so rewrite it as `<name>.ts`. A file that breaks a rule stays in the list as invalid, with the reason. Caudra reads the directories again whenever it lists the catalog, arms a script, or starts a session, so a fixed file shows up without a restart. When scopes hold the same name, session wins over project, then user, then bundled. The winner lists the scopes it hides, so a file with a bundled script's name replaces it.
 
-A bundled script has no file. Its path in the inspector reads `builtin:<provider>/<name>.ts`, and `o` has nothing to open. It appears while its feature is on and goes when the feature is turned off. A bundled script that is armed when its feature goes off keeps running until the session restarts, and the resumed session disarms it and keeps its args, as it does for a deleted file. Bundled scripts cannot use `arm: "always"`.
+A bundled script has no file. Its path in the inspector reads `builtin:<provider>/<name>.ts`, and `o` has nothing to open. It appears while its feature is on and disappears when you turn the feature off. A bundled script that is armed when its feature goes off keeps running until the session restarts, and the resumed session disarms it and keeps its args, as it does for a deleted file. Bundled scripts cannot use `arm: "always"`.
 
 A project script arms only after its digest is trusted. Select it in `/automations` and press `t`, which shows the digest you approve. Approving the agent's `automation.arm` request also trusts the exact digest shown in its permission prompt. The digest is SHA-256 over the exact bytes together with the automation language and host ABI versions, so changing one byte makes the script untrusted again. A script cannot grant trust or arm another script.
 
@@ -97,9 +97,9 @@ The body runs top to bottom once per firing as the body of an async function, wi
 
 Caudra type-checks the script against its own declarations when it validates or arms it, and a type error refuses the script with its line and column. `args` is typed from the header's args, and `event` from its triggers, so checking `event.trigger` narrows the event to that trigger's fields. A `.js` file is checked the same way, with no annotations needed.
 
-The agent can write one for you. The builtin `caudra-automation-dev` [skill](/docs/skills/#the-builtins) holds the full reference, from every header key, event field, and host function to the parts of TypeScript that trip people up. The agent writes the file, validates it with `automation.validate()` in a [`code`](/docs/code/#tools-reached-from-code) snippet, and arms it with `automation.arm(name, { args })`.
+The agent can write one for you. The builtin `caudra-automation-dev` [skill](/docs/skills/#the-builtins) holds the full reference: every header key, event field, and host function, and the parts of TypeScript that trip people up. The agent writes the file, validates it with `automation.validate()` in a [`code`](/docs/code/#tools-reached-from-code) snippet, and arms it with `automation.arm(name, { args })`.
 
-For an ad-hoc reminder, a follow-up after a goal, or a check while waiting, the agent uses session scope. A todo fits work in the current turn, and a goal fits one objective to pursue until it is met. The agent checks the catalog for a free name, writes into `session_dir`, validates, then asks to arm. If you deny arming, it reports that the script remains disarmed without retrying or writing elsewhere. A one-shot calls `done(reason)` last, after acting, as the [follow-up pattern](#follow-up) shows.
+For an ad-hoc reminder, a follow-up after a goal, or a check while waiting, the agent uses session scope. A todo fits work in the current turn, and a goal fits one objective to pursue until it is met. The agent checks the catalog for a free name, writes into `session_dir`, validates, then asks to arm. If you deny arming, it reports that the script remains disarmed without retrying or writing elsewhere. A one-shot script calls `done(reason)` last, after acting, as the [follow-up pattern](#follow-up) shows.
 
 Arming through the agent asks for permission unless a rule, YOLO, or autopilot approves. Disarming and deleting ask too, except for session scripts, which need no prompt by default. Your deny or ask rules still take precedence. The prompt shows the action, name, scope, path, digest, triggers, args, and network, secrets, messaging and workflow capabilities. An untrusted project script also shows `trusts digest`, so approval grants trust to those exact bytes. A script changed during approval is refused. Plan mode refuses these changes. `automation.list`, `.validate` and `.history` never prompt.
 
@@ -112,7 +112,7 @@ Arming through the agent asks for permission unless a rule, YOLO, or autopilot a
 | `armed` | the automation is armed: at launch, on resume, when you arm it again, and when the pause latch clears | none |
 | `idle` | the session settles after a busy period and stays settled for `after` | `after` |
 | `needs_input` | the session has waited on you for `after`, such as at a permission prompt, a question, a plan, or an item [autopilot](#autopilot) left to you | `after`, `inputs` |
-| `goal_finished` | the session goal ends as met, impossible, or cleared by an error, or, when `verdicts` lists `stalled`, the run stops on a goal that made no progress and stays active | `verdicts` |
+| `goal_finished` | the session goal ends as met, impossible, or cleared by an error. When `verdicts` lists `stalled`, it also fires when the run stops on a goal that made no progress and the goal stays active | `verdicts` |
 | `schedule` | an occurrence comes due, `every` a period or `at` a time of day | `every` or `at`, `weekdays`, `catch_up` |
 | `message_received` | a message from another session or a script reaches this session | filters and `consume`, under [Messaging](#messaging) |
 | `work_finished` | consumer-group work this session published reaches an outcome | `groups`, `states` |
@@ -181,7 +181,7 @@ Cutting text joined from an untrusted value with `slice()` or `substring()` brea
 
 A `done()` request applies in the same transaction as the completed firing's commit. A failed, stopped, or cancelled firing leaves the automation armed. A successful self-disarm keeps messages already queued by that firing for delivery.
 
-Each commit raises the state's revision, and a write applies only at the revision it read. When you save an edit while a firing runs, the firing loses: it commits nothing, and its trace says so. When a firing commits while you edit, your save is refused, and the editor stays open and names the newer revision.
+Each commit raises the state's revision, and a write applies only at the revision it read. When you save an edit while a firing runs, the firing loses. It commits nothing, and its trace says so. When a firing commits while you edit, your save is refused, and the editor stays open and names the newer revision.
 
 Args are typed. A script declares each one as a `string`, `int`, `float`, `bool`, or `list` of strings, with an optional `default_value`, `min` and `max`, `choices`, and a description. An arg without a default is required. Args cannot change the header, so triggers, limits, and capabilities stay as the script wrote them.
 
@@ -207,7 +207,7 @@ Each automation queues at most 16 events and runs one firing at a time. A newer 
 | Key | Default | Effect |
 |-----|---------|--------|
 | `turns_per_hour` | `20` | Turns automations may start per rolling hour. Messages wait in the outbox until there is room |
-| `max_unattended_turns` | unset | An optional cap: automation-started turns stop after this many since your last prompt |
+| `max_unattended_turns` | unset | Stops automation-started turns after this many since your last prompt |
 | `allow_private_network` | `false` | Lets `http()` reach loopback and private hosts |
 
 When automation-started turns keep ending in error, the next delivery waits 1 minute, doubling up to 30 minutes. A clean run or your next prompt resets it. Turns an automation starts run in the session's current mode and permission mode.
@@ -229,7 +229,7 @@ The right pane shows the sections of the selection:
 
 **The outbox** lists the messages and goals that automations queued for the model, each with why it waits. `x` drops one.
 
-**State** shows the committed state as a JSON tree, with untrusted values wrapped as `{"$untrusted": …}`. **Args** lists each declared arg with its type, default, description, and current value. `e` edits either one as JSON. A save checks the shape and the size and applies with the revision check described in [State and args](#state-and-args). Saving args arms the automation again. Removing an `$untrusted` wrapper marks that value trusted, a choice only a person can make.
+**State** shows the committed state as a JSON tree, with untrusted values wrapped as `{"$untrusted": …}`. **Args** lists each declared arg with its type, default, description, and current value. `e` edits either one as JSON. A save checks the shape and the size and applies with the revision check described in [State and args](#state-and-args). Saving args arms the automation again. Removing an `$untrusted` wrapper marks that value trusted. Only a person can make that choice.
 
 The other keys arm and disarm, trust a project script at the digest shown, pause, clear state, drop a waiting firing, open the script, and copy a firing as Markdown. See [Keybindings](/docs/keybindings/#context-specific).
 
@@ -241,7 +241,7 @@ The status bar shows `[auto · N]` while N automations are armed. A failed firin
 
 Deliveries, messages, releases, notifications, and pauses are recorded instead of performed. `start_workflow()` returns a placeholder run id. `http()` answers from the original firing's journal when the request matches, and otherwise gets the stub `{ status: 0, body: "", json: null }`. Each action in the result is badged `recorded`, `journal`, or `stubbed` by how it was answered. `Math.random()` and `Date` give the values the original firing saw.
 
-Capability checks and per-firing limits apply. A dry run reports what the automation limits would have done, runs on regardless, and spends none of their allowance. It needs no trust, because it performs nothing.
+Capability checks and per-firing limits apply. A dry run reports what the automation limits would have done, but runs anyway and spends none of their allowance. It needs no trust, because it performs nothing.
 
 `git_compare()` is not journaled. Inspector dry runs answer `null` without reading a repository. Validation instead supplies a canned comparison one commit behind, so it exercises code that reacts to new commits.
 
@@ -261,7 +261,7 @@ With cross-session messaging on, an automation can take part in a group of sessi
 
 `message_received` fires when a message from another session or a script reaches this session. Its options filter by audience, topic pattern, sender `@name`, script label, and whether the message was queued or held for your review. By default it ignores what other sessions' automations send, so two automations cannot keep each other going. `from_automations: true` lifts that.
 
-With `consume: true`, the trigger takes each message it matches from the model and hands it to the automation alone. The message goes back to normal delivery when the firing calls `release()`, fails, or is stopped, and when its event is dropped. A firing that completes without releasing keeps the message from the model for good. Only messages already admitted as queued are consumed, so a held message still waits for your review.
+With `consume: true`, the trigger takes each message it matches from the model and hands it to the automation alone. The message goes back to normal delivery when the firing calls `release()`, fails, or is stopped, and when its event is dropped. When a firing completes without releasing the message, the model never receives it. Only messages already admitted as queued are consumed, so a held message still waits for your review.
 
 Sending needs the `messaging` capabilities in the header:
 
@@ -298,7 +298,7 @@ A [fork](/docs/sessions/#fork-boundaries) starts with no automations, args, or s
 
 ## Autopilot
 
-Scripts can see [autopilot](/docs/autopilot/), and they cannot engage it.
+Scripts can see [autopilot](/docs/autopilot/), but they cannot engage it.
 
 - `event.session.autopilot` is `null` while autopilot is off or not engaged. While it is engaged, it is an object. `owns_goal` is true when the active goal is the one autopilot set, and `waiting` is true while an item autopilot left to you waits.
 - A `goal_finished` event carries `autopilot`, which is true when the goal that finished was autopilot's.
@@ -314,7 +314,7 @@ One-shot `--print` sessions run no automations. `--print` and `caudra acp` both 
 
 ## Patterns
 
-These scripts are the examples Caudra's test suite replays against scripted events, ordered from one session on its own to a swarm. A script that needs more switches than `automations` to load names them.
+These scripts are the examples Caudra's test suite replays against scripted events, ordered from one session on its own to a swarm. A script that needs switches besides `automations` to load lists them.
 
 <!-- caudra-docgen:automation-patterns -->
 

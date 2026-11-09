@@ -58,7 +58,7 @@ const AUTOMATIONS_ABOUT: &str = "Limits for automations, which need `automations
 const WEBSEARCH_ABOUT: &str = "Backends of the websearch tool. Only the global caudra.toml may \
      hold this table and its backend tables, because they hold credentials and decide where \
      search queries go. A key left unset reads the variable in its Env column, from Caudra's \
-     environment or the global .env; prefer {env:NAME} references over credentials written \
+     environment or the global .env. Prefer {env:NAME} references over credentials written \
      out. Changes apply at once.";
 const AUTOPILOT_ABOUT: &str =
     "Limits for autopilot. Only the global caudra.toml may hold this table.";

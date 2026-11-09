@@ -3,7 +3,7 @@ title: "MCP (Model Context Protocol)"
 description: "External tool servers over stdio or HTTP."
 ---
 
-Caudra connects to external tool servers over MCP. Both **stdio** and **HTTP** transports are supported.
+Caudra connects to external tool servers over MCP using stdio or HTTP.
 
 An external stdio server is an unsandboxed local process. Per-tool permissions control MCP calls after startup. They cannot confine the server process itself.
 
@@ -11,10 +11,10 @@ An external stdio server is an unsandboxed local process. Per-tool permissions c
 
 Add servers under `[mcp.*]` in your MCP config:
 
-- **Global**: `~/.config/caudra/mcp.toml`
-- **Project**: `.caudra/mcp.toml`. A project server replaces a global server with the same name.
+- Global servers go in `~/.config/caudra/mcp.toml`.
+- Project servers go in `.caudra/mcp.toml`. A project server replaces a global server with the same name.
 
-The TUI applies an edit to either file while it runs. It starts new servers, including the first one when Caudra started with none. It stops removed or disabled ones, and restarts a server whose definition changed. Servers you did not touch keep their connection. A file that fails to load keeps the servers it last loaded, and the error shows in `/mcp`. A changed project server that needs review waits in `/mcp`, and a `[review MCP]` chip in the status bar opens it. The model sees the new tools in its next [server list](#the-server-list), see [Add an MCP server](/docs/configuration/#add-an-mcp-server).
+The TUI applies edits to either file while it runs. It starts new servers, including the first one when Caudra started with none. It stops removed or disabled ones, and restarts a server whose definition changed. Servers you did not touch keep their connection. If a file fails to load, Caudra keeps the servers it last loaded from that file and shows the error in `/mcp`. A changed project server that needs review waits in `/mcp`, and a `[review MCP]` chip in the status bar opens it. The model sees the new tools in its next [server list](#the-server-list). See [Add an MCP server](/docs/configuration/#add-an-mcp-server).
 
 ### Stdio
 
@@ -39,7 +39,7 @@ headers = { Authorization = "Bearer {env:ANALYTICS_TOKEN}" }
 
 In the global `mcp.toml`, `{env:NAME}` takes a value from your environment or the global `.env`, and `{file:PATH}` takes one from a file, so the token stays out of `mcp.toml`. A project `mcp.toml` cannot read the environment or files, and Caudra loads none of its servers while it holds a reference. See [Environment variables](/docs/configuration/#environment-variables) and [Values from files](/docs/configuration/#values-from-files).
 
-Caudra gets an OAuth client from most servers on its own (see [OAuth](#oauth)). For a server it cannot, give Caudra a static client:
+Caudra gets an OAuth client from most servers on its own (see [OAuth](#oauth)). If it cannot get one, give Caudra a static client:
 
 ```toml
 [mcp.acme]
@@ -65,7 +65,7 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
 
 <!-- /caudra-docgen:mcp-server-fields -->
 
-Set `command` for stdio, `url` for HTTP. Pick one.
+Set either `command` for stdio or `url` for HTTP.
 
 The file starts with `version = 2`. A file without it counts as version 1, which Caudra upgrades as it reads it. When the version is newer than this build reads, no server in the file starts and Caudra shows the error. See [Config file versions](/docs/configuration/#config-file-versions).
 
@@ -73,9 +73,9 @@ Earlier versions read a top-level `defer_tools` key and a per-server `always_loa
 
 ## Code mode
 
-Every tool definition in a request costs tokens on every request, and a server can ship more than 100 tools when a task needs three. Changing the definitions costs more: providers cache a request from its start, so a tool array that changes when a server connects or a tool loads makes the provider read the whole conversation again at full price.
+Tool definitions cost tokens on every request, and a server can ship more than 100 tools when a task needs three. Changing the definitions costs more because providers cache a request from its start. If the tool array changes when a server connects or a tool loads, the provider reads the whole conversation again at full price.
 
-So the model never sees an MCP tool definition. It reaches your servers by writing JavaScript or TypeScript in the [`code`](/docs/code/) tool, the same fixed tool it uses for computation and history search:
+Caudra keeps MCP tool definitions out of model requests. The model reaches your servers by writing JavaScript or TypeScript in the [`code`](/docs/code/) tool, the same fixed tool it uses for computation and history search:
 
 ```ts
 const issues = await github.list_issues({ owner: "caudra", repo: "caudra" });
@@ -112,7 +112,7 @@ const [issue, pulls] = await Promise.all([
 return { title: issue.title, open_pulls: pulls.length };
 ```
 
-Up to 8 calls run at once, and one run makes at most 100. The `mcp` module answers four calls beside the namespaces, and `help("github")` lists one server's tools with their signatures:
+Up to 8 calls run at once, and one run makes at most 100. Alongside the server namespaces, the `mcp` module provides four calls. Use `help("github")` to list one server's tools with their signatures:
 
 | Function | What it returns |
 |---|---|
@@ -129,7 +129,7 @@ A tool returns its `structuredContent` when it has one. Otherwise it returns its
 
 A failed call throws an `Error`: the server reported an error, the server is not connected, or the result is larger than 8 MiB. A refused call throws a `PermissionError`: you declined it, plan mode or a read-only agent does not allow it, or the tool is disabled. A snippet can catch either and carry on.
 
-Before a snippet runs, Caudra [type-checks](/docs/code/#type-checking) it against the input schema of every tool the session reaches, so a misspelt tool, a missing argument, an argument the tool does not take, or one of the wrong type stops it before any call is made, with the line and column. A tool whose server declares an output schema has a typed result too.
+Before a snippet runs, Caudra [type-checks](/docs/code/#type-checking) it against the input schema of every tool the session can reach. A misspelt tool, a missing argument, an argument the tool does not take, or one of the wrong type stops the snippet before any call is made. The error includes the line and column. A tool whose server declares an output schema has a typed result too.
 
 Calls that ran before a failure keep their effects. When a run fails, the model reads why, followed by every server call the run made and how each ended, so it can check before it repeats one. The list names each call as the snippet wrote it, such as `my_server.get_sum`. Stopping the turn cancels the run and the calls it has in flight.
 
@@ -152,7 +152,7 @@ Variables last for one run. A snippet that fetches once and filters in later run
 
 ### Where snippets run
 
-Snippets always run on this machine, because your MCP servers are clients of this Caudra process, even when the session's other tools run on a [remote Workcell](/docs/remote-workspaces/). Each server call passes the same permission check as a direct call would. [Where snippets run](/docs/code/#where-snippets-run) covers the runtime and its limits.
+Snippets always run on this machine, because this Caudra process holds the connections to your MCP servers, even when the session's other tools run on a [remote Workcell](/docs/remote-workspaces/). Each server call passes the same permission check as a direct call would. [Where snippets run](/docs/code/#where-snippets-run) covers the runtime and its limits.
 
 A run that starts while servers are still making their first connection waits for them, so every server that comes up is in reach.
 
@@ -191,13 +191,13 @@ A call's card is labelled `server › tool`, with short arguments beside the lab
 
 When a call runs code, the card shows that code above the result, numbered and highlighted like the snippet on a `code` card. Caudra takes the string under `code`, `script`, `source`, `program`, `sql`, `command`, or `cmd`, or else the longest multi-line string. The key or the text decides the language. Below the code come the remaining arguments. A multi-line string among them is shown as plain text under its name.
 
-An MCP card opens whole: the arguments and all of the result, with no row budget, read-only or not, and it stays open after newer calls. In the auto `/view`, a click folds it to its header and the next opens it whole. The compact view and `ui.always_collapsed` still fold it to one row.
+An MCP card opens with all its arguments and results visible, with no row budget, whether or not the call is read-only. It stays open after newer calls. In the auto `/view`, a click folds it to its header and the next opens it in full. The compact view and `ui.always_collapsed` still fold it to one row.
 
 As a row of a `code` card or a `batch` card, a call to a [recognised server](#recognised-servers) also opens whole. A click on the row folds it and the next opens it again. The compact view and `ui.always_collapsed` fold it, as they fold its own card.
 
 Each block of the result is drawn by its type. A text block that is a whole JSON object or array is indented and coloured. Other text is rendered as markdown. Images, audio, and resources become labelled rows with their type and size. What the snippet receives does not depend on what the card shows, and the model never receives image or audio data.
 
-A card can also show the result as raw data when that shows something the card does not. That is a card a [recognised server](#recognised-servers) draws its own way, and a card whose `structuredContent` no text block repeats. Such a card ends with a `click for raw` row. The raw view shows each JSON object or array as an open tree, where a click on any `{` or `[` row folds or opens that part, and any other text exactly as the server wrote it, followed by the `structuredContent` under its name. Click `click for the card` to switch back. Changing the `/view` keeps the choice.
+A card can also show raw data when its normal view leaves out part of the result. This applies to custom cards from [recognised servers](#recognised-servers) and cards whose `structuredContent` is not repeated in a text block. Such a card ends with a `click for raw` row. The raw view shows each JSON object or array as an open tree. Click any `{` or `[` row to fold or open that part. Other text appears exactly as the server wrote it, followed by the `structuredContent` under its name. Click `click for the card` to switch back. Changing the `/view` keeps the choice.
 
 When the server gives a tool a title, the label shows the title in place of the tool name. While a call runs, the progress the server reports shows beside the label, such as `3/10 · indexing`. A result the server marks as an error draws the card as failed, and the call throws an `Error` with the server's error text.
 
@@ -236,7 +236,7 @@ A server can describe how its tools should be used. Caudra puts each server's in
 
 ## Recognised servers
 
-Caudra recognises some servers by the name they report when they connect, and treats them with more care. A recognised server's tools that the server marks read-only work in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). They still ask in Ask mode, at low risk, and the prompt offers to always allow the tool with any arguments. See [MCP tool calls](/docs/permissions/#mcp-tool-calls).
+Caudra recognises some servers by the name they report when they connect. A recognised server's tools that the server marks read-only work in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). They still ask in Ask mode, at low risk, and the prompt offers to always allow the tool with any arguments. See [MCP tool calls](/docs/permissions/#mcp-tool-calls).
 
 Any server could report one of these names. A server that does gains only its read-only tools in plan mode, and they still go through your rules.
 
@@ -296,7 +296,7 @@ Caudra separates server startup trust from tool-call permissions.
 
 Project stdio servers do not start until you review them. Project HTTP servers also wait for plaintext HTTP, URL credentials, failed DNS resolution, or any resolved private or reserved address. A trust decision cannot start or persist until DNS succeeds. Public HTTPS addresses connect normally. Caudra pins the reviewed DNS result for the process, so a later DNS answer cannot redirect that connection into a private network. Global user configuration and ACP-provided runtime servers are trusted for startup.
 
-Open `/mcp` to review a parked server. The picker shows the command or URL, config source, and environment or header names. Values remain hidden.
+Open `/mcp` to review a server waiting for trust. The picker shows the command or URL, config source, and environment or header names. Values remain hidden.
 
 | Key | Action |
 |---|---|
@@ -312,7 +312,7 @@ Print, SDK, and ACP sessions fail with an actionable error when project startup 
 
 ## Runtime toggling
 
-Open the MCP picker with `/mcp`. Turn servers on or off there; changes save back to your config (project or global, depending on which file defined the server).
+Open the MCP picker with `/mcp` to turn servers on or off. Caudra saves changes to the project or global config file that defined the server.
 
 A running server's row reads like `stdio · 12 tools via code as my_server`. The model reaches its tools through the `code` tool, and `as` names the [namespace](#naming-and-namespacing) to call when it differs from the server name.
 
@@ -324,7 +324,7 @@ Select a running server to see what it reported when it connected: its name and 
 |--------|---------|
 | Connecting | Waiting for the server to come up |
 | Running | Tools available |
-| AwaitingTrust | No connection attempted; review with `/mcp` |
+| AwaitingTrust | No connection attempted. Review with `/mcp` |
 | Disabled | Off in config or toggled off in UI |
 | Failed | Error shown in UI |
 | NeedsAuth | Waiting for OAuth (see below) |
@@ -352,7 +352,7 @@ Caudra then picks the OAuth client in this order:
 3. Caudra's client metadata document at `https://caudra.ai/oauth/client-metadata.json`, when the server supports client ID metadata documents. The server fetches that file to check the redirect URI, so it must be able to reach caudra.ai. The file lists the callback port 19876. When that port is busy, Caudra listens on another, which only servers that allow any loopback port accept.
 4. A new client from dynamic client registration, when the server offers it.
 
-A server that offers neither, or that cannot reach caudra.ai, needs a client you registered yourself (e.g. your own app on their platform). Add it as `oauth` in the server table, or as a `[mcp.NAME.oauth]` table:
+A server that offers neither, or that cannot reach caudra.ai, needs a client you registered yourself, such as your own app on its platform. Add it as `oauth` in the server table, or as a `[mcp.NAME.oauth]` table:
 
 <!-- caudra-docgen:mcp-oauth -->
 
@@ -366,11 +366,11 @@ A server that offers neither, or that cannot reach caudra.ai, needs a client you
 
 <!-- /caudra-docgen:mcp-oauth -->
 
-Set `callback_port` when the server only accepts exact redirect URIs. Otherwise Caudra falls back to its default port, then to any free port, so the redirect URI changes between runs. Set `callback_path` when the server registered a different path (e.g. `/callback`). Set `callback_hostname` to `localhost` when the server registered the name form instead of the IP (the listener still binds to 127.0.0.1).
+Set `callback_port` when the server only accepts exact redirect URIs. Otherwise Caudra falls back to its default port, then to any free port, so the redirect URI changes between runs. Set `callback_path` when the server registered a different path, such as `/callback`. Set `callback_hostname` to `localhost` when the server registered the hostname instead of the IP address. The listener still binds to 127.0.0.1.
 
 ### Headless machines
 
-On a machine without a browser (say, a dev server over SSH), run `caudra mcp auth <server-name>`. Caudra prints the login URL. Open it on your laptop and log in. The browser lands on a `http://127.0.0.1:19876/...` page that fails to load. Copy that full URL from the address bar and paste it into the terminal to finish the login.
+On a machine without a browser, such as a dev server over SSH, run `caudra mcp auth <server-name>`. Caudra prints the login URL. Open it on your laptop and log in. The browser opens a `http://127.0.0.1:19876/...` page that fails to load. Copy that full URL from the address bar and paste it into the terminal to finish the login.
 
 ## Resources
 
@@ -402,7 +402,7 @@ A prompt's messages keep their text, their embedded text resources, and their im
 
 ## Protocol versions
 
-Caudra speaks MCP `2026-07-28`, and the older protocol that starts with `initialize` (`2025-11-25` and `2025-06-18`), so servers built on either work. When it connects, Caudra asks the server which versions it supports. A server that does not answer that request is spoken to in the older protocol. The choice lasts for the connection, so a server that upgrades gets the newer protocol the next time Caudra connects.
+Caudra supports MCP `2026-07-28` and the older protocol that starts with `initialize` (`2025-11-25` and `2025-06-18`), so servers built on either work. When it connects, Caudra asks the server which versions it supports. If the server does not answer, Caudra uses the older protocol. The choice lasts for the connection, so a server that upgrades gets the newer protocol the next time Caudra connects.
 
 Some parts of MCP are deprecated or have no use in Caudra, and Caudra never tells a server it supports them:
 
