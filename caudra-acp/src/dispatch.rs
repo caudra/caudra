@@ -593,9 +593,9 @@ impl Server {
                 .respond(caller.request, Err(still_replaying()));
         };
         let (reading, live) = match &state.owner {
-            Owner::Spawned { .. } => {
+            Owner::Spawned { handle, .. } => {
                 let mut reading = state.outbound.begin_replay();
-                reading.pause(&connection.outbound);
+                reading.pause(&connection.outbound, handle.events.snapshot().sequence);
                 (reading, None)
             }
             Owner::Adopted {
@@ -1572,6 +1572,7 @@ fn value_id(value: &SessionConfigOptionValue) -> Result<&str, AcpError> {
 mod tests {
     use std::collections::HashMap;
     use std::fs::{self, File};
+    use std::iter;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
@@ -1628,7 +1629,8 @@ mod tests {
     };
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{
-        AskKind, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED, REQUEST_RESOLVED_METHOD, Rendering,
+        AskKind, BOUNDARY_METHOD, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED,
+        REQUEST_RESOLVED_METHOD, Rendering,
     };
     use crate::policy::{ABOVE_CAP, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, RemotePolicy};
     use crate::prompt_queue::QUEUE_CHANGED;
@@ -1650,6 +1652,7 @@ mod tests {
     use crate::{AcpRuntime, AcpRuntimeGuard, locked};
     use caudra_providers::model::Model;
 
+    const MOVED_TO: &str = "/project/main";
     const OWN_QUEUED_ID: i64 = 91;
     const OWN_QUEUED: &str = "the canceller queued this";
     const OTHER_QUEUED: &str = "another client queued this";
@@ -1670,6 +1673,7 @@ mod tests {
     const END_TURN: &str = "end_turn";
     const MAX_TOKENS: &str = "max_tokens";
     const END_MARKER: &str = "end of events";
+    const RETIRED_TEXT: &str = "a run the boundary retired";
     const ANSWERED_ONCE: &str = "a prompt is answered exactly once";
     const MCP_COMMAND: &str = "deploys-mcp";
     const REMOTE_PLATFORM: &str = "linux";
@@ -2638,6 +2642,153 @@ mod tests {
                 .drain()
                 .all(|frame| frame.message()["id"] != SECOND_PROMPT_ID),
             "{OTHERS_WAIT}"
+        );
+    }
+
+    /// A boundary the session opened, as a rewind or a `/cd` another controller ran does,
+    /// reaches every attached client once, naming where the session works when it moved, and
+    /// the session's slot follows the move.
+    #[test_case(Some(MOVED_TO); "moved")]
+    #[test_case(None; "stayed")]
+    fn a_boundary_another_controller_opened_reaches_every_client(moved: Option<&str>) {
+        let mut test = TestServer::with_session();
+        let worked_in = test.session().cwd.clone();
+        let (other, other_frames) = test.connect();
+        let joined = test.server.reach(other).unwrap().clone();
+        test.session().outbound.join(&joined);
+        let events = test.session().owner.events().clone();
+        *test.session_mut().owner.first_events_mut() = Some(events.subscribe_envelopes());
+        let server = test.server.events.clone();
+        test.session_mut().event_pump(server, None).spawn();
+
+        events.reset_with(
+            events.snapshot().session_id,
+            NEXT_RUN,
+            0,
+            moved.map(PathBuf::from),
+            || {},
+        );
+
+        let boundary = test.awaited_message();
+        let other_boundary = other_frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+        if moved.is_some() {
+            test.settle_next();
+        }
+        for notice in [&boundary, &other_boundary] {
+            assert_eq!(notice["method"], BOUNDARY_METHOD);
+            assert_eq!(notice["params"].get("cwd").and_then(Value::as_str), moved);
+        }
+        assert_eq!(test.session().cwd, moved.map_or(worked_in, PathBuf::from));
+    }
+
+    /// A boundary answers the prompt whose run it ended, after its notice, and a prompt still
+    /// waiting in the queue carries over to the session's next run.
+    #[test_case(false; "waiting_prompt_carries_over")]
+    #[test_case(true; "running_prompt_ends")]
+    fn a_boundary_ends_only_the_prompt_whose_run_it_ended(running: bool) {
+        let mut test = TestServer::with_session();
+        let inputs = agent_inputs(&mut test);
+        let sid = test.sid.clone();
+        let (events, hub) = test.pumped_hub();
+        test.server.handle_message(prompt(PROMPT_ID, &sid));
+        if running {
+            inputs.started_turn(&test, &events, TURN_RUN);
+        }
+
+        hub.reset(hub.snapshot().session_id, NEXT_RUN, 0);
+
+        while test.awaited_message()["method"] != BOUNDARY_METHOD {}
+        if running {
+            let ended = test.awaited_message();
+            assert_eq!(ended["id"], PROMPT_ID);
+            assert_eq!(ended["error"]["message"], SESSION_ENDED);
+        }
+        assert_eq!(
+            locked(&test.session().pending).turns.prompts.len(),
+            usize::from(!running)
+        );
+    }
+
+    /// A client past a boundary hears the session's live updates again once it loaded it again,
+    /// whether the pump read the boundary before the load or only after it began.
+    #[test_case(false; "boundary_read_first")]
+    #[test_case(true; "boundary_read_late")]
+    fn a_client_hears_the_session_again_once_it_reloads_past_a_boundary(late: bool) {
+        let mut test = TestServer::with_session();
+        let mut stored = StoredSession::new(crate::test_support::SELECTED_SPEC, project_dir());
+        stored.id = test.session().headless().session_id.id();
+        stored.save(&state_dir()).unwrap();
+        let events = test.session().owner.events().clone();
+        *test.session_mut().owner.first_events_mut() = Some(events.subscribe_envelopes());
+        let server = test.server.events.clone();
+        let pump = test.session_mut().event_pump(server, None);
+        events.reset(events.snapshot().session_id, NEXT_RUN, 0);
+        let reload = |test: &mut TestServer| {
+            test.server
+                .handle_message(load(SECOND_PROMPT_ID, &test.sid));
+            test.settle_next();
+            while test.awaited_message()["id"] != SECOND_PROMPT_ID {}
+        };
+        if late {
+            reload(&mut test);
+            pump.spawn();
+        } else {
+            pump.spawn();
+            assert_eq!(test.awaited_message()["method"], BOUNDARY_METHOD);
+            reload(&mut test);
+        }
+
+        events
+            .publish(run_event(
+                NEXT_RUN,
+                AgentEvent::TextDelta {
+                    text: END_MARKER.into(),
+                },
+            ))
+            .unwrap();
+
+        let heard: Vec<Value> = iter::from_fn(|| Some(test.awaited_message()))
+            .take_while(|frame| frame["params"]["update"]["content"]["text"] != END_MARKER)
+            .collect();
+        assert!(
+            heard.iter().all(|frame| frame["method"] != BOUNDARY_METHOD),
+            "{heard:#?}"
+        );
+    }
+
+    /// A pump that starts after the session opened a boundary tells the client of it and drops
+    /// what a run before it still sends, as a pump that heard it in order does.
+    #[test]
+    fn a_pump_started_after_a_boundary_tells_of_it_and_drops_the_retired_runs() {
+        let mut test = TestServer::with_session();
+        let mut stored = StoredSession::new(crate::test_support::SELECTED_SPEC, project_dir());
+        stored.id = test.session().headless().session_id.id();
+        stored.save(&state_dir()).unwrap();
+        let events = test.session().owner.events().clone();
+        *test.session_mut().owner.first_events_mut() = Some(events.subscribe_envelopes());
+        events.reset(events.snapshot().session_id, NEXT_RUN, 0);
+        let server = test.server.events.clone();
+        test.session_mut().event_pump(server, None).spawn();
+
+        assert_eq!(test.awaited_message()["method"], BOUNDARY_METHOD);
+        test.server
+            .handle_message(load(SECOND_PROMPT_ID, &test.sid));
+        test.settle_next();
+        while test.awaited_message()["id"] != SECOND_PROMPT_ID {}
+        for (run, text) in [(TURN_RUN, RETIRED_TEXT), (NEXT_RUN, END_MARKER)] {
+            events
+                .publish(run_event(run, AgentEvent::TextDelta { text: text.into() }))
+                .unwrap();
+        }
+
+        let heard: Vec<Value> = iter::from_fn(|| Some(test.awaited_message()))
+            .take_while(|frame| frame["params"]["update"]["content"]["text"] != END_MARKER)
+            .collect();
+        assert!(
+            heard
+                .iter()
+                .all(|frame| frame["params"]["update"]["content"]["text"] != RETIRED_TEXT),
+            "{heard:#?}"
         );
     }
 

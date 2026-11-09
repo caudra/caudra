@@ -543,17 +543,22 @@ impl Owner {
         }
     }
 
-    /// The subscription the session's pump reads: one taken before a spawned session started,
-    /// so the pump misses nothing it published, else one taken now.
+    /// The subscription the session's pump reads, boundaries included: one taken before a
+    /// spawned session started, so the pump misses nothing it published, not even a boundary
+    /// opened before the pump started, else one taken now.
     pub(crate) fn pump_events(&mut self) -> NativeSubscription {
         match self {
             Self::Spawned {
                 handle,
                 first_events,
                 ..
-            } => first_events
-                .take()
-                .unwrap_or_else(|| handle.events.subscribe()),
+            } => match first_events.take() {
+                Some(mut first) => {
+                    handle.events.catch_up_on_boundaries(&mut first);
+                    first
+                }
+                None => handle.events.subscribe(),
+            },
             Self::Adopted { events, .. } => events.subscribe(),
         }
     }

@@ -811,11 +811,17 @@ impl TestServer {
     /// The session's agent events come from the returned sender, and its
     /// pump answers prompts the way a live session does.
     pub(crate) fn pumped(&mut self) -> EnvelopeSender {
-        let (event_tx, _, events) = SessionEvents::channel(Default::default());
+        self.pumped_hub().0
+    }
+
+    /// [`Self::pumped`], with the hub its events come from, whose boundaries the pump hears.
+    pub(crate) fn pumped_hub(&mut self) -> (EnvelopeSender, SessionEvents) {
+        let (event_tx, hub, mut events) = SessionEvents::channel(Default::default());
+        hub.hear_boundaries(&mut events);
         let mut pump = self.session_mut().event_pump(no_server(), None);
         pump.events = events;
         pump.spawn();
-        event_tx
+        (event_tx, hub)
     }
 
     pub(crate) fn session_mut(&mut self) -> &mut SessionState {

@@ -1024,9 +1024,6 @@ impl EventPump {
                 }
                 Ok(envelope) => envelope,
                 Err(Wake::Boundary(snapshot)) => {
-                    if matches!(source, PumpSource::Spawned { .. }) {
-                        continue;
-                    }
                     if let Some(moved) = snapshot.cwd.as_ref().filter(|moved| **moved != cwd) {
                         cwd.clone_from(moved);
                         if let Some(server) = server.upgrade() {
@@ -1038,10 +1035,10 @@ impl EventPump {
                     }
                     outbound.boundary(&sid, &snapshot);
                     first_run_id = snapshot.first_run_id;
+                    locked(&pending)
+                        .turns
+                        .boundary(snapshot.first_run_id, &outbound);
                     if let PumpSource::Adopted { resources, .. } = &source {
-                        locked(&pending)
-                            .turns
-                            .boundary(snapshot.first_run_id, &outbound);
                         let current = resources.load().background.clone();
                         let unchanged = match (&background, &current) {
                             (Some(before), Some(after)) => before.same_runtime(after),

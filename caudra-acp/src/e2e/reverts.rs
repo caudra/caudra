@@ -202,6 +202,7 @@ fn a_spawned_session_reverts_and_unreverts_files_and_conversation() {
             changed.revert(&mut client, BOTH),
         ];
         let reverted = (changed.file(), changed.stored());
+        client.load(&changed.sid, &changed.cwd);
         let unreverting = changed.unrevert(&mut client);
         let unreverted = (changed.file(), changed.stored());
         host.shutdown();

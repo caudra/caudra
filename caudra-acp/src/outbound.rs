@@ -237,6 +237,9 @@ struct Member {
     during_replay: Option<DuringReplay>,
     live_fence: Option<LiveFence>,
     boundary: bool,
+    /// The session's event sequence when this connection's last stored replay began. A
+    /// boundary at or before it is one that replay already shows.
+    replayed_at: Option<u64>,
 }
 
 struct LiveFence {
@@ -318,6 +321,7 @@ impl Member {
             during_replay: None,
             live_fence: None,
             boundary: false,
+            replayed_at: None,
         }
     }
 
@@ -748,11 +752,15 @@ pub(crate) struct ReplayRead {
 }
 
 impl ReplayRead {
-    pub(crate) fn pause(&mut self, connection: &Outbound) {
+    /// Holds back what reaches `connection` while its replay is read, from `sequence` of the
+    /// session's events on.
+    pub(crate) fn pause(&mut self, connection: &Outbound, sequence: u64) {
         let joining = connection.members();
         let mut audience = locked(&self.outbound.0);
         for id in joining.keys() {
             if let Some(member) = audience.members.get_mut(id) {
+                member.boundary = false;
+                member.replayed_at = Some(sequence);
                 member.during_replay = Some(DuringReplay {
                     owner: Arc::clone(&self.boundary),
                     ..DuringReplay::default()
@@ -1030,10 +1038,11 @@ impl Outbound {
             return;
         }
         for member in audience.members.values_mut() {
-            if member
-                .live_fence
-                .as_ref()
-                .is_some_and(|fence| fence.sequence >= snapshot.sequence)
+            if member.replayed_at.is_some_and(|at| at >= snapshot.sequence)
+                || member
+                    .live_fence
+                    .as_ref()
+                    .is_some_and(|fence| fence.sequence >= snapshot.sequence)
             {
                 continue;
             }
@@ -2491,7 +2500,7 @@ mod tests {
         let session = connection.session();
         session.keep_runs(SavedRun::default());
         let mut reading = session.begin_replay();
-        reading.pause(&connection);
+        reading.pause(&connection, 0);
         session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
         session.session_update(&sid(), chunk(NEXT));
         session.notify_ext(CHILD_NOTICE, json!({}));
@@ -2554,10 +2563,10 @@ mod tests {
         let session = connection.session();
         session.keep_runs(SavedRun::default());
         let mut first = session.begin_replay();
-        first.pause(&connection);
+        first.pause(&connection, 0);
         session.resume_replay(id);
         let mut second = session.begin_replay();
-        second.pause(&connection);
+        second.pause(&connection, 0);
         session.session_update(&sid(), chunk(LIVE));
         drop(first);
         assert!(texts(&frames).is_empty());
@@ -2988,7 +2997,7 @@ mod tests {
         let introduced = naming_working(&frames);
 
         let mut reading = session.begin_replay();
-        reading.pause(&early);
+        reading.pause(&early, 0);
         session.subagent_update(WORKING, &working_session(), chunk(LIVE), None);
         let (updates, through) = reading.read(|| Ok(Vec::new())).unwrap();
         session

@@ -1129,6 +1129,7 @@ mod methods {
     pub(super) const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
     pub(super) const SESSION_REWIND: &str = "_caudra/session/rewind";
     pub(super) const SESSION_REWOUND: &str = "_caudra/session/rewound";
+    pub(super) const SESSION_BOUNDARY: &str = "_caudra/session/boundary";
     pub(super) const SESSION_FORK_BEFORE: &str = "_caudra/session/fork";
     pub(super) const SESSION_RETRY: &str = "_caudra/session/retry";
     pub(super) const SESSION_RENAME: &str = "_caudra/session/rename";
@@ -1193,6 +1194,7 @@ fn orca_initialize() -> Value {
 }
 
 mod tests {
+    use std::cell::Cell;
     use std::fs::File;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -2586,9 +2588,9 @@ mod tests {
     }
 
     /// A retry runs the last prompt again, or the one sent in its place:
-    /// every connection hears of the rewind before it is shown the rerun
-    /// prompt, the retrying one too, and a load shows the rerun turn where
-    /// the one it replaced was.
+    /// every connection hears of the rewind and of the boundary it opened,
+    /// the retrying one too, and a load shows the rerun turn where the one
+    /// it replaced was.
     #[test_case(None, STEER ; "the_same_prompt")]
     #[test_case(Some(EDITED), EDITED ; "an_edited_prompt")]
     fn a_retry_runs_the_last_prompt_again_in_its_place(edited: Option<&str>, rerun: &str) {
@@ -2606,8 +2608,15 @@ mod tests {
 
             let id = opener.request(methods::SESSION_RETRY, retry);
             let answered = opener.until_response(id);
-            let seen = observer
-                .until(|frame| frame["params"]["update"]["content"]["text"] == RETRIED_REPLY);
+            let notices = Cell::new(0);
+            let seen = observer.until(|frame| {
+                if frame["method"] == methods::SESSION_REWOUND
+                    || frame["method"] == methods::SESSION_BOUNDARY
+                {
+                    notices.set(notices.get() + 1);
+                }
+                notices.get() == 2
+            });
             let replayed = host.connect().load(&sid, &cwd);
             host.shutdown();
 
@@ -2615,13 +2624,14 @@ mod tests {
             for frames in [&answered, &seen] {
                 let told = frames
                     .iter()
-                    .position(|frame| frame["method"] == methods::SESSION_REWOUND);
-                let shown = frames.iter().position(|frame| {
-                    update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK)
-                        && frame["params"]["update"]["content"]["text"] == rerun
-                });
-                assert!(told.is_some() && told < shown, "{frames:#?}");
-                assert_eq!(frames[told.unwrap()]["params"], rewound);
+                    .find(|frame| frame["method"] == methods::SESSION_REWOUND);
+                assert_eq!(told.map(|frame| &frame["params"]), Some(&rewound));
+                assert!(
+                    frames
+                        .iter()
+                        .any(|frame| frame["method"] == methods::SESSION_BOUNDARY),
+                    "{frames:#?}"
+                );
             }
             assert_eq!(answered.last().unwrap()["result"]["stopReason"], END_TURN);
             assert_eq!(prompts(&replayed), [PROMPT, rerun]);
@@ -3419,6 +3429,7 @@ mod tests {
             );
             client.until_response(retry);
             let resent = script.last_sent();
+            client.load(&sid, &cwd);
             let rewind = client.request(
                 methods::SESSION_REWIND,
                 json!({"sessionId": sid, "messageId": retried}),
@@ -3520,6 +3531,7 @@ mod tests {
             );
             let mut rewound = client.response(rewind);
             let prompt = rewound["result"]["prompt"].take();
+            client.load(&sid, &cwd);
             script.reply(Reply::Text(RETRIED_REPLY));
             let resend = client.request(
                 methods::SESSION_PROMPT,

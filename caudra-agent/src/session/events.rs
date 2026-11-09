@@ -406,15 +406,37 @@ impl SessionEvents {
 
     /// Has `subscription` hear the boundaries the session opens from now on.
     pub fn hear_boundaries(&self, subscription: &mut NativeSubscription) {
-        for subscriber in &mut lock(&self.0).subscribers {
+        self.listen_for_boundaries(subscription, false);
+    }
+
+    /// [`Self::hear_boundaries`], after the one the session opened since `subscription` was
+    /// taken, if it opened one.
+    pub fn catch_up_on_boundaries(&self, subscription: &mut NativeSubscription) {
+        self.listen_for_boundaries(subscription, true);
+    }
+
+    fn listen_for_boundaries(&self, subscription: &mut NativeSubscription, catch_up: bool) {
+        let mut state = lock(&self.0);
+        let taken = &subscription.snapshot;
+        let missed = (catch_up
+            && (taken.session_id != state.snapshot.session_id
+                || taken.first_run_id != state.snapshot.first_run_id
+                || taken.history_revision != state.snapshot.history_revision))
+            .then(|| SessionEvent::Boundary(state.snapshot()));
+        for subscriber in &mut state.subscribers {
             if let Subscriber::Native {
+                sender,
                 boundaries,
                 backlog,
                 ..
             } = subscriber
                 && Arc::ptr_eq(backlog, &subscription.backlog)
+                && !*boundaries
             {
                 *boundaries = true;
+                if let Some(missed) = &missed {
+                    let _ = sender.send(missed.clone());
+                }
             }
         }
         subscription.boundaries = true;
@@ -1179,6 +1201,35 @@ mod tests {
             remote.try_recv(),
             Err(flume::TryRecvError::Disconnected)
         ));
+    }
+
+    /// A subscription that catches up on boundaries after the session opened one hears that one
+    /// first, one that heard it in order hears it once, and one that only hears from now on
+    /// never hears it.
+    #[test]
+    fn a_subscription_catching_up_on_boundaries_hears_the_one_it_missed() {
+        let hub = SessionEvents::new(SessionSnapshot {
+            run_id: FIRST_RUN,
+            first_run_id: FIRST_RUN,
+            ..SessionSnapshot::default()
+        });
+        let mut late = hub.subscribe_envelopes();
+        let mut early = hub.subscribe_envelopes();
+        let mut deaf = hub.subscribe_envelopes();
+        hub.catch_up_on_boundaries(&mut early);
+        hub.reset(None, NEXT_RUN, NEXT_REVISION);
+        hub.catch_up_on_boundaries(&mut late);
+        hub.catch_up_on_boundaries(&mut early);
+        hub.hear_boundaries(&mut deaf);
+        assert!(deaf.try_recv_event().is_err());
+
+        for subscription in [late, early] {
+            let Ok(SessionEvent::Boundary(boundary)) = subscription.try_recv_event() else {
+                panic!("the subscription never heard the boundary");
+            };
+            assert_eq!(boundary.first_run_id, NEXT_RUN);
+            assert!(subscription.try_recv_event().is_err());
+        }
     }
 
     #[test]
