@@ -1370,14 +1370,11 @@ impl Server {
             };
             match answer {
                 Answer::First { kind, replaced } => {
-                    let by = match &state.owner {
-                        Owner::Spawned { .. } => Answerer::User,
-                        Owner::Adopted { .. } => Answerer::Controller {
-                            label: locked(&state.pending)
-                                .turns
-                                .controller(from, &state.outbound)
-                                .label,
-                        },
+                    let by = Answerer::Controller {
+                        label: locked(&state.pending)
+                            .turns
+                            .controller(from, &state.outbound)
+                            .label,
                     };
                     return settle(state, kind, raw, replaced, by);
                 }
@@ -1776,6 +1773,51 @@ mod tests {
         }
         let response = test.awaited_message();
         assert!(response["error"].is_null(), "{response}");
+    }
+
+    /// A client's answer is credited to the controller its connection holds, in a session this
+    /// host runs as in any other.
+    #[test]
+    fn an_answer_names_the_controller_that_gave_it() {
+        smol::block_on(async {
+            let mut test = Box::new(TestServer::with_session());
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            EventPump {
+                events,
+                ..test.session_mut().event_pump(no_server(), None)
+            }
+            .spawn();
+            let manager = Arc::clone(test.session().owner.permissions());
+            let (call, events) =
+                pending_permission(Arc::clone(&manager), CAUDRA_REQUEST_ID, PERMISSION_COMMAND);
+            publisher
+                .send(
+                    settled(PERMISSION_PROGRESS, events.recv_async())
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+            let opener = settled(PERMISSION_PROGRESS, test.frames.recv_async())
+                .await
+                .unwrap()
+                .message();
+
+            test.server
+                .handle_message(allow_once(opener["id"].as_i64().unwrap()));
+
+            assert!(settled(PERMISSION_PROGRESS, call).await);
+            let resolved = settled(PERMISSION_PROGRESS, events.recv_async())
+                .await
+                .unwrap();
+            let by = Answerer::Controller {
+                label: format!("ACP {}", ConnectionId::TEST),
+            };
+            assert!(
+                matches!(&resolved.event, AgentEvent::PermissionRequestResolved { by: winner, .. } if winner.as_ref() == Some(&by)),
+                "{:?}",
+                resolved.event
+            );
+        });
     }
 
     #[test_case(true; "native_wins_after_resend")]

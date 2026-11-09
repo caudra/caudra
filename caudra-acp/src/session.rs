@@ -2161,14 +2161,11 @@ mod tests {
     }
 
     impl NativeAsker {
-        /// Who `connection`'s answer is credited to. A Spawned owner credits the user, as it
-        /// does for every native session.
+        /// Who `connection`'s answer is credited to: the controller it holds, whoever owns the
+        /// session.
         fn credits(self, connection: ConnectionId) -> Answerer {
-            match self {
-                Self::Adopted => Answerer::Controller {
-                    label: format!("ACP {connection}"),
-                },
-                Self::Tab => Answerer::User,
+            Answerer::Controller {
+                label: format!("ACP {connection}"),
             }
         }
 

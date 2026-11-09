@@ -67,6 +67,7 @@ const HELD_REPLY: &str = "Held.";
 const STORED_PROMPT: &str = "storage holds only this";
 const GUARDED_CALL: &str = "toolu_guarded";
 const ALLOW_ONCE: &str = "allow_once";
+const CONTROLLER_LABEL: &str = "ACP ";
 const HELD_ONLY: &str =
     "an attached session runs on the conversation its tab holds, never on what storage holds";
 
@@ -664,7 +665,7 @@ fn a_tab_session_registers_with_the_tabs_peer_host() {
 }
 
 /// A tab's agent asks its own questions and permissions, so an ACP client attached to the tab's
-/// session is told who settled each, even one it answered itself.
+/// session is told which client settled each, even one it answered itself.
 #[test]
 fn a_tab_session_tells_its_clients_who_answered_a_permission() {
     super::isolated(|| {
@@ -691,6 +692,10 @@ fn a_tab_session_tells_its_clients_who_answered_a_permission() {
             .find(|frame| frame["method"] == NATIVE_PERMISSION_RESOLVED)
             .unwrap_or_else(|| panic!("{frames:#?}"))["params"];
         assert_eq!(resolved["sessionId"], sid);
-        assert_eq!(resolved["by"], json!(Answerer::User));
+        let by: Answerer = serde_json::from_value(resolved["by"].clone()).unwrap();
+        assert!(
+            matches!(&by, Answerer::Controller { label } if label.starts_with(CONTROLLER_LABEL)),
+            "{by:?}"
+        );
     });
 }
