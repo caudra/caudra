@@ -1753,10 +1753,15 @@ mod background_runtime {
                 }
                 self.app.update(Msg::Agent(Box::new(envelope)));
             }
-            self.app.flush_background_delivery(true).await.unwrap();
         }
 
-        async fn drain_response(&mut self) {
+        /// Ends the run `request` belongs to with a final answer, and reads its events until the
+        /// session let the run go, which it does once it settled what the run delivered.
+        async fn respond(&mut self, request: Request) {
+            let finished = self.handles.queue.sender().run_finished().clone();
+            // Every run before this one has finished, so a finish waiting now is never this one's.
+            let _ = finished.try_recv();
+            request.reply.send(final_response()).unwrap();
             loop {
                 let envelope = self.handles.agent_rx.recv_async().await.unwrap();
                 let done = envelope.subagent.is_none()
@@ -1768,7 +1773,7 @@ mod background_runtime {
                     break;
                 }
             }
-            self.app.flush_background_delivery(true).await.unwrap();
+            finished.recv_async().await.unwrap();
         }
 
         fn envelope(&self, event: AgentEvent) -> Envelope {
@@ -3200,7 +3205,7 @@ mod background_runtime {
     const OLDER_SAVE_CLEARED_NEWER: &str =
         "the tab saving an older revision of a run leaves the newer one owed to the next run";
     const READ_COMPLETION_KEPT_SETTLING: &str =
-        "a completion the tab read before its session took it in leaves nothing settling";
+        "a completion the session took in leaves nothing settling";
     const PLAN_UNREAD: &str = "a run the session starts on its own reads the plan the tab plans in";
     const SELECTION_UNAPPLIED: &str =
         "a run the session starts on its own thinks as the tab last selected";
@@ -3293,10 +3298,6 @@ mod background_runtime {
     /// start, as the tab's loop does once it read that far.
     async fn finish(app: &mut App, handles: &AgentHandles, run_id: u64) {
         read_until_ended(app, handles, run_id).await;
-        while app.background_delivery.pending() {
-            let reply = app.background_delivery.replies.recv_async().await.unwrap();
-            app.apply_delivery_reply(reply).unwrap();
-        }
         let_next_turn_go(handles).await;
         handles.allow_automatic_runs(app);
     }
@@ -3885,12 +3886,9 @@ mod background_runtime {
             let woken = answer(&mut app, &handles, first, WOKEN).await;
             read_until_ended(&mut app, &handles, woken).await;
             handles.allow_automatic_runs(&app);
-            app.flush_background_delivery(true).await.unwrap();
-            handles.allow_automatic_runs(&app);
             let second = requests.recv_async().await.unwrap();
             let rewoken = answer(&mut app, &handles, second, WOKEN).await;
             finish(&mut app, &handles, rewoken).await;
-            app.flush_background_delivery(true).await.unwrap();
             read_until_drained(&mut app, &handles, rewoken).await;
 
             assert!(rewoken > woken, "{LATER_COMPLETION_LOST}");
@@ -3963,14 +3961,13 @@ mod background_runtime {
             let woken = answer(&mut app, &handles, first, WOKEN).await;
             read_until_ended(&mut app, &handles, woken).await;
             handles.allow_automatic_runs(&app);
-            app.flush_background_delivery(true).await.unwrap();
             let left_owed = owed_revision(&workflow, &run_id);
             handles.allow_automatic_runs(&app);
             let second = requests.recv_async().await.unwrap();
             let took_in = mentions(&second, REVIEW_COMPLETION);
             let rewoken = answer(&mut app, &handles, second, WOKEN).await;
             finish(&mut app, &handles, rewoken).await;
-            app.flush_background_delivery(true).await.unwrap();
+            read_until_drained(&mut app, &handles, rewoken).await;
 
             assert!(
                 left_owed.is_some_and(|newer| newer > older),
@@ -4002,7 +3999,6 @@ mod background_runtime {
             let woke_first = !mentions(&request, QUEUED_BEHIND);
             let woken = answer(&mut app, &handles, request, WOKEN).await;
             read_until_ended(&mut app, &handles, woken).await;
-            app.flush_background_delivery(true).await.unwrap();
             let_next_turn_go(&handles).await;
             handles.allow_automatic_runs(&app);
             let request = requests.recv_async().await.unwrap();
@@ -4042,7 +4038,7 @@ mod background_runtime {
             let took_in = mentions(&request, REVIEW_COMPLETION);
             let woken = answer(&mut app, &handles, request, WOKEN).await;
             finish(&mut app, &handles, woken).await;
-            app.flush_background_delivery(true).await.unwrap();
+            read_until_drained(&mut app, &handles, woken).await;
 
             assert!(took_in, "{UNPROMPTED_COMPLETION_IGNORED}");
             assert!(shown(&mut app, WOKEN), "{UNPROMPTED_COMPLETION_IGNORED}");
@@ -4055,12 +4051,11 @@ mod background_runtime {
     }
 
     #[test]
-    fn a_completion_the_tab_read_before_its_session_took_it_in_leaves_nothing_settling() {
+    fn a_completion_the_session_took_in_leaves_nothing_settling() {
         smol::block_on(bounded(async {
             let (mut app, handles, _history, requests, _tab) = live_app(false);
             submit(&mut app, &handles, PARENT);
-            // The tab holds the runs nobody prompted while its own runs, and says nothing more
-            // until its save read the completion.
+            // The tab holds the runs nobody prompted while its own runs.
             handles.allow_automatic_runs(&app);
             let request = requests.recv_async().await.unwrap();
             let prompted = answer(&mut app, &handles, request, FINAL).await;
@@ -4069,15 +4064,13 @@ mod background_runtime {
             let workflow = handles.workflow_handle().unwrap();
             let review = settle_review(&handles, &requests).await;
             read_until_owed(&mut app, &handles, &review).await;
-            // The tab's loop saves what it holds on every pass, so it reads the completion first.
-            app.flush_background_delivery(false).await.unwrap();
             handles.allow_automatic_runs(&app);
 
             let request = requests.recv_async().await.unwrap();
             let took_in = mentions(&request, REVIEW_COMPLETION);
             let woken = answer(&mut app, &handles, request, WOKEN).await;
             finish(&mut app, &handles, woken).await;
-            app.flush_background_delivery(true).await.unwrap();
+            read_until_drained(&mut app, &handles, woken).await;
 
             assert!(took_in, "{READ_COMPLETION_KEPT_SETTLING}");
             assert_eq!(
@@ -5133,7 +5126,6 @@ mod background_runtime {
             assert!(fixture.requests.is_empty());
             assert!(fixture.handles.queue.sender().is_empty());
             assert!(background.has_pending());
-            fixture.app.flush_background_delivery(true).await.unwrap();
             let saved =
                 AppSession::load(fixture.app.state.session.id, &fixture.app.storage).unwrap();
             let history = crate::active_session_history(&saved).unwrap();
@@ -5283,8 +5275,7 @@ mod background_runtime {
                         .first_text_content()
                         .is_some_and(|text| text.contains(GUIDE))
                 }));
-                request.reply.send(final_response()).unwrap();
-                fixture.drain_response().await;
+                fixture.respond(request).await;
                 assert_eq!(background.active_count(), 1);
                 assert_eq!(fixture.handles.queue.sender().len(), 1);
             }
@@ -5311,8 +5302,7 @@ mod background_runtime {
                     .any(|message| message.first_text_content() == Some(NEXT))
             );
             assert_eq!(fixture.handles.queue.sender().len(), 1);
-            request.reply.send(final_response()).unwrap();
-            fixture.drain_response().await;
+            fixture.respond(request).await;
             let _ = fixture.app.reconcile_tasks();
             assert!(!fixture.app.has_session_work());
             fixture.handles.allow_next_turn(true);
@@ -16687,7 +16677,6 @@ fn stale_events_ignored_after_run_id_increment() {
     let cancelled_run = app.run_id;
     cancel_app(&mut app);
     receiver.clear_active_run();
-    smol::block_on(app.flush_background_delivery(false)).unwrap();
     app.update(agent_msg_with_run_id(
         AgentEvent::Done {
             usage: TokenUsage::default(),

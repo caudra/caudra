@@ -760,8 +760,6 @@ pub struct App {
     task_interactions: tasks::TaskInteractions,
     task_controls: tasks::TaskControls,
     task_history: task_history::TaskHistory,
-    pub(crate) background_claims: Vec<Message>,
-    background_saved_revision: Option<u64>,
     pub(crate) background_delivery: background_delivery::BackgroundDelivery,
     pub(crate) automatic_wakes_suppressed: bool,
     /// The site that suppressed automatic wakes, kept with the session.
@@ -1179,8 +1177,6 @@ impl App {
             task_interactions: tasks::TaskInteractions::default(),
             task_controls: tasks::TaskControls::default(),
             task_history: task_history::TaskHistory::default(),
-            background_claims: Vec::new(),
-            background_saved_revision: None,
             background_delivery: background_delivery::BackgroundDelivery::default(),
             queue: MessageQueue::default(),
             queue_editor: None,
@@ -5273,9 +5269,6 @@ impl App {
     }
 
     pub(crate) fn handle_cancel(&mut self) -> Vec<Action> {
-        if let Err(error) = self.poll_background_delivery() {
-            self.flash(error.to_string());
-        }
         if self.background_delivery.stop_latch.refusal().is_some() {
             self.stop_background_work();
             return Vec::new();
@@ -5291,7 +5284,7 @@ impl App {
 
     pub(super) fn begin_main_cancel(&mut self, preserve_queue: bool, await_terminal: bool) -> u64 {
         self.automatic_wakes_suppressed = true;
-        self.release_background_claims();
+        self.background_delivery.invalidate();
         self.cancel_queue_edit();
         let cancelled_run = self.run_id;
         self.run_id += 1;

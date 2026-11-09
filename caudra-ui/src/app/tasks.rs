@@ -23,7 +23,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_providers::project_messages;
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::PaneSubagent;
@@ -32,7 +31,6 @@ use serde::Serialize;
 use tracing::warn;
 
 use crate::app::App;
-use crate::app::background_delivery::{DeliveryFailure, DeliveryJob, DeliveryKey};
 
 use crate::components::command::words::{BACKGROUND_ARG, CANCEL_ARG, LIST_ARG, STATUS_ARG};
 use crate::components::input::{InputState, Submission};
@@ -591,7 +589,6 @@ impl App {
             .runs()
             .iter()
             .any(|run| run.status == RunStatus::Active);
-        work.settling |= !self.background_claims.is_empty() || self.background_delivery.pending();
         work
     }
 
@@ -605,9 +602,7 @@ impl App {
             && !self.holds_recovery_text()
             && self.sandbox_network_dispatch_blocker().is_none()
             && !crate::sandbox::transfer::active()
-            && !self.background_delivery.pending()
             && !self.background_delivery.retry_pending(now)
-            && self.background_claims.is_empty()
     }
 
     pub(crate) fn waiting_for_background(&self) -> bool {
@@ -644,56 +639,6 @@ impl App {
         if let Some(background) = &self.background {
             background.suppress_wakes();
         }
-    }
-
-    pub(crate) fn release_background_claims(&mut self) {
-        self.background_delivery.invalidate();
-        if let Some(background) = &self.background {
-            background.release_messages(&self.background_claims);
-        }
-        self.background_claims.clear();
-    }
-
-    pub(crate) fn persist_background_delivery(
-        &mut self,
-        final_save: bool,
-    ) -> Result<(), DeliveryFailure> {
-        self.poll_background_delivery()?;
-        if self
-            .background
-            .as_ref()
-            .is_none_or(|background| background.list().is_empty())
-            && self.background_claims.is_empty()
-        {
-            self.delivery_recovered();
-            return Ok(());
-        }
-        self.checkpoint_now();
-        let revision = self.state.session.content_revision();
-        let key = DeliveryKey {
-            session: self.state.session.id,
-            run: self.run_id,
-            revision,
-            epoch: self.background_delivery.fence.epoch(),
-            generation: self.background.as_ref().map(BackgroundTasks::generation),
-            final_save,
-        };
-        if !self.background_delivery.needs(&key) {
-            return Ok(());
-        }
-        let history = crate::active_session_history(&self.state.session)
-            .map_err(|error| DeliveryFailure::Save(error.to_string()))?;
-        let messages =
-            project_messages(&history).map_err(|error| DeliveryFailure::Save(error.to_string()))?;
-        let saved =
-            (self.background_saved_revision != Some(revision)).then(|| self.save_answered());
-        self.background_delivery.schedule(DeliveryJob {
-            key,
-            messages,
-            background: self.background.clone(),
-            saved,
-        });
-        Ok(())
     }
 
     pub(super) fn execute_task_control(&mut self, args: &str) -> Vec<Action> {

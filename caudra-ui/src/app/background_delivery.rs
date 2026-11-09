@@ -7,12 +7,9 @@ use async_lock::{Mutex, MutexGuard};
 use caudra_agent::AgentEvent;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::{CancelTarget, ControlReply, SessionCommand};
-use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session::scheduler::{
     DeliveryReport, DeliveryRetry, RunGate, RunPass, ScheduledRetry, StopLatch,
 };
-use caudra_providers::Message;
-use caudra_storage::id::CaudraId;
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -28,7 +25,6 @@ pub(crate) const DELIVERY_RECOVERED_NOTICE: &str =
     "Saving background results recovered; automatic continuation resumes.";
 pub(crate) const DELIVERY_HALTED_NOTICE: &str = "Background tasks stopped";
 pub(crate) const DELIVERY_HALTED_RECOVERY: &str = "Restart Caudra to recover.";
-const SAVE_ACK_LOST: &str = "the session save ended without reporting its commit";
 const HALTED_CLAIM_SITE: &str = "background_claim";
 const RUNTIME_REPORT_SITE: &str = "runtime_report";
 
@@ -72,47 +68,12 @@ impl RunGate for DeliveryFence {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct DeliveryKey {
-    pub session: CaudraId,
-    pub run: u64,
-    pub revision: u64,
-    pub epoch: u64,
-    pub generation: Option<u64>,
-    pub final_save: bool,
-}
-
-pub(super) struct DeliveryJob {
-    pub key: DeliveryKey,
-    pub messages: Vec<Message>,
-    pub background: Option<BackgroundTasks>,
-    /// The session save this delivery waits on, off the UI thread, before it
-    /// reconciles anything against the saved history.
-    pub saved: Option<SaveAcknowledgment>,
-}
-
-pub(crate) struct DeliveryReply {
-    id: u64,
-    key: DeliveryKey,
-    messages: Vec<Message>,
-    /// Whether the session save the job waited on committed; `None` when it
-    /// waited on none.
-    saved: Option<bool>,
-    result: Result<(), String>,
-}
-
+#[derive(Default)]
 pub(crate) struct BackgroundDelivery {
     pub(crate) fence: Arc<DeliveryFence>,
     /// Refuses the session's runs while its runtime's last stop failed, and holds a rearm
     /// back until a stop the tab asked for went through.
     pub(crate) stop_latch: Arc<StopLatch>,
-    pub(crate) replies: flume::Receiver<DeliveryReply>,
-    sender: flume::Sender<DeliveryReply>,
-    task: Option<smol::Task<()>>,
-    running: Option<(u64, DeliveryKey)>,
-    queued: Option<DeliveryJob>,
-    completed: Option<DeliveryKey>,
-    sequence: u64,
     retry: DeliveryRetry,
     /// The background generation whose halt was already reported.
     halted_generation: Option<u64>,
@@ -121,50 +82,10 @@ pub(crate) struct BackgroundDelivery {
     terminal_saves_busy: bool,
 }
 
-impl Default for BackgroundDelivery {
-    fn default() -> Self {
-        let (sender, replies) = flume::unbounded();
-        Self {
-            fence: Arc::default(),
-            stop_latch: Arc::default(),
-            replies,
-            sender,
-            task: None,
-            running: None,
-            queued: None,
-            completed: None,
-            sequence: 0,
-            retry: DeliveryRetry::default(),
-            halted_generation: None,
-            terminal_saves_busy: false,
-        }
-    }
-}
-
 impl BackgroundDelivery {
+    /// Makes every task control and continuation asked for before now stale.
     pub(crate) fn invalidate(&mut self) {
         self.fence.epoch.fetch_add(1, Ordering::AcqRel);
-        self.task = None;
-        self.running = None;
-        self.queued = None;
-        self.completed = None;
-    }
-
-    pub(super) fn needs(&self, key: &DeliveryKey) -> bool {
-        self.running
-            .as_ref()
-            .is_none_or(|(_, running)| running != key)
-            && self.queued.as_ref().is_none_or(|queued| &queued.key != key)
-            && self.completed.as_ref() != Some(key)
-    }
-
-    pub(crate) fn pending(&self) -> bool {
-        self.running.is_some() || self.queued.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn jobs_started(&self) -> u64 {
-        self.sequence
     }
 
     /// Whether a failed save is still backing off; nothing delivers until `now` passes it.
@@ -186,80 +107,6 @@ impl BackgroundDelivery {
         self.invalidate();
         self.retry.clear();
         self.stop_latch.rearm()
-    }
-
-    pub(super) fn schedule(&mut self, job: DeliveryJob) {
-        if self.running.is_some() {
-            self.queued = Some(job);
-        } else {
-            self.start(job);
-        }
-    }
-
-    fn start(&mut self, mut job: DeliveryJob) {
-        self.sequence += 1;
-        let id = self.sequence;
-        self.running = Some((id, job.key.clone()));
-        let fence = Arc::clone(&self.fence);
-        let sender = self.sender.clone();
-        let acknowledgment = job.saved.take();
-        self.task = Some(smol::spawn(async move {
-            let mut saved = None;
-            let result = async {
-                if let Some(acknowledgment) = acknowledgment {
-                    let committed = acknowledgment
-                        .recv_async()
-                        .await
-                        .map_err(|_| SAVE_ACK_LOST.to_owned())
-                        .and_then(|committed| committed.map_err(|error| error.to_string()));
-                    saved = Some(committed.is_ok());
-                    committed?;
-                }
-                let _parent = if job.key.final_save {
-                    Some(fence.parent.lock().await)
-                } else {
-                    None
-                };
-                if fence.epoch() != job.key.epoch
-                    || job.background.as_ref().map(BackgroundTasks::generation)
-                        != job.key.generation
-                {
-                    return Ok(());
-                }
-                if let Some(background) = &job.background {
-                    if job.key.final_save {
-                        background.finalize_messages(&job.messages).await?;
-                    } else {
-                        background.accept_messages(&job.messages).await?;
-                    }
-                    background.settle_launches(&job.messages).await?;
-                }
-                Ok(())
-            }
-            .await;
-            let _ = sender.send(DeliveryReply {
-                id,
-                key: job.key,
-                messages: job.messages,
-                saved,
-                result,
-            });
-        }));
-    }
-
-    fn finish(&mut self, reply: &DeliveryReply) -> bool {
-        if self.running.as_ref().is_none_or(|(id, _)| *id != reply.id) {
-            return false;
-        }
-        self.running = None;
-        self.task = None;
-        if reply.result.is_ok() {
-            self.completed = Some(reply.key.clone());
-        }
-        if let Some(job) = self.queued.take() {
-            self.start(job);
-        }
-        true
     }
 }
 
@@ -287,84 +134,6 @@ impl App {
         let request = SessionCommand::CancelRun { target, reply };
         if let Err(error) = runtime.request(request.into()) {
             self.flash(error.to_string());
-        }
-    }
-
-    pub(crate) fn apply_delivery_reply(
-        &mut self,
-        reply: DeliveryReply,
-    ) -> Result<(), DeliveryFailure> {
-        if reply.saved == Some(true) && reply.key.session == self.state.session.id {
-            self.background_saved_revision = Some(
-                self.background_saved_revision
-                    .map_or(reply.key.revision, |saved| saved.max(reply.key.revision)),
-            );
-        }
-        if !self.background_delivery.finish(&reply) {
-            return Ok(());
-        }
-        if reply.key.session != self.state.session.id
-            || reply.key.run != self.run_id
-            || reply.key.epoch != self.background_delivery.fence.epoch()
-            || reply.key.generation != self.background.as_ref().map(BackgroundTasks::generation)
-        {
-            return Ok(());
-        }
-        let current_revision = self.state.session.content_revision();
-        if reply.key.revision > current_revision {
-            return Ok(());
-        }
-        match reply.result {
-            Ok(()) => {}
-            Err(error) if reply.key.revision == current_revision => {
-                if reply.saved == Some(false) && reply.key.final_save {
-                    self.release_background_claims();
-                }
-                return Err(DeliveryFailure::Save(error));
-            }
-            Err(_) => return Ok(()),
-        }
-        if reply.key.final_save && reply.key.revision == current_revision {
-            self.background_claims.clear();
-        } else {
-            self.background_claims.retain(|claim| {
-                claim.task_event.as_ref().is_some_and(|origin| {
-                    !reply
-                        .messages
-                        .iter()
-                        .any(|message| message.task_event.as_ref() == Some(origin))
-                })
-            });
-        }
-        self.delivery_recovered();
-        Ok(())
-    }
-
-    pub(crate) fn poll_background_delivery(&mut self) -> Result<(), DeliveryFailure> {
-        while let Ok(reply) = self.background_delivery.replies.try_recv() {
-            self.apply_delivery_reply(reply)?;
-        }
-        Ok(())
-    }
-
-    /// Persists and delivers background results unless a failed save is
-    /// still backing off. Returns whether delivery went ahead; a failure is
-    /// handed to [`App::delivery_failed`].
-    pub(crate) fn persist_or_retry_background_delivery(
-        &mut self,
-        final_save: bool,
-        site: &'static str,
-        now: Instant,
-    ) -> bool {
-        if self.background_delivery.retry_pending(now) {
-            return false;
-        }
-        match self.persist_background_delivery(final_save) {
-            Ok(()) => true,
-            Err(failure) => {
-                self.delivery_failed(site, failure, now);
-                false
-            }
         }
     }
 
@@ -501,24 +270,6 @@ impl App {
                 DELIVERY_RECOVERED_NOTICE.into(),
             ));
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn flush_background_delivery(
-        &mut self,
-        final_save: bool,
-    ) -> Result<(), DeliveryFailure> {
-        self.persist_background_delivery(final_save)?;
-        while self.background_delivery.pending() {
-            let reply = self
-                .background_delivery
-                .replies
-                .recv_async()
-                .await
-                .map_err(|error| DeliveryFailure::Save(error.to_string()))?;
-            self.apply_delivery_reply(reply)?;
-        }
-        Ok(())
     }
 }
 
@@ -924,25 +675,21 @@ mod tests {
         );
     }
 
-    /// The session's runtime and the tab's own delivery take turns failing to save, and the
-    /// user is told as though one of them failed each time.
+    /// The session's runtime reports each failed save, and the user is told as the tab's
+    /// own retry tells them.
     #[test_case(DELIVERY_NOTICE_AFTER - 1, false; "notice_waits_for_repeated_failures")]
     #[test_case(DELIVERY_NOTICE_AFTER, true; "notice_after_repeated_failures")]
     #[test_case(DELIVERY_NOTICE_AFTER + 3, true; "notice_shown_once")]
-    fn runtime_save_reports_share_the_tabs_retry(failures: u32, noticed: bool) {
+    fn runtime_save_reports_drive_the_tabs_retry(failures: u32, noticed: bool) {
         let mut app = test_app();
         let now = Instant::now();
         let mut runtime_retry = DeliveryRetry::default();
-        for failure in 0..failures {
-            if failure % 2 == 0 {
-                let report = DeliveryReport::Retrying {
-                    retry: runtime_retry.fail(now),
-                    error: SAVE_ERROR.into(),
-                };
-                app.delivery_reported(report, now);
-            } else {
-                app.delivery_failed(SAVE_SITE, DeliveryFailure::Save(SAVE_ERROR.into()), now);
-            }
+        for _ in 0..failures {
+            let report = DeliveryReport::Retrying {
+                retry: runtime_retry.fail(now),
+                error: SAVE_ERROR.into(),
+            };
+            app.delivery_reported(report, now);
         }
         assert!(!app.automatic_wakes_suppressed);
         assert_eq!(app.background_delivery.stop_latch.refusal(), None);

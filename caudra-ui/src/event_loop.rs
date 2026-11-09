@@ -148,7 +148,6 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
-use crate::app::background_delivery::DeliveryReply;
 use crate::app::decisions::feature_saved;
 use crate::app::permission_editor::{
     ConversationPermissions, GrantRow, attach_session_permissions,
@@ -198,10 +197,6 @@ use caudra_terminal_host::workspaces::{PaneSite, Workspaces};
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const RESTORE_SAVE_LOST: &str = "The restored session's save never answered";
-const DELIVERY_SITE_REPLY: &str = "delivery_reply";
-const DELIVERY_SITE_CHECKPOINT: &str = "checkpoint";
-const DELIVERY_SITE_QUEUE_DRAINED: &str = "queue_drained";
-const DELIVERY_SITE_TERMINAL: &str = "terminal_event";
 const NO_GLOBAL_CONFIG: &str = "No global config directory to save the decision feature in";
 /// Messages from other sessions wait for the user to let them in.
 const PEER_MESSAGES_BLOCKER: &str = "Peer messages await approval";
@@ -782,21 +777,10 @@ impl SessionRuntime {
         {
             self.app.produced_in(&envelope.event);
         }
-        let terminal = current
-            && matches!(
-                &envelope.event,
-                AgentEvent::Done { .. } | AgentEvent::Error { .. }
-            );
         match &envelope.event {
             AgentEvent::QueueDrained => {
                 if current {
                     self.notifications.on_drain();
-                    let final_save = self.delivery_idle();
-                    self.app.persist_or_retry_background_delivery(
-                        final_save,
-                        DELIVERY_SITE_QUEUE_DRAINED,
-                        Instant::now(),
-                    );
                 }
                 return None;
             }
@@ -814,16 +798,7 @@ impl SessionRuntime {
             event if current => self.notifications.on_done(event),
             _ => {}
         }
-        let actions = self.app.update(Msg::Agent(envelope));
-        if terminal {
-            let final_save = self.delivery_idle();
-            self.app.persist_or_retry_background_delivery(
-                final_save,
-                DELIVERY_SITE_TERMINAL,
-                Instant::now(),
-            );
-        }
-        Some(actions)
+        Some(self.app.update(Msg::Agent(envelope)))
     }
 
     fn id(&self) -> CaudraId {
@@ -941,8 +916,6 @@ impl SessionRuntime {
                 .handles
                 .background()
                 .is_none_or(|background| !background.has_pending())
-            && self.app.background_claims.is_empty()
-            && !self.app.background_delivery.pending()
             && self.app.shell.active_ids().is_empty()
     }
 
@@ -1088,8 +1061,6 @@ impl SessionRuntime {
                 .handles
                 .background()
                 .is_some_and(|background| background.has_pending())
-                || !self.app.background_claims.is_empty()
-                || self.app.background_delivery.pending()
                 || (self.notifications.waiting_for_drain() && !agent_stopped),
         )
     }
@@ -2444,7 +2415,6 @@ enum Wake {
     Automation(usize, Box<AutomationEvent>),
     Background,
     RunFinished,
-    Delivery(usize, Box<DeliveryReply>),
     DeliveryReport(usize, Box<DeliveryReport>),
     Shell(usize, ShellEvent),
     Warn(String),
@@ -3237,9 +3207,6 @@ impl<'t> EventLoop<'t> {
                 sel = step.select(sel, move |landed| Some(Wake::Stepped(i, Box::new(landed))));
                 continue;
             }
-            sel = sel.recv(&rt.app.background_delivery.replies, move |res| {
-                res.ok().map(|reply| Wake::Delivery(i, Box::new(reply)))
-            });
             sel = sel.recv(rt.handles.delivery_reports(), move |res| {
                 res.ok()
                     .map(|report| Wake::DeliveryReport(i, Box::new(report)))
@@ -3284,15 +3251,6 @@ impl<'t> EventLoop<'t> {
                 let _ = session.app.handle_automation_event(*event);
             }
             Wake::Background | Wake::RunFinished => {}
-            Wake::Delivery(index, reply) => {
-                if let Err(failure) = self.sessions[index].app.apply_delivery_reply(*reply) {
-                    self.sessions[index].app.delivery_failed(
-                        DELIVERY_SITE_REPLY,
-                        failure,
-                        Instant::now(),
-                    );
-                }
-            }
             Wake::DeliveryReport(index, report) => {
                 self.sessions[index]
                     .app
@@ -3387,12 +3345,6 @@ impl<'t> EventLoop<'t> {
                     }
                 }
             }
-            let final_save = rt.delivery_idle();
-            rt.app.persist_or_retry_background_delivery(
-                final_save,
-                DELIVERY_SITE_CHECKPOINT,
-                Instant::now(),
-            );
         }
     }
 
@@ -6747,6 +6699,7 @@ mod tests {
     use super::*;
     use crate::app::tests::automation_runtime::LinkedAutomations;
     use crate::app::tests::{plan_app, private_tempdir, test_app};
+    use crate::app::workflow::tests::run as workflow_run;
     use crate::app::{Mode, PlanState};
     use crate::components::changelog_modal::fixture as changelog_fixture;
     use crate::components::docs_modal::fixture as docs_fixture;
@@ -6776,7 +6729,7 @@ mod tests {
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
-    use caudra_workflow::WorkflowError;
+    use caudra_workflow::{RunStatus, WorkflowError};
     use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
@@ -9258,7 +9211,6 @@ mod tests {
     const REMOTE_PLATFORM: &str = "linux";
     const HELD_TITLE: &str = "titled once the open finished";
     const MISSING_SESSION: &str = "Failed to load session:";
-    const CLAIMED_RESULT: &str = "a background result the tab claimed";
 
     /// Where a site asked to open a session hears how it went, when not on its tab.
     type Asked = Option<flume::Receiver<UiReply>>;
@@ -9424,17 +9376,15 @@ mod tests {
     }
 
     /// Binds tab 0's session to the remote workspace, working in `REMOTE_CWD`,
-    /// and leaves a background result claimed there, so a new session opens
-    /// in a tab of its own.
+    /// and leaves a workflow run active there, so a new session opens in a
+    /// tab of its own.
     fn busy_remote_tab(event_loop: &mut EventLoop<'_>) {
         let tab = &mut event_loop.sessions[0];
         let mut session =
             AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
         session.id = tab.app.state.session.id;
         tab.app.state.session = Arc::new(session);
-        tab.app
-            .background_claims
-            .push(Message::user(CLAIMED_RESULT.into()));
+        tab.app.workflow.apply(workflow_run(RunStatus::Active));
     }
 
     /// `/new` in a busy tab, then a focus on a session nobody stored, which

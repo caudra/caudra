@@ -899,9 +899,8 @@ impl App {
         self.execution_mode = None;
         self.task_host = None;
         self.task_continuation = None;
-        self.release_background_claims();
+        self.background_delivery.invalidate();
         self.task_interactions = super::tasks::TaskInteractions::default();
-        self.background_saved_revision = None;
         self.automatic_wakes_suppressed = true;
         self.cancel_queue_edit();
         self.review.discard();

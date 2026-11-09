@@ -905,7 +905,6 @@ mod tests {
         app.automatic_wakes_suppressed = suppressed;
         let execution = app.execution_agent_mode();
         let epoch = app.background_delivery.fence.epoch();
-        let jobs = app.background_delivery.jobs_started();
         let applied_model = app.state.applied_model.clone();
 
         let actions = app.toggle_mode();
@@ -930,7 +929,6 @@ mod tests {
         assert_eq!(app.execution_agent_mode(), execution);
         assert_eq!(app.automatic_wakes_suppressed, suppressed);
         assert_eq!(app.background_delivery.fence.epoch(), epoch);
-        assert_eq!(app.background_delivery.jobs_started(), jobs);
         assert_eq!(app.run_id, RUN_ID);
         assert!(app.cancelling_run.is_none());
         assert!(app.queue.is_empty());
