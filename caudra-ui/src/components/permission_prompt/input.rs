@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use caudra_agent::permissions::PermissionAnswer;
 use caudra_workbench::text_field::{
     FieldKind, TextCommand, TextKey, command_key, decode, keyboard_text,
@@ -13,7 +11,7 @@ use super::choices::Choice;
 use super::customize::ScopeItem;
 use super::step_through::{REVIEW_CHOICES, ReviewChoice};
 use super::{Panel, PermissionDecision, PermissionPrompt, PromptMouse, PromptState, PromptTarget};
-use crate::components::key_freshness::Rearm;
+use crate::components::key_freshness::{self, Rearm};
 use crate::components::permission_scope::view::ScopeView;
 use crate::components::scrollbar::ScrollbarMouse;
 use crate::components::{Overlay, is_ctrl};
@@ -99,7 +97,7 @@ impl PermissionPrompt {
             self.insert_keyboard_text(key, text);
             return None;
         }
-        let fresh = self.input_freshness.accept(key, Instant::now());
+        let fresh = self.input_freshness.accept(key, key_freshness::now());
         match key.kind {
             KeyEventKind::Release => return None,
             KeyEventKind::Repeat => {

@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+#[cfg(test)]
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
@@ -7,6 +9,18 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 /// key-up lets it through again. Auto-repeat starts well inside this, so a
 /// held key keeps itself blocked.
 pub(crate) const QUIET_GAP: Duration = Duration::from_secs(1);
+
+/// When a key arrives. Tests stop the clock, so a press turns quiet only when
+/// [`KeyFreshness::age`] says so, however slowly the test runs.
+pub(crate) fn now() -> Instant {
+    #[cfg(test)]
+    {
+        static FROZEN: LazyLock<Instant> = LazyLock::new(Instant::now);
+        *FROZEN
+    }
+    #[cfg(not(test))]
+    Instant::now()
+}
 
 /// How a held-back key gets through again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

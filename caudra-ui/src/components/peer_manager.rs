@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::mem;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use caudra_agent::peers::topics::{MAX_PATTERNS, add_patterns, pattern_matches, remove_patterns};
 use caudra_agent::peers::{
@@ -28,7 +28,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::components::docs_link::DocsTopic;
 use crate::components::document_view::{DocumentMouse, DocumentView, MAX_ROWS, Painted};
-use crate::components::key_freshness::KeyFreshness;
+use crate::components::key_freshness::{self, KeyFreshness};
 use crate::components::keybindings::key;
 use crate::components::modal::{FooterHits, FooterLine, Modal};
 use crate::components::{Overlay, field_styles, hover_style, input_text_style};
@@ -1572,7 +1572,8 @@ impl PeerManager {
         if matches!(event.code, KeyCode::Modifier(_)) {
             return PeerManagerAction::Consumed;
         }
-        let fresh = event.code != KeyCode::Null && self.freshness.accept(event, Instant::now());
+        let fresh =
+            event.code != KeyCode::Null && self.freshness.accept(event, key_freshness::now());
         if !self.open || event.kind == KeyEventKind::Release {
             return PeerManagerAction::Consumed;
         }
@@ -5003,7 +5004,6 @@ mod tests {
             fs::{self, Permissions},
             os::unix::fs::PermissionsExt,
             sync::{Arc, atomic::AtomicUsize},
-            time::Instant,
         };
 
         use caudra_agent::{
@@ -5022,7 +5022,7 @@ mod tests {
             BODY, CHANNELS_WANTED, Command, HEIGHT, NARROW, PAGE_WANTED, PeerManager,
             PeerManagerAction, PeerView, SHORT, TITLE, WIDE, draw, mouse, press,
         };
-        use crate::components::key_freshness::QUIET_GAP;
+        use crate::components::key_freshness::{self, QUIET_GAP};
 
         const PRIVATE_MODE: u32 = 0o700;
         const REQUEST: &str = "peer-manager-review-test";
@@ -5116,7 +5116,7 @@ mod tests {
         fn without_key_ups_a_quiet_press_approves() {
             let (_directory, _host, _receiver, mut manager) = reviewing();
             let approve = press(KeyCode::Char('y'));
-            manager.freshness.accept(approve, Instant::now());
+            manager.freshness.accept(approve, key_freshness::now());
             manager.freshness.barrier();
             assert!(matches!(
                 manager.handle_key(approve),
