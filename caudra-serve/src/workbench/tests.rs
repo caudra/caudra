@@ -48,6 +48,8 @@ const CLOSED_SOCKET: &str = "The workbench socket did not close";
 const REFUSED_SOCKET: &str = "The workbench socket was not refused";
 const LINK: &str = "linked.txt";
 const NESTED_FILE: &str = "new-directory/nested.txt";
+const SOURCE_DIR: &str = "web";
+const BUILT_DIR: &str = "dist";
 const BINARY: &[u8] = b"binary\0contents";
 const REPLACE_FIXTURE: &str = "web/src/workbench/fixtures/replace.json";
 const REPLACE_TEXT: &str = "hello hello\r\nπ hello\n";
@@ -1143,6 +1145,51 @@ fn watch_delivers_a_file_write_after_ready(_: ()) {
     });
 }
 
+/// The frames a watch sends until one lists `path`, each a `changes` frame:
+/// a watch never starts over, so it never says `ready` twice.
+async fn changes_until(socket: &mut Socket, path: &str) -> Vec<Value> {
+    let mut told = Vec::new();
+    loop {
+        let event = frame(socket).await;
+        assert_eq!(event["type"], "changes", "{event}");
+        let listed = event["paths"]
+            .as_array()
+            .is_some_and(|paths| paths.contains(&json!(path)));
+        told.push(event);
+        if listed {
+            return told;
+        }
+    }
+}
+
+#[test_case((); "ignored_directory")]
+fn watch_never_tells_of_writes_under_an_ignored_directory(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::write(root.join(".gitignore"), format!("{BUILT_DIR}\n")).unwrap();
+    fs::create_dir_all(root.join(SOURCE_DIR).join(BUILT_DIR)).unwrap();
+    let ticket = fixture.ticket("watch");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut connection = socket(&fixture, "watch", &ticket).await;
+        assert_eq!(frame(&mut connection).await["type"], "ready");
+        let built = root.join(SOURCE_DIR).join(BUILT_DIR);
+        fs::create_dir(built.join(SOURCE_DIR)).unwrap();
+        fs::write(built.join(FILE), ORIGINAL).unwrap();
+        fs::remove_dir_all(&built).unwrap();
+        fs::create_dir(&built).unwrap();
+        let sentinel = format!("{SOURCE_DIR}/{FILE}");
+        fs::write(root.join(&sentinel), ORIGINAL).unwrap();
+        let told = changes_until(&mut connection, &sentinel).await;
+        let leaked = told
+            .iter()
+            .flat_map(|event| event["paths"].as_array().cloned().unwrap_or_default())
+            .find(|path| path.as_str().is_some_and(|path| path.contains(BUILT_DIR)));
+        assert_eq!(leaked, None);
+        connection.close(None).await.unwrap();
+    });
+}
+
 #[test_case((); "new_directory_and_removal")]
 fn watch_reconnects_rescans_new_directories_and_closes_for_removal(_: ()) {
     let fixture = Fixture::new();
@@ -1158,25 +1205,10 @@ fn watch_reconnects_rescans_new_directories_and_closes_for_removal(_: ()) {
         let nested = fixture.root.path().join(NESTED_FILE);
         fs::create_dir(nested.parent().unwrap()).unwrap();
         fs::write(&nested, ORIGINAL).unwrap();
-        let mut resync = false;
-        loop {
-            let event = frame(&mut connection).await;
-            resync |= event["resync"] == true;
-            if event["type"] == "ready" {
-                break;
-            }
-        }
-        assert!(resync);
+        changes_until(&mut connection, NESTED_FILE).await;
         fs::write(nested, CHANGED).unwrap();
-        loop {
-            let event = frame(&mut connection).await;
-            if event["paths"]
-                .as_array()
-                .is_some_and(|paths| paths.contains(&json!(NESTED_FILE)))
-            {
-                break;
-            }
-        }
+        let told = changes_until(&mut connection, NESTED_FILE).await;
+        assert_eq!(told.last().unwrap()["structural"], false);
         let _removal = fixture.removals.claim(fixture.root.path()).unwrap();
         timeout(SOCKET_DEADLINE, async {
             while let Some(Ok(message)) = connection.next().await {

@@ -1,3 +1,4 @@
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,7 +7,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_files::fs::confined::{self, Root};
-use caudra_files::fs::watch::Watch;
+use caudra_files::fs::watch::{Changes, Watch};
 use caudra_files::search::engine::{Event, Query as SearchQuery, Run};
 use futures_util::StreamExt;
 use http::StatusCode;
@@ -344,46 +345,56 @@ async fn watch(socket: &mut Socket, state: &Arc<NodeState>, root: PathBuf, inclu
     let mut heard = Instant::now();
     let mut started = Instant::now();
     let mut ready = false;
+    let mut rebuilt = false;
     let mut sequence = 0;
     loop {
         tokio::select! {
             _ = ticks.tick() => {
                 if state.projects.removals().is_removing(&root) { return; }
                 if !root.is_dir() { return; }
-                if !ready {
-                    if watcher.is_live() {
-                        ready = true;
-                        if !emit(socket, &Output::Ready).await { return; }
-                    } else if started.elapsed() > REGISTER_TIMEOUT {
+                if !watcher.is_live() {
+                    if started.elapsed() > REGISTER_TIMEOUT {
                         emit(socket, &Output::Error { error: WATCH_UNAVAILABLE.to_owned() }).await;
                         return;
                     }
+                    continue;
+                }
+                if !ready {
+                    ready = true;
+                    if !emit(socket, &Output::Ready).await { return; }
+                } else if mem::take(&mut rebuilt) {
+                    sequence += 1;
+                    let frame = Output::Changes { sequence, paths: Vec::new(), structural: true, git: true, resync: true };
+                    if !emit(socket, &frame).await { return; }
                 }
                 let changes = watcher.drain();
-                if changes.is_empty() { continue; }
-                if changes.structural {
+                if changes.overflow {
                     let Some(next) = Watch::start_with_ignored(&root, include_ignored) else { return; };
                     watcher = next;
-                    ready = false;
+                    rebuilt = true;
                     started = Instant::now();
+                    continue;
                 }
+                if changes.is_empty() { continue; }
+                let Changes { files, structural, git, .. } = changes;
                 let root = root.clone();
-                sequence += 1;
-                let frame = task::spawn_blocking(move || {
+                let shown = task::spawn_blocking(move || {
                     let root = Root::new(&root).ok()?;
-                    let resync = changes.structural || changes.files.len() > MAX_WATCH_PATHS;
-                    let mut paths: Vec<_> = changes.files.into_iter().filter_map(|path| {
+                    let resync = files.len() > MAX_WATCH_PATHS;
+                    let mut paths: Vec<_> = files.into_iter().filter_map(|path| {
                         let path = path.strip_prefix(root.path()).ok()?.to_str()?.replace('\\', "/");
                         root.resolve(&path, include_ignored).ok()?;
                         Some(path)
                     }).take(MAX_WATCH_PATHS).collect();
                     paths.sort();
-                    Some(Output::Changes { sequence, paths, structural: changes.structural, git: changes.git, resync })
+                    Some((paths, resync))
                 }).await;
-                match frame {
-                    Ok(Some(frame)) => if !emit(socket, &frame).await { return; },
-                    _ => return,
-                }
+                let Ok(Some((paths, resync))) = shown else { return; };
+                if paths.is_empty() && !git && !resync { continue; }
+                sequence += 1;
+                let structural = structural && !paths.is_empty();
+                let frame = Output::Changes { sequence, paths, structural, git, resync };
+                if !emit(socket, &frame).await { return; }
             }
             message = socket.next() => {
                 heard = Instant::now();
