@@ -97,8 +97,8 @@ use caudra_agent::tools::{
     TODOWRITE_TOOL_NAME, ToolContext, ToolEffect, ToolRegistry, VIEW_IMAGE_TOOL_NAME, native,
 };
 use caudra_agent::types::{
-    AnswerKind, AskedQuestion, QUESTION_DISMISSED_REPLY, QuestionEvent, QuestionOption,
-    QuestionReply, QuestionSource, TodoItem, TodoPriority, TodoStatus,
+    AnswerKind, AskedQuestion, HOST_EVENT_RUN_ID, QUESTION_DISMISSED_REPLY, QuestionEvent,
+    QuestionOption, QuestionReply, QuestionSource, TodoItem, TodoPriority, TodoStatus,
 };
 use caudra_agent::{
     BatchProgressEvent, BatchToolEntry, BatchToolStatus, CallStage, CancelMap, CancelToken,
@@ -16474,6 +16474,53 @@ fn a_consumed_task_replacement_marks_the_cancelled_turn_before_its_prompt() {
     let count = chat.message_count();
     assert_eq!(chat.message_at(count - 2).unwrap().text, CANCEL_MSG);
     assert_eq!(chat.last_message_text(), TASK_REPLACEMENT);
+}
+
+const FOREIGN_CANCEL_UNSHOWN: &str = "a cancel another controller made shows as the tab's own does";
+const WITHDRAWN_REPLACEMENT_UNSETTLED: &str =
+    "a replacement another controller withdraws leaves the tab as its own withdrawal does";
+
+#[test]
+fn a_cancel_another_controller_made_shows_as_the_tab_cancel_does() {
+    let mut app = app_with_retrying_subagent();
+
+    app.update(agent_msg(AgentEvent::Done {
+        usage: TokenUsage::default(),
+        num_turns: 1,
+        reason: DoneReason::Cancelled,
+    }));
+
+    let chat = &app.chats[0];
+    let shown = (0..chat.message_count())
+        .filter(|index| chat.message_at(*index).unwrap().text == CANCEL_MSG)
+        .count();
+    assert_eq!(shown, 1, "{FOREIGN_CANCEL_UNSHOWN}");
+    assert_eq!(
+        app.chats[1].task_outcome(),
+        Some(TaskOutcome::Killed),
+        "{FOREIGN_CANCEL_UNSHOWN}"
+    );
+}
+
+#[test]
+fn a_replacement_another_controller_withdraws_settles_the_tab() {
+    let mut app = streaming_app();
+    let id = caudra_agent::QueueItemId::new();
+    app.replacement_item = Some(id);
+
+    app.update(agent_msg_with_run_id(
+        AgentEvent::QueueItemRemoved {
+            id,
+            message_id: None,
+        },
+        HOST_EVENT_RUN_ID,
+    ));
+
+    assert_eq!(
+        (app.replacement_item, app.status.clone()),
+        (None, Status::Idle),
+        "{WITHDRAWN_REPLACEMENT_UNSETTLED}"
+    );
 }
 
 const AGENT_GUIDANCE: &str = "[Guidance from the agent] cover the session cookies too";

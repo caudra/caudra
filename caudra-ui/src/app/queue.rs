@@ -617,7 +617,7 @@ impl App {
             .collect()
     }
 
-    fn finish_queue_removal(&mut self, id: QueueItemId) {
+    pub(super) fn finish_queue_removal(&mut self, id: QueueItemId) {
         if self.replacement_item == Some(id) {
             self.replacement_item = None;
             self.status = if self.cancelling_run.is_some() || !self.queue.live_entries().is_empty()

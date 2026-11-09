@@ -217,9 +217,9 @@ use caudra_agent::types::{
     QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
-    AgentEvent, AgentInput, AgentMode, CommitRef, Envelope, GoalVerdict, GuidanceOrigin,
-    ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId,
-    SharedHistory, SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput,
+    AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalVerdict,
+    GuidanceOrigin, ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission,
+    QueueItemId, SharedHistory, SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput,
     project_for_inspection,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
@@ -5294,6 +5294,25 @@ impl App {
         }]
     }
 
+    /// Shows a cancel another controller made of the main run as the tab shows its own.
+    fn mirror_main_cancel(&mut self) {
+        self.close_all_overlays();
+        self.finish_subagents(TaskOutcome::Killed, CANCELLED_TEXT);
+        self.show_main_cancel();
+    }
+
+    fn show_main_cancel(&mut self) {
+        self.shell.cancel_all();
+        for chat in &mut self.chats {
+            chat.flush();
+            chat.cancel_in_progress();
+            chat.clear_retry();
+        }
+        self.sync_todo_panel();
+        self.main_chat()
+            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+    }
+
     pub(super) fn begin_main_cancel(&mut self, preserve_queue: bool, await_terminal: bool) -> u64 {
         self.automatic_wakes_suppressed = true;
         self.background_delivery.invalidate();
@@ -5312,15 +5331,7 @@ impl App {
         self.subagent_controls.clear();
         self.pending_subagent_steers.clear();
         self.subagent_replacements.clear();
-        self.shell.cancel_all();
-        for chat in &mut self.chats {
-            chat.flush();
-            chat.cancel_in_progress();
-            chat.clear_retry();
-        }
-        self.sync_todo_panel();
-        self.main_chat()
-            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+        self.show_main_cancel();
         if !preserve_queue {
             self.queue.clear();
             self.state.goal.take_kickoff();
@@ -5453,6 +5464,7 @@ impl App {
                 }
                 _ => {}
             },
+            AgentEvent::QueueItemRemoved { id, .. } => self.finish_queue_removal(*id),
             AgentEvent::QuestionResolved {
                 by: Answerer::Controller { label },
                 ..
@@ -5892,6 +5904,19 @@ impl App {
                 AgentEvent::Done { .. } | AgentEvent::Error { .. }
             );
         let run_id = envelope.run_id;
+        if run_ended
+            && envelope.task.is_none()
+            && envelope.workflow.is_none()
+            && matches!(
+                envelope.event,
+                AgentEvent::Done {
+                    reason: DoneReason::Cancelled,
+                    ..
+                }
+            )
+        {
+            self.mirror_main_cancel();
+        }
         let automation_run_end = (run_ended && envelope.task.is_none() && self.has_automations())
             .then(|| automation::run_end(&envelope.event))
             .flatten();
