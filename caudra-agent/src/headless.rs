@@ -9975,7 +9975,8 @@ pub(crate) async fn stop_session_work(
         .inspect_err(|error| warn!(%error, "session work stop failed"))
 }
 
-/// Stops the session's work for its loop, latching its runs while a stop failed, and tells the
+/// Stops the session's work for its loop, latching its runs while a stop failed and rearming the
+/// background work its front end rearmed meanwhile once one went through, and tells the
 /// session's tab what its deliveries and stops came to.
 struct WorkStop {
     latch: Arc<StopLatch>,
@@ -9984,8 +9985,13 @@ struct WorkStop {
 
 impl WorkStop {
     async fn stop(&self, background: Option<&BackgroundTasks>, workflow: Option<&WorkflowHandle>) {
+        let covered = self.latch.begin();
         let stopped = stop_session_work(background, workflow).await;
-        self.latch.settle(stopped.is_ok());
+        if self.latch.settle(stopped.is_ok(), covered)
+            && let Some(background) = background
+        {
+            background.rearm();
+        }
         if let Err(error) = stopped {
             report_delivery(self.reports.as_ref(), DeliveryReport::StopFailed(error));
         }
@@ -23959,6 +23965,53 @@ return { report: first.output };
                 (failed, work_stop.latch.refusal()),
                 (Some(STOP_FAILED_REFUSAL), None),
                 "{STOP_LATCH_IGNORED}"
+            );
+        });
+    }
+
+    /// A rearm the front end asked for while a stop it asked for was pending takes effect once
+    /// that stop went through, as the stop would otherwise close what the rearm opened.
+    #[test_case(false, false, true; "after_the_stop_goes_through")]
+    #[test_case(true, false, false; "never_after_a_failed_stop")]
+    #[test_case(false, true, false; "never_once_a_later_stop_is_asked_for")]
+    fn a_stop_rearms_what_its_front_end_rearmed_while_it_was_pending(
+        fails: bool,
+        asked_again: bool,
+        rearmed: bool,
+    ) {
+        const REARM_LOST: &str =
+            "a stop decided wrongly whether to rearm what its front end rearmed";
+        smol::block_on(async {
+            let temp = TempDir::new().unwrap();
+            let background = BackgroundTasks::spawn(
+                StateDir::from_path(temp.path().to_path_buf()),
+                session_id(),
+            )
+            .await
+            .unwrap();
+            let workflow = WorkflowHandle::scripted(move |_| {
+                if fails {
+                    Err(WorkflowError::Unavailable)
+                } else {
+                    Ok(WorkflowResponse::Runs(Vec::new()))
+                }
+            });
+            let work_stop = WorkStop {
+                latch: Arc::default(),
+                reports: None,
+            };
+            work_stop.latch.request();
+            assert!(work_stop.latch.rearm(), "{REARM_LOST}");
+            if asked_again {
+                work_stop.latch.request();
+            }
+
+            work_stop.stop(Some(&background), Some(&workflow)).await;
+
+            assert_eq!(
+                background.workflow_admission().await.is_ok(),
+                rearmed,
+                "{REARM_LOST}"
             );
         });
     }

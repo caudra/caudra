@@ -2376,7 +2376,7 @@ mod tests {
         app.state.mode = Mode::Build;
         app.session_runtime = Some(Arc::new(control));
         if latched {
-            app.background_delivery.stop_latch.fail_for_test();
+            app.background_delivery.stop_latch.settle_for_test(false);
         }
 
         let outcome = app.submit_prompt(typed(TEXT));

@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_storage::sessions::SessionMeta;
@@ -35,25 +35,72 @@ pub const STOP_FAILED_REFUSAL: &str =
     "Session work did not stop cleanly; retry Stop before submitting more work";
 
 /// Refuses a session's runs once its work failed to stop, until a later stop goes through. Its
-/// front end reads it too, to refuse what a person submits meanwhile.
+/// front end reads it too, to refuse what a person submits meanwhile, and through it leaves the
+/// rearm it asks for while a stop it asked for is pending to that stop.
 #[derive(Debug, Default)]
-pub struct StopLatch(AtomicBool);
+pub struct StopLatch(Mutex<LatchState>);
+
+#[derive(Debug, Default)]
+struct LatchState {
+    failed: bool,
+    /// The stops the front end asked for, counted.
+    requested: u64,
+    /// The last of those a finished stop covered.
+    settled: u64,
+    /// The stop the front end's last rearm waits on.
+    rearm_after: Option<u64>,
+}
 
 impl StopLatch {
     /// Why no run may start, while the last stop failed.
     pub fn refusal(&self) -> Option<&'static str> {
-        self.0
-            .load(Ordering::Acquire)
-            .then_some(STOP_FAILED_REFUSAL)
+        self.state().failed.then_some(STOP_FAILED_REFUSAL)
     }
 
-    pub(crate) fn settle(&self, stopped: bool) {
-        self.0.store(!stopped, Ordering::Release);
+    /// Notes a stop the front end asks for, which revokes a rearm waiting on an earlier one.
+    pub fn request(&self) {
+        let mut state = self.state();
+        state.requested += 1;
+        state.rearm_after = None;
     }
 
+    /// Whether the front end may rearm the session's background work now: not while the last
+    /// stop failed. While a stop it asked for is pending, that stop rearms the work again once
+    /// it goes through.
+    pub fn rearm(&self) -> bool {
+        let mut state = self.state();
+        if state.settled < state.requested {
+            state.rearm_after = Some(state.requested);
+        }
+        !state.failed
+    }
+
+    /// The front end's stops that a stop starting now covers.
+    pub(crate) fn begin(&self) -> u64 {
+        self.state().requested
+    }
+
+    /// Settles the stop that began covering `covered`, and says whether it rearms the session's
+    /// background work for the front end.
+    pub(crate) fn settle(&self, stopped: bool, covered: u64) -> bool {
+        let mut state = self.state();
+        state.failed = !stopped;
+        state.settled = state.settled.max(covered);
+        if state.rearm_after.is_some_and(|after| after <= covered) {
+            state.rearm_after = None;
+            return stopped;
+        }
+        false
+    }
+
+    /// Settles every stop asked for so far as one that `stopped`, saying whether it rearms.
     #[cfg(debug_assertions)]
-    pub fn fail_for_test(&self) {
-        self.settle(false);
+    pub fn settle_for_test(&self, stopped: bool) -> bool {
+        self.settle(stopped, self.begin())
+    }
+
+    fn state(&self) -> MutexGuard<'_, LatchState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
