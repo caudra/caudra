@@ -3191,8 +3191,9 @@ mod background_runtime {
     const HOST_RUN_UNBEGUN: &str =
         "a run the session starts on its own begins in the tab as a run the tab starts does";
     const HOST_CLAIM_UNACCEPTED: &str =
-        "a completion a run the session started took in is accepted once the tab saved it";
-    const LATER_COMPLETION_LOST: &str = "a completion that settles during a woken run wakes the session once the tab took in the first";
+        "a completion a run the session started took in is accepted once the session saved it";
+    const LATER_COMPLETION_LOST: &str =
+        "a completion that settles during a woken run wakes the session once it took in the first";
     const HELD_PROMPT_BLOCKED_WAKE: &str = "a prompt waiting for the tab to let its turn go runs after the wake that settles what holds it";
     const UNPROMPTED_COMPLETION_IGNORED: &str =
         "a completion that settles before anyone prompted the tab wakes its session";
@@ -3319,6 +3320,15 @@ mod background_runtime {
                     envelope.event,
                     AgentEvent::Done { .. } | AgentEvent::Error { .. }
                 )
+        })
+        .await;
+    }
+
+    /// Reads the session's events into `app` until its queue drained after `run_id`, which the
+    /// session reports once it settled what that run delivered.
+    async fn read_until_drained(app: &mut App, handles: &AgentHandles, run_id: u64) {
+        read_until(app, handles, |envelope| {
+            envelope.run_id == run_id && matches!(envelope.event, AgentEvent::QueueDrained)
         })
         .await;
     }
@@ -3840,7 +3850,7 @@ mod background_runtime {
     }
 
     #[test]
-    fn a_completion_a_run_the_session_started_took_in_is_accepted_once_the_tab_saved_it() {
+    fn a_completion_a_run_the_session_started_took_in_is_accepted_once_saved() {
         smol::block_on(bounded(async {
             let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
             submit(&mut app, &handles, PARENT);
@@ -3852,23 +3862,14 @@ mod background_runtime {
 
             let request = requests.recv_async().await.unwrap();
             let woken = answer(&mut app, &handles, request, WOKEN).await;
-            let claimed = app.workflow.has_claims();
-            read_until_ended(&mut app, &handles, woken).await;
-            // The tab says what it knows each time it read its session's events, and holds the
-            // runs nobody prompted until its save took in what the woken run claimed.
-            handles.allow_automatic_runs(&app);
-            app.flush_background_delivery(true).await.unwrap();
-            handles.allow_automatic_runs(&app);
+            read_until_drained(&mut app, &handles, woken).await;
 
-            assert!(claimed, "{HOST_CLAIM_UNACCEPTED}");
             assert_eq!(workflow.pending_completions(), 0, "{HOST_CLAIM_UNACCEPTED}");
-            assert!(!app.workflow.has_claims(), "{HOST_CLAIM_UNACCEPTED}");
         }));
     }
 
     #[test]
-    fn a_completion_that_settles_during_a_woken_run_wakes_the_session_once_the_tab_took_in_the_first()
-     {
+    fn a_completion_that_settles_during_a_woken_run_wakes_the_session_once_it_took_in_the_first() {
         smol::block_on(bounded(async {
             let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
             submit(&mut app, &handles, PARENT);
@@ -3890,10 +3891,10 @@ mod background_runtime {
             let rewoken = answer(&mut app, &handles, second, WOKEN).await;
             finish(&mut app, &handles, rewoken).await;
             app.flush_background_delivery(true).await.unwrap();
+            read_until_drained(&mut app, &handles, rewoken).await;
 
             assert!(rewoken > woken, "{LATER_COMPLETION_LOST}");
             assert_eq!(workflow.pending_completions(), 0, "{LATER_COMPLETION_LOST}");
-            assert!(!app.workflow.has_claims(), "{LATER_COMPLETION_LOST}");
         }));
     }
 

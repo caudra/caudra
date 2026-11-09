@@ -5,13 +5,10 @@
 //! carry a snapshot; the runtime's own read model stays the quiescence
 //! authority in `AgentHandles`.
 
-use std::collections::HashSet;
-
 use caudra_agent::Tracked;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_config::Feature;
-use caudra_providers::WorkflowEventOrigin;
 #[cfg(test)]
 use caudra_workflow::RunStatus;
 use caudra_workflow::{
@@ -58,13 +55,10 @@ const HISTORY_LIMIT: Option<usize> = None;
 const BUDGET_FLAG: &str = "--agent-budget";
 const QUERY_ARG: &str = "query";
 const OBJECTIVE_ARG: &str = "objective";
-const INVALID_ACK: &str = "Workflow completion acknowledgment returned an unexpected response";
 
 pub(crate) struct WorkflowUi {
     handle: Option<WorkflowHandle>,
     runs: Tracked<Vec<RunSnapshot>>,
-    claimed: Vec<WorkflowEventOrigin>,
-    suppressed: HashSet<String>,
     reply_tx: flume::Sender<Reply>,
     reply_rx: flume::Receiver<Reply>,
     /// What `/workflow` may start, as the catalog last listed it; `None`
@@ -117,8 +111,6 @@ impl WorkflowUi {
         Self {
             handle: None,
             runs: Tracked::default(),
-            claimed: Vec::new(),
-            suppressed: HashSet::new(),
             reply_tx,
             reply_rx,
             names: None,
@@ -134,28 +126,12 @@ impl WorkflowUi {
         self.scripted = true;
     }
 
-    /// Adopts the runtime's read model. A run the mirror already knows at the
-    /// same revision keeps its local acknowledgement, so a respawn that hands
-    /// the same runtime back cannot re-announce a completion whose ack is
-    /// still in flight.
+    /// Adopts the runtime's read model.
     pub(crate) fn set_handle(&mut self, handle: Option<WorkflowHandle>) {
-        let published = handle
+        *self.runs = handle
             .as_ref()
             .map(|handle| handle.state().runs.clone())
             .unwrap_or_default();
-        let previous = std::mem::take(&mut *self.runs);
-        *self.runs = published
-            .into_iter()
-            .map(|mut run| {
-                if let Some(known) = previous
-                    .iter()
-                    .find(|known| known.run_id == run.run_id && known.revision == run.revision)
-                {
-                    run.outbox_pending = known.outbox_pending;
-                }
-                run
-            })
-            .collect();
         self.handle = handle;
         self.names = None;
     }
@@ -262,88 +238,6 @@ impl WorkflowUi {
         true
     }
 
-    pub(super) fn delivery_snapshot(&self) -> WorkflowDelivery {
-        let pending: Vec<_> = self
-            .runs
-            .iter()
-            .filter(|run| {
-                run.outbox_pending
-                    && !self.suppressed.contains(&run.run_id)
-                    && !self.claimed.iter().any(|origin| {
-                        origin.run_id == run.run_id && origin.revision == run.revision
-                    })
-            })
-            .map(|run| WorkflowEventOrigin {
-                run_id: run.run_id.clone(),
-                revision: run.revision,
-            })
-            .collect();
-        WorkflowDelivery {
-            handle: self.handle.clone(),
-            claims: self.claimed.clone(),
-            pending,
-            #[cfg(test)]
-            scripted: self.scripted,
-        }
-    }
-
-    /// A completion a run took in, which the app accepts once its save holds the run.
-    pub(crate) fn record_claim(&mut self, origin: WorkflowEventOrigin) {
-        self.set_outbox(&origin, false);
-        if !self.claimed.contains(&origin) {
-            self.claimed.push(origin);
-        }
-    }
-
-    pub(crate) fn has_claims(&self) -> bool {
-        !self.claimed.is_empty()
-    }
-
-    pub(crate) fn has_delivery(&self) -> bool {
-        self.has_claims()
-            || self
-                .runs
-                .iter()
-                .any(|run| run.outbox_pending && !self.suppressed.contains(&run.run_id))
-    }
-
-    pub(super) fn apply_delivery(&mut self, result: WorkflowDeliveryResult) {
-        for origin in result.acked {
-            #[cfg(test)]
-            self.sent.push(WorkflowRequest::AckCompletion {
-                run_id: origin.run_id.clone(),
-                revision: origin.revision,
-            });
-            self.set_outbox(&origin, false);
-            self.claimed.retain(|claim| claim != &origin);
-        }
-        for origin in result.released {
-            self.set_outbox(&origin, true);
-            self.claimed.retain(|claim| claim != &origin);
-        }
-    }
-
-    fn set_outbox(&mut self, origin: &WorkflowEventOrigin, pending: bool) {
-        if let Some(run) = self
-            .runs
-            .iter_mut()
-            .find(|run| run.run_id == origin.run_id && run.revision == origin.revision)
-        {
-            run.outbox_pending = pending;
-        }
-    }
-
-    pub(crate) fn release_completions(&mut self) {
-        for origin in std::mem::take(&mut self.claimed) {
-            self.set_outbox(&origin, true);
-        }
-    }
-
-    pub(crate) fn suppress_completions(&mut self) {
-        self.suppressed
-            .extend(self.runs.iter().map(|run| run.run_id.clone()));
-    }
-
     fn poll(&self) -> Option<Reply> {
         self.reply_rx.try_recv().ok()
     }
@@ -351,70 +245,6 @@ impl WorkflowUi {
     #[cfg(test)]
     pub(crate) fn inject_reply(&self, reply: Reply) {
         self.reply_tx.send(reply).unwrap();
-    }
-}
-
-pub(super) struct WorkflowDelivery {
-    handle: Option<WorkflowHandle>,
-    pub claims: Vec<WorkflowEventOrigin>,
-    pub pending: Vec<WorkflowEventOrigin>,
-    #[cfg(test)]
-    scripted: bool,
-}
-
-#[derive(Default)]
-pub(super) struct WorkflowDeliveryResult {
-    acked: Vec<WorkflowEventOrigin>,
-    released: Vec<WorkflowEventOrigin>,
-}
-
-impl WorkflowDelivery {
-    pub(super) async fn run(&self, final_save: bool) -> Result<WorkflowDeliveryResult, String> {
-        let mut result = WorkflowDeliveryResult::default();
-        for origin in &self.claims {
-            if self.received(origin).await? {
-                self.ack(origin).await?;
-                result.acked.push(origin.clone());
-            } else if final_save {
-                result.released.push(origin.clone());
-            }
-        }
-        for origin in &self.pending {
-            if self.received(origin).await? {
-                self.ack(origin).await?;
-                result.acked.push(origin.clone());
-            }
-        }
-        Ok(result)
-    }
-
-    async fn received(&self, origin: &WorkflowEventOrigin) -> Result<bool, String> {
-        match &self.handle {
-            Some(handle) => handle
-                .received_completion(origin.clone())
-                .await
-                .map_err(|error| error.to_string()),
-            None => Ok(false),
-        }
-    }
-
-    async fn ack(&self, origin: &WorkflowEventOrigin) -> Result<(), String> {
-        #[cfg(test)]
-        if self.scripted {
-            return Ok(());
-        }
-        let handle = self.handle.as_ref().ok_or(UNAVAILABLE_MSG)?;
-        match handle
-            .workflow_control(WorkflowRequest::AckCompletion {
-                run_id: origin.run_id.clone(),
-                revision: origin.revision,
-            })
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            WorkflowResponse::Acked(_) => Ok(()),
-            _ => Err(INVALID_ACK.into()),
-        }
     }
 }
 
@@ -500,7 +330,6 @@ impl App {
     fn control_workflow(&mut self, control: RunControl, run_id: String, agent_budget: Option<u32>) {
         if control == RunControl::Resume {
             self.rearm_background();
-            self.workflow.suppressed.remove(&run_id);
         }
         let request = match control {
             RunControl::Pause => WorkflowRequest::Pause { run_id },

@@ -510,10 +510,9 @@ impl App {
         self.settle_cancelled_compaction(envelope);
     }
 
-    /// Takes in the runs the session started, each before any event of it. The app accepts the
-    /// workflow completions a run took in once its save holds them, and a run no prompt started
-    /// begins here as the app begins the runs it starts. A start below the app's current run is
-    /// one the app already moved past.
+    /// Takes in the runs the session started, each before any event of it. A run no prompt
+    /// started begins here as the app begins the runs it starts. A start below the app's current
+    /// run is one the app already moved past.
     fn follow_run_starts(&mut self) {
         while let Some(run) = self
             .run_starts
@@ -523,9 +522,6 @@ impl App {
             self.last_run_start = self.last_run_start.max(Some(run.run_id));
             if !(self.run_id..LEARNING_EVENT_RUN_ID).contains(&run.run_id) {
                 continue;
-            }
-            for origin in run.workflow_events {
-                self.workflow.record_claim(origin);
             }
             if let Some(started_by) = run.started_by.filter(|by| *by != StartedBy::User) {
                 self.begin_session_run(run.run_id, started_by);

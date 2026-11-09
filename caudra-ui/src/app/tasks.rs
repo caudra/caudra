@@ -591,9 +591,7 @@ impl App {
             .runs()
             .iter()
             .any(|run| run.status == RunStatus::Active);
-        work.settling |= self.workflow.has_delivery()
-            || !self.background_claims.is_empty()
-            || self.background_delivery.pending();
+        work.settling |= !self.background_claims.is_empty() || self.background_delivery.pending();
         work
     }
 
@@ -609,7 +607,6 @@ impl App {
             && !crate::sandbox::transfer::active()
             && !self.background_delivery.pending()
             && !self.background_delivery.retry_pending(now)
-            && !self.workflow.has_claims()
             && self.background_claims.is_empty()
     }
 
@@ -647,7 +644,6 @@ impl App {
         if let Some(background) = &self.background {
             background.suppress_wakes();
         }
-        self.workflow.suppress_completions();
     }
 
     pub(crate) fn release_background_claims(&mut self) {
@@ -656,7 +652,6 @@ impl App {
             background.release_messages(&self.background_claims);
         }
         self.background_claims.clear();
-        self.workflow.release_completions();
     }
 
     pub(crate) fn persist_background_delivery(
@@ -664,13 +659,10 @@ impl App {
         final_save: bool,
     ) -> Result<(), DeliveryFailure> {
         self.poll_background_delivery()?;
-        let workflow = self.workflow.delivery_snapshot();
         if self
             .background
             .as_ref()
             .is_none_or(|background| background.list().is_empty())
-            && !self.workflow.has_claims()
-            && workflow.pending.is_empty()
             && self.background_claims.is_empty()
         {
             self.delivery_recovered();
@@ -685,8 +677,6 @@ impl App {
             epoch: self.background_delivery.fence.epoch(),
             generation: self.background.as_ref().map(BackgroundTasks::generation),
             final_save,
-            claims: workflow.claims.clone(),
-            pending: workflow.pending.clone(),
         };
         if !self.background_delivery.needs(&key) {
             return Ok(());
@@ -701,7 +691,6 @@ impl App {
             key,
             messages,
             background: self.background.clone(),
-            workflow,
             saved,
         });
         Ok(())

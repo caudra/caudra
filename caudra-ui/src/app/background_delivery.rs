@@ -11,7 +11,7 @@ use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session::scheduler::{
     DeliveryReport, DeliveryRetry, RunGate, RunPass, ScheduledRetry, StopLatch,
 };
-use caudra_providers::{Message, WorkflowEventOrigin};
+use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use thiserror::Error;
 use tracing::{info, warn};
@@ -20,7 +20,6 @@ use super::App;
 use super::tasks::{
     WAKES_SUPPRESSED_RUNTIME_FAILED, WAKES_SUPPRESSED_STOP_FAILED, WAKES_SUPPRESSED_STOP_REQUESTED,
 };
-use super::workflow::{WorkflowDelivery, WorkflowDeliveryResult};
 use crate::components::{DisplayMessage, DisplayRole, Status};
 
 pub(crate) const DELIVERY_RETRY_FLASH: &str = "Background results could not be saved, retrying";
@@ -81,15 +80,12 @@ pub(super) struct DeliveryKey {
     pub epoch: u64,
     pub generation: Option<u64>,
     pub final_save: bool,
-    pub claims: Vec<WorkflowEventOrigin>,
-    pub pending: Vec<WorkflowEventOrigin>,
 }
 
 pub(super) struct DeliveryJob {
     pub key: DeliveryKey,
     pub messages: Vec<Message>,
     pub background: Option<BackgroundTasks>,
-    pub workflow: WorkflowDelivery,
     /// The session save this delivery waits on, off the UI thread, before it
     /// reconciles anything against the saved history.
     pub saved: Option<SaveAcknowledgment>,
@@ -102,7 +98,7 @@ pub(crate) struct DeliveryReply {
     /// Whether the session save the job waited on committed; `None` when it
     /// waited on none.
     saved: Option<bool>,
-    result: Result<WorkflowDeliveryResult, String>,
+    result: Result<(), String>,
 }
 
 pub(crate) struct BackgroundDelivery {
@@ -228,7 +224,7 @@ impl BackgroundDelivery {
                     || job.background.as_ref().map(BackgroundTasks::generation)
                         != job.key.generation
                 {
-                    return Ok(WorkflowDeliveryResult::default());
+                    return Ok(());
                 }
                 if let Some(background) = &job.background {
                     if job.key.final_save {
@@ -238,7 +234,7 @@ impl BackgroundDelivery {
                     }
                     background.settle_launches(&job.messages).await?;
                 }
-                job.workflow.run(job.key.final_save).await
+                Ok(())
             }
             .await;
             let _ = sender.send(DeliveryReply {
@@ -318,8 +314,8 @@ impl App {
         if reply.key.revision > current_revision {
             return Ok(());
         }
-        let result = match reply.result {
-            Ok(result) => result,
+        match reply.result {
+            Ok(()) => {}
             Err(error) if reply.key.revision == current_revision => {
                 if reply.saved == Some(false) && reply.key.final_save {
                     self.release_background_claims();
@@ -327,7 +323,7 @@ impl App {
                 return Err(DeliveryFailure::Save(error));
             }
             Err(_) => return Ok(()),
-        };
+        }
         if reply.key.final_save && reply.key.revision == current_revision {
             self.background_claims.clear();
         } else {
@@ -340,7 +336,6 @@ impl App {
                 })
             });
         }
-        self.workflow.apply_delivery(result);
         self.delivery_recovered();
         Ok(())
     }

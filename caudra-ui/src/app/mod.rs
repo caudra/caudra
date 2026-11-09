@@ -5292,7 +5292,6 @@ impl App {
     pub(super) fn begin_main_cancel(&mut self, preserve_queue: bool, await_terminal: bool) -> u64 {
         self.automatic_wakes_suppressed = true;
         self.release_background_claims();
-        self.workflow.suppress_completions();
         self.cancel_queue_edit();
         let cancelled_run = self.run_id;
         self.run_id += 1;
