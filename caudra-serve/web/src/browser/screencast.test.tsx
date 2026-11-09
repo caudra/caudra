@@ -258,6 +258,32 @@ test("leaving the browser keyboard releases held keys", () => {
   )
 })
 
+test("a second quick click sends a double click, and a drag names its held button", () => {
+  const view = mount()
+  const pointer = (type: string, init: PointerEventInit) =>
+    view.canvas.dispatchEvent(
+      new PointerEvent(type, { pointerType: "mouse", bubbles: true, cancelable: true, ...init })
+    )
+  act(() => {
+    for (let i = 0; i < 2; i++) {
+      pointer("pointerdown", { button: 0, buttons: 1 })
+      pointer("pointerup", { button: 0, buttons: 0 })
+    }
+    pointer("pointermove", { button: -1, buttons: 1 })
+  })
+  expect(
+    view.sent.flatMap((message) =>
+      message.type === "mouse" ? [[message.event, message.button, message.clickCount]] : []
+    )
+  ).toEqual([
+    ["mousePressed", "left", 1],
+    ["mouseReleased", "left", 1],
+    ["mousePressed", "left", 2],
+    ["mouseReleased", "left", 2],
+    ["mouseMoved", "left", 0]
+  ])
+})
+
 test("keyboard controls stay mounted when focus leaves the page", () => {
   const view = mount()
   const buttons = [...view.container.querySelectorAll("button")]

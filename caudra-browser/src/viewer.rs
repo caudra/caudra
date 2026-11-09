@@ -16,6 +16,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::cdp::Event;
+use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, ViewerSession};
 use crate::wire::{
@@ -50,7 +51,8 @@ const MIN_DPR: f64 = 1.0;
 const MAX_DPR: f64 = 4.0;
 const MAX_TOUCH_POINTS: u32 = 5;
 const MAX_INSERT_CHARS: usize = 100_000;
-const GRAB_SCRIPT: &str = include_str!("../assets/grab.js");
+pub(crate) const GRAB_SCRIPT: &str = include_str!("../assets/grab.js");
+pub(crate) const GRAB_FAILED: &str = "grab failed";
 pub(crate) const BLANK: &str = "about:blank";
 pub(crate) const MOUSE_EVENT: &str = "Input.dispatchMouseEvent";
 pub(crate) const KEY_EVENT: &str = "Input.dispatchKeyEvent";
@@ -186,6 +188,8 @@ struct Viewer {
     still_sent: bool,
     /// A full-quality capture under way, which the loop awaits beside its socket.
     still: Option<JoinHandle<Captured>>,
+    /// The screenshot under way, which the loop awaits beside its socket.
+    shooting: Option<JoinHandle<ServerMessage>>,
     stats: Stats,
     out: mpsc::UnboundedSender<Outgoing>,
 }
@@ -225,6 +229,7 @@ pub async fn run(
         last_frame_at: Instant::now(),
         still_sent: true,
         still: None,
+        shooting: None,
         stats: Stats::default(),
         out,
     };
@@ -256,6 +261,9 @@ pub async fn run(
             _ = settle.tick() => viewer.on_settle(),
             captured = finished(&mut viewer.still) => if let Ok(captured) = captured {
                 viewer.on_still(captured);
+            },
+            shot = finished(&mut viewer.shooting) => if let Ok(shot) = shot {
+                viewer.send(&shot);
             },
         }
     }
@@ -817,6 +825,12 @@ impl Viewer {
                         .await?;
                 }
             }
+            ClientMessage::Screenshot { area } => screenshot::start(
+                &mut self.shooting,
+                self.session.as_ref(),
+                area,
+                self.viewport.dpr,
+            )?,
             _ => self.send(&ServerMessage::Error {
                 message: NOT_FOR_SCREENCAST.to_owned(),
             }),
@@ -824,8 +838,6 @@ impl Viewer {
         Ok(())
     }
 
-    /// Reads the element the user picked in grab mode, in the page's main world, where React keeps
-    /// its fiber keys.
     async fn grab(&mut self, node: i64) {
         let Some(session) = &self.session else {
             return;
@@ -836,37 +848,47 @@ impl Viewer {
                 json!({ "mode": "none", "highlightConfig": {} }),
             )
             .await;
-        let picked = async {
-            let resolved = session
-                .call("DOM.resolveNode", json!({ "backendNodeId": node }))
-                .await?;
-            let reply = session
-                .call(
-                    "Runtime.callFunctionOn",
-                    json!({ "objectId": resolved["object"]["objectId"], "functionDeclaration": GRAB_SCRIPT, "awaitPromise": true, "returnByValue": true }),
-                )
-                .await?;
-            match reply.get("exceptionDetails") {
-                Some(details) => Err(BrowserError::Page(
-                    details["exception"]["description"]
-                        .as_str()
-                        .unwrap_or("grab failed")
-                        .to_owned(),
-                )),
-                None => Ok(reply["result"]["value"].clone()),
-            }
+        self.send(&grab_node(session, node).await);
+    }
+}
+
+/// Reads the element the user picked in grab mode, in the page's main world, where React keeps
+/// its fiber keys.
+pub(crate) async fn grab_node(session: &ViewerSession, backend_node: i64) -> ServerMessage {
+    let picked = async {
+        let resolved = session
+            .call("DOM.resolveNode", json!({ "backendNodeId": backend_node }))
+            .await?;
+        let reply = session
+            .call(
+                "Runtime.callFunctionOn",
+                json!({ "objectId": resolved["object"]["objectId"], "functionDeclaration": GRAB_SCRIPT, "awaitPromise": true, "returnByValue": true }),
+            )
+            .await?;
+        match reply.get("exceptionDetails") {
+            Some(details) => Err(BrowserError::Page(
+                details["exception"]["description"]
+                    .as_str()
+                    .unwrap_or(GRAB_FAILED)
+                    .to_owned(),
+            )),
+            None => Ok(reply["result"]["value"].clone()),
         }
-        .await;
-        self.send(&match picked {
-            Ok(payload) => ServerMessage::Grab {
-                payload: Some(payload),
-                error: None,
-            },
-            Err(error) => ServerMessage::Grab {
-                payload: None,
-                error: Some(error.to_string()),
-            },
-        });
+    }
+    .await;
+    match picked {
+        Ok(payload) => ServerMessage::Grab {
+            payload: Some(payload),
+            error: None,
+        },
+        Err(error) => grab_error(error.to_string()),
+    }
+}
+
+pub(crate) fn grab_error(error: String) -> ServerMessage {
+    ServerMessage::Grab {
+        payload: None,
+        error: Some(error),
     }
 }
 

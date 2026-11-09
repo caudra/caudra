@@ -5,6 +5,7 @@ import {
   MAX_GRAB_LABEL_CHARS,
   grabContext,
   receiveGrab,
+  selectionContext,
   type GrabPayload
 } from "./grab"
 
@@ -122,5 +123,20 @@ describe("grab reply", () => {
     const add = mock((_: Context) => true)
     expect(receiveGrab(payload, error, add)).toEqual({ error: message })
     expect(add).not.toHaveBeenCalled()
+  })
+})
+
+describe("selected text chip", () => {
+  test("keeps the text whole and flattens the label", () => {
+    const context = selectionContext("first line\nsecond\u202Eline", PAGE)
+    expect(context.label).toBe("Selection: first line second line")
+    expect(context.text).toBe("Text selected in the built-in browser:\nfirst line\nsecond\u202Eline")
+    expect(context.source).toEqual({ kind: "browser", uri: PAGE })
+  })
+
+  test("clips a long selection to the label and context limits", () => {
+    const context = selectionContext("語".repeat(MAX_CONTEXT_BYTES), PAGE)
+    expect(context.label.length).toBeLessThanOrEqual(MAX_GRAB_LABEL_CHARS)
+    expect(byteLength(context.text)).toBeLessThanOrEqual(MAX_CONTEXT_BYTES)
   })
 })

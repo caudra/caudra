@@ -12,6 +12,7 @@ mod launch;
 pub mod ports;
 pub mod render;
 pub mod sandbox;
+pub mod screenshot;
 mod snapshot;
 pub mod supervisor;
 pub mod tabs;

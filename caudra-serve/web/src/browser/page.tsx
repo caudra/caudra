@@ -1,15 +1,19 @@
 import { useEffect, useEffectEvent, useState } from "react"
 import { toast } from "sonner"
+import { DropdownMenu } from "radix-ui"
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
+  CameraIcon,
   CrosshairIcon,
   GlobeIcon,
+  LoaderCircleIcon,
   RotateCwIcon,
   SquareIcon,
   XIcon
 } from "lucide-react"
 import { CHAT_TAB, type CenterTab, type TabId } from "@/center/model"
+import type { Context } from "@/composer/draft"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { usePanel } from "@/router"
@@ -17,14 +21,16 @@ import { MachineName } from "@/nodes/machine"
 import { projectsOf, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import type { ConnectionState } from "./connection"
-import { consoleContext, type ConsoleLine } from "./console"
+import { consoleContext } from "./console"
 import { ConsoleDrawer } from "./console-drawer"
 import { Control } from "./control"
+import { MENU_ITEM } from "./dom-menu"
 import { fallbackText } from "./dom-messages"
-import { receiveGrab } from "./grab"
+import { receiveGrab, selectionContext } from "./grab"
 import { installing } from "./model"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
-import type { Flavor, InstallProgress, ListeningPort, Tab } from "./schema"
+import type { Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "./schema"
+import { receiveScreenshot } from "./screenshot"
 import { useBrowserPage, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
 import "./browser.css"
@@ -42,8 +48,16 @@ const NO_BACK = "This tab has no earlier page."
 const NO_FORWARD = "This tab has no later page."
 const NO_DEVTOOLS =
   "DevTools is unavailable with headless shell. It needs a full Chrome or Chromium."
-const NO_SESSION = "Open a session first. Grab and Cite add to its composer."
-const GRAB_IN_DOM = "Grab works in the screencast view."
+const NO_SESSION = "Open a session first. Grab, Screenshot, and Cite add to its composer."
+const GRABBING =
+  "Click or tap an element in the page to add it to the composer. Shift-click to keep picking. Press Escape to cancel."
+const SELECTING = "Drag over the page to capture an area. Press Escape to cancel."
+const SHOOTING = "Taking a screenshot…"
+const SHOTS: { label: string; area: ShotArea | null }[] = [
+  { label: "Select area", area: null },
+  { label: "Visible page", area: { kind: "visible" } },
+  { label: "Full page", area: { kind: "full" } }
+]
 const AGENT_PICKER = "The agent is using this tab. Take over to choose."
 
 export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
@@ -55,6 +69,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const { node, project } = tab
   const name = useApp((state) => projectsOf(state, node)?.find((listed) => listed.id === project)?.name ?? project)
   const addContext = useApp((state) => state.addContext)
+  const addAttachments = useApp((state) => state.addAttachments)
   const focusTab = useApp((state) => state.focusCenterTab)
   const bindTab = useApp((state) => state.bindCenterTab)
   const added = (label: string) =>
@@ -73,6 +88,18 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       const outcome = receiveGrab(payload, error, (context) => addContext(sessionId, context))
       if (outcome && "error" in outcome) toast.error(outcome.error)
       else if (outcome) added(outcome.added)
+    },
+    (message) => {
+      const shown = browser.current
+      if (!sessionId || !shown) return
+      const outcome = receiveScreenshot(message, shown.url, shown.title, (attachments) =>
+        addAttachments(sessionId, attachments)
+      )
+      if (outcome && "error" in outcome) toast.error(outcome.error)
+      else if (outcome) {
+        added(outcome.added)
+        if (outcome.warning) toast.warning(outcome.warning)
+      }
     },
     (page) => bindTab(id, { kind: "browser", node, project, page })
   )
@@ -93,30 +120,36 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const tabBlocked = offline ?? (current ? null : OPENING)
   const inputBlocked = tabBlocked ?? (controlled ? AGENT_TAB : null)
   const grabBlocked = sessionId
-    ? (tabBlocked ?? (browser.kind === "dom" ? GRAB_IN_DOM : null) ?? inputBlocked)
+    ? browser.kind === "dom"
+      ? tabBlocked
+      : inputBlocked
     : NO_SESSION
   const grabFix =
-    grabBlocked === GRAB_IN_DOM
-      ? { label: "Use screencast", run: () => browser.chooseView("screencast") }
-      : grabBlocked === AGENT_TAB
-        ? { label: "Take over to grab", run: () => send({ type: "takeControl" }) }
-        : null
-  const cancelGrab = useEffectEvent((event: KeyboardEvent) => {
+    grabBlocked === AGENT_TAB
+      ? { label: "Take over to grab", run: () => send({ type: "takeControl" }) }
+      : null
+  const shotBlocked = sessionId
+    ? (tabBlocked ?? (browser.shooting ? SHOOTING : null))
+    : NO_SESSION
+  const grabbing = browser.grab.on
+  const picking = grabbing || browser.selecting
+  const cancelPicking = useEffectEvent((event: KeyboardEvent) => {
     if (event.key !== "Escape") return
     event.preventDefault()
     event.stopPropagation()
-    browser.grab(false)
+    browser.setGrab(false)
+    browser.selectArea(false)
   })
   useEffect(() => {
-    if (!browser.grabbing) return
-    window.addEventListener("keydown", cancelGrab, true)
-    return () => window.removeEventListener("keydown", cancelGrab, true)
-  }, [browser.grabbing])
-  const cite = (line: ConsoleLine) => {
-    if (!sessionId || !current) return
-    const context = consoleContext(line, current.url)
-    if (addContext(sessionId, context)) added(context.label)
+    if (!picking) return
+    window.addEventListener("keydown", cancelPicking, true)
+    return () => window.removeEventListener("keydown", cancelPicking, true)
+  }, [picking])
+  const cite = (context: Context) => {
+    if (sessionId && addContext(sessionId, context)) added(context.label)
   }
+  const quote =
+    sessionId && current ? (text: string) => cite(selectionContext(text, current.url)) : null
   useEffect(() => {
     setUrl(current?.url === "about:blank" ? "" : (current?.url ?? ""))
   }, [current?.url, current?.id])
@@ -259,8 +292,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
             </Control>
             <Control
               unavailable={grabBlocked}
-              aria-pressed={browser.grabbing}
-              onClick={() => browser.grab(!browser.grabbing)}
+              aria-pressed={grabbing}
+              onClick={() => browser.setGrab(!grabbing)}
             >
               <CrosshairIcon />
               Grab
@@ -269,6 +302,39 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               <button className="browser-button" onClick={grabFix.run}>
                 {grabFix.label}
               </button>
+            )}
+            {shotBlocked ? (
+              <Control unavailable={shotBlocked}>
+                {browser.shooting ? (
+                  <LoaderCircleIcon className="animate-spin motion-reduce:animate-none" />
+                ) : (
+                  <CameraIcon />
+                )}
+                Screenshot
+              </Control>
+            ) : (
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger className="browser-button" aria-pressed={browser.selecting}>
+                  <CameraIcon />
+                  Screenshot
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    align="start"
+                    className="z-50 min-w-40 rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
+                  >
+                    {SHOTS.map(({ label, area }) => (
+                      <DropdownMenu.Item
+                        key={label}
+                        className={MENU_ITEM}
+                        onSelect={() => (area ? browser.screenshot(area) : browser.selectArea(true))}
+                      >
+                        {label}
+                      </DropdownMenu.Item>
+                    ))}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
             )}
             <span role="status" className="browser-connection">
               {live
@@ -286,9 +352,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               (experimental) again.
             </p>
           )}
-          {browser.grabbing && (
+          {(grabbing || browser.selecting) && (
             <p className="browser-dom-notice" role="status">
-              Click or tap an element in the page to add it to the composer. Press Escape to cancel.
+              {grabbing ? GRABBING : SELECTING}
             </p>
           )}
           {current && (
@@ -324,7 +390,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               cursor={browser.cursor?.tab === current.id ? browser.cursor : null}
               selection={browser.selection}
               dom={browser.dom}
-              grabbing={browser.grabbing}
+              grab={browser.grab}
+              area={browser.area}
+              quote={quote}
             />
           ) : (
             <div className="browser-empty">
@@ -336,7 +404,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
             <ConsoleDrawer
               lines={browser.consoleLines}
               clear={browser.clearConsole}
-              cite={cite}
+              cite={(line) => cite(consoleContext(line, current.url))}
               citeBlocked={sessionId ? null : NO_SESSION}
             />
           )}

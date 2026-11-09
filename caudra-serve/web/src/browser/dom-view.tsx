@@ -1,6 +1,14 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useRef, useState } from "react"
 import type { BrowserFallback } from "@/store/browser"
-import { frameQueue, fromFrame, type DomMessage } from "./dom-messages"
+import { AreaSelect } from "./area-select"
+import { DomMenu } from "./dom-menu"
+import {
+  frameQueue,
+  fromFrame,
+  type DomMessage,
+  type FrameMenu,
+  type Hover
+} from "./dom-messages"
 import { resizeMessage } from "./input"
 import type { BrowserViewProps } from "./screencast"
 
@@ -14,19 +22,60 @@ export type DomViewConnection = {
   fallback: (reason: BrowserFallback) => void
 }
 
+type Box = NonNullable<Hover["box"]>
+type Sides = Box["margin"]
+
+const outward = (sides: Sides) => sides.map((side) => Math.max(0, side))
+const inset = (sides: Sides) => {
+  const [top, right, bottom, left] = outward(sides)
+  return { top: -top, right: -right, bottom: -bottom, left: -left }
+}
+const borders = (sides: Sides) => ({
+  borderWidth: outward(sides)
+    .map((side) => `${side}px`)
+    .join(" ")
+})
+
+/** The element under the pointer while grabbing, drawn over the frame so the page cannot hide it. */
+function Highlight({ box, label }: Hover) {
+  if (!box) return null
+  return (
+    <div
+      className="browser-dom-highlight"
+      data-testid="browser-dom-highlight"
+      style={{ left: box.x, top: box.y, width: box.width, height: box.height }}
+    >
+      <div
+        className="browser-dom-highlight-margin"
+        style={{ ...inset(box.margin), ...borders(box.margin) }}
+      />
+      <div className="browser-dom-highlight-padding" style={borders(box.padding)} />
+      <span className="browser-dom-highlight-label">{label}</span>
+    </div>
+  )
+}
+
 export default function DomView({
   dom,
   send,
   ack,
   enabled,
-  selection
+  selection,
+  grab,
+  quote,
+  area
 }: BrowserViewProps & { dom: DomViewConnection }) {
   const frame = useRef<HTMLIFrameElement>(null)
   const [url, setUrl] = useState<string | null>(null)
+  const [hover, setHover] = useState<Hover | null>(null)
+  const [menu, setMenu] = useState<FrameMenu | null>(null)
   const queue = useRef<ReturnType<typeof frameQueue> | null>(null)
-  const state = useRef({ type: "state" as const, enabled, selection })
-  state.current = { type: "state", enabled, selection }
+  const grabbing = grab?.on ?? false
+  const state = useRef({ type: "state" as const, enabled, selection, grabbing })
+  state.current = { type: "state", enabled, selection, grabbing }
   const { capability, frameTicket, subscribe, fallback } = dom
+  const picked = useEffectEvent((keep: boolean) => grab?.pick(keep))
+  const canceled = useEffectEvent(() => grab?.cancel())
 
   useEffect(() => {
     if (!capability) return
@@ -63,6 +112,22 @@ export default function DomView({
         case "log":
           console.debug("DOM view", message.text)
           break
+        case "hover":
+          setHover(message.box ? message : null)
+          break
+        case "pick":
+          if (!state.current.grabbing) break
+          picked(message.keep)
+          send({ type: "domGrab", target: message.target })
+          break
+        case "grabCancel":
+          canceled()
+          break
+        case "menu": {
+          const { type: _, ...opened } = message
+          setMenu(opened)
+          break
+        }
       }
     }
     window.addEventListener("message", receive)
@@ -85,7 +150,8 @@ export default function DomView({
 
   useEffect(() => {
     queue.current?.push(state.current)
-  }, [enabled, selection])
+    if (!grabbing) setHover(null)
+  }, [enabled, selection, grabbing])
   useEffect(() => {
     const element = frame.current
     if (!element || !url) return
@@ -103,13 +169,33 @@ export default function DomView({
   return (
     <div className="browser-view browser-dom-view">
       {url ? (
-        <iframe
-          ref={frame}
-          className="browser-dom-frame"
-          title="DOM browser page"
-          src={url}
-          sandbox="allow-scripts"
-        />
+        <div className="browser-dom-stage">
+          <iframe
+            ref={frame}
+            className="browser-dom-frame"
+            title="DOM browser page"
+            src={url}
+            sandbox="allow-scripts"
+          />
+          {grabbing && hover && <Highlight {...hover} />}
+          {area && (
+            <AreaSelect
+              control={area}
+              page={() => {
+                const rect = frame.current?.getBoundingClientRect()
+                return rect ? { rect, viewport: { width: rect.width, height: rect.height } } : null
+              }}
+            />
+          )}
+          {menu && (
+            <DomMenu
+              menu={menu}
+              quote={quote ?? null}
+              grab={(target) => send({ type: "domGrab", target })}
+              close={() => setMenu(null)}
+            />
+          )}
+        </div>
       ) : (
         <p className="browser-empty" role="status">
           Opening DOM view…

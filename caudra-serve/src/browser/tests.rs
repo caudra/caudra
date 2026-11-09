@@ -6,13 +6,17 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
+use caudra_browser::NAVIGATED;
 use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
 };
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
+use caudra_browser::dom::GRAB_CHANGED;
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::render::{Frame, Theme};
 use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
@@ -21,8 +25,9 @@ use caudra_browser::wire::{
     DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
     DomTarget, DomTouchPoint, Download, DownloadState, FRAME_FORMAT_VERSION, FileChooser,
     FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton, MouseEvent,
-    Owner, Picker, PickerOption, RegionHeader, STREAM_PROTOCOL_VERSION, ServerMessage, TabSummary,
-    TicketRequest, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
+    Owner, Picker, PickerOption, RegionHeader, STREAM_PROTOCOL_VERSION, ServerMessage, Shot,
+    ShotArea, TabSummary, TicketRequest, TouchEvent, TouchPoint, UploadFile, ViewerKind,
+    encode_frame,
 };
 use caudra_storage::StateDir;
 use futures_util::{SinkExt, StreamExt};
@@ -59,6 +64,22 @@ const NULL_ORIGIN: &str = "null";
 const BOGUS_TICKET: &str = "not-a-ticket";
 const PAGE: &str = "data:text/html,<title>Fixture</title><button>Go</button>";
 const PAGE_TITLE: &str = "Fixture";
+const GRAB_PAGE: &str =
+    "data:text/html,<title>Fixture</title><p>Draft</p><button id=\"save\">Save</button>";
+const GRAB_TAG: &str = "button";
+const GRAB_ID: &str = "save";
+const GRAB_SELECTOR: &str = "#save";
+const SHOT_PAGE: &str = "data:text/html,<title>Fixture</title><body style=\"margin:0\"><div id=\"card\" style=\"position:absolute;left:20px;top:40px;width:300px;height:200px\"><button id=\"save\" style=\"width:100px;height:40px\">Save</button></div><div style=\"height:3000px\"></div></body>";
+const SHOT_PAGE_HEIGHT: u32 = 3000;
+const HOSTILE_SHOT_PAGE: &str = "data:text/html,<title>Fixture</title><script>document.createTreeWalker=()=>{throw new Error('no')}</script><p>Draft</p>";
+const CARD_SELECTOR: &str = "#card";
+/// Around the card of [`SHOT_PAGE`], in viewport CSS pixels: x, y, width, height.
+const CARD_REGION: [f64; 4] = [10.0, 30.0, 320.0, 220.0];
+const SHOT_WIDTH: u32 = 800;
+const SHOT_HEIGHT: u32 = 600;
+const SHOT_DPR: f64 = 2.0;
+/// Where a PNG's IHDR chunk stores width and height.
+const PNG_SIZE_OFFSET: usize = 16;
 const SOCKET_DEADLINE: Duration = Duration::from_secs(30);
 const NO_MESSAGE: &str = "the viewer socket sent no such message in time";
 const SOCKET_ENDED: &str = "the viewer socket ended";
@@ -778,6 +799,226 @@ fn the_dom_frame_and_resources_open_only_for_a_live_viewer() {
     assert_eq!(frame_ticket(&capability).status, StatusCode::NOT_FOUND);
 }
 
+/// The id rrweb gave the first element named `tag` with `id`, in a serialized node tree.
+fn node_id(node: &Value, tag: &str, id: &str) -> Option<u64> {
+    if node["tagName"] == tag && node["attributes"]["id"] == id {
+        return node["id"].as_u64();
+    }
+    node["childNodes"]
+        .as_array()?
+        .iter()
+        .find_map(|child| node_id(child, tag, id))
+}
+
+#[test]
+fn a_dom_viewer_grabs_an_element_of_a_tab_the_agent_drives() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
+        url: GRAB_PAGE.to_owned(),
+    })) else {
+        panic!("the agent could not open a page");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let ticket = fixture.viewer_ticket(ViewerKind::Dom);
+    let origin = fixture.server.origin();
+
+    let (picked, changed) = fixture.server.block_on(async {
+        let (mut socket, _) = connect_async(fixture.viewer_request(&ticket, &origin, ViewerKind::Dom))
+            .await
+            .unwrap();
+        let send = |message: ClientMessage| Message::Text(serde_json::to_string(&message).unwrap().into());
+        socket.send(send(ClientMessage::Attach { id: Some(tab.clone()) })).await.unwrap();
+        let ServerMessage::DomBatch { doc, generation, events } = until(&mut socket, |message| {
+            matches!(message, ServerMessage::DomBatch { events, .. } if events.iter().any(|event| event["type"] == FULL_SNAPSHOT))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let snapshot = events.iter().find(|event| event["type"] == FULL_SNAPSHOT).unwrap();
+        let node = node_id(&snapshot["data"]["node"], GRAB_TAG, GRAB_ID).unwrap() as u32;
+        let target = DomTarget { doc, generation, node, fx: 0.5, fy: 0.5 };
+        let mut grab = async |target: DomTarget| {
+            socket.send(send(ClientMessage::DomGrab { target })).await.unwrap();
+            until(&mut socket, |message| matches!(message, ServerMessage::Grab { .. })).await
+        };
+        let picked = grab(target.clone()).await;
+        let changed = grab(DomTarget { generation: target.generation + 1, ..target }).await;
+        (picked, changed)
+    });
+
+    let ServerMessage::Grab {
+        payload: Some(payload),
+        error: None,
+    } = picked
+    else {
+        panic!("{picked:?}");
+    };
+    assert_eq!(
+        (payload["tag"].as_str(), payload["selector"].as_str()),
+        (Some(GRAB_TAG), Some(GRAB_SELECTOR))
+    );
+    assert_eq!(
+        changed,
+        ServerMessage::Grab {
+            payload: None,
+            error: Some(GRAB_CHANGED.to_owned())
+        }
+    );
+    let status: BrowserStatus = serde_json::from_str(
+        &fixture
+            .device(Method::GET, &fixture.path("status"), None)
+            .body,
+    )
+    .unwrap();
+    assert_eq!(
+        status
+            .tabs
+            .iter()
+            .find(|summary| summary.id == tab)
+            .map(|summary| summary.owner),
+        Some(Owner::Agent)
+    );
+}
+
+/// The width and height a PNG's header gives.
+fn png_size(shot: &Shot) -> (u32, u32) {
+    let png = STANDARD.decode(&shot.data).unwrap();
+    let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    (side(PNG_SIZE_OFFSET), side(PNG_SIZE_OFFSET + 4))
+}
+
+/// Screenshots of each area of `pages`, in order, through one screencast viewer.
+fn screenshots(fixture: &Fixture, pages: &[(&str, ShotArea)]) -> Vec<ServerMessage> {
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
+    let origin = fixture.server.origin();
+    let opened: Vec<(String, ShotArea)> = pages
+        .iter()
+        .map(|(url, area)| {
+            let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
+                url: (*url).to_owned(),
+            })) else {
+                panic!("the agent could not open a page");
+            };
+            (opened["tab"].as_str().unwrap().to_owned(), area.clone())
+        })
+        .collect();
+    fixture.server.block_on(async {
+        let (mut socket, _) =
+            connect_async(fixture.viewer_request(&ticket, &origin, ViewerKind::Screencast))
+                .await
+                .unwrap();
+        let send =
+            |message: ClientMessage| Message::Text(serde_json::to_string(&message).unwrap().into());
+        let mut shots = Vec::new();
+        for (tab, area) in opened {
+            socket
+                .send(send(ClientMessage::Attach { id: Some(tab) }))
+                .await
+                .unwrap();
+            socket
+                .send(send(ClientMessage::Resize {
+                    width: SHOT_WIDTH,
+                    height: SHOT_HEIGHT,
+                    dpr: SHOT_DPR,
+                    mobile: false,
+                }))
+                .await
+                .unwrap();
+            socket
+                .send(send(ClientMessage::Screenshot { area }))
+                .await
+                .unwrap();
+            shots.push(
+                until(&mut socket, |message| {
+                    matches!(message, ServerMessage::Screenshot { .. })
+                })
+                .await,
+            );
+        }
+        shots
+    })
+}
+
+#[test]
+fn a_screenshot_of_an_agent_tab_carries_the_elements_it_shows() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let [x, y, width, height] = CARD_REGION;
+    let card = ShotArea::Region {
+        x,
+        y,
+        width,
+        height,
+    };
+    let shots = screenshots(
+        &fixture,
+        &[
+            (SHOT_PAGE, ShotArea::Visible),
+            (SHOT_PAGE, card),
+            (SHOT_PAGE, ShotArea::Full),
+            (HOSTILE_SHOT_PAGE, ShotArea::Visible),
+        ],
+    );
+
+    let taken: Vec<(Shot, Option<Value>)> = shots
+        .into_iter()
+        .map(|message| match message {
+            ServerMessage::Screenshot {
+                shot: Some(shot),
+                context,
+                error: None,
+                ..
+            } => (shot, context),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let [
+        (visible, _),
+        (region, elements),
+        (full, _),
+        (hostile, hostile_elements),
+    ] = taken.as_slice()
+    else {
+        unreachable!()
+    };
+    let dense = |side: f64| (side * SHOT_DPR) as u32;
+    assert_eq!(
+        png_size(visible),
+        (dense(f64::from(SHOT_WIDTH)), dense(f64::from(SHOT_HEIGHT)))
+    );
+    assert_eq!(png_size(region), (dense(width), dense(height)));
+    assert_eq!(png_size(full), (SHOT_WIDTH, SHOT_PAGE_HEIGHT));
+    assert_eq!(png_size(hostile), (hostile.width, hostile.height));
+    let elements = elements.as_ref().unwrap();
+    let selectors: Vec<&str> = elements["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|element| element["selector"].as_str())
+        .collect();
+    assert_eq!(
+        (elements["match"]["selector"].as_str(), selectors),
+        (Some(CARD_SELECTOR), vec![CARD_SELECTOR, GRAB_SELECTOR])
+    );
+    assert_eq!(hostile_elements, &None);
+    let status: BrowserStatus = serde_json::from_str(
+        &fixture
+            .device(Method::GET, &fixture.path("status"), None)
+            .body,
+    )
+    .unwrap();
+    assert!(
+        !status
+            .tabs
+            .iter()
+            .any(|summary| summary.owner == Owner::User)
+    );
+}
+
 fn tab_summary() -> TabSummary {
     TabSummary {
         id: "8A1F".to_owned(),
@@ -882,6 +1123,34 @@ fn server_messages() -> Vec<ServerMessage> {
         ServerMessage::Grab {
             payload: Some(json!({"selector": "button.primary", "component": "SaveButton"})),
             error: None,
+        },
+        ServerMessage::Screenshot {
+            tab: tab(),
+            area: ShotArea::Region {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 50.0,
+            },
+            shot: Some(Shot {
+                mime: "image/png".to_owned(),
+                data: "iVBORw0KGgo=".to_owned(),
+                width: 200,
+                height: 100,
+                scale: 2.0,
+                clip: [10.0, 340.0, 100.0, 50.0],
+            }),
+            context: Some(
+                json!({"url": "http://localhost:5173/", "elements": [{"tag": "button", "selector": "#save"}]}),
+            ),
+            error: None,
+        },
+        ServerMessage::Screenshot {
+            tab: tab(),
+            area: ShotArea::Full,
+            shot: None,
+            context: None,
+            error: Some(NAVIGATED.to_owned()),
         },
         ServerMessage::Restarted {
             reason: "Chromium exited".to_owned(),
@@ -1060,6 +1329,17 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::CloseTab { id: tab() },
         ClientMessage::SwitchTab { id: tab() },
         ClientMessage::Grab { on: true },
+        ClientMessage::Screenshot {
+            area: ShotArea::Visible,
+        },
+        ClientMessage::Screenshot {
+            area: ShotArea::Region {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 50.0,
+            },
+        },
         ClientMessage::Pick { index: 1 },
         ClientMessage::Dialog {
             accept: true,
@@ -1086,6 +1366,9 @@ fn client_messages() -> Vec<ClientMessage> {
             nodes: vec![12, 14],
         },
         ClientMessage::DomSnapshot,
+        ClientMessage::DomGrab {
+            target: dom_target(14),
+        },
     ])
     .collect()
 }

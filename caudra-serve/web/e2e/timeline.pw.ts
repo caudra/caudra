@@ -7,6 +7,8 @@ import { promisify } from "node:util"
 import { TIMELINE_PROMPT } from "./model"
 
 const DIAGRAM_WAIT_MS = 15000
+const DONE_FILL = "rgb(46, 125, 50)"
+const TIMELINE_MATH = 3
 
 async function newSession(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -55,7 +57,9 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   await expect(page.getByTestId("mermaid").getByRole("img", { name: "Diagram" })).toBeVisible({
     timeout: DIAGRAM_WAIT_MS
   })
-  await expect(page.locator("math")).toBeVisible()
+  await expect(page.getByTestId("mermaid").locator('[data-id="Verify"] rect')).toHaveCSS("fill", DONE_FILL)
+  await expect(page.locator("math")).toHaveCount(TIMELINE_MATH)
+  await expect(page.locator('math[display="block"]')).toBeVisible()
   expect(structured).toEqual(
     expect.arrayContaining(["Patch", "ReadCode", "GrepResult", "Shell", "TodoList"])
   )

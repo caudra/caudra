@@ -1,9 +1,21 @@
-async function grab() {
-  // Runs with `this` = the picked element, in the page's main world.
+async function grab(area) {
+  // Runs in the page's main world, with `this` = the picked element, or with `area` = a
+  // screenshot's clip in document CSS pixels, whose elements it describes.
   // Fiber lookup follows react-grab / bippy (MIT, Aiden Bai) and Orca's
   // grab-guest-react-script (MIT, Lovecast Inc.): the __reactFiber$ expando,
   // _debugSource for React <= 18, _debugStack plus source maps for React 19.
-  const el = this;
+  const MAX_ELEMENTS = 20;
+  const MAX_WALK = 5000;
+  const MIN_INSIDE = 0.5;
+  // How closely an element's box must match a screenshot's area to stand for it: intersection over union.
+  const MIN_MATCH = 0.6;
+  const MAX_LABEL = 120;
+  const FETCH_WAIT = 1500;
+  const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[contenteditable=""],[contenteditable="true"],' +
+    '[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=option],' +
+    '[role=textbox],[role=combobox],[role=slider]';
+  const LANDMARK = /^(h[1-6]|img|svg|video|canvas|label)$/;
+  const TEXT_LEAF = /^(p|li|td|th|dt|dd|figcaption|blockquote|pre)$/;
   const STYLE_KEYS = ['display', 'position', 'width', 'height', 'margin', 'padding', 'color', 'background-color',
     'font-family', 'font-size', 'font-weight', 'line-height', 'border', 'border-radius', 'gap', 'flex-direction',
     'justify-content', 'align-items', 'z-index', 'opacity'];
@@ -75,13 +87,13 @@ async function grab() {
   async function sourceMapFor(url) {
     if (mapCache.has(url)) return mapCache.get(url);
     const promise = (async () => {
-      const code = await (await fetch(url)).text();
+      const code = await (await fetch(url, { signal: AbortSignal.timeout(FETCH_WAIT) })).text();
       const m = code.match(/\/\/[#@] sourceMappingURL=(\S+)\s*$/m);
       if (!m) return null;
       const ref = m[1];
       const json = ref.startsWith('data:')
         ? JSON.parse(decodeURIComponent(escape(atob(ref.slice(ref.indexOf(',') + 1)))))
-        : await (await fetch(new URL(ref, url))).json();
+        : await (await fetch(new URL(ref, url), { signal: AbortSignal.timeout(FETCH_WAIT) })).json();
       return { json, lines: decodeMappings(json.mappings) };
     })().catch(() => null);
     mapCache.set(url, promise);
@@ -130,17 +142,95 @@ async function grab() {
     return { component: components[0] || null, stack: components, source, via, version };
   }
 
-  const style = getComputedStyle(el);
-  const rect = el.getBoundingClientRect();
-  const html = el.outerHTML;
+  async function describe(el) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const html = el.outerHTML;
+    return {
+      url: location.href,
+      tag: el.localName,
+      selector: selectorOf(el),
+      text: (el.innerText || '').trim().slice(0, 200),
+      html: html.length > 600 ? html.slice(0, 600) + '…' : html,
+      styles: Object.fromEntries(STYLE_KEYS.map(k => [k, style.getPropertyValue(k)])),
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      react: await reactInfo(el),
+    };
+  }
+  if (!area) return describe(this);
+
+  const inDocument = el => {
+    const r = el.getBoundingClientRect();
+    return { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height };
+  };
+  const overlap = (box, outer) =>
+    Math.max(0, Math.min(box.x + box.width, outer.x + outer.width) - Math.max(box.x, outer.x)) *
+    Math.max(0, Math.min(box.y + box.height, outer.y + outer.height) - Math.max(box.y, outer.y));
+  const ownText = el => [...el.childNodes].some(node => node.nodeType === 3 && node.textContent.trim());
+  const isComponent = el => !!nameOf(fiberOf(el)?.return);
+  function rankOf(el) {
+    if (el.matches(INTERACTIVE)) return 0;
+    if (el.id || el.hasAttribute('data-testid')) return 1;
+    if (LANDMARK.test(el.localName) || isComponent(el)) return 2;
+    if (TEXT_LEAF.test(el.localName) && ownText(el)) return 3;
+    return null;
+  }
+  function labelOf(el) {
+    const text = el.getAttribute('aria-label') || el.innerText || el.getAttribute('alt') || el.getAttribute('title') ||
+      el.value || el.getAttribute('placeholder') || '';
+    return String(text).replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL);
+  }
+
+  const found = [];
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+  const areaSize = area.width * area.height;
+  let best = { el: null, fit: MIN_MATCH };
+  let walked = 0;
+  for (let el = walker.nextNode(); el && walked < MAX_WALK; el = walker.nextNode(), walked++) {
+    if (el.ownerSVGElement) continue;
+    const box = inDocument(el);
+    const size = box.width * box.height;
+    const shared = overlap(box, area);
+    const fit = shared / (size + areaSize - shared);
+    if (fit >= best.fit) best = { el, fit };
+    if (!size || shared / size < MIN_INSIDE) continue;
+    const rank = rankOf(el);
+    if (rank === null || el.parentElement?.closest(INTERACTIVE)) continue;
+    if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    found.push({ el, box, rank, size, order: walked });
+  }
+  const kept = found
+    .sort((a, b) => a.rank - b.rank || b.size - a.size)
+    .slice(0, MAX_ELEMENTS)
+    .sort((a, b) => a.order - b.order);
+  const elements = await Promise.all(kept.map(async ({ el, box }) => {
+    const react = await reactInfo(el);
+    return {
+      tag: el.localName,
+      selector: selectorOf(el),
+      role: el.getAttribute('role'),
+      text: labelOf(el),
+      rect: { x: box.x - area.x, y: box.y - area.y, width: box.width, height: box.height },
+      component: react && react.component,
+      source: react && react.source && { file: react.source.file, line: react.source.line, column: react.source.column },
+    };
+  }));
+  // The element whose box best matches the area, or else the topmost one holding all of it.
+  let matched = null;
+  if (area.match) {
+    const middle = [area.x + area.width / 2 - scrollX, area.y + area.height / 2 - scrollY];
+    const holder = best.el || document.elementsFromPoint(...middle).find(el => {
+      const box = inDocument(el);
+      return box.x <= area.x && box.y <= area.y && box.x + box.width >= area.x + area.width &&
+        box.y + box.height >= area.y + area.height;
+    });
+    if (holder && holder !== document.body && holder !== document.documentElement) matched = await describe(holder);
+  }
   return {
     url: location.href,
-    tag: el.localName,
-    selector: selectorOf(el),
-    text: (el.innerText || '').trim().slice(0, 200),
-    html: html.length > 600 ? html.slice(0, 600) + '…' : html,
-    styles: Object.fromEntries(STYLE_KEYS.map(k => [k, style.getPropertyValue(k)])),
-    rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-    react: await reactInfo(el),
+    title: document.title,
+    match: matched,
+    elements,
+    truncated: found.length > kept.length || walked >= MAX_WALK,
   };
 }

@@ -10,13 +10,23 @@ import {
 import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
 import { errorMessage } from "@/workbench/model"
+import type { AreaControl } from "./area-select"
 import type { Frame, Viewer } from "./client"
 import { connectViewer, type ConnectionState } from "./connection"
 import { EMPTY_CONSOLE, consoleLog } from "./console"
 import { browserFor, holdDiscovery } from "./discovery"
 import type { DomMessage } from "./dom-messages"
 import { installing, ownership, startable } from "./model"
-import type { BrowserStatus, ClientMessage, ServerMessage, Tab, ViewerKind } from "./schema"
+import type {
+  BrowserStatus,
+  ClientMessage,
+  ScreenshotMessage,
+  ServerMessage,
+  ShotArea,
+  Tab,
+  ViewerKind
+} from "./schema"
+import type { GrabControl } from "./screencast"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
 const STATUS_INTERVAL_MS = 1500
@@ -31,6 +41,7 @@ export function useBrowserPage(
   node: NodeId,
   page: string | null,
   onGrab: (payload: unknown, error: string | null) => void,
+  onScreenshot: (message: ScreenshotMessage) => void,
   onCreated: (page: string) => void
 ) {
   const client = useMemo(() => browserFor(project, node), [project, node])
@@ -51,14 +62,18 @@ export function useBrowserPage(
   const [selection, setSelection] = useState("")
   const [retry, setRetry] = useState(0)
   const [grabbing, setGrabbing] = useState(false)
+  const [selecting, setSelecting] = useState(false)
+  const [shooting, setShooting] = useState(false)
   const [consoleState, dispatchConsole] = useReducer(consoleLog, EMPTY_CONSOLE)
   const grabbed = useEffectEvent(onGrab)
+  const shot = useEffectEvent(onScreenshot)
   const created = useEffectEvent(onCreated)
   const viewer = useRef<Viewer | null>(null)
   const frameListener = useRef<((frame: Frame) => void) | null>(null)
   const domListener = useRef<((message: DomMessage) => void) | null>(null)
   const waitingForNewTab = useRef<Set<string> | null>(null)
   const askedForPage = useRef(false)
+  const keepGrabbing = useRef(false)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
   const current = tabs.find((tab) => tab.id === page) ?? null
@@ -189,8 +204,16 @@ export function useBrowserPage(
             dispatchConsole({ type: "add", tab: message.tab, entry: message.entry })
             break
           case "grab":
-            setGrabbing(false)
+            if (kind === "screencast") {
+              if (keepGrabbing.current) socket.send({ type: "grab", on: true })
+              else setGrabbing(false)
+              keepGrabbing.current = false
+            }
             grabbed(message.payload, message.error)
+            break
+          case "screenshot":
+            setShooting(false)
+            shot(message)
             break
           case "selection":
             setSelection(message.text)
@@ -210,10 +233,12 @@ export function useBrowserPage(
           case "error":
             waitingForNewTab.current = null
             setGrabbing(false)
+            setShooting(false)
             setError(message.message)
             break
           case "restarted":
             setGrabbing(false)
+            setShooting(false)
             setError(message.reason)
             break
         }
@@ -237,13 +262,31 @@ export function useBrowserPage(
     setCursor(null)
     setSelection("")
     setGrabbing(false)
+    setSelecting(false)
+    setShooting(false)
+    keepGrabbing.current = false
   }, [page, connection, rawSend, send, visible])
-  const agentOwned = current?.owner === "agent"
+  const screencastGrabbing = grabbing && kind === "screencast" && current?.owner === "agent"
   useEffect(() => {
-    if (!agentOwned || !grabbing) return
+    if (!screencastGrabbing) return
     rawSend({ type: "grab", on: false })
     setGrabbing(false)
-  }, [agentOwned, grabbing, rawSend])
+  }, [screencastGrabbing, rawSend])
+  const grab = (on: boolean) => {
+    keepGrabbing.current = false
+    setGrabbing(on)
+    if (on) setSelecting(false)
+    if (kind === "screencast") send({ type: "grab", on })
+  }
+  const screenshot = (area: ShotArea) => {
+    setSelecting(false)
+    setShooting(true)
+    send({ type: "screenshot", area })
+  }
+  const selectArea = (on: boolean) => {
+    if (on && grabbing) grab(false)
+    setSelecting(on)
+  }
 
   return {
     client,
@@ -259,11 +302,24 @@ export function useBrowserPage(
     cursor,
     picker,
     selection,
-    grabbing,
-    grab: (on: boolean) => {
-      setGrabbing(on)
-      send({ type: "grab", on })
-    },
+    grab: {
+      on: grabbing,
+      /** Chromium leaves inspect mode after each pick, so the screencast turns it on again once
+       * the pick is read. The DOM view keeps its own grab mode. */
+      pick: (keep: boolean) => {
+        if (kind === "screencast") keepGrabbing.current = keep
+        else if (!keep) setGrabbing(false)
+      },
+      cancel: () => grab(false)
+    } satisfies GrabControl,
+    setGrab: grab,
+    shooting,
+    screenshot,
+    selecting,
+    selectArea,
+    area: selecting
+      ? ({ select: screenshot, cancel: () => setSelecting(false) } satisfies AreaControl)
+      : null,
     consoleLines: current ? (consoleState.tabs[current.id] ?? []) : [],
     clearConsole: () => {
       if (current) dispatchConsole({ type: "clear", tab: current.id })

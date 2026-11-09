@@ -21,12 +21,17 @@
 .timeline-row [data-hit="true"] {
   background: var(--accent);
 }
+[data-testid="mermaid"] {
+  --pele-bg: var(--background);
+  --pele-fg: var(--foreground);
+  --pele-muted: var(--muted-foreground);
+  --pele-line: var(--muted-foreground);
+  --pele-surface: var(--muted);
+  --pele-surface-alt: var(--accent);
+  --pele-border: var(--border);
+  --pele-accent: var(--primary);
+  --pele-critical: var(--destructive);
+}
 [data-testid="mermaid"] svg {
   max-width: 100%;
-  height: auto;
-  color: var(--foreground);
-  font: inherit;
-}
-[data-testid="mermaid"] svg * {
-  animation: none !important;
 }

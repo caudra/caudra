@@ -149,6 +149,11 @@
       }
       return {};
     },
+    element(d, g, id) {
+      const found = lookup(d, g, id);
+      if (found.error) return found;
+      return elementOf(found.node) || { error: 'detached' };
+    },
     rect(d, g, id) {
       const found = lookup(d, g, id);
       if (found.error) return found;

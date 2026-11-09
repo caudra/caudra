@@ -3,11 +3,12 @@ import { EventType, IncrementalSource, type eventWithTime } from "@rrweb/types"
 import type { FrameMessage, ToFrame } from "../dom-messages"
 import type { DomTarget } from "../schema"
 import type { Region } from "../client"
-import { installInput } from "./input"
+import { installInput, NO_HOVER } from "./input"
 
 const MAX_REGIONS = 16
 const MAX_LOG_LENGTH = 4096
 const STALE_INPUT_ERRORS = new Set(["document", "generation", "stale", "detached"])
+const GRAB_CURSOR = "* { cursor: crosshair !important; }"
 
 type ReplayInternals = Pick<
   Replayer,
@@ -56,8 +57,22 @@ let seeded = false
 let enabled = false
 let selection = ""
 let applying = false
-let uninstall: (() => void) | undefined
+let grabbing = false
+let installed: ReturnType<typeof installInput> | undefined
 let regionKey = ""
+const grabCursor = new CSSStyleSheet()
+grabCursor.replaceSync(GRAB_CURSOR)
+
+/** Shows the crosshair while grabbing. The copy may replace the document's adopted sheets, so
+ * every change checks it again. */
+function showGrab() {
+  const sheets = document.adoptedStyleSheets
+  const adopted = sheets.includes(grabCursor)
+  if (grabbing && !adopted) document.adoptedStyleSheets = [...sheets, grabCursor]
+  else if (!grabbing && adopted)
+    document.adoptedStyleSheets = sheets.filter((sheet) => sheet !== grabCursor)
+  installed?.refresh()
+}
 const replayer = new OwnDocumentReplayer([], {
   root: document.body,
   liveMode: true,
@@ -259,6 +274,7 @@ function apply(message: Extract<ToFrame, { type: "domBatch" }>) {
       replayer.getCastFn(event, sync)()
     }
     if (regionsChanged) scanRegions()
+    showGrab()
   } catch (error) {
     post({ type: "log", text: String(error).slice(0, MAX_LOG_LENGTH) })
     post({ type: "fallback", reason: "frameFailed" })
@@ -282,6 +298,8 @@ function receive(event: MessageEvent<ToFrame>) {
     case "state":
       enabled = message.enabled
       selection = message.selection
+      grabbing = message.grabbing
+      showGrab()
       break
     case "domInputResult":
       if (message.error && STALE_INPUT_ERRORS.has(message.error)) post({ type: "snapshot" })
@@ -290,10 +308,11 @@ function receive(event: MessageEvent<ToFrame>) {
 }
 
 replayer.on("fullsnapshot-rebuilded", () => {
-  uninstall?.()
+  installed?.stop()
   overlays.clear()
   window.addEventListener("message", receive)
-  uninstall = installInput({
+  post({ type: "hover", ...NO_HOVER })
+  installed = installInput({
     aim,
     input: (input) => {
       if (enabled && !applying) post({ type: "input", input })
@@ -304,8 +323,11 @@ replayer.on("fullsnapshot-rebuilded", () => {
     remoteScroll,
     composition,
     applying: () => applying,
-    moved: placeRegions
+    moved: placeRegions,
+    grabbing: () => grabbing,
+    post
   })
+  showGrab()
 })
 window.addEventListener("message", receive)
 post({ type: "ready" })

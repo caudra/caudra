@@ -1,6 +1,17 @@
 import { describe, expect, test } from "bun:test"
 import { panelSearch } from "@/lib/layout"
-import { keyMessage, modifiers, point, resizeMessage, touchPoints, wheelDelta } from "./input"
+import {
+  CLICK_INTERVAL_MS,
+  CLICK_SLOP_PX,
+  clickCounter,
+  keyMessage,
+  modifiers,
+  mouseButton,
+  point,
+  resizeMessage,
+  touchPoints,
+  wheelDelta
+} from "./input"
 import { ownership, selectedProject } from "./model"
 import type { ClientMessage, Tab } from "./schema"
 
@@ -17,6 +28,9 @@ const KEY = {
   altKey: false,
   metaKey: false
 }
+const PRESS = { type: "pointerdown", button: 0, clientX: 0, clientY: 0, timeStamp: 0 }
+const RELEASE = { ...PRESS, type: "pointerup" }
+const MOVE = { ...PRESS, type: "pointermove" }
 const TAB: Tab = {
   id: "first",
   owner: "agent",
@@ -65,6 +79,26 @@ describe("browser input coordinates", () => {
     [2, 1600]
   ])("normalizes wheel delta mode %s", (deltaMode, expected) => {
     expect(wheelDelta({ deltaMode, deltaX: 0, deltaY: 2 }, 800)).toEqual({ dx: 0, dy: expected })
+  })
+  test.each([
+    ["a press", { button: 0, buttons: 1 }, "left"],
+    ["a release", { button: 2, buttons: 0 }, "right"],
+    ["a move holding the left button", { button: -1, buttons: 1 }, "left"],
+    ["a move holding the middle button", { button: -1, buttons: 4 }, "middle"],
+    ["a move holding none", { button: -1, buttons: 0 }, "none"]
+  ])("names the button of %s", (_, event, expected) => {
+    expect(mouseButton(event)).toBe(expected)
+  })
+  test.each([
+    ["presses in place", [PRESS, PRESS, PRESS], [1, 2, 3]],
+    ["a press after the interval", [PRESS, { ...PRESS, timeStamp: CLICK_INTERVAL_MS + 1 }], [1, 1]],
+    ["a press past the slop", [PRESS, { ...PRESS, clientX: CLICK_SLOP_PX + 1 }], [1, 1]],
+    ["a press of another button", [PRESS, { ...PRESS, button: 2 }], [1, 1]],
+    ["releases and a move", [PRESS, RELEASE, PRESS, RELEASE, MOVE], [1, 1, 2, 2, 0]],
+    ["a drag", [PRESS, { ...RELEASE, clientX: CLICK_SLOP_PX + 1 }, PRESS], [1, 1, 1]]
+  ])("counts clicks over %s", (_, events, expected) => {
+    const countClick = clickCounter()
+    expect(events.map(countClick)).toEqual(expected)
   })
   test("maps modifier bits and printable text without double insertion on keyup", () => {
     expect(keyMessage(KEY, true)).toMatchObject({

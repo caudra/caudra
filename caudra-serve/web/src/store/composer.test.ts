@@ -2,7 +2,13 @@ import { expect, test } from "bun:test"
 import type { AnyMessage, ContentBlock } from "@agentclientprotocol/sdk"
 
 import { MODELS_CHANGED, MODELS_LIST, TURN_ENDED } from "@/acp/wire"
-import { EMPTY_DRAFT, MAX_CONTEXT_BYTES, type Draft } from "@/composer/draft"
+import {
+  EMPTY_DRAFT,
+  MAX_ATTACHMENT_BYTES,
+  MAX_CONTEXT_BYTES,
+  contextAttachment,
+  type Draft
+} from "@/composer/draft"
 import { emptySession, reduce } from "@/chat/reducer"
 import { promptBlocks } from "@/composer/draft"
 import {
@@ -128,6 +134,19 @@ test("quotes join the draft once, survive store creation and are refused past th
   expect(quotes(store.getState())).toEqual([reply, file])
   expect(quotes(fixture(saved).store.getState())).toEqual([reply, file])
   expect(store.getState().draftStorageError).toBeNull()
+})
+
+test("attachments added together join the draft together or not at all", () => {
+  const { store } = fixture()
+  const image = (id: string, size: number) =>
+    ({ id, kind: "image", name: `${id}.png`, size, mimeType: "image/png", data: "YWJj" }) as const
+  const chip = contextAttachment({ label: "Screenshot elements", text: "x".repeat(100) })
+  store.getState().setDraft(SESSION, { text: "", attachments: [image("held", MAX_ATTACHMENT_BYTES - 150)] })
+  const names = () => store.getState().drafts[SESSION].attachments.map((item) => item.name)
+  expect(store.getState().addAttachments(SESSION, [image("shot", 100), chip])).toBe(false)
+  expect(names()).toEqual(["held.png"])
+  expect(store.getState().addAttachments(SESSION, [image("shot", 40)])).toBe(true)
+  expect(names()).toEqual(["held.png", "shot.png"])
 })
 
 test("history deduplicates, bounds entries and recalls in both directions", () => {

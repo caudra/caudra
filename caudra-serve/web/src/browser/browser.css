@@ -153,6 +153,48 @@
   border: 0;
   background: white;
 }
+.browser-dom-stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+.browser-dom-highlight {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+}
+.browser-dom-highlight-margin {
+  position: absolute;
+  border: 0 solid rgb(246 178 107 / 0.55);
+}
+.browser-dom-highlight-padding {
+  position: absolute;
+  inset: 0;
+  border: 0 solid rgb(147 196 125 / 0.55);
+  background: rgb(111 168 220 / 0.55) padding-box;
+}
+.browser-dom-highlight-label {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  margin-top: 0.25rem;
+  padding: 0.125rem 0.375rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  font-family: var(--font-mono, monospace);
+  font-size: 0.6875rem;
+  white-space: nowrap;
+}
+.browser-dom-menu-anchor {
+  position: absolute;
+  width: 0;
+  height: 0;
+}
 .browser-ownership {
   min-height: 44px;
 }
@@ -221,6 +263,20 @@
 }
 .browser-grabbing {
   cursor: crosshair;
+}
+.browser-area-select {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
+}
+.browser-area-box {
+  position: absolute;
+  border: 1px solid var(--primary);
+  box-shadow: 0 0 0 100vmax rgb(0 0 0 / 0.35);
+  pointer-events: none;
 }
 .browser-agent-action {
   pointer-events: none;

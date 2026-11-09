@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
+import { AreaSelect, type AreaControl } from "./area-select"
 import type { Frame } from "./client"
 import {
+  clickCounter,
   keyMessage,
   modifiers,
   mouseButton,
@@ -21,6 +23,13 @@ const TOUCH_EVENTS = {
   touchcancel: "touchCancel"
 } as const
 type Cursor = Extract<ServerMessage, { type: "agentCursor" }>
+/** Grab mode as a view sees it: `pick` reports a pick as it starts, and whether the user holds
+ * Shift to keep picking. */
+export type GrabControl = {
+  on: boolean
+  pick: (keep: boolean) => void
+  cancel: () => void
+}
 export type BrowserViewProps = {
   subscribe: (listener: (frame: Frame) => void) => () => void
   send: (message: ClientMessage) => void
@@ -28,7 +37,11 @@ export type BrowserViewProps = {
   enabled: boolean
   cursor: Cursor | null
   selection: string
-  grabbing?: boolean
+  grab?: GrabControl
+  /** Adds text from the page to the composer, null without a session. */
+  quote?: ((text: string) => void) | null
+  /** Set while the user drags out a screenshot's area. */
+  area?: AreaControl | null
 }
 
 export default function Screencast({
@@ -38,8 +51,10 @@ export default function Screencast({
   enabled,
   cursor,
   selection,
-  grabbing = false
+  grab,
+  area
 }: BrowserViewProps) {
+  const grabbing = grab?.on ?? false
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const keyboard = useRef<HTMLTextAreaElement>(null)
@@ -50,6 +65,7 @@ export default function Screencast({
   const composing = useRef(false)
   const heldKeys = useRef(new Map<string, ReturnType<typeof keyMessage>>())
   const escape = useRef(0)
+  const [countClick] = useState(clickCounter)
   const selectionRef = useRef(selection)
   selectionRef.current = selection
 
@@ -222,6 +238,7 @@ export default function Screencast({
   ) => {
     if (event.pointerType === "touch" || !enabled) return
     if (kind === "mousePressed") {
+      if (grabbing) grab?.pick(event.shiftKey)
       event.preventDefault()
       keyboard.current?.focus({ preventScroll: true })
       event.currentTarget.setPointerCapture(event.pointerId)
@@ -235,9 +252,9 @@ export default function Screencast({
         event.currentTarget.getBoundingClientRect(),
         viewport.current
       ),
-      button: kind === "mouseMoved" ? "none" : mouseButton(event.button),
+      button: mouseButton(event),
       buttons: event.buttons,
-      clickCount: Math.max(1, event.detail),
+      clickCount: countClick(event),
       modifiers: modifiers(event)
     })
   }
@@ -298,6 +315,17 @@ export default function Screencast({
           onPointerMove={(event) => mouse(event, "mouseMoved")}
           onContextMenu={(event) => event.preventDefault()}
         />
+        {area && (
+          <AreaSelect
+            control={area}
+            page={() =>
+              canvas.current && {
+                rect: canvas.current.getBoundingClientRect(),
+                viewport: viewport.current
+              }
+            }
+          />
+        )}
         {cursor && (
           <div className="browser-agent-action" role="status">
             Agent: {cursor.action} at {Math.round(cursor.x)}, {Math.round(cursor.y)}

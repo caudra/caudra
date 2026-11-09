@@ -8,6 +8,18 @@ import { promisify } from "node:util"
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
 const AGENT_PROTOCOL_VERSION = 2
 const UNSANDBOXED = "Running without Chromium's sandbox:"
+const SELECT_PATH = "/select"
+const SELECT_LINE = "alpha bravo charlie delta"
+const FIRST_WORD = "alpha"
+const SELECT_LINE_WIDTH = 400
+const SELECT_LINE_HEIGHT = 30
+/** Keeps presses clear of the panel divider left of the view, which takes a press beside it. */
+const SELECT_LINE_INDENT = 40
+/** Inside the first character of the line, so a press puts the caret before it. */
+const LINE_START = SELECT_LINE_INDENT + 4
+/** Past the line's text and inside its box, so a drag there selects to the end. */
+const LINE_END = SELECT_LINE_INDENT + SELECT_LINE_WIDTH - 10
+const DRAG_STEPS = 5
 
 interface Runtime {
   binary: string
@@ -51,7 +63,7 @@ async function showChat(page: Page) {
 }
 
 async function fixture() {
-  const state = { text: "", clicks: 0, scroll: 0, focused: false, choice: "one", nestedScroll: 0 }
+  const state = { text: "", clicks: 0, scroll: 0, focused: false, choice: "one", nestedScroll: 0, selected: "" }
   const server = createServer(async (request, response) => {
     if (request.url === "/event") {
       const chunks: Buffer[] = []
@@ -61,6 +73,12 @@ async function fixture() {
     } else if (request.url === "/not-html") {
       response.writeHead(200, { "Content-Type": "text/plain" })
       response.end("This is a plain text document.")
+    } else if (request.url === SELECT_PATH) {
+      response.writeHead(200, { "Content-Type": "text/html" })
+      response.end(`<!doctype html><title>Select fixture</title>
+        <style>body{margin:0}p{margin:0 0 0 ${SELECT_LINE_INDENT}px;width:${SELECT_LINE_WIDTH}px;font:20px/${SELECT_LINE_HEIGHT}px monospace;white-space:nowrap}</style>
+        <p>${SELECT_LINE}</p>
+        <script>let pending=Promise.resolve();document.addEventListener('selectionchange',()=>{const selected=String(getSelection());pending=pending.then(()=>fetch('/event',{method:'POST',body:JSON.stringify({selected})}))})</script>`)
     } else if (request.url === "/download") {
       response.writeHead(200, {
         "Content-Disposition": 'attachment; filename="browser-test.txt"',
@@ -97,13 +115,19 @@ async function fixture() {
   }
 }
 
-async function canvasClick(page: Page, x: number, y: number, phone: boolean) {
+/** Where page CSS pixel `x`, `y` shows on the canvas, relative to the canvas. */
+async function canvasPosition(page: Page, x: number, y: number) {
   const canvas = page.getByTestId("browser-canvas")
   const box = (await canvas.boundingBox())!
   const logical = await canvas.evaluate((element) =>
     Number(element.style.aspectRatio.split("/")[0])
   )
-  const position = { x: (x * box.width) / logical, y: (y * box.width) / logical }
+  return { x: (x * box.width) / logical, y: (y * box.width) / logical }
+}
+
+async function canvasClick(page: Page, x: number, y: number, phone: boolean) {
+  const canvas = page.getByTestId("browser-canvas")
+  const position = await canvasPosition(page, x, y)
   if (phone) await canvas.tap({ position })
   else await canvas.click({ position })
 }
@@ -305,6 +329,44 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
       await closeFixture.first().click()
       await expect(closeFixture).toHaveCount(count - 1)
     }
+  } finally {
+    await app.close()
+  }
+})
+
+test("the screencast selects page text with the mouse and copies it", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "selecting text needs a fine pointer")
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const app = await fixture()
+  try {
+    await signIn(page, runtime)
+    await newBrowserTab(page, false)
+    const address = page.getByRole("textbox", { name: "Browser address" })
+    await expect(address).toBeEnabled()
+    await address.fill(`${app.url}${SELECT_PATH}`)
+    await address.press("Enter")
+    await expect(page.getByRole("tab", { name: /Select fixture/ })).toBeVisible()
+    const canvas = page.getByTestId("browser-canvas")
+    await expect(canvas).toHaveAttribute("data-frame", /\d+/)
+    const box = (await canvas.boundingBox())!
+    const onLine = async (x: number) => {
+      const position = await canvasPosition(page, x, SELECT_LINE_HEIGHT / 2)
+      return [box.x + position.x, box.y + position.y] as const
+    }
+    await page.mouse.move(...(await onLine(LINE_START)))
+    await page.mouse.down()
+    await page.mouse.move(...(await onLine(LINE_END)), { steps: DRAG_STEPS })
+    await page.mouse.up()
+    await expect.poll(() => app.state.selected).toBe(SELECT_LINE)
+    await page.mouse.dblclick(...(await onLine(LINE_START)))
+    await expect.poll(() => app.state.selected).toBe(FIRST_WORD)
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+    await expect
+      .poll(async () => {
+        await page.keyboard.press("ControlOrMeta+C")
+        return page.evaluate(() => navigator.clipboard.readText())
+      })
+      .toBe(FIRST_WORD)
   } finally {
     await app.close()
   }

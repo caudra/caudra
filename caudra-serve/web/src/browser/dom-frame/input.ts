@@ -1,5 +1,7 @@
-import { keyMessage, modifiers, mouseButton, wheelDelta } from "../input"
+import type { FrameMessage, Hover } from "../dom-messages"
+import { clickCounter, keyMessage, modifiers, mouseButton, wheelDelta } from "../input"
 import type { DomInput, DomTarget } from "../schema"
+import { MAX_HOVER_LABEL_CHARS, MAX_LINK_CHARS, MAX_MENU_TEXT_CHARS } from "./limits"
 
 const LOCAL_SCROLL_HOLD_MS = 400
 const ESCAPE_WINDOW_MS = 600
@@ -24,8 +26,65 @@ const ENTER = { key: "Enter", code: "Enter", keyCode: 13 }
 const CUT = { key: "x", code: "KeyX", keyCode: 88, modifiers: CTRL_MODIFIER }
 type KeyInput = Extract<DomInput, { kind: "key" }>
 type KeyFields = Omit<KeyInput, "kind" | "event">
+const MAX_LABEL_CLASSES = 2
+const SIDES = ["top", "right", "bottom", "left"] as const
+const WEB_LINK = /^https?:\/\//i
 type TouchPoint = Pick<Touch, "identifier" | "clientX" | "clientY">
 type Aim = (node: Node, x?: number, y?: number) => DomTarget | null
+type GrabMessage = Extract<FrameMessage, { type: "hover" | "pick" | "grabCancel" | "menu" }>
+export const NO_HOVER: Hover = { box: null, label: "" }
+
+function elementOf(node: Node | null | undefined) {
+  return node instanceof Element ? node : (node?.parentElement ?? null)
+}
+
+function elementAt(x: number, y: number) {
+  let node = document.elementFromPoint(x, y)
+  while (node?.shadowRoot) {
+    const inner = node.shadowRoot.elementFromPoint(x, y)
+    if (!inner || inner === node) break
+    node = inner
+  }
+  return node
+}
+
+/** Where `element` sits in the frame, with its margin and padding, and a short name for it. */
+export function hoverOf(element: Element): Hover {
+  const rect = element.getBoundingClientRect()
+  const style = getComputedStyle(element)
+  const sides = (box: "margin" | "padding") =>
+    SIDES.map((side) => parseFloat(style.getPropertyValue(`${box}-${side}`)) || 0) as [
+      number,
+      number,
+      number,
+      number
+    ]
+  const id = element.id ? `#${element.id}` : ""
+  const classes = Array.from(element.classList, (name) => `.${name}`)
+    .slice(0, MAX_LABEL_CLASSES)
+    .join("")
+  const size = `${Math.round(rect.width)}×${Math.round(rect.height)}`
+  const name = `${element.localName}${id}${classes}`.slice(
+    0,
+    MAX_HOVER_LABEL_CHARS - size.length - 1
+  )
+  return {
+    box: {
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      margin: sides("margin"),
+      padding: sides("padding")
+    },
+    label: `${name} ${size}`
+  }
+}
+
+function linkOf(element: Element | null) {
+  const href = element?.closest("a[href],area[href]")?.getAttribute("href") ?? ""
+  return WEB_LINK.test(href) && href.length <= MAX_LINK_CHARS ? href : null
+}
 
 export function domTouches(
   event: keyof typeof TOUCH_EVENTS,
@@ -58,6 +117,8 @@ export function installInput(options: {
   composition: { node: number | null }
   applying: () => boolean
   moved: () => void
+  grabbing: () => boolean
+  post: (message: GrabMessage) => void
 }) {
   const {
     aim,
@@ -68,9 +129,49 @@ export function installInput(options: {
     remoteScroll,
     composition,
     applying,
-    moved
+    moved,
+    grabbing,
+    post
   } = options
   const abort = new AbortController()
+  let hovered: Element | null = null
+  let shown = false
+  let hoverFrame = 0
+  const refresh = () => {
+    if (hoverFrame) return
+    hoverFrame = requestAnimationFrame(() => {
+      hoverFrame = 0
+      const element = grabbing() && hovered?.isConnected ? hovered : null
+      if (!element && !shown) return
+      shown = !!element
+      post({ type: "hover", ...(element ? hoverOf(element) : NO_HOVER) })
+    })
+  }
+  const hover = (element: Element | null) => {
+    hovered = element
+    refresh()
+  }
+  const pick = (node: Node | undefined, x: number, y: number, keep: boolean) => {
+    const target = node && aim(node, x, y)
+    if (target) post({ type: "pick", target, keep })
+  }
+  const menu = (node: Node | undefined, x: number, y: number) => {
+    const element = elementOf(node)
+    post({
+      type: "menu",
+      x,
+      y,
+      target: node ? aim(node, x, y) : null,
+      link: linkOf(element),
+      text: ((element instanceof HTMLElement ? element.innerText : element?.textContent) ?? "")
+        .trim()
+        .slice(0, MAX_MENU_TEXT_CHARS),
+      selection: (selection() || window.getSelection()?.toString() || "").slice(
+        0,
+        MAX_MENU_TEXT_CHARS
+      )
+    })
+  }
   const listen = <K extends keyof DocumentEventMap>(
     type: K,
     handler: (event: DocumentEventMap[K]) => void,
@@ -81,6 +182,7 @@ export function installInput(options: {
   const targetOf = (event: Event) => event.composedPath()[0] as Node | undefined
   let drag: DomTarget | null = null
   let escape = 0
+  const countClick = clickCounter()
   const heldKeys = new Map<string, KeyInput>()
   const press = (key: KeyFields, down: Partial<KeyFields> = {}) => {
     input({ kind: "key", event: "keyDown", ...key, ...down })
@@ -111,6 +213,11 @@ export function installInput(options: {
   }
   for (const type of Object.keys(POINTER_EVENTS) as (keyof typeof POINTER_EVENTS)[])
     listen(type, (event) => {
+      if (grabbing()) {
+        if (type !== "pointermove") event.preventDefault()
+        if (event.pointerType !== "touch") hover(elementOf(targetOf(event)))
+        return
+      }
       if (!enabled() || event.pointerType !== "mouse") return
       const node = targetOf(event)
       if (!node || isPicker(node)) return
@@ -124,9 +231,9 @@ export function installInput(options: {
           kind: "mouse",
           target,
           event: POINTER_EVENTS[type],
-          button: mouseButton(event.button),
+          button: mouseButton(event),
           buttons: event.buttons,
-          clickCount: event.detail || 1,
+          clickCount: countClick(event),
           modifiers: modifiers(event)
         })
       if (type === "pointerup") select(node)
@@ -134,20 +241,20 @@ export function installInput(options: {
   listen("dragstart", (event) => {
     event.preventDefault()
     const node = targetOf(event)
-    if (enabled() && node) drag = aim(node, event.clientX, event.clientY)
+    if (enabled() && !grabbing() && node) drag = aim(node, event.clientX, event.clientY)
   })
   for (const type of Object.keys(TOUCH_EVENTS) as (keyof typeof TOUCH_EVENTS)[])
     listen(
       type,
       (event) => {
+        if (grabbing()) {
+          const [touch] = event.touches
+          if (touch) hover(elementAt(touch.clientX, touch.clientY))
+          return
+        }
         if (!enabled() || isPicker(targetOf(event) ?? null)) return
         const message = domTouches(type, Array.from(event.touches), (x, y) => {
-          let node = document.elementFromPoint(x, y)
-          while (node?.shadowRoot) {
-            const inner = node.shadowRoot.elementFromPoint(x, y)
-            if (!inner || inner === node) break
-            node = inner
-          }
+          const node = elementAt(x, y)
           return node ? aim(node, x, y) : null
         })
         input(message)
@@ -156,9 +263,17 @@ export function installInput(options: {
     )
   listen("click", (event) => {
     const node = targetOf(event)
-    if (!enabled() || (node instanceof Element && node.closest("a,area"))) event.preventDefault()
+    if (grabbing()) {
+      event.preventDefault()
+      pick(node, event.clientX, event.clientY, event.shiftKey)
+    } else if (!enabled() || (node instanceof Element && node.closest("a,area")))
+      event.preventDefault()
   })
-  for (const type of ["auxclick", "contextmenu", "submit"] as const)
+  listen("contextmenu", (event) => {
+    event.preventDefault()
+    menu(targetOf(event), event.clientX, event.clientY)
+  })
+  for (const type of ["auxclick", "submit"] as const)
     listen(type, (event) => event.preventDefault())
   listen(
     "wheel",
@@ -179,6 +294,7 @@ export function installInput(options: {
     "scroll",
     (event) => {
       moved()
+      refresh()
       const node = event.target
       if (!(node instanceof Node)) return
       const target = aim(node)
@@ -214,6 +330,12 @@ export function installInput(options: {
   })
   for (const type of ["keydown", "keyup"] as const)
     listen(type, (event) => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) return
+      if (grabbing()) {
+        event.preventDefault()
+        if (type === "keydown" && event.key === "Escape") post({ type: "grabCancel" })
+        return
+      }
       if (
         !enabled() ||
         event.isComposing ||
@@ -295,5 +417,11 @@ export function installInput(options: {
     input({ kind: "touch", event: "touchCancel", points: [] })
   }
   window.addEventListener("blur", release, { signal: abort.signal })
-  return () => abort.abort()
+  return {
+    refresh,
+    stop: () => {
+      abort.abort()
+      cancelAnimationFrame(hoverFrame)
+    }
+  }
 }

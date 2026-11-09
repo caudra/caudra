@@ -127,6 +127,27 @@ const BLOCKED_COLOUR: [u8; 3] = [0, 255, 0];
 const LIGHT_COLOUR: [u8; 3] = [0, 0, 255];
 const DARK_COLOUR: [u8; 3] = [255, 255, 0];
 const RENDER_ESCAPED: &str = "the render reached the network or ran outside an opaque origin";
+const SELECT: &str = "/select";
+const SELECT_PAGE: &str = r#"<!doctype html><title>Select</title>
+<style>body { margin: 0; font: 20px/30px monospace } p { margin: 0; white-space: nowrap } div { height: 3000px }</style>
+<p id="first">alpha bravo charlie delta</p><p>echo foxtrot golf hotel</p><div></div>"#;
+/// The left edge and vertical middle of each character of `#first`, in page CSS pixels.
+const CHARACTER_SPOTS: &str = r#"(() => {
+  const text = document.getElementById('first').firstChild;
+  return [...text.data].map((_, at) => {
+    const range = document.createRange();
+    range.setStart(text, at);
+    range.setEnd(text, at + 1);
+    const box = range.getBoundingClientRect();
+    return [box.left + 1, box.top + box.height / 2];
+  });
+})()"#;
+const FIRST_LINE: &str = "alpha bravo charlie delta";
+const SELECT_VIEWPORT: (u32, u32) = (800, 600);
+const SHIFT: u32 = 8;
+const LEFT_HELD: u32 = 1;
+const SCREENCAST_SENT_NOTHING: &str = "the screencast viewer sent no such message in time";
+const SCREENCAST_ENDED: &str = "the screencast viewer ended";
 
 struct Lab {
     supervisor: Arc<Supervisor>,
@@ -196,6 +217,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
         DOM_STYLES_PATH => (CSS, DOM_STYLES),
         DOT => (SVG, DOT_SVG),
         ALERT => (HTML, ALERT_PAGE),
+        SELECT => (HTML, SELECT_PAGE),
         _ => (HTML, LAB_PAGE),
     }
 }
@@ -451,6 +473,173 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
         (title == CLICKED).then_some(())
     })
     .await;
+}
+
+/// Where a step of a gesture points: the left edge of a character of `#first`, or the bottom edge
+/// of the viewport, where the web UI holds a pointer that a drag takes below the page.
+#[derive(Clone, Copy)]
+enum Spot {
+    Character(usize),
+    BottomEdge,
+}
+
+/// One mouse event of a gesture: what it does, where, its click count and its modifiers.
+type Step = (MouseEvent, Spot, u32, u32);
+
+/// `times` presses and releases at character `at`, counting up the way a double or triple click
+/// does.
+fn clicks(at: usize, times: u32, modifiers: u32) -> Vec<Step> {
+    (1..=times)
+        .flat_map(|count| {
+            [MouseEvent::Pressed, MouseEvent::Released]
+                .map(|event| (event, Spot::Character(at), count, modifiers))
+        })
+        .collect()
+}
+
+fn drag(from: Spot, to: Spot) -> Vec<Step> {
+    vec![
+        (MouseEvent::Pressed, from, 1, 0),
+        (MouseEvent::Moved, to, 0, 0),
+        (MouseEvent::Released, to, 1, 0),
+    ]
+}
+
+enum Received {
+    Message(ServerMessage),
+    Frame(FrameHeader),
+}
+
+/// A screencast viewer of the `/select` page, driven the way the web UI drives its socket, that
+/// acks every frame it receives.
+struct Screencast {
+    input: mpsc::Sender<ClientMessage>,
+    output: mpsc::UnboundedReceiver<Outgoing>,
+    spots: Vec<(f64, f64)>,
+}
+
+impl Screencast {
+    /// Shows a new `/select` tab at [`SELECT_VIEWPORT`], released so the first press claims it.
+    async fn select(lab: &Lab) -> Self {
+        let tab = open(lab, SELECT).await;
+        let (input, incoming) = mpsc::channel(INPUT_QUEUE);
+        let (out, output) = mpsc::unbounded_channel();
+        tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
+        let mut viewer = Self {
+            input,
+            output,
+            spots: Vec::new(),
+        };
+        let (width, height) = SELECT_VIEWPORT;
+        viewer
+            .send(ClientMessage::Attach {
+                id: Some(tab.clone()),
+            })
+            .await;
+        viewer
+            .send(ClientMessage::Resize {
+                width,
+                height,
+                dpr: 1.0,
+                mobile: false,
+            })
+            .await;
+        viewer
+            .until(|received| match received {
+                Received::Message(ServerMessage::Viewport { width: shown, .. }) => {
+                    (*shown == width).then_some(())
+                }
+                _ => None,
+            })
+            .await;
+        viewer.spots = serde_json::from_value(evaluate(lab, &tab, CHARACTER_SPOTS).await).unwrap();
+        lab.supervisor.current().unwrap().release(&tab);
+        viewer
+    }
+
+    async fn send(&self, message: ClientMessage) {
+        self.input.send(message).await.unwrap();
+    }
+
+    /// Sends `gesture` the way the web UI sends a pointer's events.
+    async fn perform(&self, gesture: &[Step]) {
+        for &(event, spot, click_count, modifiers) in gesture {
+            let (x, y) = match spot {
+                Spot::Character(at) => self.spots[at],
+                Spot::BottomEdge => (self.spots[0].0, f64::from(SELECT_VIEWPORT.1)),
+            };
+            let (button, buttons) = match event {
+                MouseEvent::Pressed => (MouseButton::Left, LEFT_HELD),
+                MouseEvent::Moved => (MouseButton::Left, LEFT_HELD),
+                MouseEvent::Released => (MouseButton::Left, 0),
+            };
+            self.send(ClientMessage::Mouse {
+                event,
+                x,
+                y,
+                button,
+                buttons,
+                click_count,
+                modifiers,
+            })
+            .await;
+        }
+    }
+
+    /// The first message or frame that `pick` takes.
+    async fn until<T>(&mut self, pick: impl Fn(&Received) -> Option<T>) -> T {
+        time::timeout(DEADLINE, async {
+            loop {
+                let received = match self.output.recv().await.expect(SCREENCAST_ENDED) {
+                    Outgoing::Text(text) => Received::Message(serde_json::from_str(&text).unwrap()),
+                    Outgoing::Frame(bytes) => {
+                        let (header, _) = decode_frame::<FrameHeader>(&bytes).unwrap();
+                        self.send(ClientMessage::Ack { seq: header.seq }).await;
+                        Received::Frame(header)
+                    }
+                };
+                if let Some(found) = pick(&received) {
+                    return found;
+                }
+            }
+        })
+        .await
+        .expect(SCREENCAST_SENT_NOTHING)
+    }
+}
+
+#[test_case(drag(Spot::Character(6), Spot::Character(19)), "bravo charlie" ; "drag")]
+#[test_case(clicks(13, 2, 0), "charlie" ; "double_click")]
+#[test_case(clicks(13, 3, 0), FIRST_LINE ; "triple_click")]
+#[test_case([clicks(0, 1, 0), clicks(11, 1, SHIFT)].concat(), "alpha bravo" ; "shift_click")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screencast_viewer_selects_text_with_the_mouse(gesture: Vec<Step>, selected: &str) {
+    let Some(lab) = lab() else { return };
+    let mut viewer = Screencast::select(&lab).await;
+    viewer.perform(&gesture).await;
+    viewer
+        .until(|received| match received {
+            Received::Message(ServerMessage::Selection { text, .. }) => {
+                (text.trim() == selected).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screencast_selection_dragged_to_the_bottom_scrolls_the_page() {
+    let Some(lab) = lab() else { return };
+    let mut viewer = Screencast::select(&lab).await;
+    viewer
+        .perform(&drag(Spot::Character(0), Spot::BottomEdge)[..2])
+        .await;
+    viewer
+        .until(|received| match received {
+            Received::Frame(header) => (header.scroll_y > 0.0).then_some(()),
+            _ => None,
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
