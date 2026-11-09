@@ -16,8 +16,14 @@ from pathlib import Path, PurePosixPath
 
 DEFAULT_BASE = "main"
 UPSTREAM = "@{upstream}"
-FULL_RUN_NAMES = ("Cargo.lock", "Cargo.toml", "build.rs")
-FULL_RUN_DIRS = (".config/", "scripts/", "workcell/crates/js-guest/")
+FULL_RUN_NAMES = (
+    "Cargo.lock",
+    "Cargo.toml",
+    "build.rs",
+    "clippy.toml",
+    "rust-toolchain.toml",
+)
+FULL_RUN_DIRS = (".cargo/", ".config/", "scripts/", "workcell/crates/js-guest/")
 NEXTEST_RUN = ("nextest", "run", "--workspace")
 PREFIX = "make test:"
 

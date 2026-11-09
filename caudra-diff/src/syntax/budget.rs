@@ -33,7 +33,6 @@ impl Default for Budget {
 }
 
 impl Budget {
-    #[cfg(debug_assertions)]
     pub fn deterministic() -> Self {
         Self {
             clock: None,

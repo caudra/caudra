@@ -265,6 +265,8 @@ jobs:
       - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/web-ui
       - run: make check build workcell-build ARGS=--locked
+      - name: Check every non-test target with test hooks compiled out
+        run: cargo check --locked --release --workspace --lib --bins --examples --bench '*' --features caudra-serve/web-ui
 
   macos:
     name: Check + Test + Build (macOS)

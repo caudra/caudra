@@ -19,6 +19,8 @@ DEPENDENCIES = {
     "caudra-ui": {"caudra-agent"},
     "caudra-agent": set(),
 }
+ENABLED = {"caudra-agent": ["hooks", "git"]}
+AGENT_FEATURES = ["--features", "caudra-agent/git,caudra-agent/hooks"]
 
 
 class FeatureTests(unittest.TestCase):
@@ -69,7 +71,10 @@ class SelectionTests(unittest.TestCase):
                 "manifest_path": str(
                     self.root / ("" if name == "caudra" else name) / "Cargo.toml"
                 ),
-                "dependencies": [{"name": dependency} for dependency in dependencies],
+                "dependencies": [
+                    {"name": dependency, "features": ENABLED.get(dependency, [])}
+                    for dependency in dependencies
+                ],
             }
             for name, dependencies in DEPENDENCIES.items()
         ]
@@ -97,18 +102,18 @@ class SelectionTests(unittest.TestCase):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(path, encoding="utf-8")
 
-    def test_changed_package_alone_is_linted_without_unreachable_features(self):
+    def test_changed_package_keeps_the_features_its_dependents_enable(self):
         self.write("caudra-agent/src/new.rs")
         self.assertEqual(
             LINT["selection"](self.cargo, self.root, "main", WEB_UI),
-            ["-p", "caudra-agent"],
+            ["-p", "caudra-agent", *AGENT_FEATURES],
         )
 
     def test_root_package_keeps_the_web_ui_feature(self):
-        self.write("src/new.rs", "caudra-agent/src/new.rs")
+        self.write("src/new.rs")
         self.assertEqual(
             LINT["selection"](self.cargo, self.root, "main", WEB_UI),
-            ["-p", "caudra", "-p", "caudra-agent", *WEB_UI],
+            ["-p", "caudra", *WEB_UI],
         )
 
     def test_full_run_triggers_lint_the_whole_workspace(self):
@@ -116,11 +121,20 @@ class SelectionTests(unittest.TestCase):
             LINT["selection"](UNUSED_CARGO, self.root, "main", WEB_UI),
             [*WHOLE, *WEB_UI],
         )
-        self.write("caudra-agent/Cargo.toml")
-        self.assertEqual(
-            LINT["selection"](UNUSED_CARGO, self.root, "main", WEB_UI),
-            [*WHOLE, *WEB_UI],
-        )
+        for trigger in (
+            "caudra-agent/Cargo.toml",
+            "clippy.toml",
+            "caudra-agent/clippy.toml",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+        ):
+            with self.subTest(trigger=trigger):
+                self.write(trigger)
+                self.assertEqual(
+                    LINT["selection"](UNUSED_CARGO, self.root, "main", WEB_UI),
+                    [*WHOLE, *WEB_UI],
+                )
+                (self.root / trigger).unlink()
 
 
 if __name__ == "__main__":

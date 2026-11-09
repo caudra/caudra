@@ -4,13 +4,16 @@
 `BUILD_JOBS` tokens (default: the CPU count), then prints the `CARGO_MAKEFLAGS` value that points
 Cargo at it. Every Cargo started through Make then takes a token from the same pipe for each rustc,
 build script or codegen thread beyond its first, so parallel worktrees share the CPUs instead of
-each starting one job per CPU. A Cargo killed with SIGKILL never returns its tokens: `status` shows
-the shortfall and `reset` replaces the keeper and its pipe. Builds still holding the old pipe return
-their tokens to it, which no one reads again. Only Unix has named-pipe jobservers; elsewhere
-`ensure` prints nothing and Cargo runs unlimited.
+each starting one job per CPU. A build stopped with Ctrl-C or killed never returns the tokens it
+held. On Linux the next `ensure` puts them back once no other process has the pipe open; `status`
+shows the shortfall, and `reset` replaces the keeper and its pipe at once. Builds still holding the
+old pipe return their tokens to it, which no one reads again. The keeper exits when its pipe is
+removed or replaced. Only Unix has named-pipe jobservers; elsewhere `ensure` prints nothing and
+Cargo runs unlimited.
 """
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -28,7 +31,10 @@ RUNTIME_VARIABLE = "XDG_RUNTIME_DIR"
 DIRECTORY_NAME = "caudra-build"
 FIFO_NAME = "jobserver.fifo"
 KEEPER_NAME = "keeper.json"
+KEEPER_LOCK_NAME = "keeper.lock"
 LOCK_NAME = "lock"
+PROC_FDS = Path("/proc/self/fd")
+WATCH_SECONDS = 1
 TOKEN = b"+"
 PRIVATE_MODE = 0o700
 FIFO_MODE = 0o600
@@ -80,11 +86,27 @@ def jobs() -> int:
     )
 
 
+def keeper_alive(home: Path) -> bool:
+    """Whether a keeper holds the keeper lock, which a reused pid cannot fake."""
+    try:
+        descriptor = os.open(home / KEEPER_LOCK_NAME, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+    return False
+
+
 def keeper_record(home: Path) -> dict | None:
     """The live keeper's record, or None when it is gone or its pipe was replaced."""
+    if not keeper_alive(home):
+        return None
     try:
         record = json.loads((home / KEEPER_NAME).read_text(encoding="utf-8"))
-        os.kill(record["pid"], 0)
         if (home / FIFO_NAME).lstat().st_ino != record["fifo"]:
             return None
     except (OSError, ValueError, KeyError):
@@ -93,17 +115,25 @@ def keeper_record(home: Path) -> dict | None:
 
 
 def keep(home: Path, count: int) -> None:
-    """The keeper: hold the pipe open with `count` tokens in it until told to stop."""
+    """The keeper: hold the pipe open with `count` tokens until told to stop or the pipe is replaced."""
+    lock = os.open(home / KEEPER_LOCK_NAME, os.O_RDWR | os.O_CREAT, FIFO_MODE)
+    fcntl.flock(lock, fcntl.LOCK_EX)
     fifo = home / FIFO_NAME
     descriptor = os.open(fifo, os.O_RDWR)
     os.write(descriptor, TOKEN * count)
-    record = {"pid": os.getpid(), "jobs": count, "fifo": os.fstat(descriptor).st_ino}
+    inode = os.fstat(descriptor).st_ino
+    record = {"pid": os.getpid(), "jobs": count, "fifo": inode}
     staged = home / f"{KEEPER_NAME}.{os.getpid()}"
     staged.write_text(json.dumps(record), encoding="utf-8")
     staged.replace(home / KEEPER_NAME)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     while True:
-        signal.pause()
+        time.sleep(WATCH_SECONDS)
+        try:
+            if fifo.lstat().st_ino != inode:
+                return
+        except FileNotFoundError:
+            return
 
 
 def start_keeper(home: Path) -> dict:
@@ -129,15 +159,10 @@ def start_keeper(home: Path) -> dict:
 def stop_keeper(home: Path) -> None:
     record = keeper_record(home)
     (home / FIFO_NAME).unlink(missing_ok=True)
-    if record is None:
-        return
-    os.kill(record["pid"], signal.SIGTERM)
+    if record is not None:
+        os.kill(record["pid"], signal.SIGTERM)
     deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        try:
-            os.kill(record["pid"], 0)
-        except OSError:
-            return
+    while keeper_alive(home) and time.monotonic() < deadline:
         time.sleep(READY_POLL_SECONDS)
 
 
@@ -157,14 +182,61 @@ def free_tokens(home: Path) -> int:
         os.close(descriptor)
 
 
+def opened_elsewhere(fifo: os.stat_result, keeper_pid: int) -> bool | None:
+    """Whether any of our processes but this one and the keeper has the pipe open; None without /proc."""
+    if not PROC_FDS.is_dir():
+        return None
+    pipe = (fifo.st_dev, fifo.st_ino)
+    skipped = {str(os.getpid()), str(keeper_pid)}
+    for process in os.scandir("/proc"):
+        if not process.name.isdigit() or process.name in skipped:
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            for descriptor in os.scandir(f"/proc/{process.name}/fd"):
+                with contextlib.suppress(OSError):
+                    found = os.stat(descriptor.path)
+                    if (found.st_dev, found.st_ino) == pipe:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def refill(home: Path, record: dict) -> None:
+    """Put back tokens that interrupted builds took with them, once no build has the pipe open.
+
+    The free count must hold steady across the scan: a build that opened or closed the pipe
+    meanwhile could otherwise be counted wrong, and the next `ensure` tries again.
+    """
+    fifo = home / FIFO_NAME
+    before = free_tokens(home)
+    if (
+        before >= record["jobs"]
+        or opened_elsewhere(fifo.stat(), record["pid"]) is not False
+    ):
+        return
+    if free_tokens(home) != before:
+        return
+    descriptor = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(descriptor, TOKEN * (record["jobs"] - before))
+    finally:
+        os.close(descriptor)
+
+
 def auth(home: Path) -> str:
     return f"-j --jobserver-auth=fifo:{home / FIFO_NAME}"
 
 
 def ensure(home: Path) -> str:
     with locked(home):
-        if keeper_record(home) is None:
+        if (record := keeper_record(home)) is None:
             start_keeper(home)
+        else:
+            with contextlib.suppress(OSError):
+                refill(home, record)
     return auth(home)
 
 

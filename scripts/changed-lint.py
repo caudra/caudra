@@ -2,8 +2,9 @@
 
 Takes the changed files the way `changed-tests.py` does and lints only the packages that own them,
 not their dependents: a dependent's own code did not change, and a broken call into a changed API
-fails the `make test` build. A change that can reach every package, or a file no package owns, lints
-the whole workspace, as `make lint-all` and CI always do. Arguments go to Cargo before `--`, and
+fails the `make test` build. A new warning in a dependent, such as a call to a newly deprecated
+function, shows only in `make lint-all` and CI. A change that can reach every package, or a file no
+package owns, lints the whole workspace, as `make lint-all` and CI always do. Arguments go to Cargo before `--`, and
 `CARGO` names the Cargo command.
 """
 
@@ -24,7 +25,7 @@ FEATURES_FLAG = "--features"
 PREFIX = "make lint:"
 
 
-def direct_dependencies(cargo: list[str], root: Path) -> dict[str, set[str]]:
+def workspace_manifests(cargo: list[str], root: Path) -> list[dict]:
     metadata = subprocess.run(
         [*cargo, "metadata", "--no-deps", "--format-version", "1"],
         cwd=root,
@@ -32,10 +33,31 @@ def direct_dependencies(cargo: list[str], root: Path) -> dict[str, set[str]]:
         text=True,
         check=True,
     ).stdout
+    return json.loads(metadata)["packages"]
+
+
+def direct_dependencies(packages: list[dict]) -> dict[str, set[str]]:
     return {
         package["name"]: {dependency["name"] for dependency in package["dependencies"]}
-        for package in json.loads(metadata)["packages"]
+        for package in packages
     }
+
+
+def enabled_features(packages: list[dict], selected: set[str]) -> list[str]:
+    """The `--features` other members turn on for `selected`, which `-p` alone would leave off.
+
+    `make lint-all` builds each package with every feature its dependents enable, so the changed
+    packages are linted with the same code compiled in."""
+    features = sorted(
+        {
+            f"{dependency['name']}/{feature}"
+            for package in packages
+            for dependency in package["dependencies"]
+            if dependency["name"] in selected
+            for feature in dependency.get("features", [])
+        }
+    )
+    return [FEATURES_FLAG, ",".join(features)] if features else []
 
 
 def reachable_features(
@@ -81,10 +103,12 @@ def selection(
         print(f"{PREFIX} {reason}, linting the whole workspace", file=sys.stderr)
         return [*WHOLE_WORKSPACE, *arguments]
     print(f"{PREFIX} linting {', '.join(sorted(owners))}", file=sys.stderr)
+    manifests = workspace_manifests(cargo, root)
     packages = [argument for name in sorted(owners) for argument in ("-p", name)]
     return [
         *packages,
-        *reachable_features(arguments, owners, direct_dependencies(cargo, root)),
+        *enabled_features(manifests, owners),
+        *reachable_features(arguments, owners, direct_dependencies(manifests)),
     ]
 
 
