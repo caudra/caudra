@@ -397,9 +397,10 @@ impl AgentHandles {
     }
 
     /// Holds the runs the session starts on its own account while a removal decides whether
-    /// the tab leaves, and says whether the session already had a run current or picked that
-    /// the tab may not have heard of yet, or is picking one. It never waits for the runtime.
-    pub(crate) fn begin_vacate(&self) -> bool {
+    /// the tab leaves, and answers whether the session already had a run current or picked that
+    /// the tab may not have heard of yet: at once, or once the runtime lets go of its dispatch
+    /// lock when it holds it. It never waits for the runtime.
+    pub(crate) fn begin_vacate(&self) -> flume::Receiver<bool> {
         self.queue.begin_vacate()
     }
 

@@ -1298,10 +1298,12 @@ pub(super) struct Vacating {
 
 /// How far a session leaving for a removal has got.
 enum VacateStage {
-    /// Saving, to answer `reply` once stored, then wait on `leave`.
+    /// Saving, to answer `reply` once stored, then wait on `leave`. Until `busy` answers that
+    /// the runtime picked no run under the dispatch lock it held as the tab held its runs.
     Agreeing {
         reply: ControlReply<()>,
         leave: Leave,
+        busy: Option<Receiver<bool>>,
     },
     /// Agreed with its save stored, waiting on the removal's word.
     Agreed(Leave),
@@ -1642,16 +1644,14 @@ impl SessionRuntime {
         }
         let pending_revert = self.app.state.session.meta.pending_revert.is_some();
         if cwd_change_blocker([(self.quiescent(), pending_revert)]).is_some() {
-            return reply.send(Err(ControlError::Busy {
-                session_id: self.id(),
-            }));
+            return reply.send(Err(self.busy()));
         }
         self.hold_for_vacate(root, destination, deadline, leave, reply);
     }
 
     /// Holds the runs the session starts on its own account and saves it for [`Self::vacate`],
     /// once the tab found it idle. A run the session picked since still runs, so the removal
-    /// is refused as busy.
+    /// is refused as busy, at once or, when the runtime held its dispatch lock, once it lets go.
     fn hold_for_vacate(
         &mut self,
         root: PathBuf,
@@ -1660,27 +1660,38 @@ impl SessionRuntime {
         leave: Leave,
         reply: ControlReply<()>,
     ) {
-        if self.handles.begin_vacate() {
-            self.handles.end_vacate();
-            return reply.send(Err(ControlError::Busy {
-                session_id: self.id(),
-            }));
-        }
+        let busy = self.handles.begin_vacate();
+        let busy = match busy.try_recv() {
+            Ok(false) => None,
+            Err(TryRecvError::Empty) => Some(busy),
+            Ok(true) | Err(TryRecvError::Disconnected) => {
+                self.handles.end_vacate();
+                return reply.send(Err(self.busy()));
+            }
+        };
         self.app.being_removed = true;
         let saving = self.save_for_vacate(deadline);
         self.vacating = Some(Vacating {
             root,
             destination,
             saving,
-            stage: VacateStage::Agreeing { reply, leave },
+            stage: VacateStage::Agreeing { reply, leave, busy },
         });
+    }
+
+    fn busy(&self) -> ControlError {
+        ControlError::Busy {
+            session_id: self.id(),
+        }
     }
 
     /// Moves the leaving of this session one step: its save stored, it
     /// agrees, then heeds the removal's word, and once told to go, departs.
     /// Whenever its save is stored but the session changed since, it saves
     /// again first. It stays when a save failed or, being `alone` with
-    /// nowhere to move, no other tab would stay open, answering why.
+    /// nowhere to move, no other tab would stay open, answering why. It
+    /// stays as busy when its runtime picked a run under the dispatch lock
+    /// it held as the tab held its runs, or held the lock past the deadline.
     fn settled_vacate(&mut self, alone: bool, now: Instant) -> Option<Departing> {
         let Vacating {
             root,
@@ -1711,6 +1722,35 @@ impl SessionRuntime {
                         stage: VacateStage::Going(gone),
                     };
                     return self.depart_once_saved(vacating, alone);
+                }
+            },
+            VacateStage::Agreeing {
+                reply,
+                leave,
+                busy: Some(busy),
+            } => match busy.try_recv() {
+                Ok(false) => VacateStage::Agreeing {
+                    reply,
+                    leave,
+                    busy: None,
+                },
+                Err(TryRecvError::Empty) if now < saving.until => {
+                    self.vacating = Some(Vacating {
+                        root,
+                        destination,
+                        saving,
+                        stage: VacateStage::Agreeing {
+                            reply,
+                            leave,
+                            busy: Some(busy),
+                        },
+                    });
+                    return None;
+                }
+                Ok(true) | Err(_) => {
+                    self.stay();
+                    reply.send(Err(self.busy()));
+                    return None;
                 }
             },
             stage => stage,
@@ -1770,7 +1810,7 @@ impl SessionRuntime {
                         gone,
                     });
                 }
-                VacateStage::Agreeing { reply, leave } => {
+                VacateStage::Agreeing { reply, leave, .. } => {
                     reply.send(Ok(()));
                     (saving, VacateStage::Agreed(leave))
                 }
@@ -1975,23 +2015,53 @@ impl EventLoop<'_> {
         vacate_tabs(&mut self.sessions, &mut self.focused, &self.ctx)
     }
 
-    /// Waits for the save every release and every removal departure started, keeping each
-    /// result for its machine to read. Answers whether each was stored within `within`.
+    /// Waits for the save every release and every removal departure started, and for each
+    /// departure's [`Vacating::checked`], keeping each result for its machine to read. Answers
+    /// whether each came within `within`.
     #[cfg(test)]
     pub(super) fn departure_saves_landed(&mut self, within: Duration) -> bool {
-        let releases = self
-            .releases
+        self.releases
             .iter_mut()
             .filter_map(|release| match &mut release.stage {
                 Stage::Saving(save) => Some(save),
                 _ => None,
-            });
-        let vacates = self
-            .sessions
-            .iter_mut()
-            .filter_map(|runtime| runtime.vacating.as_mut())
-            .map(|vacating| &mut vacating.saving.save);
-        releases.chain(vacates).all(|save| save.landed(within))
+            })
+            .all(|save| save.landed(within))
+            && self
+                .sessions
+                .iter_mut()
+                .filter_map(|runtime| runtime.vacating.as_mut())
+                .all(|vacating| vacating.landed(within))
+    }
+}
+
+#[cfg(test)]
+impl Vacating {
+    /// Waits until the runtime answered whether it picked a run under the dispatch lock it held
+    /// as the tab held its runs, and the save last started is stored, keeping both for the
+    /// machine to read. Answers whether both came within `within`.
+    fn landed(&mut self, within: Duration) -> bool {
+        self.checked(within) && self.saving.save.landed(within)
+    }
+
+    /// Waits until the runtime answered whether it picked a run under the dispatch lock it held
+    /// as the tab held its runs, keeping the answer for the machine to read.
+    fn checked(&mut self, within: Duration) -> bool {
+        let VacateStage::Agreeing {
+            busy: Some(busy), ..
+        } = &mut self.stage
+        else {
+            return true;
+        };
+        let answer = match busy.recv_timeout(within) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) => return false,
+        };
+        let (kept, keeping) = flume::bounded(1);
+        let _ = kept.send(answer);
+        *busy = keeping;
+        true
     }
 }
 
@@ -3286,10 +3356,9 @@ mod tests {
         };
         use caudra_agent::worktree::CLOSING_WITHIN;
         use caudra_storage::sessions::{SessionDatabase, SessionLease};
-        use flume::{Receiver, Sender};
+        use flume::{Receiver, Sender, TryRecvError};
         use futures_lite::future;
         use smol::Timer;
-        use test_case::test_case;
 
         use super::super::super::tests::{
             NO_BACKGROUND, TRANSITION_NOT_HELD, idle_runtime_with_background,
@@ -3322,18 +3391,16 @@ mod tests {
         const PICKED_RUN_NOT_REFUSED: &str = "a tab whose session picked a run it has not heard of yet must refuse the removal as busy and keep taking runs";
         const PICKED_RUN_NOT_FINISHED: &str =
             "a run picked before the hold must finish in the session that refused the removal";
+        const IDLE_CLAIM_REFUSED: &str = "an idle tab must not refuse a removal because its runtime holds the dispatch lock for a claim that picks no run";
+        const UNCHECKED: &str =
+            "a tab's runtime never answered whether it picked a run as the tab held its runs";
+        const NOT_LEAVING: &str = "an idle tab asked to leave its worktree must start leaving";
+        const LOCKED_PAST_DEADLINE_NOT_BUSY: &str = "a tab whose runtime holds the dispatch lock past the removal's deadline must refuse it as busy and stay";
         /// About as long as a commit took under disk load, past the two
         /// seconds tabs leaving a worktree once allowed.
         const SLOW_SAVE: Duration = Duration::from_secs(4);
 
         type Agreed = Receiver<Result<(), ControlError>>;
-
-        /// Where the session's run stands as the tab holds its runs.
-        enum Pick {
-            Picked,
-            /// The runtime holds the dispatch lock to pick it.
-            UnderWay,
-        }
 
         /// The tabs `ctx` runs, the first asked to leave `ROOT` for a removal
         /// with the second focused, once the first's save has landed.
@@ -3361,11 +3428,11 @@ mod tests {
             (sessions, ctx, order, agreed)
         }
 
-        /// Waits until the save `runtime` started to leave is stored, keeping its result for
-        /// the tab to read.
+        /// Waits until the save `runtime` started to leave is stored, and its runtime answered
+        /// whether it picked a run as the tab held its runs, keeping both for the tab to read.
         fn vacate_landed(runtime: &mut SessionRuntime) {
-            let saving = &mut runtime.vacating.as_mut().expect(NOT_STORED).saving.save;
-            assert!(saving.landed(WAIT), "{NOT_STORED}");
+            let vacating = runtime.vacating.as_mut().expect(NOT_STORED);
+            assert!(vacating.landed(WAIT), "{NOT_STORED}");
         }
 
         fn stop(sessions: Vec<SessionRuntime>) {
@@ -3386,6 +3453,8 @@ mod tests {
             let (reply, agreed) = ControlReply::channel();
             let deadline = asked_at + CLOSING_WITHIN;
             runtime.vacate(PathBuf::from(ROOT), None, deadline, leave, reply);
+            let vacating = runtime.vacating.as_mut().expect(NOT_LEAVING);
+            assert!(vacating.checked(WAIT), "{UNCHECKED}");
             (order, agreed, resume)
         }
 
@@ -3439,12 +3508,10 @@ mod tests {
             runtime.handles.cancel();
         }
 
-        /// A run the session picks after the tab found it idle and before the hold, or is picking
-        /// as the tab holds its runs, refuses the removal as busy without holding them, and the
-        /// session goes on to finish it.
-        #[test_case(Pick::Picked; "a_run_picked_before_the_hold")]
-        #[test_case(Pick::UnderWay; "a_pick_under_way_as_the_tab_holds")]
-        fn a_run_picked_since_the_tab_found_its_session_idle_refuses_the_removal(pick: Pick) {
+        /// A run the session picks after the tab found it idle and before the hold refuses the
+        /// removal as busy without holding them, and the session goes on to finish it.
+        #[test]
+        fn a_run_picked_since_the_tab_found_its_session_idle_refuses_the_removal() {
             let (mut runtime, mut ctx) = idle_runtime_with_context();
             let (provider, script) = gated_provider();
             runtime.handles.model_slot.store(Arc::new(ModelSlot {
@@ -3464,24 +3531,15 @@ mod tests {
                 paste_ranges: Vec::new(),
             });
             let (queue, run_id) = (runtime.handles.queue.clone(), runtime.app.run_id);
-            let start = || {
-                queue
-                    .push(QueueItem::prepared(
-                        input.clone(),
-                        run_id,
-                        PromptAdmission::Queue,
-                        None,
-                    ))
-                    .unwrap();
-                script.requests.recv_timeout(WAIT).expect(NOT_PICKED);
-            };
-            let under_way = match pick {
-                Pick::Picked => {
-                    start();
-                    None
-                }
-                Pick::UnderWay => Some(queue.sender().lock_dispatch()),
-            };
+            queue
+                .push(QueueItem::prepared(
+                    input,
+                    run_id,
+                    PromptAdmission::Queue,
+                    None,
+                ))
+                .unwrap();
+            script.requests.recv_timeout(WAIT).expect(NOT_PICKED);
             let (_order, leave) = Leave::pair();
             let (reply, answered) = ControlReply::channel();
 
@@ -3494,10 +3552,6 @@ mod tests {
             );
             let refused = answered.try_recv();
             let held = runtime.handles.vacating();
-            if let Some(dispatch) = under_way {
-                drop(dispatch);
-                start();
-            }
             script.responses.send(btw_reply(PICKED)).unwrap();
 
             assert!(
@@ -3510,6 +3564,65 @@ mod tests {
                 queue.sender().run_finished().recv_timeout(WAIT).is_ok(),
                 "{PICKED_RUN_NOT_FINISHED}"
             );
+            runtime.handles.cancel();
+        }
+
+        /// An idle tab asked to leave while its runtime holds the dispatch lock for a claim that
+        /// picks no run holds its runs and starts leaving, and agrees once the runtime lets go.
+        #[test]
+        fn an_idle_tab_leaves_while_its_runtime_claims_nothing_under_the_dispatch_lock() {
+            let (mut runtime, _ctx) = idle_runtime_with_context();
+            let queue = runtime.handles.queue.clone();
+            let claiming = queue.sender().lock_dispatch();
+            let (_order, leave) = Leave::pair();
+            let (reply, agreed) = ControlReply::channel();
+            let deadline = Instant::now() + CLOSING_WITHIN;
+
+            runtime.vacate(PathBuf::from(ROOT), None, deadline, leave, reply);
+            let answered = agreed.try_recv();
+            let held = runtime.handles.vacating();
+            drop(claiming);
+            vacate_landed(&mut runtime);
+            let departing = runtime.settled_vacate(false, Instant::now());
+
+            assert!(
+                matches!(answered, Err(TryRecvError::Empty)),
+                "{IDLE_CLAIM_REFUSED}: {answered:?}"
+            );
+            assert!(held, "{RUNTIME_STARTS_NOT_HELD}");
+            assert!(departing.is_none());
+            assert!(matches!(agreed.try_recv(), Ok(Ok(()))), "{NOT_AGREED}");
+            runtime.handles.cancel();
+        }
+
+        /// A tab whose runtime still holds the dispatch lock at the removal's deadline cannot
+        /// tell whether it picked a run there, so it refuses as busy and lets its runs go.
+        #[test]
+        fn a_dispatch_lock_held_past_the_deadline_refuses_the_removal_as_busy() {
+            let (mut runtime, _ctx) = idle_runtime_with_context();
+            let queue = runtime.handles.queue.clone();
+            let claiming = queue.sender().lock_dispatch();
+            let (_order, leave) = Leave::pair();
+            let (reply, answered) = ControlReply::channel();
+            let deadline = Instant::now() + CLOSING_WITHIN;
+            runtime.vacate(PathBuf::from(ROOT), None, deadline, leave, reply);
+
+            let departing = runtime.settled_vacate(false, deadline);
+            let held = runtime.handles.vacating();
+            drop(claiming);
+
+            assert!(departing.is_none());
+            let answered = answered.try_recv();
+            assert!(
+                matches!(answered, Ok(Err(ControlError::Busy { .. }))),
+                "{LOCKED_PAST_DEADLINE_NOT_BUSY}: {answered:?}"
+            );
+            assert!(
+                runtime.vacating.is_none(),
+                "{LOCKED_PAST_DEADLINE_NOT_BUSY}"
+            );
+            assert!(!runtime.app.being_removed);
+            assert!(!held, "{RUNTIME_STARTS_NOT_HELD}");
             runtime.handles.cancel();
         }
 

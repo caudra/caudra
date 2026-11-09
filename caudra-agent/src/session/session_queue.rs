@@ -8,9 +8,12 @@ use std::collections::HashMap;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionMeta, StoredPromptAdmission};
+use flume::Receiver;
+use tracing::warn;
 
 use crate::session::control::{
     ControlError, Controller, PendingPrompt, QueueControl, QueueDraft, QueueEntrySnapshot,
@@ -18,6 +21,8 @@ use crate::session::control::{
 };
 use crate::session::queue::{QueueReceiver, QueueSender};
 use crate::{AgentInput, AgentMode, PromptAdmission, QueueDelivery, QueueItemId, ThinkingConfig};
+
+const VACATE_CHECK_THREAD: &str = "vacate-check";
 
 #[derive(Default)]
 pub struct QueueGenerations {
@@ -321,13 +326,34 @@ impl SessionQueue {
 
     /// Holds every run the session would start on its own account (wakes, automation
     /// deliveries, goal check-ins and kickoffs) while a removal decides whether the session
-    /// leaves, until [`Self::end_vacate`]. Says whether the session already had a run current
-    /// or picked, which came before the hold and still runs. It never waits for a pick under
-    /// way: it holds nothing then, and says the session has a run.
-    pub fn begin_vacate(&self) -> bool {
-        self.sender
-            .try_lock_dispatch()
-            .is_none_or(|_dispatch| self.begin_vacate_locked())
+    /// leaves, until [`Self::end_vacate`]. Answers on the receiver whether the session already
+    /// had a run current or picked, which came before the hold and still runs. It never waits
+    /// on the runtime: while the runtime holds the dispatch lock, whatever it picks there is
+    /// answered from another thread once it lets go.
+    pub fn begin_vacate(&self) -> Receiver<bool> {
+        let (answer, answered) = flume::bounded(1);
+        let busy = match self.sender.try_lock_dispatch() {
+            Some(_dispatch) => Some(self.begin_vacate_locked()),
+            None => {
+                self.step_vacate(false);
+                self.sender.is_processing().then_some(true)
+            }
+        };
+        if let Some(busy) = busy {
+            let _ = answer.send(busy);
+            return answered;
+        }
+        let sender = self.sender.clone();
+        let checking = thread::Builder::new()
+            .name(VACATE_CHECK_THREAD.into())
+            .spawn(move || {
+                let _dispatch = sender.lock_dispatch();
+                let _ = answer.send(sender.is_processing());
+            });
+        if let Err(error) = checking {
+            warn!(%error, "could not check for a run picked as a removal held the session's runs");
+        }
+        answered
     }
 
     /// [`Self::begin_vacate`] under the dispatch lock its caller holds.
@@ -781,7 +807,7 @@ impl SessionQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
-    use std::thread;
+    use std::time::Duration;
 
     use test_case::test_case;
 
@@ -803,6 +829,8 @@ mod tests {
     const DRAFTED: &str = "a held prompt being edited must hand out its draft";
     const RELEASED: &str = "a released held prompt must wait in the queue as one queued now";
     const UNTOUCHED: &str = "a refused edit must leave the prompt and the revision as they were";
+    const MISJUDGED_BY_THE_LOCK: &str = "a removal holding the runs while the runtime holds the dispatch lock must hear whether it picked a run there, and only that";
+    const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
     fn input() -> AgentInput {
         AgentInput {
@@ -1281,5 +1309,27 @@ mod tests {
         queue.allow_automatic_runs(controller, true, heard);
 
         queue.automatic_held()
+    }
+
+    /// A removal holds the session's runs while the runtime holds the dispatch lock: a run the
+    /// runtime picks there makes the session busy, a claim that picks nothing never does.
+    #[test_case(true; "a_run_picked_under_the_lock_is_busy")]
+    #[test_case(false; "a_claim_picking_nothing_leaves_the_session_idle")]
+    fn a_removal_holding_runs_under_the_runtimes_dispatch_lock_hears_what_it_picked(picks: bool) {
+        let (queue, receiver, _) = announcing();
+        let dispatch = queue.sender().lock_dispatch();
+
+        let busy = queue.begin_vacate();
+        if picks {
+            receiver.mark_picked_run_locked();
+        }
+        drop(dispatch);
+
+        assert_eq!(
+            busy.recv_timeout(ANSWER_WAIT).ok(),
+            Some(picks),
+            "{MISJUDGED_BY_THE_LOCK}"
+        );
+        assert!(queue.vacating());
     }
 }
