@@ -310,7 +310,7 @@ impl LinkedProcess {
             terminals: Arc::clone(&terminals),
             state_dir: state_dir.clone(),
             take_overs: TakeOvers::new(status.terminals()),
-            projects,
+            projects: Arc::new(projects),
             prefix: format!("{NODES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
         }));

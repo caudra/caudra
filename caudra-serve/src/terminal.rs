@@ -63,7 +63,7 @@ use crate::acp_socket::{
 };
 use crate::auth::Principal;
 use crate::link::{ChannelPolicy, PolicyAdmission, spawn_blocking};
-use crate::node::NodeState;
+use crate::node::{NodeChanges, NodeState};
 use crate::removals::{Working, judged};
 use crate::roots::Roots;
 
@@ -427,6 +427,8 @@ struct Shared {
     /// The pseudo terminal a redraw resizes, while the terminal holds it.
     master: Weak<Master>,
     redrawn: Mutex<Option<Instant>>,
+    /// Told as the terminal exits.
+    node: NodeChanges,
 }
 
 type Master = Mutex<Option<Box<dyn MasterPty + Send>>>;
@@ -448,6 +450,7 @@ impl Shared {
             screen_changes: watch::Sender::new(false),
             master: Weak::new(),
             redrawn: Mutex::new(None),
+            node: NodeChanges::default(),
         }
     }
 
@@ -531,6 +534,7 @@ impl Shared {
         self.output().exited = true;
         self.changes.send_replace(());
         self.screen_changes.send_replace(true);
+        self.node.terminals();
     }
 
     fn exited(&self) -> bool {
@@ -724,6 +728,7 @@ impl Terminal {
         cwd: PathBuf,
         command: Option<String>,
         mut program: CommandBuilder,
+        node: NodeChanges,
         #[cfg(unix)] reaper: Sender<Shell>,
         #[cfg(unix)] left_running: &'static AtomicUsize,
     ) -> Result<Self, TerminalRefusal> {
@@ -749,6 +754,7 @@ impl Terminal {
         let master = Arc::new(Mutex::new(Some(pair.master)));
         let shared = Arc::new(Shared {
             master: Arc::downgrade(&master),
+            node,
             ..Shared::new()
         });
         let (input, inputs) = mpsc::channel(QUEUED_INPUT);
@@ -1946,6 +1952,8 @@ pub(crate) struct Terminals {
     caudra: Option<PathBuf>,
     /// Where a terminal may start, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
+    /// Told as a terminal starts, exits or closes.
+    changes: NodeChanges,
     #[cfg(unix)]
     reaper: Reaper,
     #[cfg(unix)]
@@ -1965,6 +1973,7 @@ impl Default for Terminals {
             last_id: AtomicU64::default(),
             caudra: own_executable(),
             roots: None,
+            changes: NodeChanges::default(),
             #[cfg(unix)]
             reaper: Reaper::default(),
             #[cfg(unix)]
@@ -2026,11 +2035,20 @@ pub(crate) enum Unclaimed {
 }
 
 impl Terminals {
+    /// Terminals that tell `changes` as one starts, exits or closes.
+    pub(crate) fn new(changes: NodeChanges) -> Self {
+        Self {
+            changes,
+            ..Self::default()
+        }
+    }
+
     /// Terminals that start only under `roots`, each in its directory as
-    /// that resolved.
-    pub(crate) fn within(roots: Arc<Roots>) -> Self {
+    /// that resolved, and tell `changes` as [`Self::new`]'s do.
+    pub(crate) fn within(roots: Arc<Roots>, changes: NodeChanges) -> Self {
         Self {
             roots: Some(roots),
+            changes,
             ..Self::default()
         }
     }
@@ -2115,6 +2133,7 @@ impl Terminals {
             cwd,
             command,
             program,
+            self.changes.clone(),
             #[cfg(unix)]
             reaper,
             #[cfg(unix)]
@@ -2231,6 +2250,7 @@ impl Terminals {
             Entry::Vacant(_) => None,
         }
         .ok_or(TerminalRefusal::Unknown(id))?;
+        self.changes.terminals();
         close_all(&[&terminal]);
         Ok(())
     }
@@ -2248,6 +2268,7 @@ impl Terminals {
                 .collect()
         };
         if !closing.is_empty() {
+            self.changes.terminals();
             close_all(&closing.iter().map(Arc::as_ref).collect::<Vec<_>>());
         }
         #[cfg(unix)]
@@ -2279,6 +2300,8 @@ impl Reservation<'_> {
             .get_mut(&self.id)
             .ok_or(TerminalRefusal::Unknown(self.id))?;
         place.terminal = Some(terminal);
+        drop(open);
+        self.terminals.changes.terminals();
         Ok(info)
     }
 }
@@ -3896,6 +3919,7 @@ mod tests {
             dir.to_path_buf(),
             None,
             program,
+            NodeChanges::default(),
             reaper,
             &LEFT_RUNNING,
         )
@@ -5004,6 +5028,27 @@ mod tests {
         );
         assert_eq!(refused.into_response().status(), StatusCode::CONFLICT);
         assert!(matches!(beyond, Err(TerminalRefusal::TooMany)));
+    }
+
+    #[test]
+    fn opening_and_closing_a_terminal_tell_the_terminals_changed() {
+        let dir = TempDir::new().unwrap();
+        let changes = NodeChanges::default();
+        let mut told = changes.subscribe();
+        let terminals = Terminals::new(changes);
+
+        let id = terminals
+            .start(OpenRequest::new(
+                dir.path().to_path_buf(),
+                Some(WAITS_FOR_INPUT.to_owned()),
+            ))
+            .unwrap()
+            .id;
+        assert!(told.has_changed().unwrap());
+        let opened = told.borrow_and_update().terminals;
+        terminals.close(id).unwrap();
+
+        assert!(told.borrow().terminals > opened);
     }
 
     /// Waits on `watched` from a thread of its own, so a wait that never

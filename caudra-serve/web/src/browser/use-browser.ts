@@ -7,6 +7,7 @@ import {
   useRef,
   useState
 } from "react"
+import { browserProjectKey } from "@/center/model"
 import { usePageVisible } from "@/hooks/use-page-visible"
 import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
@@ -30,7 +31,6 @@ import type {
 import type { GrabControl } from "./screencast"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
-const STATUS_INTERVAL_MS = 1500
 const MAX_DOWNLOADS = 30
 const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
@@ -48,6 +48,10 @@ export function useBrowserPage(
   const client = useMemo(() => browserFor(project, node), [project, node])
   const visible = usePageVisible()
   const [status, setStatus] = useState<BrowserStatus | null>(null)
+  const install = useApp((state) => state.browserNews[browserProjectKey(node, project)]?.install ?? null)
+  /** An install that ended, after which the status is asked again for the
+   * browser it left. */
+  const settled = install !== null && !installing(install) ? install.state : null
   const [connection, setConnection] = useState<ConnectionState>("connecting")
   const preferredKind = useApp((state) => state.browserView)
   const fallbacks = useApp((state) => state.browserFallbacks)
@@ -125,28 +129,25 @@ export function useBrowserPage(
   useEffect(() => {
     if (!visible) return
     let disposed = false
-    let timer: ReturnType<typeof setTimeout>
-    async function refresh() {
-      try {
-        const next = await client.status()
+    client
+      .status()
+      .then((next) => {
         if (disposed) return
         setStatus(next)
         setError(null)
-        if (!next.executable || installing(next.install))
-          timer = setTimeout(refresh, STATUS_INTERVAL_MS)
-      } catch (error) {
-        if (!disposed) {
-          setError(errorMessage(error))
-          setConnection("failed")
-        }
-      }
-    }
-    void refresh()
+      })
+      .catch((error: unknown) => {
+        if (disposed) return
+        setError(errorMessage(error))
+        setConnection("failed")
+      })
     return () => {
       disposed = true
-      clearTimeout(timer)
     }
-  }, [client, visible, retry])
+  }, [client, visible, retry, settled])
+  useEffect(() => {
+    if (install) setStatus((current) => current && { ...current, install })
+  }, [install])
 
   const available = startable(status)
   useEffect(() => {

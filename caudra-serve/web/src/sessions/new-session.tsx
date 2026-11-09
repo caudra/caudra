@@ -42,8 +42,6 @@ export default function NewSession({
   const directory = useApp((state) => (newTerminalNode(state) === node ? newTerminalDirectory(state) : null))
   const catalog = useApp((state) => modelsOf(state, node, instance))
   const refreshModels = useApp((state) => state.refreshModels)
-  const refreshProjects = useApp((state) => state.refreshProjects)
-  const refreshSessions = useApp((state) => state.refreshSessions)
   const initial = projects?.find((project) => directory?.startsWith(project.root)) ?? projects?.[0]
   const [projectId, setProject] = useState(initial?.id ?? "")
   const project = projects?.find((project) => project.id === projectId)
@@ -65,9 +63,8 @@ export default function NewSession({
   const [error, setError] = useState<string | null>(null)
   const [created, setCreated] = useState<Worktree | null>(null)
   useEffect(() => {
-    void refreshProjects()
-    void refreshSessions().then(() => refreshModels())
-  }, [refreshProjects, refreshSessions, refreshModels])
+    void refreshModels()
+  }, [refreshModels])
   useEffect(() => {
     if (node !== SELF_NODE && instance !== undefined) void refreshModels(node, instance)
   }, [node, instance, refreshModels])
@@ -122,7 +119,7 @@ export default function NewSession({
           ))
         setCreated(tree)
         target = tree.root
-        void refreshProjects()
+        void store.getState().refreshProjectsFor(tree.root, nodeOf(project))
       }
       if (!target) throw new Error("Choose a project or enter its directory")
       const previous = store.getState().activeSessionId

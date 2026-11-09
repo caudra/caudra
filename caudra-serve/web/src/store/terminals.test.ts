@@ -91,15 +91,15 @@ function rig(running: TerminalInfo[], storage = memoryStorage()) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  return { store, requests, storage }
+  return { store, requests, storage, hear: () => store.getState().hearTerminals(SELF_NODE, running) }
 }
 
 test("a reload keeps the terminal tab it showed, while the server still runs it", async () => {
   const storage = memoryStorage()
   storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify(openTab(DEFAULT_LAYOUT, terminalTab(SHOWN, SELF_NODE), { focus: true })))
-  const { store } = rig([terminal(1), terminal(SHOWN)], storage)
+  const { store, hear } = rig([terminal(1), terminal(SHOWN)], storage)
 
-  await store.getState().refreshTerminals()
+  hear()
 
   expect(activeTab(store.getState().center)).toBe(tabOf(SHOWN))
   expect(store.getState().center.groups.main!.tabs).toEqual([CHAT_TAB, tabOf(SHOWN), tabOf(1)])
@@ -108,17 +108,17 @@ test("a reload keeps the terminal tab it showed, while the server still runs it"
 test("a reload shows the chat when the terminal it showed is gone", async () => {
   const storage = memoryStorage()
   storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify(openTab(DEFAULT_LAYOUT, terminalTab(GONE, SELF_NODE), { focus: true })))
-  const { store } = rig([terminal(1)], storage)
+  const { store, hear } = rig([terminal(1)], storage)
 
-  await store.getState().refreshTerminals()
+  hear()
 
   expect(activeTab(store.getState().center)).toBe(CHAT_TAB)
   expect(store.getState().center.tabs[tabOf(GONE)]).toBeUndefined()
 })
 
 test("closing the shown terminal deletes it and shows the chat", async () => {
-  const { store, requests, storage } = rig([terminal(SHOWN)])
-  await store.getState().refreshTerminals()
+  const { store, requests, storage, hear } = rig([terminal(SHOWN)])
+  hear()
   store.getState().focusCenterTab(tabOf(SHOWN))
 
   await store.getState().closeTerminal(SHOWN)
@@ -132,9 +132,9 @@ test("closing the shown terminal deletes it and shows the chat", async () => {
 test("a terminal a node that did not answer listed keeps its tab", async () => {
   const storage = memoryStorage()
   storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify(openTab(DEFAULT_LAYOUT, terminalTab(1, NODE))))
-  const { store } = rig([], storage)
+  const { store, hear } = rig([], storage)
 
-  await store.getState().refreshTerminals()
+  hear()
 
   expect(store.getState().center.tabs[tabOf(1, NODE)]).toEqual(terminalTab(1, NODE))
 })
@@ -150,8 +150,8 @@ test("closing a terminal the server already let go of still drops its tab", asyn
 })
 
 test("what a terminal says of itself lasts until it closes", async () => {
-  const { store } = rig([terminal(SHOWN)])
-  await store.getState().refreshTerminals()
+  const { store, hear } = rig([terminal(SHOWN)])
+  hear()
   const progress = { state: 1, percent: 40 } as const
 
   store.getState().updateTerminalStatus(SHOWN, SELF_NODE, { title: "vim", progress })
@@ -191,14 +191,13 @@ test("a new terminal starts in the picked project or worktree, else where the op
   expect([nowhere, session, directory()]).toEqual([null, DIR, PICKED])
 })
 
-/** A store over a server that runs terminal 1, linked to `machine`, which
- * runs its own terminal 1 at `REMOTE_ROOT`. */
+/** A store over a server the event stream told runs terminal 1, linked to
+ * `machine`, which runs its own terminal 1 at `REMOTE_ROOT`. */
 async function twoMachines(machine: LinkedNode = MACHINE) {
   const requests: { method: string; path: string }[] = []
   const store = createAppStore({
     fetch: (async (path: string, init?: RequestInit) => {
       requests.push({ method: init?.method ?? "GET", path })
-      if (path === TERMINALS_PATH) return Response.json([terminal(1)])
       if (path === terminalsPath(NODE)) return Response.json([{ ...terminal(1), cwd: REMOTE_ROOT }])
       return new Response(null, { status: NO_CONTENT })
     }) as typeof globalThis.fetch,
@@ -210,6 +209,7 @@ async function twoMachines(machine: LinkedNode = MACHINE) {
     setTimeout: () => () => undefined,
   })
   store.setState({ nodeListing: { kind: "listed", nodes: [machine] } })
+  store.getState().hearTerminals(SELF_NODE, [terminal(1)])
   await store.getState().refreshTerminals()
   return { store, requests }
 }
@@ -230,7 +230,7 @@ test("a linked machine's terminals list beside the server's own, and one closes 
 test("a machine that runs no terminals for this server is not asked for any", async () => {
   const { store, requests } = await twoMachines({ ...MACHINE, instances: MACHINE.instances.map((row) => ({ ...row, policy: { ...row.policy!, services: [] } })) })
 
-  expect(requests.map((request) => request.path)).toEqual([TERMINALS_PATH])
+  expect(requests).toEqual([])
   expect(newTerminalRefusal(store.getState(), NODE)).toBe(NO_TERMINALS_REFUSAL)
 })
 

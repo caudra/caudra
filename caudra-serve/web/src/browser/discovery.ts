@@ -1,6 +1,7 @@
-import { useEffect } from "react"
+import { useEffect, useMemo, useRef } from "react"
 import { useShallow } from "zustand/react/shallow"
 
+import { browserProjectKey } from "@/center/model"
 import { signedIn } from "@/lib/api"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { usePanel } from "@/router"
@@ -8,7 +9,6 @@ import { projectsOf, sessionNode, useApp, type AppState } from "@/store"
 import { browserClient, type Viewer } from "./client"
 import { selectedProject } from "./model"
 
-const BROWSER_DISCOVERY_INTERVAL_MS = 5000
 const CLOSE_TIMEOUT_MS = 5000
 const KEY_SEPARATOR = "\n"
 
@@ -65,8 +65,10 @@ export function useSessionBrowserProject(): SessionBrowserProject {
   return useApp(useShallow((state) => sessionBrowserProject(state, sessionId)))
 }
 
-/** Polls the browser of the session's project, and of every project with a
- * page in the layout, for the pages it has open, while the page is visible. */
+/** Shows the pages the browser of the session's project, and of every
+ * project with a page in the layout, has open, as the event stream tells
+ * them. A project it has told nothing of is asked once, which also has the
+ * server tell of it from then on. */
 export function useBrowserDiscovery() {
   const online = useApp((state) => state.connection === "online")
   const { node, project: current } = useSessionBrowserProject()
@@ -80,37 +82,47 @@ export function useBrowserDiscovery() {
       return [...keys].sort()
     })
   )
+  const projects = useMemo(
+    () =>
+      watched.map((key) => {
+        const [node, project] = key.split(KEY_SEPARATOR) as [NodeId, string]
+        return { key, node, project }
+      }),
+    [watched]
+  )
+  const news = useApp(
+    useShallow((state) => projects.map(({ node, project }) => state.browserNews[browserProjectKey(node, project)] ?? null))
+  )
   const report = useApp((state) => state.reportBrowserPages)
+  const asked = useRef(new Set<string>())
   useEffect(() => {
-    if (!online || watched.length === 0) return
+    if (!online) asked.current.clear()
+  }, [online])
+  useEffect(() => {
+    if (!online) return
     let disposed = false
-    const projects = watched.map((key) => {
-      const [node, project] = key.split(KEY_SEPARATOR) as [NodeId, string]
-      return { key, node, project }
-    })
-    const poll = () => {
-      if (document.hidden) return
-      for (const { key, node, project } of projects) {
-        const watching = entry(key)
-        if (watching.open > 0) continue
-        const generation = watching.generation
-        browserFor(project, node)
-          .status()
-          .then((status) => {
-            if (!disposed && watching.open === 0 && watching.generation === generation) report(node, project, status.tabs)
-          })
-          .catch((error: unknown) => console.debug("Caudra did not check the project's browser", error))
+    projects.forEach(({ key, node, project }, index) => {
+      const told = news[index]
+      const watching = entry(key)
+      if (watching.open > 0) return
+      if (told) {
+        report(node, project, told.tabs)
+        return
       }
-    }
-    poll()
-    const timer = setInterval(poll, BROWSER_DISCOVERY_INTERVAL_MS)
-    document.addEventListener("visibilitychange", poll)
+      if (asked.current.has(key)) return
+      asked.current.add(key)
+      const generation = watching.generation
+      browserFor(project, node)
+        .status()
+        .then((status) => {
+          if (!disposed && watching.open === 0 && watching.generation === generation) report(node, project, status.tabs)
+        })
+        .catch((error: unknown) => console.debug("Caudra did not check the project's browser", error))
+    })
     return () => {
       disposed = true
-      clearInterval(timer)
-      document.removeEventListener("visibilitychange", poll)
     }
-  }, [online, watched, report])
+  }, [online, projects, news, report])
 }
 
 /** Closes `page` in `project`'s browser over a viewer of its own, which

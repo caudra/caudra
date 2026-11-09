@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { nodeOf } from "@/lib/node"
+import { nodeOf, type NodeId } from "@/lib/node"
 import { undoToast } from "@/lib/toast"
 import type { SessionGroup } from "@/projects/api"
 import {
@@ -15,6 +15,16 @@ import { pinOrder } from "@/sessions/organization"
 import { renameSession } from "@/sessions/rename"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
+
+/** How long a told change waits for the changes after it, so a burst of
+ * them lists the sessions once. */
+export const SESSIONS_SETTLE_MS = 250
+
+export interface SessionsDeps {
+  fetch: Fetch
+  storage: TokenStorage
+  setTimeout: (run: () => void, ms: number) => () => void
+}
 
 /** The words searched for, what matched them once the server answers, and
  * whether its message index was still catching up. */
@@ -49,6 +59,9 @@ export interface SessionsState {
   search: Search | null
   pickProject: (group: SessionGroup | null) => void
   refreshSessions: () => Promise<void>
+  /** Lists the sessions again, once the burst of changes `node` told of
+   * settled and no list is on its way, when the sidebar lists them. */
+  hearSessions: (node: NodeId) => void
   /** Appends the next page of `listed`, in the same row. */
   showMore: () => Promise<void>
   searchSessions: (words: string) => Promise<void>
@@ -59,10 +72,7 @@ function heldById(sessions: HeldSession[]): Record<string, number | null> {
   return Object.fromEntries(sessions.map((session) => [session.id, session.pid]))
 }
 
-export function createSessionsSlice(
-  fetch: Fetch,
-  storage: TokenStorage
-): StateCreator<AppState, [], [], SessionsState> {
+export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps): StateCreator<AppState, [], [], SessionsState> {
   return (set, get) => {
     /** The session routes of the node the picked row is on. */
     const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group), group?.instance)
@@ -219,6 +229,37 @@ export function createSessionsSlice(
       }
     }
 
+    let settling = false
+    let relisting: Promise<void> | null = null
+    let toldSince = false
+
+    function hearSessions(node: NodeId) {
+      const { group, listed } = get()
+      if (settling || (group !== null && nodeOf(group) !== node)) return
+      settling = true
+      setTimeout(
+        () => {
+          settling = false
+          void relist()
+        },
+        listed === null ? 0 : SESSIONS_SETTLE_MS
+      )
+    }
+
+    async function relist() {
+      if (relisting !== null) {
+        toldSince = true
+        return
+      }
+      relisting = refreshSessions()
+      await relisting
+      relisting = null
+      if (toldSince) {
+        toldSince = false
+        await relist()
+      }
+    }
+
     /** Asks for nothing while a list is on its way, which starts again from
      * the newest page. */
     async function showMore() {
@@ -337,6 +378,7 @@ export function createSessionsSlice(
         }
       },
       refreshSessions,
+      hearSessions,
       showMore,
       searchSessions: async (words) => {
         const trimmed = words.trim()

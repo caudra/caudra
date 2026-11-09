@@ -1,12 +1,17 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import {
+  BROWSER_EVENT,
+  INFO_EVENT,
   NODE_EVENT,
+  PROJECTS_EVENT,
   readEvents,
   RENEW_EVENT,
+  SESSIONS_EVENT,
   SNAPSHOT_EVENT,
   STATUS_EVENT,
   StreamRefused,
+  TERMINALS_EVENT,
   type SessionStatus,
   type StreamEvent,
 } from "@/events/stream"
@@ -16,6 +21,10 @@ import { UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const STATUS_RETRY_FIRST_MS = 1000
 export const STATUS_RETRY_MAX_MS = 15000
+/** Twice the server's keep-alive: a stream silent this long lost its
+ * network without a word, so it is dropped and opened again. */
+export const STREAM_SILENCE_MS = 30_000
+export const STREAM_SILENT = "the event stream went silent"
 
 export interface StatusDeps {
   fetch: Fetch
@@ -55,6 +64,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
   return (set, get) => {
     let following: AbortController | null = null
     let cancelRetry: (() => void) | null = null
+    let cancelSilence: (() => void) | null = null
     let retryMs = STATUS_RETRY_FIRST_MS
     /** The server ended the stream at its age, so the next opens at once and
      * what was heard stays live until its snapshot replaces it. */
@@ -62,6 +72,9 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     /** The linked nodes the page asked the hub about, so rows of their
      * sessions can name their machine. */
     const named = new Set<NodeId>()
+    /** The session clock each node last told on this stream and the ones it
+     * renewed into, so a renewed stream's opening lists nothing again. */
+    const clocks = new Map<NodeId, number>()
 
     function nameNodes(statuses: SessionStatus[]) {
       const unnamed = statuses.map(nodeOf).filter((node) => node !== SELF_NODE && !named.has(node))
@@ -80,12 +93,15 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     }
 
     function hear(event: StreamEvent) {
-      if (event.kind === SNAPSHOT_EVENT) {
+      if (event.kind === INFO_EVENT) {
+        set({ info: event.info })
+      } else if (event.kind === SNAPSHOT_EVENT) {
         retryMs = STATUS_RETRY_FIRST_MS
         set({
           statuses: Object.fromEntries(event.sessions.map((status) => [status.session, status])),
           statusLive: true,
         })
+        get().reached("online")
         nameNodes(event.sessions)
         routeOwners(event.sessions)
       } else if (event.kind === STATUS_EVENT) {
@@ -103,17 +119,18 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
             : {}),
         })
         routeOwners([event.status])
-        if (
-          !previous ||
-          previous.holder !== event.status.holder ||
-          previous.node !== event.status.node ||
-          previous.saved !== event.status.saved
-        ) {
-          void get().refreshProjects()
-          void get().refreshSessions()
-        }
       } else if (event.kind === NODE_EVENT) {
         get().hearNodes(event.presences)
+      } else if (event.kind === PROJECTS_EVENT) {
+        get().hearProjects(event.node, event.tree)
+      } else if (event.kind === SESSIONS_EVENT) {
+        if (clocks.get(event.node) === event.clock) return
+        clocks.set(event.node, event.clock)
+        get().hearSessions(event.node)
+      } else if (event.kind === TERMINALS_EVENT) {
+        get().hearTerminals(event.node, event.terminals)
+      } else if (event.kind === BROWSER_EVENT) {
+        get().hearBrowser(event.browser)
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }
@@ -138,10 +155,17 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       const attempt = new AbortController()
       following = attempt
       renewed = false
-      readEvents(deps.fetch, deps.storage, attempt.signal, hear).then(
+      heard(attempt)
+      readEvents(deps.fetch, deps.storage, attempt.signal, hear, () => heard(attempt)).then(
         () => settle(attempt, null),
         (error: unknown) => settle(attempt, error)
       )
+    }
+
+    /** Gives `attempt` another {@link STREAM_SILENCE_MS} to say something. */
+    function heard(attempt: AbortController) {
+      cancelSilence?.()
+      cancelSilence = deps.setTimeout(() => attempt.abort(new Error(STREAM_SILENT)), STREAM_SILENCE_MS)
     }
 
     function settle(attempt: AbortController, error: unknown) {
@@ -149,13 +173,21 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         return
       }
       following = null
+      cancelSilence?.()
+      cancelSilence = null
       if (error === null && renewed) {
         followEvents()
         return
       }
+      clocks.clear()
       set({ statusLive: false })
       if (error !== null) {
         console.debug("event stream dropped", error)
+      }
+      if (error instanceof StreamRefused) {
+        get().reached(error.status === UNAUTHORIZED ? "signed-out" : "unreachable", error.message)
+      } else {
+        get().reached("unreachable")
       }
       retry(error)
     }
@@ -176,7 +208,10 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         following = null
         cancelRetry?.()
         cancelRetry = null
+        cancelSilence?.()
+        cancelSilence = null
         retryMs = STATUS_RETRY_FIRST_MS
+        clocks.clear()
         set({ statusLive: false })
       },
     }

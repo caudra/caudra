@@ -47,7 +47,7 @@ function Harness() {
 
 async function mount() {
   const store: AppStore = createAppStore({
-    fetch: async () => Response.json([{ ...PROJECT, sessions: [...PROJECT.sessions, LATER] }]),
+    fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -109,8 +109,9 @@ test("the menu counts the attachments waiting in each session's draft", async ()
   expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: OTHER.id })
 })
 
-test("opening the menu lists the sessions the project gained since it was listed", async () => {
+test("the menu lists the sessions the event stream told the project gained", async () => {
   const { store } = await mount()
+  act(() => store.getState().hearProjects(SELF_NODE, [{ ...PROJECT, sessions: [...PROJECT.sessions, LATER] }]))
 
   await choose(LATER.title)
   expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: LATER.id })

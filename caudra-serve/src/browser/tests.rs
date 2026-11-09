@@ -49,11 +49,11 @@ use super::dom::{
 use super::reach::{NOT_SERVING, OverSocket};
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
-    AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, Browsers, CONSENT_REQUIRED, DEVICE_ONLY,
-    DEVTOOLS_CSP, NOT_A_PROJECT,
+    AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, BrowserState, Browsers, CONSENT_REQUIRED,
+    DEVICE_ONLY, DEVTOOLS_CSP, NOT_A_PROJECT,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
-use crate::node::SELF_PREFIX;
+use crate::node::{NodeChanges, SELF_PREFIX};
 use crate::projects::PROJECTS_PATH;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 use crate::{Limits, SERVE_LIMITS};
@@ -458,6 +458,30 @@ fn status_says_how_the_sandbox_stands(
     assert_eq!(
         (status.refused.as_deref(), status.unsandboxed.as_deref()),
         (refused, unsandboxed)
+    );
+}
+
+#[test]
+fn a_project_asked_about_is_told_from_then_on() {
+    let state = TempDir::new().unwrap();
+    let changes = NodeChanges::default();
+    let mut told = changes.subscribe();
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned())).telling(changes);
+
+    browsers.status(PROJECT_ID);
+    assert!(told.has_changed().unwrap());
+    told.borrow_and_update();
+    browsers.status(PROJECT_ID);
+
+    assert!(!told.has_changed().unwrap());
+    assert_eq!(
+        browsers.states(),
+        [BrowserState {
+            project: PROJECT_ID.to_owned(),
+            running: false,
+            tabs: Vec::new(),
+            install: InstallProgress::Idle,
+        }]
     );
 }
 

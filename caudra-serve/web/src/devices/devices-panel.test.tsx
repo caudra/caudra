@@ -19,6 +19,7 @@ import {
   formatTime,
   lastUsed,
 } from "@/devices/devices-panel"
+import { EVENTS_PATH } from "@/events/stream"
 import { createAppStore, DEVICE_TOKEN, INFO_PATH, StoreContext, UNAUTHORIZED, type AppStore } from "@/store"
 
 const TOKEN = "this-browser"
@@ -103,6 +104,9 @@ function fakeServer(devices: Device[], refusal: Refusal | null = null) {
     }
     if (method !== "GET" && server.refusal && !server.refusal.notSaved) {
       return new Response(server.refusal.body, { status: server.refusal.status })
+    }
+    if (path === EVENTS_PATH) {
+      return new Promise<Response>(() => undefined)
     }
     if (path === INFO_PATH) {
       return Response.json({ version: "0.2.0", pid: 1, started_at: THIS.created_at, ephemeral: false })

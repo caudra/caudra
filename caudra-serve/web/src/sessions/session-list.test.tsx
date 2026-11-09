@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { SessionGroup } from "@/projects/api"
 import {
   heldPath,
@@ -22,7 +23,7 @@ import {
   SESSIONS_LABEL,
   SHOW_MORE,
 } from "@/sessions/session-list"
-import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { createAppStore, SESSIONS_SETTLE_MS, StoreContext, type AppStore } from "@/store"
 
 const HELD_PATH = heldPath()
 const SEARCH_PATH = searchPath()
@@ -48,6 +49,7 @@ const SHOW_MORE_BUTTON = '[data-testid="show-more-sessions"]'
 const SESSION_ROW = '[data-testid="session-row"]'
 const MATCH_ROW = '[data-testid="match"]'
 const GROUP_LABEL = '[data-sidebar="group-label"]'
+const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
 
 const listedIn = (id: string, cwd: string): ListedSession => ({
   id,
@@ -71,6 +73,7 @@ const MATCH: SessionMatch = {
 
 type Answer = (path: string) => Response
 type ListSessions = (cursor?: string) => Promise<SessionPage>
+type SetTimeout = (run: () => void, ms: number) => () => void
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -86,7 +89,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-function sessionsStore(answer: Answer, listSessions: ListSessions) {
+function sessionsStore(answer: Answer, listSessions: ListSessions, setTimeout: SetTimeout = () => () => undefined) {
   const fetched: string[] = []
   const store = createAppStore({
     fetch: (async (path: string) => {
@@ -98,7 +101,7 @@ function sessionsStore(answer: Answer, listSessions: ListSessions) {
     route: { read: () => null, write: () => undefined },
     schedule: (flush) => queueMicrotask(flush),
     newPromptId: () => crypto.randomUUID(),
-    setTimeout: () => () => undefined,
+    setTimeout,
   })
   store.setState({ listSessions })
   return { store, fetched }
@@ -253,6 +256,48 @@ test("a list asked for before the latest one, answering after it, changes nothin
   await earlier
 
   expect(store.getState().listed).toEqual(NEWEST_FIRST)
+})
+
+test("a burst of changes lists the sessions once it settles, and once more for a change told while that list was on its way", async () => {
+  const timers: { ms: number; run: () => void }[] = []
+  const answers: ((page: SessionPage) => void)[] = []
+  const { store } = sessionsStore(
+    heldAnswer,
+    () => new Promise((resolve) => answers.push(resolve)),
+    (run, ms) => {
+      timers.push({ ms, run })
+      return () => undefined
+    }
+  )
+  store.setState({ listed: [] })
+
+  store.getState().hearSessions(SELF_NODE)
+  store.getState().hearSessions(SELF_NODE)
+  store.getState().hearSessions(OTHER_NODE)
+  expect(timers.map((timer) => timer.ms)).toEqual([SESSIONS_SETTLE_MS])
+  timers[0]!.run()
+  await landed()
+  store.getState().hearSessions(SELF_NODE)
+  timers[1]!.run()
+  await landed()
+  expect(answers).toHaveLength(1)
+  answers[0]!(onePage(NEWEST_FIRST))
+  await landed()
+
+  expect(answers).toHaveLength(2)
+})
+
+test("a change a node tells while a row of another node is picked lists nothing", () => {
+  const timers: (() => void)[] = []
+  const { store } = sessionsStore(heldAnswer, async () => onePage([]), (run) => {
+    timers.push(run)
+    return () => undefined
+  })
+  store.setState({ group: { ...APP_GROUP, node: OTHER_NODE } })
+
+  store.getState().hearSessions(SELF_NODE)
+
+  expect(timers).toEqual([])
 })
 
 test("a search that matches nothing says so, within the picked project", async () => {

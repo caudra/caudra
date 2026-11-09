@@ -1,8 +1,11 @@
 import { z } from "zod"
 
+import type { InstallProgress, Tab } from "@/browser/schema"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { instanceSchema } from "@/nodes/api"
-import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+import type { Project } from "@/projects/api"
+import { DEVICE_TOKEN, type Fetch, type ServerInfo, type TokenStorage } from "@/store/shell"
+import type { TerminalInfo } from "@/terminal/api"
 
 export const EVENTS_PATH = "/api/events"
 export const SNAPSHOT_EVENT = "snapshot"
@@ -14,6 +17,16 @@ export const NODES_EVENT = "nodes"
 /** The last event of a stream the server ended at its age, to be opened
  * again at once. */
 export const RENEW_EVENT = "renew"
+/** The server's version and process, first on every stream. */
+export const INFO_EVENT = "info"
+/** A node's projects, as it lists them. */
+export const PROJECTS_EVENT = "projects"
+/** A node's session list may have changed: its clock moved. */
+export const SESSIONS_EVENT = "sessions"
+/** The terminals a node runs. */
+export const TERMINALS_EVENT = "terminals"
+/** Whether a project's browser runs, its pages, and how its install goes. */
+export const BROWSER_EVENT = "browser"
 const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
@@ -71,10 +84,23 @@ const nodePresenceSchema = z.object({
 /** Whether a node is linked, whether it was revoked, and each instance's policy. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>
 
+export interface BrowserNews {
+  node: NodeId
+  project: string
+  running: boolean
+  tabs: Tab[]
+  install: InstallProgress
+}
+
 export type StreamEvent =
+  | { kind: typeof INFO_EVENT; info: ServerInfo }
   | { kind: typeof SNAPSHOT_EVENT; sessions: SessionStatus[] }
   | { kind: typeof STATUS_EVENT; status: SessionStatus }
   | { kind: typeof NODE_EVENT; presences: NodePresence[] }
+  | { kind: typeof PROJECTS_EVENT; node: NodeId; tree: Project[] }
+  | { kind: typeof SESSIONS_EVENT; node: NodeId; clock: number }
+  | { kind: typeof TERMINALS_EVENT; node: NodeId; terminals: TerminalInfo[] }
+  | { kind: typeof BROWSER_EVENT; browser: BrowserNews }
   | { kind: typeof RENEW_EVENT }
 
 /** The presences among `values` that have a node event's shape, as one
@@ -109,7 +135,9 @@ export function parseEvents(text: string): { events: StreamEvent[]; rest: string
       continue
     }
     const value: unknown = JSON.parse(data.join("\n"))
-    if (name === SNAPSHOT_EVENT) {
+    if (name === INFO_EVENT) {
+      events.push({ kind: INFO_EVENT, info: value as ServerInfo })
+    } else if (name === SNAPSHOT_EVENT) {
       events.push({ kind: SNAPSHOT_EVENT, sessions: value as SessionStatus[] })
     } else if (name === STATUS_EVENT) {
       events.push({ kind: STATUS_EVENT, status: value as SessionStatus })
@@ -117,6 +145,17 @@ export function parseEvents(text: string): { events: StreamEvent[]; rest: string
       events.push(...presenceEvents([value]))
     } else if (name === NODES_EVENT && Array.isArray(value)) {
       events.push(...presenceEvents(value))
+    } else if (name === PROJECTS_EVENT) {
+      const { node, tree } = value as { node: NodeId; tree: Project[] }
+      events.push({ kind: PROJECTS_EVENT, node, tree })
+    } else if (name === SESSIONS_EVENT) {
+      const { node, clock } = value as { node: NodeId; clock: number }
+      events.push({ kind: SESSIONS_EVENT, node, clock })
+    } else if (name === TERMINALS_EVENT) {
+      const { node, terminals } = value as { node: NodeId; terminals: TerminalInfo[] }
+      events.push({ kind: TERMINALS_EVENT, node, terminals })
+    } else if (name === BROWSER_EVENT) {
+      events.push({ kind: BROWSER_EVENT, browser: value as BrowserNews })
     } else if (name === RENEW_EVENT) {
       events.push({ kind: RENEW_EVENT })
     }
@@ -135,13 +174,15 @@ export class StreamRefused extends Error {
 }
 
 /** Reads `GET /api/events` as the signed-in browser until it ends or
- * `signal` aborts, handing on each event. EventSource cannot send the
- * device token, so the stream is read with fetch. */
+ * `signal` aborts, handing on each event, and telling `onHeard` of every
+ * chunk, keep-alive comments included. EventSource cannot send the device
+ * token, so the stream is read with fetch. */
 export async function readEvents(
   fetch: Fetch,
   storage: TokenStorage,
   signal: AbortSignal,
-  onEvent: (event: StreamEvent) => void
+  onEvent: (event: StreamEvent) => void,
+  onHeard: () => void
 ): Promise<void> {
   const token = storage.getItem(DEVICE_TOKEN)
   const response = await fetch(EVENTS_PATH, {
@@ -152,12 +193,15 @@ export async function readEvents(
     throw new StreamRefused(response.status, (await response.text()) || response.statusText)
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  signal.addEventListener("abort", () => void reader.cancel(signal.reason).catch(() => undefined), { once: true })
   let pending = ""
   for (;;) {
     const { done, value } = await reader.read()
     if (done) {
+      signal.throwIfAborted()
       return
     }
+    onHeard()
     const { events, rest } = parseEvents(pending + value)
     pending = rest
     events.forEach(onEvent)

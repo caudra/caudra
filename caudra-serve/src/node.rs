@@ -22,7 +22,7 @@ use http::StatusCode;
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, Sockets};
@@ -133,6 +133,37 @@ impl Nodes {
     }
 }
 
+/// How many times each list a node holds may have changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChangeCounts {
+    pub projects: u64,
+    pub terminals: u64,
+    pub browsers: u64,
+}
+
+/// Where a node's projects, terminals and browsers say they changed, which
+/// the event stream wakes on to list them again.
+#[derive(Clone, Default)]
+pub(crate) struct NodeChanges(Arc<watch::Sender<ChangeCounts>>);
+
+impl NodeChanges {
+    pub(crate) fn projects(&self) {
+        self.0.send_modify(|counts| counts.projects += 1);
+    }
+
+    pub(crate) fn terminals(&self) {
+        self.0.send_modify(|counts| counts.terminals += 1);
+    }
+
+    pub(crate) fn browsers(&self) {
+        self.0.send_modify(|counts| counts.browsers += 1);
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<ChangeCounts> {
+        self.0.subscribe()
+    }
+}
+
 /// What the node services of an in-process node share. `prefix` is where
 /// the hub serves them, which the URLs they hand out start with.
 pub(crate) struct NodeState {
@@ -142,7 +173,7 @@ pub(crate) struct NodeState {
     pub host: Arc<dyn AcpConnector>,
     pub terminals: Arc<Terminals>,
     pub state_dir: StateDir,
-    pub projects: Projects,
+    pub projects: Arc<Projects>,
     pub take_overs: TakeOvers,
     pub prefix: String,
     /// What a hub across a link may use besides sessions, `None` for all.

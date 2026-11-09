@@ -40,7 +40,7 @@ use tokio::task::JoinError;
 use crate::browser::Browsers;
 use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
-use crate::node::NodeState;
+use crate::node::{NodeChanges, NodeState};
 use crate::plain_text::plain;
 #[cfg(all(test, unix))]
 use crate::removals::Wait;
@@ -557,6 +557,8 @@ pub struct Projects {
     /// The server's terminals, each holding the worktree it started in.
     terminals: Arc<Terminals>,
     browsers: Arc<Browsers>,
+    /// Told as the projects, the terminals or the browsers change.
+    changes: NodeChanges,
     /// What a hub across a link may reach, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
     /// Runs while a worktree changes, at its step.
@@ -644,14 +646,16 @@ impl Projects {
     /// own, so a stop finishes them, or kills them when cut short.
     pub fn new(storage: StateDir, backend: Backend, host: Arc<dyn HostSessions>) -> Self {
         let changing = Arc::<Changing>::default();
+        let changes = NodeChanges::default();
         Self {
-            browsers: Arc::new(Browsers::new(&storage)),
+            browsers: Arc::new(Browsers::new(&storage).telling(changes.clone())),
             storage,
             backend: backend.running_apart(changing.processes.clone()),
             removals: Arc::default(),
             host,
             changing,
-            terminals: Arc::default(),
+            terminals: Arc::new(Terminals::new(changes.clone())),
+            changes,
             roots: None,
             #[cfg(test)]
             pause: None,
@@ -680,14 +684,17 @@ impl Projects {
         cache: PathBuf,
         allow_unsandboxed: bool,
     ) -> Self {
-        self.browsers =
-            Arc::new(Browsers::new(&self.storage).configured(executable, cache, allow_unsandboxed));
+        self.browsers = Arc::new(
+            Browsers::new(&self.storage)
+                .configured(executable, cache, allow_unsandboxed)
+                .telling(self.changes.clone()),
+        );
         self
     }
 
     #[cfg(test)]
     pub(crate) fn with_browsers(mut self, browsers: Browsers) -> Self {
-        self.browsers = Arc::new(browsers);
+        self.browsers = Arc::new(browsers.telling(self.changes.clone()));
         self
     }
 
@@ -695,10 +702,15 @@ impl Projects {
         Arc::clone(&self.browsers)
     }
 
+    /// Where the projects, the terminals and the browsers tell they changed.
+    pub(crate) fn changes(&self) -> &NodeChanges {
+        &self.changes
+    }
+
     /// Lists, adds and opens terminals in only what lies under `roots`, as
     /// a node that serves its hubs does.
     pub(crate) fn within(mut self, roots: Arc<Roots>) -> Self {
-        self.terminals = Arc::new(Terminals::within(Arc::clone(&roots)));
+        self.terminals = Arc::new(Terminals::within(Arc::clone(&roots), self.changes.clone()));
         self.roots = Some(roots);
         self
     }
@@ -875,6 +887,7 @@ impl Projects {
                 }
             },
         )?;
+        self.changes.projects();
         let id = path_id(&root);
         self.project(&id)
     }
@@ -911,6 +924,7 @@ impl Projects {
                 carry: false,
             },
         )?;
+        self.changes.projects();
         let visible = self.host.session_visibility().snapshot(&self.storage)?;
         if let Err(error) = recorded::reconcile_repository_where(&self.storage, &repository, |id| {
             visible.contains(id)
@@ -1000,9 +1014,10 @@ impl Projects {
             branch: worktree.branch,
             changes: Changes::None,
         };
-        if let Err(error) = Removal::prepare(&self.backend, &request)
-            .and_then(|(removal, _)| removal.run(&self.backend))
-        {
+        let removed = Removal::prepare(&self.backend, &request)
+            .and_then(|(removal, _)| removal.run(&self.backend));
+        self.changes.projects();
+        if let Err(error) = removed {
             if request.root.is_dir()
                 && let Err(forgetting) =
                     recorded::forget_leaving(&self.storage, &request.root, &remembered)
@@ -3040,6 +3055,20 @@ mod tests {
         let error = projects.create(&added.id, Some(BRANCH), None).unwrap_err();
 
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    }
+
+    #[test]
+    fn adding_a_project_and_creating_a_worktree_tell_the_projects_changed() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let mut changes = fixture.projects.changes().subscribe();
+
+        fixture.projects.add(&main).unwrap();
+        assert!(changes.has_changed().unwrap());
+        let added = changes.borrow_and_update().projects;
+        fixture.create(&main, None);
+
+        assert!(changes.borrow().projects > added);
     }
 
     #[test]

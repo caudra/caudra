@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 import type { AppState, TokenStorage } from "@/store"
 import type { DomFallbackReason, Tab, ViewerKind } from "@/browser/schema"
 import { browserProjectKey } from "@/center/model"
+import type { BrowserNews } from "@/events/stream"
 import type { NodeId } from "@/lib/node"
 
 const VIEW_KEY = "caudra-browser-view"
@@ -17,6 +18,10 @@ export interface BrowserState {
   /** Records the pages `project`'s browser has open. A page new to the
    * layout opens behind the shown tab, and a page gone closes its tab. */
   reportBrowserPages: (node: NodeId, project: string, pages: Tab[]) => void
+  /** What the event stream last told of each project's browser, by
+   * `browserProjectKey`. */
+  browserNews: Record<string, BrowserNews>
+  hearBrowser: (news: BrowserNews) => void
 }
 
 export function createBrowserSlice(
@@ -54,6 +59,9 @@ export function createBrowserSlice(
           !pages.some((page) => page.id === tab.page),
         pages.map((page) => ({ kind: "browser", node, project, page: page.id }))
       )
-    }
+    },
+    browserNews: {},
+    hearBrowser: (news) =>
+      set((state) => ({ browserNews: { ...state.browserNews, [browserProjectKey(news.node, news.project)]: news } })),
   })
 }

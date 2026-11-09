@@ -26,7 +26,7 @@ export function SessionRow({
 }) {
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
-  const held = useApp((state) => Object.hasOwn(state.held, session.id))
+  const held = useApp((state) => !state.statusLive && Object.hasOwn(state.held, session.id))
   const status = useApp((state) =>
     Object.hasOwn(state.statuses, session.id) ? state.statuses[session.id] : undefined
   )

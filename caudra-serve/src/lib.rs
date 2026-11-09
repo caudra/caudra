@@ -468,6 +468,13 @@ impl Server {
         let stop_deadline = socket_limits.stop_deadline;
         let sockets = Arc::new(Sockets::new(socket_limits));
         let terminals = projects.terminals();
+        let projects = Arc::new(projects);
+        let info = ServerInfo {
+            version: VERSION.to_owned(),
+            pid: process::id(),
+            started_at: Timestamp::now(),
+            ephemeral: state_dir.is_ephemeral(),
+        };
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name(THREAD_NAME)
@@ -481,6 +488,8 @@ impl Server {
                 Arc::clone(&acp),
                 state_dir.clone(),
                 links.as_ref().ok().cloned(),
+                &info,
+                Arc::clone(&projects),
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
@@ -520,12 +529,7 @@ impl Server {
         });
         let router = routes::router(AppState {
             auth: Arc::clone(&auth),
-            info: ServerInfo {
-                version: VERSION.to_owned(),
-                pid: process::id(),
-                started_at: Timestamp::now(),
-                ephemeral: state_dir.is_ephemeral(),
-            },
+            info,
             docs,
             stop: stop.clone(),
             sockets,

@@ -45,7 +45,7 @@ use crate::node::NodeState;
 use crate::projects::project_id;
 
 pub use reach::over_socket_reach;
-pub(crate) use service::Browsers;
+pub(crate) use service::{BrowserState, Browsers};
 
 use reach::{AGENT_CALL_TIMEOUT, InProcess};
 

@@ -88,7 +88,7 @@ export interface ProjectsApi {
 const JSON_BODY = { "Content-Type": "application/json" }
 
 /** What `node` listed, naming the node when it is not the server's own. */
-function placed(project: Project, node: NodeId, instance?: string): Project {
+export function placed(project: Project, node: NodeId, instance?: string): Project {
   if (node === SELF_NODE) return project
   return { ...project, node, instance, worktrees: project.worktrees?.map((tree) => ({ ...tree, node, instance })) ?? null }
 }

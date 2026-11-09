@@ -2,7 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { instanceKey, selectTarget } from "@/nodes/routing"
-import { covers, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { covers, placed, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -31,10 +31,12 @@ export interface ProjectsState {
   refusals: Record<string, string>
   /** Lists the projects of the server's own node and of every linked machine. */
   refreshProjects: () => Promise<void>
-  /** Lists the projects of `node`, the server's own unless given, again
-   * when they are listed and none holds `cwd`, so a session opened in a
-   * repository the list has not seen gets its files. A linked node's are
-   * listed the first time too. */
+  /** Shows the projects the event stream told `node` lists. */
+  hearProjects: (node: NodeId, tree: Project[]) => void
+  /** Lists the projects of a linked `node` again when none holds `cwd`, so
+   * a session opened in a repository the list has not seen gets its files,
+   * or when they were never listed. The event stream keeps the server's
+   * own node's projects current. */
   refreshProjectsFor: (cwd: string, node?: NodeId) => Promise<void>
   /** Lists the project `path` is in on `node` from now on and picks it.
    * False when the node refused, which `refusals` then names. */
@@ -119,12 +121,19 @@ export function createProjectsSlice(
       projectsError: null,
       refusals: {},
       refreshProjects,
+      hearProjects: (node, tree) => {
+        if (node === SELF_NODE) {
+          listing++
+          set({ projectTree: tree, projectsError: null })
+        } else {
+          set({ nodeProjects: { ...get().nodeProjects, [node]: tree.map((project) => placed(project, node)) } })
+        }
+      },
       refreshProjectsFor: async (cwd, node = SELF_NODE) => {
+        if (node === SELF_NODE) return
         const listed = projectsOf(get(), node)
-        if (node !== SELF_NODE && listed === null) {
+        if (listed === null || !covers(listed, cwd)) {
           await refreshNodeProjects(node)
-        } else if (listed !== null && !covers(listed, cwd)) {
-          await refreshProjectsOf(node)
         }
       },
       dismissRefusal,
@@ -167,8 +176,6 @@ export function createProjectsSlice(
         }
         if (get().group?.root === worktree.root) {
           get().pickProject(null)
-        } else {
-          void get().refreshSessions()
         }
         await refreshProjectsOf(node)
         return true

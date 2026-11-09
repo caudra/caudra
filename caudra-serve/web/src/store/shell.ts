@@ -5,7 +5,6 @@ import type { AppState } from "@/store"
 export const DEVICE_TOKEN = "caudra-device-token"
 export const INFO_PATH = "/api/info"
 export const LOGIN_PATH = "/auth/login"
-export const POLL_INTERVAL_MS = 2000
 const REQUEST_TIMEOUT_MS = 2000
 export const UNAUTHORIZED = 401
 export const SIGNED_OUT = "This browser is signed out"
@@ -28,8 +27,14 @@ export interface ShellState {
   /** The server last seen online, kept while it is unreachable. */
   info: ServerInfo | null
   refusal: string | null
+  /** Why the server refused this page's event stream, while it does. */
+  streamRefusal: string | null
   connect: (code: string | null) => Promise<void>
   refresh: () => Promise<void>
+  /** What the event stream found: the server online, unreachable, refusing
+   * the stream for `reason`, or this browser signed out. */
+  reached: (connection: Connection, reason?: string) => void
+  /** Follows the event stream until the returned stop. */
   watch: () => () => void
 }
 
@@ -68,19 +73,6 @@ export function createShellSlice(
 ): StateCreator<AppState, [], [], ShellState> {
   return (set, get) => {
     let latest = 0
-    let watching = false
-    let timer: ReturnType<typeof setInterval> | null = null
-
-    /** A signed-out browser polls nothing until a sign-in link brings it back. */
-    function schedule() {
-      const polling = watching && get().connection !== "signed-out"
-      if (polling && timer === null) {
-        timer = setInterval(() => void check(false), POLL_INTERVAL_MS)
-      } else if (!polling && timer !== null) {
-        clearInterval(timer)
-        timer = null
-      }
-    }
 
     function unreachable(error: unknown): Outcome {
       console.debug("Caudra server unreachable", error)
@@ -88,8 +80,8 @@ export function createShellSlice(
     }
 
     /**
-     * A refusal answers the link just opened, so a poll that changes the
-     * connection afterwards supersedes it.
+     * A refusal answers the link just opened, so a check or the event stream
+     * changing the connection afterwards supersedes it.
      */
     function settle(outcome: Outcome, keepRefusal: boolean) {
       const superseded = !keepRefusal && outcome.connection !== get().connection
@@ -145,31 +137,35 @@ export function createShellSlice(
         storage.removeItem(DEVICE_TOKEN)
       }
       settle(outcome, keepRefusal)
-      schedule()
     }
 
     return {
       connection: "connecting",
       info: null,
       refusal: null,
+      streamRefusal: null,
       connect: async (code) => {
         try {
           set({ refusal: code === null ? null : await signIn(code) })
         } catch (error) {
           set({ ...unreachable(error), refusal: null })
-          schedule()
           return
         }
         await check(true)
       },
       refresh: () => check(false),
-      watch: () => {
-        watching = true
-        schedule()
-        return () => {
-          watching = false
-          schedule()
+      reached: (connection, reason) => {
+        if (connection === "signed-out") {
+          void check(false)
+          return
         }
+        latest++
+        settle({ connection }, false)
+        set({ streamRefusal: reason ?? null })
+      },
+      watch: () => {
+        get().followEvents()
+        return () => get().stopEvents()
       },
     }
   }

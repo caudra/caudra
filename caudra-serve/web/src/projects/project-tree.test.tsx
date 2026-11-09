@@ -230,16 +230,13 @@ test("picking a worktree lists the sessions in its directory, and its new chat o
   expect(newSession.mock.calls).toEqual([[MAIN, undefined, SELF_NODE]])
 })
 
-test("a project added by path is listed and picked", async () => {
-  const listed: Project[] = []
-  const { store, container, changes } = await shown(listed, () => {
-    listed.push(NOT_GIT)
-    return Response.json(NOT_GIT, { status: 201 })
-  })
+test("a project added by path is picked, and listed once the event stream tells it", async () => {
+  const { store, container, changes } = await shown([], () => Response.json(NOT_GIT, { status: 201 }))
 
   click(container, '[data-testid="add-project"]')
   type(container, '[data-testid="add-project-form"]', NOTES)
   await settle()
+  act(() => store.getState().hearProjects(SELF_NODE, [NOT_GIT]))
 
   expect(changes()).toEqual([{ path: PROJECTS_PATH, method: "POST", body: { path: NOTES } }])
   expect(store.getState().group).toEqual(projectGroup(NOT_GIT))
@@ -295,20 +292,6 @@ test("removing the picked worktree picks every project again", async () => {
   expect(container.querySelector(REFUSAL)).toBeNull()
 })
 
-test("removing a worktree that is not picked lists the picked project's sessions again", async () => {
-  const { store, container, listed } = await shown([APP])
-  act(() => store.getState().pickProject(APP_GROUP))
-  await settle()
-  const before = listed().length
-
-  click(container, '[data-testid="remove-worktree"]')
-  click(container, '[data-testid="confirm-remove"]')
-  await settle()
-
-  expect(store.getState().group).toEqual(APP_GROUP)
-  expect(listed().slice(before)).toEqual([APP_GROUP.sessions])
-})
-
 test.each([
   ["dirty files", CONFLICT, DIRTY],
   ["a held session", CONFLICT, HELD],
@@ -353,18 +336,22 @@ test.each([
   ["a project outside git", `${NOTES}/drafts`, false],
   ["a sibling sharing the root's prefix", `${MAIN}-old`, true],
   ["a repository the list has not seen", UNSEEN, true],
-])("a session opened in %s lists the projects again only when none holds it", async (_, cwd, again) => {
-  const { store, asked } = projectsStore(listing([APP, NOT_GIT, UNSEEN_PROJECT]))
-  store.setState({ projectTree: [APP, NOT_GIT] })
+])("a session opened in %s on a linked machine lists its projects again only when none holds it", async (_, cwd, again) => {
+  const remotePath = instancePath(projectsPath(NODE), REMOTE_NODE.instances[0]?.instance)
+  const { store, asked } = projectsStore((request) => (request.path === remotePath ? Response.json([APP, NOT_GIT, UNSEEN_PROJECT]) : Response.json([])))
+  store.setState({ nodeListing: { kind: "listed", nodes: [REMOTE_NODE] }, nodeProjects: { [NODE]: [APP, NOT_GIT] } })
 
-  await store.getState().refreshProjectsFor(cwd)
+  await store.getState().refreshProjectsFor(cwd, NODE)
 
-  expect(asked.filter((request) => request.path === PROJECTS_PATH)).toHaveLength(again ? 1 : 0)
-  expect(store.getState().projectTree).toEqual(again ? [APP, NOT_GIT, UNSEEN_PROJECT] : [APP, NOT_GIT])
+  expect(asked.filter((request) => request.path === remotePath)).toHaveLength(again ? 1 : 0)
+  expect(store.getState().nodeProjects[NODE]!.map((project) => project.id)).toEqual(
+    (again ? [APP, NOT_GIT, UNSEEN_PROJECT] : [APP, NOT_GIT]).map((project) => project.id)
+  )
 })
 
-test("a session opened before the first list asks for none of its own", async () => {
+test("a session opened on the server's own node asks for no projects, which the event stream tells", async () => {
   const { store, asked } = projectsStore(listing([UNSEEN_PROJECT]))
+  store.setState({ projectTree: [APP] })
 
   await store.getState().refreshProjectsFor(UNSEEN)
 

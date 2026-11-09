@@ -1,12 +1,12 @@
-import { afterEach, expect, jest, test } from "bun:test"
+import { expect, test } from "bun:test"
 
+import { EVENTS_PATH } from "@/events/stream"
 import { serverSummary, serverVersion } from "@/lib/server-status"
 import {
   createAppStore,
   DEVICE_TOKEN,
   INFO_PATH,
   LOGIN_PATH,
-  POLL_INTERVAL_MS,
   UNAUTHORIZED,
   type Fetch,
   type ServerInfo,
@@ -25,11 +25,10 @@ const USED_CODE = "used-code"
 const FRESH_CODE = "fresh-code"
 const REFUSED = "This sign-in link was used already or has expired."
 const FORBIDDEN = 403
-const QUIET_POLLS = 5
 const OK = 200
 
 function server() {
-  const state = { up: true, status: OK, infoRequests: 0 }
+  const state = { up: true, status: OK }
   const fetch: Fetch = async (path, init) => {
     if (!state.up) {
       throw new TypeError(OFFLINE)
@@ -40,8 +39,10 @@ function server() {
         ? Response.json({ token: TOKEN })
         : new Response(REFUSED, { status: FORBIDDEN })
     }
+    if (path === EVENTS_PATH) {
+      return new Promise<Response>(() => undefined)
+    }
     expect(path).toBe(INFO_PATH)
-    state.infoRequests++
     return Response.json(INFO, { status: state.status })
   }
   return { state, fetch }
@@ -68,15 +69,6 @@ function storage(token: string | null) {
     removeItem: (key: string) => void items.delete(key),
   }
 }
-
-/** Lets a poll a timer started finish: fake timers leave immediates alone. */
-function settled(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve))
-}
-
-afterEach(() => {
-  jest.useRealTimers()
-})
 
 test("the connection follows the server down and back up", async () => {
   const { state, fetch } = server()
@@ -124,7 +116,7 @@ test("a refused link opened while signed out stays shown", async () => {
   })
 })
 
-test("a poll that signs the browser out drops an earlier refusal", async () => {
+test("a check that signs the browser out drops an earlier refusal", async () => {
   const { state, fetch } = server()
   const store = createShellStore(fetch, storage(TOKEN))
   await store.getState().connect(USED_CODE)
@@ -134,36 +126,6 @@ test("a poll that signs the browser out drops an earlier refusal", async () => {
   await store.getState().refresh()
 
   expect(store.getState()).toMatchObject({ connection: "signed-out", refusal: null })
-})
-
-test("polling stops on a 401, resumes after a link, and ends on unwatch", async () => {
-  jest.useFakeTimers()
-  const { state, fetch } = server()
-  const store = createShellStore(fetch, storage(TOKEN))
-  await store.getState().connect(null)
-  const unwatch = store.getState().watch()
-  async function polls(count: number): Promise<number> {
-    const before = state.infoRequests
-    for (let interval = 0; interval < count; interval++) {
-      jest.advanceTimersByTime(POLL_INTERVAL_MS)
-      await settled()
-    }
-    return state.infoRequests - before
-  }
-
-  expect(await polls(1)).toBe(1)
-  state.status = UNAUTHORIZED
-  expect(await polls(1)).toBe(1)
-  expect(store.getState().connection).toBe("signed-out")
-  expect(await polls(QUIET_POLLS)).toBe(0)
-
-  state.status = OK
-  await store.getState().connect(FRESH_CODE)
-  expect(await polls(QUIET_POLLS)).toBe(QUIET_POLLS)
-  expect(store.getState().connection).toBe("online")
-
-  unwatch()
-  expect(await polls(QUIET_POLLS)).toBe(0)
 })
 
 test("a refused token signs the browser out and is forgotten", async () => {

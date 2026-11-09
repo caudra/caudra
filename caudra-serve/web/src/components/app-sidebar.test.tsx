@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { AppSidebar } from "@/components/app-sidebar"
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { EVENTS_PATH } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { NO_PROJECTS } from "@/projects/project-tree"
 import { NO_SESSIONS } from "@/sessions/session-list"
@@ -50,7 +51,7 @@ const ids = (sessions: ListedSession[]) => sessions.map((session) => session.id)
 /** A store whose server is reachable, its chat as `chatConnection` says. */
 function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore {
   const store = createAppStore({
-    fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
+    fetch: (async (path: string) => (path === EVENTS_PATH ? new Promise(() => undefined) : Response.json([]))) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -65,6 +66,8 @@ function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore
 /** Lets every answer on its way land, and the sidebar render what it says. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
+/** Mounts the sidebar, and lists the sessions as the event stream's
+ * opening has it. */
 function mountSidebar(store: AppStore): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
@@ -79,6 +82,7 @@ function mountSidebar(store: AppStore): HTMLElement {
       </StoreContext.Provider>
     )
   )
+  void store.getState().refreshSessions()
   return container
 }
 
@@ -190,7 +194,6 @@ test("opening a session the list does not hold lists again", async () => {
 
 const listAgain: [string, "open" | "reconnecting", (store: AppStore, container: HTMLElement) => void][] = [
   ["the refresh button", "open", (_, container) => click(container, REFRESH_BUTTON)],
-  ["a reconnect", "reconnecting", (store) => act(() => store.setState({ chatConnection: "open" }))],
 ]
 
 test.each(listAgain)("a page asked for before %s lists again leaves the new list as it is", async (_, chat, again) => {

@@ -357,7 +357,7 @@ impl TestNode {
                 host: Arc::clone(&agent) as Arc<dyn AcpConnector>,
                 terminals: projects.terminals(),
                 state_dir: state_dir.clone(),
-                projects,
+                projects: Arc::new(projects),
                 take_overs: TakeOvers::new(feed.terminals()),
                 prefix,
                 policy: None,

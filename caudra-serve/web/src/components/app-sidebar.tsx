@@ -13,15 +13,12 @@ import { ProjectTree } from "@/projects/project-tree"
 import { SearchBox, SessionList } from "@/sessions/session-list"
 import { linkedMachines, useApp } from "@/store"
 
-/** Lists the sessions and projects again once the server is reachable,
- * once the chat reconnects, and when the page comes back into focus, so a
- * session a terminal let go of, or a worktree it made, shows; the nodes
- * once the server is reachable, which the event stream then keeps
- * current; the projects when a machine links; and the sessions when one
+/** Lists the nodes once the server is reachable, which the event stream
+ * then keeps current, as it does the sessions and the server's own
+ * projects; the projects when a machine links; and the sessions when one
  * opens that the list does not hold. */
 function useListedSessions() {
   const online = useApp((state) => state.connection === "online")
-  const chatOpen = useApp((state) => state.chatConnection === "open")
   const activeSessionId = useApp((state) => state.activeSessionId)
   const unlisted = useApp(
     (state) =>
@@ -39,12 +36,6 @@ function useListedSessions() {
     }
   }, [online, refreshNodes])
   useEffect(() => {
-    if (online) {
-      void refreshSessions()
-      void refreshProjects()
-    }
-  }, [online, chatOpen, refreshSessions, refreshProjects])
-  useEffect(() => {
     if (online && linked !== "") {
       void refreshProjects()
     }
@@ -56,17 +47,6 @@ function useListedSessions() {
       void refreshSessions()
     }
   }, [activeSessionId])
-  useEffect(() => {
-    if (!online) {
-      return
-    }
-    const refreshed = () => {
-      void refreshSessions()
-      void refreshProjects()
-    }
-    window.addEventListener("focus", refreshed)
-    return () => window.removeEventListener("focus", refreshed)
-  }, [online, refreshSessions, refreshProjects])
 }
 
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {

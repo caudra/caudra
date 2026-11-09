@@ -1,18 +1,35 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
+import { browserProjectKey } from "@/center/model"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { NODES_PATH, type LinkedNode, type NodePolicy } from "@/nodes/api"
+import type { Project } from "@/projects/api"
 import {
+  BROWSER_EVENT,
+  INFO_EVENT,
   NODE_EVENT,
   NODES_EVENT,
+  PROJECTS_EVENT,
   RENEW_EVENT,
+  SESSIONS_EVENT,
   SNAPSHOT_EVENT,
   STATUS_EVENT,
   EVENTS_PATH,
+  TERMINALS_EVENT,
+  type BrowserNews,
   type NodePresence,
   type SessionStatus,
 } from "@/events/stream"
-import { createAppStore, machineOf, STATUS_RETRY_FIRST_MS, STATUS_RETRY_MAX_MS, UNAUTHORIZED } from "@/store"
+import {
+  createAppStore,
+  machineOf,
+  STATUS_RETRY_FIRST_MS,
+  STATUS_RETRY_MAX_MS,
+  STREAM_SILENCE_MS,
+  UNAUTHORIZED,
+  type ServerInfo,
+} from "@/store"
+import type { TerminalInfo } from "@/terminal/api"
 
 const SERVER_BUSY = 503
 const BUSY_REASON = "too many Caudra tabs are open on this server. Close one and reload"
@@ -34,6 +51,10 @@ const LINKED: LinkedNode = {
   last_seen: SEEN,
   revoked_at: null,
 }
+const INFO: ServerInfo = { version: "0.2.0", pid: 42, started_at: "2026-11-09T00:00:00Z", ephemeral: false }
+const PROJECT: Project = { id: "p1", root: "/work/p1", name: "p1", worktrees: null, sessions: [] }
+const TERMINAL: TerminalInfo = { id: 1, cwd: "/work/p1", command: null, exited: false }
+const NEWS: BrowserNews = { node: SELF_NODE, project: PROJECT.id, running: true, tabs: [], install: { state: "idle" } }
 const SHARED_REVISION = 1
 const POLICY: NodePolicy = {
   revision: SHARED_REVISION,
@@ -78,9 +99,11 @@ function stream() {
 }
 
 /** A store whose event stream answers each request with the next of
- * `answers`, and whose timers wait for the test to run them. */
+ * `answers`, and whose timers wait for the test to run them: `silences`
+ * the watchdogs of a stream's silence, `timers` its reconnects. */
 function statusStore(answers: (() => Promise<Response>)[]) {
   const timers: { ms: number; run: () => void }[] = []
+  const silences: { ms: number; run: () => void }[] = []
   const store = createAppStore({
     fetch: (async (path: string) => {
       expect(path).toBe(EVENTS_PATH)
@@ -96,12 +119,13 @@ function statusStore(answers: (() => Promise<Response>)[]) {
     schedule: (flush) => queueMicrotask(flush),
     newPromptId: () => crypto.randomUUID(),
     setTimeout: (run, ms) => {
-      timers.push({ ms, run })
+      if (ms === STREAM_SILENCE_MS) silences.push({ ms, run })
+      else if (ms >= STATUS_RETRY_FIRST_MS && ms <= STATUS_RETRY_MAX_MS) timers.push({ ms, run })
       return () => undefined
     },
   })
   store.setState({ refreshProjects: async () => undefined, refreshSessions: async () => undefined })
-  return { store, timers }
+  return { store, timers, silences }
 }
 
 const turn = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -173,51 +197,75 @@ test("a session open nowhere drops out", async () => {
   await until(() => !Object.hasOwn(store.getState().statuses, "s1"))
 })
 
-test("holder changes refresh session and project lists, ordinary activity does not", async () => {
+test("what the stream tells of the server, its projects, terminals and browsers reaches the page", async () => {
   const opened = stream()
   const { store } = statusStore([async () => opened.response])
-  let projects = 0
-  let sessions = 0
-  store.setState({
-    refreshProjects: async () => { projects++ },
-    refreshSessions: async () => { sessions++ },
-  })
   store.getState().followEvents()
-  opened.send(frame(SNAPSHOT_EVENT, [status("s1", "working")]))
-  opened.send(frame(STATUS_EVENT, status("s1", "idle")))
-  await until(() => store.getState().statuses.s1?.state === "idle")
-  expect([projects, sessions]).toEqual([0, 0])
-  opened.send(frame(STATUS_EVENT, status("s1", null, null)))
-  await until(() => !Object.hasOwn(store.getState().statuses, "s1"))
-  expect([projects, sessions]).toEqual([1, 1])
-  opened.send(frame(STATUS_EVENT, status("s1", "idle", "terminal")))
-  await until(() => store.getState().statuses.s1?.holder === "terminal")
-  expect([projects, sessions]).toEqual([2, 2])
-  store.getState().stopEvents()
+  opened.send(frame(INFO_EVENT, INFO))
+  opened.send(frame(SNAPSHOT_EVENT, []))
+  opened.send(frame(PROJECTS_EVENT, { node: SELF_NODE, tree: [PROJECT] }))
+  opened.send(frame(TERMINALS_EVENT, { node: SELF_NODE, terminals: [TERMINAL] }))
+  opened.send(frame(BROWSER_EVENT, NEWS))
+  await until(() => Object.keys(store.getState().browserNews).length === 1)
+
+  expect(store.getState()).toMatchObject({
+    connection: "online",
+    info: INFO,
+    projectTree: [PROJECT],
+    terminals: [TERMINAL],
+    browserNews: { [browserProjectKey(SELF_NODE, NEWS.project)]: NEWS },
+  })
 })
 
-test("a session told open before it was saved refreshes the lists again once it is saved", async () => {
+test("sessions are listed again only when a node's clock moved, and not for a renewed stream's opening", async () => {
+  const first = stream()
+  const second = stream()
+  const { store } = statusStore([async () => first.response, async () => second.response])
+  const heard: string[] = []
+  store.setState({ hearSessions: (node) => void heard.push(node) })
+  store.getState().followEvents()
+  first.send(frame(SNAPSHOT_EVENT, []))
+  first.send(frame(SESSIONS_EVENT, { node: SELF_NODE, clock: 1 }))
+  first.send(frame(SESSIONS_EVENT, { node: SELF_NODE, clock: 1 }))
+  first.send(frame(SESSIONS_EVENT, { node: SELF_NODE, clock: 2 }))
+  first.send(frame(RENEW_EVENT, {}))
+  first.end()
+  second.send(frame(SNAPSHOT_EVENT, []))
+  second.send(frame(SESSIONS_EVENT, { node: SELF_NODE, clock: 2 }))
+  second.send(frame(SESSIONS_EVENT, { node: SELF_NODE, clock: 3 }))
+  await until(() => heard.length === 3)
+  await settled()
+
+  expect(heard).toEqual([SELF_NODE, SELF_NODE, SELF_NODE])
+})
+
+test("the stream sets the connection: online with its snapshot, unreachable once it drops, and the server's reason when refused", async () => {
   const opened = stream()
-  const { store } = statusStore([async () => opened.response])
-  let projects = 0
-  let sessions = 0
-  store.setState({
-    refreshProjects: async () => { projects++ },
-    refreshSessions: async () => { sessions++ },
-  })
+  const { store, timers } = statusStore([async () => opened.response, async () => new Response(BUSY_REASON, { status: SERVER_BUSY })])
+  const stop = store.getState().watch()
+  opened.send(frame(SNAPSHOT_EVENT, []))
+  await until(() => store.getState().connection === "online")
+
+  opened.end()
+  await until(() => store.getState().connection === "unreachable")
+  expect(store.getState().streamRefusal).toBeNull()
+  timers.at(-1)!.run()
+  await until(() => store.getState().streamRefusal === BUSY_REASON)
+  expect(store.getState().connection).toBe("unreachable")
+  stop()
+})
+
+test("a stream silent for twice the keep-alive is dropped and opened again", async () => {
+  const opened = stream()
+  const { store, timers, silences } = statusStore([async () => opened.response])
   store.getState().followEvents()
   opened.send(frame(SNAPSHOT_EVENT, []))
-  opened.send(frame(STATUS_EVENT, status("s1", "idle", "terminal")))
-  await until(() => store.getState().statuses.s1?.holder === "terminal")
-  expect([projects, sessions]).toEqual([1, 1])
+  await until(() => store.getState().statusLive)
 
-  opened.send(frame(STATUS_EVENT, { ...status("s1", "idle", "terminal"), saved: true }))
-  await until(() => store.getState().statuses.s1?.saved === true)
-  expect([projects, sessions]).toEqual([2, 2])
-  opened.send(frame(STATUS_EVENT, { ...status("s1", "working", "terminal"), saved: true }))
-  await until(() => store.getState().statuses.s1?.state === "working")
-  expect([projects, sessions]).toEqual([2, 2])
-  store.getState().stopEvents()
+  silences.at(-1)!.run()
+  await until(() => !store.getState().statusLive)
+
+  expect(timers.at(-1)!.ms).toBe(STATUS_RETRY_FIRST_MS)
 })
 
 test("reconnects back off to a cap, and start over once a stream opens", async () => {

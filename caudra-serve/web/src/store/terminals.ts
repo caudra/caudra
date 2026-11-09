@@ -57,7 +57,11 @@ export interface TerminalsState {
    * that runs them for this server. */
   terminals: TerminalInfo[]
   terminalError: string | null
+  /** Lists the terminals of the linked machines; the event stream tells
+   * the server's own. */
   refreshTerminals: () => Promise<void>
+  /** Shows the terminals the event stream told `node` runs. */
+  hearTerminals: (node: NodeId, terminals: TerminalInfo[]) => void
   /** Starts a terminal in `cwd` on `node`, the server's own unless given,
    * running the server's Caudra on session `resume` when there is one, and
    * shows it in a tab. */
@@ -202,22 +206,9 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       })
     }
 
-    /** Lists the terminals of the server's own node and of every linked
-     * machine that runs them, and gives each its tab. A node that does not
-     * answer keeps what it listed before; the server's own says why. */
-    async function refreshTerminals() {
-      const nodes = [SELF_NODE, ...linkedMachines(get()).filter(servesTerminals).map((node) => node.id)]
-      const lists = await Promise.allSettled(nodes.map((node) => api(node).list()))
-      const before = get().terminals
-      const listed = nodes.map((node, index) => {
-        const list = lists[index]!
-        return list.status === "fulfilled" ? list.value : before.filter((terminal) => nodeOf(terminal) === node)
-      })
-      const unasked = before.filter((terminal) => !nodes.includes(nodeOf(terminal)))
-      const terminals = [...listed.flat(), ...unasked]
-      const own = lists[0]!
-      set({ terminals, terminalError: own.status === "rejected" ? message(own.reason) : null })
-      const answered = nodes.filter((_, index) => lists[index]!.status === "fulfilled")
+    /** Gives each terminal shown its tab, and closes the tabs of those
+     * `answered` nodes no longer run. */
+    function reconcile(answered: NodeId[]) {
       const shown = shownTerminals(get())
       get().reconcileCenterTabs(
         (tab) =>
@@ -228,10 +219,31 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       )
     }
 
+    /** Lists the terminals of every linked machine that runs them. One that
+     * does not answer keeps what it listed before. */
+    async function refreshTerminals() {
+      const nodes = linkedMachines(get()).filter(servesTerminals).map((node) => node.id)
+      const lists = await Promise.allSettled(nodes.map((node) => api(node).list()))
+      const answered = nodes.filter((_, index) => lists[index]!.status === "fulfilled")
+      const listed = lists.flatMap((list) => (list.status === "fulfilled" ? list.value : []))
+      set({ terminals: [...get().terminals.filter((terminal) => !answered.includes(nodeOf(terminal))), ...listed] })
+      reconcile(answered)
+    }
+
+    function hearTerminals(node: NodeId, listed: TerminalInfo[]) {
+      const others = get().terminals.filter((terminal) => nodeOf(terminal) !== node)
+      set({
+        terminals: node === SELF_NODE ? [...listed, ...others] : [...others, ...listed],
+        ...(node === SELF_NODE ? { terminalError: null } : {}),
+      })
+      reconcile([node])
+    }
+
     return {
       terminals: [],
       terminalError: null,
       refreshTerminals,
+      hearTerminals,
       openTerminal: async (cwd, resume, node = SELF_NODE) => {
         try {
           const terminal = await api(node).open(cwd, resume)

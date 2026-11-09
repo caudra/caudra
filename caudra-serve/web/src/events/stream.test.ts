@@ -1,12 +1,30 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
-import { NODE_EVENT, NODES_EVENT, parseEvents, RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, type SessionStatus } from "@/events/stream"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import {
+  BROWSER_EVENT,
+  INFO_EVENT,
+  NODE_EVENT,
+  NODES_EVENT,
+  parseEvents,
+  PROJECTS_EVENT,
+  RENEW_EVENT,
+  SESSIONS_EVENT,
+  SNAPSHOT_EVENT,
+  STATUS_EVENT,
+  TERMINALS_EVENT,
+  type SessionStatus,
+  type StreamEvent,
+} from "@/events/stream"
 
 const WORKING: SessionStatus = { session: "s1", state: "working", subagents: [], more: 0, holder: "server" }
 const KEEP_ALIVE = ":\n\n"
 const NODE = nodeIdSchema.parse("r".repeat(43))
 const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
+const INFO = { version: "0.2.0", pid: 42, started_at: "2026-11-09T00:00:00Z", ephemeral: false }
+const PROJECT = { id: "p1", root: "/work/p1", name: "p1", worktrees: null, sessions: [] }
+const TERMINAL = { id: 1, cwd: "/work/p1", command: null, exited: false }
+const NEWS = { node: SELF_NODE, project: PROJECT.id, running: false, tabs: [], install: { state: "idle" } }
 
 function frame(name: string, data: unknown): string {
   return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
@@ -22,6 +40,16 @@ test("events split across reads are told once whole", () => {
   expect(first.events).toEqual([{ kind: SNAPSHOT_EVENT, sessions: [WORKING] }])
   expect(second.events).toEqual([{ kind: STATUS_EVENT, status: WORKING }])
   expect(second.rest).toBe("")
+})
+
+test.each([
+  [INFO_EVENT, INFO, { kind: INFO_EVENT, info: INFO }],
+  [PROJECTS_EVENT, { node: SELF_NODE, tree: [PROJECT] }, { kind: PROJECTS_EVENT, node: SELF_NODE, tree: [PROJECT] }],
+  [SESSIONS_EVENT, { node: SELF_NODE, clock: 7 }, { kind: SESSIONS_EVENT, node: SELF_NODE, clock: 7 }],
+  [TERMINALS_EVENT, { node: SELF_NODE, terminals: [TERMINAL] }, { kind: TERMINALS_EVENT, node: SELF_NODE, terminals: [TERMINAL] }],
+  [BROWSER_EVENT, NEWS, { kind: BROWSER_EVENT, browser: NEWS }],
+])("a %s event is told", (name, data, told) => {
+  expect(parseEvents(frame(name, data)).events).toEqual([told as StreamEvent])
 })
 
 test("a renewal is told", () => {

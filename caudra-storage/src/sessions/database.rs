@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, c_int};
 use std::fs::{self, File, Metadata, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
@@ -43,7 +44,7 @@ use caudra_workspace::WorkspacePath;
 use rusqlite::backup::{Backup, Progress as BackupProgress};
 use rusqlite::ffi::{self, Error as SqliteErrorCode};
 use rusqlite::limits::Limit;
-use rusqlite::types::Value as SqlValue;
+use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{
     Connection, Error as SqliteError, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension,
     Transaction, TransactionBehavior, params, params_from_iter,
@@ -2131,7 +2132,8 @@ impl SessionDatabase {
         Self::open_state_inner(state_dir, None)
     }
 
-    pub(crate) fn open_existing_state(state_dir: &StateDir) -> Result<Option<Self>, SessionError> {
+    /// [`Self::open_state`] without creating the database; `None` when there is none.
+    pub fn open_existing_state(state_dir: &StateDir) -> Result<Option<Self>, SessionError> {
         let path = state_dir.path().join(SESSIONS_DB_FILE);
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
@@ -4119,6 +4121,31 @@ impl SessionDatabase {
         Ok(self
             .connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    /// A hash of what a list of sessions shows, in the order it lists them,
+    /// which moves as a session is added, deleted, renamed, moved, pinned,
+    /// archived, or saved past another, and stays as a save keeps the order or
+    /// anything else is written. Stable within a process only.
+    pub fn listing_fingerprint(&self) -> Result<u64, SessionError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, title, cwd, model, pin_order, archived_at, workspace_source \
+             FROM sessions ORDER BY updated_at DESC, id DESC",
+        )?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        let mut hasher = DefaultHasher::new();
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                match row.get_ref(column)? {
+                    ValueRef::Null => hasher.write_u8(0),
+                    ValueRef::Integer(integer) => integer.hash(&mut hasher),
+                    ValueRef::Real(real) => real.to_bits().hash(&mut hasher),
+                    ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.hash(&mut hasher),
+                }
+            }
+        }
+        Ok(hasher.finish())
     }
 
     pub fn write_version(&self, id: CaudraId) -> Result<Option<i64>, SessionError> {
@@ -17796,6 +17823,23 @@ CREATE TABLE subagents (
             database.set_pinned(CaudraId::generate(), true),
             Err(SessionError::Storage(StorageError::NotFound(_)))
         ));
+    }
+
+    #[test_case("UPDATE sessions SET title = 'renamed'", true; "a_rename_moves_it")]
+    #[test_case("UPDATE sessions SET pin_order = 0", true; "a_pin_moves_it")]
+    #[test_case("UPDATE sessions SET archived_at = 1", true; "an_archive_moves_it")]
+    #[test_case("UPDATE sessions SET updated_at = updated_at + 1", false; "a_save_that_keeps_the_order_leaves_it")]
+    #[test_case("UPDATE sessions SET token_usage = '{\"total\":1}'", false; "usage_leaves_it")]
+    #[test_case("INSERT INTO state (scope, key, value, updated_at) VALUES ('s', 'k', '1', 0)", false; "a_state_write_leaves_it")]
+    fn the_listing_fingerprint_moves_only_with_what_a_list_shows(write: &str, moves: bool) {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        database.save(&TestSession::new(MODEL, CWD), None).unwrap();
+        let before = database.listing_fingerprint().unwrap();
+
+        database.connection.execute(write, []).unwrap();
+
+        assert_eq!(database.listing_fingerprint().unwrap() != before, moves);
     }
 
     #[test]

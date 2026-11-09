@@ -1,15 +1,19 @@
 //! `GET /api/events`: the page's event stream, as server-sent events. It tells
-//! what every live session does: a stream opens with a snapshot of every
-//! session open anywhere, the ones the server hosts and the ones a terminal
-//! of this user holds, then tells only what changed. The server's own
-//! sessions are told by its host as they change; terminals, leases, and
-//! whether the store saved each session are asked once a second, and only
-//! while a stream is open. A stream also tells each time a node links,
-//! unlinks, or is revoked.
+//! what every live session does: a stream opens with the server's info, a
+//! snapshot of every session open anywhere, the ones the server hosts and
+//! the ones a terminal of this user holds, and the node's projects,
+//! terminals, session list clock and browsers, then tells only what changed.
+//! The server's own sessions are told by its host as they change; terminals,
+//! leases, whether the store saved each session, and whether the session
+//! list changed are asked once a second, and only while a stream is open.
+//! The projects, terminals and browsers are listed again as they say they
+//! changed, and only while a stream is open. A stream also tells each time a
+//! node links, unlinks, or is revoked.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::future;
+use std::mem;
 use std::ops::Not;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -37,11 +41,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::AcpConnector;
 use crate::auth::{Principal, unauthorized};
+use crate::browser::BrowserState;
 use crate::lifetime::{Hold, Lifetime};
 use crate::link::{InstanceView, LinkHub};
-use crate::node::SELF_NODE;
-use crate::routes::AppState;
+use crate::node::{ChangeCounts, SELF_NODE};
+use crate::projects::{Project, Projects};
+use crate::routes::{AppState, ServerInfo};
 use crate::sessions::{SessionVisibility, split_holders};
+use crate::terminal::TerminalInfo;
 
 pub(crate) const EVENTS_PATH: &str = "/api/events";
 /// The most subagents a session lists; the rest it only counts.
@@ -59,10 +66,15 @@ const STREAM_BUFFER: usize = 64;
 /// much the sockets and buffers between them take from a client that
 /// stopped reading.
 const MAX_STREAM_AGE: Duration = Duration::from_secs(10 * 60);
-/// A few browser tabs each.
-const MAX_STREAMS: usize = 8;
+/// Every browser tab holds one, so many tabs across a few devices.
+const MAX_STREAMS: usize = 32;
+const INFO_EVENT: &str = "info";
 const SNAPSHOT_EVENT: &str = "snapshot";
 const STATUS_EVENT: &str = "status";
+const PROJECTS_EVENT: &str = "projects";
+const TERMINALS_EVENT: &str = "terminals";
+const SESSIONS_EVENT: &str = "sessions";
+const BROWSER_EVENT: &str = "browser";
 pub(crate) const NODE_EVENT: &str = "node";
 pub(crate) const NODES_EVENT: &str = "nodes";
 /// The last event of a stream that reached its age, which its page answers
@@ -263,6 +275,109 @@ pub(crate) struct NodePresence {
 struct Told {
     sessions: BTreeMap<CaudraId, SessionStatus>,
     nodes: BTreeMap<String, NodePresence>,
+    lists: Lists,
+}
+
+/// What the server's own node lists, each as its event tells it, `None`
+/// until first listed.
+#[derive(Clone, Default)]
+struct Lists {
+    projects: Option<Arc<str>>,
+    terminals: Option<Arc<str>>,
+    /// Moves as the session list may have changed.
+    clock: Option<u64>,
+    browsers: BTreeMap<String, BrowserState>,
+}
+
+/// A `projects` event: what `GET /projects` answers.
+#[derive(Serialize)]
+struct ProjectsTold<'a> {
+    node: &'a str,
+    tree: &'a [Project],
+}
+
+/// A `terminals` event: what `GET /terminals` answers.
+#[derive(Serialize)]
+struct TerminalsTold<'a> {
+    node: &'a str,
+    terminals: &'a [TerminalInfo],
+}
+
+/// A `sessions` event.
+#[derive(Serialize)]
+struct SessionsTold<'a> {
+    node: &'a str,
+    clock: u64,
+}
+
+/// A `browser` event: one project's browser.
+#[derive(Serialize)]
+struct BrowserTold<'a> {
+    node: &'a str,
+    #[serde(flatten)]
+    browser: &'a BrowserState,
+}
+
+/// What the lists were last listed for: the changes the node told, the
+/// session list clock, and how often what the lists show of the sessions
+/// open changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Versions {
+    counts: ChangeCounts,
+    clock: u64,
+    opened: u64,
+}
+
+/// What one listing found, `None` for each list it was not asked for. A
+/// listing of the projects that failed is `Some(None)`.
+struct Listed {
+    projects: Option<Option<Arc<str>>>,
+    terminals: Option<Arc<str>>,
+    browsers: Option<BTreeMap<String, BrowserState>>,
+}
+
+/// The session list clock: one connection to the store kept across polls,
+/// so SQLite's `data_version` moves with every commit another makes, and
+/// the fingerprint of the list read as it did.
+#[derive(Default)]
+struct SessionsClock {
+    database: Option<SessionDatabase>,
+    data_version: Option<i64>,
+    fingerprint: Option<u64>,
+    clock: u64,
+}
+
+impl SessionsClock {
+    /// Moves the clock when the list changed since asked before. Blocks.
+    fn tick(&mut self, state_dir: &StateDir) -> u64 {
+        if let Err(error) = self.read(state_dir) {
+            tracing::debug!(%error, "could not read whether the session list changed");
+            self.database = None;
+            self.data_version = None;
+        }
+        self.clock
+    }
+
+    fn read(&mut self, state_dir: &StateDir) -> Result<(), SessionError> {
+        let database = match &mut self.database {
+            Some(database) => database,
+            None => match SessionDatabase::open_existing_state(state_dir)? {
+                Some(database) => self.database.insert(database),
+                None => return Ok(()),
+            },
+        };
+        let data_version = database.data_version()?;
+        if self.data_version == Some(data_version) {
+            return Ok(());
+        }
+        let fingerprint = database.listing_fingerprint()?;
+        self.data_version = Some(data_version);
+        if self.fingerprint != Some(fingerprint) {
+            self.fingerprint = Some(fingerprint);
+            self.clock += 1;
+        }
+        Ok(())
+    }
 }
 
 impl SessionStatus {
@@ -340,6 +455,8 @@ pub(crate) struct EventHub {
 struct Joined {
     events: mpsc::Sender<Event>,
     snapshotted: bool,
+    /// A poll answered since it joined.
+    polled: bool,
     ends_at: time::Instant,
     closed: CancellationToken,
     _slot: OwnedSemaphorePermit,
@@ -356,6 +473,7 @@ impl Joined {
         Self {
             events,
             snapshotted: false,
+            polled: false,
             ends_at: time::Instant::now() + MAX_STREAM_AGE,
             closed,
             _slot: slot,
@@ -389,6 +507,12 @@ struct Sources {
     host: Arc<dyn AcpConnector>,
     state_dir: StateDir,
     links: Option<Arc<LinkHub>>,
+    /// The data of every stream's first event.
+    info: String,
+    /// The server's own node's projects, and through them its terminals and
+    /// browsers.
+    projects: Arc<Projects>,
+    clock: Arc<Mutex<SessionsClock>>,
 }
 
 /// The sessions open anywhere as last asked.
@@ -401,17 +525,22 @@ struct Seen {
     listed: Vec<ListedSession>,
     /// The sessions open anywhere that the server's own store saved.
     saved: HashSet<CaudraId>,
+    /// The session list clock.
+    clock: u64,
 }
 
 impl EventHub {
     /// Starts the hub on the current runtime. It asks nothing until a stream
-    /// opens, and stops with `stop`. The sessions of the nodes linked to
-    /// `links` are told as they announce them.
+    /// opens, and stops with `stop`. Every stream opens with `info`. The
+    /// sessions of the nodes linked to `links` are told as they announce
+    /// them, and the lists of `projects` as it says they changed.
     pub(crate) fn start(
         feed: StatusFeed,
         host: Arc<dyn AcpConnector>,
         state_dir: StateDir,
         links: Option<Arc<LinkHub>>,
+        info: &ServerInfo,
+        projects: Arc<Projects>,
         stop: CancellationToken,
     ) -> Self {
         let (joins, joined) = mpsc::unbounded_channel();
@@ -420,6 +549,9 @@ impl EventHub {
             host,
             state_dir,
             links,
+            info: json(info),
+            projects,
+            clock: Arc::default(),
         };
         tokio::spawn(sources.run(joined, stop));
         Self {
@@ -434,19 +566,28 @@ impl Sources {
     /// at most one poll in flight. Polls start [`POLL_EVERY`] after the one
     /// before started, or as it answers when it took longer. A stream that
     /// joins is snapshotted once the poll in flight, or the one it starts,
-    /// has answered.
+    /// has answered and every list of the node holds what it was last told.
+    /// The lists are listed again, at most one listing in flight, as the
+    /// node says they changed, the session list clock moves, or a session
+    /// opens or closes.
     async fn run(self, mut joined: mpsc::UnboundedReceiver<Joined>, stop: CancellationToken) {
         let mut streams: Vec<Joined> = Vec::new();
         let mut waiting: Vec<Joined> = Vec::new();
         let mut polls = JoinSet::new();
+        let mut listings = JoinSet::new();
+        let mut changes = self.projects.changes().subscribe();
         let mut seen = Seen::default();
         let mut sent = Told::default();
+        let mut lists = Lists::default();
+        let mut listed_for: Option<Versions> = None;
+        let mut opened = 0;
         let mut next_poll = time::Instant::now();
         let mut keep_alive =
             time::interval_at(time::Instant::now() + KEEP_ALIVE_EVERY, KEEP_ALIVE_EVERY);
         keep_alive.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let open = !streams.is_empty();
+            let asking = open || !waiting.is_empty();
             let ends = streams
                 .iter()
                 .chain(&waiting)
@@ -479,12 +620,17 @@ impl Sources {
                 () = time::sleep_until(next_poll), if open && polls.is_empty() => {}
                 () = self.feed.0.changed.notified(), if open => {}
                 () = linked_changes(self.links.as_deref()), if open => {}
+                Ok(()) = changes.changed(), if asking => {}
                 Some(asked) = polls.join_next() => {
                     if let Some(asked) = self.settle(asked) {
+                        lists.clock = Some(asked.clock);
                         seen = asked;
                     }
-                    streams.append(&mut waiting);
+                    for stream in &mut waiting {
+                        stream.polled = true;
+                    }
                 }
+                Some(listed) = listings.join_next() => lists.settle(listed),
                 () = any_closed(streams.iter().chain(&waiting)) => {}
                 () = stop.cancelled() => break,
             }
@@ -492,36 +638,108 @@ impl Sources {
             waiting.retain(Joined::signed_in);
             let now = time::Instant::now();
             let due = !streams.is_empty() && now >= next_poll;
-            if polls.is_empty() && (due || !waiting.is_empty()) {
+            if polls.is_empty() && (due || waiting.iter().any(|stream| !stream.polled)) {
                 self.ask(&mut polls, seen.saved.clone());
                 next_poll = now + POLL_EVERY;
             }
+            let sessions = seen.statuses(
+                &self.feed,
+                self.links
+                    .as_ref()
+                    .map(|links| links.statuses())
+                    .unwrap_or_default(),
+            );
+            if listed_statuses(&sent.sessions).ne(listed_statuses(&sessions)) {
+                opened += 1;
+            }
             let current = Told {
-                sessions: seen.statuses(
-                    &self.feed,
-                    self.links
-                        .as_ref()
-                        .map(|links| links.statuses())
-                        .unwrap_or_default(),
-                ),
+                sessions,
                 nodes: self
                     .links
                     .as_deref()
                     .map(LinkHub::presences)
                     .unwrap_or_default(),
+                lists: Lists {
+                    clock: lists.clock.map(|clock| clock + opened),
+                    ..lists.clone()
+                },
             };
-            tell(&mut streams, &sent, &current);
+            let counts = changes.borrow_and_update().clone();
+            let asking = !streams.is_empty() || !waiting.is_empty();
+            if let Some(clock) = lists.clock
+                && asking
+                && listings.is_empty()
+            {
+                let wanted = Versions {
+                    counts,
+                    clock,
+                    opened,
+                };
+                if listed_for.as_ref() != Some(&wanted) {
+                    self.list(&mut listings, &wanted, listed_for.as_ref());
+                    listed_for = Some(wanted);
+                }
+            }
+            if listings.is_empty() && lists.complete() && waiting.iter().any(|stream| stream.polled)
+            {
+                let (polled, unpolled): (Vec<Joined>, Vec<Joined>) = mem::take(&mut waiting)
+                    .into_iter()
+                    .partition(|stream| stream.polled);
+                waiting = unpolled;
+                streams.extend(polled);
+            }
+            tell(&mut streams, &self.info, &sent, &current);
             sent = current;
         }
     }
 
-    /// Asks the host, the leases, the terminals and the store, off the hub.
-    /// The sessions in `saved` were saved when asked before. A remote node's
+    /// Lists, off the hub, what moved from `before` to `wanted`, and every
+    /// list without a `before`. The projects embed the sessions, so they are
+    /// listed again as the session list clock moves or a session opens,
+    /// closes, changes holder or is saved too.
+    fn list(&self, listings: &mut JoinSet<Listed>, wanted: &Versions, before: Option<&Versions>) {
+        let projects = before.is_none_or(|before| {
+            before.counts.projects != wanted.counts.projects
+                || before.clock != wanted.clock
+                || before.opened != wanted.opened
+        });
+        let terminals =
+            before.is_none_or(|before| before.counts.terminals != wanted.counts.terminals);
+        let browsers = before.is_none_or(|before| before.counts.browsers != wanted.counts.browsers);
+        let node = Arc::clone(&self.projects);
+        listings.spawn_blocking(move || Listed {
+            projects: projects.then(|| {
+                node.listing()
+                    .inspect_err(|error| tracing::warn!(%error, "could not list the projects"))
+                    .ok()
+                    .map(|tree| told_projects(&tree))
+            }),
+            terminals: terminals.then(|| {
+                json(&TerminalsTold {
+                    node: SELF_NODE,
+                    terminals: &node.terminals().list(),
+                })
+                .into()
+            }),
+            browsers: browsers.then(|| {
+                node.browsers()
+                    .states()
+                    .into_iter()
+                    .map(|browser| (browser.project.clone(), browser))
+                    .collect()
+            }),
+        });
+    }
+
+    /// Asks the host, the leases, the terminals and the store, off the hub,
+    /// and moves the session list clock when the list changed. The sessions
+    /// in `saved` were saved when asked before. A remote node's
     /// sessions are never read: they are saved in its own store.
     fn ask(&self, polls: &mut JoinSet<(Instant, Seen)>, saved: HashSet<CaudraId>) {
         let host = Arc::clone(&self.host);
         let state_dir = self.state_dir.clone();
         let terminals = Arc::clone(&self.feed.0.terminals);
+        let clock = Arc::clone(&self.clock);
         let sharing = self
             .links
             .as_ref()
@@ -529,6 +747,10 @@ impl Sources {
             .unwrap_or_default();
         let asked_at = Instant::now();
         polls.spawn_blocking(move || {
+            let clock = clock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .tick(&state_dir);
             let visible = host
                 .session_visibility()
                 .snapshot(&state_dir)
@@ -556,6 +778,7 @@ impl Sources {
                     .collect(),
                 visible,
                 saved: HashSet::new(),
+                clock,
             };
             let open = seen
                 .own
@@ -585,6 +808,60 @@ impl Sources {
             }
         }
     }
+}
+
+impl Lists {
+    fn complete(&self) -> bool {
+        self.projects.is_some() && self.terminals.is_some() && self.clock.is_some()
+    }
+
+    /// Takes what a listing found. Projects that could not be listed keep
+    /// what was last told of them, or tell none when nothing was.
+    fn settle(&mut self, listed: Result<Listed, JoinError>) {
+        let listed = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::error!(%error, "could not list the projects, terminals and browsers");
+                return;
+            }
+        };
+        if let Some(projects) = listed.projects {
+            self.projects = projects
+                .or_else(|| self.projects.take())
+                .or_else(|| Some(told_projects(&[])));
+        }
+        if let Some(terminals) = listed.terminals {
+            self.terminals = Some(terminals);
+        }
+        if let Some(browsers) = listed.browsers {
+            self.browsers = browsers;
+        }
+    }
+}
+
+/// The data of a `projects` event that lists `tree`.
+fn told_projects(tree: &[Project]) -> Arc<str> {
+    json(&ProjectsTold {
+        node: SELF_NODE,
+        tree,
+    })
+    .into()
+}
+
+/// The sessions of the server's own node that `told` holds open.
+/// What the session lists show of each session open: where, who holds it,
+/// and whether the server's own store saved it.
+fn listed_statuses(
+    sessions: &BTreeMap<CaudraId, SessionStatus>,
+) -> impl Iterator<Item = (&CaudraId, &str, Option<&Holder>, bool)> {
+    sessions.values().map(|status| {
+        (
+            &status.session,
+            status.node.as_str(),
+            status.holder.as_ref(),
+            status.saved,
+        )
+    })
 }
 
 /// The sessions among `open` that the server's own store saved. Those in
@@ -687,7 +964,8 @@ impl Seen {
 }
 
 /// The events that tell what changed from `sent` to `current`, a session
-/// that closed included.
+/// that closed and a browser that went included. The server's info never
+/// changes, so it is never among them.
 fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
     let changed = current
         .sessions
@@ -705,13 +983,49 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
         .values()
         .filter(|presence| sent.nodes.get(&presence.node) != Some(*presence))
         .map(|presence| (NODE_EVENT, json(presence)));
-    sessions.chain(nodes).collect()
+    let (now, before) = (&current.lists, &sent.lists);
+    let lists = [
+        (PROJECTS_EVENT, &now.projects, &before.projects),
+        (TERMINALS_EVENT, &now.terminals, &before.terminals),
+    ]
+    .into_iter()
+    .filter(|(_, now, before)| now != before)
+    .filter_map(|(name, now, _)| now.as_deref().map(|data| (name, data.to_owned())));
+    let clock = now
+        .clock
+        .filter(|clock| before.clock != Some(*clock))
+        .map(told_clock);
+    let browsers = now
+        .browsers
+        .values()
+        .filter(|browser| before.browsers.get(&browser.project) != Some(*browser))
+        .map(told_browser);
+    let gone = before
+        .browsers
+        .values()
+        .filter(|browser| !now.browsers.contains_key(&browser.project))
+        .map(|browser| {
+            told_browser(&BrowserState {
+                running: false,
+                tabs: Vec::new(),
+                ..browser.clone()
+            })
+        });
+    sessions
+        .chain(nodes)
+        .chain(lists)
+        .chain(clock)
+        .chain(browsers)
+        .chain(gone)
+        .collect()
 }
 
-/// The events a stream opens with: every session in `current`, then every
-/// node presence in it, when it has any. Each is one event, so a stream
-/// opens within its buffer however many nodes there are.
-fn opening(current: &Told) -> Vec<(&'static str, String)> {
+/// The events a stream opens with: `info`, every session in `current`,
+/// every node presence in it, when it has any, the node's projects, its
+/// terminals, its session list clock, then each of its browsers. Each list
+/// is one event, so a stream opens within its buffer however many nodes,
+/// projects or terminals there are.
+fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
     let snapshot = (
         SNAPSHOT_EVENT,
         json(&current.sessions.values().collect::<Vec<_>>()),
@@ -722,14 +1036,50 @@ fn opening(current: &Told) -> Vec<(&'static str, String)> {
             json(&current.nodes.values().collect::<Vec<_>>()),
         )
     });
-    [snapshot].into_iter().chain(nodes).collect()
+    let lists = &current.lists;
+    let projects = lists
+        .projects
+        .as_deref()
+        .map(|data| (PROJECTS_EVENT, data.to_owned()));
+    let terminals = lists
+        .terminals
+        .as_deref()
+        .map(|data| (TERMINALS_EVENT, data.to_owned()));
+    [(INFO_EVENT, info.to_owned()), snapshot]
+        .into_iter()
+        .chain(nodes)
+        .chain(projects)
+        .chain(terminals)
+        .chain(lists.clock.map(told_clock))
+        .chain(lists.browsers.values().map(told_browser))
+        .collect()
 }
 
-/// Tells a stream that just opened everything in `current`, and every other
-/// stream what changed since `sent`. A stream that falls behind, or whose
-/// client went, is dropped, so polling stops once the last page goes even
-/// when nothing changes.
-fn tell(streams: &mut Vec<Joined>, sent: &Told, current: &Told) {
+fn told_clock(clock: u64) -> (&'static str, String) {
+    (
+        SESSIONS_EVENT,
+        json(&SessionsTold {
+            node: SELF_NODE,
+            clock,
+        }),
+    )
+}
+
+fn told_browser(browser: &BrowserState) -> (&'static str, String) {
+    (
+        BROWSER_EVENT,
+        json(&BrowserTold {
+            node: SELF_NODE,
+            browser,
+        }),
+    )
+}
+
+/// Tells a stream that just opened `info` and everything in `current`, and
+/// every other stream what changed since `sent`. A stream that falls
+/// behind, or whose client went, is dropped, so polling stops once the last
+/// page goes even when nothing changes.
+fn tell(streams: &mut Vec<Joined>, info: &str, sent: &Told, current: &Told) {
     let changes = changes(sent, current);
     let mut opened = None;
     streams.retain_mut(|stream| {
@@ -739,7 +1089,7 @@ fn tell(streams: &mut Vec<Joined>, sent: &Told, current: &Told) {
             Some(&changes)
         } else {
             stream.snapshotted = true;
-            Some(&*opened.get_or_insert_with(|| opening(current)))
+            Some(&*opened.get_or_insert_with(|| opening(info, current)))
         };
         let told =
             events.is_some_and(|events| events.iter().all(|(name, data)| stream.send(name, data)));
@@ -760,10 +1110,10 @@ struct Streamed {
     closed: CancellationToken,
 }
 
-/// `GET /api/events`: a snapshot of every session open anywhere, then each
-/// change, until the client goes or falls behind, the stream reaches
-/// [`MAX_STREAM_AGE`], the server stops, or the device that opened it is
-/// signed out or expires.
+/// `GET /api/events`: the server's info, a snapshot of every session open
+/// anywhere and of the node's lists, then each change, until the client
+/// goes or falls behind, the stream reaches [`MAX_STREAM_AGE`], the server
+/// stops, or the device that opened it is signed out or expires.
 pub(crate) async fn stream(
     State(state): State<Arc<AppState>>,
     Extension(lifetime): Extension<Lifetime>,
@@ -797,17 +1147,21 @@ pub(crate) async fn stream(
 
 #[cfg(test)]
 mod tests {
+    use std::process;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc as std_mpsc;
     use std::thread;
 
     use axum::body::to_bytes;
     use caudra_agent::peers::MAX_LABEL_BYTES;
+    use caudra_browser::wire::InstallProgress;
+    use caudra_storage::StateClass;
     use caudra_storage::sessions::{OpenSession, Session, SessionLease};
+    use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
     use caudra_terminal_host::status::BlockKind;
     use http::Method;
     use reqwest::Response as Reply;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -815,8 +1169,9 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::*;
+    use crate::projects::PROJECTS_PATH;
     use crate::sessions::tests::{LeaseHolder, Message};
-    use crate::test_server::{Echo, TestServer, no_status};
+    use crate::test_server::{Echo, TestServer, no_status, projects_of, self_path};
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError};
 
     /// Far past the 1 s poll, so a change that never comes fails the test,
@@ -836,8 +1191,22 @@ mod tests {
     /// Far past the age of any stream a test runs.
     const NEVER_AGES: Duration = Duration::from_secs(24 * 60 * 60);
     const CLOSE_CYCLES: usize = 1_000;
-    /// A snapshot of the sessions and one list of the nodes.
-    const OPENING_EVENTS: usize = 2;
+    /// The server's info, a snapshot of the sessions and one list of the
+    /// nodes.
+    const OPENING_EVENTS: usize = 3;
+    /// The server's info, a snapshot of the sessions, the projects, the
+    /// terminals and the session list clock.
+    const LISTED_OPENING_EVENTS: u32 = 5;
+    const SERVER_INFO: &str = r#"{"version":"test"}"#;
+    const PROJECTS_DATA: &str = r#"{"node":"self","tree":[]}"#;
+    const TERMINALS_DATA: &str = r#"{"node":"self","terminals":[]}"#;
+    const PROJECT_ID: &str = "project-1";
+    const OTHER_PROJECT_ID: &str = "project-2";
+    const RENAMED: &str = "renamed";
+    const UNRELATED_KEY: StateKey = StateKey {
+        name: "events.test",
+        class: StateClass::Persistent,
+    };
     /// Enough sessions, each with its subagents listed under long names,
     /// that a snapshot outgrows what a socket and hyper buffer between
     /// them.
@@ -926,6 +1295,20 @@ mod tests {
                 Lifetime::starting_now(SHORT_LIFETIME).hold_open(),
                 CancellationToken::new(),
             )
+        }
+    }
+
+    /// A hub's sources over `host` and the state in `state`, with no links.
+    fn sources(host: Arc<Echo>, state: &TempDir) -> Sources {
+        let state_dir = StateDir::from_path(state.path().to_owned());
+        Sources {
+            feed: no_status(),
+            host,
+            links: None,
+            info: SERVER_INFO.to_owned(),
+            projects: Arc::new(projects_of(&state_dir)),
+            clock: Arc::default(),
+            state_dir,
         }
     }
 
@@ -1063,16 +1446,28 @@ mod tests {
             })
         }
 
+        /// The sessions the stream opened with, once its info.
         fn snapshot(&mut self, server: &TestServer) -> Vec<SessionStatus> {
+            let (name, _) = self.next(server).expect(NEVER_SENT);
+            assert_eq!(name, INFO_EVENT);
             let (name, data) = self.next(server).expect(NEVER_SENT);
             assert_eq!(name, SNAPSHOT_EVENT);
             serde_json::from_value(data).unwrap()
         }
 
+        /// The next event named `wanted`, those of other names skipped.
+        fn next_named(&mut self, server: &TestServer, wanted: &str) -> Value {
+            loop {
+                let (name, data) = self.next(server).expect(NEVER_SENT);
+                if name == wanted {
+                    break data;
+                }
+            }
+        }
+
+        /// The next session status, the lists told meanwhile skipped.
         fn change(&mut self, server: &TestServer) -> SessionStatus {
-            let (name, data) = self.next(server).expect(NEVER_SENT);
-            assert_eq!(name, STATUS_EVENT);
-            serde_json::from_value(data).unwrap()
+            serde_json::from_value(self.next_named(server, STATUS_EVENT)).unwrap()
         }
     }
 
@@ -1136,6 +1531,22 @@ mod tests {
         let restored = events.change(&server);
         assert_eq!(restored.session, public.session);
         assert_eq!(restored.holder, public.holder);
+    }
+
+    #[test]
+    fn a_session_going_private_moves_the_session_clock() {
+        let id = CaudraId::generate();
+        let (server, feed, terminals) = serve(vec![id], SERVE_LIMITS);
+        let lease = SessionLease::acquire(&server.state_dir, id).unwrap();
+        feed.hosted(id, working());
+        terminals.list(vec![listed(id, blocked())]);
+        SessionDatabase::open_state(&server.state_dir).unwrap();
+        let mut events = Events::open(&server);
+        let public = events.next_named(&server, SESSIONS_EVENT);
+
+        lease.set_private(true).unwrap();
+
+        assert_ne!(events.next_named(&server, SESSIONS_EVENT), public);
     }
 
     #[test]
@@ -1337,12 +1748,7 @@ mod tests {
             .unwrap();
         let state = TempDir::new().unwrap();
         let (host, _detaches) = Echo::hosting(Vec::new());
-        let sources = Sources {
-            feed: no_status(),
-            host,
-            state_dir: StateDir::from_path(state.path().to_owned()),
-            links: None,
-        };
+        let sources = sources(host, &state);
         let slots = Arc::new(Semaphore::new(1));
         let (events, _unread) = mpsc::channel(STREAM_BUFFER);
         let stalled = Joined {
@@ -1367,7 +1773,7 @@ mod tests {
 
         let freed_after = freed_after.expect(NEVER_FREED);
         assert!(
-            freed_after >= KEEP_ALIVE_EVERY * (buffered - 1),
+            freed_after >= KEEP_ALIVE_EVERY * (buffered - LISTED_OPENING_EVENTS),
             "{freed_after:?}"
         );
     }
@@ -1383,12 +1789,7 @@ mod tests {
             .unwrap();
         let state = TempDir::new().unwrap();
         let (host, _detaches) = Echo::hosting(Vec::new());
-        let sources = Sources {
-            feed: no_status(),
-            host,
-            state_dir: StateDir::from_path(state.path().to_owned()),
-            links: None,
-        };
+        let sources = sources(host, &state);
         let slots = Arc::new(Semaphore::new(1));
         let closed = CancellationToken::new();
         let (events, mut received) = mpsc::channel(STREAM_BUFFER);
@@ -1429,12 +1830,7 @@ mod tests {
             .unwrap();
         let state = TempDir::new().unwrap();
         let (host, _detaches) = Echo::hosting(Vec::new());
-        let sources = Sources {
-            feed: no_status(),
-            host,
-            state_dir: StateDir::from_path(state.path().to_owned()),
-            links: None,
-        };
+        let sources = sources(host, &state);
         let slots = Arc::new(Semaphore::new(1));
         let join = |events| {
             let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
@@ -1475,8 +1871,8 @@ mod tests {
             (first, last, ended_after, next)
         });
 
-        let snapshot = format!("{EVENT_FIELD}{SNAPSHOT_EVENT}");
-        assert!(first.starts_with(&snapshot), "{first}");
+        let opening = format!("{EVENT_FIELD}{INFO_EVENT}");
+        assert!(first.starts_with(&opening), "{first}");
         assert!(
             last.starts_with(&format!("{EVENT_FIELD}{RENEW_EVENT}")),
             "{last}"
@@ -1485,7 +1881,7 @@ mod tests {
             (MAX_STREAM_AGE..MAX_STREAM_AGE + KEEP_ALIVE_EVERY).contains(&ended_after),
             "{ended_after:?}"
         );
-        assert!(next.starts_with(&snapshot), "{next}");
+        assert!(next.starts_with(&opening), "{next}");
     }
 
     /// A server hosting [`STALLED_SESSIONS`] sessions, each with its
@@ -1615,8 +2011,8 @@ mod tests {
             ..Told::default()
         };
 
-        tell(&mut streams, &sent, &current);
-        tell(&mut streams, &current, &sent);
+        tell(&mut streams, SERVER_INFO, &sent, &current);
+        tell(&mut streams, SERVER_INFO, &current, &sent);
 
         assert!(streams.is_empty());
         assert!(received.try_recv().is_ok());
@@ -1624,7 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_opens_in_two_events_however_many_nodes_changed() {
+    fn a_stream_opens_in_three_events_however_many_nodes_changed() {
         let (events, received) = mpsc::channel(OPENING_EVENTS);
         let mut streams = vec![Joined {
             snapshotted: false,
@@ -1646,10 +2042,165 @@ mod tests {
             ..Told::default()
         };
 
-        tell(&mut streams, &Told::default(), &current);
+        tell(&mut streams, SERVER_INFO, &Told::default(), &current);
 
         assert_eq!(streams.len(), 1);
         assert_eq!(received.len(), OPENING_EVENTS);
+    }
+
+    fn running(project: &str) -> BrowserState {
+        BrowserState {
+            project: project.to_owned(),
+            running: true,
+            tabs: Vec::new(),
+            install: InstallProgress::Idle,
+        }
+    }
+
+    /// What a node lists with the browsers of `projects` running, at
+    /// `clock`.
+    fn listing(clock: u64, projects: &[&str]) -> Told {
+        Told {
+            lists: Lists {
+                projects: Some(PROJECTS_DATA.into()),
+                terminals: Some(TERMINALS_DATA.into()),
+                clock: Some(clock),
+                browsers: projects
+                    .iter()
+                    .map(|&project| (project.to_owned(), running(project)))
+                    .collect(),
+            },
+            ..Told::default()
+        }
+    }
+
+    fn names(events: &[(&'static str, String)]) -> Vec<&'static str> {
+        events.iter().map(|(name, _)| *name).collect()
+    }
+
+    #[test]
+    fn a_stream_opens_with_its_info_then_the_sessions_then_each_list() {
+        let opened = opening(SERVER_INFO, &listing(1, &[PROJECT_ID]));
+
+        assert_eq!(
+            names(&opened),
+            [
+                INFO_EVENT,
+                SNAPSHOT_EVENT,
+                PROJECTS_EVENT,
+                TERMINALS_EVENT,
+                SESSIONS_EVENT,
+                BROWSER_EVENT
+            ]
+        );
+        assert_eq!(opened[0].1, SERVER_INFO);
+        assert_eq!(opened[2].1, PROJECTS_DATA);
+        assert_eq!(opened[3].1, TERMINALS_DATA);
+        let clock: Value = serde_json::from_str(&opened[4].1).unwrap();
+        assert_eq!(clock, json!({"node": SELF_NODE, "clock": 1}));
+        let browser: Value = serde_json::from_str(&opened[5].1).unwrap();
+        assert_eq!(
+            browser,
+            json!({
+                "node": SELF_NODE,
+                "project": PROJECT_ID,
+                "running": true,
+                "tabs": [],
+                "install": {"state": "idle"},
+            })
+        );
+    }
+
+    #[test_case(listing(1, &[PROJECT_ID]), &[]; "nothing_changed")]
+    #[test_case(listing(2, &[PROJECT_ID]), &[SESSIONS_EVENT]; "the_clock_moved")]
+    #[test_case(
+        Told { lists: Lists { terminals: Some(PROJECTS_DATA.into()), ..listing(1, &[PROJECT_ID]).lists }, ..Told::default() },
+        &[TERMINALS_EVENT];
+        "the_terminals_changed"
+    )]
+    #[test_case(listing(1, &[PROJECT_ID, OTHER_PROJECT_ID]), &[BROWSER_EVENT]; "a_browser_came")]
+    #[test_case(listing(1, &[]), &[BROWSER_EVENT]; "a_browser_went")]
+    fn only_the_lists_that_changed_are_told(current: Told, told: &[&str]) {
+        let changed = changes(&listing(1, &[PROJECT_ID]), &current);
+
+        assert_eq!(names(&changed), told);
+        assert!(!names(&changed).contains(&INFO_EVENT));
+    }
+
+    #[test]
+    fn a_browser_that_went_is_told_once_as_stopped_with_no_tabs() {
+        let changed = changes(&listing(1, &[PROJECT_ID]), &listing(1, &[]));
+
+        let [(name, data)] = changed.as_slice() else {
+            panic!("{changed:?}");
+        };
+        assert_eq!(*name, BROWSER_EVENT);
+        let told: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(told["project"], PROJECT_ID);
+        assert_eq!(told["running"], false);
+        assert_eq!(told["tabs"], json!([]));
+    }
+
+    #[test]
+    fn the_session_clock_moves_only_as_the_list_changes() {
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_owned());
+        let mut clock = SessionsClock::default();
+        assert_eq!(clock.tick(&state_dir), 0);
+        let session = Session::<Message, Value, Value>::new(MODEL, CWD);
+        let mut database = SessionDatabase::open_state(&state_dir).unwrap();
+
+        database.save(&session, None).unwrap();
+        assert_eq!(clock.tick(&state_dir), 1);
+        state::set(&state_dir, SCOPE_GLOBAL, UNRELATED_KEY, &true).unwrap();
+        assert_eq!(clock.tick(&state_dir), 1);
+        let lease = SessionLease::acquire(&state_dir, session.id).unwrap();
+        database.rename(&lease, RENAMED).unwrap();
+        assert_eq!(clock.tick(&state_dir), 2);
+    }
+
+    #[test]
+    fn a_stream_opens_with_the_lists_of_the_node() {
+        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let mut events = Events::open(&server);
+        let mut opened = Vec::new();
+        while opened.len() < LISTED_OPENING_EVENTS as usize {
+            opened.push(events.next(&server).expect(NEVER_SENT));
+        }
+
+        let opened_names: Vec<&str> = opened.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            opened_names,
+            [
+                INFO_EVENT,
+                SNAPSHOT_EVENT,
+                PROJECTS_EVENT,
+                TERMINALS_EVENT,
+                SESSIONS_EVENT
+            ]
+        );
+        assert_eq!(opened[0].1["pid"], process::id());
+        assert_eq!(opened[2].1, json!({"node": SELF_NODE, "tree": []}));
+        assert_eq!(opened[3].1, json!({"node": SELF_NODE, "terminals": []}));
+    }
+
+    #[test]
+    fn a_project_added_is_told_to_an_open_stream() {
+        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let mut events = Events::open(&server);
+        events.next_named(&server, SESSIONS_EVENT);
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+
+        let added = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
+            request
+                .bearer_auth(server.server.secret().expose())
+                .json(&json!({"path": root}))
+        });
+
+        assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+        let told = events.next_named(&server, PROJECTS_EVENT);
+        assert_eq!(told["tree"][0]["root"], json!(root));
     }
 
     #[test]
@@ -1658,7 +2209,12 @@ mod tests {
         let mut streams = vec![joined(events)];
         drop(received);
 
-        tell(&mut streams, &Told::default(), &Told::default());
+        tell(
+            &mut streams,
+            SERVER_INFO,
+            &Told::default(),
+            &Told::default(),
+        );
 
         assert!(streams.is_empty());
     }

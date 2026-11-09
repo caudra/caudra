@@ -4,6 +4,7 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CHAT_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "@/center/model"
+import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -41,7 +42,7 @@ afterEach(() => {
 
 function onlineStore(): AppStore {
   const store = createAppStore({
-    fetch: async () => Response.json([]),
+    fetch: async (path) => (path === EVENTS_PATH ? new Promise<Response>(() => undefined) : Response.json([])),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },

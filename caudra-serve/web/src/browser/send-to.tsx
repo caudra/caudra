@@ -49,15 +49,10 @@ export function SendTo({ id, tab, project, sessions, target }: { id: TabId; tab:
   const drafts = useApp((state) => state.drafts)
   const setTarget = useApp((state) => state.setBrowserTarget)
   const newSession = useApp((state) => state.newSession)
-  const refreshProjects = useApp((state) => state.refreshProjects)
   const chosen = sessions.some((session) => session.id === tab.target) ? tab.target! : FOLLOW
   const shown = sessions.filter((session, index) => index < MAX_LISTED || session.id === chosen)
   return (
-    <DropdownMenu
-      onOpenChange={(open) => {
-        if (open) void refreshProjects()
-      }}
-    >
+    <DropdownMenu>
       <DropdownMenuTrigger className="browser-button" aria-label={`Send to ${target?.title ?? NO_TARGET}`}>
         <SendIcon />
         <span className="max-w-40 truncate">{target?.title ?? NO_TARGET}</span>
