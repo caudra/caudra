@@ -7,6 +7,7 @@ use crate::components::input::{ChordHint, InputHit, image_chip_label};
 use crate::components::paste_editor::PasteEditorAction;
 use crate::components::permission_prompt::PromptMouse;
 use crate::components::queue_panel::{QueueAction, QueueHit, QueueHitTarget};
+use crate::components::scrollbar;
 use crate::components::settings_modal::SettingsAction;
 use crate::components::status_bar::{StatusBarHit, StatusBarHitTarget};
 use crate::components::usage_modal::UsageMouse;
@@ -416,12 +417,6 @@ impl App {
                 return actions;
             }
         } else if self.shell_modal.is_open() {
-            if self.shell_modal.bar_claims(&event) {
-                self.clear_control_hovers();
-                self.selection_state = None;
-                let action = self.shell_modal.handle_mouse(event);
-                return self.handle_shell_modal_action(action);
-            }
             if let Some(actions) = self.route_overlay_mouse(
                 event,
                 |app, event| app.shell_modal.handle_mouse(event),
@@ -581,12 +576,6 @@ impl App {
                 return actions;
             }
         } else if self.search_modal.is_open() {
-            if self.search_modal.bar_claims(&event) {
-                self.clear_control_hovers();
-                self.selection_state = None;
-                let action = self.search_modal.handle_mouse(event);
-                return self.handle_search_action(action);
-            }
             if let Some(actions) = self.route_overlay_mouse(
                 event,
                 |app, event| app.search_modal.handle_mouse(event),
@@ -1703,8 +1692,12 @@ impl App {
             return None;
         }
 
-        let action = dispatch(self, event);
+        let (action, bar_took_event) = scrollbar::took_event(|| dispatch(self, event));
         let actions = map(self, action);
+        if bar_took_event {
+            self.selection_state = None;
+            return Some(actions);
+        }
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
                 (!actions.is_empty()).then_some(actions)

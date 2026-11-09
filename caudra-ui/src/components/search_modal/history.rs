@@ -203,10 +203,6 @@ impl HistoryPane {
         self.list_area
     }
 
-    pub(super) fn bar_claims(&self, event: &MouseEvent) -> bool {
-        self.scrollbar.claims(event) || self.preview_scrollbar.claims(event)
-    }
-
     /// The text of the list and of the preview, each selected on its own, without their bars.
     pub(super) fn text_panes(&self) -> [Rect; 2] {
         [self.list_area, self.preview_area].map(without_bar)

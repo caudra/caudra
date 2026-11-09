@@ -186,14 +186,6 @@ impl SearchModal {
         }
     }
 
-    /// Whether `event` belongs to one of the tab's scrollbars, which no text selection may take.
-    pub(crate) fn bar_claims(&self, event: &MouseEvent) -> bool {
-        match self.tab.searches_history() {
-            true => self.history.bar_claims(event),
-            false => self.scrollbar.claims(event),
-        }
-    }
-
     /// Moves the viewport without moving the selection, so `ensure_visible`
     /// stays out of it: pulling the list back to the cursor on the next
     /// keystroke is the point, doing it on the wheel is not.

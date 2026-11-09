@@ -5,11 +5,12 @@
 //! which the workbench draws from too, so a bar behaves the same wherever it
 //! is shown.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::MouseEvent;
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 
 use caudra_grab::grab_leaf;
 use caudra_workbench::scroll;
@@ -19,6 +20,19 @@ use crate::theme;
 pub use caudra_workbench::scroll::{ScrollHint, ScrollbarMouse};
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+
+thread_local! {
+    static TOOK_EVENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `dispatch` and says whether any bar inside it took the event. An
+/// overlay that reports a bar gesture as nothing more than "consumed" would
+/// otherwise leave its caller reading the press as the start of a text sweep.
+pub fn took_event<T>(dispatch: impl FnOnce() -> T) -> (T, bool) {
+    TOOK_EVENT.set(false);
+    let result = dispatch();
+    (result, TOOK_EVENT.replace(false))
+}
 
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
@@ -82,13 +96,10 @@ impl Scrollbar {
     }
 
     pub fn handle(&mut self, event: &MouseEvent) -> ScrollbarMouse {
-        self.0.handle(event)
-    }
-
-    /// Whether `event` is the bar's to handle: on its track, or part of a drag it holds. Asked
-    /// before anything else reads the event, so a press on the bar never starts a text selection.
-    pub fn claims(&self, event: &MouseEvent) -> bool {
-        let at = Position::new(event.column, event.row);
-        self.0.is_dragging() || self.0.track().is_some_and(|track| track.contains(at))
+        let outcome = self.0.handle(event);
+        if !matches!(outcome, ScrollbarMouse::Ignored) {
+            TOOK_EVENT.set(true);
+        }
+        outcome
     }
 }
