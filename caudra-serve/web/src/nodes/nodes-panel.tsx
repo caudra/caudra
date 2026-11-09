@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
   Sheet,
+  SheetClose,
   SheetContent,
   SheetDescription,
   SheetFooter,
@@ -24,6 +25,7 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet"
+import { HelpButton } from "@/docs/help-button"
 import { formatTime } from "@/devices/devices-panel"
 import type { LinkedNode, NodeInstance, NodePolicy } from "@/nodes/api"
 import { PairDialog } from "@/nodes/pair-dialog"
@@ -225,7 +227,12 @@ export function NodesPanel() {
       </SheetTrigger>
       <SheetContent className="sm:max-w-lg">
         <SheetHeader>
-          <SheetTitle>Nodes</SheetTitle>
+          <div className="flex items-center gap-1">
+            <SheetTitle>Nodes</SheetTitle>
+            <SheetClose asChild>
+              <HelpButton topic="nodes" label="Nodes" />
+            </SheetClose>
+          </div>
           <SheetDescription>{NODES_DETAIL}</SheetDescription>
         </SheetHeader>
         <NodeList />

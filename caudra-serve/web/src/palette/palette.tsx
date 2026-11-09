@@ -8,10 +8,18 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { docsApi, hitPlace, hitTitle, PALETTE_HITS, type DocsHit } from "@/docs/api"
+import { useDocsNavigation } from "@/docs/navigation"
 import { SELF_NODE } from "@/lib/node"
 import { rankSessions, readVisits } from "@/palette/ranking"
 import { usePanel } from "@/router"
-import { sessionsApi, type ListedSession, type SessionMatch, type SessionSearch } from "@/sessions/api"
+import {
+  sessionsApi,
+  type ListedSession,
+  type Segment,
+  type SessionMatch,
+  type SessionSearch,
+} from "@/sessions/api"
 import { INDEXING, Snippet } from "@/sessions/session-list"
 import { useApp } from "@/store"
 import { useWorkbenchClient, useWorktree } from "@/workbench/use-worktree"
@@ -24,7 +32,7 @@ export interface PaletteAction {
   label: string
   run: () => void
 }
-type Result = { id: string; label: string; detail?: string; match?: SessionMatch; run: () => void }
+type Result = { id: string; label: string; detail?: string; snippet?: Segment[]; run: () => void }
 
 export default function Palette({
   close,
@@ -39,10 +47,12 @@ export default function Palette({
   const worktree = useWorktree()
   const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
   const { setPanel } = usePanel()
+  const docs = useDocsNavigation()
   const [query, setQuery] = useState("")
   const [selection, setSelection] = useState(0)
   const [allSessions, setAllSessions] = useState<ListedSession[]>([])
   const [matches, setMatches] = useState<SessionMatch[]>([])
+  const [docsHits, setDocsHits] = useState<DocsHit[]>([])
   const [paths, setPaths] = useState<string[]>([])
   const [errors, setErrors] = useState<string[]>([])
   const [searching, setSearching] = useState(false)
@@ -51,6 +61,7 @@ export default function Palette({
   const trigger = useRef(document.activeElement)
   const visits = useMemo(() => readVisits(localStorage), [])
   const api = useMemo(() => sessionsApi(fetch, localStorage, SELF_NODE), [])
+  const manual = useMemo(() => docsApi(fetch, localStorage), [])
   const actionQuery = query.trimStart().startsWith(">")
   useEffect(() => {
     let disposed = false
@@ -68,6 +79,7 @@ export default function Palette({
   useEffect(() => {
     let disposed = false
     setMatches([])
+    setDocsHits([])
     setPaths([])
     setErrors([])
     setSelection(0)
@@ -91,6 +103,11 @@ export default function Palette({
     const timer = setTimeout(() => {
       const requests = [
         words ? api.search(words, null).then(shown) : Promise.resolve(),
+        words
+          ? manual.search(words, PALETTE_HITS).then((found) => {
+              if (!disposed) setDocsHits(found.hits)
+            })
+          : Promise.resolve(),
         worktree
           ? client.quickOpen(query).then((files) => {
               if (!disposed) setPaths(files.slice(0, GROUP_LIMIT))
@@ -111,7 +128,7 @@ export default function Palette({
       disposed = true
       clearTimeout(timer)
     }
-  }, [query, actionQuery, api, client, worktree?.id])
+  }, [query, actionQuery, api, manual, client, worktree?.id])
   const merged = [
     ...new Map([...allSessions, ...(listed ?? [])].map((row) => [row.id, row])).values(),
   ]
@@ -139,8 +156,17 @@ export default function Palette({
           results: matches.map((match) => ({
             id: `message-${match.id}`,
             label: match.title,
-            match,
+            snippet: match.snippet,
             run: () => open(match),
+          })),
+        },
+        {
+          label: "Docs",
+          results: docsHits.map((hit) => ({
+            id: `doc-${hit.page}-${hit.anchor ?? ""}`,
+            label: hitTitle(hit),
+            snippet: hit.snippet,
+            run: () => docs.open(hitPlace(hit)),
           })),
         },
         {
@@ -182,7 +208,7 @@ export default function Palette({
         <DialogHeader>
           <DialogTitle>Go to anything</DialogTitle>
           <DialogDescription>
-            Sessions, messages and files. Start with &gt; for actions.
+            Sessions, messages, docs and files. Start with &gt; for actions.
           </DialogDescription>
         </DialogHeader>
         <Input
@@ -249,7 +275,7 @@ export default function Palette({
                           {result.detail}
                         </span>
                       )}
-                      {result.match && <Snippet segments={result.match.snippet} />}
+                      {result.snippet && <Snippet segments={result.snippet} />}
                     </button>
                   )
                 })}

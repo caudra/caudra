@@ -1,7 +1,7 @@
 import type { TokenStorage } from "@/store/shell"
 import { mediaHashSchema } from "@/media/schema"
 
-export const PANEL_IDS = ["files", "changes", "preview", "tasks"] as const
+export const PANEL_IDS = ["files", "changes", "preview", "tasks", "docs"] as const
 export type PanelId = (typeof PANEL_IDS)[number]
 export type PanelSelection = PanelId | "chat"
 /** Panels that moved into the center tabs, which older links still name. */
@@ -33,6 +33,10 @@ export interface PanelSearch extends SearchLink {
   tab?: string
   media?: string
   task?: string
+  /** The docs page and section the Docs panel shows. Never the fragment,
+   * which carries sign-in codes. */
+  doc?: string
+  section?: string
 }
 export interface SessionLayout {
   panel: PanelSelection
@@ -55,7 +59,7 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
   if (center !== undefined) result.center = center
   const media = mediaHashSchema.safeParse(search.media)
   if (media.success) result.media = media.data
-  for (const key of ["file", "diff", "browser", "tab", "task"] as const) {
+  for (const key of ["file", "diff", "browser", "tab", "task", "doc", "section"] as const) {
     const value = search[key]
     if (typeof value === "string" && value.length <= MAX_LINK_VALUE) result[key] = value
   }

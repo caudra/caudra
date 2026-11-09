@@ -13,6 +13,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { useSidebar } from "@/components/ui/sidebar"
+import { requestDocsSearch } from "@/docs/links"
+import { useDocsNavigation } from "@/docs/navigation"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import {
   dispatchKey,
@@ -43,6 +45,7 @@ export function Shortcuts() {
   const returnFromHelp = useFocusReturn(help)
   const returnFromCreating = useFocusReturn(creating)
   const { panel, setPanel } = usePanel()
+  const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
   const active = useApp((state) => state.activeSessionId)
@@ -98,6 +101,16 @@ export function Shortcuts() {
       label: "Command palette",
       when: (context) => context.online && !context.terminal && !context.dialog,
       run: () => setPalette(true),
+    },
+    {
+      id: "docs",
+      keys: SHELL_KEYS.docs,
+      label: "Search the docs",
+      when: (context) => context.online && !context.terminal && !context.dialog,
+      run: () => {
+        requestDocsSearch()
+        docs.open()
+      },
     },
     {
       id: "next-session",

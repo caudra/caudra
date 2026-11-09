@@ -11,6 +11,7 @@ import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
+import { createDocsSlice, type DocsState } from "@/store/docs"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createSessionsSlice, type SessionsState } from "@/store/sessions"
@@ -28,6 +29,7 @@ export * from "@/store/changes"
 export * from "@/store/composer"
 export * from "@/store/controls"
 export * from "@/store/devices"
+export * from "@/store/docs"
 export * from "@/store/nodes"
 export * from "@/store/projects"
 export * from "@/store/sessions"
@@ -52,6 +54,7 @@ export type AppState = ShellState &
   StatusState &
   TerminalsState &
   DevicesState &
+  DocsState &
   NodesState
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket">>
@@ -71,6 +74,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createStatusSlice(deps)(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
+    ...createDocsSlice(deps.fetch, deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
   }), { enabled: import.meta.env?.DEV ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
@@ -80,7 +84,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopStatus()
-      store.setState({ chatError: null, listError: null, devicesError: null, nodesError: null, search: null })
+      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, search: null })
     }
   })
   return store

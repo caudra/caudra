@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
-import { FileIcon, GitBranchIcon, ListTreeIcon, MessageSquareIcon, PanelRightIcon, ViewIcon, XIcon } from "lucide-react"
+import { BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, MessageSquareIcon, PanelRightIcon, ViewIcon, XIcon } from "lucide-react"
 import type { GroupImperativeHandle } from "react-resizable-panels"
 
 import { CenterArea } from "@/center/center-area"
@@ -8,6 +8,9 @@ import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { useSidebar } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { HelpButton, isHelpTopic } from "@/docs/help-button"
+import { DocsLinks } from "@/docs/links"
+import { useDocsNavigation } from "@/docs/navigation"
 import { isEdgeSwipe, type Point } from "@/lib/edge-swipe"
 import { PANEL_IDS, readLayout, saveLayout, type PanelSelection } from "@/lib/layout"
 import { undoToast } from "@/lib/toast"
@@ -16,12 +19,14 @@ import { usePanel } from "@/router"
 const WorkbenchPanel = lazy(() => import("@/workbench/panel"))
 const PreviewPanel = lazy(() => import("@/media/preview-panel"))
 const OrchestrationPanel = lazy(() => import("@/orchestration/panel"))
+const DocsPanel = lazy(() => import("@/docs/panel"))
 export const PANELS = {
   chat: { label: "Chat", icon: MessageSquareIcon },
   files: { label: "Files", icon: FileIcon },
   changes: { label: "Changes", icon: GitBranchIcon },
   preview: { label: "Preview", icon: ViewIcon },
   tasks: { label: "Tasks", icon: ListTreeIcon },
+  docs: { label: "Docs", icon: BookOpenIcon },
 } as const
 const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "tasks"]
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
@@ -68,6 +73,7 @@ function RightPanel({ phone = false }: { phone?: boolean }) {
   return <section aria-label="Workspace panel" className="flex h-full min-h-0 min-w-0 flex-col">
     <div className="@container flex shrink-0 border-b">
       {phone ? <h2 className="flex min-w-0 flex-1 items-center px-3 text-sm font-medium">{PANELS[panel].label}</h2> : <PanelNavigation />}
+      {isHelpTopic(panel) && <HelpButton topic={panel} label={PANELS[panel].label} className="min-h-11 min-w-11 rounded-none" />}
       <Button className="min-h-11 min-w-11 rounded-none" variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
     </div>
     {workbenchLoaded && <div className={panel === "files" || panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
@@ -75,6 +81,7 @@ function RightPanel({ phone = false }: { phone?: boolean }) {
     </div>}
     {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading preview…</p>}><PreviewPanel /></Suspense>}
     {panel === "tasks" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading tasks…</p>}><OrchestrationPanel /></Suspense>}
+    {panel === "docs" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading docs…</p>}><DocsPanel /></Suspense>}
   </section>
 }
 
@@ -139,11 +146,13 @@ export function Workspace() {
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
   useEffect(() => { setOpenMobile(false) }, [sessionId, setOpenMobile])
   useSwipeBack(isMobile, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))
-  if (!isMobile) return <div className="min-h-0 flex-1"><DesktopWorkspace /></div>
-  return <>
-    <AppSidebar />
-    <div className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat /></div>
-    <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone /></div>
-    <PanelNavigation phone />
-  </>
+  const { open } = useDocsNavigation()
+  return <DocsLinks.Provider value={open}>
+    {isMobile ? <>
+      <AppSidebar />
+      <div className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat /></div>
+      <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone /></div>
+      <PanelNavigation phone />
+    </> : <div className="min-h-0 flex-1"><DesktopWorkspace /></div>}
+  </DocsLinks.Provider>
 }

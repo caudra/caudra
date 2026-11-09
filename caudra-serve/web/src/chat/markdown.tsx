@@ -21,6 +21,7 @@ import remarkMath from "remark-math"
 import { CodeBlock } from "@/chat/code-block"
 
 import { clipText } from "@/chat/budget"
+import { DocsLinks, followDocsLink } from "@/docs/links"
 import { FollowOutput } from "@/chat/follow"
 import { fenceAfter, mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
 import { More } from "@/chat/show-more"
@@ -41,6 +42,7 @@ const DEFINITION = "]:"
 export const WHOLE_PARSE_MS = 150
 const LINK_STYLE = "text-primary underline underline-offset-2"
 const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkMathGuards]
+const DOCUMENT_PLUGINS = [remarkGfm]
 const Diagram = lazy(() => import("@/chat/mermaid"))
 const MathText = lazy(() => import("@/chat/math"))
 
@@ -90,8 +92,15 @@ function FootnoteLink({ href, id, children }: { href: string; id: string | undef
 }
 
 function Link({ href, children }: { href: string; children: ReactNode }) {
+  const openDocs = useContext(DocsLinks)
   return (
-    <a href={href} target="_blank" rel="noopener noreferrer" className={LINK_STYLE}>
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={LINK_STYLE}
+      onClick={(event) => followDocsLink(event, href, openDocs)}
+    >
       {children}
     </a>
   )
@@ -199,6 +208,16 @@ const Block = memo(function Block({ text, ids }: { text: string; ids: Options["r
     </ReactMarkdown>
   )
 })
+
+/** A whole Markdown document of the server's own, such as a docs page,
+ * drawn as agent text is. Without math, since its prose holds dollar signs. */
+export function MarkdownDocument({ text }: { text: string }) {
+  return (
+    <ReactMarkdown remarkPlugins={DOCUMENT_PLUGINS} components={COMPONENTS}>
+      {text}
+    </ReactMarkdown>
+  )
+}
 
 /** `value` as it was at most `wait` ms ago: each change shows once `wait`
  * passed since the last one shown, however often it changes meanwhile, and

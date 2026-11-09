@@ -51,7 +51,11 @@ fn text_file(file: &'static File<'static>) -> Option<(&'static str, &'static str
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::library;
+
+    const WEB_HELP_TOPICS: &str = include_str!("../caudra-serve/web/src/docs/topics.json");
 
     #[test]
     fn embedded_docs_hold_every_page() {
@@ -71,5 +75,15 @@ mod tests {
             .filter_map(|address| library().load(address).err())
             .collect();
         assert!(broken.is_empty(), "{broken:#?}");
+    }
+
+    #[test]
+    fn every_web_help_link_resolves() {
+        let topics: BTreeMap<String, String> = serde_json::from_str(WEB_HELP_TOPICS).unwrap();
+        let broken: Vec<_> = topics
+            .values()
+            .filter_map(|address| library().load(address).err())
+            .collect();
+        assert!(!topics.is_empty() && broken.is_empty(), "{broken:#?}");
     }
 }

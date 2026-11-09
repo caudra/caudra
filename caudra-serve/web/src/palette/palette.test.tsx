@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { DOCS_PATH, type DocsFound, type DocsHit } from "@/docs/api"
 import Palette, { NO_RESULTS } from "@/palette/palette"
 import { appRouter } from "@/router"
 import { searchPath, type SessionMatch, type SessionSearch } from "@/sessions/api"
@@ -17,6 +18,15 @@ const MATCH: SessionMatch = {
   title: "Research",
   cwd: "/work/app",
   time: "2026-11-03T10:00:00Z",
+  snippet: [{ text: WORDS, matched: true }],
+}
+const DOCS_SEARCHED = `${DOCS_PATH}/search?`
+const NOTHING_IN_DOCS: DocsFound = { matched: 0, corrections: [], hits: [] }
+const DOCS_HIT: DocsHit = {
+  page: "serve",
+  pageTitle: "Web UI",
+  anchor: "devices",
+  title: "Devices",
   snippet: [{ text: WORDS, matched: true }],
 }
 
@@ -36,11 +46,13 @@ afterEach(() => {
   globalThis.fetch = realFetch
 })
 
-/** Serves each search the next of `answers`, holding it until its turn
- * comes, and counts the searches asked for. */
-function serving(answers: Promise<SessionSearch>[]) {
+/** Serves each session search the next of `answers`, holding it until its
+ * turn comes, and counts the searches asked for. A docs search finds
+ * `docs`. */
+function serving(answers: Promise<SessionSearch>[], docs: DocsFound = NOTHING_IN_DOCS) {
   const searched: string[] = []
   globalThis.fetch = (async (path: string) => {
+    if (path.startsWith(DOCS_SEARCHED)) return Response.json(docs)
     searched.push(path)
     return Response.json(await answers[searched.length - 1])
   }) as typeof globalThis.fetch
@@ -73,6 +85,7 @@ async function mountPalette() {
       </RouterContextProvider>
     )
   )
+  return { store, router }
 }
 
 function type(text: string) {
@@ -123,4 +136,18 @@ test("a search the index has caught up with says when nothing matched", async ()
   await settled(() => shown().includes(NO_RESULTS))
 
   expect(searched).toEqual([SEARCHED])
+})
+
+test("a docs section the search finds opens in the Docs panel", async () => {
+  serving([Promise.resolve({ matches: [], indexing: false })], { matched: 1, corrections: [], hits: [DOCS_HIT] })
+  const { store, router } = await mountPalette()
+
+  type(WORDS)
+  const hit = () => document.querySelector<HTMLButtonElement>('[role="group"][aria-label="Docs"] [role="option"]')
+  await settled(() => hit() !== null)
+  expect(hit()!.textContent).toContain("Web UI › Devices")
+  await act(async () => hit()!.click())
+
+  expect(store.getState().docsPlace).toEqual({ doc: DOCS_HIT.page, section: DOCS_HIT.anchor })
+  expect(router.state.location.search).toMatchObject({ panel: "docs", doc: DOCS_HIT.page, section: DOCS_HIT.anchor })
 })

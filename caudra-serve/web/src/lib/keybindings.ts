@@ -19,6 +19,7 @@ export const SHELL_KEYS = {
   panel: "mod+shift+b",
   help: "?",
   palette: "mod+k",
+  docs: "mod+/",
   nextSession: "mod+alt+arrowdown",
   previousSession: "mod+alt+arrowup",
   undo: "mod+z",

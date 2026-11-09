@@ -1,0 +1,8 @@
+{
+  "files": "serve#files-and-changes-experimental",
+  "changes": "serve#files-and-changes-experimental",
+  "preview": "serve#media-and-html-previews-experimental",
+  "tasks": "serve#background-work-experimental",
+  "nodes": "serve#nodes-in-the-web-ui",
+  "devices": "serve#devices"
+}

@@ -15,6 +15,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Sheet,
+  SheetClose,
   SheetContent,
   SheetDescription,
   SheetFooter,
@@ -22,6 +23,7 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet"
+import { HelpButton } from "@/docs/help-button"
 import type { Device, NotSaved } from "@/devices/api"
 import { useApp } from "@/store"
 
@@ -157,7 +159,12 @@ export function DevicesPanel() {
       </SheetTrigger>
       <SheetContent>
         <SheetHeader>
-          <SheetTitle>Devices</SheetTitle>
+          <div className="flex items-center gap-1">
+            <SheetTitle>Devices</SheetTitle>
+            <SheetClose asChild>
+              <HelpButton topic="devices" label="Devices" />
+            </SheetClose>
+          </div>
           <SheetDescription>{DEVICES_DETAIL}</SheetDescription>
         </SheetHeader>
         <DeviceList />
