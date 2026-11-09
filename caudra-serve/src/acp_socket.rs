@@ -240,26 +240,27 @@ pub(crate) async fn ticket(
     }
 }
 
-/// What a socket route asks of its opening handshake: the subprotocol the
-/// page asks for, and what a page hears that asks for another one or offers
-/// no fresh ticket.
+/// What a socket route asks of its opening handshake: the subprotocols it
+/// speaks, the one it prefers first, and what a page hears that asks for
+/// none of them or offers no fresh ticket.
 pub(crate) struct Handshake {
-    pub protocol: &'static str,
+    pub protocols: &'static [&'static str],
     pub no_protocol: &'static str,
     pub ticket_refused: &'static str,
 }
 
 const ACP_HANDSHAKE: Handshake = Handshake {
-    protocol: ACP_PROTOCOL,
+    protocols: &[ACP_PROTOCOL],
     no_protocol: NO_ACP_PROTOCOL,
     ticket_refused: TICKET_REFUSED,
 };
 
 /// A handshake a socket route took: the upgrade to serve once it lands, the
-/// answer that switches protocols, and what closes the socket: the server's
-/// stop, or its device's sign-out.
+/// answer that switches protocols, the subprotocol it chose, and what closes
+/// the socket: the server's stop, or its device's sign-out.
 pub(crate) struct Accepted {
     pub upgrading: OnUpgrade,
+    pub protocol: &'static str,
     pub response: Response,
     pub closed: CancellationToken,
 }
@@ -307,8 +308,9 @@ pub(crate) async fn upgrade(
 }
 
 /// Takes a WebSocket opening handshake, from a page the Origin check admitted,
-/// that asks for `handshake`'s subprotocol and offers a ticket `redeem`
-/// spends. Every check that refuses before the ticket leaves it unspent.
+/// that asks for one of `handshake`'s subprotocols and offers a ticket
+/// `redeem` spends. Every check that refuses before the ticket leaves it
+/// unspent.
 pub(crate) fn accept(
     request: &mut Request,
     handshake: &Handshake,
@@ -317,11 +319,16 @@ pub(crate) fn accept(
     let headers = request.headers();
     let key = handshake_key(headers).map_err(|refusal| Box::new(refusal.into_response()))?;
     let accept = derive_accept_key(key.as_bytes());
-    if !offered_protocols(headers).any(|protocol| protocol == handshake.protocol) {
+    let Some(protocol) = handshake
+        .protocols
+        .iter()
+        .copied()
+        .find(|spoken| offered_protocols(headers).any(|offered| offered == *spoken))
+    else {
         return Err(Box::new(
             (StatusCode::BAD_REQUEST, handshake.no_protocol).into_response(),
         ));
-    }
+    };
     let Some(closed) = offered_ticket(headers).and_then(redeem) else {
         tracing::debug!("refused a socket without a fresh ticket");
         return Err(Box::new(
@@ -342,13 +349,11 @@ pub(crate) fn accept(
     let headers = response.headers_mut();
     headers.insert(UPGRADE, HeaderValue::from_static(WEBSOCKET));
     headers.insert(CONNECTION, HeaderValue::from_static(CONNECTION_UPGRADE));
-    headers.insert(
-        SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static(handshake.protocol),
-    );
+    headers.insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(protocol));
     headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
     Ok(Accepted {
         upgrading: hyper::upgrade::on(request),
+        protocol,
         response,
         closed,
     })
