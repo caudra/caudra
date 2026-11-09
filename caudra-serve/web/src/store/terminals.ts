@@ -15,6 +15,7 @@ import {
   type SocketEvents,
   type TerminalSocket,
 } from "@/terminal/link"
+import type { Progress } from "@/terminal/osc"
 
 /** Opens the socket of `node`'s terminal `id` with a ticket, asking for output from `cursor`. */
 export type OpenNodeTerminalSocket = (
@@ -30,6 +31,21 @@ export interface TerminalDeps {
   storage: TokenStorage
   setTimeout: (run: () => void, ms: number) => () => void
   openTerminalSocket?: OpenNodeTerminalSocket
+}
+
+/** What a terminal's programs said of it through OSC and BEL. */
+export interface TerminalStatus {
+  title: string | null
+  cwd: string | null
+  progress: Progress | null
+  /** It rang or notified while hidden, and has not shown since. */
+  attention: boolean
+}
+
+export const NO_STATUS: TerminalStatus = { title: null, cwd: null, progress: null, attention: false }
+
+export function terminalKey(id: number, node: NodeId): string {
+  return `${node}/${id}`
 }
 
 export interface TerminalsState {
@@ -49,6 +65,9 @@ export interface TerminalsState {
   /** Streams `node`'s terminal `id` to `screen` until the link is disposed. */
   linkTerminal: (id: number, screen: Screen, node?: NodeId) => TerminalLink
   resizeTerminal: (id: number, cols: number, rows: number, node?: NodeId) => void
+  /** Keyed by [`terminalKey`]; a terminal nothing was said of has none. */
+  terminalStatus: Record<string, TerminalStatus>
+  updateTerminalStatus: (id: number, node: NodeId, change: Partial<TerminalStatus>) => void
 }
 
 export const NOT_LINKED_REFUSAL = "This machine is not linked now."
@@ -129,7 +148,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
     const openSocket = deps.openTerminalSocket ?? defaultSocket
 
     function remove(id: number, node: NodeId) {
-      set({ terminals: get().terminals.filter((terminal) => !isTerminal(terminal, id, node)) })
+      const { [terminalKey(id, node)]: _, ...terminalStatus } = get().terminalStatus
+      set({ terminals: get().terminals.filter((terminal) => !isTerminal(terminal, id, node)), terminalStatus })
       get().dropCenterTab(tabId(terminalTab(id, node)))
     }
 
@@ -221,6 +241,14 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
             console.debug("Caudra did not resize the terminal", error)
           }
         })
+      },
+      terminalStatus: {},
+      updateTerminalStatus: (id, node, change) => {
+        const key = terminalKey(id, node)
+        const before = get().terminalStatus[key] ?? NO_STATUS
+        const after = { ...before, ...change }
+        if (Object.entries(change).every(([field, value]) => before[field as keyof TerminalStatus] === value)) return
+        set({ terminalStatus: { ...get().terminalStatus, [key]: after } })
       },
     }
   }

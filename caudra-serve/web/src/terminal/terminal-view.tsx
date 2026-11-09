@@ -7,10 +7,12 @@ import { Terminal as XTerm } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 import { useEffect, useRef, useState } from "react"
 
+import { tabId } from "@/center/model"
 import type { NodeId } from "@/lib/node"
-import { useApp } from "@/store"
+import { terminalTab, useApp } from "@/store"
 import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { webLinkHandler } from "@/terminal/links"
+import { attachOsc, PromptMarks, type TerminalNotification } from "@/terminal/osc"
 import { pageRenderer } from "@/terminal/renderer"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
@@ -24,6 +26,11 @@ const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"], dialog[open]'
 const VISIBLE = "visible"
 const COARSE_POINTER = "(pointer: coarse)"
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)"
+/** The fewest milliseconds between two notifications of one terminal. */
+export const NOTIFY_INTERVAL_MS = 5000
+export const BELL_BODY = "Rang the bell"
+const DEFAULT_TITLE = "Terminal"
+const PROMPT_JUMPS: Record<string, -1 | 1> = { ArrowUp: -1, ArrowDown: 1 }
 
 /** Whether the page coming back may hand the keyboard to the terminal on
  * `screen`: not while a dialog is open, nor away from a field the reader was
@@ -81,6 +88,11 @@ function drawWithWebgl(xterm: XTerm) {
   }
 }
 
+/** Whether the person can see `shown`'s terminal now. */
+function seen(shown: boolean): boolean {
+  return shown && document.visibilityState === VISIBLE
+}
+
 /** One terminal's screen, streamed from the server while it is mounted.
  * It fits its pane while `shown`, and tells the server each new size. Shown,
  * it takes the keyboard, and takes it back as the page regains focus. */
@@ -89,10 +101,13 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const focus = useRef<() => void>(() => undefined)
   const press = useRef<(key: ExtraKey) => void>(() => undefined)
   const control = useRef(false)
+  const visible = useRef(shown)
   const [controlHeld, setControlHeld] = useState(false)
   const [touch] = useState(() => matchMedia(COARSE_POINTER).matches)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
+  const updateStatus = useApp((state) => state.updateTerminalStatus)
+  const focusTab = useApp((state) => state.focusCenterTab)
   useEffect(() => {
     const element = host.current
     if (element === null) {
@@ -112,6 +127,52 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     xterm.loadAddon(fit)
     openWithNonce(xterm, element)
     drawWithWebgl(xterm)
+    let title = DEFAULT_TITLE
+    let lastNotified = -Infinity
+    const alert = (notification: TerminalNotification | null) => {
+      if (seen(visible.current)) return
+      updateStatus(id, node, { attention: true })
+      const now = Date.now()
+      if (typeof Notification === "undefined" || Notification.permission !== "granted" || now - lastNotified < NOTIFY_INTERVAL_MS) {
+        return
+      }
+      lastNotified = now
+      const shown = new Notification(notification?.title ?? title, { body: notification?.body ?? BELL_BODY })
+      shown.onclick = () => {
+        window.focus()
+        focusTab(tabId(terminalTab(id, node)))
+      }
+    }
+    const marks = new PromptMarks()
+    const osc = attachOsc(
+      xterm,
+      {
+        title: (next) => {
+          title = next || DEFAULT_TITLE
+          updateStatus(id, node, { title: next || null })
+        },
+        bell: () => alert(null),
+        notify: alert,
+        progress: (progress) => updateStatus(id, node, { progress }),
+        clipboard: (text) => {
+          if (document.hasFocus()) {
+            navigator.clipboard?.writeText(text).catch((error: unknown) => console.debug("Caudra did not copy for the terminal", error))
+          }
+        },
+        cwd: (cwd) => updateStatus(id, node, { cwd }),
+        prompt: () => undefined,
+      },
+      marks
+    )
+    xterm.attachCustomKeyEventHandler((event) => {
+      const direction = PROMPT_JUMPS[event.key]
+      if (direction === undefined || event.type !== "keydown" || !event.shiftKey || !(event.ctrlKey || event.metaKey)) {
+        return true
+      }
+      const line = marks.next(xterm.buffer.active.viewportY, direction)
+      if (line !== null) xterm.scrollToLine(line)
+      return false
+    })
     const link = linkTerminal(id, { write: (output, drawn) => xterm.write(output, drawn) }, node)
     const typed = xterm.onData((data) => {
       link.input(control.current ? withControl(data) : data)
@@ -149,19 +210,26 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       observer.disconnect()
       typed.dispose()
       binary.dispose()
+      osc.dispose()
       link.dispose()
       xterm.dispose()
     }
-  }, [id, node, linkTerminal, resizeTerminal])
+  }, [id, node, linkTerminal, resizeTerminal, updateStatus, focusTab])
   useEffect(() => {
+    visible.current = shown
     const element = host.current
     if (!shown || element === null) {
       return
     }
+    const noticed = () => {
+      if (seen(true)) updateStatus(id, node, { attention: false })
+    }
+    noticed()
     // A click on a tab focuses the tab itself once its handlers ran, so the
     // terminal takes the keyboard on the next frame.
     const frame = requestAnimationFrame(() => focus.current())
     const refocus = () => {
+      noticed()
       if (mayRefocus(element)) {
         focus.current()
       }
@@ -173,7 +241,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       window.removeEventListener("focus", refocus)
       document.removeEventListener("visibilitychange", refocus)
     }
-  }, [shown])
+  }, [shown, id, node, updateStatus])
   return (
     <>
       <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black" data-testid="terminal-screen">

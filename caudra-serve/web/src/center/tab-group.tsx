@@ -36,15 +36,21 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { nodeOf, SELF_NODE } from "@/lib/node"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { usePanel } from "@/router"
-import { newTerminalRefusal, nodeLabel, StoreContext, useApp } from "@/store"
+import { NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, terminalKey, useApp } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
+import type { Progress } from "@/terminal/osc"
 
 export const EXITED = "Exited"
+export const NEEDS_ATTENTION = "Rang the bell"
+export const NOTIFY_ME = "Notify me when terminals ring"
+export const NEW_TERMINAL_HERE = "New terminal here"
+const PROGRESS_FAILED = 2
+const PROGRESS_PAUSED = 4
 export const NO_DIRECTORY = "Pick a project or open a session first, so the terminal knows where to start."
 export const NO_BROWSER_PROJECT = "Pick a project or open a session first, so the browser knows which project it serves."
 export const ADDS_PROJECT = "Adds this directory as a project first."
@@ -74,6 +80,23 @@ export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "comm
   return command ?? baseName(cwd)
 }
 
+/** A program's progress report, as its tab shows it. */
+function ProgressNote({ progress }: { progress: Progress }) {
+  const label = progress.percent === null ? "Working" : `${progress.percent}%`
+  return (
+    <span
+      className={cn(
+        "text-xs tabular-nums",
+        progress.state === PROGRESS_FAILED ? "text-destructive" : progress.state === PROGRESS_PAUSED ? "text-muted-foreground" : "text-primary"
+      )}
+      data-testid="terminal-progress"
+      data-state={progress.state}
+    >
+      {progress.percent === null ? <LoaderCircleIcon aria-label={label} className="animate-spin motion-reduce:animate-none" /> : label}
+    </span>
+  )
+}
+
 function moveTabFocus(event: KeyboardEvent<HTMLElement>) {
   const step = FOCUS_STEP[event.key]
   const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')]
@@ -96,6 +119,7 @@ function useTabFace(tab: CenterTab): TabFace {
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
   )
   const machine = useApp((state) => (tab.kind === "terminal" && tab.node !== SELF_NODE ? nodeLabel(state, tab.node) : null))
+  const status = useApp((state) => (tab.kind === "terminal" ? state.terminalStatus[terminalKey(tab.id, tab.node)] : undefined)) ?? NO_STATUS
   const page = useApp((state) =>
     tab.kind === "browser" ? state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page) : undefined
   )
@@ -105,10 +129,14 @@ function useTabFace(tab: CenterTab): TabFace {
     case "terminal":
       return {
         icon: <SquareTerminalIcon aria-hidden />,
-        label: terminal ? terminalLabel(terminal) : "Terminal",
+        label: status.title || (terminal ? terminalLabel(terminal) : "Terminal"),
         extra: (
           <>
             {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}
+            {status.progress !== null && !terminal?.exited && <ProgressNote progress={status.progress} />}
+            {status.attention && (
+              <span role="img" aria-label={NEEDS_ATTENTION} className="size-2 shrink-0 rounded-full bg-primary" data-testid="terminal-attention" />
+            )}
             {terminal?.exited && <span className="text-xs text-muted-foreground">{EXITED}</span>}
           </>
         ),
@@ -185,11 +213,37 @@ function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: 
               </Item>
             )
         )}
+      {tab.kind === "terminal" && <TerminalItems id={tab.id} node={tab.node} kind={kind} />}
       {tab.kind !== "chat" && (
         <>
           {!flat && <Separator />}
           <Item onSelect={() => close(id, tab)}>Close tab</Item>
         </>
+      )}
+    </>
+  )
+}
+
+/** Whether the browser may still be asked to show notifications. */
+function mayAskToNotify(): boolean {
+  return typeof Notification !== "undefined" && Notification.permission === "default"
+}
+
+/** A terminal tab's own items: a new terminal where its shell is, and the
+ * one-time request to notify when a hidden terminal rings or notifies. */
+function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
+  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const cwd = useApp((state) => state.terminalStatus[terminalKey(id, node)]?.cwd ?? state.terminals.find((listed) => listed.id === id && nodeOf(listed) === node)?.cwd)
+  const refusal = useApp((state) => newTerminalRefusal(state, node))
+  const openTerminal = useApp((state) => state.openTerminal)
+  const [askToNotify, setAskToNotify] = useState(mayAskToNotify)
+  return (
+    <>
+      <Item disabled={cwd === undefined || refusal !== null} onSelect={() => cwd !== undefined && void openTerminal(cwd, undefined, node)}>
+        {NEW_TERMINAL_HERE}
+      </Item>
+      {askToNotify && (
+        <Item onSelect={() => void Notification.requestPermission().finally(() => setAskToNotify(mayAskToNotify()))}>{NOTIFY_ME}</Item>
       )}
     </>
   )

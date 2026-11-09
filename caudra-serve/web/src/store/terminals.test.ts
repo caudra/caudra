@@ -9,7 +9,9 @@ import {
   newTerminalRefusal,
   NO_TERMINALS_REFUSAL,
   NOT_LINKED_REFUSAL,
+  NO_STATUS,
   shownTerminals,
+  terminalKey,
   terminalTab,
   type AppStore,
   type TokenStorage,
@@ -141,6 +143,20 @@ test("closing a terminal the server already let go of still drops its tab", asyn
 
   expect(store.getState().terminals).toEqual([])
   expect(store.getState().terminalError).toBeNull()
+})
+
+test("what a terminal says of itself lasts until it closes", async () => {
+  const { store } = rig([terminal(SHOWN)])
+  await store.getState().refreshTerminals()
+  const progress = { state: 1, percent: 40 } as const
+
+  store.getState().updateTerminalStatus(SHOWN, SELF_NODE, { title: "vim", progress })
+  store.getState().updateTerminalStatus(SHOWN, SELF_NODE, { attention: true })
+  const said = store.getState().terminalStatus[terminalKey(SHOWN, SELF_NODE)]
+  await store.getState().closeTerminal(SHOWN)
+
+  expect(said).toEqual({ ...NO_STATUS, title: "vim", progress, attention: true })
+  expect(store.getState().terminalStatus).toEqual({})
 })
 
 test("a new terminal asks the server for a shell in the directory", async () => {
