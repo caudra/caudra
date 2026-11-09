@@ -35,7 +35,7 @@ pub(super) const FRAME_PART_TAG: u8 = 0x03;
 /// scroll.
 const FEED_SLICE: usize = 512;
 /// Frames a socket sends before its page acknowledges the first of them.
-const FRAMES_IN_FLIGHT: usize = 2;
+pub(super) const FRAMES_IN_FLIGHT: usize = 2;
 const PACE_MIN: Duration = Duration::from_millis(20);
 const PACE_MAX: Duration = Duration::from_millis(250);
 /// How long a frame waits for a synchronized update to close, as alacritty
@@ -365,8 +365,8 @@ pub(super) struct Syncing {
     at: u64,
     in_flight: VecDeque<(u32, Instant)>,
     srtt: Option<Duration>,
-    /// When output past the last frame was first seen.
-    stale_since: Option<Instant>,
+    /// When the last frame went.
+    sent: Option<Instant>,
 }
 
 impl Syncing {
@@ -396,7 +396,9 @@ impl Syncing {
     }
 
     /// The frame to send at `now` of `screen`, which shows the output up to
-    /// `at`. The `last` frame, of a terminal that exited, goes at once.
+    /// `at`. Frames go at least a pace apart, so output after a quiet spell,
+    /// such as an echo, goes at once. The `last` frame, of a terminal that
+    /// exited, goes at once.
     pub(super) fn poll(&mut self, screen: &Screen, at: u64, now: Instant, last: bool) -> Poll {
         let stale = self.mirror.as_ref().is_none_or(|mirror| {
             mirror.restarts != screen.restarts
@@ -404,10 +406,8 @@ impl Syncing {
                 || screen.pending.end() > mirror.taken
         });
         if !stale {
-            self.stale_since = None;
             return Poll::Wait(None);
         }
-        let since = *self.stale_since.get_or_insert(now);
         let full = self
             .mirror
             .as_ref()
@@ -416,7 +416,7 @@ impl Syncing {
             if self.in_flight.len() >= FRAMES_IN_FLIGHT {
                 return Poll::Hold(None);
             }
-            let paced = since + self.pace();
+            let paced = self.sent.map_or(now, |sent| sent + self.pace());
             match screen.scan.updating {
                 Some(opened) if opened + UPDATE_LIMIT > now.max(paced) => {
                     return Poll::Wait(Some(opened + UPDATE_LIMIT));
@@ -425,7 +425,7 @@ impl Syncing {
                 _ => {}
             }
         }
-        self.stale_since = None;
+        self.sent = Some(now);
         self.frame = self.frame.wrapping_add(1);
         self.at = at;
         self.in_flight.push_back((self.frame, now));
@@ -730,6 +730,24 @@ mod tests {
             .windows(needle.len())
             .filter(|window| *window == needle)
             .count()
+    }
+
+    #[test]
+    fn output_after_a_quiet_spell_goes_at_once_and_the_next_waits_a_pace() {
+        let start = Instant::now();
+        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut page = Page::new();
+        page.poll(&screen, 0, start);
+        page.syncing.acked(1, start);
+        let quiet = start + PACE_MAX;
+
+        screen.feed(b"a");
+        let echo = page.poll(&screen, 1, quiet).map(|frame| frame.number);
+        screen.feed(b"b");
+        let next = page.syncing.poll(&screen, 2, quiet, false);
+
+        assert_eq!(echo, Some(2));
+        assert!(matches!(next, Poll::Hold(Some(due)) if due == quiet + PACE_MIN));
     }
 
     #[test]
