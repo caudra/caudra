@@ -109,7 +109,7 @@ test("a linked owner arriving during the holder lookup supersedes the held notic
   )
 })
 
-test("a linked owner's held refusal never offers Take over through the server", () => {
+test("a linked owner's held refusal never offers Move to server", () => {
   chatStory(
     given({}, { ...LINKED_LISTING, ...OWNED }),
     message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: SELF } }),

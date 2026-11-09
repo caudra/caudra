@@ -455,7 +455,7 @@ describe("a session another process holds", () => {
 
   const disabled = (container: HTMLElement, selector: string) => container.querySelector<HTMLButtonElement>(selector)!.disabled
 
-  test("held by a terminal it can ask, Take over asks it to let go once its turn ends and shows the wait", () => {
+  test("held by a terminal it can ask, Move to server asks it to let go once its turn ends and shows the wait", () => {
     const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, () => new Promise(() => undefined))
 
     expect(container.querySelector(HELD_BANNER)?.textContent).toContain(TAKE_OVER_DETAIL)
@@ -468,7 +468,7 @@ describe("a session another process holds", () => {
     expect(disabled(container, TAKE_OVER_NOW)).toBe(true)
   })
 
-  test("Take over now asks first, and only the confirmation stops the terminal's turn", () => {
+  test("Move to server now asks first, and only the confirmation stops the terminal's turn", () => {
     const { container, takeOver } = heldPane({ pid: HOLDER_PID, kind: "tui", takeOver: true }, () => new Promise(() => undefined))
 
     click(container.querySelector(TAKE_OVER_NOW))

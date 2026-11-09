@@ -86,12 +86,12 @@ const SKIPPED_COHORT: &str = "from sessions in another workspace or mode";
 const AUTO_SKIPS_WORK: &str = "Inbound auto takes consumer-group work only from sessions in this workspace with the same Plan or Build mode and Ask permissions, so work from scripts and other sessions waits for a member under accept. Run /messages inbound accept to take it here";
 const HELD_SKIPS_WORK: &str = "Inbound hold and refuse take no consumer-group work, so it waits for other members. Run /messages inbound accept or auto to take it here";
 const RELEASE_WAITS: &str =
-    "Another Caudra asked to take over this session. It closes here when the current turn ends.";
+    "The web server asked to move this session to it. It closes here when the current turn ends.";
 const RELEASE_NOW: &str =
-    "Another Caudra is taking over this session. It closes here once the current turn stops.";
-const RELEASE_ABANDONED: &str = "The take-over gave up, so this session stays open here.";
-const TAKEN_OVER: &str = "Another Caudra took over the session";
-const RELEASE_KEPT: &str = "This session stays open here, as the take-over was refused:";
+    "The web server is moving this session to it. It closes here once the current turn stops.";
+const RELEASE_ABANDONED: &str = "The move to the server gave up, so this session stays open here.";
+const TAKEN_OVER: &str = "Moved to the web server:";
+const RELEASE_KEPT: &str = "This session stays open here, as the move to the server was refused:";
 pub(super) const RELEASE_TRANSITION: &str =
     "A sandbox transfer or workspace change is under way in this terminal";
 const RELEASE_WRITER_GONE: &str = "The session store stopped before the session was saved";
