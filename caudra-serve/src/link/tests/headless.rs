@@ -34,10 +34,10 @@ use tokio_util::sync::CancellationToken;
 use super::PID_FIELD;
 use super::{
     Agent, ECHOES_INPUT, ENTER, FILE, FIRST_INPUT, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE,
-    LABEL_FIELD, NEVER_ECHOED, NEW_SESSION, NODE_EVENT, NODE_FIELD, NODES_EVENT, NODES_PATH,
-    ORIGINAL, PAGE_ID, PAUSED_FIELD, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION, REPLY,
-    REVISION_FIELD, Rig, StatusStream, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME,
-    WORKTREES_FIELD, eventually, git, told_status,
+    INSTANCE_FIELD, INSTANCES_FIELD, LABEL_FIELD, NEVER_ECHOED, NEW_SESSION, NODE_EVENT,
+    NODE_FIELD, NODES_EVENT, NODES_PATH, ORIGINAL, PAGE_ID, PAUSED_FIELD, PROJECT_DIRECTORY,
+    PROJECTS_EVENT, PROMPT, PROTOCOL_VERSION, REPLY, REVISION_FIELD, Rig, StatusStream,
+    TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git, told_status,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::link::LinkPhase;
@@ -76,8 +76,6 @@ const ROOTS_FIELD: &str = "roots";
 const NO_POLICY: &str = "the hub never listed the node's policy";
 const NEVER_STOPPED: &str = "the node did not stop in time";
 const STILL_LINKS: &str = "a node with no hub left to link to started";
-const INSTANCES_FIELD: &str = "instances";
-const INSTANCE_FIELD: &str = "instance";
 #[cfg(unix)]
 const PROCESS_KIND_FIELD: &str = "process_kind";
 #[cfg(unix)]
@@ -218,6 +216,7 @@ fn a_request_runs_under_the_policy_it_was_admitted_with() {
     )
     .unwrap();
     rig.until_online(&id, true);
+    StatusStream::open(&rig).lists(&rig, &id, &[PROJECTS_EVENT]);
     let path = format!("{NODES_PREFIX}{id}{PROJECTS_PATH}");
     let listed = || {
         let response = rig.send(Method::GET, &path, None);

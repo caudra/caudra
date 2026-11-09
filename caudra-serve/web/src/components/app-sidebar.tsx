@@ -11,12 +11,11 @@ import { serverVersion } from "@/lib/server-status"
 import { NodesPanel } from "@/nodes/nodes-panel"
 import { ProjectTree } from "@/projects/project-tree"
 import { SearchBox, SessionList } from "@/sessions/session-list"
-import { linkedMachines, useApp } from "@/store"
+import { useApp } from "@/store"
 
 /** Lists the nodes once the server is reachable, which the event stream
- * then keeps current, as it does the sessions and the server's own
- * projects; the projects when a machine links; and the sessions when one
- * opens that the list does not hold. */
+ * then keeps current, as it does the sessions and every machine's
+ * projects; and the sessions when one opens that the list does not hold. */
 function useListedSessions() {
   const online = useApp((state) => state.connection === "online")
   const activeSessionId = useApp((state) => state.activeSessionId)
@@ -27,19 +26,12 @@ function useListedSessions() {
       !state.listed.some((session) => session.id === state.activeSessionId)
   )
   const refreshSessions = useApp((state) => state.refreshSessions)
-  const refreshProjects = useApp((state) => state.refreshProjects)
   const refreshNodes = useApp((state) => state.refreshNodes)
-  const linked = useApp((state) => linkedMachines(state).map((node) => node.id).join(" "))
   useEffect(() => {
     if (online) {
       void refreshNodes()
     }
   }, [online, refreshNodes])
-  useEffect(() => {
-    if (online && linked !== "") {
-      void refreshProjects()
-    }
-  }, [linked])
   // Only opening a session asks: a list that finds the open session on a
   // later page, or loses it to a refresh, must not list again from the top.
   useEffect(() => {

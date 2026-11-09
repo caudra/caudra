@@ -233,7 +233,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
     function hearTerminals(node: NodeId, listed: TerminalInfo[]) {
       const others = get().terminals.filter((terminal) => nodeOf(terminal) !== node)
       set({
-        terminals: node === SELF_NODE ? [...listed, ...others] : [...others, ...listed],
+        terminals: node === SELF_NODE ? [...listed, ...others] : [...others, ...listed.map((terminal) => ({ ...terminal, node }))],
         ...(node === SELF_NODE ? { terminalError: null } : {}),
       })
       reconcile([node])

@@ -197,6 +197,11 @@ impl Browsers {
         });
     }
 
+    /// The projects whose browser the event stream tells of.
+    pub(crate) fn known(&self) -> BTreeSet<String> {
+        locked(&self.known).clone()
+    }
+
     /// Every known project's browser, ordered by project.
     pub(crate) fn states(&self) -> Vec<BrowserState> {
         let known: Vec<String> = locked(&self.known).iter().cloned().collect();

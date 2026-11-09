@@ -24,7 +24,7 @@ pub use link::{
 pub use secure::REKEY_BYTES;
 pub use trust::{HubPin, HubPins, HubTrust, TrustState};
 
-pub const WIRE_VERSION: u16 = 3;
+pub const WIRE_VERSION: u16 = 4;
 pub const MAX_RECORD: usize = 65_535;
 pub const MAX_PLAINTEXT: usize = 16 * 1024;
 pub const MAX_HANDSHAKE: usize = 4096;

@@ -1,12 +1,13 @@
 use bytes::{Bytes, BytesMut};
 use caudra_storage::private_file::PrivateFileError;
 use futures::{
-    Future, Sink, SinkExt, Stream, StreamExt,
+    Future, FutureExt, Sink, SinkExt, Stream, StreamExt,
     channel::oneshot,
     future::{BoxFuture, Either, join, poll_fn, select},
     io::{AsyncReadExt, AsyncWriteExt},
     task::AtomicWaker,
 };
+use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     io,
@@ -66,6 +67,11 @@ const UNAVAILABLE: &str = "Caudra processes cannot link to this server.";
 const GROUP_WRITABLE_MODE: u32 = 0o775;
 const STATE_PARENT: &str = "/home/user/.local/state";
 const PRE_PID_WIRE_VERSION: u16 = 2;
+const PRE_CHANGED_WIRE_VERSION: u16 = 3;
+const LABEL_FIELD: &str = "label";
+const MISSING_FEATURE: &str = "missing";
+const PROJECT_ID_BYTES: usize = 64;
+const MANY_PROJECTS: usize = 1_000;
 const PROCESS_ID: u32 = 3141;
 const PID_FIELD: &str = "pid";
 const POLICY_FIELD: &str = "policy";
@@ -712,9 +718,10 @@ fn framing_rejects_before_allocating(length: usize) {
 }
 
 #[test_case(PRE_PID_WIRE_VERSION, PID_FIELD, CloseCode::VersionMismatch; "v2_hello_without_pid")]
-#[test_case(WIRE_VERSION, PID_FIELD, CloseCode::ProtocolError; "v3_requires_pid")]
+#[test_case(WIRE_VERSION, PID_FIELD, CloseCode::ProtocolError; "current_requires_pid")]
 #[test_case(PRE_PID_WIRE_VERSION, POLICY_FIELD, CloseCode::VersionMismatch; "v2_hello_without_policy")]
-#[test_case(WIRE_VERSION, POLICY_FIELD, CloseCode::ProtocolError; "v3_requires_policy")]
+#[test_case(WIRE_VERSION, POLICY_FIELD, CloseCode::ProtocolError; "current_requires_policy")]
+#[test_case(PRE_CHANGED_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v3_hello")]
 fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
     let identity = NodeIdentity::generate().unwrap();
     let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
@@ -811,6 +818,88 @@ async fn urgent_lane_bypasses_bulk_and_status_coalesces() {
     queue.push(urgent.clone()).unwrap();
     assert_eq!(queue.pop().await.unwrap(), urgent);
     assert_eq!(queue.pop().await.unwrap(), status(3));
+}
+
+fn changed(revision: u64, browser_projects: &[&str]) -> Message {
+    Message::changed(
+        Counter(revision),
+        Counter(revision + 1),
+        Counter(revision + 2),
+        Counter(revision + 3),
+        Counter(revision + 4),
+        browser_projects
+            .iter()
+            .map(|&project| project.to_owned())
+            .collect(),
+    )
+}
+
+#[test]
+fn changed_reads_back_as_it_was_sent() {
+    let message = changed(1, &["b", "a"]);
+
+    let encoded = message.encode().unwrap();
+
+    assert_eq!(
+        serde_json::from_slice::<Value>(&encoded).unwrap(),
+        json!({
+            "v": WIRE_VERSION,
+            "type": "changed",
+            "revision": "1",
+            "projects": "2",
+            "sessions": "3",
+            "terminals": "4",
+            "browsers": "5",
+            "browser_projects": ["a", "b"],
+        })
+    );
+    assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
+#[test_case(&[(2, "a"), (3, "b")], (3, "b"); "a_newer_one_replaces_the_queued_one")]
+#[test_case(&[(3, "a"), (2, "b")], (3, "a"); "an_older_one_is_dropped")]
+#[test_case(&[(2, "a"), (2, "b")], (2, "a"); "an_equal_one_is_dropped")]
+#[tokio::test]
+async fn changed_coalesces_to_the_newest_revision(pushed: &[(u64, &str)], sent: (u64, &str)) {
+    let queue = MessageQueue::default();
+    for &(revision, project) in pushed {
+        queue.push(changed(revision, &[project])).unwrap();
+    }
+    let ping = Message::Ping {
+        nonce: REQUEST.into(),
+    };
+    queue.push(ping.clone()).unwrap();
+
+    assert_eq!(queue.pop().await.unwrap(), ping);
+    assert_eq!(queue.pop().await.unwrap(), changed(sent.0, &[sent.1]));
+    assert!(queue.pop().now_or_never().is_none());
+}
+
+#[test]
+fn changed_lists_only_the_browser_projects_that_fit() {
+    let projects: Vec<String> = (0..MANY_PROJECTS)
+        .map(|index| format!("{index:0PROJECT_ID_BYTES$}"))
+        .collect();
+
+    let message = Message::changed(
+        Counter(1),
+        Counter(0),
+        Counter(0),
+        Counter(0),
+        Counter(0),
+        projects.iter().rev().cloned().collect(),
+    );
+
+    let Message::Changed {
+        browser_projects, ..
+    } = &message
+    else {
+        panic!("{message:?}");
+    };
+    assert!(!browser_projects.is_empty());
+    assert!(browser_projects.len() < MANY_PROJECTS);
+    assert_eq!(browser_projects, &projects[..browser_projects.len()]);
+    assert!(message.encode().is_ok());
 }
 
 #[test]
@@ -1180,16 +1269,19 @@ async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportC
 #[tokio::test]
 async fn mismatched_hello_never_admits_data(transport: TransportCase) {
     timeout(DEADLINE, async {
-        for missing_feature in [true, false] {
+        let mismatches: [fn(&mut Hello); 3] = [
+            |hello| {
+                hello.required_features.insert(MISSING_FEATURE.into());
+            },
+            |hello| hello.native_version = Some(NATIVE_PROTOCOL + 1),
+            |hello| hello.link_versions = BTreeSet::from([PRE_CHANGED_WIRE_VERSION]),
+        ];
+        for mismatch in mismatches {
             let fixture = Fixture::new();
             let (node, hub) = fixture.pair(&transport).await.unwrap();
             let node_options = options(&node.local);
             let mut hub_options = options(&hub.local);
-            if missing_feature {
-                hub_options.hello.required_features.insert("missing".into());
-            } else {
-                hub_options.hello.native_version = Some(NATIVE_PROTOCOL + 1);
-            }
+            mismatch(&mut hub_options.hello);
             let (node, node_driver) = Link::start(node, node_options).unwrap();
             let (hub, hub_driver) = Link::start(hub, hub_options).unwrap();
             let running = Running {

@@ -11,6 +11,7 @@ mod controls;
 mod dial;
 mod headless;
 mod linked;
+mod lists;
 mod policy;
 mod registry;
 mod routing;
@@ -70,6 +71,7 @@ pub use headless::{
 };
 pub(crate) use linked::HUB_HEADER_PREFIX;
 use linked::{HubLink, LinkedNode};
+use lists::{Heard, Watched, listed};
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;
@@ -197,6 +199,8 @@ struct Attached {
     epoch: u64,
     link: HubLink,
     policy: PolicyView,
+    /// What the process last said of how often the node's lists changed.
+    heard: Option<Heard>,
 }
 
 /// A session a node announced, as it last told it.
@@ -214,6 +218,7 @@ struct Linked {
     kind: NodeKind,
     instances: Vec<Attached>,
     sessions: BTreeMap<CaudraId, Announced>,
+    watched: Watched,
 }
 
 /// Why a server links no process. It opens its key and its paired nodes
@@ -239,6 +244,8 @@ pub(crate) struct LinkHub {
     /// The remote nodes whose links the stop ended, with when, saved by
     /// [`Self::note_seen_at_stop`] once the server's runtime stopped.
     seen_at_stop: Mutex<Vec<(String, u64)>>,
+    /// Numbers each fetch of a node's lists.
+    fetches: AtomicU64,
 }
 
 impl LinkHub {
@@ -269,6 +276,7 @@ impl LinkHub {
             auth,
             stop,
             seen_at_stop: Mutex::default(),
+            fetches: AtomicU64::default(),
         })
     }
 
@@ -527,7 +535,7 @@ impl LinkHub {
         self.noted_presences().clone()
     }
 
-    /// Wakes as a node's sessions or links change.
+    /// Wakes as a node's sessions, links or lists change.
     pub(crate) async fn changed(&self) {
         self.changed.notified().await;
     }
@@ -555,6 +563,7 @@ impl LinkHub {
             kind,
             instances: Vec::new(),
             sessions: BTreeMap::new(),
+            watched: Watched::default(),
         });
         if let Some(index) = node
             .instances
@@ -575,6 +584,7 @@ impl LinkHub {
             epoch,
             link: link.clone(),
             policy: hello.policy.clone().into(),
+            heard: None,
         });
         self.note_presence(id, Some(node), false);
         drop(linked);
@@ -591,9 +601,9 @@ impl LinkHub {
             .unwrap_or(false)
     }
 
-    /// Takes the link of `epoch` off node `id`, and marks the sessions its
-    /// process held offline.
-    fn detach(&self, id: &str, instance: &Locator, epoch: u64) {
+    /// Takes the link of `epoch` off node `id`, marks the sessions its
+    /// process held offline, and fetches the projects of the processes left.
+    fn detach(self: &Arc<Self>, id: &str, instance: &Locator, epoch: u64) {
         let mut linked = self.linked();
         let Some(node) = linked.get_mut(id) else {
             return;
@@ -609,17 +619,24 @@ impl LinkHub {
                 announced.offline |= announced.holder.instance == *instance;
             }
         }
+        let fetch = if online {
+            node.watched.process_left();
+            node.watched.start(self)
+        } else {
+            None
+        };
         if node.kind == NodeKind::Local && !online {
             linked.remove(id);
         }
         self.note_presence(id, linked.get(id), false);
         drop(linked);
+        self.fetch(id, fetch);
         self.changed.notify_one();
     }
 
     /// Hears what node `id`'s process `instance` announces until its link
     /// ends or the server stops.
-    async fn listen(&self, id: &str, instance: &Locator, link: &HubLink) {
+    async fn listen(self: &Arc<Self>, id: &str, instance: &Locator, link: &HubLink) {
         let mut control = link.link.control();
         let mut inventory = Inventory::default();
         loop {
@@ -640,6 +657,24 @@ impl LinkHub {
                 }
                 Ok(Message::Status { session, state, .. }) => {
                     self.tell(id, instance, &session, &state);
+                    Ok(())
+                }
+                Ok(Message::Changed {
+                    revision,
+                    projects,
+                    sessions,
+                    terminals,
+                    browsers,
+                    browser_projects,
+                }) => {
+                    let heard = Heard {
+                        revision,
+                        projects,
+                        sessions,
+                        terminals,
+                        browsers,
+                    };
+                    self.hear_changed(id, instance, heard, browser_projects);
                     Ok(())
                 }
                 Ok(Message::Policy(policy)) => {
@@ -669,8 +704,10 @@ impl LinkHub {
     }
 
     /// Replaces what `instance` of node `id` announced with `sessions`, and
-    /// forgets what processes of the node that are gone announced.
-    fn announce(&self, id: &str, instance: &Locator, sessions: Vec<InventorySession>) {
+    /// forgets what processes of the node that are gone announced. The
+    /// node's projects, which embed its sessions, are fetched again when
+    /// what the session lists show of them changed.
+    fn announce(self: &Arc<Self>, id: &str, instance: &Locator, sessions: Vec<InventorySession>) {
         let mut linked = self.linked();
         let Some(node) = linked.get_mut(id) else {
             return;
@@ -683,6 +720,7 @@ impl LinkHub {
             return;
         };
         let pid = attached.pid;
+        let listed_before = listed(&node.sessions);
         let mut kept: BTreeMap<CaudraId, Option<PaneState>> = BTreeMap::new();
         let instances = &node.instances;
         node.sessions.retain(|session, announced| {
@@ -712,7 +750,14 @@ impl LinkHub {
                 },
             );
         }
+        let fetch = if listed(&node.sessions) != listed_before {
+            node.watched.sessions_moved();
+            node.watched.start(self)
+        } else {
+            None
+        };
         drop(linked);
+        self.fetch(id, fetch);
         self.changed.notify_one();
     }
 

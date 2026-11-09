@@ -126,7 +126,7 @@ export function createProjectsSlice(
           listing++
           set({ projectTree: tree, projectsError: null })
         } else {
-          set({ nodeProjects: { ...get().nodeProjects, [node]: tree.map((project) => placed(project, node)) } })
+          set({ nodeProjects: { ...get().nodeProjects, [node]: tree.map((project) => placed(project, node, project.instance)) } })
         }
       },
       refreshProjectsFor: async (cwd, node = SELF_NODE) => {

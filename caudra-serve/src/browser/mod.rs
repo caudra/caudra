@@ -52,6 +52,7 @@ use reach::{AGENT_CALL_TIMEOUT, InProcess};
 const INSTALL_PATH: &str = "/browser/install";
 const PORTS_PATH: &str = "/browser/ports";
 const STATUS_PATH: &str = "/browser/{project}/status";
+const PROJECT_PARAMETER: &str = "{project}";
 const TICKET_PATH: &str = "/browser/{project}/ticket";
 const VIEWER_PATH: &str = "/browser/{project}/viewer/{kind}";
 const DEVTOOLS_TICKET_PATH: &str = "/browser/{project}/devtools-ticket";
@@ -158,6 +159,11 @@ fn viewer_scope(project: &str, kind: ViewerKind) -> String {
 
 fn devtools_scope(project: &str, tab: &str) -> String {
     format!("browser/{project}/devtools/{tab}")
+}
+
+/// Where project `project`'s browser says how it stands.
+pub(crate) fn status_path(project: &str) -> String {
+    STATUS_PATH.replace(PROJECT_PARAMETER, project)
 }
 
 /// Refuses an id no listed project has, so a profile is made only for a project.

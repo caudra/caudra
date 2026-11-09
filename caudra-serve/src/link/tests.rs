@@ -1,10 +1,11 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,7 @@ use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
+use super::lists::Watched;
 use super::registry::node_id;
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
@@ -59,11 +61,15 @@ use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
 };
 use crate::auth::{Auth, Secret};
+use crate::browser::status_path;
 use crate::devices::{DEVICES_PATH, Devices};
-use crate::events::{EVENTS_PATH, NODE_EVENT, NODES_EVENT};
+use crate::events::{
+    BROWSER_EVENT, EVENTS_PATH, NODE_EVENT, NODES_EVENT, PROJECTS_EVENT, SESSIONS_EVENT,
+    TERMINALS_EVENT,
+};
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
-use crate::projects::PROJECTS_PATH;
+use crate::projects::{PROJECTS_PATH, Projects};
 use crate::roots::Roots;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
 use crate::take_over::TakeOvers;
@@ -71,7 +77,7 @@ use crate::terminal::{
     OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
 };
 use crate::test_server::{
-    RAW_MODE, Reply, TestServer, no_status, private_dir, projects_of, terminal_hello,
+    RAW_MODE, Reply, TestServer, no_status, private_dir, projects_of, self_path, terminal_hello,
 };
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
@@ -111,6 +117,7 @@ const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
 const POLICY_FIELD: &str = "policy";
 const INSTANCES_FIELD: &str = "instances";
+const INSTANCE_FIELD: &str = "instance";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
 const INITIAL_REVISION: u64 = 0;
@@ -127,6 +134,13 @@ const HEADLESS_KIND: &str = "headless";
 const NEVER_ONLINE: &str = "the node never showed as linked";
 const NEVER_OFFLINE: &str = "the node never showed as unlinked";
 const NEVER_TOLD: &str = "the event stream never told what the test waited for";
+const NEVER_FETCHED: &str = "the hub never fetched a linked node's list";
+const TREE_FIELD: &str = "tree";
+const TERMINALS_FIELD: &str = "terminals";
+const CLOCK_FIELD: &str = "clock";
+const PROJECT_FIELD: &str = "project";
+const RUNNING_FIELD: &str = "running";
+const TABS_FIELD: &str = "tabs";
 const NEVER_ENDED: &str = "the node's link did not end";
 const NEVER_ECHOED: &str = "the terminal never echoed what was typed";
 const PAGE_ID: &str = "page-1";
@@ -322,6 +336,8 @@ struct TestNode {
     instance: Locator,
     node: Arc<dyn Node>,
     sessions: Arc<dyn SessionSource>,
+    /// What tells how often the node's lists changed.
+    projects: Arc<Projects>,
     runtime: Runtime,
     state: TempDir,
 }
@@ -342,7 +358,7 @@ impl TestNode {
     fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>) -> Self {
         Self::new(identity, |state_dir, prefix| {
             let feed = no_status();
-            let projects = projects_of(state_dir);
+            let projects = Arc::new(projects_of(state_dir));
             let auth = Devices::load(
                 &state_dir.persistent_path().join(SERVE_DIRECTORY),
                 CancellationToken::new(),
@@ -357,36 +373,47 @@ impl TestNode {
                 host: Arc::clone(&agent) as Arc<dyn AcpConnector>,
                 terminals: projects.terminals(),
                 state_dir: state_dir.clone(),
-                projects: Arc::new(projects),
+                projects: Arc::clone(&projects),
                 take_overs: TakeOvers::new(feed.terminals()),
                 prefix,
                 policy: None,
             });
             let sessions = HostedSessions { host: agent, feed };
-            (Arc::new(node) as Arc<dyn Node>, Arc::new(sessions) as _)
+            (
+                Arc::new(node) as Arc<dyn Node>,
+                Arc::new(sessions) as _,
+                projects,
+            )
         })
     }
 
     /// A node that only notes the requests the hub sends it.
     fn probing(probe: Arc<Probe>) -> Self {
-        Self::new(None, |_, _| (probe as _, Arc::new(NoSessions) as _))
+        Self::new(None, |state_dir, _| {
+            (
+                probe as _,
+                Arc::new(NoSessions) as _,
+                Arc::new(projects_of(state_dir)),
+            )
+        })
     }
 
     fn new(
         identity: Option<NodeIdentity>,
-        serves: impl FnOnce(&StateDir, String) -> (Arc<dyn Node>, Arc<dyn SessionSource>),
+        serves: impl FnOnce(&StateDir, String) -> (Arc<dyn Node>, Arc<dyn SessionSource>, Arc<Projects>),
     ) -> Self {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = identity.unwrap_or_else(|| NodeIdentity::load_or_create(&root).unwrap());
         let prefix = format!("{NODES_PREFIX}{}", node_id(identity.public()));
-        let (node, sessions) = serves(&StateDir::from_path(root.clone()), prefix);
+        let (node, sessions, projects) = serves(&StateDir::from_path(root.clone()), prefix);
         Self {
             identity,
             trust: HubTrust::open(&root).unwrap(),
             instance: random_id().unwrap(),
             node,
             sessions,
+            projects,
             runtime: Builder::new_multi_thread()
                 .worker_threads(NODE_THREADS)
                 .enable_all()
@@ -474,6 +501,7 @@ impl TestNode {
                 instance: self.instance.clone(),
                 kind: ProcessKind::Headless,
             },
+            projects: Arc::clone(&self.projects),
         };
         self.runtime
             .spawn(async move { serve_link(link, &hub, served, None, None).await });
@@ -708,18 +736,30 @@ fn answer(request: &Value) -> Vec<Value> {
     }
 }
 
-/// A node that answers every request with no content and keeps the headers
-/// of the last one.
+/// A node that answers every request with no content, counts the requests
+/// for each path, and keeps the headers of the last one for
+/// [`PROBED_PATH`].
 #[derive(Default)]
-struct Probe(Mutex<Option<HeaderMap>>);
+struct Probe(Mutex<Probed>);
+
+#[derive(Default)]
+struct Probed {
+    headers: Option<HeaderMap>,
+    asked: BTreeMap<String, usize>,
+}
 
 impl Probe {
     fn heard(&self) -> HeaderMap {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .unwrap_or_default()
+        self.probed().headers.clone().unwrap_or_default()
+    }
+
+    /// How many requests for `path` the node answered.
+    fn asked(&self, path: &str) -> usize {
+        self.probed().asked.get(path).copied().unwrap_or_default()
+    }
+
+    fn probed(&self) -> MutexGuard<'_, Probed> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -729,7 +769,12 @@ impl Node for Probe {
     }
 
     fn http(&self, request: Request) -> BoxFuture<'static, Response> {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(request.headers().clone());
+        let path = request.uri().path().to_owned();
+        let mut probed = self.probed();
+        if path == PROBED_PATH {
+            probed.headers = Some(request.headers().clone());
+        }
+        *probed.asked.entry(path).or_default() += 1;
         future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
     }
 }
@@ -805,6 +850,20 @@ impl StatusStream {
     /// The presence of node `id` told next in an `event`.
     fn presence(&mut self, rig: &Rig, event: &str, id: &str) -> Value {
         self.until(rig, |name, told| name == event && told[NODE_FIELD] == id)
+    }
+
+    /// What the next `events` of node `id` tell, by event, in whatever
+    /// order they come.
+    fn lists(&mut self, rig: &Rig, id: &str, events: &[&str]) -> BTreeMap<String, Value> {
+        let told = RefCell::new(BTreeMap::new());
+        self.until(rig, |name, data| {
+            let mut told = told.borrow_mut();
+            if events.contains(&name) && data[NODE_FIELD] == id {
+                told.entry(name.to_owned()).or_insert_with(|| data.clone());
+            }
+            told.len() == events.len()
+        });
+        told.into_inner()
     }
 }
 
@@ -1186,6 +1245,75 @@ fn the_status_stream_tells_each_policy_a_node_shares_after_it_links() {
 }
 
 #[test]
+fn the_hub_fetches_a_linked_nodes_lists_once_per_change_and_again_on_relink() {
+    let probe = Arc::new(Probe::default());
+    let Linked {
+        rig, node, open, ..
+    } = Linked::start_with(TestNode::probing(Arc::clone(&probe)));
+    let fetched = |path: &str, times: usize| {
+        eventually(NEVER_FETCHED, || probe.asked(path) >= times);
+        assert_eq!(probe.asked(path), times, "{path}");
+    };
+    fetched(TERMINALS_PATH, 1);
+    assert_eq!(probe.asked(PROJECTS_PATH), 1);
+
+    node.projects.changes().terminals();
+    fetched(TERMINALS_PATH, 2);
+    assert_eq!(probe.asked(PROJECTS_PATH), 1);
+    node.projects.changes().projects();
+    node.projects.changes().terminals();
+    fetched(TERMINALS_PATH, 3);
+    assert_eq!(probe.asked(PROJECTS_PATH), 2);
+    node.lose(open);
+    let _open = node.reconnect(&rig.hub).unwrap();
+
+    fetched(TERMINALS_PATH, 4);
+    assert_eq!(probe.asked(PROJECTS_PATH), 3);
+}
+
+#[test]
+fn a_stream_hears_a_linked_nodes_lists_until_the_node_is_revoked() {
+    let linked = Linked::start(Arc::default());
+    let (rig, id) = (&linked.rig, linked.id.as_str());
+    let mut stream = StatusStream::open(rig);
+    let lists = stream.lists(rig, id, &[PROJECTS_EVENT, TERMINALS_EVENT, SESSIONS_EVENT]);
+
+    linked.add_project();
+    let added = stream.until(rig, |name, told| {
+        name == PROJECTS_EVENT && told[NODE_FIELD] == id && told[TREE_FIELD] != json!([])
+    });
+    let project = added[TREE_FIELD][0][ID_FIELD].as_str().unwrap();
+    let listed_by = rig.node(id).unwrap()[INSTANCES_FIELD][0][INSTANCE_FIELD].clone();
+    let status = rig.send(Method::GET, &linked.path(&status_path(project)), None);
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    let browser = stream.lists(rig, id, &[BROWSER_EVENT])[BROWSER_EVENT].clone();
+    assert_eq!(rig.revoke(id), StatusCode::NO_CONTENT);
+    let told_of_node = Cell::new(false);
+    let directory = TempDir::new().unwrap();
+    let mut later = StatusStream::open(rig);
+    later.presence(rig, NODES_EVENT, id);
+    let reply = rig.send(
+        Method::POST,
+        &self_path(PROJECTS_PATH),
+        Some(json!({ "path": directory.path().canonicalize().unwrap() })),
+    );
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    later.until(rig, |name, told| {
+        told_of_node.set(told_of_node.get() || (told[NODE_FIELD] == id && name != NODES_EVENT));
+        name == PROJECTS_EVENT && told[NODE_FIELD] == SELF_NODE && told[TREE_FIELD] != json!([])
+    });
+
+    assert_eq!(lists[PROJECTS_EVENT][TREE_FIELD], json!([]));
+    assert_eq!(added[TREE_FIELD][0][INSTANCE_FIELD], listed_by);
+    assert_eq!(lists[TERMINALS_EVENT][TERMINALS_FIELD], json!([]));
+    assert!(lists[SESSIONS_EVENT][CLOCK_FIELD].is_u64());
+    assert_eq!(browser[PROJECT_FIELD], project);
+    assert_eq!(browser[RUNNING_FIELD], false);
+    assert_eq!(browser[TABS_FIELD], json!([]));
+    assert!(!told_of_node.get());
+}
+
+#[test]
 fn a_node_linked_again_immediately_uses_its_new_hello_policy() {
     let Linked {
         rig,
@@ -1344,6 +1472,7 @@ async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() 
                 kind,
                 instances: Vec::new(),
                 sessions: BTreeMap::from([(session, announced)]),
+                watched: Watched::default(),
             },
         );
     }
@@ -1360,9 +1489,11 @@ async fn accepted(listener: &TcpListener) -> Frames {
     WebSocketTransport.from_socket(socket).unwrap()
 }
 
-/// A headless node that dials with `store` until `stop`, serving nothing.
-fn dialer(store: LinkStore, stop: CancellationToken) -> Arc<Dialer> {
+/// A headless node of the state in `state` that dials with `store` until
+/// `stop`, serving nothing.
+fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer> {
     let instance = random_id().unwrap();
+    let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
     Arc::new(Dialer {
         activity: Default::default(),
         hello: hello(
@@ -1385,6 +1516,7 @@ fn dialer(store: LinkStore, stop: CancellationToken) -> Arc<Dialer> {
                 instance: instance.clone(),
                 kind: ProcessKind::Headless,
             },
+            projects: Arc::clone(&projects),
         }),
         stop,
     })
@@ -1413,7 +1545,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
     let pin = pin.unwrap();
     paired.unwrap();
     let stop = CancellationToken::new();
-    let dialer = dialer(store, stop.clone());
+    let dialer = dialer(store, node_state.path(), stop.clone());
     let mut linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {
         id: pin.id.clone(),
         label: pin.label.clone(),

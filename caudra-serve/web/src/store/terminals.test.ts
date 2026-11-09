@@ -227,6 +227,17 @@ test("a linked machine's terminals list beside the server's own, and one closes 
   expect(Object.keys(store.getState().center.tabs)).toEqual([CHAT_TAB, tabOf(1)])
 })
 
+test("a linked machine's terminals the stream tells keep their machine, beside the server's own", () => {
+  const { store } = rig([terminal(1)])
+  store.setState({ nodeListing: { kind: "listed", nodes: [MACHINE] } })
+
+  store.getState().hearTerminals(SELF_NODE, [terminal(1)])
+  store.getState().hearTerminals(NODE, [terminal(1)])
+
+  expect(store.getState().terminals).toEqual([terminal(1), { ...terminal(1), node: NODE }])
+  expect(store.getState().center.groups.main!.tabs).toEqual([CHAT_TAB, tabOf(1, NODE), tabOf(1)])
+})
+
 test("a machine that runs no terminals for this server is not asked for any", async () => {
   const { store, requests } = await twoMachines({ ...MACHINE, instances: MACHINE.instances.map((row) => ({ ...row, policy: { ...row.policy!, services: [] } })) })
 

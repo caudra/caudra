@@ -279,7 +279,7 @@ impl LinkedProcess {
             .build()?;
         let stop = CancellationToken::new();
         let roots = Arc::new(Roots::live(policy.clone()));
-        let projects = projects.within(Arc::clone(&roots));
+        let projects = Arc::new(projects.within(Arc::clone(&roots)));
         let (terminals, changing, browsers) = (
             projects.terminals(),
             projects.changing(),
@@ -310,7 +310,7 @@ impl LinkedProcess {
             terminals: Arc::clone(&terminals),
             state_dir: state_dir.clone(),
             take_overs: TakeOvers::new(status.terminals()),
-            projects: Arc::new(projects),
+            projects: Arc::clone(&projects),
             prefix: format!("{NODES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
         }));
@@ -335,6 +335,7 @@ impl LinkedProcess {
                 node: Arc::clone(&node),
                 sessions: Arc::clone(&sessions) as _,
                 holder: holder.clone(),
+                projects: Arc::clone(&projects),
             }),
             stop: stop.clone(),
         });

@@ -16,6 +16,7 @@ use caudra_link::CloseCode;
 #[cfg(test)]
 use caudra_link::LinkError;
 use caudra_storage::StateDir;
+use caudra_storage::sessions::{SessionDatabase, SessionError};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use http::StatusCode;
@@ -161,6 +162,50 @@ impl NodeChanges {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<ChangeCounts> {
         self.0.subscribe()
+    }
+}
+
+/// The session list clock: one connection to the store kept across polls,
+/// so SQLite's `data_version` moves with every commit another makes, and
+/// the fingerprint of the list read as it did.
+#[derive(Default)]
+pub(crate) struct SessionsClock {
+    database: Option<SessionDatabase>,
+    data_version: Option<i64>,
+    fingerprint: Option<u64>,
+    clock: u64,
+}
+
+impl SessionsClock {
+    /// Moves the clock when the list changed since asked before. Blocks.
+    pub(crate) fn tick(&mut self, state_dir: &StateDir) -> u64 {
+        if let Err(error) = self.read(state_dir) {
+            tracing::debug!(%error, "could not read whether the session list changed");
+            self.database = None;
+            self.data_version = None;
+        }
+        self.clock
+    }
+
+    fn read(&mut self, state_dir: &StateDir) -> Result<(), SessionError> {
+        let database = match &mut self.database {
+            Some(database) => database,
+            None => match SessionDatabase::open_existing_state(state_dir)? {
+                Some(database) => self.database.insert(database),
+                None => return Ok(()),
+            },
+        };
+        let data_version = database.data_version()?;
+        if self.data_version == Some(data_version) {
+            return Ok(());
+        }
+        let fingerprint = database.listing_fingerprint()?;
+        self.data_version = Some(data_version);
+        if self.fingerprint != Some(fingerprint) {
+            self.fingerprint = Some(fingerprint);
+            self.clock += 1;
+        }
+        Ok(())
     }
 }
 

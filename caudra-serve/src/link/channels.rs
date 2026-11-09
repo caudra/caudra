@@ -1,12 +1,12 @@
 //! The node's side of a link: each channel the hub opens served by the
 //! node, an `acp` one as one more ACP client and an `http` one as one HTTP
-//! connection, and the node's sessions told to the hub on control as they
-//! change.
+//! connection, and the node's sessions, and how often its lists changed,
+//! told to the hub on control as they change.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -42,12 +42,16 @@ use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
 use crate::auth::Principal;
 use crate::events::StatusFeed;
 use crate::lifetime::Lifetime;
-use crate::node::{AcpClient, Caller, Node};
+use crate::node::{AcpClient, Caller, Node, SessionsClock};
+use crate::projects::Projects;
 use tokio::task::JoinSet;
 
 /// How often a node asks its sources what its sessions do, as the hub's
 /// own event stream asks its terminals.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
+/// How often a linked node reads whether its session list changed, as the
+/// hub's own event stream reads its own.
+const SESSIONS_READ_EVERY: Duration = Duration::from_secs(1);
 
 /// One session a node holds, as it tells its hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +99,8 @@ pub(crate) struct Served {
     pub sessions: Arc<dyn SessionSource>,
     /// The process that serves, as its inventory names it.
     pub holder: Holder,
+    /// What tells how often the node's lists changed.
+    pub projects: Arc<Projects>,
 }
 
 /// Serves the hub at the other end of `link`, whose key is `hub`, until the
@@ -155,7 +161,10 @@ pub(crate) async fn serve_link(
     };
     let ended = future::or(
         future::or(accepting, disabled),
-        future::or(policies, future::or(announce(&link, &served), hear(&link))),
+        future::or(
+            future::or(policies, tell_changes(&link, &served.projects)),
+            future::or(announce(&link, &served), hear(&link)),
+        ),
     )
     .await;
     let code = ended.close_code();
@@ -337,6 +346,61 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
             return error;
         }
         told = current;
+    }
+}
+
+/// Tells the hub how often each list the node serves changed: once the link
+/// is up, then each time one moves, until the link ends. The session list
+/// is read off the runtime's workers, at most every [`SESSIONS_READ_EVERY`].
+async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
+    let control = link.control();
+    let mut counts = projects.changes().subscribe();
+    let clock = Arc::new(Mutex::new(SessionsClock::default()));
+    let mut sessions = 0;
+    let mut told = None;
+    let mut revision = 0;
+    let mut reads = time::interval(SESSIONS_READ_EVERY);
+    reads.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = reads.tick() => {
+                let (clock, state_dir) = (Arc::clone(&clock), projects.storage().clone());
+                match task::spawn_blocking(move || {
+                    clock.lock().unwrap_or_else(PoisonError::into_inner).tick(&state_dir)
+                })
+                .await
+                {
+                    Ok(read) => sessions = read,
+                    Err(error) => tracing::error!(%error, "could not read whether a node's session list changed"),
+                }
+            }
+            changed = counts.changed() => {
+                if changed.is_err() {
+                    return LinkError::Closed(CloseCode::Normal);
+                }
+            }
+        }
+        let now = (
+            counts.borrow_and_update().clone(),
+            sessions,
+            projects.browsers().known(),
+        );
+        if told.as_ref() == Some(&now) {
+            continue;
+        }
+        revision += 1;
+        let (current, sessions, browser_projects) = &now;
+        if let Err(error) = control.send(Message::changed(
+            Counter(revision),
+            Counter(current.projects),
+            Counter(*sessions),
+            Counter(current.terminals),
+            Counter(current.browsers),
+            browser_projects.clone(),
+        )) {
+            return error;
+        }
+        told = Some(now);
     }
 }
 

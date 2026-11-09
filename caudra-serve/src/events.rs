@@ -1,14 +1,16 @@
 //! `GET /api/events`: the page's event stream, as server-sent events. It tells
 //! what every live session does: a stream opens with the server's info, a
 //! snapshot of every session open anywhere, the ones the server hosts and
-//! the ones a terminal of this user holds, and the node's projects,
-//! terminals, session list clock and browsers, then tells only what changed.
+//! the ones a terminal of this user holds, and the projects, terminals,
+//! session list clock and browsers of the server's own node and of each
+//! linked one, then tells only what changed.
 //! The server's own sessions are told by its host as they change; terminals,
 //! leases, whether the store saved each session, and whether the session
 //! list changed are asked once a second, and only while a stream is open.
 //! The projects, terminals and browsers are listed again as they say they
-//! changed, and only while a stream is open. A stream also tells each time a
-//! node links, unlinks, or is revoked.
+//! changed, and only while a stream is open; a linked node's are fetched
+//! again by the link hub as the node says they changed. A stream also tells
+//! each time a node links, unlinks, or is revoked.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
@@ -34,7 +36,7 @@ use http::header::CONNECTION;
 #[cfg(test)]
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -44,11 +46,10 @@ use crate::auth::{Principal, unauthorized};
 use crate::browser::BrowserState;
 use crate::lifetime::{Hold, Lifetime};
 use crate::link::{InstanceView, LinkHub};
-use crate::node::{ChangeCounts, SELF_NODE};
+use crate::node::{ChangeCounts, SELF_NODE, SessionsClock};
 use crate::projects::{Project, Projects};
 use crate::routes::{AppState, ServerInfo};
 use crate::sessions::{SessionVisibility, split_holders};
-use crate::terminal::TerminalInfo;
 
 pub(crate) const EVENTS_PATH: &str = "/api/events";
 /// The most subagents a session lists; the rest it only counts.
@@ -58,8 +59,9 @@ const POLL_EVERY: Duration = Duration::from_secs(1);
 /// went quiet is still open, one that died fails its next write, and one
 /// whose client stopped reading falls behind and is dropped.
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
-/// The events a stream may fall behind by before it is dropped. A client
-/// that reconnects starts again from a snapshot.
+/// The events a stream may fall behind by, past those it opened with,
+/// before it is dropped. A client that reconnects starts again from a
+/// snapshot.
 const STREAM_BUFFER: usize = 64;
 /// How long a stream lasts before the server ends it and its page opens
 /// another from a fresh snapshot, so none holds its slot longer, however
@@ -71,10 +73,10 @@ const MAX_STREAMS: usize = 32;
 const INFO_EVENT: &str = "info";
 const SNAPSHOT_EVENT: &str = "snapshot";
 const STATUS_EVENT: &str = "status";
-const PROJECTS_EVENT: &str = "projects";
-const TERMINALS_EVENT: &str = "terminals";
-const SESSIONS_EVENT: &str = "sessions";
-const BROWSER_EVENT: &str = "browser";
+pub(crate) const PROJECTS_EVENT: &str = "projects";
+pub(crate) const TERMINALS_EVENT: &str = "terminals";
+pub(crate) const SESSIONS_EVENT: &str = "sessions";
+pub(crate) const BROWSER_EVENT: &str = "browser";
 pub(crate) const NODE_EVENT: &str = "node";
 pub(crate) const NODES_EVENT: &str = "nodes";
 /// The last event of a stream that reached its age, which its page answers
@@ -268,39 +270,40 @@ pub(crate) struct NodePresence {
     pub instances: Vec<InstanceView>,
 }
 
-/// What the streams were told: every session open anywhere, and each node
+/// What the streams were told: every session open anywhere, each node
 /// that linked, unlinked, was revoked, or shared a policy since the server
-/// started.
+/// started, and the lists of the server's own node and of each linked one.
 #[derive(Default)]
 struct Told {
     sessions: BTreeMap<CaudraId, SessionStatus>,
     nodes: BTreeMap<String, NodePresence>,
     lists: Lists,
+    linked: BTreeMap<String, Lists>,
 }
 
-/// What the server's own node lists, each as its event tells it, `None`
-/// until first listed.
+/// What a node lists, each as its event tells it, `None` until first
+/// listed.
 #[derive(Clone, Default)]
-struct Lists {
-    projects: Option<Arc<str>>,
-    terminals: Option<Arc<str>>,
+pub(crate) struct Lists {
+    pub projects: Option<Arc<str>>,
+    pub terminals: Option<Arc<str>>,
     /// Moves as the session list may have changed.
-    clock: Option<u64>,
-    browsers: BTreeMap<String, BrowserState>,
+    pub clock: Option<u64>,
+    pub browsers: BTreeMap<String, BrowserState>,
 }
 
 /// A `projects` event: what `GET /projects` answers.
 #[derive(Serialize)]
-struct ProjectsTold<'a> {
+struct ProjectsTold<'a, T: ?Sized> {
     node: &'a str,
-    tree: &'a [Project],
+    tree: &'a T,
 }
 
 /// A `terminals` event: what `GET /terminals` answers.
 #[derive(Serialize)]
-struct TerminalsTold<'a> {
+struct TerminalsTold<'a, T: ?Sized> {
     node: &'a str,
-    terminals: &'a [TerminalInfo],
+    terminals: &'a T,
 }
 
 /// A `sessions` event.
@@ -334,50 +337,6 @@ struct Listed {
     projects: Option<Option<Arc<str>>>,
     terminals: Option<Arc<str>>,
     browsers: Option<BTreeMap<String, BrowserState>>,
-}
-
-/// The session list clock: one connection to the store kept across polls,
-/// so SQLite's `data_version` moves with every commit another makes, and
-/// the fingerprint of the list read as it did.
-#[derive(Default)]
-struct SessionsClock {
-    database: Option<SessionDatabase>,
-    data_version: Option<i64>,
-    fingerprint: Option<u64>,
-    clock: u64,
-}
-
-impl SessionsClock {
-    /// Moves the clock when the list changed since asked before. Blocks.
-    fn tick(&mut self, state_dir: &StateDir) -> u64 {
-        if let Err(error) = self.read(state_dir) {
-            tracing::debug!(%error, "could not read whether the session list changed");
-            self.database = None;
-            self.data_version = None;
-        }
-        self.clock
-    }
-
-    fn read(&mut self, state_dir: &StateDir) -> Result<(), SessionError> {
-        let database = match &mut self.database {
-            Some(database) => database,
-            None => match SessionDatabase::open_existing_state(state_dir)? {
-                Some(database) => self.database.insert(database),
-                None => return Ok(()),
-            },
-        };
-        let data_version = database.data_version()?;
-        if self.data_version == Some(data_version) {
-            return Ok(());
-        }
-        let fingerprint = database.listing_fingerprint()?;
-        self.data_version = Some(data_version);
-        if self.fingerprint != Some(fingerprint) {
-            self.fingerprint = Some(fingerprint);
-            self.clock += 1;
-        }
-        Ok(())
-    }
 }
 
 impl SessionStatus {
@@ -454,7 +413,9 @@ pub(crate) struct EventHub {
 /// though the client stopped reading.
 struct Joined {
     events: mpsc::Sender<Event>,
-    snapshotted: bool,
+    /// Takes the events the stream opens with, however many, until it is
+    /// told them.
+    opening: Option<oneshot::Sender<Vec<Event>>>,
     /// A poll answered since it joined.
     polled: bool,
     ends_at: time::Instant,
@@ -466,13 +427,14 @@ struct Joined {
 impl Joined {
     fn new(
         events: mpsc::Sender<Event>,
+        opening: oneshot::Sender<Vec<Event>>,
         slot: OwnedSemaphorePermit,
         held: Hold,
         closed: CancellationToken,
     ) -> Self {
         Self {
             events,
-            snapshotted: false,
+            opening: Some(opening),
             polled: false,
             ends_at: time::Instant::now() + MAX_STREAM_AGE,
             closed,
@@ -490,15 +452,13 @@ impl Joined {
     }
 
     fn send(&self, name: &'static str, data: &str) -> bool {
-        self.events
-            .try_send(Event::default().event(name).data(data))
-            .is_ok()
+        self.events.try_send(event(name, data)).is_ok()
     }
 
     /// Queues a comment behind what the stream was told, so a client that
     /// stopped reading falls behind though nothing changes.
     fn keep_alive(&self) -> bool {
-        !self.snapshotted || self.events.try_send(Event::default().comment("")).is_ok()
+        self.opening.is_some() || self.events.try_send(Event::default().comment("")).is_ok()
     }
 }
 
@@ -532,8 +492,8 @@ struct Seen {
 impl EventHub {
     /// Starts the hub on the current runtime. It asks nothing until a stream
     /// opens, and stops with `stop`. Every stream opens with `info`. The
-    /// sessions of the nodes linked to `links` are told as they announce
-    /// them, and the lists of `projects` as it says they changed.
+    /// sessions and lists of the nodes linked to `links` are told as they
+    /// announce them, and the lists of `projects` as it says they changed.
     pub(crate) fn start(
         feed: StatusFeed,
         host: Arc<dyn AcpConnector>,
@@ -663,6 +623,11 @@ impl Sources {
                     clock: lists.clock.map(|clock| clock + opened),
                     ..lists.clone()
                 },
+                linked: self
+                    .links
+                    .as_deref()
+                    .map(LinkHub::lists)
+                    .unwrap_or_default(),
             };
             let counts = changes.borrow_and_update().clone();
             let asking = !streams.is_empty() || !waiting.is_empty();
@@ -712,15 +677,9 @@ impl Sources {
                 node.listing()
                     .inspect_err(|error| tracing::warn!(%error, "could not list the projects"))
                     .ok()
-                    .map(|tree| told_projects(&tree))
+                    .map(|tree| told_projects(SELF_NODE, &tree))
             }),
-            terminals: terminals.then(|| {
-                json(&TerminalsTold {
-                    node: SELF_NODE,
-                    terminals: &node.terminals().list(),
-                })
-                .into()
-            }),
+            terminals: terminals.then(|| told_terminals(SELF_NODE, &node.terminals().list())),
             browsers: browsers.then(|| {
                 node.browsers()
                     .states()
@@ -828,7 +787,7 @@ impl Lists {
         if let Some(projects) = listed.projects {
             self.projects = projects
                 .or_else(|| self.projects.take())
-                .or_else(|| Some(told_projects(&[])));
+                .or_else(|| Some(told_projects::<[Project]>(SELF_NODE, &[])));
         }
         if let Some(terminals) = listed.terminals {
             self.terminals = Some(terminals);
@@ -839,13 +798,15 @@ impl Lists {
     }
 }
 
-/// The data of a `projects` event that lists `tree`.
-fn told_projects(tree: &[Project]) -> Arc<str> {
-    json(&ProjectsTold {
-        node: SELF_NODE,
-        tree,
-    })
-    .into()
+/// The data of a `projects` event that lists `tree`, the projects of
+/// `node`.
+pub(crate) fn told_projects<T: Serialize + ?Sized>(node: &str, tree: &T) -> Arc<str> {
+    json(&ProjectsTold { node, tree }).into()
+}
+
+/// The data of a `terminals` event that lists `terminals`, those of `node`.
+pub(crate) fn told_terminals<T: Serialize + ?Sized>(node: &str, terminals: &T) -> Arc<str> {
+    json(&TerminalsTold { node, terminals }).into()
 }
 
 /// The sessions of the server's own node that `told` holds open.
@@ -894,7 +855,7 @@ fn saved_open(
     saved
 }
 
-/// Wakes as the sessions a node announced change; never without links.
+/// Wakes as a node's sessions, links or lists change; never without links.
 async fn linked_changes(links: Option<&LinkHub>) {
     match links {
         Some(links) => links.changed().await,
@@ -965,7 +926,8 @@ impl Seen {
 
 /// The events that tell what changed from `sent` to `current`, a session
 /// that closed and a browser that went included. The server's info never
-/// changes, so it is never among them.
+/// changes, so it is never among them, and a node no longer linked is told
+/// nothing more.
 fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
     let changed = current
         .sessions
@@ -983,7 +945,30 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
         .values()
         .filter(|presence| sent.nodes.get(&presence.node) != Some(*presence))
         .map(|presence| (NODE_EVENT, json(presence)));
-    let (now, before) = (&current.lists, &sent.lists);
+    let unlisted = Lists::default();
+    let own = list_changes(SELF_NODE, &current.lists, &sent.lists);
+    let linked = current.linked.iter().flat_map(|(node, now)| {
+        list_changes(node, now, sent.linked.get(node).unwrap_or(&unlisted))
+    });
+    sessions.chain(nodes).chain(own).chain(linked).collect()
+}
+
+/// The server's own node and its lists, then each linked node and its.
+fn node_lists(told: &Told) -> impl Iterator<Item = (&str, &Lists)> {
+    [(SELF_NODE, &told.lists)].into_iter().chain(
+        told.linked
+            .iter()
+            .map(|(node, lists)| (node.as_str(), lists)),
+    )
+}
+
+/// The events that tell what changed in `node`'s lists from `before` to
+/// `now`, a browser that went included.
+fn list_changes<'a>(
+    node: &'a str,
+    now: &'a Lists,
+    before: &'a Lists,
+) -> impl Iterator<Item = (&'static str, String)> + 'a {
     let lists = [
         (PROJECTS_EVENT, &now.projects, &before.projects),
         (TERMINALS_EVENT, &now.terminals, &before.terminals),
@@ -994,37 +979,34 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
     let clock = now
         .clock
         .filter(|clock| before.clock != Some(*clock))
-        .map(told_clock);
+        .map(move |clock| told_clock(node, clock));
     let browsers = now
         .browsers
         .values()
         .filter(|browser| before.browsers.get(&browser.project) != Some(*browser))
-        .map(told_browser);
+        .map(move |browser| told_browser(node, browser));
     let gone = before
         .browsers
         .values()
         .filter(|browser| !now.browsers.contains_key(&browser.project))
-        .map(|browser| {
-            told_browser(&BrowserState {
-                running: false,
-                tabs: Vec::new(),
-                ..browser.clone()
-            })
+        .map(move |browser| {
+            told_browser(
+                node,
+                &BrowserState {
+                    running: false,
+                    tabs: Vec::new(),
+                    ..browser.clone()
+                },
+            )
         });
-    sessions
-        .chain(nodes)
-        .chain(lists)
-        .chain(clock)
-        .chain(browsers)
-        .chain(gone)
-        .collect()
+    lists.chain(clock).chain(browsers).chain(gone)
 }
 
 /// The events a stream opens with: `info`, every session in `current`,
-/// every node presence in it, when it has any, the node's projects, its
-/// terminals, its session list clock, then each of its browsers. Each list
-/// is one event, so a stream opens within its buffer however many nodes,
-/// projects or terminals there are.
+/// every node presence in it, when it has any, then the lists of the
+/// server's own node and of each linked node: its projects, its terminals,
+/// its session list clock, then each of its browsers. However many there
+/// are, a stream opens with them all, ahead of its buffer.
 fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
     let snapshot = (
         SNAPSHOT_EVENT,
@@ -1036,43 +1018,21 @@ fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
             json(&current.nodes.values().collect::<Vec<_>>()),
         )
     });
-    let lists = &current.lists;
-    let projects = lists
-        .projects
-        .as_deref()
-        .map(|data| (PROJECTS_EVENT, data.to_owned()));
-    let terminals = lists
-        .terminals
-        .as_deref()
-        .map(|data| (TERMINALS_EVENT, data.to_owned()));
+    let unlisted = Lists::default();
+    let lists = node_lists(current).flat_map(|(node, lists)| list_changes(node, lists, &unlisted));
     [(INFO_EVENT, info.to_owned()), snapshot]
         .into_iter()
         .chain(nodes)
-        .chain(projects)
-        .chain(terminals)
-        .chain(lists.clock.map(told_clock))
-        .chain(lists.browsers.values().map(told_browser))
+        .chain(lists)
         .collect()
 }
 
-fn told_clock(clock: u64) -> (&'static str, String) {
-    (
-        SESSIONS_EVENT,
-        json(&SessionsTold {
-            node: SELF_NODE,
-            clock,
-        }),
-    )
+fn told_clock(node: &str, clock: u64) -> (&'static str, String) {
+    (SESSIONS_EVENT, json(&SessionsTold { node, clock }))
 }
 
-fn told_browser(browser: &BrowserState) -> (&'static str, String) {
-    (
-        BROWSER_EVENT,
-        json(&BrowserTold {
-            node: SELF_NODE,
-            browser,
-        }),
-    )
+fn told_browser(node: &str, browser: &BrowserState) -> (&'static str, String) {
+    (BROWSER_EVENT, json(&BrowserTold { node, browser }))
 }
 
 /// Tells a stream that just opened `info` and everything in `current`, and
@@ -1083,16 +1043,21 @@ fn tell(streams: &mut Vec<Joined>, info: &str, sent: &Told, current: &Told) {
     let changes = changes(sent, current);
     let mut opened = None;
     streams.retain_mut(|stream| {
-        let events = if stream.events.is_closed() {
-            None
-        } else if stream.snapshotted {
-            Some(&changes)
+        let told = if stream.events.is_closed() {
+            false
+        } else if let Some(snapshot) = stream.opening.take() {
+            let opened = opened.get_or_insert_with(|| opening(info, current));
+            snapshot
+                .send(
+                    opened
+                        .iter()
+                        .map(|(name, data)| event(name, data))
+                        .collect(),
+                )
+                .is_ok()
         } else {
-            stream.snapshotted = true;
-            Some(&*opened.get_or_insert_with(|| opening(info, current)))
+            changes.iter().all(|(name, data)| stream.send(name, data))
         };
-        let told =
-            events.is_some_and(|events| events.iter().all(|(name, data)| stream.send(name, data)));
         if !told {
             tracing::debug!("dropped an event stream that fell behind or closed");
         }
@@ -1104,10 +1069,8 @@ fn json(value: &impl Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-/// One open stream's events, until `closed`.
-struct Streamed {
-    events: mpsc::Receiver<Event>,
-    closed: CancellationToken,
+fn event(name: &'static str, data: &str) -> Event {
+    Event::default().event(name).data(data)
 }
 
 /// `GET /api/events`: the server's info, a snapshot of every session open
@@ -1126,22 +1089,19 @@ pub(crate) async fn stream(
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_STREAMS).into_response();
     };
     let (events, received) = mpsc::channel(STREAM_BUFFER);
-    let joined = Joined::new(events, slot, lifetime.hold_open(), closed.clone());
+    let (opening, opened) = oneshot::channel();
+    let joined = Joined::new(events, opening, slot, lifetime.hold_open(), closed.clone());
     if state.events.joins.send(joined).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, STOPPING).into_response();
     }
-    let streamed = Streamed {
-        events: received,
-        closed,
-    };
-    let events = stream::unfold(streamed, |mut streamed| async move {
-        let event = tokio::select! {
-            biased;
-            () = streamed.closed.cancelled() => return None,
-            event = streamed.events.recv() => event?,
-        };
-        Some((Ok::<_, Infallible>(event), streamed))
+    let changes = stream::unfold(received, |mut received| async move {
+        received.recv().await.map(|event| (event, received))
     });
+    let events = stream::once(opened)
+        .flat_map(|opened| stream::iter(opened.unwrap_or_default()))
+        .chain(changes)
+        .map(Ok::<_, Infallible>)
+        .take_until(closed.cancelled_owned());
     ([(CONNECTION, CLOSE)], Sse::new(events)).into_response()
 }
 
@@ -1196,7 +1156,10 @@ mod tests {
     const OPENING_EVENTS: usize = 3;
     /// The server's info, a snapshot of the sessions, the projects, the
     /// terminals and the session list clock.
-    const LISTED_OPENING_EVENTS: u32 = 5;
+    const LISTED_OPENING_EVENTS: usize = 5;
+    /// A node's projects, terminals, session list clock and one browser.
+    const NODE_LIST_EVENTS: usize = 4;
+    const LINKED_NODES: usize = 30;
     const SERVER_INFO: &str = r#"{"version":"test"}"#;
     const PROJECTS_DATA: &str = r#"{"node":"self","tree":[]}"#;
     const TERMINALS_DATA: &str = r#"{"node":"self","terminals":[]}"#;
@@ -1287,15 +1250,26 @@ mod tests {
     /// own.
     fn joined(events: mpsc::Sender<Event>) -> Joined {
         Joined {
-            snapshotted: true,
+            opening: None,
+            ..joining(events).0
+        }
+    }
+
+    /// A stream not snapshotted yet, holding a slot and a connection of its
+    /// own, and where the events it opens with go.
+    fn joining(events: mpsc::Sender<Event>) -> (Joined, oneshot::Receiver<Vec<Event>>) {
+        let (opening, opened) = oneshot::channel();
+        let joining = Joined {
             ends_at: time::Instant::now() + NEVER_AGES,
             ..Joined::new(
                 events,
+                opening,
                 Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
                 Lifetime::starting_now(SHORT_LIFETIME).hold_open(),
                 CancellationToken::new(),
             )
-        }
+        };
+        (joining, opened)
     }
 
     /// A hub's sources over `host` and the state in `state`, with no links.
@@ -1751,10 +1725,10 @@ mod tests {
         let sources = sources(host, &state);
         let slots = Arc::new(Semaphore::new(1));
         let (events, _unread) = mpsc::channel(STREAM_BUFFER);
+        let (stalled, _unopened) = joining(events);
         let stalled = Joined {
-            snapshotted: false,
             _slot: Arc::clone(&slots).try_acquire_owned().unwrap(),
-            ..joined(events)
+            ..stalled
         };
         let buffered = u32::try_from(STREAM_BUFFER).unwrap();
 
@@ -1773,7 +1747,7 @@ mod tests {
 
         let freed_after = freed_after.expect(NEVER_FREED);
         assert!(
-            freed_after >= KEEP_ALIVE_EVERY * (buffered - LISTED_OPENING_EVENTS),
+            freed_after >= KEEP_ALIVE_EVERY * buffered,
             "{freed_after:?}"
         );
     }
@@ -1792,12 +1766,12 @@ mod tests {
         let sources = sources(host, &state);
         let slots = Arc::new(Semaphore::new(1));
         let closed = CancellationToken::new();
-        let (events, mut received) = mpsc::channel(STREAM_BUFFER);
+        let (events, _received) = mpsc::channel(STREAM_BUFFER);
+        let (signed_in, opened) = joining(events);
         let signed_in = Joined {
-            snapshotted: false,
             closed: closed.clone(),
             _slot: Arc::clone(&slots).try_acquire_owned().unwrap(),
-            ..joined(events)
+            ..signed_in
         };
 
         let freed_after = runtime.block_on(async {
@@ -1805,7 +1779,7 @@ mod tests {
             let stop = CancellationToken::new();
             let hub = tokio::spawn(sources.run(joining, stop.clone()));
             joins.send(signed_in).unwrap();
-            let _snapshot = received.recv().await.expect(NEVER_SENT);
+            let _snapshot = opened.await.expect(NEVER_SENT);
             let signed_out = time::Instant::now();
             closed.cancel();
             let freed = time::timeout(KEEP_ALIVE_EVERY, slots.acquire()).await;
@@ -1834,12 +1808,15 @@ mod tests {
         let slots = Arc::new(Semaphore::new(1));
         let join = |events| {
             let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
-            Joined::new(
+            let (opening, opened) = oneshot::channel();
+            let joining = Joined::new(
                 events,
+                opening,
                 slot,
                 Lifetime::starting_now(SHORT_LIFETIME).hold_open(),
                 CancellationToken::new(),
-            )
+            );
+            (joining, opened)
         };
 
         let (first, last, ended_after, next) = runtime.block_on(async {
@@ -1848,8 +1825,9 @@ mod tests {
             let hub = tokio::spawn(sources.run(joining, stop.clone()));
             let (events, mut received) = mpsc::channel(STREAM_BUFFER);
             let opened = time::Instant::now();
-            joins.send(join(events)).unwrap();
-            let first = rendered(received.recv().await.expect(NEVER_SENT)).await;
+            let (joining, opening) = join(events);
+            joins.send(joining).unwrap();
+            let first = rendered(opening.await.expect(NEVER_SENT).remove(0)).await;
             let read_to_its_end = async {
                 let mut last = None;
                 while let Some(event) = received.recv().await {
@@ -1863,9 +1841,10 @@ mod tests {
                 .expect(NEVER_SENT);
             let ended_after = opened.elapsed();
             let last = rendered(last).await;
-            let (events, mut received) = mpsc::channel(STREAM_BUFFER);
-            joins.send(join(events)).unwrap();
-            let next = rendered(received.recv().await.expect(NEVER_SENT)).await;
+            let (events, _received) = mpsc::channel(STREAM_BUFFER);
+            let (joining, opening) = join(events);
+            joins.send(joining).unwrap();
+            let next = rendered(opening.await.expect(NEVER_SENT).remove(0)).await;
             stop.cancel();
             hub.await.unwrap();
             (first, last, ended_after, next)
@@ -2019,33 +1998,72 @@ mod tests {
         assert!(received.is_closed());
     }
 
-    #[test]
-    fn a_stream_opens_in_three_events_however_many_nodes_changed() {
-        let (events, received) = mpsc::channel(OPENING_EVENTS);
-        let mut streams = vec![Joined {
-            snapshotted: false,
-            ..joined(events)
-        }];
-        let current = Told {
-            nodes: (0..STREAM_BUFFER)
-                .map(|index| {
-                    let node = index.to_string();
+    /// Every list of the server's own node and of [`LINKED_NODES`] linked
+    /// ones, each with a browser, and the presence of each.
+    fn linked_nodes() -> Told {
+        let ids: Vec<String> = (0..LINKED_NODES).map(|index| index.to_string()).collect();
+        Told {
+            nodes: ids
+                .iter()
+                .map(|node| {
                     let presence = NodePresence {
                         node: node.clone(),
                         online: true,
                         revoked: false,
                         instances: Vec::new(),
                     };
-                    (node, presence)
+                    (node.clone(), presence)
                 })
                 .collect(),
+            linked: ids
+                .into_iter()
+                .map(|node| (node, listing(1, &[PROJECT_ID]).lists))
+                .collect(),
+            ..listing(1, &[PROJECT_ID])
+        }
+    }
+
+    #[test]
+    fn a_stream_opens_with_every_list_however_many_nodes_are_linked() {
+        let (events, received) = mpsc::channel(STREAM_BUFFER);
+        let (stream, mut opened) = joining(events);
+        let mut streams = vec![stream];
+
+        tell(&mut streams, SERVER_INFO, &Told::default(), &linked_nodes());
+
+        assert_eq!(streams.len(), 1);
+        assert!(received.is_empty());
+        let opened = opened.try_recv().expect(NEVER_SENT);
+        assert_eq!(
+            opened.len(),
+            OPENING_EVENTS + (1 + LINKED_NODES) * NODE_LIST_EVENTS
+        );
+    }
+
+    #[test]
+    fn a_linked_nodes_lists_are_told_under_its_name_until_it_goes() {
+        let linked = Told {
+            linked: BTreeMap::from([(LINKED_NODE.to_owned(), listing(1, &[PROJECT_ID]).lists)]),
             ..Told::default()
         };
 
-        tell(&mut streams, SERVER_INFO, &Told::default(), &current);
+        let came = changes(&Told::default(), &linked);
+        let went = changes(&linked, &Told::default());
 
-        assert_eq!(streams.len(), 1);
-        assert_eq!(received.len(), OPENING_EVENTS);
+        assert_eq!(
+            names(&came),
+            [
+                PROJECTS_EVENT,
+                TERMINALS_EVENT,
+                SESSIONS_EVENT,
+                BROWSER_EVENT
+            ]
+        );
+        let clock: Value = serde_json::from_str(&came[2].1).unwrap();
+        assert_eq!(clock, json!({"node": LINKED_NODE, "clock": 1}));
+        let browser: Value = serde_json::from_str(&came[3].1).unwrap();
+        assert_eq!(browser["node"], LINKED_NODE);
+        assert!(went.is_empty());
     }
 
     fn running(project: &str) -> BrowserState {
@@ -2164,7 +2182,7 @@ mod tests {
         let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
         let mut events = Events::open(&server);
         let mut opened = Vec::new();
-        while opened.len() < LISTED_OPENING_EVENTS as usize {
+        while opened.len() < LISTED_OPENING_EVENTS {
             opened.push(events.next(&server).expect(NEVER_SENT));
         }
 

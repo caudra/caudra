@@ -278,7 +278,7 @@ fn a_stalled_disk_never_holds_the_nodes_runtime(call: NodeCall) {
             .is_ok()
     );
     let stop = CancellationToken::new();
-    let dialer = dialer(store, stop.clone());
+    let dialer = dialer(store, node_state.path(), stop.clone());
 
     runtime.block_on(async {
         let called = tokio::spawn(call.make(dialer, invitation));

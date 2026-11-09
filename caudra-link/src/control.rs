@@ -32,6 +32,8 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const MAX_LABEL_CHARS: usize = 64;
 const DEFAULT_PERMISSION_MODE: &str = "ask";
+/// The comma between two entries of a JSON list.
+const SEPARATOR_BYTES: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Counter(pub u64);
@@ -290,6 +292,16 @@ pub enum Message {
         channel: String,
         code: CloseCode,
     },
+    /// How often each list a node serves may have changed, a new `revision`
+    /// each time one moved, and the projects whose browser it tells of.
+    Changed {
+        revision: Counter,
+        projects: Counter,
+        sessions: Counter,
+        terminals: Counter,
+        browsers: Counter,
+        browser_projects: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -331,8 +343,70 @@ impl Message {
         Ok(message)
     }
 
+    /// A [`Message::Changed`] with the first of `browser_projects`, in order,
+    /// that fit in one control message.
+    pub fn changed(
+        revision: Counter,
+        projects: Counter,
+        sessions: Counter,
+        terminals: Counter,
+        browsers: Counter,
+        browser_projects: BTreeSet<String>,
+    ) -> Self {
+        let changed = |browser_projects| Self::Changed {
+            revision,
+            projects,
+            sessions,
+            terminals,
+            browsers,
+            browser_projects,
+        };
+        let mut room = changed(Vec::new())
+            .encode()
+            .map_or(0, |empty| MAX_CONTROL_MESSAGE.saturating_sub(empty.len()));
+        changed(
+            browser_projects
+                .into_iter()
+                .map_while(|project| {
+                    let listed = serde_json::to_string(&project).ok()?.len() + SEPARATOR_BYTES;
+                    room = room.checked_sub(listed)?;
+                    Some(project)
+                })
+                .collect(),
+        )
+    }
+
     fn bulk(&self) -> bool {
-        matches!(self, Self::Inventory { .. } | Self::Status { .. })
+        matches!(
+            self,
+            Self::Inventory { .. } | Self::Status { .. } | Self::Changed { .. }
+        )
+    }
+
+    /// Whether `self` is newer than `queued` when both tell the latest of
+    /// the same thing, so only one of them needs sending; `None` when they
+    /// tell different things.
+    fn newer_than(&self, queued: &Self) -> Option<bool> {
+        match (self, queued) {
+            (
+                Self::Status {
+                    session, revision, ..
+                },
+                Self::Status {
+                    session: queued_session,
+                    revision: queued_revision,
+                    ..
+                },
+            ) if session == queued_session => Some(revision > queued_revision),
+            (
+                Self::Changed { revision, .. },
+                Self::Changed {
+                    revision: queued_revision,
+                    ..
+                },
+            ) => Some(revision > queued_revision),
+            _ => None,
+        }
     }
 }
 
@@ -449,15 +523,13 @@ impl MessageQueue {
         } else {
             &mut state.urgent
         };
-        if let Message::Status {
-            session, revision, ..
-        } = &message
-            && let Some(index) = lane.entries.iter().position(
-                |(old, _)| matches!(old, Message::Status { session: old, .. } if old == session),
-            )
+        if let Some((index, newer)) = lane
+            .entries
+            .iter()
+            .enumerate()
+            .find_map(|(index, (queued, _))| message.newer_than(queued).map(|newer| (index, newer)))
         {
-            if matches!(&lane.entries[index].0, Message::Status { revision: old, .. } if old >= revision)
-            {
+            if !newer {
                 return Ok(());
             }
             if let Some((_, old_size)) = lane.entries.remove(index) {
