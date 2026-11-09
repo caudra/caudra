@@ -52,11 +52,11 @@ use super::{
     AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, Browsers, CONSENT_REQUIRED, DEVICE_ONLY,
     DEVTOOLS_CSP, NOT_A_PROJECT,
 };
-use crate::SERVE_LIMITS;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::node::SELF_PREFIX;
 use crate::projects::PROJECTS_PATH;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
+use crate::{Limits, SERVE_LIMITS};
 
 const NO_BROWSER: &str = "no-chrome";
 const FOREIGN_ORIGIN: &str = "http://evil.example";
@@ -122,10 +122,17 @@ struct Fixture {
 
 impl Fixture {
     fn browsing(browsers: impl FnOnce(&StateDir, &Path) -> Browsers) -> Self {
+        Self::browsing_within(SERVE_LIMITS, browsers)
+    }
+
+    fn browsing_within(
+        limits: Limits,
+        browsers: impl FnOnce(&StateDir, &Path) -> Browsers,
+    ) -> Self {
         let project = TempDir::new().unwrap();
         let cache = TempDir::new().unwrap();
         let cache_path = cache.path().to_owned();
-        let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
+        let server = TestServer::start_with_projects(limits, move |state| {
             projects_of(state).with_browsers(browsers(state, &cache_path))
         });
         let token = server.device_token();
@@ -1474,4 +1481,137 @@ fn golden_wire_fixtures_match() {
         fs::write(&path, &rendered).unwrap();
     }
     assert_eq!(fs::read_to_string(path).unwrap(), rendered);
+}
+
+#[cfg(unix)]
+mod slow_launch {
+    use std::fs::{self, File, OpenOptions, Permissions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpStream;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread;
+    use std::time::Duration;
+
+    use caudra_browser::agent::{AgentReply, AgentRequest};
+    use tempfile::TempDir;
+
+    use super::{ALLOW_UNSANDBOXED, Browsers, Fixture, PAGE};
+    use crate::test_server::UNFINISHED_BODY;
+    use crate::{Limits, SERVE_LIMITS};
+
+    const SHORT_LIFETIME: Duration = Duration::from_millis(500);
+    const HEARD_WITHIN: Duration = Duration::from_secs(30);
+    const MKFIFO: &str = "mkfifo";
+    const EXECUTABLE: &str = "chrome";
+    const STARTED_FIFO: &str = "started";
+    const RELEASE_FIFO: &str = "release";
+    const OWNER_ONLY: u32 = 0o700;
+    const RELEASE_LINE: &[u8] = b"\n";
+    const NOT_DROPPED: &str = "the server must drop a connection past its lifetime";
+    const NOT_AN_ERROR: &str = "a browser that quit before answering CDP answered the call";
+
+    /// A browser that says it started, then answers nothing until released, when it quits and
+    /// so closes its end of the CDP pipe.
+    struct GatedBrowser {
+        executable: PathBuf,
+        started: PathBuf,
+        release: File,
+        _directory: TempDir,
+    }
+
+    impl GatedBrowser {
+        fn new() -> Self {
+            let directory = TempDir::new().unwrap();
+            let started = directory.path().join(STARTED_FIFO);
+            let release = directory.path().join(RELEASE_FIFO);
+            for fifo in [&started, &release] {
+                assert!(Command::new(MKFIFO).arg(fifo).status().unwrap().success());
+            }
+            let executable = directory.path().join(EXECUTABLE);
+            fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\necho > '{}'\nread -r line < '{}'\n",
+                    started.display(),
+                    release.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&executable, Permissions::from_mode(OWNER_ONLY)).unwrap();
+            Self {
+                executable,
+                started,
+                // Read and write, so neither this open nor the browser's waits for the other.
+                release: OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&release)
+                    .unwrap(),
+                _directory: directory,
+            }
+        }
+
+        /// Hears the start on a thread of its own, so a browser that never starts fails the test
+        /// rather than hanging it.
+        fn on_start(&self) -> Receiver<()> {
+            let (heard, on_heard) = mpsc::channel();
+            let started = self.started.clone();
+            thread::spawn(move || {
+                fs::read(started).unwrap();
+                heard.send(()).unwrap();
+            });
+            on_heard
+        }
+
+        fn release(mut self) {
+            self.release.write_all(RELEASE_LINE).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_agent_call_whose_browser_launch_outlasts_the_connection_lifetime_still_answers() {
+        let browser = GatedBrowser::new();
+        let executable = browser.executable.clone();
+        let fixture = Fixture::browsing_within(
+            Limits {
+                lifetime: SHORT_LIFETIME,
+                ..SERVE_LIMITS
+            },
+            move |state, cache| {
+                Browsers::new(state).configured(
+                    Some(executable),
+                    cache.to_owned(),
+                    ALLOW_UNSANDBOXED,
+                )
+            },
+        );
+        let started = browser.on_start();
+        let call = fixture.call(AgentRequest::Open {
+            url: PAGE.to_owned(),
+        });
+
+        let reply = thread::scope(|scope| {
+            let agent = scope.spawn(|| fixture.agent(&call));
+            started.recv_timeout(HEARD_WITHIN).unwrap();
+            let mut later = TcpStream::connect(fixture.server.server.url().addr()).unwrap();
+            later.set_read_timeout(Some(HEARD_WITHIN)).unwrap();
+            later.write_all(UNFINISHED_BODY.as_bytes()).unwrap();
+            let dropped = later.read(&mut [0; 1]);
+            browser.release();
+            assert!(
+                matches!(dropped, Ok(0))
+                    || dropped.is_err_and(|error| error.kind() == ErrorKind::ConnectionReset),
+                "{NOT_DROPPED}"
+            );
+            agent.join().unwrap()
+        });
+
+        assert!(
+            matches!(reply, AgentReply::Error(_)),
+            "{NOT_AN_ERROR}: {reply:?}"
+        );
+    }
 }
