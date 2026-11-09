@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use index::SearchReport;
@@ -61,7 +61,7 @@ pub struct Page {
     line_starts: Vec<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Heading {
     pub level: u8,
     pub title: String,
@@ -204,6 +204,13 @@ impl Library {
 
     pub fn pages(&self) -> &[Page] {
         &self.pages
+    }
+
+    /// The pages by navigation group, in navigation order, each group with its label.
+    pub fn groups(&self) -> impl Iterator<Item = (&str, &[Page])> {
+        self.pages
+            .chunk_by(|page, next| page.group == next.group)
+            .map(|pages| (pages[0].group.as_str(), pages))
     }
 
     /// What loading the `caudra-docs` skill returns: the addressing rules and every page with its sections.

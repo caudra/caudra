@@ -14,6 +14,7 @@ caudra-agent = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
 caudra-diff = { workspace = true }
+caudra-docs = { workspace = true }
 caudra-files = { workspace = true }
 caudra-link = { workspace = true }
 caudra-storage = { workspace = true }

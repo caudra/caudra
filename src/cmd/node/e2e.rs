@@ -58,6 +58,7 @@ use super::node_parts;
 use crate::cli::Cli;
 use crate::cmd::acp;
 use crate::cmd::serve::PeerTerminals;
+use crate::docs;
 use crate::setup;
 
 const CHILD_ENV: &str = "CAUDRA_NODE_E2E_CHILD";
@@ -412,6 +413,7 @@ impl Hub {
                 host,
                 projects,
                 StatusFeed::new(Arc::new(PeerTerminals)),
+                docs::library,
             )
             .unwrap();
         let login = server.login_url().unwrap();

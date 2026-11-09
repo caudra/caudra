@@ -10,6 +10,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
+use caudra_docs::DocsLibrary;
 use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, PROXY_AUTHORIZATION,
     REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
@@ -28,6 +29,7 @@ use crate::auth::{
     require_credential, require_known_host, require_same_origin,
 };
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
+use crate::docs;
 use crate::lifetime::Lifetime;
 use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
@@ -94,6 +96,7 @@ pub(crate) struct LoginCodeReply {
 pub(crate) struct AppState {
     pub auth: Arc<Auth>,
     pub info: ServerInfo,
+    pub docs: DocsLibrary,
     pub stop: CancellationToken,
     pub sockets: Arc<Sockets>,
     pub nodes: Nodes,
@@ -122,6 +125,7 @@ pub(crate) fn router(state: AppState) -> Router {
             get(devices::list).delete(devices::sign_out_all),
         )
         .route(DEVICE_PATH, delete(devices::sign_out))
+        .merge(docs::routes())
         .merge(link::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(

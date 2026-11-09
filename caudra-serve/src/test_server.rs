@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
 use caudra_agent::worktree::Backend;
+use caudra_docs::Library;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{OpenSession, SessionLease};
@@ -85,6 +86,13 @@ const SHORT_FRAME_HEAD_BYTES: usize = 2;
 /// RFC 6455: the masking key every frame a client sends carries.
 const MASK_BYTES: usize = 4;
 const PINGS_NEVER_READ: &str = "the server never read the last of the pings";
+pub(crate) const DOCS_GUIDE_SLUG: &str = "guide";
+const DOCS_GUIDE_FILE: &str = "guide.md";
+pub(crate) const DOCS_SECTION: &str = "Shell timeout";
+pub(crate) const DOCS_SECTION_ANCHOR: &str = "shell-timeout";
+pub(crate) const DOCS_TERM: &str = "timeout";
+const DOCS_NAVIGATION: &str = r#"{"groups":[{"label":"Start","pages":["guide"]}]}"#;
+const DOCS_OVERVIEW: &str = "---\ntitle: Overview\ndescription: The manual.\n---\n\nIntroduction.\n";
 const PING_PAYLOAD: [u8; MAX_CONTROL_PAYLOAD] = [0; MAX_CONTROL_PAYLOAD];
 
 /// Where a page opens the ACP socket of the server's own node.
@@ -294,6 +302,7 @@ impl TestServer {
             acp,
             projects,
             status,
+            docs,
         )
         .unwrap();
         Self::around(server, state, state_dir)
@@ -332,6 +341,7 @@ impl TestServer {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
         Self::around(server, state, state_dir)
@@ -831,6 +841,27 @@ pub(crate) fn private_dir() -> TempDir {
 
 pub(crate) fn no_status() -> StatusFeed {
     StatusFeed::new(Arc::new(NoTerminals))
+}
+
+/// A manual of an overview and a guide whose one section holds [`DOCS_TERM`]
+/// and links to the overview.
+pub(crate) fn docs() -> &'static Library {
+    static GUIDE: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "---\ntitle: Guide\ndescription: Getting going.\n---\n\nRead [the overview](/docs/index/) first.\n\n## {DOCS_SECTION}\n\nThe shell {DOCS_TERM} is thirty seconds.\n"
+        )
+    });
+    static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
+        Library::parse(
+            [
+                ("index.md", DOCS_OVERVIEW),
+                (DOCS_GUIDE_FILE, GUIDE.as_str()),
+            ],
+            DOCS_NAVIGATION,
+        )
+        .expect("valid docs fixture")
+    });
+    &LIBRARY
 }
 
 /// An HTTP/1.1 response with `status_and_headers` after the version and

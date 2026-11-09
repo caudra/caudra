@@ -148,13 +148,11 @@ fn for_each_page(
     out: &mut String,
     mut write_page: impl FnMut(&mut String, &Page),
 ) {
-    let mut group = None;
-    for page in library.pages() {
-        if group != Some(page.group.as_str()) {
-            group = Some(page.group.as_str());
-            let _ = write!(out, "\n## {}\n\n", page.group);
+    for (group, pages) in library.groups() {
+        let _ = write!(out, "\n## {group}\n\n");
+        for page in pages {
+            write_page(out, page);
         }
-        write_page(out, page);
     }
 }
 

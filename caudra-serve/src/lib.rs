@@ -8,6 +8,7 @@ mod auth;
 mod browser;
 mod client;
 mod devices;
+mod docs;
 mod grouped;
 mod holder;
 mod instance;
@@ -54,6 +55,7 @@ use std::time::{Duration, Instant};
 use axum::serve::Listener;
 use axum::{Extension, Router};
 use caudra_agent::session::persist::SessionWriter;
+use caudra_docs::DocsLibrary;
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
@@ -406,7 +408,7 @@ impl Server {
     /// then publishes both. Port 0 picks a free port. Each ACP socket is one
     /// more client of `acp`. The session routes read `state_dir`, which also
     /// keeps the signed-in devices, and the status stream learns from
-    /// `status`.
+    /// `status`. The Docs panel reads `docs`.
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is one independent part the server is built from"
@@ -421,6 +423,7 @@ impl Server {
         acp: Arc<dyn AcpConnector>,
         projects: Projects,
         status: StatusFeed,
+        docs: DocsLibrary,
     ) -> Result<Self, ServeError> {
         #[cfg(unix)]
         reap_own_children()?;
@@ -519,6 +522,7 @@ impl Server {
                 started_at: Timestamp::now(),
                 ephemeral: state_dir.is_ephemeral(),
             },
+            docs,
             stop: stop.clone(),
             sockets,
             nodes: Nodes::new(Arc::new(own_node), links),

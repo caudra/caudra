@@ -30,6 +30,7 @@ use smol::{Timer, future};
 use super::HeldToExit;
 use super::acp::{self, Served, ServedGuards};
 use crate::cli::{Cli, NodesAction};
+use crate::docs;
 use crate::setup;
 
 /// Long enough for a server that is still starting to publish its address,
@@ -387,7 +388,14 @@ pub fn run(
         allowed_hosts: serve.allowed_hosts,
         allowed_origins: serve.allowed_origins,
     };
-    let server = instance.serve(SocketAddr::new(bind, port), access, host, projects, status)?;
+    let server = instance.serve(
+        SocketAddr::new(bind, port),
+        access,
+        host,
+        projects,
+        status,
+        docs::library,
+    )?;
     if !bind.is_loopback() {
         eprintln!("{PLAIN_HTTP}");
     }
@@ -888,6 +896,7 @@ mod tests {
                 host,
                 projects,
                 StatusFeed::new(Arc::new(PeerTerminals)),
+                docs::library,
             )
             .unwrap();
         let Claim::Running(running) = Instance::claim(&storage, CLAIM_BUDGET).unwrap() else {

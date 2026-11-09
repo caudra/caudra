@@ -5,6 +5,7 @@
 //! grouped listings already list them, a page at a time.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -14,9 +15,7 @@ use axum::Json;
 use axum::extract::{self, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::RELEASE_SUPPORTED;
-use caudra_storage::history_search::{
-    HistoryHit, HistoryQuery, HistoryScope, ProjectScope, Snippet,
-};
+use caudra_storage::history_search::{HistoryHit, HistoryQuery, HistoryScope, ProjectScope};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
     HeldSession as LeasedSession, OpenSession, Pin, SessionArrangement, SessionDatabase,
@@ -609,7 +608,7 @@ fn session_match(hit: HistoryHit, arrangement: SessionArrangement) -> SessionMat
         id: hit.reference.session,
         title: hit.session_title,
         cwd: hit.project,
-        snippet: segments(&hit.snippet),
+        snippet: segments(&hit.snippet.text, &hit.snippet.highlights),
         time: timestamp(hit.at_ms),
         arrangement: arrangement.into(),
     }
@@ -622,10 +621,10 @@ fn timestamp(at_ms: u64) -> Timestamp {
         .unwrap_or(Timestamp::MAX)
 }
 
-/// Splits the snippet at its highlights. A highlight that overlaps one
-/// before it, or does not fall on char boundaries, is left unmarked.
-fn segments(snippet: &Snippet) -> Vec<Segment> {
-    let text = snippet.text.as_str();
+/// Splits `text` at `highlights`, byte ranges into it. A highlight that
+/// overlaps one before it, or does not fall on char boundaries, is left
+/// unmarked.
+pub(crate) fn segments(text: &str, highlights: &[Range<usize>]) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut push = |text: &str, matched: bool| {
         if !text.is_empty() {
@@ -636,7 +635,7 @@ fn segments(snippet: &Snippet) -> Vec<Segment> {
         }
     };
     let mut cursor = 0;
-    for range in &snippet.highlights {
+    for range in highlights {
         let start = range.start.max(cursor);
         let (Some(before), Some(matched)) = (text.get(cursor..start), text.get(start..range.end))
         else {
@@ -1472,12 +1471,7 @@ pub(crate) mod tests {
     #[test_case(MATCH_START..MATCH_END, &[("café ", false), ("deploy", true), (" now", false)] ; "word_after_a_wide_char")]
     #[test_case(INSIDE_A_CHAR..MATCH_END, &[(SNIPPET, false)] ; "range_inside_a_char_is_unmarked")]
     fn snippet_splits_at_its_highlights(highlight: Range<usize>, expected: &[(&str, bool)]) {
-        let snippet = Snippet {
-            text: SNIPPET.to_owned(),
-            highlights: vec![highlight],
-        };
-
-        let split = segments(&snippet);
+        let split = segments(SNIPPET, &[highlight]);
 
         let split: Vec<(&str, bool)> = split
             .iter()

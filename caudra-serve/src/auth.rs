@@ -801,6 +801,7 @@ mod tests {
     use crate::Access;
     use crate::acp_socket::TICKET_PATH;
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
+    use crate::docs::{DOCS_PATH, DOCS_SEARCH_PATH};
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::instance::SERVE_DIRECTORY;
     use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
@@ -843,8 +844,12 @@ mod tests {
     /// takes. Kept by hand, as axum lists no router's routes: every `/api`
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
-    const HUB_ROUTES: [(Method, &str); 8] = [
+    const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
+    const HUB_ROUTES: [(Method, &str); 11] = [
         (Method::GET, INFO_PATH),
+        (Method::GET, DOCS_PATH),
+        (Method::GET, DOCS_GUIDE_PAGE),
+        (Method::GET, DOCS_SEARCH_PATH),
         (Method::POST, TICKET_PATH),
         (Method::GET, STATUS_PATH),
         (Method::GET, DEVICES_PATH),

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use memchr::memmem;
+use serde::Serialize;
 
 use crate::markdown::{self, Fences};
 
@@ -43,7 +44,7 @@ pub struct Hit {
     pub highlights: Vec<Range<usize>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Correction {
     pub typed: String,
     pub used: String,

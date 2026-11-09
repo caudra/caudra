@@ -1485,6 +1485,7 @@ dependencies = [
  "caudra-browser",
  "caudra-config",
  "caudra-diff",
+ "caudra-docs",
  "caudra-files",
  "caudra-link",
  "caudra-storage",

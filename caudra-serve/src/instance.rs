@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use caudra_docs::DocsLibrary;
 use caudra_storage::serve_record::{
     SERVE_RECORD_FILE, ServeRecordError, read_serve_record, serve_record_path,
 };
@@ -222,6 +223,7 @@ impl Instance {
         acp: Arc<dyn AcpConnector>,
         projects: Projects,
         status: StatusFeed,
+        docs: DocsLibrary,
     ) -> Result<Server, ServeError> {
         let state_dir = self.state_dir.clone();
         Server::start(
@@ -234,6 +236,7 @@ impl Instance {
             acp,
             projects,
             status,
+            docs,
         )
     }
 
@@ -514,7 +517,7 @@ mod tests {
     use crate::Limits;
     use crate::acp_socket::SocketLimits;
     use crate::test_server::{
-        answer_always, answer_once, closed, echo, no_status, projects_of, raw_reply,
+        answer_always, answer_once, closed, docs, echo, no_status, projects_of, raw_reply,
     };
     use crate::{
         AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
@@ -686,6 +689,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
 
@@ -724,6 +728,7 @@ mod tests {
             echo(),
             projects_of(&state_dir),
             no_status(),
+            docs,
         )
         .unwrap();
         let _held: Vec<TcpStream> = (0..=PORT_SLOTS)
@@ -744,6 +749,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
         let socket = recorded(&state_dir).unwrap().socket;
@@ -770,6 +776,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
 
@@ -858,6 +865,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .err()
             .expect(SERVED_ANYWAY);
@@ -888,6 +896,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .err()
             .expect(SERVED_ANYWAY);
@@ -917,6 +926,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .err()
             .expect(SERVED_ANYWAY);
@@ -949,6 +959,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
 
@@ -974,6 +985,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
 
@@ -1004,6 +1016,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
 
@@ -1025,6 +1038,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
         let record = recorded(&state_dir).unwrap();
@@ -1070,6 +1084,7 @@ mod tests {
                 echo(),
                 projects_of(&served),
                 no_status(),
+                docs,
             )
             .unwrap();
 
@@ -1214,6 +1229,7 @@ mod tests {
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
         let running = recorded(&state_dir).unwrap();
@@ -1275,6 +1291,7 @@ mod tests {
                 host,
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
         let stopped = thread::spawn(move || drop(server));
@@ -1337,6 +1354,7 @@ mod tests {
                 Arc::new(Refusing),
                 projects_of(&state_dir),
                 no_status(),
+                docs,
             )
             .unwrap();
 
@@ -1376,6 +1394,7 @@ mod tests {
             host,
             projects_of(&state_dir),
             no_status(),
+            docs,
         )
         .unwrap();
 
@@ -1400,7 +1419,7 @@ mod tests {
         let projects = projects_of(&state_dir).running_apart_in(groups.clone());
         let changing = projects.changing();
         let server = won(&state_dir)
-            .serve(ANY_PORT, Access::default(), echo(), projects, no_status())
+            .serve(ANY_PORT, Access::default(), echo(), projects, no_status(), docs)
             .unwrap();
         let change = changing.start();
         let mut git = process::Command::new(SLEEP);
