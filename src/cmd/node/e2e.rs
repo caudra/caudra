@@ -99,6 +99,11 @@ const ACP_PATH: &str = "/api/acp?node=";
 const ACP_TICKET_PATH: &str = "/api/acp/ticket";
 const ACP_PROTOCOL: &str = "caudra.acp";
 const TERMINAL_PROTOCOL: &str = "caudra.terminal";
+const CONTROL_TAG: u8 = 0x00;
+const INPUT_TAG: u8 = 0x01;
+const TERMINAL_CLIENT: &str = "node-e2e";
+const FIRST_INPUT: u64 = 1;
+const RAW_MODE: &str = "raw";
 const TICKET_PROTOCOL_PREFIX: &str = "caudra.ticket.";
 const PROTOCOL_VERSION: u64 = 1;
 const INITIALIZE: &str = "initialize";
@@ -540,8 +545,14 @@ impl Hub {
             "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
             ticket[TICKET_FIELD].as_str().unwrap()
         );
-        let path = self.at(node, &format!("/terminals/{terminal}/connect?cursor=0"));
-        self.socket(runtime, &path, &protocols)
+        let path = self.at(node, &format!("/terminals/{terminal}/connect"));
+        let mut socket = self.socket(runtime, &path, &protocols);
+        let hello = json!({ "hello": {
+            "client": TERMINAL_CLIENT, "seq": FIRST_INPUT, "cursor": 0, "mode": RAW_MODE
+        } });
+        let frame = [&[CONTROL_TAG], hello.to_string().as_bytes()].concat();
+        runtime.block_on(socket.send(Frame::binary(frame))).unwrap();
+        socket
     }
 }
 
@@ -738,7 +749,9 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
         let mut terminal =
             hub.terminal(&runtime, &id, &project, &format!("exec cat > {TYPED_FILE}"));
         runtime
-            .block_on(terminal.send(Frame::binary(format!("{TYPED}{ENTER}").into_bytes())))
+            .block_on(terminal.send(Frame::binary(
+                [&[INPUT_TAG], format!("{TYPED}{ENTER}").as_bytes()].concat(),
+            )))
             .unwrap();
         let typed = eventually(NEVER_TYPED, || {
             Some(hub.read(&id, &worktree, TYPED_FILE)).filter(|typed| !typed.is_empty())
