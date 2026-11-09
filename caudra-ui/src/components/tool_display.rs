@@ -3,7 +3,7 @@ pub(crate) use caudra_agent::card::names_tool;
 #[cfg(test)]
 pub(crate) use caudra_agent::card::{
     COMPACT_TOOLS, DRAW, READ, RUN, WRITING_BRIEF, WRITING_CODE, WRITING_COMMAND, WRITING_PROMPT,
-    WRITING_SCRIPT,
+    WRITING_REPORT, WRITING_SCRIPT,
 };
 use caudra_agent::card::{
     SUBCOMMANDS, compact_row, compact_tool, drafting_label, draws_live_markdown, live_script,
@@ -3094,6 +3094,9 @@ pub fn build_tool_lines(
             }
             b.content_range = (start, b.lines.len());
             b.push_search_text(message);
+        } else if let Some(live) = live {
+            b.push_live_body(live, true);
+            b.push_search_text(live);
         }
         let resolved = resolve_output(
             msg.tool_output.as_deref(),
@@ -4373,6 +4376,32 @@ mod tests {
         assert!(!text.contains(REPORT_TOOL_NAME), "{text}");
     }
 
+    const LIVE_REPORT: &str = "Found the **writer** lock.";
+    const LIVE_REPORT_DRAWN: &str = "Found the writer lock.";
+    const LIVE_REPORT_MSG: &str =
+        "a report still being written draws its message as rendered markdown";
+
+    #[test_case(false; "normal")]
+    #[test_case(true; "compact")]
+    fn report_cards_draw_the_message_while_it_streams(compact: bool) {
+        let mut msg = report_msg(ToolStatus::InProgress, None);
+        msg.live_body = Some(LIVE_REPORT.into());
+        let rctx = RenderCtx {
+            compact,
+            ..test_rctx(UNBROKEN)
+        };
+        let open = build_tool_lines(&msg, ToolStatus::InProgress, &rctx, Some(exp(false)));
+        let text = lines_text(&open);
+        assert!(
+            text.contains(LIVE_REPORT_DRAWN),
+            "{LIVE_REPORT_MSG}: {text}"
+        );
+        assert!(open.search_text.contains(LIVE_REPORT), "{LIVE_REPORT_MSG}");
+        let folded = build_tool_lines(&msg, ToolStatus::InProgress, &rctx, None);
+        assert!(!lines_text(&folded).contains(LIVE_REPORT_DRAWN));
+        assert!(folded.truncation, "{LIVE_REPORT_MSG}");
+    }
+
     #[test_case(false; "normal")]
     #[test_case(true; "compact")]
     fn report_cards_restore_full_messages_over_stale_snapshots(compact: bool) {
@@ -5076,6 +5105,7 @@ mod tests {
     )]
     #[test_case(CODE_TOOL_NAME, Some(CallStage::Drafting), WRITING_CODE ; "code_being_written")]
     #[test_case(TASK_TOOL_NAME, Some(CallStage::Drafting), WRITING_BRIEF ; "a_brief_being_written")]
+    #[test_case(REPORT_TOOL_NAME, Some(CallStage::Drafting), WRITING_REPORT ; "a_report_being_written")]
     #[test_case(
         FILE_READ_TOOL_NAME,
         Some(CallStage::Drafting),
@@ -8038,6 +8068,7 @@ mod tests {
     #[test_case(TASK_TOOL_NAME ; "a_delegation")]
     #[test_case(MEMORY_TOOL_NAME ; "a_note")]
     #[test_case(plan::NAME ; "a_plan")]
+    #[test_case(REPORT_TOOL_NAME ; "a_report")]
     fn a_document_body_is_drawn_as_one_before_it_settles(tool: &str) {
         assert!(
             draws_live_markdown(tool, HEADERLESS_EXTENSION),
@@ -8089,6 +8120,7 @@ mod tests {
 
     #[test_case(SHELL_TOOL_NAME, CallStage::Drafting, WRITING_COMMAND ; "a_command_being_written")]
     #[test_case(TASK_TOOL_NAME, CallStage::Drafting, WRITING_BRIEF ; "a_brief_being_written")]
+    #[test_case(REPORT_TOOL_NAME, CallStage::Drafting, WRITING_REPORT ; "a_report_being_written")]
     #[test_case(
         FILE_READ_TOOL_NAME,
         CallStage::Drafting,

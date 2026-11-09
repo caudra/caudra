@@ -70,7 +70,9 @@ enum Body {
 /// document the call carries entire, legible half-written, and drawn by its
 /// settled card as the document it is. A tool whose body is only one of
 /// several commands still earns a row, because the reader that finds no such
-/// argument decodes nothing and costs nothing.
+/// argument decodes nothing and costs nothing. A report to the parent belongs
+/// for the same reason: its message is markdown its settled card renders, and
+/// the title alone says nothing while the rest of it arrives.
 ///
 /// An image prompt belongs for the same reason, minus the claim a script
 /// makes: it does not name its own header, because the call is named by the
@@ -85,6 +87,7 @@ const BODY_ARGS: &[(&str, &[&str], Body)] = &[
     ("memory", &["content"], Body::Drawn),
     ("plan", &["content"], Body::Drawn),
     ("task", &["prompt"], Body::Drawn),
+    ("report_to_parent", &["message"], Body::Drawn),
     ("image_generate", &["prompt"], Body::Drawn),
 ];
 
@@ -411,8 +414,10 @@ mod tests {
     const MEMORY: &str = "memory";
     const TASK: &str = "task";
     const IMAGE: &str = "image_generate";
+    const REPORT: &str = "report_to_parent";
     const CONTENT_KEYS: &[&str] = &["content"];
     const PROMPT_KEYS: &[&str] = &["prompt"];
+    const MESSAGE_KEYS: &[&str] = &["message"];
     const EDIT_KEYS: &[&str] = &["oldString", "newString"];
     const PATCH_TEXT_KEYS: &[&str] = &["patchText"];
     const COMMAND_KEYS: &[&str] = &["command"];
@@ -421,6 +426,7 @@ mod tests {
     const COUNTED_FILES: &str = " files";
     const EXPECT_NAMED: &str = "a patch that declares files earns a header";
     const EXPECT_PROMPT: &str = "a delegation draws the brief it sends, whole";
+    const EXPECT_REPORT: &str = "a report draws its message, whole, and not its title";
     const EXPECT_IMAGE_PROMPT: &str =
         "a generation draws the prompt it sends, whole, while the model is still writing it";
 
@@ -467,6 +473,7 @@ mod tests {
     #[test_case(MEMORY, Some((CONTENT_KEYS, Body::Drawn)) ; "a_note_is_drawn")]
     #[test_case("plan", Some((CONTENT_KEYS, Body::Drawn)) ; "a_plan_is_drawn")]
     #[test_case(TASK, Some((PROMPT_KEYS, Body::Drawn)) ; "a_delegation_draws_its_prompt")]
+    #[test_case(REPORT, Some((MESSAGE_KEYS, Body::Drawn)) ; "a_report_draws_its_message")]
     #[test_case(IMAGE, Some((PROMPT_KEYS, Body::Drawn)) ; "a_generation_draws_its_prompt")]
     #[test_case("file_read", None ; "a_tool_with_no_body")]
     fn a_tools_body_arguments(tool: &str, expected: Option<(&[&str], Body)>) {
@@ -486,6 +493,18 @@ mod tests {
             ],
         );
         assert_eq!(decoded, "Search for the middleware.", "{EXPECT_PROMPT}");
+    }
+
+    #[test]
+    fn a_report_draws_the_message_and_not_the_title() {
+        let decoded = published(
+            REPORT,
+            &[
+                r#"{"title": "Lock found", "message": "The writer "#,
+                r#"holds it.", "blocked": false}"#,
+            ],
+        );
+        assert_eq!(decoded, "The writer holds it.", "{EXPECT_REPORT}");
     }
 
     /// A prompt is the one body whose escapes routinely land on a token

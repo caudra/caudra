@@ -52,12 +52,18 @@ const LIVE_SCRIPT_TOOLS: &[(&str, bool)] = &[
 /// it on `ToolDone`. The two are different documents rather than one drawn
 /// twice, so the swap is the card reporting progress, not the flicker the rule
 /// against a mismatched live draw exists to prevent. Leave it.
-const LIVE_MARKDOWN_TOOLS: &[&str] = &[MEMORY_TOOL_NAME, plan::NAME, TASK_TOOL_NAME];
+const LIVE_MARKDOWN_TOOLS: &[&str] = &[
+    MEMORY_TOOL_NAME,
+    plan::NAME,
+    TASK_TOOL_NAME,
+    REPORT_TOOL_NAME,
+];
 pub const WRITING_PROMPT: &str = "Writing prompt";
 pub const WRITING_COMMAND: &str = "Writing command";
 pub const WRITING_SCRIPT: &str = "Writing script";
 pub const WRITING_CODE: &str = "Writing code";
 pub const WRITING_BRIEF: &str = "Writing brief";
+pub const WRITING_REPORT: &str = "Writing report";
 /// What a call is doing while the model still writes its arguments, for the
 /// tools whose arguments take long enough to watch arrive. Every other tool
 /// keeps its present verb: its arguments are over before a stage could be
@@ -68,6 +74,7 @@ const DRAFTING_LABELS: &[(&str, &str)] = &[
     (PYTHON_EXECUTION_TOOL_NAME, WRITING_SCRIPT),
     (CODE_TOOL_NAME, WRITING_CODE),
     (TASK_TOOL_NAME, WRITING_BRIEF),
+    (REPORT_TOOL_NAME, WRITING_REPORT),
 ];
 /// What separates a server or namespace from the tool it qualifies.
 const QUALIFIER: [char; 3] = ['_', '.', '-'];
