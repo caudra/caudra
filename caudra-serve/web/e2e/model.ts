@@ -43,7 +43,7 @@ export const ORCHESTRATION_LATEST = "The child saved its latest checkpoint."
 export const ORCHESTRATION_WAIT = "The child is waiting for browser guidance."
 export const ORCHESTRATION_PAGE_MESSAGES = 50
 const ORCHESTRATION_CHECKPOINTS = 28
-export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n  classDef done fill:#2e7d32\n  class Verify done\n```"
+export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$, and \\(a^2+b^2=c^2\\).\n\n\\[\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n\\]\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n  classDef done fill:#2e7d32\n  class Verify done\n```"
 export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
 export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
 export const MOBILE_WIDE_LINE = `export const wideLine = "${"phone-layout-".repeat(24)}end"`

@@ -22,6 +22,7 @@ import { CodeBlock } from "@/chat/code-block"
 
 import { clipText } from "@/chat/budget"
 import { FollowOutput } from "@/chat/follow"
+import { fenceAfter, mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
 import { More } from "@/chat/show-more"
 import { cn } from "@/lib/utils"
 import { useMediaCwd } from "@/media/context"
@@ -29,7 +30,6 @@ import { markdownImagePath } from "@/media/model"
 import { ImageThumbnail } from "@/media/row"
 
 const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
-const FENCE = /^ {0,3}(`{3,}|~{3,})/
 const LIST_ITEM = /^ {0,3}([-*+]|\d{1,9}[.)])(\s|$)/
 const INDENTED = /^\s/
 /** Marks text that may define a link reference or footnote, which may serve
@@ -40,7 +40,7 @@ const DEFINITION = "]:"
  * enough to read along, seldom enough that the page keeps drawing. */
 export const WHOLE_PARSE_MS = 150
 const LINK_STYLE = "text-primary underline underline-offset-2"
-const REMARK_PLUGINS = [remarkGfm, remarkMath]
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkMathGuards]
 const Diagram = lazy(() => import("@/chat/mermaid"))
 const MathText = lazy(() => import("@/chat/math"))
 
@@ -169,8 +169,9 @@ const COMPONENTS: Components = {
 
 /**
  * Splits `text` where a blank line ends a top-level block, so a message that
- * grows re-parses only its last block. A blank line inside a fence, or one
- * followed by an indented line or a list item, keeps its block together.
+ * grows re-parses only its last block. A blank line inside a code or `$$`
+ * fence, or one followed by an indented line or a list item, keeps its block
+ * together.
  */
 export function markdownBlocks(text: string): string[] {
   const blocks: string[] = []
@@ -179,16 +180,11 @@ export function markdownBlocks(text: string): string[] {
   let fence: string | null = null
   let afterBlank = false
   for (const line of text.split("\n")) {
-    const opening = FENCE.exec(line)?.[1] ?? null
     if (afterBlank && line.trim() !== "" && !INDENTED.test(line) && !LIST_ITEM.test(line)) {
       blocks.push(text.slice(start, offset))
       start = offset
     }
-    if (fence === null) {
-      fence = opening
-    } else if (opening !== null && opening[0] === fence[0] && opening.length >= fence.length && line.trim() === opening) {
-      fence = null
-    }
+    fence = fenceAfter(fence, line)
     afterBlank = fence === null && line.trim() === ""
     offset += line.length + 1
   }
@@ -234,7 +230,8 @@ function useThrottled<T>(value: T, wait: number): T {
  * prefix of this text's own, so each jumps within it. */
 export function Markdown({ text, className }: { text: string; className?: string }) {
   const [pages, setPages] = useState(1)
-  const { shown, hidden, uncounted } = clipText(text, pages)
+  const { shown: clipped, hidden, uncounted } = clipText(text, pages)
+  const shown = useMemo(() => mathDelimiters(clipped), [clipped])
   const prefix = useId()
   const ids = useMemo(() => ({ clobberPrefix: `${prefix}-` }), [prefix])
   const whole = useThrottled(shown, WHOLE_PARSE_MS)

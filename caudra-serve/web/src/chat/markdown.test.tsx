@@ -188,6 +188,19 @@ describe("Markdown from the agent", () => {
     expect(replies(NOTES.map(NOTED)).join("")).not.toContain('href="#')
   })
 
+  test.each([
+    ["money stays text", "It costs $5 and $10.", "$5 and $10", "<code>"],
+    ["a dollar equation is inline math", "Grows as $2^n$ here.", "<code>2^n</code>", "<pre>"],
+    ["a lone $$ paragraph is display math", "$$x^2$$", "<pre>x^2</pre>", "<p class"],
+    ["LaTeX inline delimiters are inline math", "Take \\(x\\) here.", "<code>x</code>", "\\("],
+    ["LaTeX display delimiters are display math", "\\[\nx\n\\]", "<pre>x</pre>", "\\["],
+  ])("%s", (_name, text, shown, absent) => {
+    const markup = said("agent", text)
+
+    expect(markup).toContain(shown)
+    expect(markup).not.toContain(absent)
+  })
+
   test("huge reasoning renders a bounded tail", () => {
     const markup = said("thought", "r".repeat(HUGE_BYTES))
 
@@ -208,6 +221,12 @@ describe("streaming blocks", () => {
 
     expect(markdownBlocks(fenced)).toEqual([fenced])
     expect(markdownBlocks(list)).toEqual([list])
+  })
+
+  test("display math with a blank line stays one block", () => {
+    const math = "$$\na\n\n= b\n$$\n"
+
+    expect(markdownBlocks(math)).toEqual([math])
   })
 
   test("as a reply grows, every block but its last stays the same", () => {
