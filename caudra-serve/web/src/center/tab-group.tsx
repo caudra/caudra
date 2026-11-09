@@ -334,6 +334,7 @@ function NewTabMenu({ group }: { group: GroupId }) {
   const { sessionId } = usePanel()
   const { node, cwd, project } = useSessionBrowserProject()
   const terminalReason = refusal ?? (directory === null ? NO_DIRECTORY : null)
+  const opening = useRef(false)
   const openBrowser = async () => {
     let target = project
     if (target === null && cwd !== null && (await addProject(cwd, node))) {
@@ -348,17 +349,35 @@ function NewTabMenu({ group }: { group: GroupId }) {
           <PlusIcon />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="max-w-72">
+      <DropdownMenuContent
+        align="end"
+        className="max-w-72"
+        onCloseAutoFocus={(event) => {
+          // The new tab takes the keyboard, which the trigger must not take back once the menu has closed.
+          if (opening.current) event.preventDefault()
+          opening.current = false
+        }}
+      >
         <DropdownMenuItem
           disabled={terminalReason !== null}
-          onSelect={() => directory !== null && void openTerminal(directory, undefined, terminalNode)}
+          onSelect={() => {
+            opening.current = true
+            if (directory !== null) void openTerminal(directory, undefined, terminalNode)
+          }}
           data-testid="new-terminal"
         >
           <SquareTerminalIcon />
           New terminal
         </DropdownMenuItem>
         {terminalReason && <p className="px-2 pb-1 text-xs text-muted-foreground">{terminalReason}</p>}
-        <DropdownMenuItem disabled={project === null && cwd === null} onSelect={() => void openBrowser()} data-testid="new-browser-tab">
+        <DropdownMenuItem
+          disabled={project === null && cwd === null}
+          onSelect={() => {
+            opening.current = true
+            void openBrowser()
+          }}
+          data-testid="new-browser-tab"
+        >
           <GlobeIcon />
           New browser tab
         </DropdownMenuItem>
