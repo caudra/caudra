@@ -51,7 +51,7 @@ Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJ
 
 Make targets build with `--features caudra-serve/web-ui`, so they need bun on `PATH` or a stamped `CAUDRA_WEB_UI_DIST`. `WEB_UI=0` builds without the web UI.
 
-Dev and test builds share one profile, so never add settings under `[profile.test]`: any difference compiles every crate twice. Workspace crates build incrementally with line tables in split debuginfo; dependencies are optimized and cached by `sccache`. Compiling Make targets trim incremental caches to `INCREMENTAL_CACHE_SIZE` (default 10G per target dir; `make incremental-sweep`). For a debugger, set `CARGO_PROFILE_DEV_DEBUG=2`; to debug into a dep, set `[profile.dev.package.<name>] debug = true`.
+Dev and test builds share one profile, so never add settings under `[profile.test]`: any difference compiles every crate twice. Workspace crates build incrementally with line tables in split debuginfo; dependencies are optimized and cached by `sccache`. Compiling Make targets trim incremental caches to `INCREMENTAL_CACHE_SIZE` (default 25G per target dir; `make incremental-sweep`). For a debugger, set `CARGO_PROFILE_DEV_DEBUG=2`; to debug into a dep, set `[profile.dev.package.<name>] debug = true`.
 
 Every member depends on the hakari-managed `workspace-hack` so `-p` and `--workspace` builds resolve the same dependency features. After changing dependencies, run `cargo hakari generate` and `cargo hakari manage-deps`; a new member gets its line from `manage-deps`.
 

@@ -43,7 +43,7 @@ help:
 		'  make install-fast   Install using the release-fast profile' \
 		'  make hooks          Install the repository git hooks for every worktree' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
-		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 10G)' \
+		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 25G)' \
 		'  make jobserver-status  Show the free tokens of the build jobserver every checkout shares' \
 		'  make jobserver-reset   Restart the shared build jobserver with BUILD_JOBS tokens' \
 		'  make check          Type-check workspace tests' \
