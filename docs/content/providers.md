@@ -58,7 +58,7 @@ Provider `purposes` entries in `providers.toml` define the same supply facts. `f
 fast = "qwen3.8-27b"   # covers qwen3.8-27b, qwen3.8-27b-canary, qwen3.8-27b-math7, ...
 ```
 
-The first entry also names the model that wins automatic resolution, so it has to name a model the endpoint actually serves. A prefix that matches nothing live would send requests to an id that does not exist.
+The first entry also names the model that wins automatic resolution, so it has to name a model the endpoint serves. A prefix that matches nothing live would send requests to an id that does not exist.
 
 ## Model list
 
@@ -150,7 +150,7 @@ Recent Claude models accept up to 1M tokens. Caudra runs them at a 372k working 
 
 #### Amazon Bedrock
 
-If you already use Claude through AWS Bedrock, you can point Caudra at it instead of the direct Anthropic API. Set `CLAUDE_CODE_USE_BEDROCK=1` and Caudra will route all Anthropic requests through Bedrock. The same models, the same features, just a different door.
+If you already use Claude through AWS Bedrock, you can point Caudra at it instead of the direct Anthropic API. Set `CLAUDE_CODE_USE_BEDROCK=1` and Caudra routes all Anthropic requests through Bedrock, with the same models and features.
 
 You will need `AWS_REGION` and one of the following for auth:
 
@@ -277,7 +277,7 @@ The models are the ones Copilot lists above, under `copilot-enterprise/`, such a
 - **API**: `http://localhost:11434/v1`
 - **Features**: Local or remote inference via OLLAMA_HOST, cloud fallback via OLLAMA_API_KEY
 
-This provider talks the OpenAI-compatible `/v1` API, so it also works with llama.cpp's server, LocalAI, or anything else that speaks the same protocol. Just point `OLLAMA_HOST` to the right address (e.g. `http://localhost:8080` for llama.cpp).
+This provider speaks the OpenAI-compatible `/v1` API, so it also works with llama.cpp's server, LocalAI, or any other server that speaks the same protocol. Point `OLLAMA_HOST` to the right address, such as `http://localhost:8080` for llama.cpp.
 
 ### LlamaCpp
 
@@ -340,7 +340,7 @@ Routing defaults: glm-4.7-flash (Fast), glm-5.3 (Best)
 - **Env var**: `DEEPSEEK_API_KEY`
 - **API**: `https://api.deepseek.com`
 - **Features**: Thinking mode toggle (on/off), open-weight models
-- **Peak pricing**: the prices below are off-peak; each turn is billed as it happens, at 2x during 01:00-04:00, 06:00-10:00 UTC
+- **Peak pricing**: the prices below are off-peak. Each turn is billed as it happens, at 2x during 01:00-04:00, 06:00-10:00 UTC
 
 | Marker | Models | Pricing (in/out per 1M tokens) | Context |
 |---------|--------|-------------------------------|---------|
@@ -383,7 +383,7 @@ Routing defaults: hf:zai-org/GLM-4.7-Flash (Fast), hf:moonshotai/Kimi-K3 (Best)
 - **API**: `https://api.tensorx.ai/v1`
 - **Features**: Open-weight models, zero data retention, prompt caching
 
-No hardcoded model catalog. Use any model ID supported by this provider.
+This provider has no hardcoded model catalog, so use any model ID it supports.
 
 ### Opencode Zen
 
@@ -391,9 +391,9 @@ No hardcoded model catalog. Use any model ID supported by this provider.
 - **API**: `https://opencode.ai/zen/v1`
 - **Features**: Models from the bundled catalog, including Opencode Zen
 
-No hardcoded model catalog. Use any model ID supported by this provider.
+This provider has no hardcoded model catalog, so use any model ID it supports.
 
-By default Caudra hides free models from the Opencode catalog. To list free models (they use a public fallback, no API key needed), add this to `~/.config/caudra/providers.toml`:
+By default Caudra hides free models from the Opencode catalog. To list free models (they use a public fallback and need no API key), add this to `~/.config/caudra/providers.toml`:
 
 ```toml
 [opencode]
@@ -419,7 +419,7 @@ The default is `false`.
 
 Routing defaults: grok-4.7 (Best)
 
-OAuth uses the same first-party xAI client as the official Grok CLI (`caudra auth login xai`). Browser login (PKCE) is the desktop default; device code is recommended over SSH or in a container. Tokens refresh automatically. After login, Caudra fetches your account catalog from `GET /v1/models-v2` on the Grok CLI proxy and caches it for 15 minutes. `XAI_BASE_URL` only redirects the public API-key endpoint, never the OAuth proxy.
+OAuth uses the same first-party xAI client as the official Grok CLI (`caudra auth login xai`). Browser login (PKCE) is the desktop default. Device code is recommended over SSH or in a container. Tokens refresh automatically. After login, Caudra fetches your account catalog from `GET /v1/models-v2` on the Grok CLI proxy and caches it for 15 minutes. `XAI_BASE_URL` only redirects the public API-key endpoint, never the OAuth proxy.
 
 The Grok CLI proxy only serves clients that declare a recent Grok CLI version, so Caudra sends the version it was tested against. When xAI raises its minimum before you update Caudra, requests fail with HTTP 426 and the error names the version the proxy wants. Set `CAUDRA_XAI_CLIENT_VERSION` to that version to keep working until you update.
 
@@ -431,7 +431,7 @@ If `~/.grok/auth.json` already exists, login offers to reuse it without writing 
 - **API**: `Aperture gateway (set APERTURE_HOST)`
 - **Features**: Tailscale Aperture LLM gateway; set APERTURE_HOST or configure in providers.toml
 
-Aperture discovers models from your gateway. Set `APERTURE_HOST` to your Tailscale Aperture endpoint (e.g. `https://your-host.tailnet.ts.net`). No API key needed, Tailscale handles auth.
+Aperture discovers models from your gateway. Set `APERTURE_HOST` to your Tailscale Aperture endpoint (e.g. `https://your-host.tailnet.ts.net`). It needs no API key, because Tailscale handles auth.
 
 ### Opencode Go
 
@@ -439,7 +439,7 @@ Aperture discovers models from your gateway. Set `APERTURE_HOST` to your Tailsca
 - **API**: `https://opencode.ai/zen/go/v1`
 - **Features**: Models from the bundled catalog, including Opencode Go
 
-No hardcoded model catalog. Use any model ID supported by this provider. An API key is required.
+This provider has no hardcoded model catalog, so use any model ID it supports. An API key is required.
 
 
 ## Model Identifiers
@@ -457,7 +457,7 @@ If the model name is unique across providers, the prefix can be omitted.
 
 ## providers.toml
 
-`providers.toml` lives in the config directory (`~/.config/caudra/providers.toml` on Linux/macOS, `%APPDATA%\caudra\providers.toml` on Windows). It is the file for provider overrides and custom HTTP providers. Two jobs:
+`providers.toml` lives in the config directory (`~/.config/caudra/providers.toml` on Linux/macOS, `%APPDATA%\caudra\providers.toml` on Windows). It is the file for provider overrides and custom HTTP providers. It has two uses:
 
 1. Tweak a built-in (pick a plan, change its base URL, set `enable_free_models` for Opencode).
 2. Declare a custom provider that speaks OpenAI, Anthropic, or Google wire format.
@@ -568,13 +568,13 @@ max_output_tokens = 64000
 
 It takes the same fields as a `models` entry apart from `id`, and applies to every model of the provider including discovered ones. A matching `models` entry wins field by field, so `smart-v1` above keeps the 229376-token window and raises only its output cap. Anything a model neither declares nor inherits falls back to discovery, then to the protocol default.
 
-On an `openai` or `openai-responses` provider, a model gets a thinking level only from its declared `reasoning_options`. A model that declares no levels takes no thinking setting: Caudra sends no `reasoning_effort`, and the footer and task results show no level for it, because the endpoint would reject one it does not know. Declare the levels to offer them. On `anthropic` and `google`, `reasoning_options = []` is a declaration, not an omission: it says the endpoint takes no reasoning controls. Leaving it unset there lets a thinking level chosen for another model reach an endpoint that may reject it.
+On an `openai` or `openai-responses` provider, a model gets a thinking level only from its declared `reasoning_options`. A model that declares no levels takes no thinking setting: Caudra sends no `reasoning_effort`, and the footer and task results show no level for it, because the endpoint would reject one it does not know. Declare the levels to offer them. On `anthropic` and `google`, `reasoning_options = []` declares that the endpoint takes no reasoning controls. Leaving it unset there lets a thinking level chosen for another model reach an endpoint that may reject it.
 
 A `models` entry whose `id` matches no live model is logged once: every setting on it is ignored, which otherwise looks like Caudra disregarding the config.
 
 Custom slugs must not reuse a built-in provider name. A bad TOML parse exits with code 2 at startup so a typo cannot silently empty the registry. A bad edit while Caudra runs keeps the last valid file and shows the error, see [Hot reload](/docs/configuration/#hot-reload).
 
-You can also create a custom provider interactively with `caudra auth login` and choosing the custom option. That writes a starter entry to this file.
+You can also create a custom provider by running `caudra auth login` and choosing the custom option. That writes a starter entry to this file.
 
 ### Model limits on a built-in provider
 
@@ -617,7 +617,7 @@ Provider-level fields apply to every model from that upstream. Per-model entries
 | `path_prefix` | string | `/v1`, `/v1beta` for Gemini routes, none for Anthropic and Z.AI | The path Caudra sends ahead of each request, which Aperture appends to the upstream base URL. Set it to `""` when that URL already has its own path |
 | `models` | table | `{}` | Overrides for single models, keyed by model id, which win key by key. Quote an id that holds a dot, such as `models."qwen-3.6"` |
 
-Caudra sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI), and Aperture appends that path to the upstream's base url. If an upstream base url already carries its own path, set `path_prefix = ""` for it to avoid a doubled path. Z.AI defaults to no prefix since its API path has no `/v1` segment; point the upstream base url at the full API root (e.g. `https://api.z.ai/api/paas/v4`).
+Caudra sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI), and Aperture appends that path to the upstream's base url. If an upstream base url already carries its own path, set `path_prefix = ""` for it to avoid a doubled path. Z.AI defaults to no prefix since its API path has no `/v1` segment. Point the upstream base url at the full API root, such as `https://api.z.ai/api/paas/v4`.
 
 ### Accounts
 
@@ -698,7 +698,7 @@ api_key_env = "OPENAI_API_KEY"
 
 `protocol = "typesafe"` appends `/v1/systemone` to a root base URL. A path prefix stays in place, so a server mounted under `/typesafe` uses `base_url = "http://127.0.0.1:8080/typesafe"` and receives requests at `/typesafe/v1/systemone`. `protocol = "openai"` appends `/decisions` to a versioned base URL, such as `https://api.openai.com/v1` for the hosted OpenAI Decisions API. Leave the appended path out of `base_url`, because a full endpoint is rejected.
 
-Configuring an endpoint is the consent to send decision context to it, so HTTPS needs no other opt-in. Plain HTTP to numeric loopback, such as `127.0.0.1` or `[::1]`, needs nothing either. Plain HTTP to any other host needs `allow_http = true`, which sends decision context and the key without TLS. Use it only with transport protection you control, such as a trusted encrypted tunnel. `localhost` is a DNS name for this rule, and private and CGNAT addresses get no exemption. For a local ninfer server, or one behind a tunnel, use the OpenAI protocol with the model name the server actually serves. `decision-1` is not a Luna alias:
+Configuring an endpoint is the consent to send decision context to it, so HTTPS needs no other opt-in. Plain HTTP to numeric loopback, such as `127.0.0.1` or `[::1]`, needs nothing either. Plain HTTP to any other host needs `allow_http = true`, which sends decision context and the key without TLS. Use it only with transport protection you control, such as a trusted encrypted tunnel. `localhost` is a DNS name for this rule, and private and CGNAT addresses get no exemption. For a local ninfer server, or one behind a tunnel, use the OpenAI protocol with the model name the server serves. `decision-1` is not a Luna alias:
 
 ```toml
 [decisions.local]
@@ -833,7 +833,7 @@ To add a custom provider or proxy, drop an executable script into the config `pr
 | `logout` | interactive | Clear credentials |
 | `refresh` | 30s | Refresh auth tokens |
 
-`resolve` is called each time a new agent spawns, so scripts should read tokens from disk instead of caching them in memory. That way auth changes from other processes get picked up.
+`resolve` is called each time a new agent spawns, so scripts should read tokens from disk instead of caching them in memory, so they pick up auth changes made by other processes.
 
 The `base` field specifies which built-in provider to inherit the model catalog from. Valid values: `anthropic`, `openai`, `google`, `copilot`, `copilot-enterprise`, `ollama`, `llama-cpp`, `mistral`, `zai`, `deepseek`, `openrouter`, `synthetic`, `tensorx`, `opencode`, `xai`, `aperture`.
 
@@ -843,7 +843,7 @@ If your provider serves models not in the base catalog, add a `models` subcomman
 [{"id": "my-model-v2", "context_window": 200000, "max_output_tokens": 16384}]
 ```
 
-Only `id` is required. Optional fields: `context_window` (128K), `max_output_tokens` (16K), `pricing` (`{input, output, cache_write, cache_read}`, all per 1M tokens), `supports_tool_examples` (defaults to the base provider's setting), `supports_thinking` (defaults to the base provider's setting), `requires_thinking` (default false; for APIs that reject requests with thinking off, raises it to minimal effort and implies `supports_thinking`), `supports_vision` (defaults to the base provider's setting; when false, image input and the `view_image` tool are disabled). Without this subcommand, the base provider's models are used.
+Only `id` is required. Optional fields: `context_window` (128K), `max_output_tokens` (16K), `pricing` (`{input, output, cache_write, cache_read}`, all per 1M tokens), `supports_tool_examples` (defaults to the base provider's setting), `supports_thinking` (defaults to the base provider's setting), `requires_thinking` (default false, for APIs that reject requests with thinking off: raises thinking to minimal effort and implies `supports_thinking`), `supports_vision` (defaults to the base provider's setting, and when false, image input and the `view_image` tool are disabled). Without this subcommand, the base provider's models are used.
 
 A `llama-cpp` model can replace Caudra's token-budget mapping with its native thinking fields. Each thinking mode maps to a JSON fragment merged into the request body:
 
@@ -861,9 +861,9 @@ A `llama-cpp` model can replace Caudra's token-budget mapping with its native th
 }]
 ```
 
-`off` is used when thinking is off, `adaptive` when thinking is on without a chosen level. Any other key is an effort level, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. The levels you declare are the ones the model accepts: whatever you ask for snaps into them, downwards first, so a level the model never advertised is never sent. Every part is optional.
+`off` is used when thinking is off, `adaptive` when thinking is on without a chosen level. Any other key is an effort level, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. The levels you declare are the ones the model accepts: whatever you ask for snaps into them, downwards first, so Caudra sends only the levels you declared. Every part is optional.
 
-Fragments are merged into the body, so nesting works too. A template toggle is just a fragment:
+Fragments are merged into the body, so nesting works too. A template toggle is a fragment too:
 
 ```json
 "thinking_fields": {
@@ -872,7 +872,7 @@ Fragments are merged into the body, so nesting works too. A template toggle is j
 }
 ```
 
-Named modes send only these fields, no token budget. An explicit `/thinking <budget>` snaps into the levels you declared; a model that declares none gets the `adaptive` fragment plus `thinking_budget_tokens`. Any mode you left undeclared falls back to the usual `thinking_budget_tokens` mapping, so no request ever ends up saying nothing. Models without `thinking_fields` keep the existing llama.cpp behavior.
+Named modes send only these fields, no token budget. An explicit `/thinking <budget>` snaps into the levels you declared. A model that declares none gets the `adaptive` fragment plus `thinking_budget_tokens`. Any mode you left undeclared falls back to the usual `thinking_budget_tokens` mapping, so every request carries a thinking setting. Models without `thinking_fields` keep the existing llama.cpp behavior.
 
 Dynamic provider models are namespaced as `{slug}/{model_id}` (e.g. `myproxy/claude-sonnet-4-6`).
 
@@ -880,5 +880,5 @@ Dynamic provider models are namespaced as `{slug}/{model_id}` (e.g. `myproxy/cla
 
 - Must start with a letter or digit
 - Only letters, digits, underscores, and hyphens after that
-- Can't reuse a built-in provider's slug
+- Cannot reuse a built-in provider's slug
 - Must be executable

@@ -48,7 +48,7 @@ The form has these fields:
 
 The session that created the worktree moves into it. It works in the same subdirectory there when that subdirectory exists, and otherwise at the worktree root. The session ID and conversation stay the same, and so does its plan, because the project state is shared. Permissions approved for the conversation and YOLO mode are detached, because they were granted for the directory the session left.
 
-Caudra checks that the session can [move](/docs/sessions/#moving-sessions-to-another-directory) before it creates anything. An active or paused workflow of the session stops the worktree. So does a pending revert of the session, or a pending file revert of another session in the same directory. The notice names that session. Unrevert there or send it a prompt, then try again.
+Caudra checks that the session can [move](/docs/sessions/#moving-sessions-to-another-directory) before it creates anything. An active or paused workflow of the session blocks creation. So does a pending revert of the session, or a pending file revert of another session in the same directory. The notice names that session. Unrevert there or send it a prompt, then try again.
 
 Uncommitted changes carry over through `git stash`. The stash is taken in the current checkout and applied in the new worktree, so the changes leave the current checkout. Carrying works only when the worktree starts at `HEAD`, because that is the one commit where the changes are sure to apply. If applying fails anyway, the changes go back to the current checkout and the worktree is kept.
 
@@ -62,7 +62,7 @@ The new pane runs the same Caudra executable. If an upgrade replaced it while Ca
 
 ## Closing a worktree
 
-Closing is the reverse of creating a worktree. The commits and uncommitted changes of the worktree come back to the main checkout, its sessions move there, and the worktree is removed. The confirmation for a removal lists **Bring the work back to**, followed by the main checkout's path, as its first choice and says what that brings back.
+Closing is the reverse of creating a worktree. The commits and uncommitted changes of the worktree come back to the main checkout, its sessions move there, and the worktree is removed. The first choice in the removal confirmation is **Bring the work back to**, followed by the main checkout's path. It says what that choice brings back.
 
 The commits come back by a fast-forward of the main checkout's branch to the worktree's commit. Caudra never creates a merge commit or rebases. Uncommitted changes come back through `git stash`, as they do when a worktree is created, and only into a clean main checkout at the worktree's commit, because that is where they are sure to apply.
 

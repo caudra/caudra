@@ -60,11 +60,11 @@ Project configuration may only tighten the effective policy, in the order `accep
 
 The policy treats direct messages, topic messages, and broadcasts alike. Subscriptions decide which publications reach a session at all, and the policy then decides whether each one waits for review. Rate limits are the only volume control. Two sessions that deliver to each other automatically can keep starting billable turns until you press Esc in either one. See [rate limits and cost](/docs/messaging/#rate-limits-and-cost).
 
-The same policy limits what `read_topic` returns from the [message history](/docs/messaging/#message-history). Under `auto`, stored messages from senders outside the automatic cohort are counted without their text. Under `hold` or `refuse`, the agent cannot read the history. Reading is free of side effects, so it needs no outgoing authorization.
+The same policy limits what `read_topic` returns from the [message history](/docs/messaging/#message-history). Under `auto`, stored messages from senders that do not qualify for automatic delivery are counted without their text. Under `hold` or `refuse`, the agent cannot read the history. Reading has no side effects, so it needs no outgoing authorization.
 
 A [consumer group](/docs/messaging/#consumer-groups) member takes only work whose message its policy would deliver automatically. Under `auto` it leaves work from scripts, other workspaces, and other modes to members with `accept`, and under `hold` or `refuse` it takes none. `/groups` counts the queued work the policy skips. `work_assignment` reports on the session's own work. Its `list` action only reads. `complete`, `retry`, and `fail` change shared work state, so ReadOnly sessions cannot report, and Plan sessions ask first unless [YOLO mode](#yolo-mode) is on. No tool creates, joins, or changes a group.
 
-The history keeps every message as plain text, direct messages included. File permissions keep other users out, but any program running as your user can read it, for example with [`caudra message log`](/docs/cli/#caudra-message).
+The history keeps every message as plain text, including direct messages. File permissions prevent other users from reading it, but any program running as your user can read it, for example with [`caudra message log`](/docs/cli/#caudra-message).
 
 The peer manager separates browsing from approval. Open one message's review before deciding. Its review expires when the session controls change. The policy view names this session as its scope and shows project restrictions. Applying a less restrictive policy requires confirmation because held messages may become eligible for automatic delivery. Refuse rejects new arrivals and leaves existing held messages available for inspection or rejection.
 
@@ -123,13 +123,13 @@ The `No` answer opens a one-line field for guidance. `Enter` sends the guidance 
 
 Answers and footer keys also take mouse clicks. A click counts when the press and the release land on the same answer. An answer needs a key press made after the prompt was drawn, so a held or repeated key cannot answer a prompt you have not seen. Terminals that report key releases rearm on release, and the footer reads `Let go of the key, then press it again.` while you hold it. Some terminals never report releases. There a key rearms once it has been quiet for a second, and a held key keeps repeating, so it stays blocked. After a press too soon, the footer reads `Wait a moment, then press the key again.` Pressing a different key rearms at once on any terminal.
 
-Rest the mouse on part of a prompt for half a second and a [tooltip](/docs/quick-start/) explains it. Answers show their letter keys and what they remember. Command rows show their status and the full command when its column cut it. Badges, tabs, Customize fields, inspector controls, and the parts of the Advanced view work the same way. A footer key shows its description when the footer had to drop it. Set `tooltips = false` under `[ui]` to turn tooltips off.
+Hold the mouse pointer over part of a prompt for half a second and a [tooltip](/docs/quick-start/) explains it. Answers show their letter keys and what they remember. Command rows show their status and the full command when the column is too narrow to show it. Badges, tabs, Customize fields, inspector controls, and the parts of the Advanced view work the same way. A footer key shows its description when the footer had to omit it. Set `tooltips = false` under `[ui]` to turn tooltips off.
 
 For eligible reads, the scope starts on `this file` or `these files`. This remembers the resource rather than the full input, so reading the same file with another `offset` or `limit` does not need a new grant. Exact-path search grants still constrain the search expression. The exact-call authority continues to require the complete original input. Protected paths, remote requests, plan restrictions, and unavailable persistence can limit the offered scopes and lifetimes.
 
-A filesystem scope is a ladder. Its narrowest rung covers the directories the request touched, and each step up covers the directory above, as far as the filesystem root. `Left` steps up to the directory above and `Right` steps back down, so widening changes the reach the answers name rather than adding answers to scroll through. A rung reaching outside the repository adds `⚠ Outside this repository`. A rung that takes in your home directory adds a red `⚠ Outside your home directory` and needs [confirmation](#confirming-broad-grants).
+The narrowest filesystem scope covers the directories the request touched. Each broader scope covers the directory above, as far as the filesystem root. `Left` selects the directory above and `Right` returns to the narrower scope. Widening changes the scope named in the answers rather than adding answers to scroll through. A scope reaching outside the repository adds `⚠ Outside this repository`. A scope that includes your home directory adds a red `⚠ Outside your home directory` and needs [confirmation](#confirming-broad-grants).
 
-A URL scope is a ladder too, walked one path segment at a time, so a page can be scoped to the section it sits in. A request for `https://example.com/path/to/sub/page` starts on `this page and below`, which covers `https://example.com/path/to/sub/page/**`. `Left` widens it through `pages under example.com/path/to/sub/` and `pages under example.com/path/` to `any page on example.com`, and `Right` walks back toward the page. The scheme is shown only when it is not `https`. A path deeper than eight segments offers its eight deepest prefixes and the origin. A URL with no path offers the origin alone. `any public web page` reaches other origins, is offered only in Customize, and needs [confirmation](#confirming-broad-grants).
+A URL scope changes one path segment at a time, so you can grant access to the section containing a page. A request for `https://example.com/path/to/sub/page` starts on `this page and below`, which covers `https://example.com/path/to/sub/page/**`. `Left` widens it through `pages under example.com/path/to/sub/` and `pages under example.com/path/` to `any page on example.com`, and `Right` narrows it toward the page. The scheme is shown only when it is not `https`. A path deeper than eight segments offers its eight deepest prefixes and the origin. A URL with no path offers the origin alone. `any public web page` reaches other origins, is offered only in Customize, and needs [confirmation](#confirming-broad-grants).
 
 Multiple requests are queued by request ID. A subtask request cannot replace a prompt from the main agent or another subtask. `Yes` resolves only the selected request.
 
@@ -196,7 +196,7 @@ A whole MCP tool can be allowed for this conversation only, so it needs the seco
 
 ### Details
 
-`?` opens Details over the prompt, and `?` again closes it. `Esc` in Details denies the request. Details lists plain sections, each shown only when it has something to say:
+`?` opens Details over the prompt, and `?` again closes it. `Esc` in Details denies the request. Details shows only the sections that have information to display:
 
 | Section | Content |
 |---|---|
@@ -354,15 +354,15 @@ To remember a token prefix of your own, choose `your own pattern…` in Customiz
 Two patterns are accepted with a caution:
 
 - A pattern with one literal covers a whole program, such as `python *`. It reads `⚠ Any use of this program.` and needs the same [confirmation](#confirming-broad-grants) as `any shell command`. Typing a pattern Caudra offers for that command, such as `ls *`, is graded like the offered scope rather than as a broad grant. A path after the one literal, as in `cat /etc/*`, drops the caution unless the program can run code, as `python3 scripts/*` can.
-- A pattern overlapping a builtin always-ask family, such as `git push *`, reads `⚠ Overlaps commands Caudra always asks about.` It is allowed because those are often the commands worth shortcutting, so read it before confirming.
+- A pattern overlapping a builtin always-ask family, such as `git push *`, reads `⚠ Overlaps commands Caudra always asks about.` Caudra allows these patterns so you can avoid repeated prompts for those commands. Review the pattern before confirming.
 
-Grading is structural. It checks the shape of the pattern and that it matches the command, and it cannot know what a program does with its arguments. `sed -n *` grades clean, yet GNU `sed` can run shell commands through the `e` escape. Write patterns for programs whose arguments you understand.
+Grading checks the structure of the pattern and whether it matches the command. It cannot determine what a program does with its arguments. `sed -n *` passes these checks, yet GNU `sed` can run shell commands through the `e` escape. Write patterns for programs whose arguments you understand.
 
 ## Suggested patterns
 
 Caudra learns permission suggestions from tool use. Suggestions are never automatic grants or the default future scope. Live recognition needs at least three eligible command observations and can propose a pattern within one session. A compound request can supply several observations. Counts do not establish successful execution.
 
-Only calls that are allowed keep teaching. A call refused or cancelled before it runs is withdrawn from live recognition, and a waiting prompt loses any template it supported. Saved conversations mark each call that permissions refused, including each refused command of a batch, and history discovery skips those calls. Conversations saved by earlier versions carry no marks, so their refused calls still count.
+Only allowed calls remain eligible for learning. A call refused or cancelled before it runs is withdrawn from live recognition, and a waiting prompt loses any template it supported. Saved conversations mark each call that permissions refused, including each refused command of a batch, and history discovery skips those calls. Conversations saved by earlier versions carry no marks, so their refused calls still count.
 
 Automatic suggestions come only from eligible live observations or imported session history. A command without enough evidence has no suggested argument template. You can also [create a template from explicit command text](#command-templates) without history. The executable, workdir, and argument structure stay bound, and every template requires explicit approval.
 
@@ -419,7 +419,7 @@ A read-only agent is a subagent that may not change anything: research tasks, `t
 
 A line is admitted when the classifier rules every command in it read-only and every path it touches resolves inside the project. `git diff`, `git log`, `rg`, and `wc -l` pass. Git options that only shape what is printed pass in their `=` form, such as `--format='%h %ci'`, `--date=short`, and `--since=2.weeks`. A format holding `%G` does not, because signature placeholders run gpg. Anything that writes, anything the parser could not read, and anything reaching outside the project is refused with a message naming the call and the reason, and the agent can retry with a narrower line. The same classifier answers here and in plan mode, so a command plan mode would refuse is refused here too.
 
-The confinement check resolves symlinks before it answers, so a link checked into the repository cannot carry a read out of the project. It says nothing about what an admitted command reads inside the project: a read-only agent can still read any file you have.
+The confinement check resolves symlinks before allowing a command, so a link checked into the repository cannot direct a read outside the project. The check does not restrict what an allowed command reads inside the project. A read-only agent can still read any file you have.
 
 A glob that [shell parsing](#shell-parsing) can check, such as `src/*`, is expanded the way Bash does by default before the check: `*` never crosses `/` and skips names that start with a dot. Every match must resolve inside the project. A glob counts only where its matches are paths to read: an operand of `ls`, `cat`, `head`, `tail`, `wc`, `du`, `file`, `stat`, `tree`, or `sort`, an operand after the pattern of `grep` or `rg`, or a path after `--` in a Git read, so `echo src/*` is not admitted. Expansion stops after 4096 directory entries or 1024 matches, and a glob past either limit is refused. A remote workspace refuses globs, because Caudra cannot list its files.
 
@@ -516,7 +516,7 @@ Project and global prompt decisions are stored in the `permission.rules` row of 
 
 Argument patterns and names-only browse grants use new durable selector or capability tags, and a token prefix that ends inside a [path component](#path-components) uses new pattern syntax. Older binaries cannot open permission state containing those grants. There is no backward-compatibility layer. Update every Caudra process sharing the database before using these scopes, including sessions in other projects.
 
-The permission manager also upgrades the database schema to fence delayed session saves. The upgrade requires other database users to close and creates a backup before changing the schema. It preserves existing rules without rebinding their authority. Older binaries cannot reopen the upgraded database.
+The permission manager also upgrades the database schema to block delayed session saves. The upgrade requires other database users to close and creates a backup before changing the schema. It preserves existing rules without rebinding their authority. Older binaries cannot reopen the upgraded database.
 
 Separate typed review metadata stores meaningful sanitized paths, command patterns, and recognized first-party input names and values. Likely secrets are redacted, bulk content and unrecognized fields are omitted, and descriptions are bounded. These descriptions can contain private project information even after sanitization. The database is owner-only, not encrypted. Review provenance is approved, recovered, or unavailable. Review metadata never grants authority or relaxes a stored constraint. Displayed omitted fields remain constrained for exact-input rules.
 
@@ -614,7 +614,7 @@ Shell allow and ask patterns use literal tokens followed by an optional bare `*`
 
 Token prefix patterns do not authorize redirects to ordinary files or heredocs. These produce a protected request carrying the complete original command. Literal `/dev/null` redirects and file descriptor duplication such as `2>&1` can remain reviewable when their effects are understood. Argument patterns exclude all redirects. Path-qualified executables remain path-qualified, so `git status *` does not authorize `/tmp/git status`.
 
-No configured allow reaches a protected command, whatever its pattern. A protected command that no deny names is left uncovered and prompts, so the reviewed text reaches you rather than a rule written against a shape it does not have.
+No configured allow covers a protected command, whatever its pattern. If no deny rule matches the command, Caudra prompts you to review its text rather than applying a rule that does not match its structure.
 
 Restrictive rules are also matched against the resolved executable name, so `/bin/rm -rf build` cannot dodge a `rm *` deny. Allows are matched against the reviewed text alone.
 
@@ -624,7 +624,7 @@ Caudra also asks by default for these command families unless a configured or re
 
 Caudra allows `echo` by default when every argument is literal after quoting, so the reviewed text is exactly what the shell runs. Parameter expansion, command substitution, globs, tildes, braces, redirects, and operators all fall back to the normal prompt, and a configured ask or deny still overrides the default. Single quotes keep their contents literal, so `echo '$HOME'` is allowed while `echo $HOME` asks.
 
-A configured scope matches glob-like, whatever its effect:
+A configured scope uses glob-like matching, whatever its effect:
 
 | Pattern | Matches |
 |---|---|
@@ -686,7 +686,7 @@ Generic field names such as `path` or `command` do not create reusable resource 
 
 In [Customize](#customize), the TUI can allow a whole MCP tool with any arguments for the current conversation. It needs a [second `Enter`](#confirming-broad-grants) and cannot be stored for a project or globally. ACP and SDK clients remain exact-only.
 
-A [recognised server](/docs/mcp/#recognised-servers) gets more care, and its read-only tools get the treatment of Caudra's own read tools:
+Caudra applies specific policies to a [recognised server](/docs/mcp/#recognised-servers) and treats its read-only tools like Caudra's own read tools:
 
 - **Read-only tools.** A tool the server marks read-only is low risk, works in [plan mode](#plan-mode) and in [read-only agents](#read-only-agents), and still asks in Ask mode. Its prompt offers `<tool> with any arguments`, which you can keep for the conversation, the project, or all projects without a second `Enter`. The prompt marks the tool `read-only, as the server describes it`.
 - **Home Assistant devices.** A call whose `domain` names `lock`, `alarm_control_panel`, `cover`, or `valve` always asks, at critical risk. No rule covers it, Auto leaves it to you, and autopilot never allows it. The prompt says which devices, such as `Home Assistant lock devices always ask`.
@@ -703,7 +703,7 @@ A snippet in the [`code` tool](/docs/code/#search-past-conversations) can search
 - **Broad grants.** An allow for `code` with any arguments covers running snippets and never covers another project's history.
 - **Modes.** History calls only read, so they are allowed in [plan mode](#plan-mode) and in [read-only agents](#read-only-agents). Where nobody can answer a prompt, such as an unattended headless run, a read of another project is denied unless a rule allows it.
 
-History results are not redacted, so a tool output that once printed a secret can come back in a search. Keep that in mind before you allow all projects.
+History results are not redacted, so a search can return tool output that contained a secret. Consider this risk before allowing access to all projects.
 
 ## Shell parsing
 
@@ -803,7 +803,7 @@ Auto mode belongs to the decision engine, which screens what deterministic check
 
 Auto skips prompts only when no rule covers the call and the tool's default is Prompt. Configured asks, builtin asks, protected paths, and forced prompts still require approval. In plan mode, shell calls that deterministic checks cannot prove read-only still prompt. Deny rules and default Deny remain effective.
 
-A shell line that cannot be [checked command by command](#shell-parsing), such as an inline script, needs more. Auto runs it only when a decision engine with `auto_screening = "enforce"` has read the whole line and flagged nothing, and policy did not change meanwhile. Indirect code, privilege, and unreadable lines always ask.
+Auto requires additional screening for a shell line that cannot be [checked command by command](#shell-parsing), such as an inline script. Auto runs it only when a decision engine with `auto_screening = "enforce"` has read the whole line and flagged nothing, and policy did not change meanwhile. Indirect code, privilege, and unreadable lines always ask.
 
 When Auto leaves a call to you, a muted line in the prompt says why:
 
@@ -892,7 +892,7 @@ Use [`caudra decisions`](/docs/cli/#caudra-decisions) to inspect configuration a
 
 ## YOLO mode
 
-`/yolo` and `--yolo` skip prompts after deny rules and hard restrictions have run. The status bar shows `[yolo]` while enabled, or `[!]` when the terminal is too narrow to spell it. The warning is the last chip its row gives up, so a narrow terminal drops the reasoning level before it. Clicking it turns YOLO off and brings prompts back, from a task footer as well as the main one.
+`/yolo` and `--yolo` skip prompts after deny rules and hard restrictions have run. The status bar shows `[yolo]` while enabled, or `[!]` when the terminal is too narrow for the full label. The warning is the last chip its row hides, so a narrow terminal hides the reasoning level before it. Clicking it turns YOLO off and brings prompts back, from a task footer as well as the main one.
 
 An explicit `/yolo` choice is stored with the root conversation. A user-created fork and `/new` start without that explicit state. `--yolo` selects YOLO at startup.
 

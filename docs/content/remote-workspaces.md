@@ -5,15 +5,15 @@ description: "Connect to Workcell with explicit workspace identity and remote ex
 
 Connect Caudra to a Workcell server when the repository and execution environment live on another host. Caudra keeps its terminal UI, model connections, and session state on the client. Workspace operations run at the selected endpoint.
 
-Use compatible client and server builds. Release versions may differ if the server satisfies the client's protocol and capability requirements. A matching version label alone does not establish compatibility. Reviewed-transfer contracts have a hard break from older remote contracts. Incompatible persisted state fails without migration. See [compatibility and release status](/docs/sandboxes/#compatibility-and-release-status) for the release policy and supported state formats.
+Use compatible client and server builds. Release versions may differ if the server satisfies the client's protocol and capability requirements. A matching version label alone does not establish compatibility. Reviewed-transfer contracts do not work with older remote contracts. Incompatible persisted state fails without migration. See [compatibility and release status](/docs/sandboxes/#compatibility-and-release-status) for the release policy and supported state formats.
 
-This guide covers direct Workcell connections, where you provision the host and manage its process, credentials, TLS and storage. For optional e2b-libvirt lifecycle management, profiles, the template catalog and reviewed file transfers, use [Managed Sandboxes](/docs/sandboxes/). A failed remote connection never switches execution to the local checkout.
+This guide covers direct Workcell connections, where you provision the host and manage its process, credentials, TLS and storage. For optional e2b-libvirt lifecycle management, profiles, the template catalog and reviewed file transfers, use [Managed sandboxes](/docs/sandboxes/). A failed remote connection never switches execution to the local checkout.
 
 Direct Workcell connections are experimental and off by default. Turn them on with `remote_workcell = true` under `[experimental]` in the global `caudra.toml`, then restart Caudra. See [Experimental features](/docs/configuration/#experimental-features). The switch covers the `--workcell-*` selectors, `caudra auth workcell`, and `caudra remote` or `/remote` in a direct session. Managed sandboxes have their own switch and work without this one.
 
 ## Prepare the server
 
-Use a compatible Workcell build. A generic MCP endpoint or a read-only Workcell server is insufficient. Caudra requires the full first-party catalog with matching schemas, contract and result versions, annotations, and presentation metadata. That catalog includes Workcell's own isolated `code` tool, so the server keeps its `code` tool group. Caudra checks that tool but does not offer it to the model: snippets run in Caudra's own [`code`](/docs/code/#where-snippets-run) tool, on your machine.
+Use a compatible Workcell build. A generic MCP endpoint or a read-only Workcell server is not enough. Caudra requires the full first-party catalog with matching schemas, contract and result versions, annotations, and presentation metadata. That catalog includes Workcell's own isolated `code` tool, so the server keeps its `code` tool group. Caudra checks that tool but does not offer it to the model. Snippets run in Caudra's own [`code`](/docs/code/#where-snippets-run) tool, on your machine.
 
 Live discovery must advertise these capabilities. Capability contracts use version `v1`, and declared limits must pass Caudra's bounds checks. Listed methods and guarantees must be enabled unless stated otherwise.
 
@@ -30,7 +30,7 @@ Live discovery must advertise these capabilities. Capability contracts use versi
 | `changes` | `beginRecord`, `finishRecord`, `abandonRecord`, `openRecords`, `abandonOpenRecords`, `records`, `holders`, `hold`, `release`, `prepareRevert`, `prepareUnrevert`, `acknowledge`, `status`, `prepareCleanup`, and a bounded `maxPageSize`. Optional for a direct host, required to attach a sandbox. See [File revert](#file-revert) |
 | `reviewedTransfer` | `privateStaging`, `sealedPublication`, `conditionalDownload`, `singleRange`, `durableOutcomes`, `createsDirectories`, and `safeInventory` |
 
-Reviewed transfer also requires positive file, staging, I/O, lifetime, buffer and journal limits, with `maxJournalStorageBytes >= maxJournalBytes`. Binary reads use reviewed downloads. The old raw upload/download tools cannot substitute for these capabilities.
+Reviewed transfer also requires positive file, staging, I/O, lifetime, buffer and journal limits, with `maxJournalStorageBytes >= maxJournalBytes`. Binary reads use reviewed downloads. The old raw upload and download tools cannot replace these capabilities.
 
 Missing capabilities fail startup, even if you disable the corresponding model tools. Keep execution-environment disclosure enabled. Do not pass `--no-expose-execution-environment`.
 
@@ -59,7 +59,7 @@ The `--snapshot-root` directory must already exist, be absolute, belong to the s
 
 All five `--remote-*` identifiers and HTTP authentication are required for remote discovery. Keep the workspace generation stable across ordinary process restarts. Change it whenever you replace or reset the workspace. The server generates a separate process-instance identifier to detect lost volatile operation state.
 
-`--http-token-file` and `WORKCELL_MCP_HTTP_TOKEN` are alternatives and cannot be combined. `--http-bind container` binds all interfaces and requires authentication. Workcell does not terminate TLS. Put an HTTPS reverse proxy in front of it for non-loopback access and configure `--allowed-host` for the authority forwarded by that proxy. The client endpoint is the `/mcp` URL. File transfer must reach the same authenticated server.
+`--http-token-file` and `WORKCELL_MCP_HTTP_TOKEN` are alternatives and cannot be combined. `--http-bind container` binds all interfaces and requires authentication. Workcell does not terminate TLS. Put an HTTPS reverse proxy in front of it for non-loopback access and configure `--allowed-host` for the authority that the proxy forwards. The client endpoint is the `/mcp` URL. File transfer must reach the same authenticated server.
 
 The shell policy file is operator-owned TOML. For example:
 
@@ -70,7 +70,7 @@ allow = ["git status*", "git diff*", "cargo test*"]
 deny = ["git push*"]
 ```
 
-Workcell's `--yolo` permits unmatched shell scopes while preserving explicit denies. It is separate from Caudra's `--yolo`. Use OS isolation and network policy for containment. Shell policy and file-root checks do not sandbox arbitrary programs.
+Workcell's `--yolo` allows shell scopes that match no rule and still applies explicit denies. It is separate from Caudra's `--yolo`. Use OS isolation and network policy for containment. Shell policy and file-root checks do not sandbox arbitrary programs.
 
 ## Configure a profile
 
@@ -80,7 +80,7 @@ Store the same bearer token on the client:
 caudra auth workcell set dev
 ```
 
-Use the hidden prompt, or `caudra auth workcell set dev --stdin` with a secret source piped into stdin. Do not put the token in an endpoint URL or command argument. Credentials are stored under the client's persistent state directory in owner-only files, without OS-keyring encryption. `caudra auth workcell list` lists names and timestamps. `caudra auth workcell delete dev` removes the saved credential.
+Use the hidden prompt, or `caudra auth workcell set dev --stdin` with a secret source piped into stdin. Do not put the token in an endpoint URL or command argument. Caudra stores credentials in owner-only files under the client's persistent state directory, without OS keyring encryption. `caudra auth workcell list` lists names and timestamps. `caudra auth workcell delete dev` removes the saved credential.
 
 Create `workcell.toml` in the local user configuration directory, alongside the global `caudra.toml`. On Linux the default is `~/.config/caudra/workcell.toml`. See [platform configuration paths](/docs/configuration/#directory-layout).
 
@@ -109,13 +109,13 @@ expected_workspace_id = "dev-workspace"
 
 <!-- /caudra-docgen:workcell-profile-fields -->
 
-There is no `[profiles.NAME]` shorthand. Unknown fields and unsupported file versions are rejected. The profile file must be a regular, non-symlink file owned by the user and not writable by group or other users on Unix. `chmod 600 ~/.config/caudra/workcell.toml` satisfies the permission requirement.
+There is no `[profiles.NAME]` shorthand. Caudra rejects unknown fields and unsupported file versions. The profile file must be a regular, non-symlink file owned by the user and not writable by group or other users on Unix. `chmod 600 ~/.config/caudra/workcell.toml` meets the permission requirement.
 
-Endpoints must use HTTPS, except HTTP on numeric loopback addresses such as `127.0.0.1` or `[::1]`. `http://localhost` is rejected. User information, query strings, and fragments are forbidden. Non-loopback endpoints require a saved `credential:NAME` reference. Raw tokens, `env:` references, and file references are not accepted selectors.
+Endpoints must use HTTPS, except HTTP on numeric loopback addresses such as `127.0.0.1` or `[::1]`. Caudra rejects `http://localhost`, user information, query strings, and fragments. Non-loopback endpoints require a saved `credential:NAME` reference. Raw tokens, `env:` references, and file references do not work as selectors.
 
 ## Tokens that live and die with a sandbox
 
-A local sandbox manager that mints a fresh bearer token per sandbox has nothing worth saving. Set `CAUDRA_WORKCELL_TOKEN` in the environment of the Caudra process instead:
+When a local sandbox manager creates a new bearer token for each sandbox, there is nothing worth saving. Set `CAUDRA_WORKCELL_TOKEN` in the environment of the Caudra process instead:
 
 ```bash
 CAUDRA_WORKCELL_TOKEN="$token" caudra \
@@ -142,23 +142,23 @@ caudra --workcell-profile dev acp
 
 For a one-off connection, use `--workcell-endpoint`, `--workcell-cwd`, and `--workcell-credential-ref` together. Do not combine direct selectors with `--workcell-profile`. See the [CLI reference](/docs/cli/#remote-workcell-selection).
 
-Remote selection applies to workspace tools and workspace UI operations. Explicitly configured client-local extensions remain local. It does not move provider authentication or model traffic to the Workcell host. Do not add the same endpoint as a generic MCP server alongside the selected Workcell backend.
+Remote selection applies to workspace tools and workspace UI operations. Client-local extensions that you configured stay local. It does not move provider authentication or model traffic to the Workcell host. Do not add the same endpoint as a generic MCP server alongside the selected Workcell backend.
 
 ## Project context and trust
 
-Caudra fetches remote project assets through a bounded, revision-checked manifest. It does not read a remote `.caudra/caudra.toml`, execute remote `init.lua`, source remote environment files, or load remote MCP configuration. The client checkout's project configuration is also excluded. Global client configuration and its environment file remain local inputs.
+Caudra fetches remote project assets through a bounded, revision-checked manifest. It does not read a remote `.caudra/caudra.toml`, execute remote `init.lua`, source remote environment files, or load remote MCP configuration. It also ignores the project configuration of the client checkout. Caudra still reads the global client configuration and its environment file locally.
 
 Supported remote assets are:
 
 | Asset        | Accepted paths and behavior                                                                                                                                                                                                                                                   |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Instructions | `AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md`, `COPILOT.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `CONVENTIONS.md`, `GEMINI.md`, and `CODING_AGENT.md`, plus `.github/copilot-instructions.md` and `.caudra/instructions`. Directory scope determines applicability |
+| Instructions | `AGENTS.md`, `AGENTS.local.md`, `CLAUDE.md`, `COPILOT.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `CONVENTIONS.md`, `GEMINI.md`, and `CODING_AGENT.md`, plus `.github/copilot-instructions.md` and `.caudra/instructions`. Directory scope decides where each applies |
 | Skills       | One-level `<name>/SKILL.md` under `.caudra/skills`, `.claude/skills`, `.opencode/skills`, or `.agents/skills`                                                                                                                                                                 |
 | Commands     | Immediate Markdown files under `.caudra/commands`, `.claude/commands`, or `.opencode/commands`. They are prompt templates, not client shell scripts                                                                                                                           |
 | Workflows    | `.caudra/workflows/*.ts` and `*.js`, loaded only while `experimental.workflows` is on. Scripts require client approval before execution                                                                                                                                       |
-| Permissions  | The exact `.caudra/permissions.toml` file. Restrictive rules apply immediately. Allows require review                                                                                                                                                                         |
+| Permissions  | The exact `.caudra/permissions.toml` file. Restrictive rules apply immediately. Allow rules require review                                                                                                                                                                    |
 
-Skill and command directories use the order shown above, selecting the highest-priority remote tier. Project entries override same-named global entries. Instructions and skill text are model context, not permission grants.
+Skill and command directories follow the order above, and Caudra uses the highest-priority remote tier. Project entries override same-named global entries. Instructions and skill text are model context, not permission grants.
 
 Workflow approval and permission-allow trust bind to the remote authority, authenticated principal, project, resource identity, revision, and source digest. Editing the asset invalidates its prior approval. A local checkout's trust does not authorize an identically named remote file. Invalid or stale assets fail closed. Caudra approvals cannot override server policy.
 
@@ -174,7 +174,7 @@ The [`plan` tool](/docs/tools/#plan) reads or replaces this session's plan the s
 
 Secure plan storage currently requires a Unix client. On Windows and other non-Unix clients, these storage operations return `UnsupportedPlatform`. A Unix Workcell server does not remove this client-side limitation.
 
-The [`memory` tool](/docs/memory/#zoom-and-search) works as it does in a local workspace, and the journal of the notes stays on the client with them. Writes replace the complete note. Plans use `plan` read/write. Workbench saves check document revisions and reject stale edits. Remote file tools cannot edit client plans or notes. Profile restrictions still apply. Reading the plan, and viewing, zooming, searching, or reading notes, need no approval. Other calls go through the normal [permission checks](/docs/permissions/#plan-mode).
+The [`memory` tool](/docs/memory/#zoom-and-search) works as it does in a local workspace, and the journal of the notes stays on the client with them. Writes replace the complete note. Plans use the read and write actions of `plan`. Workbench saves check document revisions and reject stale edits. Remote file tools cannot edit client plans or notes. Profile restrictions still apply. Reading the plan, and viewing, zooming, searching, or reading notes, need no approval. Other calls go through the normal [permission checks](/docs/permissions/#plan-mode).
 
 Remote file contents and tool output can still enter model context and retained client output. Keeping the repository remote does not mean its content stays exclusively on the server.
 
@@ -193,15 +193,15 @@ caudra --workcell-profile dev --continue
 caudra --workcell-profile dev --session SESSION_ID
 ```
 
-Stored bindings include the endpoint origin, server ID, workspace ID, workspace generation, resource namespace, authenticated principal, and root project. They also retain cursor scope for cwd restoration and validation. A profile name or matching path alone is insufficient. Local-to-remote resume, a different authority, or a replaced workspace generation is rejected instead of silently rebinding history. Reconnect to the original identity or start a new session.
+Stored bindings include the endpoint origin, server ID, workspace ID, workspace generation, resource namespace, authenticated principal, and root project. They also retain cursor scope for cwd restoration and validation. A profile name or matching path alone is not enough. Caudra rejects a local-to-remote resume, a different authority, or a replaced workspace generation, rather than rebinding history silently. Reconnect to the original identity or start a new session.
 
 Resuming a direct remote session also needs `experimental.remote_workcell`, whether through `--continue`, `--session`, the session picker, the SDK, or ACP. Without it, resume fails with an error and never falls back to local execution. The session data stays intact.
 
-An ordinary server restart preserves durable identity but changes the process instance. Caudra must refresh volatile handles and reconcile pending operations. Reusing a generation after a workspace reset defeats this distinction, so generation management is the operator's responsibility.
+An ordinary server restart preserves durable identity but changes the process instance. Caudra must refresh volatile handles and reconcile pending operations. Reusing a generation after a workspace reset hides that difference, so the operator must manage generations.
 
 ## File revert
 
-A remote session records its [file changes](/docs/sessions/#file-revert) on the Workcell host, in the store behind `--snapshot-root`. The host keeps one store for each workspace identity, including its generation, and every client of that workspace shares it. Recording, preview, conflicts, unrevert, and recovery after an interrupted revert work as they do locally. What differs:
+A remote session records its [file changes](/docs/sessions/#file-revert) on the Workcell host, in the store behind `--snapshot-root`. The host keeps one store for each workspace identity, including its generation, and every client of that workspace shares it. Recording, preview, conflicts, unrevert, and recovery after an interrupted revert work as they do locally. The differences are:
 
 - A shell line or file tool that names an absolute path records the whole session directory, because the host does not reveal where the workspace lives.
 - Protected paths such as Git metadata, `.env*` files, and private keys are never recorded, wherever they are in the tree.

@@ -3,7 +3,7 @@ title: "Web search"
 description: "Choose the backends the websearch tool sends queries to, in what order, and how they share the work."
 ---
 
-The `websearch` tool sends the model's queries to a search backend. With nothing configured it uses Exa's credential-free hosted MCP service, a third-party provider with anonymous rate limits. You can point it at your own SearXNG instance, at a paid API, or at several backends at once.
+The `websearch` tool sends the model's queries to a search backend. With nothing configured, it uses Exa's credential-free hosted MCP service, a third-party provider with anonymous rate limits. You can configure it to use your own SearXNG instance, a paid API, or several backends at once.
 
 Search settings live in the `[websearch]` table of the global `caudra.toml`. A project `caudra.toml` cannot set them, because they hold credentials and decide where your queries go. A project that sets `[websearch]` fails to load with an error that says so.
 
@@ -11,14 +11,14 @@ Search settings live in the `[websearch]` table of the global `caudra.toml`. A p
 
 | Backend | Name | Needs |
 |---------|------|-------|
-| Exa MCP | `exa-mcp` | Nothing. The default. |
+| Exa MCP | `exa-mcp` | No setup required. This is the default backend. |
 | SearXNG | `searxng` | `url`, and at most one of `api_key`, `bearer_token`, or `user` with `password` |
 | Exa API | `exa` | `api_key` |
 | Brave | `brave` | `api_key` |
 | Kagi | `kagi` | `api_key` |
 | SerpApi | `serpapi` | `api_key`, and `engine` set to `google` or `bing` |
 
-Each backend reads its settings from its own table, such as `[websearch.searxng]`. A key you leave out reads the environment variable named in the [configuration reference](/docs/configuration/#websearch), such as `SEARXNG_URL` or `BRAVE_API_KEY`. Caudra reads those from its own environment or the global `.env`, never from a project `.env`, so a repository cannot redirect your searches.
+Each backend reads its settings from its own table, such as `[websearch.searxng]`. When you leave out a key, Caudra reads the environment variable named in the [configuration reference](/docs/configuration/#websearch), such as `SEARXNG_URL` or `BRAVE_API_KEY`. Caudra reads those from its own environment or the global `.env`, never from a project `.env`, so a repository cannot redirect your searches.
 
 Write credentials as references rather than in the file:
 
@@ -35,7 +35,7 @@ api_key = "{env:SEARXNG_API_KEY}"
 
 ## Order and mode
 
-`backends` lists the backends in the order you prefer them. A backend that is not set up correctly, such as Brave without a key, is skipped, and Caudra warns with its name and what is missing. The warning never shows a value. When no listed backend is ready, `websearch` tells the model why the first one is not.
+`backends` lists the backends in the order you prefer them. Caudra skips a backend that is not set up correctly, such as Brave without a key. Its warning names the backend and what is missing, without showing a value. When no listed backend is ready, `websearch` tells the model why the first one is not ready.
 
 `mode` decides how the ready backends share the one `websearch` tool:
 
@@ -47,7 +47,7 @@ api_key = "{env:SEARXNG_API_KEY}"
 
 A search that finds nothing is an answer, so it never falls back. A cancelled search stops at once. The model sees the parameters of the first backend, such as SearXNG's `categories`, and a fallback backend receives only the parameters it supports. In `all` mode the tool offers the parameters of every ready backend.
 
-Fallback can send a query to a backend you did not mean as your main one. When the first backend is a private SearXNG instance and the next is `exa-mcp`, a query reaches Exa whenever SearXNG fails. List only the backends you are willing to send every query to.
+Fallback can send a query to a backend other than your first choice. When the first backend is a private SearXNG instance and the next is `exa-mcp`, a query reaches Exa whenever SearXNG fails. List only the backends you are willing to send every query to.
 
 ## Precedence
 
@@ -69,7 +69,7 @@ When Caudra runs its tools on a remote Workcell, the backends and the mode are r
 
 ## When changes apply
 
-While the terminal UI runs, a saved edit to `[websearch]` applies at once, in every open session. So does an edit to the global `.env` that changes a value `[websearch]` reads, whether through an `{env:NAME}` reference or a variable such as `SEARXNG_URL` that stands in for a key you left out. A variable Caudra inherited from the shell that started it keeps its value until a restart. The footer says which backends are now in use. A save that changes no setting keeps searches already waiting for your approval valid. One that changes a setting makes them fail, and the model searches again.
+While the terminal UI runs, a saved edit to `[websearch]` applies at once, in every open session. An edit to the global `.env` also applies at once if it changes a value `[websearch]` reads through an `{env:NAME}` reference or a variable such as `SEARXNG_URL` used for a key you left out. A variable Caudra inherited from the shell that started it keeps its value until a restart. The footer says which backends are now in use. A save that changes no setting keeps searches already waiting for your approval valid. One that changes a setting makes them fail, and the model searches again.
 
 `caudra prompt` and other headless runs, and ACP sessions, read the settings once, at startup. Restart an ACP session for an edit to apply there. See [Hot reload](/docs/configuration/#hot-reload).
 

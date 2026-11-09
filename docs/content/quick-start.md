@@ -1,13 +1,13 @@
 ---
 title: "Quick Start"
-description: "Install, connect a provider, first session."
+description: "Install Caudra, connect a provider, and run a first session."
 ---
 
 Install Caudra, connect a provider, and run a first session. Caudra is in preview. The [Release notes](/docs/release-notes/) name the latest version.
 
 ## Install
 
-The installers prefer a stable release. While only previews exist, they select the newest preview and label it as such. Network failures stop installation rather than changing channels. Downloaded archives are checked against the release SHA-256 manifest before extraction.
+The installers prefer a stable release. While only previews exist, they select the newest preview and label it as such. Network failures stop installation rather than changing channels. They check downloaded archives against the release SHA-256 manifest before extraction.
 
 To select a channel explicitly after downloading the shell installer, run `sh install.sh --channel preview` or `sh install.sh --channel stable`. To install an exact version, run `sh install.sh v0.2.0-preview.1`. PowerShell accepts the same arguments, for example `./install.ps1 --channel preview`.
 
@@ -28,7 +28,7 @@ One-liner:
 curl -fsSL https://caudra.ai/install.sh | sh
 ```
 
-Installs to `~/.local/bin`. Override with `CAUDRA_INSTALL_DIR`.
+The script installs to `~/.local/bin`. Set `CAUDRA_INSTALL_DIR` to change it.
 
 ### Windows (PowerShell)
 
@@ -53,7 +53,7 @@ irm https://caudra.ai/install.ps1 | iex
 curl -fsSL https://caudra.ai/install.sh | sh
 ```
 
-Both install to `%LOCALAPPDATA%\caudra` and add it to your user PATH. Override with `CAUDRA_INSTALL_DIR` / `$env:CAUDRA_INSTALL_DIR`.
+Both install to `%LOCALAPPDATA%\caudra` and add it to your user PATH. Set `CAUDRA_INSTALL_DIR`, or `$env:CAUDRA_INSTALL_DIR` in PowerShell, to change it.
 
 ### With Homebrew
 
@@ -94,7 +94,7 @@ caudra auth login anthropic --method api-key
 
 Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
 
-Open `/login` inside the TUI for the same OAuth and API-key choices. You can also set provider environment variables such as `ANTHROPIC_API_KEY`. Every env var and model catalog is in [Providers](/docs/providers/). To use more than one subscription or key of a provider, see [Accounts](/docs/accounts/).
+Open `/login` inside the TUI for the same OAuth and API-key choices. You can also set provider environment variables such as `ANTHROPIC_API_KEY`. [Providers](/docs/providers/) lists every environment variable and model catalog. To use more than one subscription or key of a provider, see [Accounts](/docs/accounts/).
 
 ## First session
 
@@ -104,18 +104,18 @@ From a repo:
 caudra
 ```
 
-Type what you want done, press Enter, watch it work. Worth knowing on day one:
+Type what you want done and press Enter. These are worth knowing on day one:
 
-- **Permissions.** File edits inside the repo run freely. `shell` and web tools ask first: `y` allows once, `s` remembers the scope shown between `‹` and `›` for the conversation, and `a` remembers it for the project. `←` broadens that scope and `→` narrows it. Deny rules always win. `/yolo` skips prompts after deny checks. Details in [Permissions](/docs/permissions/).
-- **Plan mode.** Caudra opens here, so the plan file is the only thing the agent writes until you approve. If you usually skip planning, set `default_mode = "build"` under [`[ui]`](/docs/configuration/#ui) to open new sessions in build mode. `Ctrl+O` opens the plan in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts) to read or edit before you do. The agent reads and searches freely, and runs read-only shell commands like `git log` and `rg`. Anything else asks first. You can approve it for the conversation, or keep a narrow scope such as `git log *` for the project. A broad scope lasts the conversation at most, and nothing allowed while planning applies to all projects. `/yolo` runs such commands without asking and stores no rule. `Tab` toggles plan mode. With nothing running, the switch takes effect at once. Otherwise the status bar reads `[PLAN→BUILD]` until the running work finishes or your next message starts. The toggle also brings back the model that mode was last used with, shown the same way as `[claude-opus-5→claude-sonnet-5]`. A resumed session reopens in the mode you left it in.
+- **Permissions.** File edits inside the repo run freely. `shell` and web tools ask first: `y` allows once, `s` remembers the scope shown between `‹` and `›` for the conversation, and `a` remembers it for the project. `←` broadens that scope and `→` narrows it. Deny rules always win. `/yolo` skips prompts after deny checks. See [Permissions](/docs/permissions/) for details.
+- **Plan mode.** Caudra starts in plan mode, so the plan file is the only thing the agent writes until you approve. If you usually skip planning, set `default_mode = "build"` under [`[ui]`](/docs/configuration/#ui) to open new sessions in build mode. `Ctrl+O` opens the plan in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts) to read or edit before you approve it. The agent reads and searches freely, and runs read-only shell commands like `git log` and `rg`. Anything else asks first. You can approve it for the conversation, or keep a narrow scope such as `git log *` for the project. A broad scope lasts the conversation at most, and nothing allowed while planning applies to all projects. `/yolo` runs such commands without asking and stores no rule. `Tab` toggles plan mode. With nothing running, the switch takes effect at once. Otherwise the status bar reads `[PLAN→BUILD]` until the running work finishes or your next message starts. The toggle also brings back the model that mode was last used with, shown the same way as `[claude-opus-5→claude-sonnet-5]`. A resumed session reopens in the mode you left it in.
 - **Models.** `/model` switches the Chat model and assigns models to jobs such as Plan and Subagent. See [Providers](/docs/providers/#model-jobs).
-- **Status bar.** The footer has three rows. The top row shows what your next message runs with: the mode, the model, and the reasoning level, plus `[fast]` and `[yolo]` while they are on. The middle row shows what is happening now: running tasks, shells, and workflows, then the context and cost meters and the account. The bottom row holds messages: an error, a retry, a notice, or `waiting for background work` on the left, and the chips that wait on you, such as `[? 2]` or `[review MCP]`, on the right. It stays empty when there is nothing to say. When the terminal narrows, each row shortens only its own chips, so a long error never hides the model or a meter. A message that does not fit is cut in the middle, and resting the mouse on it shows the whole text. Chips without room fold into `[+N]`, whose tooltip lists them. A terminal shorter than 30 rows has two rows, with the messages between the activity and the meters, and they get only what the meters leave at their short form. A terminal shorter than 20 rows keeps a single row. Clicking a chip changes that setting or opens its view. Rest the mouse on a chip for half a second and a tooltip says what it means and what a click does. The same works on the `⋮` message actions, on a pasted-text token in the composer, and on names, prompts, and todo items that had to be cut short. The `next`, `guide`, and `replace` controls above the composer explain themselves too. So do the queue's mode and `⋮` controls, the todo list header, the `×` on the update notice, and the answers, rows, and controls of a permission prompt. Set `tooltips = false` under `[ui]` to turn them off.
-- **Sessions.** `/new` starts a second session while the first keeps working in the background; `/sessions` jumps between them. Tomorrow, `caudra --continue` resumes where you left off.
+- **Status bar.** The footer has three rows. The top row shows what your next message runs with: the mode, the model, and the reasoning level, plus `[fast]` and `[yolo]` while they are on. The middle row shows what is happening now: running tasks, shells, and workflows, then the context and cost meters and the account. The bottom row holds messages: an error, a retry, a notice, or `waiting for background work` on the left, and the chips that wait on you, such as `[? 2]` or `[review MCP]`, on the right. It stays empty when there is nothing to say. When the terminal narrows, each row shortens only its own chips, so a long error never hides the model or a meter. A message that does not fit is cut in the middle, and resting the mouse on it shows the whole text. Chips without room fold into `[+N]`, whose tooltip lists them. A terminal shorter than 30 rows has two rows, with the messages between the activity and the meters, and the messages get only the room the meters leave in their short form. A terminal shorter than 20 rows keeps a single row. Clicking a chip changes that setting or opens its view. Rest the mouse on a chip for half a second and a tooltip says what it means and what a click does. The same works on the `⋮` message actions, on a pasted-text token in the composer, and on names, prompts, and todo items that had to be cut short. The `next`, `guide`, and `replace` controls above the composer have tooltips too. So do the queue's mode and `⋮` controls, the todo list header, the `×` on the update notice, and the answers, rows, and controls of a permission prompt. Set `tooltips = false` under `[ui]` to turn them off.
+- **Sessions.** `/new` starts a second session while the first keeps working in the background, and `/sessions` jumps between them. Later, `caudra --continue` resumes where you left off.
 - **Message actions.** Click `⋮` beside a conversation message to see when it was sent and what its request cost, or to fork or revert there. Right-clicking the message is an optional shortcut when the terminal forwards it. See [Sessions, Forks, and Revert](/docs/sessions/) for history boundaries, file revert, conflicts, and unrevert.
 - **Queue and steering.** While Caudra works, `Enter` sends the prompt next, `Ctrl+X g` guides the current run, and `Ctrl+X x` stops and replaces it. See [Queue and Steering](/docs/queue/).
 - **Tasks.** Click a task call to inspect its subagent transcript. Send guidance from the task input while it runs, then click `[< Main]` to return. `/tasks`, `Ctrl+X a`, or the task count above the input opens every task. `/shells` or the shell count lists the shell commands the agents ran, where you can stop a running one. See [task navigation](/docs/commands/#tasks), [shell commands](/docs/commands/#shell-commands), and [background tasks](/docs/sessions/#background-tasks).
-- **Dismissing a modal.** `Esc` closes the panel or picker in front of you, and so does a press anywhere outside it. That press is swallowed, so it does not also act on what is under it. The permission prompt, the question form, the plan form, and the paste editor stay where they are, because each is waiting on an answer or holding text only you have. On the question form, `Esc` answers nothing and the agent carries on. `Ctrl+C` stops the agent that asked, so the run waits for your next message. On the agent's own questions, `F5` opens a note for anything your answers leave out. The note goes with your answers, or with `Esc`, and `Ctrl+C` moves it to the composer to start your next message. On a [deferred question](/docs/sessions/#deferred-questions), the agent is not waiting, so `Esc` hides the form and keeps your draft for later.
-- **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides command and output from the agent.
+- **Dismissing a modal.** `Esc` closes the panel or picker in front of you, and so does a press anywhere outside it. Caudra consumes that press, so it does not also act on what is under it. The permission prompt, the question form, the plan form, and the paste editor stay where they are, because each is waiting on an answer or holding text only you have. On the question form, `Esc` answers nothing and the agent carries on. `Ctrl+C` stops the agent that asked, so the run waits for your next message. On the agent's own questions, `F5` opens a note for anything your answers leave out. The note goes with your answers, or with `Esc`, and `Ctrl+C` moves it to the composer to start your next message. On a [deferred question](/docs/sessions/#deferred-questions), the agent is not waiting, so `Esc` hides the form and keeps your draft for later.
+- **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides the command and its output from the agent.
 - **Escape hatch.** `Esc Esc` stops the main run and all session tasks and workflows. With no session work left, it opens rewind instead. See [Stop and replace](/docs/queue/#stop-and-replace).
 - **Help.** `F1` lists every keybinding, and `/` filters the list. Or see [Keybindings](/docs/keybindings/).
 - **These docs.** `/docs` opens this manual inside Caudra, for the version you run, and `/` searches every page. The agent reads the same pages through the [`caudra-docs` skill](/docs/skills/#caudra-docs).
@@ -128,7 +128,7 @@ Type what you want done, press Enter, watch it work. Worth knowing on day one:
 default_model = "anthropic/claude-sonnet-4-6"
 ```
 
-Without it, Caudra remembers the last model you used in each mode. Pick a strong model while planning and a cheaper one for building, and `Tab` moves between them with you.
+Without it, Caudra remembers the last model you used in each mode. Pick a strong model while planning and a cheaper one for building, and `Tab` switches between them along with the mode.
 
 With nothing remembered and no `default_model`, Caudra opens on the default model of the first signed-in built-in provider. When no built-in provider is signed in, it opens on a model of a [custom provider](/docs/providers/#providers-toml) that has an account. A provider that needs no key always has one. Custom providers go in slug order. Within one, Caudra tries its own `default_model` first, then its `models` entries in file order, then the models that `discover_models` found. Among the entries and found models, those that match its `best` prefixes go first. `allowed_models` and `excluded_models` still apply.
 
@@ -138,7 +138,7 @@ Settings live in `caudra.toml` (Windows: `%APPDATA%\caudra\caudra.toml`) and nee
 
 ## Teach it your project
 
-Caudra loads `AGENTS.md` (or `CLAUDE.md`, `.cursorrules`, and friends) from your repo automatically. Per-project settings live under `.caudra/`:
+Caudra loads `AGENTS.md` (or `CLAUDE.md`, `.cursorrules`, and similar files) from your repo automatically. Per-project settings live under `.caudra/`:
 
 ```
 .caudra/
@@ -151,4 +151,4 @@ AGENTS.md              # always in context
 AGENTS.local.md        # personal per-project instructions (gitignored)
 ```
 
-Which instruction file wins, when subdirectory rules load, and how skills and memory fit together: [Context](/docs/context/). All settings: [Configuration](/docs/configuration/).
+[Context](/docs/context/) explains which instruction file wins, when subdirectory rules load, and how skills and memory fit together. [Configuration](/docs/configuration/) lists all settings.

@@ -144,26 +144,26 @@ fn write_focus(out: &mut String) {
     );
     out.push_str(
         "Anywhere a scrollbar is shown it can be dragged. Press the thumb \
-         and the surface follows the pointer, press the track anywhere \
+         and the surface follows the pointer. Press the track anywhere \
          else and the thumb jumps there and stays held. Hold `Alt` while \
-         dragging to cover an eighth of the distance, which is what makes \
-         a long transcript landable. Dragging the transcript bar shows \
+         dragging to cover an eighth of the distance, so you can stop at an \
+         exact place in a long transcript. Dragging the transcript bar shows \
          which message the thumb is on.\n\n",
     );
     out.push_str(
-        "A modal whose lines run wider than the screen wears a second bar \
-         along its bottom border, and drags the same way. `Shift+Left` and \
+        "A modal whose lines run wider than the screen has a second bar \
+         along its bottom border, which drags the same way. `Shift+Left` and \
          `Shift+Right` move it by a column of a table at a time, and a \
          sideways wheel over the modal moves it too. The bar appears only \
          while there is something off the edge to reach.\n\n",
     );
     out.push_str(
         "That bar carries an arrow at each end, and pressing one moves half \
-         a screen; an arrow dims once its direction is spent. The arrows \
-         are the way across on a phone: Android terminals send no sideways \
-         wheel at all, so a swipe that way reports nothing, and a tap is \
-         the only gesture left. They are deliberately easy to hit, so a \
-         press just above one still counts.\n\n",
+         a screen. An arrow dims once there is nothing more in its direction. \
+         On a phone the arrows are the way across: Android terminals send no \
+         sideways wheel, so a sideways swipe reports nothing, and a tap is \
+         the only gesture left. Their hit area is large, so a press just \
+         above one still counts.\n\n",
     );
     out.push_str(
         "Holding `Alt` while turning the wheel scrolls four times as far. \
@@ -287,8 +287,8 @@ fn write_overrides(out: &mut String) {
          and non-key rows (like `Type` to filter) cannot.\n\n",
     );
     out.push_str(
-        "The `/help` modal and the splash show default labels, not live \
-         overrides, but pressing the key still runs the override.\n\n",
+        "The `/help` modal and the splash show the default labels \
+         rather than live overrides. Pressing the key still runs the override.\n\n",
     );
     out.push_str("### Recovering from a bad keymap\n\n");
     out.push_str(

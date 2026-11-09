@@ -1,6 +1,6 @@
 ---
 title: "Code"
-description: "The code tool: JavaScript and TypeScript snippets for computation and the modules they reach, from past conversations and MCP servers to images, workflows, and the decision engine."
+description: "Run JavaScript and TypeScript snippets to compute and access past conversations, MCP servers, images, workflows, and the decision engine through modules."
 ---
 
 The model has one tool for running JavaScript and TypeScript, `code`. A snippet computes, reshapes data, and reaches what the session connects it to through [modules](#modules): the [stored history](#search-past-conversations) of your conversations, your [MCP servers](/docs/mcp/#code-mode), [image generation, the host description, workflows, and automations](#tools-reached-from-code), and the [decision engine](#decisions-and-reranking). It filters and summarises before anything reaches the model, so a search over hundreds of results can come back as three lines.
@@ -16,7 +16,7 @@ return hits.slice(0, 3).map((hit) => [hit.when, hit.title, hit.snippet]);
 
 A snippet is the body of an async function. `return` gives the result, and the model receives it together with anything the snippet printed with `console.log` or `console.error`. `await` works anywhere in the snippet. Caudra [type-checks](#type-checking) every snippet before it runs.
 
-A snippet that calls nothing outside the runtime has nothing to ask about, so it runs without a prompt. Each call it makes to a module is [reviewed on its own](#permissions). A failed call throws an `Error` and a refused one a `PermissionError`, and the snippet can catch either and carry on. Calls that ran before a failure keep their effects.
+A snippet that calls nothing outside the runtime runs without a permission prompt. Each call it makes to a module is [reviewed on its own](#permissions). A failed call throws an `Error` and a refused one a `PermissionError`. The snippet can catch either and continue. Calls that ran before a failure keep their effects.
 
 A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
 
@@ -28,7 +28,7 @@ const [here, everywhere] = await Promise.all([
 return [here.hits.length, everywhere.hits.length];
 ```
 
-Up to 8 calls run at once, and later ones wait their turn. One run makes at most 100 calls, `help()` not counted. The call past that throws where it was made, so the snippet can keep what it gathered with [`store()`](#variables-between-runs) and go on in the next run.
+Up to 8 calls run at once, and later ones wait their turn. One run makes at most 100 calls, excluding `help()`. A call beyond that limit throws where it was made, so the snippet can keep what it gathered with [`store()`](#variables-between-runs) and continue in the next run.
 
 Values cross between the snippet and Caudra as JSON. An integer above 2^53 - 1, which a JavaScript number cannot hold exactly, arrives as a decimal string. A call refuses a `BigInt` argument, so convert it with `String()` or `Number()` first.
 
@@ -42,14 +42,14 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `mcp` | `search`, `servers`, `resources`, `read_resource`. Each MCP server is also a namespace of its own, such as `github` |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
-| `host` | `environment`: what the machine commands run on offers |
+| `host` | `environment`: the capabilities of the machine that runs commands |
 | `workflow` | `list`, `validate`, `start`, `status`, `inspect`, `history`, `pause`, `resume`, `stop` |
 | `automation` | `list`, `validate`, `history`, `arm`, `disarm`, `delete` |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
 A call takes its required arguments in order, then one object of options, as in `history.search("flaky test", { scope: "all" })`.
 
-`help` is the one other function a snippet starts with, beside `store`, `load`, and `console`. The `code` description carries one line per module, and `help` returns the rest as text when the model needs it:
+`help` is available alongside `store`, `load`, and `console`. The `code` description has one line per module, and `help` returns the rest as text when the model needs it:
 
 - `await help()` lists every module, and whether this session can reach it now.
 - `await help("workflow")` returns a module's page with every call's signature.
@@ -58,13 +58,13 @@ A call takes its required arguments in order, then one object of options, as in 
 
 The snippet returns or prints the page to read it, as in `return await help("workflow")`.
 
-A module the session cannot reach still exists, so a snippet reads the same everywhere. Its calls throw an `Error` with the fix, such as signing in or enabling a tool group, and `help()` lists the same reason.
+A module the session cannot reach still exists, so snippets use the same names in every session. Its calls throw an `Error` with the fix, such as signing in or enabling a tool group, and `help()` lists the same reason.
 
-Four calls take arguments that are easy to get wrong, so their reference comes first: `history.search`, `history.read`, `image.generate`, and `workflow.start`. The `code` description marks them. The first such call in a conversation does not run. It throws an `Error` carrying that call's full reference, with no transcript row, prompt, or spend, and the same call made again runs. Reading `help` for the call or its module first lets the first call run at once. After a compaction, or in a resumed or forked session, the next call asks again, because the reference is no longer in the context. A subagent keeps its own record. Every other call runs without it.
+Four calls require the model to read their reference first because their arguments are easy to get wrong: `history.search`, `history.read`, `image.generate`, and `workflow.start`. The `code` description marks them. Without that reference, the first such call in a conversation does not run. It throws an `Error` carrying the full reference, with no transcript row, prompt, or spend. Repeating the call then runs it. Reading `help` for the call or its module first lets the first call run at once. After a compaction, or in a resumed or forked session, the next call asks again because the reference is no longer in the context. A subagent keeps its own record. Every other call runs without this requirement.
 
 ## Run time
 
-A run stops after `timeoutSec` seconds, 120 by default and at most 3600, counted on the wall clock across computation and calls. The model raises it for a snippet whose calls take long, such as a `pstack.watch_pr` call that polls a pull request. A run that times out keeps the rows of the calls it made. What it printed is lost, the [store](#variables-between-runs) keeps the values from before the run, and the model reads that it ran past `timeoutSec`.
+A run stops after `timeoutSec` seconds, 120 by default and at most 3600, counted on the wall clock across computation and calls. The model raises it for long-running calls, such as a `pstack.watch_pr` call that polls a pull request. A run that times out keeps the rows of the calls it made but loses its printed output. The [store](#variables-between-runs) keeps the values from before the run, and the model reads that it ran past `timeoutSec`.
 
 Inside the runtime, a run may compute for about a billion operations and use 256 MiB of memory. Waiting for a call uses neither. The arguments of calls that have not returned yet may take 64 MiB in all. A run that reaches a limit, or recurses too deeply, stops with a message that names the limit, so a runaway loop ends without waiting for `timeoutSec`. `Esc` stops a run at once, even one that computes before its first call.
 
@@ -87,7 +87,7 @@ return hits.filter((hit) => hit.title.includes("preview")).map((hit) => hit.ref)
 
 `store(key, value)` keeps a JSON value under a string key, and storing `undefined` removes the key. `load(key)` returns the value, or `undefined` when the key holds nothing. Its type is `any` unless the snippet names one, as in `load<string[]>(key)`. `load` sees what the same run stored before it. The store holds up to 256 keys and 1 MiB in all.
 
-A run hands on what it stored only when it returns. A run that throws, times out, or is stopped leaves the store as the run found it.
+A run saves its stored values for later runs only when it returns. A run that throws, times out, or is stopped leaves the store unchanged.
 
 The main agent and each subagent have their own store. In a saved session it lives in the session database, so it outlasts a restart of Caudra. Each run starts from the store of the newest finished run whose call is still in the conversation, so rewinding the conversation drops what later runs stored. A forked conversation starts with an empty store. In a session that is not saved, such as an `--ephemeral` one, the store lives in memory and ends with the process. The model can pass `reset: true` to start a run with an empty store. When stored values are lost, the result says so.
 
@@ -126,7 +126,7 @@ Snippets always run on this machine, even when the session's other tools run on 
 >
 > **Snippets run in a WebAssembly runtime inside the Caudra process.** The runtime has no file system, network, subprocess, or environment access. A snippet reaches the outside only through the calls Caudra answers, and each call passes a permission check. Each run starts in a fresh runtime, and a run that reaches a limit or fails inside the runtime ends only itself. The runtime is not an operating-system boundary: it runs inside Caudra, as your user.
 
-One agent's runs go one at a time. To run work in parallel, the model starts several calls in one snippet. A `code` call also waits until the model's response is complete before it starts, even when other tools start while the response streams. A response that is retried or abandoned therefore never leaves a run behind.
+Each agent runs one snippet at a time. To run work in parallel, the model starts several calls in one snippet. A `code` call also waits until the model's response is complete before it starts, even when other tools start while the response streams. A response that is retried or abandoned therefore cannot leave a snippet running.
 
 ## In the transcript
 
@@ -155,7 +155,7 @@ return await history.read(found.hits[0].ref, { around: 2 });
 | `await history.read(ref, { offset, limit, around })` | One item's full text, from byte `offset` (0 by default) and up to `limit` bytes (8000 by default), with up to `around` neighbouring items on each side (0 by default) |
 | `await history.sessions({ scope, title, limit, offset })` | Sessions in scope, most recently updated first, each with `session`, `title`, `project`, `updated`, `items`, and `subagent_items`. `title` keeps sessions whose title contains it, in any letter case. `limit` defaults to 20 and stops at 100 |
 
-Every option is optional. `search()` arguments:
+All `search()` options are optional. Its arguments are:
 
 - `query` is free text. Each word is matched on its own, and `"a quoted phrase"` is matched whole. Only the first 16 words or phrases count.
 - `scope` picks the sessions to search, `"project"` by default, as [Scopes](#scopes) lists.
@@ -297,7 +297,7 @@ Each call saves one PNG and never overwrites a local file, so read the returned 
 
 ## pstack scripts
 
-With the [pstack skill](/docs/skills/#pstack) on, the scripts its skills run are calls in the `pstack` module. Upstream wrote them for Bun and Bash, and Caudra carries Rust ports, so they need neither. Each call takes the arguments the upstream command line takes, as strings, and returns `{ code, stdout, stderr }`. A nonzero `code` is the script's own verdict, such as a plan that fails its checks, and the snippet decides what to do with it.
+With the [pstack skill](/docs/skills/#pstack) on, its scripts are available as calls in the `pstack` module. Upstream wrote them for Bun and Bash. Caudra includes Rust ports that run without either. Each call takes the same arguments as the upstream command line, as strings, and returns `{ code, stdout, stderr }`. A nonzero `code` is the script's own result, such as a plan that fails its checks, and the snippet decides what to do with it.
 
 ```ts
 const checked = await pstack.check_plan("plans/feature.md");
@@ -321,7 +321,7 @@ The commands a script runs, such as `git` and `gh`, get the same environment as 
 
 ## Permissions
 
-Starting a run never asks: the `code` tool is allowed by default, because a snippet on its own reaches nothing. What the snippet calls is reviewed call by call:
+Starting a run needs no permission prompt. The `code` tool is allowed by default because a snippet on its own cannot access anything outside the runtime. Caudra reviews each call the snippet makes:
 
 | Call | Review |
 |---|---|

@@ -80,7 +80,7 @@ impl ShellEnvConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Values set for local shell commands; {env:NAME} reads Caudra's environment and {file:PATH} a file. Wins over pass",
+            description: "Values set for local shell commands. {env:NAME} reads Caudra's environment and {file:PATH} reads a file. A value here wins over pass",
         },
     ];
 

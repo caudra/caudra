@@ -16,7 +16,7 @@ pub const BROWSER_TABLE: &str = "browser";
 #[config(section = "browser")]
 pub struct BrowserConfig {
     #[config(default = None, ty = "string", default_varies = "the first Chrome, Chromium, Edge or Brave found on this machine, then Chrome for Testing in Caudra's cache, then Playwright's",
-             desc = "Chrome or Chromium executable the built-in browser of `caudra serve` runs. A full build includes DevTools; `chrome-headless-shell` does not")]
+             desc = "Chrome or Chromium executable the built-in browser of `caudra serve` runs. A full build includes DevTools, and `chrome-headless-shell` does not")]
     pub executable: Option<PathBuf>,
     #[config(
         default = false,

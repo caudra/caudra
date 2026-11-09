@@ -295,7 +295,7 @@ const SEARXNG_FIELDS: &[ConfigField] = &[
     field(
         API_KEY_KEY,
         "SEARXNG_API_KEY",
-        "API key sent to SearXNG; set at most one of api_key, bearer_token, or user and password",
+        "API key sent to SearXNG. Set at most one of api_key, bearer_token, or user and password",
     ),
     field(
         BEARER_TOKEN_KEY,

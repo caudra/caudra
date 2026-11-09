@@ -278,7 +278,7 @@ features! {
     shell_effect: [Advise],
         "Warn about possible project writes during Plan review only when `shell_writes` is configured. Never establish read-only authority.";
     content_screening: [Advise, Enforce],
-        "Screen web, MCP and `code` output for text that tries to instruct the agent. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session; the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card.";
+        "Screen web, MCP and `code` output for text that tries to instruct the agent. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session, and the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card.";
     skill_suggestions: [Advise],
         "Suggest a shortlisted skill. The agent still chooses whether to load it.";
     goal_prescreen: [Enforce],
@@ -286,7 +286,7 @@ features! {
     subagent_routing: [Enforce],
         "Choose a model job for a new unpinned subagent from its task label, mode, profile, and a redacted prompt excerpt. Explicit jobs, models chosen on the `task` call, profile pins, and continuations keep their routing.";
     question_tool_nudge: [Advise],
-        "At a main-session handoff with a usable question tool, advise adds one visible reminder per user-input episode to ask a live user question through that tool. Shadow only evaluates. Uses a redacted, bounded request and reply excerpt; uncertainty and failures leave the reply unchanged.";
+        "At a main-session handoff with a usable question tool, advise adds one visible reminder per user-input episode to ask a live user question through that tool. Shadow only evaluates. Uses a redacted, bounded request and reply excerpt. Uncertainty and failures leave the reply unchanged.";
     memory_search: [Enforce],
         "Rerank the memory tool's keyword matches against the agent's query and omit those judged unrelated, saying how many were omitted. Sends the query and each candidate note's name, heading, and a redacted body excerpt.";
     history_search: [Enforce],
@@ -407,7 +407,7 @@ impl DecisionThresholds {
             max: None,
             env: None,
             choices: &[],
-            description: "Optional project-write warning threshold. Omission leaves the warning disabled. No built-in enforcement threshold.",
+            description: "Optional project-write warning threshold. Omission leaves the warning disabled. There is no built-in enforcement threshold.",
         },
         ConfigField {
             name: "question_tool_nudge",
@@ -417,7 +417,7 @@ impl DecisionThresholds {
             max: None,
             env: None,
             choices: &[],
-            description: "Minimum noul score for a question-tool reminder. Provisional, not a calibrated probability; advise only, and errors or uncertainty never reopen the turn.",
+            description: "Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn.",
         },
         ConfigField {
             name: "relevance_floor",
@@ -727,7 +727,7 @@ impl DecisionsConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Probability thresholds, all finite and within 0–1 inclusive.",
+            description: "Probability thresholds, all finite and from 0 to 1 inclusive.",
         },
     ];
 

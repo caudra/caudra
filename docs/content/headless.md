@@ -3,7 +3,7 @@ title: "Headless Mode"
 description: "--print for scripts and CI. Drop-in Claude Code compatible."
 ---
 
-Run Caudra non-interactively with `--print` / `-p`. Useful for scripts, CI, and automation.
+Run Caudra non-interactively in scripts, CI, and automation with `--print` / `-p`.
 
 ```bash
 caudra --print --prompt "explain this codebase"
@@ -15,7 +15,7 @@ Pipe via stdin:
 echo "list all TODO comments" | caudra -p
 ```
 
-With both, the piped text is appended after `--prompt`, which lets you attach command output to an instruction. Running `--print` with neither is an error.
+When you use both, Caudra appends the piped text after `--prompt`, so you can attach command output to an instruction. Running `--print` with neither is an error.
 
 ## Output Formats
 
@@ -43,7 +43,7 @@ With `--autopilot`, [autopilot](/docs/autopilot/#headless-and-ci) answers the ru
 `end` is absent while autopilot is still engaged, and its shapes are listed under [Autopilot events](#autopilot-events). An end for a spent budget or an error makes the run an error, as an impossible goal already does. A stall that autopilot recovered from does not. `--verbose` and `stream-json` also print each autopilot event as the `system` message the SDK sends. Without them, a [caveat](#caveats) still goes to stderr.
 
 `total_cost_usd` is money owed. When a subscription covers the run, its list
-price lands in `subscription_cost_usd` instead, and the two are never added
+price appears in `subscription_cost_usd` instead, and the two are never added
 together. See [Token economy](/docs/token-economy/#spend-on-a-subscription).
 
 Add `--verbose` to include full turn-by-turn messages in the output.
@@ -60,7 +60,7 @@ claude "fix the bug" --print --output-format json
 caudra --print --output-format json --prompt "fix the bug"
 ```
 
-Same JSON fields, same `--output-format` options, same `--verbose` behavior. Scripts that parse Claude Code output work unchanged. The prompt itself moves to `--prompt`, because Caudra reads a bare word as a subcommand.
+The JSON fields, `--output-format` options, and `--verbose` behavior are the same. Scripts that parse Claude Code output work unchanged. The prompt itself moves to `--prompt`, because Caudra reads a bare word as a subcommand.
 
 ## Cross-session messaging
 
@@ -95,7 +95,7 @@ your orchestrator                     caudra --print --input-format stream-json
         │  one JSON object per line       (stdout)    │
 ```
 
-Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent; outbound messages match the Claude Code SDK shape. Under the hood it reuses the same driver as the TUI and ACP server, so sessions, tools, and tool-call permissions use the same policy. Project MCP startup trust must be approved through `/mcp` in the TUI before a headless run.
+Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent. Outbound messages match the Claude Code SDK shape. The SDK path uses the same driver as the TUI and ACP server, so sessions, tools, and tool-call permissions use the same policy. Approve project MCP startup trust through `/mcp` in the TUI before a headless run.
 
 SDK-only flags (`--system-prompt`, `--max-turns`, `--session-id`, `--fork-session`, `--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path).
 
@@ -144,9 +144,9 @@ Task status `result` is now a native JSON outcome object, replacing the JSON-enc
 
 If an outcome exceeds the status limit, `result` is omitted, `result_truncated` is `true`, and `result_preview` contains bounded text. The preview may be incomplete JSON and is not a complete result. The full outcome is retained in the session's output store. When `output_ref` is present, pass its `id` as `output_id` to `tool_output` to read or search that outcome. New output handles identify the producer, such as `output-file-grep`, with numeric suffixes for collisions. Older handles remain valid. Model-facing status and terminal notices include retrieval guidance when their result is incomplete. Complete short results do not prompt another fetch.
 
-`reports_truncated` marks shortened or omitted report text. Task lists omit result and report details to stay lightweight. Request `task_status` for details and the retained output reference.
+`reports_truncated` marks shortened or omitted report text. Task lists omit result and report details to limit their size. Request `task_status` for details and the retained output reference.
 
-A parent `result` ends that run, not the session's background work. Keep stdin open to receive automatic continuation after reports and outcomes arrive. Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, `workflow_events`, and [`automation_events`](#automation-runs) also appear under `run` in the matching `result`. The result's `background_active` counts active managed tasks. Permission requests can still arrive from children after the parent result.
+A parent `result` ends that run. The session's background work continues. Keep stdin open to receive automatic continuation after reports and outcomes arrive. Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, `workflow_events`, and [`automation_events`](#automation-runs) also appear under `run` in the matching `result`. The result's `background_active` counts active managed tasks. Permission requests can still arrive from children after the parent result.
 
 A `user` message that is waiting always starts before an automatic run. Caudra starts an automatic run only while no prompt waits, so a report or message that arrives together with a prompt joins the prompt's run.
 
@@ -234,9 +234,9 @@ Evaluator spend also counts in the run's `result`. Unlike one-shot `--print`, an
 
 A `deferred` goal waits for session tasks, shell jobs, and workflows to settle, so keep stdin open. Results that arrive start an automatic run through the usual [continuation lifecycle](#background-tasks), and the goal is evaluated when that run ends. If the work settles with nothing to deliver, Caudra starts an automatic check-in run instead. Its hidden prompt asks the model to review the work and continue, and the goal is evaluated when it ends.
 
-A prompt that arrives first takes the check-in's place. An `interrupt`, a `set_permission_mode` request, or a run that stops short of a normal end of turn calls the check-in off. That covers an error, a cancellation, and the turn or output-token limit. In each case the goal stays active and is evaluated when the next run ends.
+A prompt that arrives first takes the check-in's place. An `interrupt`, a `set_permission_mode` request, or a run that stops before a normal end of turn cancels the check-in. That covers an error, a cancellation, and the turn or output-token limit. In each case the goal stays active and is evaluated when the next run ends.
 
-A `waiting` goal gets the same check-in once `delay_ms` has passed, with stdin still open. Its hidden prompt asks the model to check whether the outside change came. A prompt or an `interrupt` that arrives first ends the wait. A one-shot `-p` run reports the wait as its result and does not check again, but the wait is saved with the session, so resuming it later picks the wait up.
+A `waiting` goal gets the same check-in once `delay_ms` has passed, with stdin still open. Its hidden prompt asks the model to check whether the outside change happened. A prompt or an `interrupt` that arrives first ends the wait. A one-shot `-p` run reports the wait as its result and does not check again. The session saves the wait, so resuming it later continues that wait.
 
 The goal belongs to the session, which saves it after every run and when stdin closes. `--resume <ID>` restores the active goal with its evaluation count, spend, elapsed time, and latest verdict and reason, along with the last finished goal and the continuation limit. `goal_status` reports what came back. A resumed goal waits for the next prompt and is evaluated at the end of that run. A goal that was `waiting` keeps its wait and its count of waits: the check-in comes when the wait is over, or as soon as the session is resumed if it already is. The [goal log](#goal-log) lives in the session's database, so it survives `--resume` too.
 
@@ -330,7 +330,7 @@ A `dry_run` reply carries the replayed `fire_id` and the run as a `trace`, in th
 
 The runtime runs one dry run at a time. Another `automation_dry_run` waits until the running one ends, and each can take up to 120 seconds, the [wall-time limit](/docs/automations/#limits-and-safety) of a firing. Other controls are answered meanwhile. Closing stdin does not wait for dry runs. When the runtime stops, the running one and those waiting behind it answer `unavailable`, and so does a request that reaches the runtime after it began to stop.
 
-The answer lands in a `control_response` under `response.response.automation`, as a `kind` / `detail` pair:
+The answer appears in a `control_response` under `response.response.automation`, as a `kind` / `detail` pair:
 
 ```json
 {"type":"control_response","response":{"subtype":"success","request_id":"a1",
@@ -388,7 +388,7 @@ Firings and notices share the ordered stdout stream with agent messages, and tho
 | `repeats` | How many firings this report stands for, counting the quiet skips it absorbed |
 | `attempts` | How often a limit deferred it |
 | `operations` | How many script operations it ran |
-| `state_outcome` | `committed` when its state change landed, `conflict` when a newer revision won, or `null` without a change |
+| `state_outcome` | `committed` when its state change was saved, `conflict` when a newer revision took precedence, or `null` without a change |
 | `queued_at`, `deferred_until`, `started_at`, `finished_at` | Unix time in milliseconds. Only `queued_at` is never `null` |
 | `action_count`, `first_action` | How many actions it took, and the kind of the first, such as `message` or `notify`, or `null` |
 | `absorbed` | Present only when the firing replaced an earlier quiet skip. It names that skip's `fire_id`, whose report no longer stands, and `repeats` counts it |
@@ -419,7 +419,7 @@ A queued `user` message runs before any automation message. A message a script s
 
 Each entry names the automation, the firing, and the message's `seq` among that firing's actions, the `seq` that `automation_drop` takes. `turn_start` lists the messages the run started with. The `result` adds the `guide` messages that joined it, in order and without duplicates.
 
-Automation runs bill like any other run, and the [`[automations]`](/docs/configuration/#automations) limits and each script's own limits hold as in the TUI.
+Automation runs are billed like any other run. The [`[automations]`](/docs/configuration/#automations) limits and each script's own limits apply as in the TUI.
 
 #### Pause and resume
 
@@ -437,7 +437,7 @@ Both controls answer with `controls`. Its `controls.pause` holds the pause with 
    "turns_per_hour":20,"max_unattended_turns":null,"blockers":[]}}}}}
 ```
 
-`unattended.count` is the turn count that `max_unattended_turns` caps. `delivery_backoff.errors` counts the automation runs that ended in error since the last clean run or human input, and `delivery_backoff.until` is when the next delivery may go. `turn_window.turns` holds the start times of the automation turns in the rolling hour that `turns_per_hour` caps, and `blockers` lists what keeps the session from settling.
+`unattended.count` is the turn count that `max_unattended_turns` caps. `delivery_backoff.errors` counts the automation runs that ended in error since the last successful run or human input. `delivery_backoff.until` is when the next delivery may start. `turn_window.turns` holds the start times of the automation turns in the rolling hour that `turns_per_hour` caps, and `blockers` lists what keeps the session from settling.
 
 Closing stdin never pauses automations. Once it closes, no automation run starts. Automations stop before the rest of the session's work, and firings still running end as `interrupted`. The session is then saved with any pause and its limit counters, and `--resume <ID>` restores both, so a session closed while paused stays paused until the next human input or `automation_resume`.
 
@@ -511,7 +511,7 @@ A decision's `kind` is `permission`, `question`, `reply`, `plan`, `review`, or `
 | `feedback` | Text | `revise` |
 | `answers` | One list of labels per question | `answer` |
 
-`outcome` says what became of the decision, and is `null` while nothing has. Its `status` is one of these:
+`outcome` records the result of the decision and is `null` while that result is pending. Its `status` is one of these:
 
 | `status` | Meaning |
 |----------|---------|
@@ -624,7 +624,7 @@ A workflow control is a `control_request` whose `subtype` is one of the advertis
 | `workflow_trust` | `name`, `digest` | `trusted` |
 | `workflow_ack` | `run_id`, `revision` | `acked`: `true` when the notice was still pending |
 
-The answer lands in a `control_response` under `response.response.workflow`, as a `kind` / `detail` pair:
+The answer appears in a `control_response` under `response.response.workflow`, as a `kind` / `detail` pair:
 
 ```json
 {"type":"control_response","response":{"subtype":"success","request_id":"r1",
@@ -713,7 +713,7 @@ grep -rl 'old_api_call' src/ | while read file; do
 done
 ```
 
-The `</dev/null` matters. Inside a loop fed by a pipe, Caudra would otherwise read the remaining loop input as prompt text.
+Use `</dev/null` inside a loop fed by a pipe. Otherwise, Caudra reads the remaining loop input as prompt text.
 
 Cost tracking:
 

@@ -5,7 +5,7 @@ description: "Keep a session moving toward its goal while you are away."
 
 Autopilot answers what would otherwise wait for you, so a session keeps working toward its goal unattended. It answers permission prompts, the `question` tool, questions the assistant asks in prose, and a plan that is ready to implement. It also reviews the stalls that would end a run, such as a goal loop cap or a provider outage.
 
-Each answer is a separate model call, the *delegate*, in the way the [goal evaluator](/docs/commands/#completion-goals) judges a goal. The delegate sees your own words, the goal, a bounded tail of the conversation, and the item it decides. It never runs tools. When it cannot decide safely, it leaves the item to you and tells you.
+Each answer comes from a separate model call, the *delegate*, much as the [goal evaluator](/docs/commands/#completion-goals) judges a goal. The delegate sees your own words, the goal, a bounded tail of the conversation, and the item it decides. It never runs tools. When it cannot decide safely, it leaves the item to you and tells you.
 
 Use autopilot with a [completion goal](/docs/commands/#completion-goals) when a task should run to the end without you. [Automations](/docs/automations/) decide *when* a session acts. Autopilot keeps the session from stopping once it does.
 
@@ -52,7 +52,7 @@ Autopilot ends when:
 - a [budget](#budgets) runs out,
 - an unrecoverable error occurs, or retries of a provider error run out.
 
-When a goal that autopilot does not own finishes, autopilot keeps running. Messages you type leave it engaged, and it carries on around them. Every end is a transcript row and a notification, and the model is told that you answer again.
+When a goal that autopilot does not own finishes, autopilot keeps running. Messages you type leave it engaged, and it keeps working after them. Every end is a transcript row and a notification, and the model is told that you answer again.
 
 ## What it answers
 
@@ -73,7 +73,7 @@ These are the classes that [Auto](/docs/permissions/#auto-mode) never decides, e
 
 An approval is always for this call only. The delegate never adds a rule or a lifetime grant. A denial reaches the model as "Autopilot guidance:" followed by the reason, so the model can choose another way.
 
-The delegate decides a permission prompt without tool results. It sees your words, the assistant's own text and calls, and the request, including the tool input, its resources, why it asks, and any engine advice. Text planted in a fetched page or a file therefore stays one step away from a grant.
+The delegate decides a permission prompt without tool results. It sees your words, the assistant's own text and calls, and the request, including the tool input, its resources, why it asks, and any engine advice. Text planted in a fetched page or a file therefore never reaches the delegate directly.
 
 Content screening tightens the session when it flags a result, or when enforced screening withholds a result it could not screen in full. See [content screening](/docs/permissions/#decision-engine-advice), which needs the decision engine. Without the decision engine, nothing tightens the session this way.
 
@@ -141,7 +141,7 @@ With `max_continuations = 0`, an engagement can run for days, for example in a s
 
 The limits are live in the terminal UI. An edit applies from the next turn, to engagements that are already running too. Lowering a limit below what an engagement has used ends it at its next check. Headless runs and `-p` read the limits once, at startup.
 
-Most autopilot continuations stay inside the current run. So `[agent]` settings, MCP servers, and a profile that you change in the meantime apply when that run ends, as they do for a goal loop.
+Most autopilot continuations stay inside the current run, so `[agent]` settings, MCP servers, and a profile that you change in the meantime apply when that run ends, as they do for a goal loop.
 
 ## See what it does
 
@@ -177,7 +177,7 @@ The delegate reads its recent decisions in the engagement, and sees where you an
 
 ## Stop it or take over
 
-You always win. Any key or click on a card the delegate is deciding makes the card yours, and the delegate stands down. On a question or a plan card, the key also does what it always does, F2 included. On a permission card, the first key only takes the card, so you read the request before you answer it.
+You can take over at any time. Any key or click on a card the delegate is deciding makes the card yours, and the delegate stops deciding it. On a question or a plan card, the key also does what it always does, F2 included. On a permission card, the first key only takes the card, so you read the request before you answer it.
 
 These stop autopilot:
 
@@ -199,9 +199,9 @@ Autopilot is delegated consent. It approves calls you did not see. Read these li
 
 - It never approves the reserved classes in the [permission table](#permission-prompts). Those need you, or a rule you wrote.
 - It approves nothing while content screening has tightened the session. That needs an active [decision endpoint](/docs/providers/#decision-endpoints) and [`content_screening`](/docs/configuration/#decisions-features) turned on. Without them, autopilot still runs, and the [engage notice](#before-you-leave-it-alone) says so.
-- It decides permission prompts without tool results, which keeps injected text one step away. A determined injection can still shape the assistant's own requests.
+- It decides permission prompts without tool results, so injected text never reaches it directly. A determined injection can still shape the assistant's own requests.
 - It never adds a rule, so an approval does not outlive the call.
-- It is no security boundary. Use [sandboxes](/docs/sandboxes/), [stored rules](/docs/permissions/#stored-rules), and read-only modes for what must never happen.
+- It is not a security boundary. Use [sandboxes](/docs/sandboxes/), [stored rules](/docs/permissions/#stored-rules), and read-only modes for what must never happen.
 
 ## Headless and CI
 
@@ -217,9 +217,9 @@ SDK clients engage with `autopilot_start`, stop with `autopilot_stop`, and read 
 
 ## Automations
 
-[Automations](/docs/automations/) see autopilot, and they cannot engage it.
+[Automations](/docs/automations/) see autopilot, but they cannot engage it.
 
-- `session.autopilot` is `()` while autopilot is off, and otherwise a map with `owns_goal` and `waiting`.
+- `session.autopilot` is `null` while autopilot is off or not engaged, and otherwise an object with `owns_goal` and `waiting`.
 - `goal_finished` events carry `autopilot`, which is true when the goal was autopilot's.
 - `needs_input` fires with kind `autopilot` when the delegate leaves an item to you. It is in the default inputs. While the delegate decides, nothing fires.
 - `set_goal()` fails with `goal_owned_by_autopilot` while autopilot owns the goal, even with `replace: true`.
@@ -229,7 +229,7 @@ See [Automations](/docs/automations/#autopilot) for the details.
 
 ## The model and its cost
 
-The delegate runs on the Autopilot [model job](/docs/providers/#model-jobs). Unbound, it follows Best, and the chat model is the last resort. Bind it with `/autopilot model` or in `/model`.
+The delegate runs on the Autopilot [model job](/docs/providers/#model-jobs). While the job is unbound, it follows Best, and falls back to the chat model last. Bind it with `/autopilot model` or in `/model`.
 
 A bound model is never replaced. When it cannot be reached, or its answer is invalid three times, the delegate leaves the item to you with the reason.
 

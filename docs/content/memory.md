@@ -3,7 +3,7 @@ title: "Memory"
 description: "Notes the agent keeps across sessions, the summary view of them in the system prompt, and the /memory inspector."
 ---
 
-The agent saves what it learns about a project as notes, through the `memory` tool, and later sessions in the project start with those notes in view. Over time a project collects hundreds of them, more than a system prompt should carry. So the model reads a view of at most 32 KiB instead. Recent notes keep a line each in it, and older ones are folded into summary lines that cover more notes the older they are. When a line bears on its task, the model opens it to read what it summarizes.
+The agent saves what it learns about a project as notes through the `memory` tool. Later sessions in the project start with a summary view of those notes. A project can collect hundreds of notes, so the view is limited to 32 KiB. Recent notes have one line each. Older notes share summary lines, with each line covering more notes as they age. When a line is relevant to its task, the model opens it to read what it summarizes.
 
 ## Notes and the journal
 
@@ -13,9 +13,9 @@ Each note is a Markdown file under the state directory, scoped per project:
 
 The state directory is `~/.local/state/caudra/` on Linux and macOS and `%APPDATA%\caudra\` on Windows. See [Directory layout](/docs/configuration/#directory-layout). In a [remote workspace](/docs/remote-workspaces/#client-owned-documents-and-state) the notes and their journal stay on your machine.
 
-Caudra also keeps a journal of the notes in its global SQLite state database. Every write and every delete appends an entry, numbered from 0 in the order they happened, and no entry has to be pruned by hand. The files hold the current text of each note. The journal holds every version each note has had.
+Caudra also keeps a journal of the notes in its global SQLite state database. Every write and every delete appends an entry, numbered from 0 in the order they happened. You do not need to prune entries by hand. The files hold the current text of each note. The journal holds every version each note has had.
 
-Edits made outside the tool, in an editor or the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts), are picked up at the next turn. A new or changed file appends a note entry, and a removed file appends a delete entry.
+Caudra reads edits made outside the tool, in an editor or the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts), at the next turn. A new or changed file appends a note entry, and a removed file appends a delete entry.
 
 The first time Caudra opens a project's journal, it imports the existing notes, oldest first by modification time. The import keeps every note whole and leaves the files untouched.
 
@@ -25,9 +25,9 @@ Removing a project's `memories/` directory clears its journal at the next turn, 
 
 The Memory model builds a binary tree of one-line summaries over the journal, in the background. It first compresses each entry into a line of at most 512 bytes. Then it merges adjacent lines in pairs: two lines become one line covering both, two of those become one covering four, and so on up. An entry or a pair of lines short enough to fit in 512 bytes is kept word for word, with no model call.
 
-Each line has an address, `id+n`, for the `n` entries from entry `id` on. `n` is always a power of two and `id` a multiple of it, so `368+8` covers entries 368 to 375 and was merged from `368+4` and `372+4`.
+Each line has an address, `id+n`, for the `n` entries starting at entry `id`. `n` is always a power of two and `id` is a multiple of it, so `368+8` covers entries 368 to 375 and was merged from `368+4` and `372+4`.
 
-Eight entries, with a view of four lines and entry 7 not summarized yet:
+This example has eight entries and a view of four lines. Entry 7 is not summarized yet:
 
 ```mermaid
 flowchart TD
@@ -97,13 +97,13 @@ In the transcript, a view or zoom card draws each line beside its address, in a 
 
 `read` and `zoom` return the text the journal holds. A note imported from an earlier release comes without the YAML frontmatter that held its tags, while its file keeps it.
 
-Rewriting a note under its existing name appends it again, which moves it to the detailed, recent end of the view. That is how a note is refreshed. Deleting is for notes that are wrong. Old notes need no pruning, because they fold into summaries, and a deleted note keeps its earlier versions in the journal, where `zoom` still reaches them.
+To refresh a note, rewrite it under its existing name. This appends it again and moves it to the detailed, recent end of the view. Delete notes that are wrong. Old notes need no pruning because they fold into summaries. A deleted note keeps its earlier versions in the journal, where `zoom` still reaches them.
 
 Sessions saved by this version that hold the new kinds of `memory` result, such as a view or search hits, cannot be opened by older Caudra builds.
 
 ## When the view changes
 
-The view in the system prompt is taken when the session starts and again at each [rebuild](/docs/configuration/#when-caudra-rebuilds), such as after a compaction or when the working directory changes. In between it holds still. Writing a note never changes the system prompt mid-session, so the conversation the provider has cached stays valid.
+Caudra captures the view in the system prompt when the session starts and again at each [rebuild](/docs/configuration/#when-caudra-rebuilds), such as after a compaction or when the working directory changes. Between rebuilds, the view stays unchanged. Writing a note never changes the system prompt mid-session, so the conversation the provider has cached stays valid.
 
 Entries written elsewhere, by other sessions or by edits outside the tool, reach the model as a `# Memory updated` [reminder](/docs/context/#what-caudra-writes-on-your-behalf) instead. It lists one row per entry, with the address, the kind, the note's name, and its first heading:
 
@@ -126,7 +126,7 @@ Models seldom write the first notes in a project on their own. While a project h
 
 The reminder names the event and how many notes the project has. The model then saves a note or carries on.
 
-Reminders get rarer as the project's notes grow:
+Reminders become less frequent as the project gains notes:
 
 | Notes in the project | Responses since the last reminder | Reminders per session | After a long search |
 |----------------------|-----------------------------------|-----------------------|---------------------|
@@ -137,7 +137,7 @@ Reminders get rarer as the project's notes grow:
 
 A project gets at most 3 reminders a day across all its sessions, and a turn gets at most one. A session that wrote or deleted a note gets no more. A request that already carries a [recall](#relevance-from-the-decision-engine) gets no reminder, so one request never mentions memory twice.
 
-Reminders stop for good once the agent saves notes without them. That is when 2 of the project's 3 newest sessions wrote a note more than 5 responses after the last reminder. Notes the [learner](/docs/learning/) writes do not count.
+Reminders stop permanently once the agent saves notes without them. This happens when 2 of the project's 3 newest sessions wrote a note more than 5 responses after the last reminder. Notes the [learner](/docs/learning/) writes do not count.
 
 Only the main session in build mode gets reminders, and only when it has the `memory` tool. Subagents, plan mode, `--print` runs, and the learner never do. To turn them off:
 
@@ -146,7 +146,7 @@ Only the main session in build mode gets reminders, and only when it has the `me
 memory_nudges = false
 ```
 
-The `memory_nudge` decision feature is off by default and supports `shadow` and `advise`. At each new message you send, while a reminder could still go in, it asks the [decision engine](/docs/providers/#decision-endpoints) whether the message corrects the agent or states a rule a later session should follow. It sends redacted excerpts of the message and of the agent's reply before it. In `advise`, an answer at or above `routing_confidence` adds the reminder to the turn's next request. `shadow` only records the answer.
+The `memory_nudge` decision feature is off by default and supports `shadow` and `advise`. At each new message you send, if the session is still eligible for a reminder, it asks the [decision engine](/docs/providers/#decision-endpoints) whether the message corrects the agent or states a rule a later session should follow. It sends redacted excerpts of the message and of the agent's preceding reply. In `advise`, an answer at or above `routing_confidence` adds the reminder to the turn's next request. `shadow` only records the answer.
 
 ## Relevance from the decision engine
 
@@ -164,13 +164,13 @@ Subagents recall too, from the notes their `memory` tool reads, although their p
 
 ## Summaries and spend
 
-The summaries come from the Memory model job. Unbound, it uses the same model as compaction, the one running the session, because a summary line stands in for its notes for months. A stronger model costs several times more per line than a Fast one. To spend less, bind Memory to Fast or to an exact model in `/model`, as [Model jobs](/docs/providers/#model-jobs) describes. The model is chosen again each time you switch the Chat model or change a binding in `/model`, and the next line uses it, while a line being written finishes on the model it started with. Other Caudra processes that are already running see a binding change only after they restart. When a Memory binding cannot be resolved or its model cannot be loaded, summaries pause until the next switch or the next session.
+The summaries come from the Memory model job. When unbound, it uses the model running the session, as compaction does, because a summary line represents its notes for months. A stronger model costs several times more per line than a Fast one. To spend less, bind Memory to Fast or to an exact model in `/model`, as [Model jobs](/docs/providers/#model-jobs) describes. Caudra chooses the model again each time you switch the Chat model or change a binding in `/model`. The next line uses the new choice, while a line being written finishes on the model it started with. Other Caudra processes that are already running see a binding change only after they restart. When a Memory binding cannot be resolved or its model cannot be loaded, summaries pause until the next switch or the next session.
 
 Summaries are written while a TUI, SDK, or [ACP](/docs/acp/) session runs, two at a time. A one-shot `--print` run reads the view and writes notes, and leaves the summaries to the next long-running session.
 
 In `/usage`, the session that runs the summaries counts their spend under the summarizing model, and the lifetime view lists it under `memory`, as does `caudra storage usage --group-by purpose`. See [Lifetime spend](/docs/token-economy/#lifetime-spend).
 
-Several Caudra processes can work on one project at once. They share the summarizing through leases, so no line is written twice. A line whose model call fails for a passing reason, such as a rate limit, is tried again 10 seconds later.
+Several Caudra processes can work on one project at once. They share the summarizing through leases, so no line is written twice. If a model call fails for a temporary reason, such as a rate limit, Caudra retries the line 10 seconds later.
 
 Summarizing is on by default. To stop it:
 
@@ -183,7 +183,7 @@ New notes then show in the view by their name and first heading, as not summariz
 
 ## The inspector
 
-`/memory` opens an inspector of the mechanism as it runs.
+`/memory` opens an inspector of the current notes and summary tree.
 
 The header counts the entries and the lines of the view, draws a gauge of the bytes the view uses out of 32 KiB, and counts the lines being summarized and those still pending. It shows `summarizing off` when `summarize_memory` is false. While a view line waits for its summary, or a summary is being written, the inspector reads the journal again every 2 seconds.
 
@@ -205,7 +205,7 @@ The detail pane sits beside the outline on a wide terminal and below it on a nar
 | Mode | Shows |
 |------|-------|
 | Live | The current view |
-| This session | The view this session's system prompt froze, then the entries since. Each is marked `reminder` when it reached the model through the reminder, or `written here` when this session wrote it. Before the session's first turn it says that no request has been prepared yet |
+| This session | The view captured in this session's system prompt, followed by the entries added since. Each is marked `reminder` when it reached the model through the reminder, or `written here` when this session wrote it. Before the session's first turn it says that no request has been prepared yet |
 
 The inspector takes these keys:
 
@@ -233,4 +233,4 @@ A click selects a row, and a click on a chevron expands or collapses it. The whe
 
 Forgetting blanks the text of every version of the note in the journal and removes the note file. It also drops every summary line that covers the note's first version or any later entry, because the model could have read the note while writing any of them. The summarizer then writes those lines again without it.
 
-The journal otherwise keeps every version of every note, so forgetting is the way to purge a secret that reached a note. A transcript that read the note keeps its copy, and so does a view that a running session took before.
+The journal otherwise keeps every version of every note, so forgetting removes a secret from the notes and journal. A transcript that read the note keeps its copy, and so does a view that a running session captured earlier.

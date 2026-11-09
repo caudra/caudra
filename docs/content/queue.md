@@ -3,17 +3,17 @@ title: "Queue and Steering"
 description: "Send work next, guide the current run, or stop and replace it."
 ---
 
-The input stays active while Caudra works. Each prompt can wait for another run, guide the current run, or replace it. The queue stacks these as Replacing, Guide, and Up next, one section per group, so its display matches delivery order.
+The input stays active while Caudra works. Each prompt can wait for another run, guide the current run, or replace it. The queue shows these in delivery order, with a section for each group: Replacing, Guide, and Up next.
 
 ## Send next
 
 Press `Enter` or click `next` while Caudra is working. The prompt waits until the main agent and its background tasks, shell commands, and workflows finish. Pending reports and results still wake the main agent, even with next prompts waiting. The main agent processes those results before the next prompt starts. A final response that leaves background work running does not release the queue.
 
-Queued user input takes priority over automatic `/goal` checks. If no input is waiting, the goal can be checked after the current work and result delivery settle. An [open todo reminder](/docs/context/#open-todo-items) comes before both, as part of the run that is ending.
+Queued user input takes priority over automatic `/goal` checks. If no input is waiting, the goal can be checked after the current work and result delivery finish. An [open todo reminder](/docs/context/#open-todo-items) comes before both, as part of the run that is ending.
 
 A `/goal` or `/autopilot <goal>` sent while Caudra works takes effect at once and does not enter the queue. Its first turn starts once the current work and every queued prompt are done.
 
-Queued prompts appear above the input. A section header names each group and counts what is waiting in it, and the sections appear in the order Caudra claims them. Focus the queue with `/queue`, `Enter` on an idle task panel, or a click.
+Queued prompts appear above the input. Each section header shows the group's name and the number of waiting prompts. Focus the queue with `/queue`, `Enter` on an idle task panel, or a click.
 
 Every row opens with a `⋯` handle. Click it, or press `.` on the focused row, to open the item menu. The menu carries Send now, Edit, Move up, Move down, Move to Guide, Move to Up next, Replace current run, Move to Main, and Delete, filtered to what that item allows right now. `Shift+Up` and `Shift+Down` also reorder the focused item. A prompt stays within its Replacing, Guide, or Up next group and cannot cross a compact operation. The same controls reorder live subagent guidance and unsent guidance on completed tasks without crossing between those collections. In a running [task chat](#task-chats), guidance rows also offer Replace current run. `Ctrl+Q` removes the first item. Press `g` to move an Up next item to Guide, or `n` to defer guidance to Up next.
 
@@ -21,7 +21,7 @@ Press `b` while the queue is focused or click its mode control to toggle Togethe
 
 ## Selecting Plan while work runs
 
-Cycling Build and Plan selects the mode for your next submission. It does not stop running agents or shell jobs. The mode indicator shows the pending transition until the new mode runs. Once nothing runs and nothing waits to report, the new mode and the model it brings back take effect without a message. Until then, background reports and results continue to be processed in the current execution mode.
+Cycling Build and Plan selects the mode for your next submission. It does not stop running agents or shell jobs. The mode indicator shows the pending transition until the new mode runs. Once all work and reporting finish, the new mode and its restored model take effect without a message. Until then, Caudra processes background reports and results in the current execution mode.
 
 When you submit in Plan while Build work is outstanding, choose:
 
@@ -37,7 +37,7 @@ If stopping fails, the Plan prompt stays blocked. Retry Stop to finish draining 
 
 Press `Ctrl+X g` or click `guide` to send the input as guidance. Caudra waits for the current provider response and any tool calls to settle, then adds all waiting guidance before the next model request. An in-flight response is never modified.
 
-A late guide may arrive after the run's final boundary. It then starts before queued next-run prompts instead of being lost. If a replacement is pending, compatible waiting guides enter its first model request before the replacement message. Guidance in a different execution mode waits for its own turn.
+A late guide may arrive after the run ends. It then starts before queued next-run prompts instead of being lost. If a replacement is pending, compatible waiting guides enter its first model request before the replacement message. Guidance in a different execution mode waits for its own turn.
 
 When the main agent is waiting for background work, guide wakes it without cancelling the running tasks or commands. Main-chat guidance goes to the main agent, not to every child. Open a [task chat](#task-chats) to guide or replace that child directly.
 
@@ -63,6 +63,6 @@ Guidance the main agent sends with [`task_control` `guide`](/docs/sessions/#insp
 
 ## Recovery
 
-Unclaimed prompts, their delivery modes, and their captured Build or Plan modes are saved with the session. Editing or reordering a prompt keeps its captured mode. A provider or tool error pauses delivery so the next prompt cannot race error recovery.
+Caudra saves unclaimed prompts, their delivery modes, and their captured Build or Plan modes with the session. Editing or reordering a prompt keeps its captured mode. A provider or tool error pauses delivery so the next prompt cannot start during error recovery.
 
 Saved prompts are held when the session opens again, whether you reopen it, resume it at startup, pick it in `/resume`, or rewind it. The turn they were waiting behind is gone, so they never run on their own. Held prompts appear under Held until sent. Choose Send now from a prompt's menu to deliver it as though you had just typed it, or edit or delete it. Held prompts stay held across later reopens until you act on them.

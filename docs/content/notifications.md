@@ -6,7 +6,7 @@ description: "Know when a session finishes or needs your input."
 Caudra can tell you when a session finishes or needs your input. This is useful
 when you move to another terminal while Caudra works.
 
-Notifications are enabled by default. In the interactive TUI, `auto` uses
+Notifications are on by default. In the interactive TUI, `auto` uses
 persistent pane status when the immediate terminal supports OSC 7501. Otherwise,
 it uses the legacy notifications described below. Native [Herdr](#herdr) and
 [Orca](#orca) reporting take precedence. This does not change headless or ACP
@@ -41,10 +41,11 @@ decides how to display status and whether to notify you. OSC 7501 does not
 guarantee a desktop notification.
 
 Caudra reports one aggregate status for the pane, without per-session or task
-trees. Priority is `blocked` > `working` > unacknowledged `error` > unacknowledged
-`done` > `idle`. Cancellation returns that session to idle after its remaining
-work settles. Completed outcomes are acknowledged when you interact with the
-Caudra session that owns them. Focus alone does not acknowledge them.
+trees. In priority order, highest first, the statuses are `blocked`, `working`,
+unacknowledged `error`, unacknowledged `done`, and `idle`. Cancellation returns
+that session to idle after its remaining work settles. You acknowledge completed
+outcomes by interacting with the Caudra session that owns them. Focus alone does
+not acknowledge them.
 
 `blocked` means you must act: a permission, question, plan approval, or held
 [peer messages](/docs/messaging/#find-peers-and-review-messages) waiting for you. An open login picker is
@@ -55,8 +56,8 @@ is `working`. Herdr and Orca read the same status.
 While [autopilot](/docs/autopilot/) decides a prompt, question, or plan for
 you, the pane reads as `working`. When autopilot leaves one to you, the pane
 reads as `blocked`, with the kind `permission` for a permission prompt and
-`question` for a question or a plan. The end of autopilot remains an explicit
-notification, as automation `notify()` does.
+`question` for a question or a plan. The end of autopilot stays an explicit
+notification, like automation `notify()`.
 
 Status messages are fixed, generic text. They contain no prompt or response
 content, tool arguments, or error details. This privacy guarantee applies to
@@ -128,12 +129,12 @@ Caudra sends OSC 9 directly through Zellij.
 
 ## Herdr
 
-When native Herdr reporting is active, it remains authoritative. `auto` sends
+When native Herdr reporting is active, it takes precedence. `auto` sends
 no separate notices for turns and prompts, and it does not probe for or use
 OSC 7501. Caudra reports its state to Herdr, and Herdr shows its own notice when
 the agent finishes or waits for you. The notice names the prompt that is
 waiting, such as `Permission requested: shell`. Held peer messages show as
-`Peer messages await approval`. A finished or failed turn shows as idle, since
+`Peer messages await approval`. A finished or failed turn shows as idle, because
 Herdr has no separate done state. An explicit `osc9` or `bell` setting still
 applies.
 
@@ -159,8 +160,8 @@ stops the bell.
 
 Each report carries the state, the model, and the label of the prompt that
 blocks the agent, such as `Permission requested: shell`. Once the session is
-saved, it also carries the session id as `sessionId`, which Orca resumes the
-session with as `caudra --resume <id>`. While subagents run, it lists each by
+saved, it also carries the session id as `sessionId`, which Orca uses to resume
+the session with `caudra --resume <id>`. While subagents run, it lists each by
 its task id and description, which Orca shows as child rows under the agent in
 its sidebar. It never carries the session title,
 prompt or response text, tool arguments, or error details. Orca

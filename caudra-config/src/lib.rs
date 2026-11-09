@@ -658,7 +658,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         max: None,
         env: None,
         choices: &[],
-        description: "Start every session with YOLO mode (skip permission prompts, deny rules still apply); global config only",
+        description: "Start every session with YOLO mode, which skips permission prompts while deny rules still apply. Global config only",
     },
     ConfigField {
         name: "always_auto",
@@ -668,7 +668,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         max: None,
         env: None,
         choices: &[],
-        description: "Start every session with Auto permission mode (preserve required prompts and screen unmatched calls); global config only. Screening runs only while a decision endpoint is active",
+        description: "Start every session with Auto permission mode, which keeps required prompts and screens unmatched calls. Global config only. Screening runs only while a decision endpoint is active",
     },
     ConfigField {
         name: "always_fast",
@@ -2550,7 +2550,7 @@ pub struct UiConfig {
         default = InlineImages::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "How the transcript draws images that `view_image` reads, `image_generate` saves, and markdown names with `![alt](path)`: auto (Kitty graphics where the terminal supports them, coloured quadrant blocks anywhere else), kitty, blocks, sextants (sharper blocks, for fonts and terminals that draw Unicode 13 sextants, such as Ghostty, kitty, WezTerm, and foot), or off (show only the caption; `false` also turns them off). Markdown images are read from local files only and never fetched",
+        desc = "How the transcript draws images that `view_image` reads, `image_generate` saves, and markdown names with `![alt](path)`: auto (Kitty graphics where the terminal supports them, coloured quadrant blocks anywhere else), kitty, blocks, sextants (sharper blocks, for fonts and terminals that draw Unicode 13 sextants, such as Ghostty, kitty, WezTerm, and foot), or off (show only the caption, and `false` also turns them off). Markdown images are read from local files only and never fetched",
         choices = ["auto", "kitty", "blocks", "sextants", "off"],
     )]
     pub inline_images: InlineImages,
@@ -2604,7 +2604,7 @@ pub struct UiConfig {
 
     #[config(
         default = DEFAULT_THINKING_LINES,
-        desc = "Rows of body an open reasoning block draws. The window follows the reasoning while it streams and pauses when scrolled up, and a footer reports how much sits above and below. Click inside a window to give it the wheel, which passes back to the transcript at either edge, and drag the bar in its last column to move it directly. Click the footer to follow again. A finished block rests on its last rows until you move it. `0` draws every block whole"
+        desc = "Rows of body an open reasoning block draws. The window follows the reasoning while it streams and pauses when scrolled up, and a footer reports how much sits above and below. Click inside a window to give it the wheel, which passes back to the transcript at either edge, and drag the bar in its last column to move it directly. Click the footer to follow again. A finished block stays on its last rows until you move it. `0` draws every block whole"
     )]
     pub thinking_lines: u32,
 
@@ -2892,7 +2892,7 @@ pub struct MessagingConfig {
         default = InboundPolicy::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "Inbound cross-session messages: `auto` accepts only compatible trusted peers, `accept` allows wider delivery, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.cross_session_messaging`; accepting messages can start billable turns",
+        desc = "Inbound cross-session messages: `auto` accepts only compatible trusted peers, `accept` allows wider delivery, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.cross_session_messaging`. Accepting messages can start billable turns",
         choices = ["accept", "auto", "hold", "refuse"],
     )]
     pub inbound: InboundPolicy,
@@ -2935,7 +2935,7 @@ pub struct MessagingConfig {
     #[config(
         default = DEFAULT_HISTORY_MAX_MESSAGES,
         min = MIN_HISTORY_LIMIT,
-        desc = "Most messages the shared message history keeps; the oldest go first. Global config only"
+        desc = "Most messages the shared message history keeps, dropping the oldest first. Global config only"
     )]
     pub history_max_messages: u64,
 
@@ -3003,7 +3003,7 @@ pub struct AgentConfig {
 
     #[config(
         default = DEFAULT_BACKGROUND_REMINDER_TURNS,
-        desc = "Committed main-agent response groups between unchanged active background-work reminders; 0 disables periodic refresh only, not state-change or post-compaction reminders"
+        desc = "Committed main-agent response groups between unchanged active background-work reminders. 0 disables only the periodic refresh and keeps state-change and post-compaction reminders"
     )]
     pub background_reminder_turns: u32,
 
@@ -3037,7 +3037,7 @@ pub struct AgentConfig {
     )]
     pub deferred_questions: bool,
 
-    #[config(default = DEFAULT_SHELL_FOREGROUND_LIMIT_SECS, min = MIN_SHELL_FOREGROUND_LIMIT_SECS, desc = "How long a shell call waits for its command before a command still running moves to the background and the call returns a receipt; the command keeps running until it exits or reaches its own timeout")]
+    #[config(default = DEFAULT_SHELL_FOREGROUND_LIMIT_SECS, min = MIN_SHELL_FOREGROUND_LIMIT_SECS, desc = "How long a shell call waits for its command before a command still running moves to the background and the call returns a receipt. The command keeps running until it exits or reaches its own timeout")]
     pub shell_foreground_limit_secs: u64,
 
     #[config(
@@ -3079,7 +3079,7 @@ pub struct AgentConfig {
 
     #[config(
         default = true,
-        desc = "Repair malformed tool JSON syntax locally, with one bounded isolated model fallback; independent of eager dispatch"
+        desc = "Repair malformed tool JSON syntax locally, with one bounded, isolated model fallback. This works independently of eager dispatch"
     )]
     pub tool_json_repair: bool,
 
@@ -3122,7 +3122,7 @@ pub struct AgentConfig {
         default = CacheWarmingMode::Off,
         ty = "string",
         default_doc = "off",
-        desc = "Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read; global config only",
+        desc = "Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read. Global config only",
         choices = ["off", "running", "idle"],
     )]
     pub cache_warming: CacheWarmingMode,
@@ -3131,7 +3131,7 @@ pub struct AgentConfig {
         default = ResumeInterrupted::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "What reopening a session does with work Caudra stopping cut off (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed",
+        desc = "What reopening a session does with work cut off when Caudra stopped (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed",
         choices = ["auto", "ask", "off"],
     )]
     pub resume_interrupted: ResumeInterrupted,
@@ -3345,14 +3345,14 @@ pub struct ProviderConfig {
     #[config(
         ty = "string[]",
         default_doc = "[]",
-        desc = "Glob patterns for permitted qualified model specs; empty permits all models"
+        desc = "Glob patterns for permitted qualified model specs. An empty list permits all models"
     )]
     pub allowed_models: Vec<String>,
 
     #[config(
         ty = "string[]",
         default_doc = "[]",
-        desc = "Glob patterns for excluded qualified model specs; exclusions take precedence"
+        desc = "Glob patterns for excluded qualified model specs. Exclusions take precedence"
     )]
     pub excluded_models: Vec<String>,
 
@@ -3476,7 +3476,7 @@ pub struct StorageConfig {
     #[config(key = "max_eager_load_mb", ty = "u64", default = DEFAULT_MAX_EAGER_LOAD_MB,
              min = MIN_MAX_EAGER_LOAD_MB, val = "self.max_eager_load_bytes / (1024 * 1024)",
              env = "CAUDRA_MAX_EAGER_LOAD_MB",
-             desc = "Largest session Caudra will hydrate when opening one (MB), counted in uncompressed payload bytes rather than disk or memory. A session past this refuses to load; trim it or raise this")]
+             desc = "Largest session Caudra loads when opening one (MB), counted in uncompressed payload bytes rather than disk or memory. A larger session refuses to load, so trim it or raise this")]
     pub max_eager_load_bytes: u64,
 
     #[config(default = DEFAULT_LOG_LEVEL, ty = "string", default_doc = "info",
@@ -3661,7 +3661,7 @@ impl RetentionConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Hours between background sweeps. A sweep reclaims freed space, and applies `trim` and `forget` when they are set. `0` disables the sweep; `caudra storage` commands still work",
+            description: "Hours between background sweeps. A sweep reclaims freed space, and applies `trim` and `forget` when they are set. `0` disables the sweep, and `caudra storage` commands still work",
         },
         ConfigField {
             name: "trim",
@@ -3834,7 +3834,7 @@ pub struct TelemetryConfig {
 
     #[config(default = None, ty = "table", default_doc = "{}",
              env = "OTEL_RESOURCE_ATTRIBUTES",
-             desc = "Extra resource attributes, your place for team or environment labels")]
+             desc = "Extra resource attributes, such as team or environment labels")]
     pub resource_attributes: Option<BTreeMap<String, String>>,
 
     #[config(default = None, ty = "bool", default_doc = "true",
@@ -6538,12 +6538,12 @@ mod tests {
         assert!(
             field
                 .description
-                .contains("0 disables periodic refresh only")
+                .contains("0 disables only the periodic refresh")
         );
         assert!(
             field
                 .description
-                .contains("state-change or post-compaction")
+                .contains("state-change and post-compaction")
         );
     }
 

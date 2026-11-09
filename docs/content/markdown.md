@@ -54,8 +54,8 @@ Where no Unicode equivalent exists, Caudra falls back to readable ASCII rather
 than dropping the term. A subscript of `x \to \infty` has no subscript glyphs,
 so it renders as `lim_(x → ∞)`. A single symbol needs no grouping, so
 `x^\infty` gives `x^∞`, while `x^{AB}` keeps its parentheses as `x^(AB)`.
-Unknown commands render as their bare name, which is what makes `\sin`,
-`\log`, and `\det` come out right without listing every function.
+Unknown commands render as their bare name, so `\sin`,
+`\log`, and `\det` render correctly without a list of every function.
 
 Parentheses appear only where flattening to one line would otherwise change
 the reading. A fraction gets them because `\frac{a+b}{c}` collapses to a
@@ -86,8 +86,8 @@ maths. Whichever opens first wins.
 
 ## Diagrams
 
-A ```` ```mermaid ```` block holding a flowchart or a state diagram is laid out and drawn with
-box-drawing characters. Nothing is downloaded and no browser is involved, so
+Caudra draws a ```` ```mermaid ```` block containing a flowchart or state diagram with
+box-drawing characters. Rendering runs locally without downloads or a browser, so
 diagrams appear at the same speed as the rest of the reply.
 
 ````
@@ -125,11 +125,11 @@ Flowcharts start with `flowchart` or `graph`. Both keywords accept `TD`,
 | `<br/>` in a label | line break |
 | `%%`, `style`, `classDef`, `class`, `click`, `linkStyle`, front matter | accepted and skipped |
 
-A terminal cell cannot carry a distinct outline per shape, so upright shapes
-collapse onto square corners, round corners, and a doubled edge for
-subroutines. Decisions keep round corners and take `‹ ›` caps on their middle
-row, because a diagonal glyph meets the corner of its cell while `─` runs
-through the middle, so a drawn diamond never joins up.
+A terminal cell cannot show a distinct outline for every shape, so upright shapes
+use square corners, round corners, or a doubled edge for
+subroutines. Decisions use round corners with `‹ ›` caps on their middle
+row. A diagonal glyph meets the corner of its cell while `─` runs
+through the middle, so the edges of a drawn diamond would not join.
 
 Leaning shapes are drawn in full, with a side that steps one column per row:
 
@@ -147,9 +147,9 @@ flowchart LR
 └─────────────┘     └───────────┘
 ```
 
-A slant widens its node by one column per row of text, and the two rules end
-up offset from each other by the same amount. Edges stop hard against a slant
-rather than landing on it, since there is no junction glyph that joins a
+A slant widens its node by one column per row of text, and the top and bottom lines
+are offset from each other by the same amount. Edges stop at a slant
+without joining it because no junction glyph joins a
 diagonal to a line.
 
 State diagrams start with `stateDiagram` or `stateDiagram-v2` and reuse the
@@ -212,9 +212,9 @@ meets a box named after it, drawn inside the composite's frame. Colours from
 
 Anything outside these tables leaves the block as a highlighted code fence.
 Sequence diagrams, class diagrams, pie charts, nested subgraphs, and the forks
-and joins of state diagrams all fall back this way. A half-drawn diagram would be worse than the
-source, so Caudra draws only what it fully understands, and it waits for the
-closing fence before laying anything out.
+and joins of state diagrams all fall back this way. Caudra leaves unsupported
+diagrams as source rather than drawing only part of them. It waits for the
+closing fence before calculating the layout.
 
 Wide diagrams clip at the edges and mark each cut with `‹` or `›`. Hover one
 and scroll sideways, or press `Shift+Left` and `Shift+Right`, to pan it in
@@ -239,7 +239,7 @@ Interactive targets must use HTTP or HTTPS, include a host, and contain no contr
 
 The transcript draws pictures as thumbnails up to 16 rows tall. They appear on `view_image` and `image_generate` tool cards, for Markdown images such as `![plot](out/plot.png)`, and under a prompt you sent with attached images.
 
-A tool card rests with its picture open, inside a batch too, except in the compact view. A `view_image` call is a row with its picture under it, and a click on the row folds the picture or opens it again. To keep pictures folded until you click, add `view_image` to `[ui] always_collapsed`.
+A tool card shows its picture by default, including inside a batch, except in the compact view. A `view_image` call is a row with its picture under it, and a click on the row folds the picture or opens it again. To keep pictures folded until you click, add `view_image` to `[ui] always_collapsed`.
 
 Markdown images load only from local files. A relative path resolves against the session's working directory, and a `file:` URL works too. Caudra never fetches an image over the network, and a session on a remote workspace never reads this machine's disk. When a picture cannot be drawn, its alt text stays as a label.
 
@@ -269,14 +269,14 @@ screen. `Ctrl+X y` copies the latest assistant reply as Markdown. A copied table
 has its pipes, a heading has its `#`, and an equation has its `$` delimiters
 and LaTeX. Pasting into a file or a chat gives back what the model wrote.
 
-Rendering is lossy in both directions, so some constructs copy whole. Select
+Rendering does not preserve an exact correspondence between source and display, so some constructs copy whole. Select
 part of an equation, a table row, or a list marker and you get the entire
 construct, because half of `\frac{a}{b}` is not valid LaTeX. Touching any cell
 of a drawn diagram copies the whole fenced block, fence lines included, since
 no part of the artwork maps back to a slice of the source. Emphasis, headings,
 and inline code copy at character precision.
 
-A picture copies as Markdown that names it again, such as `![plot](out/plot.png)`.
+A picture copies as a Markdown image reference, such as `![plot](out/plot.png)`.
 
 The role prefix is part of the interface and never reaches the clipboard.
 

@@ -114,7 +114,7 @@ macro_rules! rule {
 
 rule!(TruncationConfig, TruncationPolicy, {
     max_attempts: u32 = 3, 1..=MAX_COUNT,
-        "Actual truncation-correction requests per externally initiated invocation, shared across truncation episodes.";
+        "Truncation-correction requests per externally initiated invocation, shared across truncation episodes.";
 });
 rule!(EmptyResponseConfig, EmptyResponsePolicy, {
     max_after_tools: u32 = 3, 1..=MAX_COUNT,
@@ -122,7 +122,7 @@ rule!(EmptyResponseConfig, EmptyResponsePolicy, {
     max_idle: u32 = 2, 1..=MAX_COUNT,
         "Empty-output continuations per episode without recent tool results.";
     max_barren: u32 = 1, 1..=MAX_COUNT,
-        "Continuations per episode after a response that carried no content at all. Clamped by the limit above; repeating an unchanged request is not a retry.";
+        "Continuations per episode after a response that carried no content at all. The limit above clamps it. Repeating an unchanged request does not count as a retry.";
     recent_tool_window: usize = 5, 1..=MAX_WINDOW,
         "Non-padding history messages inspected for recent tool results.";
 });

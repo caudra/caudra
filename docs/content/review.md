@@ -3,13 +3,13 @@ title: "Review"
 description: "Mark passages of a reply and send notes on them back."
 ---
 
-Review marks passages of a reply and attaches notes to them, then sends every note back as one prompt. Use it when part of an answer is wrong and the rest is fine, so you can point at the exact lines instead of describing them.
+Use Review to mark passages of a reply and attach notes to them, then send every note back as one prompt. Use it when part of an answer is wrong and the rest is fine, so you can point at the exact lines instead of describing them.
 
-For approving tool calls before they run, see [Permissions](/docs/permissions/). That is a different thing with a similar name.
+Approving tool calls before they run is separate from Review. See [Permissions](/docs/permissions/).
 
 ## Opening
 
-Three ways in:
+You can open Review in three ways:
 
 - `Ctrl+X r` opens the last assistant reply.
 - `/review` does the same from the command palette.
@@ -35,11 +35,11 @@ The modal shows the message with a caret.
 | `Ctrl+S` | Send every note to the prompt |
 | `Esc` | Clear the selection, or close |
 
-The mouse selects too. Drag across a passage, or double-click a word. Releasing the button copies what you selected.
+To select with the mouse, drag across a passage or double-click a word. Releasing the button copies what you selected.
 
 A `▌` marks the rows you are about to annotate. A `●` marks rows that already carry a note.
 
-The quote a note captures is the markdown that produced those rows, not the glyphs on screen, so lists and emphasis arrive intact.
+A note quotes the markdown that produced those rows rather than the displayed characters. This preserves lists and emphasis.
 
 ## Writing a note
 
@@ -49,7 +49,7 @@ You return to the passage view, where you can mark another range and repeat.
 
 ## Sending
 
-`Ctrl+S` compiles every note into one block and drops it in the prompt editor as a collapsed paste. Add any extra context, then press Enter to send. Nothing reaches the model until you do, so you can still delete the paste and start over.
+`Ctrl+S` combines every note into one block and puts it in the prompt editor as a collapsed paste. Add any extra context, then press Enter to send. Nothing reaches the model until you do, so you can still delete the paste and start over.
 
 The block looks like this:
 
@@ -75,6 +75,6 @@ Once sent, the transcript draws the block as a review card rather than raw tags.
 
 ## Notes across messages
 
-Notes collect until you send them. Press `Esc` to leave the modal, open a different message, and keep adding. Caudra reminds you how many are waiting.
+Notes remain pending until you send them. Press `Esc` to leave the modal, open a different message, and keep adding notes. Caudra reminds you how many are waiting.
 
 Starting a new session or loading another one drops pending notes, because the messages they point at are gone.
