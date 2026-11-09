@@ -1562,7 +1562,9 @@ mod tests {
     const INPUT_TEXT: &str = "prepared input";
     const INPUT_PREAMBLE: &str = "existing preamble";
     const SHELL_RESULT: &str = "shell result";
-    const REPLY_DEADLINE: Duration = Duration::from_secs(5);
+    /// Only catches a hang, with the caller's location. Each step persists the session, so on a
+    /// disk busy with other builds' fsyncs one takes many seconds while nothing is wrong.
+    const REPLY_DEADLINE: Duration = Duration::from_secs(60);
     const REMOTE_TARGET: &str = "the rebind target is a remote one";
     const STEP_NEVER_LANDED: &str = "the tab's step never landed";
     const RAN_DURING_RESTORE: &str =
