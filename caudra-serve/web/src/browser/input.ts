@@ -44,20 +44,30 @@ export function mouseButton(event: Pick<PointerEvent, "button" | "buttons">) {
   return HELD_BUTTONS.find(([, bit]) => event.buttons & bit)?.[0] ?? "none"
 }
 
+type ClientPoint = Pick<PointerEvent, "clientX" | "clientY">
+
+function near(from: ClientPoint, to: ClientPoint) {
+  return Math.hypot(to.clientX - from.clientX, to.clientY - from.clientY) <= CLICK_SLOP_PX
+}
+
 /** Counts clicks the way a browser does, because pointer events leave `detail` at 0: a press of
  * the same button soon after the last and close to it counts one more, a release carries its
- * press's count, and a move none. */
+ * press's count, and a move none. A release away from its press ends a drag, not a click, so
+ * the next press counts from one. */
 export function clickCounter() {
   let last: Pick<PointerEvent, "button" | "clientX" | "clientY" | "timeStamp"> | null = null
   let count = 0
   return (event: Pick<PointerEvent, "type" | "button" | "clientX" | "clientY" | "timeStamp">) => {
     if (event.type === "pointermove") return 0
-    if (event.type !== "pointerdown") return count
+    if (event.type !== "pointerdown") {
+      if (last && !near(last, event)) last = null
+      return count
+    }
     const again =
       last !== null &&
       last.button === event.button &&
       event.timeStamp - last.timeStamp <= CLICK_INTERVAL_MS &&
-      Math.hypot(event.clientX - last.clientX, event.clientY - last.clientY) <= CLICK_SLOP_PX
+      near(last, event)
     const { button, clientX, clientY, timeStamp } = event
     count = again ? count + 1 : 1
     last = { button, clientX, clientY, timeStamp }

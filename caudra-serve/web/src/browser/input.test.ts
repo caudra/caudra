@@ -94,7 +94,8 @@ describe("browser input coordinates", () => {
     ["a press after the interval", [PRESS, { ...PRESS, timeStamp: CLICK_INTERVAL_MS + 1 }], [1, 1]],
     ["a press past the slop", [PRESS, { ...PRESS, clientX: CLICK_SLOP_PX + 1 }], [1, 1]],
     ["a press of another button", [PRESS, { ...PRESS, button: 2 }], [1, 1]],
-    ["releases and a move", [PRESS, RELEASE, PRESS, RELEASE, MOVE], [1, 1, 2, 2, 0]]
+    ["releases and a move", [PRESS, RELEASE, PRESS, RELEASE, MOVE], [1, 1, 2, 2, 0]],
+    ["a drag", [PRESS, { ...RELEASE, clientX: CLICK_SLOP_PX + 1 }, PRESS], [1, 1, 1]]
   ])("counts clicks over %s", (_, events, expected) => {
     const countClick = clickCounter()
     expect(events.map(countClick)).toEqual(expected)
