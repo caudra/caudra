@@ -2432,6 +2432,7 @@ enum Wake {
     InputGone,
     Ui(UiAction),
     Agent(usize, Box<caudra_agent::Envelope>),
+    PersonPrompted(usize),
     Boundary(usize, Box<SessionSnapshot>),
     Control(usize, Box<RuntimeRequest>),
     Automation(usize, Box<AutomationEvent>),
@@ -3240,6 +3241,11 @@ impl<'t> EventLoop<'t> {
             if !run_finished.is_disconnected() {
                 sel = sel.recv(run_finished, |_| Some(Wake::RunFinished));
             }
+            if !rt.handles.person_prompts.is_disconnected() {
+                sel = sel.recv(&rt.handles.person_prompts, move |res| {
+                    res.ok().map(|()| Wake::PersonPrompted(i))
+                });
+            }
             if !rt.handles.agent_rx.is_disconnected() {
                 sel = rt.handles.agent_rx.select(sel, move |res| {
                     res.ok().map(|event| match event {
@@ -3269,6 +3275,7 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
+            Wake::PersonPrompted(i) => self.sessions[i].app.rearm_background(),
             Wake::Boundary(i, snapshot) => {
                 if let Some(actions) = self.sessions[i].follow_session_boundary(&snapshot) {
                     self.dispatch(i, actions);
@@ -6747,7 +6754,9 @@ mod tests {
     use caudra_agent::session::scheduler::{STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_FAILED};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
-    use caudra_agent::{AgentMode, McpSnapshotReader, QueueItemId, SubagentInfo, ToolDoneEvent};
+    use caudra_agent::{
+        AgentMode, McpSnapshotReader, PromptAdmission, QueueItemId, SubagentInfo, ToolDoneEvent,
+    };
     use caudra_automation::event::InputKind;
     use caudra_config::providers::{Protocol, ProviderDef};
     use caudra_config::sandbox::Revision;
@@ -9095,6 +9104,40 @@ mod tests {
             (main_chat_texts(tab), tab.app.run_id),
             (vec![KEPT_PROMPT.to_owned()], boundary),
             "{FOREIGN_REWIND_UNSHOWN}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    #[test]
+    fn a_prompt_another_controller_queues_lifts_the_hold_a_cancel_left() {
+        const HOLD_KEPT: &str =
+            "a prompt another controller queues must lift a cancel's hold as a typed one does";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        event_loop.sessions[0].app.automatic_wakes_suppressed = true;
+
+        from_another_controller(&mut event_loop, |reply| {
+            ControlRequest::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Draft(QueuedMessage {
+                    text: KEPT_PROMPT.into(),
+                    images: Vec::new(),
+                    mentions: Vec::new(),
+                    commits: Vec::new(),
+                    paste_ranges: Vec::new(),
+                }),
+                admission: PromptAdmission::Queue,
+                controller: None,
+                reply,
+            })
+        });
+        let _ = event_loop.drain_channels().unwrap();
+
+        assert!(
+            !event_loop.sessions[0].app.automatic_wakes_suppressed,
+            "{HOLD_KEPT}"
         );
         event_loop.sessions.remove(0).handles.cancel();
     }

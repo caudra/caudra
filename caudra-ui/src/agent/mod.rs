@@ -157,6 +157,8 @@ pub(crate) struct AgentHandles {
     closing: Option<(smol::Task<()>, StopFence)>,
     /// What each restore the session's runtime stored left, for the tab to follow.
     restore_reports: flume::Receiver<RestoreReport>,
+    /// Wakes the tab when another controller queued a person's prompt.
+    pub(crate) person_prompts: flume::Receiver<()>,
     /// What the session's runtime left reconciling the record at start, for the tab to take up.
     reconcile_reports: flume::Receiver<ReconcileReport>,
     /// What the session's runtime reports of its delivery saves and its stops.
@@ -253,6 +255,8 @@ impl AgentHandles {
         let run_publisher = tab.runtime.run_starts.clone();
         let (reports, restore_reports) = flume::unbounded();
         tab.runtime.restore_reports = Some(reports);
+        let (prompted, person_prompts) = flume::bounded(1);
+        tab.runtime.person_prompts = Some(prompted);
         let (reconciled, reconcile_reports) = flume::bounded(1);
         tab.runtime.reconcile_reports = Some(reconciled);
         let (reported, delivery_reports) = flume::unbounded();
@@ -336,6 +340,7 @@ impl AgentHandles {
             background_wake,
             closing: None,
             restore_reports,
+            person_prompts,
             reconcile_reports,
             delivery_reports,
             committed_selection: None,

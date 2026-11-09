@@ -19,6 +19,8 @@ pub struct RunCancels {
     /// them can tell the session moved on since.
     task_epoch: AtomicU64,
     control: ConversationControl,
+    /// Only the ids the client shows are issued, never the one after the running run.
+    client_issues: bool,
 }
 
 #[derive(Default)]
@@ -43,12 +45,6 @@ struct RunState {
     boundary: u64,
 }
 
-impl RunState {
-    fn last_issued(&self) -> u64 {
-        self.issued.max(self.min_run_id)
-    }
-}
-
 /// The cancel registration of one run, retired on drop.
 pub struct ArmedRun {
     cancels: Arc<RunCancels>,
@@ -57,6 +53,15 @@ pub struct ArmedRun {
 }
 
 impl RunCancels {
+    /// The cancels of a session whose client numbers the runs it shows, as a tab does: a cancel
+    /// naming a run it has not shown yet is refused instead of waiting for that run.
+    pub fn issued_by_client() -> Self {
+        Self {
+            client_issues: true,
+            ..Self::default()
+        }
+    }
+
     /// The running conversation's live switch and retry-now wake.
     pub fn control(&self) -> &ConversationControl {
         &self.control
@@ -76,7 +81,7 @@ impl RunCancels {
         self.runs.insert(run_id, trigger);
         state.current = Some(run_id);
         state.automatic = automatic;
-        state.issued = state.issued.max(run_id + 1);
+        state.issued = state.issued.max(self.issued_after(run_id));
         state.handed_out = state.handed_out.max(run_id);
         state.reserved = None;
         drop(state);
@@ -95,7 +100,7 @@ impl RunCancels {
         let (trigger, token) = CancelToken::new();
         let mut state = self.lock();
         self.runs.insert(run_id, trigger);
-        state.issued = state.issued.max(run_id + 1);
+        state.issued = state.issued.max(self.issued_after(run_id));
         state.handed_out = state.handed_out.max(run_id);
         drop(state);
         ArmedRun {
@@ -155,7 +160,7 @@ impl RunCancels {
                     current: state.current,
                 };
             }
-            CancelTarget::Run(run_id) if run_id > state.last_issued() => {
+            CancelTarget::Run(run_id) if run_id > self.last_issued(&state) => {
                 return CancelOutcome::NotIssued;
             }
             CancelTarget::Run(run_id) => CancelOutcome::Cancelled { run_id },
@@ -267,6 +272,20 @@ impl RunCancels {
     /// takes up before it starts another.
     pub fn boundary(&self) -> u64 {
         self.lock().boundary
+    }
+
+    /// The last id issued once `run_id` arms: the one after it, which whatever starts next
+    /// takes, unless the client issues its own.
+    fn issued_after(&self, run_id: u64) -> u64 {
+        run_id + u64::from(!self.client_issues)
+    }
+
+    fn last_issued(&self, state: &RunState) -> u64 {
+        if self.client_issues {
+            state.issued
+        } else {
+            state.issued.max(state.min_run_id)
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, RunState> {

@@ -2563,6 +2563,10 @@ pub struct TabRuntime {
     /// Why the front end refuses what a person submits now, such as a network change its
     /// sandbox is making, or a goal while a choice waits on a person.
     pub submission_refusal: Option<SubmissionRefusal>,
+    /// Where the session tells the front end that another controller queued a person's
+    /// prompt, which lifts the hold a cancel left on the next turn, as a prompt typed in the
+    /// front end does.
+    pub person_prompts: Option<Sender<()>>,
     /// Starts the session without background tasks, as a front end that exits once its work
     /// is done asks.
     pub without_background: bool,
@@ -2711,6 +2715,8 @@ pub struct InteractiveHandle {
     vacate_hook: Option<Arc<dyn VacateHook>>,
     /// See [`TabRuntime::submission_refusal`].
     submission_refusal: Option<SubmissionRefusal>,
+    /// See [`TabRuntime::person_prompts`].
+    person_prompts: Option<Sender<()>>,
     mode_route: Arc<InteractiveModeRoute>,
     transition_tx: flume::Sender<TransitionRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
@@ -5123,6 +5129,11 @@ impl InteractiveHandle {
                             run_id: next_run,
                         }),
                 };
+                if outcome.is_ok()
+                    && let Some(person_prompts) = &self.person_prompts
+                {
+                    let _ = person_prompts.try_send(());
+                }
                 let outcome = match outcome {
                     Err(ControlError::Closed) => Ok(QueueOutcome::Refused(QueueRefusal::Closed)),
                     outcome => outcome,
@@ -5294,6 +5305,7 @@ impl InteractiveHandle {
             restore_guard: None,
             vacate_hook: None,
             submission_refusal: None,
+            person_prompts: None,
             mode_route: Arc::default(),
             transition_tx,
             remote_workspace: None,
@@ -7225,7 +7237,11 @@ async fn spawn_prepared_session(
     let answers = Arc::new(AnswerBroker::default());
     let answer_rx = Arc::clone(&answers);
     let (cancel_tx, cancel_rx) = flume::bounded::<()>(1);
-    let cancels = Arc::new(RunCancels::default());
+    let cancels = Arc::new(if params.tab.model.is_some() {
+        RunCancels::issued_by_client()
+    } else {
+        RunCancels::default()
+    });
     let task_conversations = Arc::new(TaskConversations::default());
     let prompted_plan = Arc::new(ArcSwapOption::empty());
     let choices = SessionChoices::new(&params, &model, &state_dir);
@@ -9841,6 +9857,7 @@ async fn spawn_prepared_session(
         restore_guard: params.tab.restore_guard.clone(),
         vacate_hook: params.tab.vacate_hook.clone(),
         submission_refusal: host_submission_refusal,
+        person_prompts: params.tab.person_prompts.clone(),
         mode_route,
         transition_tx,
         remote_workspace,
@@ -16641,6 +16658,76 @@ return { report: first.output };
                 [PROMPT, SECOND_PROMPT, RETRIED_PROMPT]
             );
         });
+    }
+
+    /// A tab numbers the runs it shows, so its runtime refuses a cancel naming the run after
+    /// the last one it started, running or ended, and the run that takes that id goes
+    /// uncancelled.
+    #[test_case(true ; "while_it_runs")]
+    #[test_case(false ; "after_it_ended")]
+    fn a_tab_refuses_a_cancel_naming_a_run_it_has_not_shown(running: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                handed: true,
+                ..WorkflowSession::new(false)
+            };
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            let first = handle.cancels.current().unwrap();
+            let cancel_next = || {
+                command(&handle, |reply| SessionCommand::CancelRun {
+                    target: CancelTarget::Run(first + 1),
+                    reply,
+                })
+            };
+
+            let mut refused = None;
+            if running {
+                refused = Some(cancel_next().await.unwrap());
+            }
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            if !running {
+                refused = Some(cancel_next().await.unwrap());
+            }
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(refused, Some(CancelOutcome::NotIssued));
+            assert_eq!(session.provider.user_prompts(), [PROMPT, SECOND_PROMPT]);
+        });
+    }
+
+    /// A prompt another controller queues tells the tab, which lifts the hold a cancel left
+    /// on its next turn; a refused one tells it nothing, so a failed stop is never rearmed past.
+    #[test_case(PROMPT, false => true ; "a_queued_prompt")]
+    #[test_case(BLANK_PROMPT, false => false ; "a_refused_prompt")]
+    #[test_case(PROMPT, true => false ; "a_prompt_while_its_stop_failed")]
+    fn a_controller_prompt_tells_the_tab(text: &str, stop_failed: bool) -> bool {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let _queue = handle.take_queue();
+        let (prompted, person_prompts) = flume::bounded(1);
+        handle.person_prompts = Some(prompted);
+        if stop_failed {
+            let latch = StopLatch::default();
+            latch.settle_for_test(false);
+            handle.submission_refusal = Some(Arc::new(move |_| latch.refusal()));
+        }
+
+        queue_request(&handle, |reply| QueueRequest::Submit {
+            prompt: QueuePrompt::Prepared(Box::new(prompt(text))),
+            admission: PromptAdmission::Queue,
+            controller: None,
+            reply,
+        })
+        .unwrap();
+
+        person_prompts.try_recv().is_ok()
     }
 
     #[test]
