@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use caudra_grab::grab_scope;
 use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
@@ -91,9 +92,31 @@ pub struct LinkStatus {
     pub allow_new_sessions: bool,
     /// Set per tab: the process's links do not know which tab is looking.
     pub private: bool,
+    /// Whether a client ever connected to this process. The chip waits for
+    /// the first one and stays after it leaves.
+    pub clients_seen: bool,
+}
+
+/// Remembers, for one process, whether any hub ever had a client.
+#[derive(Default)]
+pub struct ClientsSeen(AtomicBool);
+
+impl ClientsSeen {
+    pub fn note(&self, status: LinkStatus) -> LinkStatus {
+        let connected = status.clients() > 0;
+        let clients_seen = self.0.fetch_or(connected, Ordering::Relaxed) || connected;
+        LinkStatus {
+            clients_seen,
+            ..status
+        }
+    }
 }
 
 impl LinkStatus {
+    fn clients(&self) -> usize {
+        self.hubs.iter().map(|hub| hub.clients).sum()
+    }
+
     /// The status bar chip. A private tab says so whatever the links are
     /// doing, because nothing reaches it either way.
     pub fn label(&self) -> String {
@@ -109,7 +132,7 @@ impl LinkStatus {
             LinkCondition::Off => OFF.to_owned(),
             LinkCondition::Paused => PAUSED.to_owned(),
             LinkCondition::Offline => OFFLINE.to_owned(),
-            LinkCondition::Connected => client_count(self.hubs.iter().map(|hub| hub.clients).sum()),
+            LinkCondition::Connected => client_count(self.clients()),
         };
         format!("{LABEL_PREFIX}{condition}")
     }
@@ -396,8 +419,9 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::{
-        ALLOWED, HubPhase, LinkCondition, LinkModal, LinkStatus, LinkedHub, NEW_SESSIONS, NO_HUBS,
-        NONE, NOT_ALLOWED, PERMISSION_CAP, PRIVATE_TAB, ROOTS, SERVICES, client_count,
+        ALLOWED, ClientsSeen, HubPhase, LinkCondition, LinkModal, LinkStatus, LinkedHub,
+        NEW_SESSIONS, NO_HUBS, NONE, NOT_ALLOWED, PERMISSION_CAP, PRIVATE_TAB, ROOTS, SERVICES,
+        client_count,
     };
 
     const WIDTH: u16 = 140;
@@ -432,6 +456,7 @@ pub(crate) mod tests {
             permission_cap: CAP.to_owned(),
             allow_new_sessions: false,
             private: false,
+            clients_seen: true,
         }
     }
 
@@ -487,6 +512,35 @@ pub(crate) mod tests {
             ..status()
         };
         assert_eq!(status.label(), expected);
+    }
+
+    fn with_clients(clients: usize) -> LinkStatus {
+        LinkStatus {
+            condition: if clients > 0 {
+                LinkCondition::Connected
+            } else {
+                LinkCondition::Offline
+            },
+            hubs: vec![LinkedHub {
+                label: HUB.to_owned(),
+                phase: HubPhase::Connected,
+                clients,
+            }],
+            clients_seen: false,
+            ..status()
+        }
+    }
+
+    #[test_case(&[0, 0], &[false, false]; "never_connected")]
+    #[test_case(&[0, 1, 0, 0], &[false, true, true, true]; "stays_after_the_client_leaves")]
+    #[test_case(&[2, 0], &[true, true]; "seen_from_the_first_status")]
+    fn a_process_remembers_that_a_client_connected(clients: &[usize], seen: &[bool]) {
+        let latch = ClientsSeen::default();
+        let noted: Vec<bool> = clients
+            .iter()
+            .map(|&count| latch.note(with_clients(count)).clients_seen)
+            .collect();
+        assert_eq!(noted, seen);
     }
 
     #[test]
