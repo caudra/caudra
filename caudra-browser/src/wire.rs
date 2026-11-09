@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::discover::{Flavor, Found};
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 1;
+pub const STREAM_PROTOCOL_VERSION: u32 = 2;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -116,6 +116,43 @@ pub struct PickerOption {
     pub label: String,
     pub disabled: bool,
     pub group: Option<String>,
+}
+
+/// The part of the shown page a [`ClientMessage::Screenshot`] takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ShotArea {
+    Visible,
+    /// The whole page, up to [`crate::render::MAX_FULL_PAGE_HEIGHT`] CSS pixels tall.
+    Full,
+    /// A rectangle of the viewport, in viewport CSS pixels.
+    Region {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+}
+
+/// A screenshot of the shown page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shot {
+    /// `image/png`, or `image/jpeg` for a page too large as a PNG.
+    pub mime: String,
+    /// Base64 of the image.
+    pub data: String,
+    pub width: u32,
+    pub height: u32,
+    /// Image pixels per CSS pixel.
+    pub scale: f64,
+    /// The captured part of the page in document CSS pixels: `x`, `y`, width and height.
+    pub clip: [f64; 4],
 }
 
 /// How a viewer shows its tab. Each kind is a socket of its own, and every kind counts as watching
@@ -360,6 +397,15 @@ pub enum ServerMessage {
         payload: Option<Value>,
         error: Option<String>,
     },
+    /// The answer to a [`ClientMessage::Screenshot`]. `context` describes the elements in the
+    /// shot and comes from the page: untrusted. It is `None` when the page did not answer.
+    Screenshot {
+        tab: String,
+        area: ShotArea,
+        shot: Option<Shot>,
+        context: Option<Value>,
+        error: Option<String>,
+    },
     /// Chromium stopped and started again; tabs reopened by URL.
     Restarted {
         reason: String,
@@ -549,6 +595,11 @@ pub enum ClientMessage {
     /// Grab mode: hovering highlights, a click picks an element instead of reaching the page.
     Grab {
         on: bool,
+    },
+    /// Captures `area` of the shown page, with the elements in it. Reads the tab without
+    /// claiming it, so it works while the agent drives the tab.
+    Screenshot {
+        area: ShotArea,
     },
     /// The option the user chose in the [`Picker`].
     Pick {
@@ -775,6 +826,8 @@ mod tests {
     #[test_case(json!({"type": "ack", "seq": 3}), ClientMessage::Ack { seq: 3 } ; "ack")]
     #[test_case(json!({"type": "mouse", "event": "mousePressed", "x": 1.0, "y": 2.0, "button": "left", "clickCount": 1}), ClientMessage::Mouse { event: MouseEvent::Pressed, x: 1.0, y: 2.0, button: MouseButton::Left, buttons: 0, click_count: 1, modifiers: 0 } ; "mouse")]
     #[test_case(json!({"type": "takeControl"}), ClientMessage::TakeControl ; "unit")]
+    #[test_case(json!({"type": "screenshot", "area": {"kind": "full"}}), ClientMessage::Screenshot { area: ShotArea::Full } ; "screenshot_full_page")]
+    #[test_case(json!({"type": "screenshot", "area": {"kind": "region", "x": 1.0, "y": 2.0, "width": 30.0, "height": 40.0}}), ClientMessage::Screenshot { area: ShotArea::Region { x: 1.0, y: 2.0, width: 30.0, height: 40.0 } } ; "screenshot_region")]
     fn client_messages_parse(value: Value, expected: ClientMessage) {
         assert_eq!(
             serde_json::from_value::<ClientMessage>(value).unwrap(),
@@ -782,10 +835,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_unknown_field_is_refused() {
-        let parsed =
-            serde_json::from_value::<ClientMessage>(json!({"type": "ack", "seq": 1, "x": 0}));
-        assert!(parsed.is_err());
+    #[test_case(json!({"type": "ack", "seq": 1, "x": 0}) ; "message")]
+    #[test_case(json!({"type": "screenshot", "area": {"kind": "region", "x": 0.0, "y": 0.0, "width": 9.0, "height": 9.0, "scale": 2.0}}) ; "shot_area")]
+    fn an_unknown_field_is_refused(value: Value) {
+        assert!(serde_json::from_value::<ClientMessage>(value).is_err());
     }
 }

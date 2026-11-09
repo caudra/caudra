@@ -13,6 +13,7 @@ const WARNING = "w8a warning line"
 const ERROR = "w8a uncaught boom"
 const LOG_BUTTON = { x: 141, y: 38 }
 const SAVE_BUTTON = { x: 141, y: 94 }
+const SAVE_MARGIN = { x: 135, y: 28 }
 const SELECTED = "Text selected in the built-in browser"
 const COPIED_TEXT = "Copied the text"
 const FIXTURE = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grab fixture</title><style>body{margin:0;padding:16px;font:16px system-ui;background:#fafafa;color:#222}button{display:block;box-sizing:border-box;width:250px;height:44px;margin:0 0 12px;font:16px system-ui}</style></head><body><button id="log" onclick="console.info('${INFO}');console.warn('${WARNING}');setTimeout(()=>{throw new Error('${ERROR}')})">Log messages</button><button id="save" class="save">Save changes</button></body></html>`
@@ -28,6 +29,17 @@ async function canvasClick(page: Page, at: { x: number; y: number }, phone: bool
   const position = { x: (at.x * box.width) / logical, y: (at.y * box.width) / logical }
   if (phone) await canvas.tap({ position })
   else await canvas.click({ position, modifiers: shift ? ["Shift"] : [] })
+}
+
+async function dragArea(page: Page, from: { x: number; y: number }, to: { x: number; y: number }) {
+  const box = (await page.getByTestId("browser-canvas").boundingBox())!
+  const logical = await page.getByTestId("browser-canvas").evaluate((element) => Number(element.style.aspectRatio.split("/")[0]))
+  const client = (at: { x: number; y: number }) => [box.x + (at.x * box.width) / logical, box.y + (at.y * box.width) / logical] as const
+  await expect(page.getByTestId("browser-area-select")).toBeVisible()
+  await page.mouse.move(...client(from))
+  await page.mouse.down()
+  await page.mouse.move(...client(to), { steps: 4 })
+  await page.mouse.up()
 }
 
 async function fixture() {
@@ -55,8 +67,14 @@ test("browser grabs an element into the composer and shows the page console", as
   const errors: string[] = []
   const grabbed: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
+  const shots: { kind: string; match?: string; selectors: string[] }[] = []
   page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
-    if (typeof payload !== "string" || !payload.startsWith('{"type":"grab"')) return
+    if (typeof payload !== "string") return
+    if (payload.startsWith('{"type":"screenshot"')) {
+      const { area, context } = JSON.parse(payload)
+      shots.push({ kind: area.kind, match: context?.match?.selector, selectors: context?.elements.map((element: { selector: string }) => element.selector) ?? [] })
+    }
+    if (!payload.startsWith('{"type":"grab"')) return
     const message = JSON.parse(payload)
     grabbed.push(message.payload?.selector ?? `error: ${message.error}`)
   }))
@@ -163,10 +181,33 @@ test("browser grabs an element into the composer and shows the page console", as
     await page.emulateMedia({ colorScheme: "dark" })
     await shot(page, `${info.project.name}-w8a-grabbed-dark`)
     await page.emulateMedia({ colorScheme: "light" })
-    await added.getByRole("button", { name: "Open chat" }).click()
+
+    const screenshot = page.getByRole("button", { name: "Screenshot", exact: true })
+    await screenshot.click()
+    await page.getByRole("menuitem", { name: "Visible page" }).click()
+    await expect(page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })).toBeVisible()
+    await expect.poll(() => shots.map((taken) => taken.kind)).toEqual(["visible"])
+    expect(shots[0].selectors).toContain("#save")
+    await screenshot.click()
+    await page.getByRole("menuitem", { name: "Select area" }).click()
+    const selecting = page.getByRole("status").filter({ hasText: "Drag over the page" })
+    await expect(selecting).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(selecting).toHaveCount(0)
+    await screenshot.click()
+    await page.getByRole("menuitem", { name: "Select area" }).click()
+    await dragArea(page, { x: SAVE_BUTTON.x - SAVE_MARGIN.x, y: SAVE_BUTTON.y - SAVE_MARGIN.y }, { x: SAVE_BUTTON.x + SAVE_MARGIN.x, y: SAVE_BUTTON.y + SAVE_MARGIN.y })
+    const area = page.locator("[data-sonner-toast]").filter({ hasText: "selected area with its elements" })
+    await expect(area).toBeVisible()
+    await expect.poll(() => shots.map((taken) => taken.kind)).toEqual(["visible", "region"])
+    expect(shots[1].match).toBe("#save")
+    await shot(page, `${info.project.name}-w8a-screenshot`)
+    await area.getByRole("button", { name: "Open chat" }).click()
 
     const chips = page.getByTestId("context-chip")
     await expect(chips.filter({ hasText: "Console error" })).toHaveCount(1)
+    await expect(chips.filter({ hasText: "Screenshot elements" })).toHaveCount(2)
+    await expect(page.getByTestId("attachment-chip").filter({ hasText: "Screenshot of" })).toHaveCount(2)
     await expect(chips.filter({ hasText: "Selection:" })).toHaveCount(phone ? 0 : 1)
     await expect(chips.filter({ hasText: /#log/ }).first()).toHaveCount(phone ? 0 : 1)
     await expect(chips.filter({ hasText: /save/ }).first()).toContainText(app.url)

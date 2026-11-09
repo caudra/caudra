@@ -3,7 +3,7 @@ import { toast } from "sonner"
 import type { FrameMenu } from "./dom-messages"
 import type { DomTarget } from "./schema"
 
-const MENU_ITEM =
+export const MENU_ITEM =
   "flex min-h-11 cursor-default items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40 sm:min-h-8"
 export const COPIED_LINK = "Copied the link"
 export const COPIED_TEXT = "Copied the text"

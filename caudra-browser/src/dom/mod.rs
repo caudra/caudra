@@ -23,6 +23,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::BrowserError;
 use crate::cdp::Event;
+use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, CAPTURE_DEADLINE, ViewerSession};
 use crate::viewer::{
@@ -215,6 +216,8 @@ struct DomViewer {
     /// When the copy falls back for want of a snapshot.
     snapshot_due: Option<Instant>,
     capturing: Option<JoinHandle<Vec<Region>>>,
+    /// The screenshot under way, which the loop awaits beside its socket.
+    shooting: Option<JoinHandle<ServerMessage>>,
     out: mpsc::UnboundedSender<Outgoing>,
 }
 
@@ -249,6 +252,7 @@ pub async fn run(
         held: false,
         snapshot_due: None,
         capturing: None,
+        shooting: None,
         out,
     };
     dom.send(&ServerMessage::Hello {
@@ -279,6 +283,9 @@ pub async fn run(
             _ = regions.tick() => dom.capture_regions(),
             captured = viewer::finished(&mut dom.capturing) => if let Ok(captured) = captured {
                 dom.on_regions(captured);
+            },
+            shot = viewer::finished(&mut dom.shooting) => if let Ok(shot) = shot {
+                dom.send(&shot);
             },
         }
     }
@@ -687,6 +694,12 @@ impl DomViewer {
                 let picked = self.browser.unless_dialog(tab, self.grab(&target)).await;
                 self.send(&picked.unwrap_or_else(|| viewer::grab_error(GRAB_FAILED.to_owned())));
             }
+            ClientMessage::Screenshot { area } => screenshot::start(
+                &mut self.shooting,
+                self.attached.as_ref().map(|attached| &attached.session),
+                area,
+                self.viewport.dpr,
+            )?,
             ClientMessage::Ack { .. } => {}
             _ => self.send(&ServerMessage::Error {
                 message: NOT_FOR_DOM.to_owned(),

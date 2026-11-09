@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react"
 import type { BrowserFallback } from "@/store/browser"
+import { AreaSelect } from "./area-select"
 import { DomMenu } from "./dom-menu"
 import {
   frameQueue,
@@ -61,7 +62,8 @@ export default function DomView({
   enabled,
   selection,
   grab,
-  quote
+  quote,
+  area
 }: BrowserViewProps & { dom: DomViewConnection }) {
   const frame = useRef<HTMLIFrameElement>(null)
   const [url, setUrl] = useState<string | null>(null)
@@ -176,6 +178,15 @@ export default function DomView({
             sandbox="allow-scripts"
           />
           {grabbing && hover && <Highlight {...hover} />}
+          {area && (
+            <AreaSelect
+              control={area}
+              page={() => {
+                const rect = frame.current?.getBoundingClientRect()
+                return rect ? { rect, viewport: { width: rect.width, height: rect.height } } : null
+              }}
+            />
+          )}
           {menu && (
             <DomMenu
               menu={menu}

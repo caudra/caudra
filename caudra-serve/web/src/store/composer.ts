@@ -14,6 +14,7 @@ import {
   hasPrompt,
   promptBlocks,
   promptLabel,
+  type Attachment,
   type Context,
   type Draft,
   type Delivery
@@ -64,6 +65,8 @@ export interface ComposerState {
   findFiles: FileProvider
   setDraft: (sessionId: string, draft: Draft) => void
   addContext: (sessionId: string, context: Context) => boolean
+  /** Adds every one of `attachments` to the draft, or none when the draft would be refused. */
+  addAttachments: (sessionId: string, attachments: Attachment[]) => boolean
   submitDraft: (sessionId: string, draft: Draft, delivery: Delivery) => boolean
   setDelivery: (delivery: Delivery) => void
 }
@@ -157,8 +160,16 @@ export function createComposerSlice(
           )
         )
           return true
-        const next = { ...draft, attachments: [...draft.attachments, contextAttachment(context)] }
-        const refusal = context.text.trim() ? draftRefusal(next) : EMPTY_CONTEXT
+        if (!context.text.trim()) {
+          toast.error(EMPTY_CONTEXT)
+          return false
+        }
+        return get().addAttachments(sessionId, [contextAttachment(context)])
+      },
+      addAttachments: (sessionId, attachments) => {
+        const draft = get().drafts[sessionId] ?? EMPTY_DRAFT
+        const next = { ...draft, attachments: [...draft.attachments, ...attachments] }
+        const refusal = draftRefusal(next)
         if (refusal) {
           toast.error(refusal)
           return false

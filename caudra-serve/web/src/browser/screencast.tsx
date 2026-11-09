@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
+import { AreaSelect, type AreaControl } from "./area-select"
 import type { Frame } from "./client"
 import {
   clickCounter,
@@ -39,6 +40,8 @@ export type BrowserViewProps = {
   grab?: GrabControl
   /** Adds text from the page to the composer, null without a session. */
   quote?: ((text: string) => void) | null
+  /** Set while the user drags out a screenshot's area. */
+  area?: AreaControl | null
 }
 
 export default function Screencast({
@@ -48,7 +51,8 @@ export default function Screencast({
   enabled,
   cursor,
   selection,
-  grab
+  grab,
+  area
 }: BrowserViewProps) {
   const grabbing = grab?.on ?? false
   const stage = useRef<HTMLDivElement>(null)
@@ -311,6 +315,17 @@ export default function Screencast({
           onPointerMove={(event) => mouse(event, "mouseMoved")}
           onContextMenu={(event) => event.preventDefault()}
         />
+        {area && (
+          <AreaSelect
+            control={area}
+            page={() =>
+              canvas.current && {
+                rect: canvas.current.getBoundingClientRect(),
+                viewport: viewport.current
+              }
+            }
+          />
+        )}
         {cursor && (
           <div className="browser-agent-action" role="status">
             Agent: {cursor.action} at {Math.round(cursor.x)}, {Math.round(cursor.y)}

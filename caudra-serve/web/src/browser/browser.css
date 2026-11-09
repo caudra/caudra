@@ -264,6 +264,20 @@
 .browser-grabbing {
   cursor: crosshair;
 }
+.browser-area-select {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
+}
+.browser-area-box {
+  position: absolute;
+  border: 1px solid var(--primary);
+  box-shadow: 0 0 0 100vmax rgb(0 0 0 / 0.35);
+  pointer-events: none;
+}
 .browser-agent-action {
   pointer-events: none;
   position: absolute;

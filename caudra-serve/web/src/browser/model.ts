@@ -13,7 +13,8 @@ const PASSIVE_MESSAGES = new Set<ClientMessage["type"]>([
   "closeTab",
   "takeControl",
   "release",
-  "domGrab"
+  "domGrab",
+  "screenshot"
 ])
 
 export function selectedProject(

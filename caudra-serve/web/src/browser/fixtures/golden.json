@@ -1,10 +1,10 @@
 {
-  "protocol": 1,
+  "protocol": 2,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 1,
+      "protocol": 2,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -126,6 +126,50 @@
       "error": null
     },
     {
+      "type": "screenshot",
+      "tab": "8A1F",
+      "area": {
+        "kind": "region",
+        "x": 10.0,
+        "y": 20.0,
+        "width": 100.0,
+        "height": 50.0
+      },
+      "shot": {
+        "mime": "image/png",
+        "data": "iVBORw0KGgo=",
+        "width": 200,
+        "height": 100,
+        "scale": 2.0,
+        "clip": [
+          10.0,
+          340.0,
+          100.0,
+          50.0
+        ]
+      },
+      "context": {
+        "url": "http://localhost:5173/",
+        "elements": [
+          {
+            "tag": "button",
+            "selector": "#save"
+          }
+        ]
+      },
+      "error": null
+    },
+    {
+      "type": "screenshot",
+      "tab": "8A1F",
+      "area": {
+        "kind": "full"
+      },
+      "shot": null,
+      "context": null,
+      "error": "the page navigated while it was being captured"
+    },
+    {
       "type": "restarted",
       "reason": "Chromium exited"
     },
@@ -139,7 +183,7 @@
     },
     {
       "type": "hello",
-      "protocol": 1,
+      "protocol": 2,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -298,6 +342,22 @@
     {
       "type": "grab",
       "on": true
+    },
+    {
+      "type": "screenshot",
+      "area": {
+        "kind": "visible"
+      }
+    },
+    {
+      "type": "screenshot",
+      "area": {
+        "kind": "region",
+        "x": 10.0,
+        "y": 20.0,
+        "width": 100.0,
+        "height": 50.0
+      }
     },
     {
       "type": "pick",

@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 1
+export const STREAM_PROTOCOL_VERSION = 2
 export const FRAME_FORMAT_VERSION = 1
 
 /** The canvas, video and frame nodes one DOM viewer paints from captures: `MAX_REGIONS` in `caudra-browser/src/dom/mod.rs`. */
@@ -82,6 +82,19 @@ export const domInputSchema = z.discriminatedUnion("kind", [
   }),
 ])
 
+/** The part of the shown page a screenshot takes. A region is in viewport CSS pixels. */
+export const shotAreaSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("visible") }),
+  z.strictObject({ kind: z.literal("full") }),
+  z.strictObject({ kind: z.literal("region"), x: z.number(), y: z.number(), width: z.number(), height: z.number() }),
+])
+
+/** `scale` is image pixels per CSS pixel, and `clip` the captured part of the page in document CSS pixels. */
+const shotSchema = z.strictObject({
+  mime: z.enum(["image/png", "image/jpeg"]), data: z.string(), width: natural, height: natural, scale: z.number(),
+  clip: z.tuple([z.number(), z.number(), z.number(), z.number()]),
+})
+
 export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("hello"), protocol: natural, frameFormat: natural, kind: viewerKindSchema, devtools: z.boolean() }),
   z.strictObject({ type: z.literal("tabs"), tabs: z.array(tabSchema), active: z.string().nullable() }),
@@ -98,6 +111,10 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
     rttMs: z.number(), level: natural, quality: natural, scale: z.number(),
   }),
   z.strictObject({ type: z.literal("grab"), payload: z.unknown().nullable(), error: z.string().nullable() }),
+  z.strictObject({
+    type: z.literal("screenshot"), tab: z.string(), area: shotAreaSchema, shot: shotSchema.nullable(),
+    context: z.unknown().nullable(), error: z.string().nullable(),
+  }),
   z.strictObject({ type: z.literal("restarted"), reason: z.string() }),
   z.strictObject({ type: z.literal("domSession"), capability: z.string().min(1) }),
   z.strictObject({ type: z.literal("domBatch"), doc: z.string(), generation: natural, events: z.array(z.unknown()) }),
@@ -132,6 +149,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("closeTab"), id: z.string() }),
   z.strictObject({ type: z.literal("switchTab"), id: z.string() }),
   z.strictObject({ type: z.literal("grab"), on: z.boolean() }),
+  z.strictObject({ type: z.literal("screenshot"), area: shotAreaSchema }),
   z.strictObject({ type: z.literal("pick"), index: z.number().int() }),
   z.strictObject({ type: z.literal("dialog"), accept: z.boolean(), text: z.string().optional() }),
   z.strictObject({ type: z.literal("files"), files: z.array(z.strictObject({ name: z.string(), data: z.string() })) }),
@@ -209,3 +227,5 @@ export type DomInput = z.input<typeof domInputSchema>
 export type DomInputError = z.infer<typeof domInputErrorSchema>
 export type DomFallbackReason = z.infer<typeof domFallbackReasonSchema>
 export type RegionHeader = z.infer<typeof regionHeaderSchema>
+export type ShotArea = z.infer<typeof shotAreaSchema>
+export type ScreenshotMessage = Extract<ServerMessage, { type: "screenshot" }>

@@ -3,11 +3,11 @@ import { MAX_CONTEXT_BYTES, type Context } from "@/composer/draft"
 
 export const GRAB_UNREADABLE = "Could not read the element the page returned. Try another element."
 export const MAX_GRAB_LABEL_CHARS = 60
-const MAX_NAME_CHARS = 40
-const MAX_FIELD_CHARS = 200
+export const MAX_NAME_CHARS = 40
+export const MAX_FIELD_CHARS = 200
 const MAX_STYLES_CHARS = 600
 const MAX_HTML_CHARS = 2000
-const MAX_URL_CHARS = 2048
+export const MAX_URL_CHARS = 2048
 const MIN_FENCE = 3
 const ELLIPSIS = "…"
 const NO_BORDER = /^0px none\b/
@@ -32,7 +32,7 @@ const DEFAULT_STYLES: Record<string, string> = {
   opacity: "1"
 }
 
-const grabPayloadSchema = z.object({
+export const grabPayloadSchema = z.object({
   url: z.string(),
   tag: z.string(),
   selector: z.string(),
@@ -90,32 +90,40 @@ function changedStyles(styles: Record<string, string>) {
     .join("; ")
 }
 
-/** Every field comes from the page, so each one is flattened and clipped. */
-export function grabContext(payload: GrabPayload): Context {
+type Source = { file: string; line?: number | null; column?: number | null }
+
+export function sourceText({ file, line, column }: Source) {
+  return `${oneLine(file, MAX_FIELD_CHARS)}${line ? `:${line}` : ""}${line && column ? `:${column}` : ""}`
+}
+
+/** What the model learns of a grabbed element. Every field comes from the page, so each one is
+ * flattened and clipped. */
+export function grabLines(payload: GrabPayload): string[] {
   const { tag, rect, react } = payload
   const element = `<${oneLine(tag, MAX_NAME_CHARS)}>`
-  const selector = oneLine(payload.selector, MAX_FIELD_CHARS)
   const text = oneLine(payload.text, MAX_FIELD_CHARS)
   const styles = changedStyles(payload.styles)
-  const source = react?.source
   const html = clip(payload.html, MAX_HTML_CHARS)
   const htmlFence = fence(html)
   const lines = [
-    "Element picked in the built-in browser",
-    `Selector: ${selector}`,
+    `Selector: ${oneLine(payload.selector, MAX_FIELD_CHARS)}`,
     `Element: ${element}, ${Math.round(rect.width)}×${Math.round(rect.height)} px at (${Math.round(rect.x)}, ${Math.round(rect.y)})`,
     text && `Text: ${text}`,
     react?.stack.length &&
       `React: ${react.stack.map((name) => oneLine(name, MAX_NAME_CHARS)).join(" inside ")}`,
-    source &&
-      `Source: ${oneLine(source.file, MAX_FIELD_CHARS)}${source.line ? `:${source.line}` : ""}${source.line && source.column ? `:${source.column}` : ""}`,
+    react?.source && `Source: ${sourceText(react.source)}`,
     styles && `Styles: ${clip(styles, MAX_STYLES_CHARS)}`,
     `HTML:\n${htmlFence}html\n${html}\n${htmlFence}`
   ]
-  const name = react?.component ? oneLine(react.component, MAX_NAME_CHARS) : element
+  return lines.filter((line): line is string => !!line)
+}
+
+export function grabContext(payload: GrabPayload): Context {
+  const { tag, react } = payload
+  const name = react?.component ? oneLine(react.component, MAX_NAME_CHARS) : `<${oneLine(tag, MAX_NAME_CHARS)}>`
   return {
-    label: clip(`${name} ${selector}`, MAX_GRAB_LABEL_CHARS),
-    text: clipBytes(lines.filter(Boolean).join("\n"), MAX_CONTEXT_BYTES),
+    label: clip(`${name} ${oneLine(payload.selector, MAX_FIELD_CHARS)}`, MAX_GRAB_LABEL_CHARS),
+    text: clipBytes(["Element picked in the built-in browser", ...grabLines(payload)].join("\n"), MAX_CONTEXT_BYTES),
     source: { kind: "browser", uri: oneLine(payload.url, MAX_URL_CHARS) }
   }
 }

@@ -16,6 +16,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::cdp::Event;
+use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, ViewerSession};
 use crate::wire::{
@@ -50,7 +51,7 @@ const MIN_DPR: f64 = 1.0;
 const MAX_DPR: f64 = 4.0;
 const MAX_TOUCH_POINTS: u32 = 5;
 const MAX_INSERT_CHARS: usize = 100_000;
-const GRAB_SCRIPT: &str = include_str!("../assets/grab.js");
+pub(crate) const GRAB_SCRIPT: &str = include_str!("../assets/grab.js");
 pub(crate) const GRAB_FAILED: &str = "grab failed";
 pub(crate) const BLANK: &str = "about:blank";
 pub(crate) const MOUSE_EVENT: &str = "Input.dispatchMouseEvent";
@@ -187,6 +188,8 @@ struct Viewer {
     still_sent: bool,
     /// A full-quality capture under way, which the loop awaits beside its socket.
     still: Option<JoinHandle<Captured>>,
+    /// The screenshot under way, which the loop awaits beside its socket.
+    shooting: Option<JoinHandle<ServerMessage>>,
     stats: Stats,
     out: mpsc::UnboundedSender<Outgoing>,
 }
@@ -226,6 +229,7 @@ pub async fn run(
         last_frame_at: Instant::now(),
         still_sent: true,
         still: None,
+        shooting: None,
         stats: Stats::default(),
         out,
     };
@@ -257,6 +261,9 @@ pub async fn run(
             _ = settle.tick() => viewer.on_settle(),
             captured = finished(&mut viewer.still) => if let Ok(captured) = captured {
                 viewer.on_still(captured);
+            },
+            shot = finished(&mut viewer.shooting) => if let Ok(shot) = shot {
+                viewer.send(&shot);
             },
         }
     }
@@ -818,6 +825,12 @@ impl Viewer {
                         .await?;
                 }
             }
+            ClientMessage::Screenshot { area } => screenshot::start(
+                &mut self.shooting,
+                self.session.as_ref(),
+                area,
+                self.viewport.dpr,
+            )?,
             _ => self.send(&ServerMessage::Error {
                 message: NOT_FOR_SCREENCAST.to_owned(),
             }),
