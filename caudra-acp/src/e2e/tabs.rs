@@ -4,15 +4,17 @@
 use std::future::ready;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use caudra_agent::AgentMode;
 use caudra_agent::StoredSession;
 use caudra_providers::model::Model;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::SessionLease;
+use caudra_storage::sessions::{SessionLease, hold_lease_catalog};
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
+use smol::{Timer, future};
 use test_case::test_case;
 
 use super::native::{PROJECT, PROMPT, REPLY, queue, texts_until_reply};
@@ -37,6 +39,10 @@ const REOPENED: &str = "a closed tab's slot is gone once its close ended";
 const NOTHING_AFTER: &str = "a withdrawn client hears nothing of the session after it closed";
 const RUNS_ON: &str = "a client closing a tab's session leaves the tab running it";
 const UNPUBLISHED_ANSWER: &str = "a hub creation answered before its tab was published fails";
+const RELEASED_EARLY: &str = "a release ends only once the session let go of its lease";
+const STILL_LEASED: &str = "a released session is free to lease once the release ended";
+/// How long a release must keep waiting while another process holds the lock every lease takes.
+const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
 
 type TabAsk = (TabOpen, Sender<Result<CaudraId, NewSessionError>>);
 
@@ -371,5 +377,47 @@ fn a_tab_fork_answers_the_offer_and_tells_the_parents_clients() {
             .unwrap_or_else(|| panic!("{frames:#?}"));
         assert_eq!(told["params"]["sessionId"], sid);
         assert_eq!(told["params"]["forkSessionId"], json!(fork_id.to_string()));
+    });
+}
+
+/// A tab releasing its session for another process waits until the session has stopped and let
+/// go of its share of the lease, which waits on the lock every lease takes, so the session is
+/// free to lease once the release ends. Whether the host runs it in a slot or the tab attached
+/// it.
+#[test_case(true; "slot")]
+#[test_case(false; "attached")]
+fn a_released_tab_session_lets_go_of_its_lease_before_the_release_ends(slot: bool) {
+    super::isolated(|| {
+        let host = if slot {
+            Host::for_tabs(None, None)
+        } else {
+            Host::start()
+        };
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let storage = StateDir::resolve().unwrap();
+        let (session, lease) = held(&cwd);
+        let NativeAttachment { session: tab, .. } = attach(&host, &session, &lease, &cwd).unwrap();
+        drop(lease);
+
+        let catalog = hold_lease_catalog(&storage).unwrap();
+        let mut releasing = smol::spawn(tab.unwrap().release());
+        let ended_while_locked = smol::block_on(future::or(
+            async {
+                (&mut releasing).await;
+                true
+            },
+            async {
+                Timer::after(LOCK_HELD_FOR).await;
+                false
+            },
+        ));
+        drop(catalog);
+        smol::block_on(releasing);
+        let leased_again = SessionLease::acquire(&storage, session.id).is_ok();
+        host.shutdown();
+
+        assert!(!ended_while_locked, "{RELEASED_EARLY}");
+        assert!(leased_again, "{STILL_LEASED}");
     });
 }

@@ -56,9 +56,9 @@ use crate::errors::{
 };
 use crate::fork::{Forked, WriteFork};
 use crate::lifecycle::{
-    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LiveFork, STOP_WITHIN, StartContext,
-    StartOutcome, StartRequest, Started, close_session, close_unrun, spawn_quiet_close,
-    spawn_start, spawn_tab_close, stop_on,
+    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LeaseRelease, LiveFork, STOP_WITHIN,
+    StartContext, StartOutcome, StartRequest, Started, close_session, close_unrun,
+    spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
 use crate::owner::{
@@ -104,10 +104,12 @@ pub(crate) enum Incoming {
         session: SessionId,
         outbound: Outbound,
     },
-    /// A tab closed the session `outbound` serves, waiting until `closed` goes.
+    /// A tab closed the session `outbound` serves, letting go of its lease as `release` says,
+    /// waiting until `closed` goes.
     CloseTab {
         session: SessionId,
         outbound: Outbound,
+        release: LeaseRelease,
         closed: Sender<()>,
     },
     TabOpened(Box<TabOpened>),
@@ -1192,8 +1194,9 @@ impl Server {
             Incoming::CloseTab {
                 session,
                 outbound,
+                release,
                 closed,
-            } => self.close_tab(session, &outbound, closed),
+            } => self.close_tab(session, &outbound, release, closed),
             Incoming::TabOpened(outcome) => self.settle_tab_opened(*outcome),
             Incoming::Connected {
                 connection,
@@ -2093,6 +2096,7 @@ impl Server {
         session: SessionId,
         state: SessionState,
         events: Sender<Incoming>,
+        release: LeaseRelease,
         closed: Sender<()>,
     ) {
         let incarnation = self.incarnation.take();
@@ -2102,7 +2106,14 @@ impl Server {
             incarnation,
         };
         self.sessions.insert(session, slot);
-        spawn_tab_close(events, state, self.stop_within, incarnation, closed);
+        spawn_tab_close(
+            events,
+            state,
+            self.stop_within,
+            release,
+            incarnation,
+            closed,
+        );
     }
 
     fn answer_sessions(&self, reply: &Sender<Vec<OpenSession>>) {

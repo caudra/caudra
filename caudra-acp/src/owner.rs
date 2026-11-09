@@ -43,7 +43,7 @@ use smol::{Task, Timer, future};
 
 use crate::claims::ClaimedRoots;
 use crate::errors::{control_error, invalid_request};
-use crate::lifecycle::close_attached;
+use crate::lifecycle::{LeaseRelease, close_attached};
 use crate::locked;
 use crate::outbound::Outbound;
 use crate::server::Incoming;
@@ -265,13 +265,17 @@ impl NativeAttachment {
     }
 }
 
+/// What stops a tab's session, letting go of the session's share of its lease as told.
+type CloseAttached =
+    Box<dyn FnOnce(LeaseRelease) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
 /// A tab's own session, which only this keeps running. Dropping it stops the session without
-/// waiting; [`Self::close`] waits.
+/// waiting; [`Self::close`] and [`Self::release`] wait.
 ///
 /// It holds the session only as the close that stops it. The `dyn` keeps the session's types
 /// out of every `Send` a client proves for what carries this.
 pub struct AttachedSession {
-    close: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    close: Option<CloseAttached>,
     stopped: Receiver<()>,
 }
 
@@ -280,7 +284,7 @@ impl AttachedSession {
         let (in_flight, stopped) = flume::bounded(0);
         state.stop_fence = Some(in_flight);
         Self {
-            close: Some(Box::pin(close_attached(state))),
+            close: Some(Box::new(|release| Box::pin(close_attached(state, release)))),
             stopped,
         }
     }
@@ -291,23 +295,26 @@ impl AttachedSession {
         let (in_flight, stopped) = flume::bounded(0);
         state.stop_fence = Some(in_flight);
         let (session, outbound) = (state.id(), state.outbound.clone());
-        let close = async move {
-            let (closed, ended) = flume::bounded(0);
-            let sent = events.upgrade().is_some_and(|events| {
-                events
-                    .send(Incoming::CloseTab {
-                        session,
-                        outbound,
-                        closed,
-                    })
-                    .is_ok()
-            });
-            if sent {
-                let _ = ended.recv_async().await;
-            }
+        let close = move |release| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                let (closed, ended) = flume::bounded(0);
+                let sent = events.upgrade().is_some_and(|events| {
+                    events
+                        .send(Incoming::CloseTab {
+                            session,
+                            outbound,
+                            release,
+                            closed,
+                        })
+                        .is_ok()
+                });
+                if sent {
+                    let _ = ended.recv_async().await;
+                }
+            })
         };
         Self {
-            close: Some(Box::pin(close)),
+            close: Some(Box::new(close)),
             stopped,
         }
     }
@@ -319,9 +326,19 @@ impl AttachedSession {
     }
 
     /// Stops the session, and waits until it has.
-    pub async fn close(mut self) {
+    pub async fn close(self) {
+        self.stop(LeaseRelease::Detached).await;
+    }
+
+    /// Stops the session for another process to open, and waits until it has and has let go
+    /// of its share of the lease, so the session is free once the tab let go of its own.
+    pub async fn release(self) {
+        self.stop(LeaseRelease::Awaited).await;
+    }
+
+    async fn stop(mut self, release: LeaseRelease) {
         if let Some(close) = self.close.take() {
-            close.await;
+            close(release).await;
         }
     }
 }
@@ -329,7 +346,7 @@ impl AttachedSession {
 impl Drop for AttachedSession {
     fn drop(&mut self) {
         if let Some(close) = self.close.take() {
-            smol::spawn(close).detach();
+            smol::spawn(close(LeaseRelease::Detached)).detach();
         }
     }
 }

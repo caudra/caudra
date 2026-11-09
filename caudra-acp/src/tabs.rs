@@ -14,7 +14,7 @@ use crate::adopting::{NewSession, NewSessionError, OwnerModel, SessionOwnership,
 use crate::claims::ClaimedRoots;
 use crate::errors::{internal, invalid_request, request_cancelled};
 use crate::fork::{NO_HANDOFF, OwnerFork, fork_response};
-use crate::lifecycle::StartContext;
+use crate::lifecycle::{LeaseRelease, StartContext};
 use crate::methods;
 use crate::outbound::{Caller, Outbound};
 use crate::owner::AdoptError;
@@ -199,6 +199,7 @@ impl Server {
         &mut self,
         session: SessionId,
         outbound: &Outbound,
+        release: LeaseRelease,
         closed: flume::Sender<()>,
     ) {
         let runs = matches!(self.sessions.get(&session), Some(SessionSlot::Active(state)) if state.outbound.same_as(outbound));
@@ -208,7 +209,7 @@ impl Server {
         let Some(SessionSlot::Active(state)) = self.sessions.remove(&session) else {
             return;
         };
-        self.close_tab_slot(session, *state, events, closed);
+        self.close_tab_slot(session, *state, events, release, closed);
     }
 
     /// Asks the front end for a tab running the new session `session` a client asked for, once
