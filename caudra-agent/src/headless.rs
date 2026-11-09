@@ -13560,6 +13560,10 @@ mod tests {
     }
 
     const WORKFLOW_NAME: &str = "echo";
+    /// The prompt [`WORKFLOW_SOURCE`]'s one agent is started with.
+    const WORKER_PROMPT: &str = "hello";
+    /// The restarted worker, and the main agent woken by the stopped run's notice.
+    const WAITING_REQUESTS: usize = 2;
     const WORKFLOW_SOURCE: &str = r#"
 export const meta = { name: "echo", description: "A test workflow" };
 const first = await agent("hello", { label: "worker" });
@@ -20360,7 +20364,9 @@ return { report: first.output };
     fn explicit_workflow_controls_rearm_without_model_requests_rearming(resume: bool) {
         const PLAN_FILE: &str = "plan.md";
         smol::block_on(async {
-            let session = WorkflowSession::new(true);
+            let session = WorkflowSession::new(false);
+            let (answers, answered) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(answered);
             let handle = session.spawn_session(true, None, true).await;
             let workflow = &handle.workflow().unwrap();
             let run = trust_and_start(workflow).await;
@@ -20406,18 +20412,36 @@ return { report: first.output };
                 matches!(superseded.await, Err(WorkflowError::Internal(message)) if message == STALE_WORKFLOW_CONTROL)
             );
             handle.workflow_control(request()).await.unwrap();
-            session.started.recv_async().await.unwrap();
+            let worker = |messages: &Vec<Message>| {
+                messages.first().and_then(Message::first_text_content) == Some(WORKER_PROMPT)
+            };
+            // The stopped run's notice may wake the main agent first, and its turn has to end
+            // before the restarted worker asks the model.
+            let restarted = loop {
+                session.started.recv_async().await.unwrap();
+                let workers: Vec<_> = (session.provider.requests.lock().unwrap().iter())
+                    .filter(|messages| worker(messages))
+                    .cloned()
+                    .collect();
+                if let [_, .., restarted] = workers.as_slice() {
+                    break restarted.clone();
+                }
+                answers.send(text_answer()).unwrap();
+            };
             assert_eq!(workflow.active_count(), 1);
             if !resume {
-                let requests = session.provider.requests.lock().unwrap();
                 assert!(
-                    requests
-                        .last()
-                        .unwrap()
+                    restarted
                         .iter()
                         .filter_map(Message::first_text_content)
                         .any(|text| text.contains(crate::prompt::TASK_PLAN_CONTRACT))
                 );
+            }
+            // Whatever asks from now on is answered at once, and one answer each goes to the
+            // restarted worker and to a main-agent wake that already asked.
+            *session.provider.responses.lock().unwrap() = None;
+            for _ in 0..WAITING_REQUESTS {
+                answers.send(text_answer()).unwrap();
             }
             shutdown_interactive(handle).await;
         });
