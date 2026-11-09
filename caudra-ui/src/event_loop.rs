@@ -54,10 +54,10 @@ use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
-use caudra_agent::session::SessionStateChange;
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionWriter};
 use caudra_agent::session::work::PlanEntry;
+use caudra_agent::session::{SessionEvent, SessionSnapshot, SessionStateChange};
 use caudra_agent::tools::PathLocks;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
@@ -83,7 +83,7 @@ use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_pro
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
     QueueRequest, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
-    Transition, WorkspaceRebindTarget,
+    Transition, TransitionReceipt, WorkspaceRebindTarget,
 };
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
@@ -766,6 +766,21 @@ impl SessionRuntime {
             .unwrap_or_default();
         actions.extend(self.app.reload_after_cut(&snapshot));
         Some(actions)
+    }
+
+    /// Reloads the tab at a boundary another controller had its session open, by a rewind,
+    /// revert or transition. The tab follows each boundary it opens itself as it opens it.
+    fn follow_session_boundary(&mut self, snapshot: &SessionSnapshot) -> Option<Vec<Action>> {
+        if snapshot.first_run_id <= self.app.agent_first_run_id {
+            return None;
+        }
+        self.reset_run_notifications();
+        let receipt = TransitionReceipt {
+            boundary_run_id: snapshot.first_run_id,
+            rewrite_generation: snapshot.history_revision,
+        };
+        self.handles.follow_boundary(&receipt, &mut self.app);
+        Some(self.app.reload_after_cut(snapshot))
     }
 
     fn handle_agent(&mut self, mut envelope: Box<Envelope>) -> Option<Vec<Action>> {
@@ -2417,6 +2432,7 @@ enum Wake {
     InputGone,
     Ui(UiAction),
     Agent(usize, Box<caudra_agent::Envelope>),
+    Boundary(usize, Box<SessionSnapshot>),
     Control(usize, Box<RuntimeRequest>),
     Automation(usize, Box<AutomationEvent>),
     Background,
@@ -3226,9 +3242,12 @@ impl<'t> EventLoop<'t> {
             }
             if !rt.handles.agent_rx.is_disconnected() {
                 sel = rt.handles.agent_rx.select(sel, move |res| {
-                    res.ok()
-                        .and_then(|event| event.into_envelope())
-                        .map(|env| Wake::Agent(i, Box::new(env.into_envelope())))
+                    res.ok().map(|event| match event {
+                        SessionEvent::Envelope(envelope) => {
+                            Wake::Agent(i, Box::new(envelope.into_envelope()))
+                        }
+                        SessionEvent::Boundary(snapshot) => Wake::Boundary(i, Box::new(snapshot)),
+                    })
                 });
             }
             if let Some(events) = rt.handles.automation_events() {
@@ -3250,6 +3269,11 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
+            Wake::Boundary(i, snapshot) => {
+                if let Some(actions) = self.sessions[i].follow_session_boundary(&snapshot) {
+                    self.dispatch(i, actions);
+                }
+            }
             Wake::Control(i, request) => self.apply_session_control(i, *request),
             Wake::Automation(i, event) => {
                 let session = &mut self.sessions[i];
@@ -9001,6 +9025,78 @@ mod tests {
         assert!(tab.handles.agent_rx.len() >= published, "{TAB_CUT}");
         assert!(tab.app.lagging_events);
         tab.handles.cancel();
+    }
+
+    const KEPT_PROMPT: &str = "Keep this prompt.";
+    const REWOUND_PROMPT: &str = "Rewind past this prompt.";
+    const FOREIGN_REWIND_UNSHOWN: &str =
+        "a tab shows the conversation another controller rewound to, and runs on from it";
+    const CONTROL_DEADLINE: Duration = Duration::from_secs(10);
+    const WAKE_POLL: Duration = Duration::from_millis(10);
+    const NEVER_ANSWERED: &str = "the tab's session never answered another controller";
+
+    /// Has another controller send `command` to the first tab's session, running the event
+    /// loop until the session answers.
+    fn from_another_controller<T>(
+        event_loop: &mut EventLoop<'_>,
+        command: impl FnOnce(ControlReply<T>) -> ControlRequest,
+    ) -> T {
+        let (reply, answer) = ControlReply::channel();
+        event_loop.sessions[0].handles.forward(command(reply));
+        let deadline = Instant::now() + CONTROL_DEADLINE;
+        loop {
+            if let Ok(answered) = answer.try_recv() {
+                return answered.unwrap();
+            }
+            assert!(Instant::now() < deadline, "{NEVER_ANSWERED}");
+            if let Some(wake) = event_loop.next_wake(WAKE_POLL) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+        }
+    }
+
+    fn main_chat_texts(tab: &SessionRuntime) -> Vec<String> {
+        let chat = &tab.app.chats[0];
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .map(|message| message.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_rewind_another_controller_made_reloads_the_tab() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let history = crate::history_items(&[
+            caudra_providers::Message::user(KEPT_PROMPT.into()),
+            caudra_providers::Message::user(REWOUND_PROMPT.into()),
+        ]);
+        from_another_controller(&mut event_loop, |reply| ControlRequest::Transition {
+            transition: Transition::Restore {
+                history,
+                rewrite_generation: 0,
+                model: None,
+            },
+            reply,
+        });
+        from_another_controller(&mut event_loop, |reply| ControlRequest::Rewind {
+            message: None,
+            reply,
+        });
+
+        let _ = event_loop.drain_channels().unwrap();
+
+        let tab = &event_loop.sessions[0];
+        let boundary = tab.handles.events.snapshot().first_run_id;
+        assert_eq!(
+            (main_chat_texts(tab), tab.app.run_id),
+            (vec![KEPT_PROMPT.to_owned()], boundary),
+            "{FOREIGN_REWIND_UNSHOWN}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
     }
 
     #[test]

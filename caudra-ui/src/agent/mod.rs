@@ -259,7 +259,7 @@ impl AgentHandles {
         tab.runtime.delivery_reports = Some(reported);
         let NativeAttachment {
             control,
-            events: agent_rx,
+            events: mut agent_rx,
             reads,
             session,
         } = smol::block_on(opener(open, tab))?;
@@ -281,6 +281,7 @@ impl AgentHandles {
             shares,
             ..
         } = reads;
+        events.hear_boundaries(&mut agent_rx);
         let session_id = agent_rx
             .snapshot
             .session_id

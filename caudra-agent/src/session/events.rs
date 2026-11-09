@@ -404,6 +404,22 @@ impl SessionEvents {
         }
     }
 
+    /// Has `subscription` hear the boundaries the session opens from now on.
+    pub fn hear_boundaries(&self, subscription: &mut NativeSubscription) {
+        for subscriber in &mut lock(&self.0).subscribers {
+            if let Subscriber::Native {
+                boundaries,
+                backlog,
+                ..
+            } = subscriber
+                && Arc::ptr_eq(backlog, &subscription.backlog)
+            {
+                *boundaries = true;
+            }
+        }
+        subscription.boundaries = true;
+    }
+
     /// Subscribes beside `first`, which nothing reads meanwhile, so both start at the same event:
     /// the new subscription gets every event `first` still holds, then the same events `first`
     /// gets. Readers of a subscription taken before the session started miss nothing either.
