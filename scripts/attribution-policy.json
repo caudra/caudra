@@ -538,19 +538,6 @@
     "node_only": {
       "@napi-rs/canvas": "pdfjs-dist lists it as an optional dependency and loads it through createRequire only when it runs under Node. The browser bundle keeps that call as a string and carries none of the package's code or its platform binaries."
     },
-    "license_reviews": {
-      "elkjs@0.9.3": {
-        "reason": "Unmodified upstream elkjs 0.9.3 (Eclipse Layout Kernel), bundled by Vite into the Mermaid diagram frame only. EPL-2.0 is shipped as its notice: the package's LICENSE.md, the full EPL-2.0 text, byte-identical to LICENSE.md at the 0.9.3 tag, a8304cf79fde75bc2ab1a89d28320f53f8637436 (the npm gitHead). Source is at https://github.com/kieler/elkjs at that tag and in the npm tarball.",
-        "license": "EPL-2.0",
-        "path": "LICENSE.md",
-        "sha256": "89591d4578fb1ebd91501312a3d25f021bd865a2e436641c1cf7b1bc7e3c1617"
-      },
-      "rw@1.3.3": {
-        "reason": "The package's LICENSE, by Michael Bostock, is the three-clause BSD license. Its non-endorsement clause reads \"The name Michael Bostock may not be used to endorse or promote products derived from this software\", so it lacks the \"neither the name\" phrase the generic BSD-3-Clause evidence looks for.",
-        "license": "BSD-3-Clause",
-        "path": "LICENSE",
-        "sha256": "e273680c43c2ab5bb3b50af28de6a08000b333396834db7bf6129cd6f130c9cd"
-      }
-    }
+    "license_reviews": {}
   }
 }
