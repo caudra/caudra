@@ -742,3 +742,39 @@ fn a_released_tab_session_lets_go_of_its_lease_before_the_release_ends(slot: boo
         assert!(leased_again, "{STILL_LEASED}");
     });
 }
+
+/// A client loading a tab's session is shown the conversation the tab's runtime wrote, as
+/// any session the host runs shows its own. A client attached before hearing the reply shows
+/// the host has taken in the run before the load.
+#[test]
+fn a_tab_load_replays_the_conversation_its_runtime_wrote() {
+    super::isolated(|| {
+        let host = Host::for_tabs(None, None);
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let (session, lease) = held(&cwd);
+        let id = session.id;
+        let attachment = attach(&host, &session, &lease, &cwd).unwrap();
+        let _publication = publish(&host, id);
+        let mut watcher = host.connect();
+        watcher.load(&json!(id.to_string()), &cwd);
+        queue(&attachment, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        watcher.until(|frame| said(frame, REPLY));
+
+        let loaded = client.load(&json!(id.to_string()), &cwd);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        assert_eq!(
+            texts(&loaded, updates::USER_MESSAGE_CHUNK),
+            [PROMPT],
+            "{loaded:#?}"
+        );
+        assert_eq!(
+            texts(&loaded, updates::AGENT_MESSAGE_CHUNK),
+            [REPLY],
+            "{loaded:#?}"
+        );
+    });
+}
