@@ -52,7 +52,7 @@ const GOAL_CLEARED: &str = "Goal cleared";
 pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
 pub(super) const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
-const REMOTE_PROMPT: &str = "Prompt received";
+pub(crate) const REMOTE_PROMPT: &str = "Prompt received";
 /// The run an item names before the session queue tags it with the generation it waits under.
 pub(crate) const UNTAGGED_RUN: u64 = 0;
 
@@ -1428,6 +1428,15 @@ impl App {
             self.controller_notice(REMOTE_PROMPT, &label);
         }
         outcome
+    }
+
+    /// Hears that the session's runtime took a person's prompt from another controller,
+    /// which names that controller as a prompt submitted here does.
+    pub(crate) fn hear_person_prompt(&mut self, prompter: Option<&Controller>) {
+        self.rearm_background();
+        if let Some(prompter) = prompter {
+            self.controller_notice(REMOTE_PROMPT, &prompter.label);
+        }
     }
 
     /// True when a submitted prompt waits in the queue instead of starting a

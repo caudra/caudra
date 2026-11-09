@@ -81,7 +81,7 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ControlError, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
+    BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
     QueueRequest, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
     Transition, TransitionReceipt, WorkspaceRebindTarget,
 };
@@ -2432,7 +2432,7 @@ enum Wake {
     InputGone,
     Ui(UiAction),
     Agent(usize, Box<caudra_agent::Envelope>),
-    PersonPrompted(usize),
+    PersonPrompted(usize, Option<Controller>),
     Boundary(usize, Box<SessionSnapshot>),
     Control(usize, Box<RuntimeRequest>),
     Automation(usize, Box<AutomationEvent>),
@@ -3243,7 +3243,7 @@ impl<'t> EventLoop<'t> {
             }
             if !rt.handles.person_prompts.is_disconnected() {
                 sel = sel.recv(&rt.handles.person_prompts, move |res| {
-                    res.ok().map(|()| Wake::PersonPrompted(i))
+                    res.ok().map(|prompter| Wake::PersonPrompted(i, prompter))
                 });
             }
             if !rt.handles.agent_rx.is_disconnected() {
@@ -3275,7 +3275,9 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
-            Wake::PersonPrompted(i) => self.sessions[i].app.rearm_background(),
+            Wake::PersonPrompted(i, prompter) => {
+                self.sessions[i].app.hear_person_prompt(prompter.as_ref());
+            }
             Wake::Boundary(i, snapshot) => {
                 if let Some(actions) = self.sessions[i].follow_session_boundary(&snapshot) {
                     self.dispatch(i, actions);
@@ -6734,6 +6736,7 @@ fn remove_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::queue::REMOTE_PROMPT;
     use crate::app::tests::automation_runtime::LinkedAutomations;
     use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
     use crate::app::workflow::tests::run as workflow_run;
@@ -9139,6 +9142,50 @@ mod tests {
             !event_loop.sessions[0].app.automatic_wakes_suppressed,
             "{HOLD_KEPT}"
         );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const PROMPTER: &str = "Firefox on Android";
+
+    #[test_case(Some(PROMPTER); "a_named_controller")]
+    #[test_case(None; "an_unnamed_one")]
+    fn a_prompt_another_controller_queues_names_it_once(label: Option<&str>) {
+        const NOTICE_MISSED: &str =
+            "the tab must name the controller once for each prompt its runtime takes from it";
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        from_another_controller(&mut event_loop, |reply| {
+            ControlRequest::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Draft(QueuedMessage {
+                    text: KEPT_PROMPT.into(),
+                    images: Vec::new(),
+                    mentions: Vec::new(),
+                    commits: Vec::new(),
+                    paste_ranges: Vec::new(),
+                }),
+                admission: PromptAdmission::Queue,
+                controller: label.map(|label| Controller {
+                    id: CaudraId::generate(),
+                    label: label.into(),
+                }),
+                reply,
+            })
+        });
+        let _ = event_loop.drain_channels().unwrap();
+
+        let notices: Vec<String> = main_chat_texts(&event_loop.sessions[0])
+            .into_iter()
+            .filter(|text| text.starts_with(REMOTE_PROMPT))
+            .collect();
+        let expected: Vec<String> = label
+            .map(|label| format!("{REMOTE_PROMPT} in ADE · {label}"))
+            .into_iter()
+            .collect();
+        assert_eq!(notices, expected, "{NOTICE_MISSED}");
         event_loop.sessions.remove(0).handles.cancel();
     }
 

@@ -21,8 +21,8 @@ use caudra_agent::session::changes::{ReconcileReport, RestoreReport};
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlCapabilities, ControlError, ControlReply,
-    QueueControl, RunControl, SessionCommand, SessionControl, SessionController, SessionModel,
-    SessionRequest, TaskControl, TaskFuture, TaskOperation, TaskTarget, Transition,
+    Controller, QueueControl, RunControl, SessionCommand, SessionControl, SessionController,
+    SessionModel, SessionRequest, TaskControl, TaskFuture, TaskOperation, TaskTarget, Transition,
     TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::PeerSlot;
@@ -157,8 +157,8 @@ pub(crate) struct AgentHandles {
     closing: Option<(smol::Task<()>, StopFence)>,
     /// What each restore the session's runtime stored left, for the tab to follow.
     restore_reports: flume::Receiver<RestoreReport>,
-    /// Wakes the tab when another controller queued a person's prompt.
-    pub(crate) person_prompts: flume::Receiver<()>,
+    /// Wakes the tab when another controller queued a person's prompt, naming that controller.
+    pub(crate) person_prompts: flume::Receiver<Option<Controller>>,
     /// What the session's runtime left reconciling the record at start, for the tab to take up.
     reconcile_reports: flume::Receiver<ReconcileReport>,
     /// What the session's runtime reports of its delivery saves and its stops.
@@ -174,6 +174,11 @@ impl RunControl for AgentHandles {
 }
 
 impl AgentHandles {
+    /// The control of the session's runtime, which the tab's other controllers reach it by.
+    pub(crate) fn runtime_control(&self) -> Arc<dyn SessionControl> {
+        Arc::clone(&self.control)
+    }
+
     /// The control of a session runtime that keeps the tab's client state in its record. The
     /// tab's own control refuses client state, so only the tab sets it.
     pub(crate) fn client_state_runtime(&self) -> Option<Arc<dyn SessionControl>> {
@@ -255,7 +260,7 @@ impl AgentHandles {
         let run_publisher = tab.runtime.run_starts.clone();
         let (reports, restore_reports) = flume::unbounded();
         tab.runtime.restore_reports = Some(reports);
-        let (prompted, person_prompts) = flume::bounded(1);
+        let (prompted, person_prompts) = flume::unbounded();
         tab.runtime.person_prompts = Some(prompted);
         let (reconciled, reconcile_reports) = flume::bounded(1);
         tab.runtime.reconcile_reports = Some(reconciled);

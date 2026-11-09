@@ -313,7 +313,7 @@ impl SessionRuntime {
 
     fn shared_session(&self, ctx: &SpawnCtx, fork: &ForkHandoff) -> AdoptedSession {
         AdoptedSession {
-            control: Arc::new(self.handles.session_control.clone()),
+            control: self.handles.runtime_control(),
             events: self.handles.events.clone(),
             resources: SessionResources {
                 session: SessionRef::from_id(self.id()),
@@ -620,7 +620,7 @@ pub(super) mod tests {
     use std::sync::Arc;
 
     use caudra_acp::{AcpHost, AcpParams, NewSession};
-    use caudra_agent::session::control::{SessionCommand, Transition};
+    use caudra_agent::session::control::{ControlReply, SessionCommand, Transition};
     use caudra_config::PermissionsConfig;
     use caudra_providers::{Message, Model};
     use caudra_storage::id::{CaudraId, SessionRef};
@@ -644,6 +644,8 @@ pub(super) mod tests {
 
     const FORK_PROMPT: &str = "Fork this conversation";
     const OTHER_MODEL: &str = "openai/gpt-5-mini";
+    const LINKED_TITLE: &str = "Named by a linked client";
+    const REACHED_THE_TAB: &str = "a linked tab's controller must reach its runtime, not the tab";
 
     fn new_session(ctx: &SpawnCtx, cap: PermissionMode) -> NewSession {
         new_session_in(
@@ -748,6 +750,33 @@ pub(super) mod tests {
             assert!(host.sessions().await.is_empty());
             assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
             assert!(!runtime.handles.control_rx.is_disconnected());
+            host.shutdown().await.unwrap();
+            runtime.handles.cancel();
+        });
+    }
+
+    #[test]
+    fn a_linked_tabs_controllers_reach_its_runtime() {
+        smol::block_on(async {
+            let (runtime, ctx) = idle_runtime_with_context();
+            let (host, linked) = host(&runtime, &ctx);
+            let shared = runtime.shared_session(&ctx, &linked.fork);
+            let (reply, titled) = ControlReply::channel();
+
+            shared
+                .control
+                .request(
+                    SessionCommand::SetTitle {
+                        title: LINKED_TITLE.into(),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+
+            assert!(runtime.handles.control_rx.is_empty(), "{REACHED_THE_TAB}");
+            titled.recv_async().await.unwrap().unwrap();
+            drop(shared);
             host.shutdown().await.unwrap();
             runtime.handles.cancel();
         });

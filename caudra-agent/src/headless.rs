@@ -137,13 +137,13 @@ use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
-    ControlError, ControlReply, Departed, ForkDraft, ForkInto, ForkedSession, GoalRequest,
-    LearnerControl, Leave, LiveCommand, LiveControl, ModeSelected, RemoteDirectoryChange,
-    RestoreMode, RestoreOutcome, RestoreRefusal, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, SessionSettings, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition, TransitionReceipt,
-    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    ControlError, ControlReply, Controller, Departed, ForkDraft, ForkInto, ForkedSession,
+    GoalRequest, LearnerControl, Leave, LiveCommand, LiveControl, ModeSelected,
+    RemoteDirectoryChange, RestoreMode, RestoreOutcome, RestoreRefusal, RunControl, SessionCommand,
+    SessionControl, SessionModel, SessionRequest, SessionSettings, TaskControl, TaskFuture,
+    TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition,
+    TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::control::{
     EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, GoalAdmission, PLAN_TARGET_ERR, QUESTION_WAITING,
@@ -2564,9 +2564,9 @@ pub struct TabRuntime {
     /// sandbox is making, or a goal while a choice waits on a person.
     pub submission_refusal: Option<SubmissionRefusal>,
     /// Where the session tells the front end that another controller queued a person's
-    /// prompt, which lifts the hold a cancel left on the next turn, as a prompt typed in the
-    /// front end does.
-    pub person_prompts: Option<Sender<()>>,
+    /// prompt, and which one, so the front end names it and lifts the hold a cancel left on
+    /// the next turn, as a prompt typed in the front end does.
+    pub person_prompts: Option<Sender<Option<Controller>>>,
     /// Starts the session without background tasks, as a front end that exits once its work
     /// is done asks.
     pub without_background: bool,
@@ -2716,7 +2716,7 @@ pub struct InteractiveHandle {
     /// See [`TabRuntime::submission_refusal`].
     submission_refusal: Option<SubmissionRefusal>,
     /// See [`TabRuntime::person_prompts`].
-    person_prompts: Option<Sender<()>>,
+    person_prompts: Option<Sender<Option<Controller>>>,
     /// Whether a tab drives the session, which then answers as the tab did: it refuses a
     /// system prompt or directory switch while a question waits, so the question stays
     /// answerable once, and its forks keep their item ids.
@@ -5123,6 +5123,7 @@ impl InteractiveHandle {
                     .cancels
                     .current()
                     .map_or_else(|| self.cancels.min_run_id(), |run_id| run_id + 1);
+                let prompter = controller.clone();
                 let outcome = match admission {
                     PromptAdmission::Queue => queue
                         .submit(input, admission, controller)
@@ -5144,7 +5145,7 @@ impl InteractiveHandle {
                 if outcome.is_ok()
                     && let Some(person_prompts) = &self.person_prompts
                 {
-                    let _ = person_prompts.try_send(());
+                    let _ = person_prompts.try_send(prompter);
                 }
                 let outcome = match outcome {
                     Err(ControlError::Closed) => Ok(QueueOutcome::Refused(QueueRefusal::Closed)),
