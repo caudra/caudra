@@ -10179,6 +10179,36 @@ fn a_main_model_pick_reaches_only_the_turn_it_replaces(
     );
 }
 
+/// A mode toggle made during a turn applies when the turn ends and brings its model then, so
+/// the model it picks must not retarget the turn under way.
+#[test]
+fn a_model_picked_by_a_waiting_mode_toggle_leaves_the_running_turn_alone() {
+    let mut app = test_app();
+    let control = ConversationControl::default();
+    app.main_control = Some(control.clone());
+    app.status = Status::Streaming;
+    app.state.applied_mode = Mode::Plan;
+    app.state.mode = Mode::Build;
+    let mut running = app.state.model.clone();
+    let provider: Arc<dyn caudra_providers::provider::Provider> =
+        Arc::from(caudra_providers::provider::from_model_fallback(
+            &mut running,
+            caudra_providers::Timeouts::default(),
+        ));
+    app.effective_model_slot = Some(Arc::new(ArcSwap::from_pointee(crate::agent::ModelSlot {
+        model: running,
+        provider: Arc::clone(&provider),
+        home: None,
+    })));
+
+    app.forward_main_model(
+        &app.state.model.spec(),
+        SettingsChange::model(provider, other_model()),
+    );
+
+    assert!(!control.live.is_pending(), "{MAIN_SWITCH_MISROUTED}");
+}
+
 #[test]
 fn main_only_commands_still_run_from_the_main_composer() {
     let mut app = test_app();

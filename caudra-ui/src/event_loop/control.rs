@@ -592,15 +592,20 @@ impl SessionRuntime {
                 change,
                 reply,
             } => reply.send(self.switch_task(task_id, *change)),
+            command @ (SessionCommand::Conversation {
+                task_id: None,
+                command: LiveCommand::Switch(_),
+                ..
+            }
+            | SessionCommand::SwitchConversation { task_id: None, .. }) => {
+                self.handles.forward(command);
+            }
             SessionCommand::Conversation {
                 task_id,
-                command,
+                command: LiveCommand::RetryNow,
                 reply,
             } => {
-                match command {
-                    LiveCommand::Switch(change) => self.app.forward_main(*change),
-                    LiveCommand::RetryNow => self.app.retry_chat(task_id),
-                }
+                self.app.retry_chat(task_id);
                 reply.send(Ok(()));
             }
             SessionCommand::AutomationSignal { signal, reply } => {
@@ -608,7 +613,7 @@ impl SessionRuntime {
                 reply.send(Ok(()));
             }
             SessionCommand::SwitchConversation {
-                task_id,
+                task_id: Some(task_id),
                 model,
                 thinking,
                 reply,
@@ -630,13 +635,7 @@ impl SessionRuntime {
                     Ok(SettingsChange { route, thinking })
                 })()
                 .map_err(ControlError::Failed);
-                reply.send(change.and_then(|change| match task_id {
-                    Some(task_id) => self.switch_task(task_id, change).map(drop),
-                    None => {
-                        self.app.forward_main(change);
-                        Ok(())
-                    }
-                }));
+                reply.send(change.and_then(|change| self.switch_task(task_id, change).map(drop)));
             }
             SessionCommand::SendInput { input, reply } => {
                 reply.send(self.send_prepared_input(input, None).map(drop));
@@ -1657,6 +1656,7 @@ mod tests {
     const NO_REPLACEMENT: &str = "expected a replacement session";
     const VACATED_ROOT: &str = "/projects/removed";
     const NO_REASONING_SENT: &str = "the prompted run never reached the provider";
+    const IDLE_SWITCH_REACHED_RUN: &str = "a main switch made while idle reached the next run";
     const NO_RUN_STARTED: &str = "the tab's runtime never started the run";
     const NEXT_RUN_ISSUED: &str =
         "a tab's Esc issued the run after the one it stopped to other controllers";
@@ -8051,18 +8051,50 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    #[test_case(false; "idle")]
-    #[test_case(true; "streaming")]
-    fn conversation_switch_preserves_the_main_streaming_gate(streaming: bool) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
-        let control = ConversationControl::default();
-        runtime.app.main_control = Some(control.clone());
-        if streaming {
-            runtime.app.status = Status::Streaming;
-        }
+    #[test]
+    fn conversation_switch_preserves_the_main_streaming_gate() {
+        let (mut runtime, ctx, _script) = running_runtime();
 
+        switch_main_thinking_off(&mut runtime, &ctx);
+
+        assert_eq!(
+            runtime
+                .handles
+                .cancels
+                .control()
+                .live
+                .take_pending()
+                .and_then(|change| change.thinking),
+            Some(ThinkingConfig::Off)
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn a_main_switch_while_idle_leaves_the_next_run_alone() {
+        let (mut runtime, ctx, sent) = reasoning_runtime(false);
+        runtime.commit_selection();
+        let selected = runtime
+            .control(
+                |reply| SessionCommand::SetThinking {
+                    thinking: SELECTED_THINKING.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        switch_main_thinking_off(&mut runtime, &ctx);
+        send_from_composer(&mut runtime, &ctx, LOCAL_PROMPT);
+
+        let (thinking, _) = sent.recv_timeout(REPLY_DEADLINE).expect(NO_REASONING_SENT);
+        assert_eq!(thinking, selected, "{IDLE_SWITCH_REACHED_RUN}");
+        runtime.handles.cancel();
+    }
+
+    fn switch_main_thinking_off(runtime: &mut SessionRuntime, ctx: &SpawnCtx) {
         runtime
-            .own(
+            .control(
                 |reply| SessionCommand::Conversation {
                     task_id: None,
                     command: LiveCommand::Switch(Box::new(SettingsChange::thinking(
@@ -8070,18 +8102,9 @@ mod tests {
                     ))),
                     reply,
                 },
-                &ctx,
+                ctx,
             )
             .unwrap();
-
-        assert_eq!(
-            control
-                .live
-                .take_pending()
-                .and_then(|change| change.thinking),
-            streaming.then_some(ThinkingConfig::Off)
-        );
-        runtime.handles.cancel();
     }
 
     #[test]
