@@ -78,14 +78,22 @@ fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
 pub(crate) fn reserve_background_transition(
     tasks: &BackgroundTasks,
 ) -> Result<BackgroundTransition, String> {
+    smol::block_on(suspend_background(tasks))
+}
+
+/// Holds `tasks` still once the ones running drained, refusing while any is active.
+pub(crate) async fn suspend_background(
+    tasks: &BackgroundTasks,
+) -> Result<BackgroundTransition, String> {
     let transition = tasks.suspend()?;
     if tasks.active_count() != 0 {
         return Err(BACKGROUND_TRANSITION_BUSY.into());
     }
-    smol::block_on(future::or(transition.drain(), async {
+    future::or(transition.drain(), async {
         smol::Timer::after(TRANSITION_DRAIN_TIMEOUT).await;
         Err(BACKGROUND_TRANSITION_BUSY.into())
-    }))?;
+    })
+    .await?;
     Ok(transition)
 }
 

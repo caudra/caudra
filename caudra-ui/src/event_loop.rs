@@ -70,7 +70,7 @@ use crate::sandbox::{
     SandboxControl, SandboxReadiness,
 };
 use caudra_agent::autopilot::autopilot_caveats;
-use caudra_agent::background::BackgroundTransition;
+use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::config_watch::ConfigSource;
@@ -88,7 +88,7 @@ use caudra_agent::session::control::{
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
-use caudra_agent::workflow::WorkflowTransition;
+use caudra_agent::workflow::{WorkflowHandle, WorkflowTransition};
 use caudra_agent::worktree::git::Git;
 use caudra_agent::worktree::{
     Backend, CloseRequest, RemoveRequest, Request as WorktreeRequest, counterpart, label,
@@ -2342,6 +2342,8 @@ pub(crate) struct EventLoop<'t> {
     sandbox: Option<SandboxAttachment>,
     sandbox_control: Option<SandboxControl>,
     sandbox_workflows: Vec<SessionTransition>,
+    /// The transitions a sandbox action waits on, holding input and peer runs meanwhile.
+    sandbox_reserving: Option<Reservation>,
     config_reload: ConfigReload,
     release_rx: Option<flume::Receiver<ReleaseRequest>>,
     releases: Vec<Release>,
@@ -2373,15 +2375,57 @@ impl SessionTransition {
     }
 
     fn reserve(handles: &AgentHandles) -> Result<Self, String> {
-        let background = Self::reserve_background(handles)?;
-        let workflow = handles
-            .workflow_handle()
-            .map(|workflow| smol::block_on(workflow.suspend()).map_err(|error| error.to_string()))
-            .transpose()?;
+        smol::block_on(Self::reserve_held(
+            handles.background(),
+            handles.workflow_handle(),
+        ))
+    }
+
+    /// Holds a session's background tasks still, then its workflow runtime, which answers
+    /// once the request it runs is done.
+    async fn reserve_held(
+        background: Option<BackgroundTasks>,
+        workflow: Option<WorkflowHandle>,
+    ) -> Result<Self, String> {
+        let background = match background {
+            Some(tasks) => Some(crate::agent::suspend_background(&tasks).await?),
+            None => None,
+        };
+        let workflow = match workflow {
+            Some(workflow) => Some(
+                workflow
+                    .suspend()
+                    .await
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
         Ok(Self {
+            _background: background,
             _workflow: workflow,
-            ..background
         })
+    }
+
+    /// [`Self::reserve`] for every tab in order, as a future that waits on no tab's loop.
+    fn reserve_all(
+        sessions: &[SessionRuntime],
+    ) -> impl Future<Output = Result<Vec<Self>, String>> + Send + 'static {
+        let held: Vec<_> = sessions
+            .iter()
+            .map(|runtime| {
+                (
+                    runtime.handles.background(),
+                    runtime.handles.workflow_handle(),
+                )
+            })
+            .collect();
+        async move {
+            let mut reserved = Vec::with_capacity(held.len());
+            for (background, workflow) in held {
+                reserved.push(Self::reserve_held(background, workflow).await?);
+            }
+            Ok(reserved)
+        }
     }
 
     /// Holds only the session's background tasks still, for a tab that moves alone.
@@ -2394,6 +2438,31 @@ impl SessionTransition {
                 .transpose()?,
             _workflow: None,
         })
+    }
+}
+
+/// Every tab's transitions, reserved off the loop: a session's workflow runtime takes the
+/// suspension only once the request it runs is done. Dropped once nobody asks after it.
+struct Reservation {
+    reserved: smol::Task<Result<Vec<SessionTransition>, String>>,
+    asked: bool,
+}
+
+impl Reservation {
+    fn start(sessions: &[SessionRuntime]) -> Self {
+        Self {
+            reserved: smol::spawn(SessionTransition::reserve_all(sessions)),
+            asked: true,
+        }
+    }
+
+    /// What the reservation came to, once it did.
+    fn landed(&mut self) -> Option<Result<Vec<SessionTransition>, String>> {
+        self.asked = true;
+        if !self.reserved.is_finished() {
+            return None;
+        }
+        future::block_on(future::poll_once(&mut self.reserved))
     }
 }
 
@@ -2933,6 +3002,7 @@ impl<'t> EventLoop<'t> {
             sandbox: None,
             sandbox_control: None,
             sandbox_workflows: Vec::new(),
+            sandbox_reserving: None,
             config_reload: ConfigReload::new(settings_reloader, &cwd),
             release_rx,
             releases: Vec::new(),
@@ -3198,8 +3268,9 @@ impl<'t> EventLoop<'t> {
     /// did while the loop waited on the network or the session itself. The
     /// stepping session's own events wait until its step lands.
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
-        let holding =
-            !self.pending_opens.is_empty() || self.sessions.iter().any(SessionRuntime::stepping);
+        let holding = !self.pending_opens.is_empty()
+            || self.sandbox_reserving.is_some()
+            || self.sessions.iter().any(SessionRuntime::stepping);
         let mut sel = flume::Selector::new();
         if !holding {
             sel = sel.recv(self.input.receiver(), |res| match res {
@@ -3483,6 +3554,7 @@ impl<'t> EventLoop<'t> {
             }
         }
         self.drop_unasked_tab_saves();
+        self.drop_unasked_reservation();
         dirty |= self.poll_sandbox_actions();
         dirty |= self.advance_relocation();
         dirty |= self.land_cd_saves();
@@ -3513,7 +3585,7 @@ impl<'t> EventLoop<'t> {
     /// [`Self::sandbox_admission`], which a transition asks for once every tab is stored:
     /// `None` while their saves land.
     fn sandbox_gate(&mut self, transition: bool) -> Result<Option<Vec<SessionTransition>>, String> {
-        if transition {
+        if transition && self.sandbox_reserving.is_none() {
             match self.tabs_stored() {
                 Landing::Waiting => return Ok(None),
                 Landing::Failed { error, .. } => {
@@ -3522,7 +3594,7 @@ impl<'t> EventLoop<'t> {
                 Landing::Stored => self.saves_settled()?,
             }
         }
-        self.sandbox_admission(transition, None).map(Some)
+        self.sandbox_admission(transition, None)
     }
 
     fn sandbox_work_idle(&self) -> Result<(), String> {
@@ -3533,11 +3605,54 @@ impl<'t> EventLoop<'t> {
         }
     }
 
+    /// Every tab's transitions, once they are reserved and the sandbox action may go ahead:
+    /// `None` while the reservation runs.
     fn sandbox_admission(
         &mut self,
         transition: bool,
         transfer_owner: Option<usize>,
-    ) -> Result<Vec<SessionTransition>, String> {
+    ) -> Result<Option<Vec<SessionTransition>>, String> {
+        if let Err(refusal) = self.sandbox_action_free(transition, transfer_owner) {
+            self.sandbox_reserving = None;
+            return Err(refusal);
+        }
+        let Some(reserved) = self
+            .sandbox_reserving
+            .get_or_insert_with(|| Reservation::start(&self.sessions))
+            .landed()
+        else {
+            return Ok(None);
+        };
+        self.sandbox_reserving = None;
+        let workflows = reserved?;
+        let database =
+            SessionDatabase::open_state(&self.ctx.storage).map_err(|error| error.to_string())?;
+        for runtime in &self.sessions {
+            if database
+                .load_workflow_runs(runtime.id())
+                .map_err(|error| error.to_string())?
+                .iter()
+                .any(|run| {
+                    matches!(
+                        run.status,
+                        WorkflowRunStatus::Active
+                            | WorkflowRunStatus::Paused
+                            | WorkflowRunStatus::BudgetLimited
+                    ) || run.outbox_pending
+                })
+            {
+                return Err("Finish or explicitly cancel active/pending workflows before changing sandbox authority".into());
+            }
+        }
+        Ok(Some(workflows))
+    }
+
+    /// Refuses a sandbox action while a tab works, blocks it, or holds unreconciled mutations.
+    fn sandbox_action_free(
+        &self,
+        transition: bool,
+        transfer_owner: Option<usize>,
+    ) -> Result<(), String> {
         self.sandbox_work_idle()?;
         for (index, runtime) in self.sessions.iter().enumerate() {
             if let Some(reason) = if transfer_owner == Some(index) {
@@ -3558,30 +3673,7 @@ impl<'t> EventLoop<'t> {
                 return Err("Reconcile pending Workcell mutations before a sandbox action".into());
             }
         }
-        let mut workflows = Vec::new();
-        for runtime in &self.sessions {
-            workflows.push(SessionTransition::reserve(&runtime.handles)?);
-        }
-        let database =
-            SessionDatabase::open_state(&self.ctx.storage).map_err(|error| error.to_string())?;
-        for runtime in &self.sessions {
-            if database
-                .load_workflow_runs(runtime.id())
-                .map_err(|error| error.to_string())?
-                .iter()
-                .any(|run| {
-                    matches!(
-                        run.status,
-                        WorkflowRunStatus::Active
-                            | WorkflowRunStatus::Paused
-                            | WorkflowRunStatus::BudgetLimited
-                    ) || run.outbox_pending
-                })
-            {
-                return Err("Finish or explicitly cancel active/pending workflows before changing sandbox authority".into());
-            }
-        }
-        Ok(workflows)
+        Ok(())
     }
 
     /// Whether every tab is stored as it stands, starting their saves when none are under way.
@@ -3609,6 +3701,15 @@ impl<'t> EventLoop<'t> {
         }
         if let Some(saves) = &mut self.tab_saves {
             saves.unask();
+        }
+    }
+
+    /// Lets go of the reservation no sandbox action asked after since the last call.
+    fn drop_unasked_reservation(&mut self) {
+        if let Some(reserving) = &mut self.sandbox_reserving
+            && !mem::take(&mut reserving.asked)
+        {
+            self.sandbox_reserving = None;
         }
     }
 
@@ -3651,13 +3752,22 @@ impl<'t> EventLoop<'t> {
                     command,
                     crate::sandbox::transfer::TransferCommand::Open { .. }
                 );
-                // Reserving blocks on tasks of the global executor, whose agent dispatchers
-                // block that thread while they wait for a claim. So reserve first, then take
-                // the claims and confirm quiescence again under them.
+                // A reservation runs on the global executor, whose agent dispatchers block
+                // that thread while they wait for a claim. So reserve first, then take the
+                // claims and confirm quiescence again under them.
                 let admitted = if opening {
                     self.sandbox_admission(false, Some(index))
                 } else {
-                    Ok(Vec::new())
+                    Ok(Some(Vec::new()))
+                };
+                let admitted = match admitted {
+                    Ok(None) => {
+                        self.sessions[index].app.sandbox_live.transfer_queued =
+                            Some((scope, command));
+                        continue;
+                    }
+                    Ok(Some(reservations)) => Ok(reservations),
+                    Err(error) => Err(error),
                 };
                 let queues: Vec<_> = self
                     .sessions
@@ -6837,7 +6947,6 @@ mod tests {
     use crate::sandbox::transfer::{TransferCommand, TransferLink, TransferScope};
     use crate::test_host;
     use caudra_agent::McpConfigErrors;
-    use caudra_agent::background::BackgroundTasks;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
     use caudra_agent::session::BacklogLimits;
@@ -8634,6 +8743,7 @@ mod tests {
             sandbox: None,
             sandbox_control: None,
             sandbox_workflows: Vec::new(),
+            sandbox_reserving: None,
             config_reload,
             release_rx: None,
             releases: Vec::new(),
@@ -9998,6 +10108,68 @@ mod tests {
             "{REOPEN_UNLANDED}"
         );
         assert!(event_loop.input.receiver().is_empty(), "{KEY_UNTAKEN}");
+        close_tabs(event_loop);
+    }
+
+    const RESERVE_STALLED: &str = "a sandbox action must not wait on the loop for its reservation";
+    const PARK_NEVER_ENTERED: &str = "the workflow runtime never took the parking request";
+    const RESERVATION_UNLANDED: &str = "the sandbox action never got the tab's reservation";
+    const KEY_TAKEN_WHILE_RESERVING: &str = "a key pressed while a sandbox action reserves waits";
+    const KEY_UNTAKEN_ONCE_RESERVED: &str = "a key held while a sandbox action reserved is taken";
+
+    /// A sandbox action reserves the tabs' workflows off the loop: while the workflow runtime
+    /// is busy, the tab paints and holds the keys pressed, then the action goes ahead and the
+    /// tab takes them.
+    #[test]
+    fn a_sandbox_action_never_waits_on_the_loop_for_a_busy_workflow_runtime() {
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let (entered, parked) = flume::bounded(1);
+        let (lift, release) = flume::bounded(1);
+        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let cwd = PathBuf::from(&runtime.app.state.session.cwd);
+        let reload = config_reload::tests::tab_roots_only(&cwd);
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
+        let (reserving, watchdog) = lift_when_told(lift);
+
+        let first = event_loop.sandbox_gate(false);
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let held = event_loop.input.receiver().len();
+        let _ = reserving.send(());
+
+        assert!(!watchdog.join().unwrap(), "{RESERVE_STALLED}");
+        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
+        assert!(matches!(first, Ok(None)), "{RESERVE_STALLED}");
+        assert_eq!(held, 1, "{KEY_TAKEN_WHILE_RESERVING}");
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        let admitted = loop {
+            match event_loop.sandbox_gate(false) {
+                Ok(None) if Instant::now() < deadline => {
+                    let _ = event_loop.next_wake(WAKE_POLL);
+                }
+                gated => break gated,
+            }
+        };
+        assert_eq!(
+            admitted.map(|reserved| reserved.map(|workflows| workflows.len())),
+            Ok(Some(1)),
+            "{RESERVATION_UNLANDED}"
+        );
+        drive_while(&mut event_loop, |event_loop| {
+            !event_loop.input.receiver().is_empty()
+        });
+        assert!(
+            event_loop.input.receiver().is_empty(),
+            "{KEY_UNTAKEN_ONCE_RESERVED}"
+        );
         close_tabs(event_loop);
     }
 }

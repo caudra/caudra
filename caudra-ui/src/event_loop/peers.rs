@@ -706,6 +706,7 @@ impl EventLoop<'_> {
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
             || !self.sandbox_workflows.is_empty()
+            || self.sandbox_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::restoring);
         let paused = self.peer_runs_paused();
         let mut dirty = Dirty::NO;
@@ -722,6 +723,7 @@ impl EventLoop<'_> {
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
             || !self.sandbox_workflows.is_empty()
+            || self.sandbox_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::restoring)
             || crate::sandbox::transfer::active()
     }
