@@ -6,7 +6,7 @@ import { highlight, matchPosition, searchMatches, stepMatch } from "./search"
 const ROW = { id: null, kind: "node" as const, column: 0, color: "current" as const, input: [], output: [] }
 const commit = (id: string, summary: string, author = "Ada"): GraphItem => ({
   row: { ...ROW, id },
-  commit: { id, summary, body: null, author, email: `${author.toLowerCase()}@example.invalid`, committed: 0, parents: [], refs: [] },
+  commit: { id, summary, body: null, author, email: `${author.toLowerCase()}@example.invalid`, committed: 0, parents: [], refs: [], boundary: false },
 })
 const ITEMS: GraphItem[] = [
   { row: { ...ROW, kind: "outgoing" }, commit: null },

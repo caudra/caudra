@@ -3,6 +3,7 @@
 //! the repository first, then hands git to a [`Runner`], which bounds how
 //! long it runs and how much of its output is kept.
 
+use std::num::NonZeroU32;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
@@ -56,6 +57,8 @@ pub const NO_SUCH_STASH: &str = "The stash has no entry at index";
 pub const STASH_CHANGED: &str = "The stash changed since it was listed; reload it and try again";
 pub const STASH_EXCLUSIVE: &str =
     "Stash either the staged changes or everything including untracked files, not both";
+pub const DEEPEN_EXCLUSIVE: &str = "Fetch either some more history or all of it, not both";
+pub const NOT_SHALLOW: &str = "The history is complete; there is no older history to fetch";
 
 #[derive(Debug, Error)]
 pub enum OpsError {
@@ -73,6 +76,10 @@ pub enum OpsError {
     InvalidTag,
     #[error("{STASH_EXCLUSIVE}")]
     StashExclusive,
+    #[error("{DEEPEN_EXCLUSIVE}")]
+    DeepenExclusive,
+    #[error("{NOT_SHALLOW}")]
+    NotShallow,
     #[error("{NO_SUCH_REMOTE} {0}")]
     NoSuchRemote(String),
     #[error("{NO_SUCH_BRANCH} {0}")]
@@ -147,7 +154,8 @@ impl OpsError {
             | Self::InvalidId
             | Self::InvalidBranch
             | Self::InvalidTag
-            | Self::StashExclusive => Refusal::Invalid,
+            | Self::StashExclusive
+            | Self::DeepenExclusive => Refusal::Invalid,
             Self::NoSuchRemote(_)
             | Self::NoSuchBranch(_)
             | Self::NoSuchStash(_)
@@ -166,6 +174,7 @@ impl OpsError {
             | Self::TagExists(_)
             | Self::CurrentBranch
             | Self::Unmerged(_)
+            | Self::NotShallow
             | Self::StashChanged => Refusal::Conflict,
             Self::Run(_) | Self::Failed { .. } | Self::Scm(_) => Refusal::Failed,
         }
@@ -220,9 +229,14 @@ pub struct CommitRequest {
     pub all: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct FetchRequest {
     pub remote: Option<String>,
+    /// Fetches this many more commits behind a shallow clone's edge.
+    pub deepen: Option<NonZeroU32>,
+    /// Fetches all the history a shallow clone is missing.
+    #[serde(default)]
+    pub unshallow: bool,
 }
 
 #[derive(Deserialize)]
@@ -468,6 +482,13 @@ pub fn fetch(
     request: FetchRequest,
 ) -> Result<GitOutput, OpsError> {
     let mut command = args(&["fetch", "--prune"]);
+    match (request.deepen, request.unshallow) {
+        (Some(_), true) => return Err(OpsError::DeepenExclusive),
+        (None, false) => {}
+        _ if !repo.shallow()? => return Err(OpsError::NotShallow),
+        (Some(depth), false) => command.push(format!("--deepen={depth}")),
+        (None, true) => command.push("--unshallow".to_owned()),
+    }
     if let Some(remote) = request.remote {
         command.push(remote_for(repo, Some(&remote))?);
     }
@@ -881,6 +902,9 @@ mod tests {
     #[test_case(|repo, git| stash_entry(repo, git, StashEntryRequest { index: 0, id: None }, StashAction::Pop), Refusal::Missing ; "no_stash")]
     #[test_case(|repo, git| undo_commit(repo, git).map(|undone| undone.output), Refusal::Conflict ; "root_commit")]
     #[test_case(|repo, git| push(repo, git, PushRequest { remote: None, set_upstream: true, force: false }), Refusal::Conflict ; "no_remote")]
+    #[test_case(|repo, git| fetch(repo, git, FetchRequest { deepen: NonZeroU32::new(1), unshallow: true, ..FetchRequest::default() }), Refusal::Invalid ; "deepen_exclusive")]
+    #[test_case(|repo, git| fetch(repo, git, FetchRequest { unshallow: true, ..FetchRequest::default() }), Refusal::Conflict ; "unshallow_complete")]
+    #[test_case(|repo, git| fetch(repo, git, FetchRequest { deepen: NonZeroU32::new(1), ..FetchRequest::default() }), Refusal::Conflict ; "deepen_complete")]
     fn refusals_never_run_git(
         operation: fn(&Repo, &dyn Runner) -> Result<GitOutput, OpsError>,
         refusal: Refusal,
@@ -1007,6 +1031,36 @@ mod tests {
             run_git(tmp.path(), &["branch", "--format=%(refname:short)"]),
             MAIN
         );
+    }
+
+    #[test_case(FetchRequest { deepen: NonZeroU32::new(1), ..FetchRequest::default() }, "--deepen=1", 3, true ; "deepen")]
+    #[test_case(FetchRequest { unshallow: true, ..FetchRequest::default() }, "--unshallow", 4, false ; "unshallow")]
+    fn fetching_more_history_moves_a_shallow_clones_edge(
+        request: FetchRequest,
+        flag: &str,
+        commits: usize,
+        shallow: bool,
+    ) {
+        let (origin, _) = repository();
+        for summary in [SECOND, BRANCH, TAG] {
+            fs::write(origin.path().join(FILE), summary).unwrap();
+            run_git(origin.path(), &["commit", "-qam", summary]);
+        }
+        let tmp = TempDir::new().unwrap();
+        let url = format!("file://{}", origin.path().display());
+        run_git(tmp.path(), &["clone", "-q", "--depth", "2", &url, ORIGIN]);
+        let clone = tmp.path().join(ORIGIN);
+        let repo = Repo::discover(&clone).unwrap();
+        let runner = Recording::default();
+
+        fetch(&repo, &runner, request).unwrap();
+
+        assert_eq!(runner.ran.borrow()[0].args, ["fetch", "--prune", flag]);
+        assert_eq!(
+            run_git(&clone, &["rev-list", "--count", "HEAD"]),
+            commits.to_string()
+        );
+        assert_eq!(repo.shallow().unwrap(), shallow);
     }
 
     #[test]

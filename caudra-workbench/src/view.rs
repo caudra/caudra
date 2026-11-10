@@ -3345,6 +3345,7 @@ mod tests {
             .map(|commit| HistoryCommit {
                 commit,
                 refs: refs.next().unwrap_or_default(),
+                boundary: false,
             })
             .collect();
         let mut history = History::default();
@@ -3353,6 +3354,7 @@ mod tests {
                 commits,
                 next: None,
                 head,
+                shallow: false,
             },
             layout,
             upstream,
@@ -3655,6 +3657,7 @@ mod tests {
         let entry = HistoryCommit {
             commit: a_commit(FULL_ID, &[]),
             refs: Vec::new(),
+            boundary: false,
         };
 
         let history = History::laid_out(vec![entry], Some(FULL_ID), None);

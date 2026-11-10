@@ -24,9 +24,10 @@ import { Action, GitOutputPanel } from "../parts"
 import { gitMoved, remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
-import { ROW_HEIGHT, rowGraph } from "../graph/lanes"
+import { ROW_HEIGHT } from "../graph/lanes"
+import { ShallowNotice } from "../graph/row"
 import { AUTO_SOURCE, SourceMenu, sourceLabel } from "../graph/source-menu"
-import { OVERSCAN, useGraph, type GraphItem } from "../graph/use-graph"
+import { itemGraph, OVERSCAN, useGraph, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
@@ -69,7 +70,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const [moved, setMoved] = useState(workbench.batch.sequence)
   if (moved !== workbench.batch.sequence && gitMoved(workbench.batch)) setMoved(workbench.batch.sequence)
   const graph = useGraph(client, query, `${moved}:${git.generation}`)
-  const graphs = useMemo(() => graph.items.map(item => rowGraph(item.row, item.commit?.parents.length ?? 0)), [graph.items])
+  const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const graphWidth = useMemo(() => graphs.reduce((widest, row) => Math.max(widest, row.width), 0), [graphs])
   const keys = useMemo(() => graph.items.map(itemKey), [graph.items])
   const [columns, setColumnsState] = useState(() => readColumns(localStorage))
@@ -177,7 +178,8 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
           markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog)} scroll={scroll} virtualizer={virtualizer}
-          rowId={index => `${rowPrefix}-${index}`} status={status} />
+          rowId={index => `${rowPrefix}-${index}`} status={status}
+          footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>
       <ResizableHandle aria-label="Resize commit details" />
       <ResizablePanel id="details" panelRef={details} defaultSize="35%" minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">

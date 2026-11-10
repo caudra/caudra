@@ -5,7 +5,7 @@ export type LaneColor = GraphRow["color"]
 export type Lane = GraphRow["input"][number]
 /** A lane's colour, or the background that rings a node so lines behind it stop short. */
 export type Paint = LaneColor | "background"
-export type GraphPath = { d: string; color: LaneColor }
+export type GraphPath = { d: string; color: LaneColor; dashed?: boolean }
 export type GraphCircle = { r: number; fill: Paint; stroke?: Paint; strokeWidth?: number; dashed?: boolean }
 export type RowGraph = { width: number; cx: number; paths: GraphPath[]; circles: GraphCircle[] }
 
@@ -25,9 +25,12 @@ const vertical = (lane: number, from: number, to: number) => `M ${x(lane)} ${fro
  * to its left ended, shifts left over two arcs. A lane that ends at this
  * commit curves into the node, and each parent past the first leaves the node
  * for a new lane on the right. `parents` is the commit's parent count, unused
- * on an incoming or outgoing row, which sits on a lane that passes through. */
-export function rowGraph(row: GraphRow, parents: number): RowGraph {
+ * on an incoming or outgoing row, which sits on a lane that passes through.
+ * A `boundary` commit's parents were never cloned, so its lane ends in a
+ * dashed stub. */
+export function rowGraph(row: GraphRow, commitParents: number, boundary = false): RowGraph {
   const { id, column, input, output } = row
+  const parents = boundary ? 0 : commitParents
   const paths: GraphPath[] = []
   const draw = (d: string, color: LaneColor) => paths.push({ d, color })
   let next = 0
@@ -53,6 +56,7 @@ export function rowGraph(row: GraphRow, parents: number): RowGraph {
   }
   if (id !== null && input[column]?.id === id) draw(vertical(column, 0, MIDDLE), input[column]!.color)
   if (id === null ? column >= input.length : parents > 0) draw(vertical(column, MIDDLE, ROW_HEIGHT), row.color)
+  if (boundary) paths.push({ d: vertical(column, MIDDLE, ROW_HEIGHT), color: row.color, dashed: true })
   return { width: LANE_WIDTH * (Math.max(input.length, output.length, column + 1) + 1), cx: x(column), paths, circles: circles(row) }
 }
 

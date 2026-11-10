@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { workbenchClient } from "../../client"
 import { errorMessage } from "../../model"
 import type { GitGraph, GraphQuery } from "../../schema"
-import type { GraphRow } from "./lanes"
+import { rowGraph, type GraphRow, type RowGraph } from "./lanes"
 
 export const PAGE = 100
 /** Rows a virtualized graph renders past each edge of its viewport. */
@@ -18,11 +18,14 @@ export type GraphState = {
   next: number | null
   head: string | null
   upstream: GitGraph["upstream"]
+  shallow: boolean
   loading: boolean
   error: string | null
 }
 
-const EMPTY: GraphState = { items: [], next: null, head: null, upstream: null, loading: true, error: null }
+const EMPTY: GraphState = { items: [], next: null, head: null, upstream: null, shallow: false, loading: true, error: null }
+
+export const itemGraph = ({ row, commit }: GraphItem): RowGraph => rowGraph(row, commit?.parents.length ?? 0, commit?.boundary)
 
 function items(page: GitGraph): GraphItem[] {
   const commits = new Map(page.commits.map(commit => [commit.id, commit]))
@@ -46,7 +49,7 @@ export function useGraph(client: ReturnType<typeof workbenchClient>, query: Grap
       if (id !== request.current) return
       const next = items(page)
       shown.current = page.commits.length
-      setState({ items: next, next: page.next, head: page.head, upstream: page.upstream, loading: false, error: null })
+      setState({ items: next, next: page.next, head: page.head, upstream: page.upstream, shallow: page.shallow, loading: false, error: null })
     }, error => { if (id === request.current) setState(previous => ({ ...previous, loading: false, error: errorMessage(error) })) })
   }, [client, key, reload])
   const more = useCallback(() => {

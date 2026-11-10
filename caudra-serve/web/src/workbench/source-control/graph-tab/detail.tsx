@@ -101,7 +101,10 @@ export function DetailPane({ item, detail, upstream, close, select, commands }: 
         </dd>
         {commit.parents.length > 0 && <>
           <dt className="text-muted-foreground">{commit.parents.length === 1 ? "Parent" : "Parents"}</dt>
-          <dd className="flex flex-wrap gap-1">{commit.parents.map(parent => <button key={parent} className="rounded font-mono text-primary hover:underline" aria-label={`Select parent ${parent.slice(0, SHORT_HASH)}`} onClick={() => select(parent)}>{parent.slice(0, SHORT_HASH)}</button>)}</dd>
+          <dd className="flex flex-wrap items-center gap-1">{commit.boundary
+            ? <>{commit.parents.map(parent => <code key={parent} className="font-mono text-muted-foreground" title={parent}>{parent.slice(0, SHORT_HASH)}</code>)}
+              <span className="text-muted-foreground">(not in this shallow clone)</span></>
+            : commit.parents.map(parent => <button key={parent} className="rounded font-mono text-primary hover:underline" aria-label={`Select parent ${parent.slice(0, SHORT_HASH)}`} onClick={() => select(parent)}>{parent.slice(0, SHORT_HASH)}</button>)}</dd>
         </>}
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}

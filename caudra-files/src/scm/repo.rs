@@ -195,6 +195,9 @@ pub struct HistoryCommit {
     #[serde(flatten)]
     pub commit: Commit,
     pub refs: Vec<Ref>,
+    /// Whether the commit sits at a shallow clone's edge, its parents never
+    /// fetched.
+    pub boundary: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -207,6 +210,9 @@ pub struct HistoryPage {
     pub next: Option<usize>,
     /// The commit `HEAD` points at; `None` before the first commit.
     pub head: Option<String>,
+    /// Whether the repository is a shallow clone, so the walk may end before
+    /// the first commit.
+    pub shallow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -309,6 +315,12 @@ impl Repo {
 
     pub fn workdir(&self) -> &Path {
         &self.workdir
+    }
+
+    /// Whether the repository is a shallow clone, missing the history past
+    /// its edge.
+    pub fn shallow(&self) -> Result<bool, ScmError> {
+        self.open()?.is_shallow().map_err(read_error)
     }
 
     pub fn head_label(&self) -> Option<String> {
@@ -603,7 +615,8 @@ impl Repo {
     }
 
     /// A commit's tree and the tree it is read against, which is its first
-    /// parent's or the empty one.
+    /// parent's or the empty one. Past a shallow clone's edge the parent was
+    /// never fetched, so the commit reads as adding every file it has.
     fn sides_of<'a>(
         &self,
         repo: &'a Repository,
@@ -618,7 +631,11 @@ impl Repo {
         let tree = commit
             .tree()
             .map_err(|error| ScmError::Read(error.to_string()))?;
-        let parent = match commit.parent_ids().next() {
+        let parent = match commit
+            .parent_ids()
+            .next()
+            .filter(|parent| repo.has_object(parent))
+        {
             Some(parent) => repo
                 .find_commit(parent)
                 .map_err(|error| ScmError::Read(error.to_string()))?
@@ -1057,6 +1074,7 @@ fn page_of(
     let end = offset
         .saturating_add(limit.min(HISTORY_PAGE_LIMIT))
         .min(nodes.len());
+    let edge = repo.shallow_commits().map_err(read_error)?;
     let commits = nodes
         .get(offset..end)
         .unwrap_or_default()
@@ -1065,6 +1083,7 @@ fn page_of(
             Ok(HistoryCommit {
                 commit: commit_of(repo, node.id)?,
                 refs: topology.refs.remove(&node.id).unwrap_or_default(),
+                boundary: edge.as_ref().is_some_and(|edge| edge.contains(&node.id)),
             })
         })
         .collect::<Result<_, ScmError>>()?;
@@ -1072,6 +1091,7 @@ fn page_of(
         commits,
         next: (end < nodes.len()).then_some(end),
         head: topology.head.map(|id| id.to_string()),
+        shallow: edge.is_some(),
     })
 }
 
@@ -1523,6 +1543,7 @@ mod tests {
     const MARKED_TEXT: &str = "one\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n";
     const ALL_STAGES: [Option<&str>; 3] = [Some(BASE_TEXT), Some(OURS_TEXT), Some(THEIRS_TEXT)];
     const OUT_OF_ORDER: &str = "the history is not in the order expected";
+    const WRONG_EDGE: &str = "the history does not mark the shallow clone's edge";
     const WRONG_REFS: &str = "the commit does not carry the refs that point at it";
     const WRONG_UPSTREAM: &str = "the upstream does not describe how the branches diverged";
     const WRONG_STATS: &str = "the line counts do not match what the commit changed";
@@ -1536,6 +1557,7 @@ mod tests {
     const NO_GLOBAL_CONFIG: &str = "no-global-gitconfig";
     const PAGE: usize = 50;
     const STASHED: &str = "stashed.txt";
+    const TRACKED: &str = "tracked.txt";
     const STASH_MESSAGE: &str = "halfway through";
     const WRONG_STASH: &str = "the stash does not list what was stashed, newest first";
     const WRONG_NAME: &str = "the name is not judged the way git judges it";
@@ -2481,6 +2503,59 @@ mod tests {
             (0, 0),
             "{WRONG_UPSTREAM}"
         );
+    }
+
+    #[test]
+    fn a_commit_at_a_shallow_edge_reads_as_adding_every_file() {
+        let tmp = TempDir::new().unwrap();
+        let origin = git_repo(tmp.path(), ORIGIN);
+        fs::write(origin.join(TRACKED), "one\n").unwrap();
+        git(&origin, &["add", TRACKED]);
+        commit_all(&origin, &["one"]);
+        fs::write(origin.join(TRACKED), "two\n").unwrap();
+        git(&origin, &["add", TRACKED]);
+        let edge = commit_all(&origin, &["two"]).remove(0);
+        let url = format!("file://{}", origin.display());
+        git(tmp.path(), &["clone", "-q", "--depth", "1", &url, CLONE]);
+        let repo = Repo::discover(&tmp.path().join(CLONE)).unwrap();
+
+        let listed = repo.commit_files(&edge).unwrap();
+
+        let touched: Vec<(&str, GitMark)> = listed
+            .files
+            .iter()
+            .map(|file| (file.relative.as_str(), file.mark))
+            .collect();
+        assert_eq!(touched, [(TRACKED, GitMark::Added)], "{WRONG_SIDE}");
+        let (old, new) = repo.commit_sides(&edge, TRACKED, None).unwrap();
+        assert_eq!((old.as_str(), new.as_str()), ("", "two\n"), "{WRONG_SIDE}");
+    }
+
+    #[test_case(Some(2), true, &[false, true] ; "a shallow clone marks its edge")]
+    #[test_case(None, false, &[false, false, false] ; "a full clone has no edge")]
+    fn the_history_marks_where_a_shallow_clone_ends(
+        depth: Option<u32>,
+        shallow: bool,
+        boundaries: &[bool],
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let origin = git_repo(tmp.path(), ORIGIN);
+        commit_all(&origin, &["one", "two", "three"]);
+        let url = format!("file://{}", origin.display());
+        let depth = depth.map(|depth| depth.to_string());
+        let mut clone = vec!["clone", "-q", &url, CLONE];
+        if let Some(depth) = &depth {
+            clone.extend(["--depth", depth]);
+        }
+        git(tmp.path(), &clone);
+        let repo = Repo::discover(&tmp.path().join(CLONE)).unwrap();
+
+        let page = repo.graph(&HistorySource::All, 0, PAGE).unwrap().history;
+
+        assert_eq!(page.shallow, shallow, "{WRONG_EDGE}");
+        assert_eq!(repo.shallow().unwrap(), shallow, "{WRONG_EDGE}");
+        let marked: Vec<bool> = page.commits.iter().map(|commit| commit.boundary).collect();
+        assert_eq!(marked, boundaries, "{WRONG_EDGE}");
     }
 
     #[test]

@@ -4,12 +4,13 @@ import { act } from "react"
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { WorkbenchError } from "../../client"
-import type { CommitDetail, GitGraph, GitStatus, Tree } from "../../schema"
+import type { CommitDetail, FetchRequest, GitGraph, GitStatus, Tree } from "../../schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
+import { FETCH_MORE_COMMITS } from "../use-git"
 
 const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
-const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000 }
+const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000, boundary: false }
 const UPSTREAM = { name: "origin/main", tip: "c3", ahead: 1, behind: 1, merge_base: "c1" }
 const MERGE = "merge feature"
 const FEATURE = "feature"
@@ -22,6 +23,7 @@ const GRAPH: GitGraph = {
   ],
   next: null,
   head: "c2",
+  shallow: false,
   layout: {
     rows: [
       { id: null, kind: "outgoing", column: 0, color: "current", input: [], output: [{ id: "c2", color: "current" }] },
@@ -47,10 +49,14 @@ beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", {
 afterEach(() => { unmountAll(); localStorage.clear() })
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
-async function mount(children = WORKTREE_FILES) {
+const SHALLOW: GitGraph = { ...GRAPH, shallow: true, commits: [GRAPH.commits[0]!, { ...GRAPH.commits[1]!, boundary: true }] }
+const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
+
+async function mount(children = WORKTREE_FILES, graph = GRAPH) {
   const client = {
     refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }),
-    graph: mock(async () => GRAPH),
+    graph: mock(async () => graph),
+    fetchRemote: mock(async (_request?: FetchRequest) => COMMAND),
     commitDetail: mock(async (_id: string) => DETAIL),
     range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false })),
     deleteTag: mock(async (_name: string) => COMMAND),
@@ -75,6 +81,20 @@ test("rows show the outgoing and incoming changes, each commit's lanes, summary,
   expect(merge.textContent).toContain("+2")
   expect(merge.querySelectorAll("svg path").length).toBeGreaterThan(0)
   expect(row("Outgoing Changes").getAttribute("aria-expanded")).toBe("false")
+  expect(document.body.textContent).not.toContain(SHALLOW_NOTICE)
+  expect(merge.querySelector("path[stroke-dasharray]")).toBeNull()
+})
+
+test("a shallow history ends in a dashed lane and a notice that fetches more of it, or all of it", async () => {
+  const { client } = await mount(WORKTREE_FILES, SHALLOW)
+  const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="note"] button')].find(element => element.textContent === label)!
+
+  expect(document.querySelector('[role="note"]')!.textContent).toContain(SHALLOW_NOTICE)
+  expect(row("feature work").querySelector("path[stroke-dasharray]")).not.toBeNull()
+  await act(async () => button("Fetch More").click())
+  await act(async () => button("Fetch All").click())
+
+  expect(client.fetchRemote.mock.calls).toEqual([[{ deepen: FETCH_MORE_COMMITS }], [{ unshallow: true }]])
 })
 
 test.each([["Incoming Changes (origin/main)", "c3"], ["Outgoing Changes", "c2"]])("%s lists what changed since the merge base, each file opening its change across the range", async (name, tip) => {

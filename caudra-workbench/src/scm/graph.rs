@@ -372,6 +372,7 @@ mod tests {
             .map(|commit| HistoryCommit {
                 commit,
                 refs: Vec::new(),
+                boundary: false,
             })
             .into(),
             Some("m"),

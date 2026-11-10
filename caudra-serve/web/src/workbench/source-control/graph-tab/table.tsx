@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { cn } from "cn"
 import { GitGraphIcon } from "lucide-react"
@@ -39,11 +39,13 @@ type CommitTableProps = {
   virtualizer: Virtualizer<HTMLDivElement, Element>
   rowId: (index: number) => string
   status: string | null
+  /** What follows the last row. */
+  footer?: ReactNode
 }
 
 /** The commits as rows of columns, one selected, which the arrow keys move. */
 export function CommitTable(props: CommitTableProps) {
-  const { label, items, graphs, graphWidth, columns, setColumns, selected, select, activate, actions, scroll, virtualizer, rowId, status } = props
+  const { label, items, graphs, graphWidth, columns, setColumns, selected, select, activate, actions, scroll, virtualizer, rowId, status, footer } = props
   const [focused, setFocused] = useState(false)
   const [tableWidth, setTableWidth] = useState(0)
   const table = useRef<HTMLDivElement>(null)
@@ -102,6 +104,7 @@ export function CommitTable(props: CommitTableProps) {
           return <CommitTableRow key={virtual.key} {...props} index={virtual.index} item={item} graph={graphs[virtual.index]!} top={virtual.start} template={template} visible={visible} focused={focused} />
         })}
       </div>
+      {footer && <div role="row"><div role="gridcell">{footer}</div></div>}
     </div>
   </div>
 }

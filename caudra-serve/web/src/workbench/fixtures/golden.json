@@ -58,11 +58,13 @@
             "kind": "tag",
             "name": "v1.0"
           }
-        ]
+        ],
+        "boundary": true
       }
     ],
     "next": 1,
     "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "shallow": true,
     "layout": {
       "rows": [
         {

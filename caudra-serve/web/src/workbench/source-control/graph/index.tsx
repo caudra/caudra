@@ -16,10 +16,10 @@ import { Action, INDENT, Section } from "../parts"
 import { gitMoved, remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
-import { laneLines, LANE_WIDTH, ROW_HEIGHT, rowGraph, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, inHoverCard, Lanes, type LaneLines } from "./row"
+import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
+import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
-import { OVERSCAN, useGraph, type GraphItem } from "./use-graph"
+import { itemGraph, OVERSCAN, useGraph, type GraphItem } from "./use-graph"
 
 const FILE_INDENT = 12
 
@@ -64,7 +64,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
     loadDetail(changeset)
     setExpanded(previous => { const next = new Set(previous); if (!next.delete(changeset.key)) next.add(changeset.key); return next })
   }
-  const graphs = useMemo(() => graph.items.map(item => rowGraph(item.row, item.commit?.parents.length ?? 0)), [graph.items])
+  const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const lines = useMemo(() => {
     const result: Line[] = []
     for (const [index, item] of graph.items.entries()) {
@@ -147,6 +147,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
           </div>
         })}
       </div>
+      {graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />}
     </div>
     {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}
   </Section>

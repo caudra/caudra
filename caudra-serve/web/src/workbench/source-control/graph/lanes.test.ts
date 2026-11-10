@@ -30,6 +30,16 @@ test("a root commit ends its lane, and the lane right of it shifts left over two
   ])
 })
 
+test("a commit at a shallow clone's edge ends its lane in a dashed stub, and the lane right of it shifts left", () => {
+  const graph = rowGraph(row({ input: [lane("c"), lane("x", FIRST)], output: [lane("x", FIRST)] }), 1, true)
+
+  expect(graph.paths).toEqual([
+    { d: "M 22 0 V 6 A 5 5 0 0 1 17 11 H 16 A 5 5 0 0 0 11 16 V 22", color: FIRST },
+    { d: "M 11 0 V 11", color: CURRENT },
+    { d: "M 11 11 V 22", color: CURRENT, dashed: true },
+  ])
+})
+
 test("two lanes waiting for one commit converge into its node", () => {
   const graph = rowGraph(row({ input: [lane("c"), lane("c", FIRST)], output: [lane("p")] }), 1)
 

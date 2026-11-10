@@ -3,6 +3,7 @@ import { cn } from "cn"
 import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, TagIcon } from "lucide-react"
 
 import { FileTypeIcon } from "@/components/file-icon"
+import { Button } from "@/components/ui/button"
 import {
   ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent,
   ContextMenuSubTrigger, ContextMenuTrigger,
@@ -17,6 +18,7 @@ import { SHORT_HASH } from "../../model"
 import type { RangeFiles } from "../../schema"
 import { changeTitle, type ChangeRow, type Status } from "../model"
 import { Action, Chevron, FileName, ON_HOVER, StatusLetter } from "../parts"
+import type { RemoteActions } from "../use-git"
 import { NOT_IN_WORKTREE } from "../working-tree"
 import { commitMessage, copy, type CommitActions, type FileCommands, type RefActions } from "./actions"
 import { badgeRefs, relativeTime, type Ref } from "./format"
@@ -24,6 +26,7 @@ import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphItem } from "./use-graph"
 
 const HOVER_DELAY = 500
+const DASH = "2 2"
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
 const TREE_ROW = cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring")
 
@@ -31,7 +34,7 @@ export type LaneLines = { width: number; paths: GraphPath[] }
 
 export function Lanes({ width, paths, cx, circles }: { width: number; paths: GraphPath[]; cx?: number; circles?: RowGraph["circles"] }) {
   return <svg aria-hidden width={width} height={ROW_HEIGHT} className="shrink-0">
-    {paths.map((path, index) => <path key={index} d={path.d} fill="none" stroke={paint(path.color)} strokeWidth={1} strokeLinecap="round" />)}
+    {paths.map((path, index) => <path key={index} d={path.d} fill="none" stroke={paint(path.color)} strokeWidth={1} strokeLinecap="round" strokeDasharray={path.dashed ? DASH : undefined} />)}
     {cx !== undefined && circles?.map((circle, index) => <circle key={index} cx={cx} cy={ROW_HEIGHT / 2} r={circle.r} fill={paint(circle.fill)}
       stroke={circle.stroke && paint(circle.stroke)} strokeWidth={circle.strokeWidth} strokeDasharray={circle.dashed ? "4 2" : undefined} />)}
   </svg>
@@ -156,6 +159,17 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, toggl
     </HoverCard>
     <ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions} /></ContextMenuContent>
   </ContextMenu>
+}
+
+/** Where a shallow clone's history ends, with the commands that fetch more of it. */
+export function ShallowNotice({ actions, busy }: { actions: RemoteActions; busy: boolean }) {
+  return <div role="note" className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 text-xs text-muted-foreground">
+    <span>History is shallow: older commits were not cloned</span>
+    <span className="flex gap-1">
+      <Button variant="outline" size="xs" disabled={busy} onClick={() => { void actions.fetchMore() }}>Fetch More</Button>
+      <Button variant="outline" size="xs" disabled={busy} onClick={() => { void actions.fetchAll() }}>Fetch All</Button>
+    </span>
+  </div>
 }
 
 /** The commit menu, headed with the commit's short hash. */

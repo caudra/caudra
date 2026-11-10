@@ -9,6 +9,9 @@ import type { Batch } from "../use-workbench"
 import { keyOf } from "../use-worktree"
 import type { Sync } from "./model"
 
+/** How many more commits Fetch More brings in behind a shallow clone's edge. */
+export const FETCH_MORE_COMMITS = 100
+
 type Client = ReturnType<typeof workbenchClient>
 type CommandOutput = { stdout: string; stderr: string; truncated: boolean }
 export type GitOutput = { title: string; text: string; failed: boolean }
@@ -101,6 +104,8 @@ export function remoteActions(client: Client, run: GitRunner["run"], sync: Sync)
   const publish = () => run("Publish Branch", () => client.push({ set_upstream: true }))
   return {
     fetch: () => run("Fetch", () => client.fetchRemote()),
+    fetchMore: () => run("Fetch More", () => client.fetchRemote({ deepen: FETCH_MORE_COMMITS })),
+    fetchAll: () => run("Fetch All", () => client.fetchRemote({ unshallow: true })),
     pull: (rebase = false) => run(rebase ? "Pull (Rebase)" : "Pull", () => client.pull({ rebase })),
     push: (force = false) => sync.kind === "publish" ? publish() : run(force ? "Force Push" : "Push", () => client.push({ force })),
     sync: () => sync.kind === "publish" ? publish()

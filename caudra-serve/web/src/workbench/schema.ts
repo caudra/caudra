@@ -31,9 +31,10 @@ const upstreamSchema = z.strictObject({
   name: z.string(), tip: z.string().nullable(), ahead: natural, behind: natural, merge_base: z.string().nullable(),
 })
 export const graphSchema = z.strictObject({
-  commits: z.array(z.strictObject({ ...commitFields, refs: z.array(refSchema) })),
+  commits: z.array(z.strictObject({ ...commitFields, refs: z.array(refSchema), boundary: z.boolean() })),
   next: natural.nullable(),
   head: z.string().nullable(),
+  shallow: z.boolean(),
   layout: z.strictObject({
     rows: z.array(z.strictObject({
       id: z.string().nullable(), kind: z.enum(["node", "merge", "head", "incoming", "outgoing"]),
@@ -107,6 +108,7 @@ export type GraphQuery = { offset?: number; limit?: number } & ({ source?: "auto
 export type CommitRequest = { message: string; amend?: boolean; all?: boolean }
 export type PushRequest = { remote?: string; set_upstream?: boolean; force?: boolean }
 export type PullRequest = { remote?: string; rebase?: boolean }
+export type FetchRequest = { remote?: string; deepen?: number; unshallow?: boolean }
 export type TagRequest = { name: string; id: string; message?: string }
 export type StashRequest = { message?: string; staged_only?: boolean; include_untracked?: boolean }
 export type StashEntry = { index: number; id?: string }

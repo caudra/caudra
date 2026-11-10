@@ -18,7 +18,7 @@ const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
 const TAB: WorktreeTab = { kind: "graph", ...WORKTREE }
 const ID = tabId(TAB)
-const COMMIT = { body: null, email: "ada@example.invalid", committed: 1_700_000_000, refs: [] }
+const COMMIT = { body: null, email: "ada@example.invalid", committed: 1_700_000_000, refs: [], boundary: false }
 const C3 = "c3c3c3c3"
 const C2 = "c2c2c2c2"
 const C1 = "c1c1c1c1"
@@ -31,6 +31,7 @@ const GRAPH: GitGraph = {
   ],
   next: null,
   head: C3,
+  shallow: false,
   layout: {
     rows: [C3, C2, C1].map((id, index) => ({ id, kind: index === 0 ? "head" : "node", column: 0, color: "current", input: index === 0 ? [] : [{ id, color: "current" }], output: index === 2 ? [] : [{ id: [C2, C1][index]!, color: "current" }] })),
     max_lanes: 1,
@@ -162,6 +163,22 @@ test("the details show the message, author, hash, parents and files, and a file 
   await act(async () => details()!.querySelector<HTMLElement>('[aria-label="src/b.ts, M"]')!.click())
   const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "commit" as const, revision: C1 }
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("a shallow history ends in a notice, and its edge commit's parent reads as not cloned", async () => {
+  const [head, edge] = GRAPH.layout.rows
+  const shallow: GitGraph = {
+    ...GRAPH,
+    shallow: true,
+    commits: [GRAPH.commits[0]!, { ...GRAPH.commits[1]!, boundary: true }],
+    layout: { ...GRAPH.layout, rows: [head!, { ...edge!, output: [] }] },
+  }
+  await mount(undefined, shallow)
+
+  expect(grid().querySelector('[role="note"]')!.textContent).toContain("History is shallow: older commits were not cloned")
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+  expect(details()!.textContent).toContain("(not in this shallow clone)")
+  expect(details()!.querySelector('[aria-label^="Select parent"]')).toBeNull()
 })
 
 test("the sidebar graph's View as List lists the open graph tab's files flat too", async () => {

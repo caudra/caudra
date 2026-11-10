@@ -10,9 +10,10 @@ use std::time::Duration;
 use caudra_files::fs::confined::EntryKind;
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
-    BRANCH_EXISTS, CURRENT_BRANCH, DETACHED, GitOutput, INVALID_BRANCH, INVALID_ID, INVALID_TAG,
-    MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOTHING_STAGED, NOTHING_TRACKED,
-    ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE, UNMERGED, UNRESOLVED, Undone,
+    BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, GitOutput, INVALID_BRANCH,
+    INVALID_ID, INVALID_TAG, MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOT_SHALLOW,
+    NOTHING_STAGED, NOTHING_TRACKED, ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE, UNMERGED,
+    UNRESOLVED, Undone,
 };
 use caudra_files::scm::repo::{
     Commit, GraphPage, HistoryCommit, HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash,
@@ -1059,6 +1060,58 @@ fn refs_tell_the_upstream_and_sync_moves_it(_: ()) {
     );
 }
 
+#[test_case((); "shallow_clone")]
+fn a_shallow_clone_fetches_its_history_a_few_commits_or_all_at_once(_: ()) {
+    let fixture = Fixture::new();
+    for summary in [SECOND, THEIRS, FEATURE] {
+        fixture.commit_file(summary, summary);
+    }
+    let origin = fixture.with_origin();
+    git(fixture.root.path(), &["push", "-q", ORIGIN, MAIN]);
+    for entry in fs::read_dir(fixture.root.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let url = format!("file://{}", origin.path().display());
+    git(
+        fixture.root.path(),
+        &["clone", "-q", "--depth", "1", &url, "."],
+    );
+    let edge = |graph: &Value| {
+        let commits = graph["commits"].as_array().unwrap();
+        let boundaries: Vec<bool> = commits
+            .iter()
+            .map(|commit| commit["boundary"].as_bool().unwrap())
+            .collect();
+        (graph["shallow"].as_bool().unwrap(), boundaries)
+    };
+
+    assert_eq!(edge(&fixture.json("git/graph")), (true, vec![true]));
+    fixture.ok("git/fetch", json!({"deepen": 2}));
+    assert_eq!(
+        edge(&fixture.json("git/graph")),
+        (true, vec![false, false, true])
+    );
+    fixture.refused(
+        "git/fetch",
+        json!({"deepen": 1, "unshallow": true}),
+        StatusCode::BAD_REQUEST,
+        DEEPEN_EXCLUSIVE,
+    );
+    fixture.ok("git/fetch", json!({"unshallow": true}));
+    assert_eq!(edge(&fixture.json("git/graph")), (false, vec![false; 4]));
+    fixture.refused(
+        "git/fetch",
+        json!({"unshallow": true}),
+        StatusCode::CONFLICT,
+        NOT_SHALLOW,
+    );
+}
+
 #[test_case((); "branch_tag_pick")]
 fn branches_tags_detached_heads_and_picks(_: ()) {
     let fixture = Fixture::new();
@@ -1969,7 +2022,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "quick": vec![FILE.to_owned()],
         "status": StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
         "graph": GraphPage {
-            history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }] }], next: Some(1), head: Some(commit.id.clone()) },
+            history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }], boundary: true }], next: Some(1), head: Some(commit.id.clone()), shallow: true },
             layout: GraphLayout { rows: vec![
                 GraphRow { id: None, kind: RowKind::Outgoing, column: 0, color: LaneColor::Current, input: vec![], output: vec![Lane { id: commit.id.clone(), color: LaneColor::Current }] },
                 GraphRow { id: Some(commit.id.clone()), kind: RowKind::Head, column: 0, color: LaneColor::Current, input: vec![Lane { id: commit.id.clone(), color: LaneColor::Current }], output: vec![Lane { id: "b".repeat(40), color: LaneColor::Palette(1) }] },

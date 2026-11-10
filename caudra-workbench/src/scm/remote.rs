@@ -62,7 +62,7 @@ impl RemoteOp {
     /// whose upstream is gone, by publishing it.
     fn run(self, repo: &Repo, runner: &dyn Runner) -> Result<GitOutput, OpsError> {
         match self {
-            Self::Fetch => ops::fetch(repo, runner, FetchRequest { remote: None }),
+            Self::Fetch => ops::fetch(repo, runner, FetchRequest::default()),
             Self::Pull => ops::pull(
                 repo,
                 runner,
