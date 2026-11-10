@@ -25,15 +25,27 @@ import {
   type Keybinding,
 } from "@/lib/keybindings"
 import { usePanel } from "@/router"
+import type { ListedSession } from "@/sessions/api"
 import { useApp } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "@/lib/toast"
 import { recordVisit } from "@/palette/ranking"
+import { shownOrder, stepped } from "@/sessions/organization"
+import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
+import { useOrganized, useTitleCount } from "@/sessions/use-organized"
 import type { PickerKind } from "@/workbench/picker"
 
 const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 const Palette = lazy(() => import("@/palette/palette"))
 const NewSession = lazy(() => import("@/sessions/new-session"))
+/** What the keyboard does on a focused sidebar row, beside the shell's keys. */
+const ROW_KEYS = [
+  ["Move between sessions", "↑ / ↓ / home / end"],
+  ["Rename focused session", RENAME_KEY.toLowerCase()],
+  ["Archive focused session", ARCHIVE_KEY],
+  ["Select sessions to archive together", "shift or mod click"],
+  ["Reorder focused pin", "alt+shift+↑ / ↓"],
+]
 
 export function Shortcuts() {
   const router = useRouter()
@@ -49,17 +61,17 @@ export function Shortcuts() {
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
   const active = useApp((state) => state.activeSessionId)
-  const listed = useApp((state) => state.listed)
   const open = useApp((state) => state.open)
   const seeSession = useApp((state) => state.seeSession)
   const addContext = useApp((state) => state.addContext)
   const start = () => setCreating(true)
-  const next = (direction: -1 | 1) => {
-    const rows = (listed ?? []).filter((row) => row.archivedAt == null)
-    if (!rows.length) return
-    const index = rows.findIndex((row) => row.id === active)
-    open(rows[(index + direction + rows.length) % rows.length]!)
+  const organized = useOrganized()
+  useTitleCount(organized.needs.length)
+  const step = (rows: ListedSession[], direction: -1 | 1) => {
+    const row = stepped(rows, active, direction)
+    if (row !== null) open(row)
   }
+  const next = (direction: -1 | 1) => step(shownOrder(organized), direction)
   useEffect(() => {
     if (active) {
       seeSession(active)
@@ -125,6 +137,13 @@ export function Shortcuts() {
       label: "Previous session",
       when: (context) => shellContext(context) && context.online,
       run: () => next(-1),
+    },
+    {
+      id: "next-needing",
+      keys: SHELL_KEYS.nextNeeding,
+      label: "Next session that needs you",
+      when: (context) => shellContext(context) && context.online,
+      run: () => step(organized.needs, 1),
     },
     {
       id: "undo",
@@ -242,14 +261,14 @@ export function Shortcuts() {
                 </dd>
               </div>
             ))}
-            <div className="flex items-center justify-between gap-4">
-              <dt>Reorder focused pin</dt>
-              <dd>
-                <kbd className="rounded border bg-muted px-2 py-1 font-mono text-xs">
-                  alt+shift+↑ / ↓
-                </kbd>
-              </dd>
-            </div>
+            {ROW_KEYS.map(([label, keys]) => (
+              <div key={label} className="flex items-center justify-between gap-4">
+                <dt>{label}</dt>
+                <dd>
+                  <kbd className="rounded border bg-muted px-2 py-1 font-mono text-xs">{keys}</kbd>
+                </dd>
+              </div>
+            ))}
           </dl>
         </DialogContent>
       </Dialog>

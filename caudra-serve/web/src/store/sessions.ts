@@ -18,6 +18,10 @@ import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 /** How long a told change waits for the changes after it, so a burst of
  * them lists the sessions once. */
+export function sessionsArchived(count: number): string {
+  return count === 1 ? "1 session archived" : `${count} sessions archived`
+}
+
 export const SESSIONS_SETTLE_MS = 250
 
 export interface SessionsDeps {
@@ -43,6 +47,8 @@ export interface SessionsState {
   sessionActionBusy: boolean
   showArchived: (more?: boolean) => Promise<void>
   changeSession: (row: ListedSession, patch: SessionPatch, label: string) => Promise<void>
+  /** Archives `rows` as one change, which one Undo restores. */
+  archiveSessions: (rows: ListedSession[]) => Promise<void>
   reorderPin: (id: string, before: string | null) => Promise<void>
   sessionRenamed: (id: string, title: string) => void
   /** The project or worktree row the sidebar lists, or every project while
@@ -355,6 +361,24 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
           const undo = inverse(before, change)
           await apply(before, change)
           undoToast(label, () => serialize(() => apply(current(before), undo)))
+        }),
+      archiveSessions: (rows) =>
+        serialize(async () => {
+          const archived: ListedSession[] = []
+          try {
+            for (const row of rows) {
+              const before = current(row)
+              await apply(before, { archived: true })
+              archived.push(before)
+            }
+          } finally {
+            if (archived.length > 0)
+              undoToast(sessionsArchived(archived.length), () =>
+                serialize(async () => {
+                  for (const row of archived) await apply(current(row), { archived: false })
+                })
+              )
+          }
         }),
       reorderPin: (id, beforeId) =>
         serialize(async () => {

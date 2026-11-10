@@ -1,8 +1,8 @@
 import { SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useEffect, useState, type FormEvent, type ReactNode } from "react"
-import { useShallow } from "zustand/react/shallow"
+import { lazy, Suspense, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 
+import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
   SidebarGroup,
@@ -13,8 +13,10 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
-import { needsUser, pinOrder, section, sessionAttention, type Section } from "@/sessions/organization"
-import { SessionRow, PIN_DRAG_TYPE, actionFailed } from "@/sessions/session-row"
+import { shownOrder, type Section } from "@/sessions/organization"
+import { picked, selectedLabel, SelectionContext, type Selection } from "@/sessions/selection"
+import { actionFailed, ARCHIVE, PIN_DRAG_TYPE, SESSION_ROW, SessionRow } from "@/sessions/session-row"
+import { useOrganized } from "@/sessions/use-organized"
 import { useApp } from "@/store"
 
 const ArchivedRows = lazy(() => import("@/sessions/archived"))
@@ -27,6 +29,8 @@ export const PINNED = "Pinned"
 export const RECENT = "Recent"
 export const WORKING = "Working"
 const ARCHIVED = "Archived"
+export const SELECTION = "Selected sessions"
+const CLEAR = "Clear"
 const HEADING = "flex items-center gap-1 px-2 py-1 text-xs font-medium text-muted-foreground"
 const SHELF_KEY = "caudra-sidebar-shelf-"
 const SHELF_CLOSED = "closed"
@@ -214,86 +218,125 @@ function Shelf({
   )
 }
 
-/** The sessions that wait on the user and that `listed` leaves out, as
- * another project's: their rows where a list showed them, which is asked
- * for where none did. */
-function useNeedingOutside(listed: ListedSession[]): ListedSession[] {
-  const outside = useApp(
-    useShallow((state) =>
-      Object.keys(state.statuses).filter(
-        (id) => needsUser(sessionAttention(state, id)) && !listed.some((row) => row.id === id)
-      )
-    )
-  )
-  const known = useApp((state) => state.known)
-  const learn = useApp((state) => state.learnSessions)
-  const unknown = outside.filter((id) => !Object.hasOwn(known, id)).join()
-  useEffect(() => {
-    if (unknown !== "") void learn(unknown.split(","))
-  }, [unknown, learn])
-  return outside.flatMap((id) => (Object.hasOwn(known, id) ? [known[id]!] : []))
+const NOTHING: ReadonlySet<string> = new Set()
+const STEPS: Record<string, (at: number, last: number) => number> = {
+  ArrowDown: (at, last) => Math.min(at + 1, last),
+  ArrowUp: (at) => Math.max(at - 1, 0),
+  Home: () => 0,
+  End: (_at, last) => last,
 }
 
-/** What needs the user first, whatever row is picked, then pins in their
- * order, the rest newest first, and last the sessions that work and need
- * nobody. */
-function OrganizedSessions({ listed }: { listed: ListedSession[] }) {
-  const pills = useApp(
-    useShallow((state) => Object.fromEntries(listed.map((row) => [row.id, sessionAttention(state, row.id)])))
+/** Moves the focus between the rows shown, when it is on one of them. */
+function moveFocus(event: KeyboardEvent<HTMLElement>) {
+  const step = Object.hasOwn(STEPS, event.key) ? STEPS[event.key] : undefined
+  if (step === undefined || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  const rows = [...event.currentTarget.querySelectorAll<HTMLElement>(SESSION_ROW)].filter(
+    (row) => row.closest("details:not([open])") === null
   )
-  const outside = useNeedingOutside(listed)
+  const at = rows.findIndex((row) => row === document.activeElement)
+  if (at < 0) return
+  event.preventDefault()
+  rows[step(at, rows.length - 1)]!.focus()
+}
+
+/** The listed sessions in their sections. Arrow keys move between the
+ * rows, and rows picked with Shift or Mod archive together. */
+function OrganizedSessions() {
+  const organized = useOrganized()
   const reorder = useApp((state) => state.reorderPin)
-  const buckets: Record<Section, ListedSession[]> = {
-    needs: [],
-    pinned: [],
-    recent: [],
-    working: [],
-    archived: [],
+  const archive = useApp((state) => state.archiveSessions)
+  const [selected, setSelected] = useState(NOTHING)
+  const anchor = useRef<string | null>(null)
+  const shown = shownOrder(organized)
+  const chosen = shown.filter((row) => selected.has(row.id))
+  const clear = () => {
+    anchor.current = null
+    setSelected(NOTHING)
   }
-  for (const row of listed) buckets[section(row, pills[row.id] ?? null)].push(row)
-  buckets.needs.push(...outside.filter((row) => row.archivedAt == null))
-  buckets.pinned.sort(pinOrder)
+  const selection: Selection = {
+    selected,
+    pick: (id, range) => {
+      setSelected(picked(selected, shown.map((row) => row.id), id, range ? anchor.current : null))
+      if (!range) anchor.current = id
+    },
+    clear,
+  }
   return (
-    <div data-testid="sessions" className="space-y-3">
-      {buckets.needs.length > 0 && (
-        <section aria-label={NEEDS_YOU} data-section="needs">
-          <h3 className={HEADING}>
-            <SectionHeading label={NEEDS_YOU} count={buckets.needs.length} />
-          </h3>
-          <Rows items={buckets.needs} />
-        </section>
-      )}
-      {buckets.pinned.length > 0 && (
-        <section
-          aria-label={PINNED}
-          data-section="pinned"
-          onDragOver={(event) => {
-            if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
-          }}
-          onDrop={(event) => {
-            const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
-            if (id) {
-              event.preventDefault()
-              void reorder(id, null).catch(actionFailed)
-            }
-          }}
-        >
-          <h3 className={HEADING}>{PINNED}</h3>
-          <Rows items={buckets.pinned} />
-        </section>
-      )}
-      {buckets.recent.length > 0 && (
-        <section aria-label={RECENT} data-section="recent">
-          <h3 className={HEADING}>{RECENT}</h3>
-          <Rows items={buckets.recent} />
-        </section>
-      )}
-      {buckets.working.length > 0 && (
-        <Shelf name="working" label={WORKING} count={buckets.working.length}>
-          <Rows items={buckets.working} />
-        </Shelf>
-      )}
-    </div>
+    <SelectionContext.Provider value={selection}>
+      <div
+        data-testid="sessions"
+        className="space-y-3"
+        onKeyDown={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
+          if (event.key === "Escape") clear()
+          else moveFocus(event)
+        }}
+      >
+        {chosen.length > 0 && (
+          <div
+            role="toolbar"
+            aria-label={SELECTION}
+            className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
+            data-testid="selection"
+          >
+            <span className="flex-1">{selectedLabel(chosen.length)}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 text-xs"
+              onClick={() => {
+                clear()
+                void archive(chosen).catch(actionFailed)
+              }}
+              data-testid="archive-selected"
+            >
+              {ARCHIVE}
+            </Button>
+            <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
+              {CLEAR}
+            </Button>
+          </div>
+        )}
+        {organized.needs.length > 0 && (
+          <section aria-label={NEEDS_YOU} data-section="needs">
+            <h3 className={HEADING}>
+              <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
+            </h3>
+            <Rows items={organized.needs} />
+          </section>
+        )}
+        {organized.pinned.length > 0 && (
+          <section
+            aria-label={PINNED}
+            data-section="pinned"
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
+            }}
+            onDrop={(event) => {
+              const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
+              if (id) {
+                event.preventDefault()
+                void reorder(id, null).catch(actionFailed)
+              }
+            }}
+          >
+            <h3 className={HEADING}>{PINNED}</h3>
+            <Rows items={organized.pinned} />
+          </section>
+        )}
+        {organized.recent.length > 0 && (
+          <section aria-label={RECENT} data-section="recent">
+            <h3 className={HEADING}>{RECENT}</h3>
+            <Rows items={organized.recent} />
+          </section>
+        )}
+        {organized.working.length > 0 && (
+          <Shelf name="working" label={WORKING} count={organized.working.length}>
+            <Rows items={organized.working} />
+          </Shelf>
+        )}
+      </div>
+    </SelectionContext.Provider>
   )
 }
 
@@ -334,7 +377,7 @@ export function SessionList() {
           <Note text={NO_SESSIONS} />
         ) : (
           <>
-            <OrganizedSessions listed={listed} />
+            <OrganizedSessions />
             {more && (
               <SidebarMenu>
                 <ShowMore />

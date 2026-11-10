@@ -23,6 +23,9 @@ import {
   SessionList,
   SHOW_MORE,
 } from "@/sessions/session-list"
+import { selectedLabel } from "@/sessions/selection"
+import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
+import { titled, useOrganized, useTitleCount } from "@/sessions/use-organized"
 import { IN_TERMINAL, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, SESSIONS_SETTLE_MS, StoreContext, type AppStore } from "@/store"
@@ -49,6 +52,8 @@ const PAST_A_PAGE = PAGE + PAGE / 2
 const PROTOTYPE_KEY = "constructor"
 const SHOW_MORE_BUTTON = '[data-testid="show-more-sessions"]'
 const SESSION_ROW = '[data-testid="session-row"]'
+const ONE_NEEDS = "(1) Caudra"
+const LOAD_TURNS = 50
 const MATCH_ROW = '[data-testid="match"]'
 const GROUP_LABEL = '[data-sidebar="group-label"]'
 const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
@@ -511,27 +516,143 @@ test("a session that waits on the user lists under any picked row, and one no li
   expect(listSessions).toHaveBeenCalledTimes(2)
 })
 
-test("the button on a row archives its session at once, and the change can be undone", async () => {
-  const changes: unknown[] = []
-  const { store } = sessionsStore(
-    (_path, init) => {
-      if (init?.method !== "PATCH") return Response.json([])
-      const change = JSON.parse(String(init.body)) as { archived: boolean }
-      changes.push(change)
-      return Response.json({ id: "s2", pinned: false, pinOrder: null, archivedAt: change.archived ? 1 : null })
-    },
-    async () => onePage(NEWEST_FIRST)
-  )
+/** Answers every change to a session with where it lists now, and keeps
+ * the changes asked for. */
+function placing() {
+  const changes: [string, unknown][] = []
+  const answer: Answer = (path, init) => {
+    if (init?.method !== "PATCH") return Response.json([])
+    const id = decodeURIComponent(path.split("/").at(-1)!)
+    const change = JSON.parse(String(init.body)) as { archived?: boolean }
+    changes.push([id, change])
+    return Response.json({ id, pinned: false, pinOrder: null, archivedAt: change.archived ? 1 : null })
+  }
+  return { answer, changes }
+}
+
+async function listedRows() {
+  const { answer, changes } = placing()
+  const { store } = sessionsStore(answer, async () => onePage(NEWEST_FIRST))
   await store.getState().refreshSessions()
   const container = mount(store, <SessionList />)
+  const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
+  return { store, container, changes, row }
+}
 
-  click(container.querySelector('[data-session-id="s2"]')!.closest("li")!.querySelector('[data-testid="archive-session"]'))
+/** What matches `selector` once the part of the list that shows it loaded. */
+async function loaded(container: HTMLElement, selector: string) {
+  for (let turn = 0; turn < LOAD_TURNS && !container.querySelector(selector); turn++) await landed()
+  return container.querySelector(selector)
+}
+
+function press(element: HTMLElement, key: string) {
+  act(() => {
+    element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }))
+  })
+}
+
+function clickWith(element: HTMLElement, keys: MouseEventInit) {
+  act(() => {
+    element.dispatchEvent(new MouseEvent("click", { bubbles: true, ...keys }))
+  })
+}
+
+test("the button on a row archives its session at once, and the change can be undone", async () => {
+  const { container, changes, row } = await listedRows()
+
+  click(row("s2").closest("li")!.querySelector('[data-testid="archive-session"]'))
   await landed()
 
   expect(rowIds(container)).toEqual(["s3", "s1"])
-  expect(changes).toEqual([{ archived: true }])
+  expect(changes).toEqual([["s2", { archived: true }]])
 
   await act(() => undoHistory.undo())
 
   expect(rowIds(container)).toContain("s2")
+})
+
+test("arrow keys, Home and End move the focus between the rows, and stop at the ends", async () => {
+  const { row } = await listedRows()
+  row("s3").focus()
+
+  const focused = ["ArrowUp", "ArrowDown", "End", "ArrowDown", "Home"].map((key) => {
+    press(document.activeElement as HTMLElement, key)
+    return document.activeElement?.getAttribute("data-session-id")
+  })
+
+  expect(focused).toEqual(["s3", "s2", "s1", "s1", "s3"])
+})
+
+test("the archive key archives the focused row and moves the focus on, and the rename key opens its title", async () => {
+  const { container, changes, row } = await listedRows()
+  row("s3").focus()
+
+  press(row("s3"), ARCHIVE_KEY)
+  await landed()
+
+  expect(changes).toEqual([["s3", { archived: true }]])
+  expect(rowIds(container)).toEqual(["s2", "s1"])
+  expect(document.activeElement).toBe(row("s2"))
+
+  press(row("s2"), RENAME_KEY)
+
+  const titleInput = (await loaded(container, 'input[aria-label="Session title"]')) as HTMLElement
+  press(titleInput, "Escape")
+
+  expect(document.activeElement).toBe(row("s2"))
+})
+
+test("rows picked with Shift and Mod archive together, and one Undo restores them all", async () => {
+  const { container, changes, row } = await listedRows()
+  const bar = () => container.querySelector('[data-testid="selection"]')
+
+  clickWith(row("s3"), { ctrlKey: true })
+  clickWith(row("s1"), { shiftKey: true })
+  expect(bar()?.textContent).toContain(selectedLabel(NEWEST_FIRST.length))
+  clickWith(row("s2"), { metaKey: true })
+  expect(bar()?.textContent).toContain(selectedLabel(2))
+
+  click(container.querySelector('[data-testid="archive-selected"]'))
+  await landed()
+
+  expect(changes).toEqual([
+    ["s3", { archived: true }],
+    ["s1", { archived: true }],
+  ])
+  expect(rowIds(container)).toEqual(["s2"])
+  expect(bar()).toBeNull()
+
+  await act(() => undoHistory.undo())
+
+  expect(rowIds(container).sort()).toEqual(["s1", "s2", "s3"])
+})
+
+test("a click without Shift or Mod opens the session and drops what was picked", async () => {
+  const { store, container, row } = await listedRows()
+  const open = mock((_session: { id: string }) => undefined)
+  store.setState({ open })
+  clickWith(row("s3"), { ctrlKey: true })
+  expect(open).not.toHaveBeenCalled()
+
+  click(row("s2"))
+
+  expect(open.mock.calls.map(([session]) => session.id)).toEqual(["s2"])
+  expect(container.querySelector('[data-testid="selection"]')).toBeNull()
+})
+
+function Title() {
+  useTitleCount(useOrganized().needs.length)
+  return null
+}
+
+test("the tab's title counts the sessions that need the user", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { s1: statusOf("s1", { blocked: "permission" }), s2: statusOf("s2", "working") } })
+
+  mount(store, <Title />)
+  expect(document.title).toBe(ONE_NEEDS)
+
+  act(() => store.setState({ statuses: {} }))
+  expect(document.title).toBe(titled(0))
 })

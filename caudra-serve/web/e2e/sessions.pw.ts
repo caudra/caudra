@@ -198,6 +198,27 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(row(first)).toBeVisible()
   await action(first, "Unarchive")
   await expect(pins.filter({ hasText: title })).toBeVisible()
+  if (!phone) {
+    await row(first).focus()
+    await page.keyboard.press("F2")
+    await expect(page.getByRole("textbox", { name: "Session title", exact: true })).toBeFocused()
+    await page.keyboard.press("Escape")
+    await expect(row(first)).toBeFocused()
+    await page.keyboard.press("Home")
+    await expect(page.getByTestId("sessions").getByTestId("session-row").first()).toBeFocused()
+    await row(first).click({ modifiers: ["ControlOrMeta"] })
+    await row(second).click({ modifiers: ["ControlOrMeta"] })
+    await expect(page.getByTestId("selection")).toContainText("2 selected")
+    await page.getByTestId("archive-selected").click()
+    const listed = page.locator('[data-testid="sessions"] [data-testid="session-row"]')
+    await expect(listed).toHaveCount(0)
+    await page
+      .locator("[data-sonner-toast]")
+      .filter({ hasText: "2 sessions archived" })
+      .getByRole("button", { name: "Undo", exact: true })
+      .click()
+    await expect(listed).toHaveCount(2)
+  }
   await hideSidebar()
 
   await page.getByRole("button", { name: "Search everything", exact: true }).click()

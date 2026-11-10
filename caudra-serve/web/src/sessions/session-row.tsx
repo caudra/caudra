@@ -9,7 +9,7 @@ import {
   ShieldAlertIcon,
 } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useState, type ComponentProps } from "react"
+import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
@@ -20,6 +20,7 @@ import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { age, ATTENTION_LABELS, sessionAttention, type Attention } from "@/sessions/organization"
+import { SelectionContext } from "@/sessions/selection"
 import { SessionHolder, SessionSubagents, STOPPING, subagentsLabel, useSubagents } from "@/status/session-status"
 import { machineReachable, projectsOf, useApp } from "@/store"
 
@@ -27,6 +28,10 @@ const SessionActions = lazy(() => import("@/sessions/session-actions"))
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
 export const ARCHIVE = "Archive"
 export const SESSION_ARCHIVED = "Session archived"
+export const ARCHIVE_KEY = "e"
+export const RENAME_KEY = "F2"
+export const SESSION_LIST = '[data-testid="sessions"]'
+export const SESSION_ROW = '[data-testid="session-row"]'
 export function actionFailed(error: unknown) {
   toast.error(error instanceof Error ? error.message : "Could not change the session")
 }
@@ -84,13 +89,29 @@ export function ActionsTrigger({ title, ...props }: ComponentProps<typeof Button
   )
 }
 
+/** Archives `session`, or null where it is archived or its machine is out of reach. */
+function useArchive(session: ListedSession): (() => void) | null {
+  const change = useApp((state) => state.changeSession)
+  const reachable = useApp((state) => machineReachable(state, nodeOf(session), session.id))
+  return reachable && session.archivedAt == null
+    ? () => void change(session, { archived: true }, SESSION_ARCHIVED).catch(actionFailed)
+    : null
+}
+
+/** Moves the focus off `row` to the row after it, else the one before, so
+ * the keyboard keeps its place once `row` leaves the list. */
+function focusNeighbour(row: HTMLElement) {
+  const rows = [...(row.closest(SESSION_LIST)?.querySelectorAll<HTMLElement>(SESSION_ROW) ?? [])]
+  const at = rows.indexOf(row)
+  ;(rows[at + 1] ?? rows[at - 1])?.focus()
+}
+
 /** Archives a listed session in one click, where a pointer or the keyboard
  * reaches its row. A touch screen archives from the row's actions. */
 export function ArchiveButton({ session }: { session: ListedSession }) {
-  const change = useApp((state) => state.changeSession)
-  const reachable = useApp((state) => machineReachable(state, nodeOf(session), session.id))
+  const archive = useArchive(session)
   const touch = useTouchTargets()
-  if (touch || !reachable || session.archivedAt != null) {
+  if (touch || archive === null) {
     return null
   }
   return (
@@ -100,7 +121,7 @@ export function ArchiveButton({ session }: { session: ListedSession }) {
       title={ARCHIVE}
       aria-label={`${ARCHIVE} ${session.title || session.name}`}
       className={cn(OVER_ROW, "right-8")}
-      onClick={() => void change(session, { archived: true }, SESSION_ARCHIVED).catch(actionFailed)}
+      onClick={archive}
       data-testid="archive-session"
     >
       <ArchiveIcon />
@@ -133,6 +154,15 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const { isMobile, setOpenMobile } = useSidebar()
   const touch = useTouchTargets()
   const [activated, setActivated] = useState(false)
+  const [renaming, setRenaming] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const renamed = useRef(false)
+  useEffect(() => {
+    if (renamed.current && !renaming) button.current?.focus()
+    renamed.current = renaming
+  }, [renaming])
+  const selection = useContext(SelectionContext)
+  const archive = useArchive(session)
   const title = session.title || session.name
   const word = stopping
     ? STOPPING
@@ -141,17 +171,35 @@ export function SessionRow({ session }: { session: ListedSession }) {
       : session.updatedAt && age(session.updatedAt, now)
   const content = (
     <SidebarMenuButton
+      ref={button}
       size="lg"
       isActive={active}
-      onClick={() => {
+      onClick={(event) => {
+        if (selection !== null && (event.shiftKey || event.metaKey || event.ctrlKey)) {
+          selection.pick(session.id, event.shiftKey)
+          return
+        }
+        selection?.clear()
         open(session)
         if (isMobile) setOpenMobile(false)
+      }}
+      onKeyDown={(event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+        if (event.key === RENAME_KEY) {
+          event.preventDefault()
+          setRenaming(true)
+        } else if (event.key === ARCHIVE_KEY && archive !== null) {
+          event.preventDefault()
+          focusNeighbour(event.currentTarget)
+          archive()
+        }
       }}
       title={title}
       data-testid="session-row"
       data-session-id={session.id}
       data-held={held}
-      className="h-auto min-w-0 flex-1 py-1.5"
+      data-selected={selection?.selected.has(session.id) || undefined}
+      className="h-auto min-w-0 flex-1 py-1.5 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring"
     >
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
@@ -209,9 +257,9 @@ export function SessionRow({ session }: { session: ListedSession }) {
       <OpenSubagents id={session.id} />
     </SidebarMenuItem>
   )
-  return activated || session.pinned ? (
+  return activated || renaming || session.pinned ? (
     <Suspense fallback={plain}>
-      <SessionActions session={session} initiallyOpen={activated}>
+      <SessionActions session={session} initiallyOpen={activated} renaming={renaming} setRenaming={setRenaming}>
         {content}
       </SessionActions>
     </Suspense>

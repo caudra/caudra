@@ -144,7 +144,11 @@ Press `?` or select **Keyboard shortcuts** in the header to list the shortcuts. 
 | `Ctrl+N` | Open the new-session form |
 | `Mod+K` | Search sessions, messages, docs, files, and actions |
 | `Mod+/` | Search the [built-in docs](#built-in-docs) |
-| `Mod+Alt+ArrowDown` or `Mod+Alt+ArrowUp` | Open the next or previous loaded session |
+| `Mod+Alt+ArrowDown` or `Mod+Alt+ArrowUp` | Open the next or previous session, in the sidebar's order |
+| `Mod+Shift+ArrowDown` | Open the next session in **Needs you** |
+| `ArrowUp`, `ArrowDown`, `Home`, or `End` | Move between sessions while a sidebar row has the focus |
+| `F2` | Rename the focused session |
+| `E` | Archive the focused session |
 | `Mod+B` | Toggle the sidebar |
 | `Mod+Shift+B` | Toggle the right panel |
 | `Mod+Z` | Undo the last change in this tab |
@@ -244,6 +248,10 @@ The session opens at `/sessions/<id>`, so a reload or a copy of the link in anot
 The sidebar lists sessions in sections, and a session appears in one of them. **Needs you** comes first. It holds the sessions that wait for an approval or an answer, and the ones whose last turn failed. It lists them from every project, whichever one you picked. **Pinned** follows in the order you gave it, and a pinned session stays there while it works. **Recent** lists the rest, newest first. **Working** holds the sessions that run a turn and need nothing from you. Click its heading to fold it, and this browser remembers that. **Archived** starts collapsed and loads when opened. Lists load 100 sessions at a time, with **Show more** for the next page.
 
 A row shows the session's title and its [status](#session-status). The second line names the project and branch, unless you picked that project or worktree. When the pointer or the keyboard focus reaches a row, two buttons show at its end. **Archive** archives the session at once and offers **Undo**. The other opens the row's actions. A touch screen shows only the actions button, and always.
+
+To archive several sessions together, hold Mod and click each row, or hold Shift and click to add every row from the last one you clicked. A bar above the list counts the selected rows. Its **Archive** archives them all, and one **Undo** restores them. Escape or **Clear** drops the selection.
+
+The browser tab's title starts with the number of sessions in **Needs you**, such as `(2) Caudra`.
 
 The button under the search box names the project or worktree whose sessions are listed. It starts at **All projects**, and opens the [projects](#projects-and-worktrees), with each repository's linked worktrees. Pick a worktree to list sessions in it and its subdirectories, including sessions opened through a symlink. Pick a project to list its main checkout and directories outside its worktrees. **All projects** lists them all. Picking any of these rows while a session is open leaves that session, so the Files and Changes panels show the picked project or worktree. The session keeps running, and the browser's Back button returns to it. The [event stream](#events) keeps the list and the projects current, and the list loads again when the page opens a session it does not hold. The sidebar search stays within the selected project. Each match shows the passage that matched, with the searched words marked. While the server is still indexing messages, the search says so and asks again until indexing finishes.
 

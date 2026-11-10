@@ -26,10 +26,14 @@ const MENU_ITEM =
 export default function SessionActions({
   session,
   initiallyOpen,
+  renaming,
+  setRenaming,
   children,
 }: {
   session: ListedSession
   initiallyOpen: boolean
+  renaming: boolean
+  setRenaming: (renaming: boolean) => void
   children: ReactNode
 }) {
   const change = useApp((state) => state.changeSession)
@@ -42,7 +46,6 @@ export default function SessionActions({
   const blocked = busy || !reachable
   const { isMobile, setOpenMobile } = useSidebar()
   const [menu, setMenu] = useState(initiallyOpen)
-  const [renaming, setRenaming] = useState(false)
   const pins = (listed ?? []).filter((row) => row.pinned).sort(pinOrder)
   const index = pins.findIndex((row) => row.id === session.id)
   const move = (direction: -1 | 1) => {

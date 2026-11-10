@@ -22,6 +22,7 @@ export const SHELL_KEYS = {
   docs: "mod+/",
   nextSession: "mod+alt+arrowdown",
   previousSession: "mod+alt+arrowup",
+  nextNeeding: "mod+shift+arrowdown",
   undo: "mod+z",
 } as const
 export const RESERVED_KEYS = [

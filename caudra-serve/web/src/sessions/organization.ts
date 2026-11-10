@@ -65,6 +65,30 @@ export function section(row: ListedSession, pill: Attention | null): Section {
   return pill === "working" ? "working" : "recent"
 }
 
+export type Organized = Record<Section, ListedSession[]>
+
+/** `rows` by where each lists, pins in their order. */
+export function organize(rows: ListedSession[], pill: (id: string) => Attention | null): Organized {
+  const organized: Organized = { needs: [], pinned: [], recent: [], working: [], archived: [] }
+  for (const row of rows) organized[section(row, pill(row.id))].push(row)
+  organized.pinned.sort(pinOrder)
+  return organized
+}
+
+/** The listed rows from the top of the sidebar down. */
+export function shownOrder(organized: Organized): ListedSession[] {
+  return [...organized.needs, ...organized.pinned, ...organized.recent, ...organized.working]
+}
+
+/** The row `direction` rows from the session `from` and around the ends,
+ * or the nearest end when `rows` does not hold it. */
+export function stepped(rows: ListedSession[], from: string | null, direction: -1 | 1): ListedSession | null {
+  if (rows.length === 0) return null
+  const at = rows.findIndex((row) => row.id === from)
+  const end = direction > 0 ? 0 : rows.length - 1
+  return rows[at < 0 ? end : (at + direction + rows.length) % rows.length]!
+}
+
 export function pinOrder(a: ListedSession, b: ListedSession): number {
   return (a.pinOrder ?? Number.MAX_SAFE_INTEGER) - (b.pinOrder ?? Number.MAX_SAFE_INTEGER)
 }

@@ -7,9 +7,12 @@ import {
   age,
   attention,
   JUST_NOW,
+  organize,
   pinOrder,
   rollUp,
   section,
+  shownOrder,
+  stepped,
   type Attention,
   type Section,
 } from "@/sessions/organization"
@@ -143,4 +146,34 @@ test.each<[(Attention | null)[], Attention | null]>([
   [[], null],
 ])("many sessions %j roll up to %s", (pills, expected) => {
   expect(rollUp(pills)).toBe(expected)
+})
+
+test("rows show from what needs the user down to what works, pins in their order", () => {
+  const row = (id: string, fields: Partial<ListedSession> = {}): ListedSession => ({ ...ROW, id, ...fields })
+  const pills: Record<string, Attention> = { busy: "working", asks: "input" }
+  const rows = [
+    row("idle"),
+    row("busy"),
+    row("late-pin", { pinned: true, pinOrder: 2 }),
+    row("asks"),
+    row("gone", { archivedAt: 1 }),
+    row("early-pin", { pinned: true, pinOrder: 1 }),
+  ]
+
+  const shown = shownOrder(organize(rows, (id) => pills[id] ?? null))
+
+  expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "early-pin", "late-pin", "idle", "busy"])
+})
+
+test.each<[string | null, -1 | 1, string]>([
+  ["a", 1, "b"],
+  ["c", 1, "a"],
+  ["a", -1, "c"],
+  [null, 1, "a"],
+  ["elsewhere", -1, "c"],
+])("from %s, a step of %d opens %s", (from, direction, expected) => {
+  const rows = ["a", "b", "c"].map((id) => ({ ...ROW, id }))
+
+  expect(stepped(rows, from, direction)?.id).toBe(expected)
+  expect(stepped([], from, direction)).toBeNull()
 })
