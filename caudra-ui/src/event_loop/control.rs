@@ -1,3 +1,4 @@
+use std::convert::identity;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
@@ -28,6 +29,8 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionLease, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
+#[cfg(test)]
+use flume::TryRecvError;
 use flume::{Receiver, Selector, Sender};
 
 use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
@@ -347,6 +350,21 @@ impl EventLoop<'_> {
         self.controls().apply_own(index, command)
     }
 
+    /// Applies the tab's own `command`, landing its reply on the tab through `land` once the
+    /// session answered, without the loop waiting for it.
+    pub(super) fn apply_own_then<T: Send + 'static>(
+        &mut self,
+        index: usize,
+        command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+        land: impl FnOnce(&mut SessionRuntime, Result<T, ControlError>) + Send + 'static,
+    ) {
+        let (reply, answer) = ControlReply::channel();
+        self.controls().apply(index, command(reply));
+        self.ctx
+            .replies
+            .land(&mut self.sessions[index], answer, land);
+    }
+
     /// Starts the tab's own `command`, whose step lands later.
     pub(super) fn start_own(&mut self, index: usize, command: SessionCommand) {
         self.controls().start(index, command);
@@ -415,18 +433,32 @@ impl SessionRuntime {
         .start(0, command);
     }
 
-    /// Applies `request` as the tab's own command, as a key the person pressed does.
+    /// Applies `request` as the tab's own command, as a key the person pressed does, landing
+    /// the replies the tab waits on until it is answered.
     #[cfg(test)]
     pub(super) fn own<T>(
         &mut self,
         request: impl FnOnce(ControlReply<T>) -> SessionCommand,
         ctx: &SpawnCtx,
     ) -> Result<T, ControlError> {
+        let (reply, answer) = ControlReply::channel();
         SessionControls {
             sessions: slice::from_mut(self),
             ctx,
         }
-        .apply_own(0, request)
+        .apply(0, request(reply));
+        loop {
+            match answer.try_recv() {
+                Ok(answered) => return answered,
+                Err(TryRecvError::Disconnected) => return Err(ControlError::Closed),
+                Err(TryRecvError::Empty) => ctx
+                    .replies
+                    .received
+                    .recv_timeout(CONTROL_DEADLINE)
+                    .expect(CONTROL_UNANSWERED)
+                    .land(slice::from_mut(self)),
+            }
+        }
     }
 
     /// Sends `request` as another controller of the tab does, straight to the session's
@@ -680,12 +712,12 @@ impl SessionRuntime {
                 task_id: Some(task_id),
                 command: LiveCommand::Switch(change),
                 reply,
-            } => reply.send(self.switch_task(task_id, *change).map(drop)),
+            } => self.switch_task(task_id, *change, reply, drop, ctx),
             SessionCommand::SwitchTask {
                 task_id,
                 change,
                 reply,
-            } => reply.send(self.switch_task(task_id, *change)),
+            } => self.switch_task(task_id, *change, reply, identity, ctx),
             command @ (SessionCommand::Conversation {
                 task_id: None,
                 command: LiveCommand::Switch(_),
@@ -729,7 +761,10 @@ impl SessionRuntime {
                     Ok(SettingsChange { route, thinking })
                 })()
                 .map_err(ControlError::Failed);
-                reply.send(change.and_then(|change| self.switch_task(task_id, change).map(drop)));
+                match change {
+                    Ok(change) => self.switch_task(task_id, change, reply, drop, ctx),
+                    Err(error) => reply.send(Err(error)),
+                }
             }
             SessionCommand::SendInput { input, reply } => {
                 reply.send(self.send_prepared_input(input, None).map(drop));
@@ -751,11 +786,12 @@ impl SessionRuntime {
                     title: title.clone(),
                     reply: forwarded,
                 });
-                let named = answer.recv().unwrap_or(Err(ControlError::Closed));
-                if named.is_ok() {
-                    self.app.state.session_mut().set_title(title);
-                }
-                reply.send(named);
+                ctx.replies.land(self, answer, move |runtime, named| {
+                    if named.is_ok() {
+                        runtime.app.state.session_mut().set_title(title);
+                    }
+                    reply.send(named);
+                });
             }
             SessionCommand::ReloadSettings { settings, reply } => {
                 self.handles.adopt_mcp(settings.mcp.as_ref());
@@ -783,21 +819,28 @@ impl SessionRuntime {
         }
     }
 
-    /// The session's runtime moves the task, running or stopped; the App shows what it did.
-    fn switch_task(
+    /// The session's runtime moves the task, running or stopped. The App shows what it did
+    /// once it answered, and `reply` hears it as `answered` puts it.
+    fn switch_task<T: Send + 'static>(
         &mut self,
         task_id: String,
         change: SettingsChange,
-    ) -> Result<TaskSwitched, ControlError> {
+        reply: ControlReply<T>,
+        answered: fn(TaskSwitched) -> T,
+        ctx: &SpawnCtx,
+    ) {
         let (forwarded, answer) = ControlReply::channel();
         self.handles.forward(SessionCommand::SwitchTask {
             task_id: task_id.clone(),
             change: Box::new(change.clone()),
             reply: forwarded,
         });
-        let switched = answer.recv().unwrap_or(Err(ControlError::Closed))?;
-        self.app.task_switched(&task_id, change, &switched);
-        Ok(switched)
+        ctx.replies.land(self, answer, move |runtime, switched| {
+            if let Ok(switched) = &switched {
+                runtime.app.task_switched(&task_id, change, switched);
+            }
+            reply.send(switched.map(answered));
+        });
     }
 
     pub(super) fn send_prepared_input(
@@ -1705,7 +1748,7 @@ mod tests {
         CwdHandle, WorkspaceCapabilities, WorkspaceChangeService, WorkspaceCursor, WorkspaceHandle,
         WorkspaceServices, WorkspaceSession,
     };
-    use crossterm::event::KeyCode;
+    use crossterm::event::{Event, KeyCode};
     use flume::TryRecvError;
     use futures_lite::future;
     use ratatui::DefaultTerminal;
@@ -1736,12 +1779,12 @@ mod tests {
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
+        drive_while, idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
         stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
-        CWD_BUSY_ERR, EventLoop, Handoff, PendingRelocation, RemovalProgress, SessionRuntime,
-        SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
+        CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, PendingRelocation, RemovalProgress,
+        SessionRuntime, SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
@@ -3141,32 +3184,50 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    /// The tab's runtime, but for a workspace rebind, which it takes up once the test opens
-    /// the gate.
-    struct GatedRebind {
+    /// The tab's runtime, but for the requests `held` picks, which it takes up once the test
+    /// opens the gate.
+    struct Gated {
         runtime: Arc<dyn SessionControl>,
         gate: flume::Receiver<()>,
+        held: fn(&SessionRequest) -> bool,
     }
 
-    impl RunControl for GatedRebind {
+    fn rebinds(request: &SessionRequest) -> bool {
+        matches!(
+            request,
+            SessionRequest::Command(SessionCommand::Transition {
+                transition: Transition::Rebind(_),
+                ..
+            })
+        )
+    }
+
+    fn titles(request: &SessionRequest) -> bool {
+        matches!(
+            request,
+            SessionRequest::Command(SessionCommand::SetTitle { .. })
+        )
+    }
+
+    impl RunControl for Gated {
         fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
             self.runtime.run_command(command)
         }
     }
 
-    impl TaskControl for GatedRebind {
+    impl TaskControl for Gated {
         fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
             self.runtime.task_control(target, operation)
         }
     }
 
-    impl WorkflowControl for GatedRebind {
+    impl WorkflowControl for Gated {
         fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
             self.runtime.workflow_control(request)
         }
     }
 
-    impl AutomationControl for GatedRebind {
+    impl AutomationControl for Gated {
         fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
             self.runtime.automation_control(request)
         }
@@ -3176,19 +3237,13 @@ mod tests {
         }
     }
 
-    impl SessionControl for GatedRebind {
+    impl SessionControl for Gated {
         fn capabilities(&self) -> ControlCapabilities {
             self.runtime.capabilities()
         }
 
         fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
-            if !matches!(
-                &request,
-                SessionRequest::Command(SessionCommand::Transition {
-                    transition: Transition::Rebind(_),
-                    ..
-                })
-            ) {
+            if !(self.held)(&request) {
                 return self.runtime.request(request);
             }
             let runtime = Arc::clone(&self.runtime);
@@ -3246,9 +3301,13 @@ mod tests {
         let (mut runtime, mut ctx) = idle_runtime_with_context();
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         let (release, gate) = flume::bounded::<()>(0);
-        runtime
-            .handles
-            .wrap_control(|runtime| Arc::new(GatedRebind { runtime, gate }));
+        runtime.handles.wrap_control(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: rebinds,
+            })
+        });
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -3296,6 +3355,56 @@ mod tests {
         assert!(held, "{CD_STALLED}");
         land_step(&mut event_loop);
         assert_moved(&event_loop.sessions[0]);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const TITLE_STALLED: &str = "naming a tab must not wait on the loop for its session's reply";
+    const KEY_UNTAKEN_WHILE_NAMING: &str =
+        "a key pressed while the tab's session names it is taken";
+    const TITLE_UNLANDED: &str = "the tab never took up the title its session saved";
+
+    /// The session of a tab answers the title the tab asked for late: meanwhile the tab paints
+    /// and takes keys, and it takes the title up once the session answered.
+    #[test]
+    fn a_title_its_session_answers_late_never_waits_on_the_loop() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let id = runtime.id();
+        let (release, gate) = flume::bounded::<()>(0);
+        runtime.handles.wrap_control(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: titles,
+            })
+        });
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (named, watchdog) = release_after(release);
+
+        event_loop
+            .handle_wake(Wake::Title(GeneratedTitle {
+                id,
+                result: Ok(LOCAL_TITLE.into()),
+            }))
+            .unwrap();
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let taken = event_loop.input.receiver().is_empty();
+        let _ = named.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TITLE_STALLED}");
+        assert!(taken, "{KEY_UNTAKEN_WHILE_NAMING}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].app.state.session.title != LOCAL_TITLE
+        });
+        assert_eq!(
+            event_loop.sessions[0].app.state.session.title, LOCAL_TITLE,
+            "{TITLE_UNLANDED}"
+        );
         event_loop.sessions.remove(0).handles.cancel();
     }
 
@@ -4342,9 +4451,13 @@ mod tests {
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         let id = runtime.id();
         let (release, gate) = flume::bounded::<()>(0);
-        runtime
-            .handles
-            .wrap_control(|runtime| Arc::new(GatedRebind { runtime, gate }));
+        runtime.handles.wrap_control(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: rebinds,
+            })
+        });
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime, other], ctx, reload);

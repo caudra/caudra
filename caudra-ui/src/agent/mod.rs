@@ -2,6 +2,7 @@ pub(crate) mod shared_queue;
 #[cfg(test)]
 mod turn_tests;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,10 @@ const HISTORY_RESTORE_FAILED: &str = "Failed to restore history";
 const BACKGROUND_TRANSITION_BUSY: &str =
     "Wait for background tasks to settle before changing the workspace";
 pub(crate) const REOPEN_ABANDONED: &str = "the session stopped opening before it was attached";
+
+/// Numbers every attachment a tab takes up, so a reply that comes after its tab attached anew
+/// lands nowhere.
+static ATTACHMENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `selection` announces `pick`.
 fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
@@ -166,6 +171,8 @@ pub(crate) struct AgentHandles {
     delivery_reports: flume::Receiver<DeliveryReport>,
     /// What the tab last put in force for the runs it prompts, once it did.
     committed_selection: Option<SessionModel>,
+    /// Which of the tab's attachments this is, in the process.
+    attachment: u64,
 }
 
 impl RunControl for AgentHandles {
@@ -395,6 +402,7 @@ impl Attaching {
             reconcile_reports,
             delivery_reports,
             committed_selection: None,
+            attachment: ATTACHMENTS.fetch_add(1, Ordering::Relaxed),
         };
         handles.bound(&TAB_BACKLOG);
         Ok(handles)
@@ -436,6 +444,11 @@ impl AgentHandles {
     /// The path locks the session's tools write files under.
     pub(crate) fn path_locks(&self) -> &Arc<caudra_agent::tools::PathLocks> {
         &self.shares.path_locks
+    }
+
+    /// Which of the tab's attachments these handles are.
+    pub(crate) fn attachment(&self) -> u64 {
+        self.attachment
     }
 
     /// Lets the session's next turn go once `ready`, or holds it.

@@ -26,6 +26,7 @@ mod control;
 mod fork_tab;
 mod linked;
 mod peers;
+mod replies;
 mod restore_hold;
 mod root_mcp;
 mod tab_saves;
@@ -37,6 +38,7 @@ use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMI
 use fork_tab::ForkLaunch;
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
+use replies::{PendingReplies, TabReply, flash_refusal};
 use restore_hold::{RestoreHoldRequest, RestoreHolds, TabRestoreGuard};
 use root_mcp::{RootMcp, RootMcps};
 use tab_saves::{CdSaves, Landing, TabSaves};
@@ -1562,6 +1564,7 @@ struct SpawnCtx {
     releases: Releases,
     restore_holds: RestoreHolds,
     vacates: VacateAsks,
+    replies: PendingReplies,
 }
 
 impl SpawnCtx {
@@ -2553,6 +2556,7 @@ enum Wake {
     RestoreHold(RestoreHoldRequest),
     RelocationReserved(Result<Vec<SessionTransition>, String>),
     Vacate(VacateAsk),
+    Replied(TabReply),
 }
 
 /// What an engagement of session `id` runs without, as its autopilot events.
@@ -2914,6 +2918,7 @@ impl<'t> EventLoop<'t> {
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
+            replies: PendingReplies::default(),
         };
 
         let provider_ms = lap();
@@ -3329,6 +3334,9 @@ impl<'t> EventLoop<'t> {
         sel = sel.recv(&self.ctx.restore_holds.received, |res| {
             res.ok().map(Wake::RestoreHold)
         });
+        sel = sel.recv(&self.ctx.replies.received, |res| {
+            res.ok().map(Wake::Replied)
+        });
         if let Some(reserving) = &self.relocation_reserving {
             sel = sel.recv(&reserving.reserved, |res| {
                 Some(Wake::RelocationReserved(
@@ -3439,6 +3447,7 @@ impl<'t> EventLoop<'t> {
             Wake::RestoreHold(RestoreHoldRequest::Released) => {}
             Wake::RelocationReserved(reserved) => self.land_relocation_reserved(reserved),
             Wake::Vacate(ask) => self.hear_vacate(ask),
+            Wake::Replied(reply) => reply.land(&mut self.sessions),
         }
         Ok(())
     }
@@ -4614,13 +4623,18 @@ impl<'t> EventLoop<'t> {
     /// loop, and `asker` hears how it went once it lands.
     fn set_session_title(&mut self, id: CaudraId, title: &str, asker: Asker) {
         if let Some(i) = self.position(id) {
-            let outcome = self
-                .apply_own(i, |reply| ControlRequest::SetTitle {
+            let retitled = self.retitled_tx.clone();
+            self.apply_own_then(
+                i,
+                |reply| ControlRequest::SetTitle {
                     title: title.to_owned(),
                     reply,
-                })
-                .map_err(|error| error.to_string());
-            self.answer(asker, outcome);
+                },
+                move |_, named| {
+                    let outcome = named.map_err(|error| error.to_string());
+                    let _ = retitled.send(Retitled { asker, outcome });
+                },
+            );
             return;
         }
         let title = normalize_title(title);
@@ -6577,9 +6591,11 @@ impl<'t> EventLoop<'t> {
     }
 
     fn control_mcp(&mut self, idx: usize, command: McpCommand) {
-        if let Err(error) = self.apply_own(idx, |reply| ControlRequest::Mcp { command, reply }) {
-            self.sessions[idx].app.flash(error.to_string());
-        }
+        self.apply_own_then(
+            idx,
+            |reply| ControlRequest::Mcp { command, reply },
+            flash_refusal,
+        );
     }
 
     fn refresh_models(&self) {
@@ -7347,6 +7363,7 @@ mod tests {
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
+            replies: PendingReplies::default(),
         }
     }
 
