@@ -299,12 +299,6 @@ pub(crate) async fn close_unrun(state: SessionState) {
     settle(close_session(state, STOP_WITHIN).await);
 }
 
-/// Stops a session a native tab attached, which the tab still holds the lease of, letting go
-/// of the session's own share as `release` says.
-pub(crate) async fn close_attached(state: SessionState, release: LeaseRelease) {
-    settle(close_releasing(state, STOP_WITHIN, release).await);
-}
-
 /// Stops the session a tab's slot runs, letting go of its lease as `release` says, and tells
 /// the server how it went. `closed` goes once the server was told the slot closed, or, unless
 /// the close awaits the lease, once `within` passed while it still stops.

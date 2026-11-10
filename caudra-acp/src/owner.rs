@@ -35,7 +35,7 @@ use caudra_workspace::WorkspaceSession;
 use flume::{Receiver, WeakSender};
 use smol::{Timer, future};
 
-use crate::lifecycle::{LeaseRelease, close_attached};
+use crate::lifecycle::LeaseRelease;
 use crate::server::Incoming;
 use crate::session::SessionState;
 use crate::{AcpRuntime, AcpRuntimeGuard};
@@ -69,27 +69,9 @@ pub struct NativeAttachment {
     pub control: Arc<dyn SessionControl>,
     pub events: NativeSubscription,
     pub reads: NativeReads,
-    /// The session a tab attached, which the host does not run: `None` for one it does.
+    /// The slot of the session a tab attached, which closing closes: `None` for a session the
+    /// client opened otherwise.
     pub session: Option<AttachedSession>,
-}
-
-impl NativeAttachment {
-    /// Hands a tab the session it attached, which no pump reads: the tab takes the subscription
-    /// taken before the session started, and with it every event the session published. A
-    /// session whose first subscription is gone comes back.
-    pub(crate) fn attached(mut state: SessionState) -> Result<Self, Box<SessionState>> {
-        let Some(events) = state.owner.first_events.take() else {
-            return Err(Box::new(state));
-        };
-        let control = Arc::new(NativeControl(state.owner.weak_handle()));
-        let reads = NativeReads::from(state.owner.handle());
-        Ok(Self {
-            control,
-            events,
-            reads,
-            session: Some(AttachedSession::new(state)),
-        })
-    }
 }
 
 /// What stops a tab's session, letting go of the session's share of its lease as told.
@@ -107,15 +89,6 @@ pub struct AttachedSession {
 }
 
 impl AttachedSession {
-    fn new(mut state: SessionState) -> Self {
-        let (in_flight, stopped) = flume::bounded(0);
-        state.stop_fence = Some(in_flight);
-        Self {
-            close: Some(Box::new(|release| Box::pin(close_attached(state, release)))),
-            stopped,
-        }
-    }
-
     /// A tab's session the host runs in a slot under the tab's lease, which closing asks the
     /// host to close.
     pub(crate) fn slot(state: &mut SessionState, events: WeakSender<Incoming>) -> Self {
@@ -427,12 +400,6 @@ impl Owner {
     #[cfg(test)]
     pub(crate) fn handle_mut(&mut self) -> &mut InteractiveHandle {
         Arc::get_mut(&mut self.handle).expect("nothing else holds the fixture's session")
-    }
-
-    /// What a tab that attached the session reaches it through, which keeps it running no
-    /// longer than the host does.
-    pub(crate) fn weak_handle(&self) -> Weak<InteractiveHandle> {
-        Arc::downgrade(&self.handle)
     }
 
     pub(crate) fn guard_mut(&mut self) -> &mut Option<Box<dyn AcpRuntimeGuard>> {

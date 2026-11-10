@@ -687,7 +687,6 @@ impl TestServer {
             drained: None,
             activity: None,
             native_opens: HashMap::new(),
-            attached: HashMap::new(),
         };
         server.model_specs.set(Vec::new());
         Self {
