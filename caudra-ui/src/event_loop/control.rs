@@ -1549,8 +1549,8 @@ mod tests {
         stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
-        CWD_BUSY_ERR, EventLoop, Handoff, PendingRelocation, SessionRuntime, SessionTransition,
-        SpawnCtx, Wake, canonical_cwd,
+        CWD_BUSY_ERR, EventLoop, Handoff, PendingRelocation, RemovalProgress, SessionRuntime,
+        SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
@@ -1595,6 +1595,9 @@ mod tests {
     const TURN_TAKEN_WHILE_STORING: &str =
         "a tab let its next turn go while a workspace change waited on its save";
     const TAB_SAVES_NEVER_LANDED: &str = "the saves a workspace change waits on never landed";
+    const SAVE_DID_NOT_FAIL: &str = "a save of a session deleted under the writer succeeded";
+    const FAILING_SAVE_RELOCATED: &str =
+        "a workspace change went on while a session save kept failing";
     const UNASKED_SAVES_KEPT: &str =
         "tab saves no workspace change waits on any more kept holding the tabs' turns";
     const SAVE_POLL: Duration = Duration::from_millis(20);
@@ -3332,6 +3335,65 @@ mod tests {
         assert!(held, "{TURN_TAKEN_WHILE_STORING}");
         assert!(event_loop.relocation.is_some());
         event_loop.relocation = None;
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// Leaves the writer with a save that keeps failing, of a session no tab holds: its row was
+    /// deleted under the writer, which holds no recreation for it.
+    fn keep_a_save_failing(ctx: &SpawnCtx, cwd: &str) {
+        let mut session = AppSession::new(REASONING_MODEL, cwd);
+        crate::push_history_message(&mut session, Message::user(INPUT_TEXT.into()));
+        ctx.storage_writer
+            .save_sync(Arc::new(session.clone()))
+            .unwrap();
+        AppSession::delete_for_recreation(session.id, &ctx.storage, None).unwrap();
+        crate::push_history_message(&mut session, Message::user(SHELL_RESULT.into()));
+        assert!(
+            ctx.storage_writer.save_sync(Arc::new(session)).is_err(),
+            "{SAVE_DID_NOT_FAIL}"
+        );
+    }
+
+    /// A relocating exit stops the writer once every tab stopped, and a save still failing
+    /// fails that stop, which ended the TUI. The change is refused while the tabs still run.
+    #[test_case(true ; "relocation")]
+    #[test_case(false ; "worktree")]
+    fn a_workspace_change_is_refused_while_a_save_keeps_failing(relocation: bool) {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        keep_a_save_failing(&ctx, &cwd);
+        let mut terminal = undrawn_terminal();
+        let destination = tempfile::tempdir().unwrap();
+        let mut event_loop = if relocation {
+            relocating_loop(&mut terminal, runtime, ctx, destination.path())
+        } else {
+            let reload = tab_roots_only(Path::new(&cwd));
+            let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+            let requester = event_loop.sessions[0].id();
+            event_loop.settle_local_removal(RemovalProgress::Vacated {
+                request: WorktreeRequest::Remove(RemoveRequest {
+                    root: PathBuf::from(&cwd),
+                    main_root: PathBuf::from(&cwd),
+                    branch: None,
+                    changes: Changes::None,
+                }),
+                requester,
+            });
+            event_loop
+        };
+
+        land_tab_saves(&mut event_loop);
+
+        assert!(event_loop.relocation.is_none(), "{FAILING_SAVE_RELOCATED}");
+        assert!(
+            event_loop.sessions[0]
+                .app
+                .status_bar
+                .flash_text()
+                .is_some_and(|flash| flash.starts_with(WORKSPACE_UNSETTLED)),
+            "{:?}",
+            event_loop.sessions[0].app.status_bar.flash_text()
+        );
         event_loop.sessions.remove(0).handles.cancel();
     }
 

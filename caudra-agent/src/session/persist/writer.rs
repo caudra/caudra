@@ -13,7 +13,7 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,8 @@ type PendingWarming = Arc<Mutex<Vec<WarmingWrite>>>;
 type PendingPasses = Arc<Mutex<Vec<Pass>>>;
 /// Whoever shows the writer's notices: every front end sharing it.
 type Listeners = Arc<Mutex<Vec<flume::Sender<String>>>>;
+/// The sessions whose last save or delete failed, until one succeeds.
+type Failing = Arc<Mutex<HashSet<CaudraId>>>;
 /// The sessions a state directory's writers may recreate, by the version their delete left.
 type Recreations = Arc<Mutex<HashMap<CaudraId, SessionRecreation>>>;
 /// The pass the writer holds before, and what releases it.
@@ -260,6 +262,7 @@ pub struct SessionWriter {
     done_rx: flume::Receiver<Result<(), SessionError>>,
     thread: JoinHandle<()>,
     generation: Arc<AtomicU64>,
+    failing: Failing,
     permission_mutations: flume::Sender<PermissionWrite>,
     #[cfg(debug_assertions)]
     failing_save_sync: Mutex<Option<SessionError>>,
@@ -319,6 +322,8 @@ impl SessionWriter {
         let (done_tx, done_rx) = flume::bounded(1);
         let generation: Arc<AtomicU64> = Arc::default();
         let writer_generation = Arc::clone(&generation);
+        let failing: Failing = Arc::default();
+        let writer_failing = Arc::clone(&failing);
         let (permission_mutations, permission_mutations_rx) =
             flume::bounded(PERMISSION_QUEUE_CAPACITY);
 
@@ -342,7 +347,7 @@ impl SessionWriter {
                     passes: writer_passes,
                     warm_ledger: None,
                     deleted_sessions: writer_recreations,
-                    failing: HashSet::new(),
+                    failing: writer_failing,
                     workspace_tabs_errors: HashMap::new(),
                     size_warning_level: 0,
                     session_size_warned: HashSet::new(),
@@ -380,6 +385,7 @@ impl SessionWriter {
             done_rx,
             thread,
             generation,
+            failing,
             permission_mutations,
             #[cfg(debug_assertions)]
             failing_save_sync: Mutex::default(),
@@ -467,6 +473,12 @@ impl SessionWriter {
     /// a disk query holds the value it read at and re-queries when it moves;
     /// nothing else tells it that a session it is showing has been retitled or
     /// erased, because those rows are not the ones the event loop publishes.
+    /// A session whose last save or delete failed, while one does. Stopping the writer then
+    /// fails, so whatever stops it refuses to start meanwhile.
+    pub fn failing_session(&self) -> Option<CaudraId> {
+        lock(&self.failing).iter().next().copied()
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -961,8 +973,8 @@ impl Barrier {
     }
 }
 
-fn lock(pending: &Pending) -> std::sync::MutexGuard<'_, HashMap<CaudraId, Entry>> {
-    pending.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn claim<R>(pending: &PendingRows<R>) -> Vec<QueuedRow<R>> {
@@ -1058,7 +1070,7 @@ struct Writer {
     deleted_sessions: Recreations,
     /// Sessions whose last write failed, so a sick disk warns once instead of
     /// once per frame.
-    failing: HashSet<CaudraId>,
+    failing: Failing,
     workspace_tabs_errors: HashMap<PathBuf, SessionError>,
     size_warning_level: u32,
     /// Sessions already warned about approaching the load ceiling, so one that
@@ -1123,7 +1135,7 @@ impl Writer {
 
     fn forget(&mut self, id: CaudraId) {
         self.cursors.remove(&id);
-        self.failing.remove(&id);
+        lock(&self.failing).remove(&id);
     }
 
     /// Publishes that a session row moved, before the operation reports back:
@@ -1182,7 +1194,7 @@ impl Writer {
                         }
                         self.checkpoint(true);
                     } else {
-                        self.failing.insert(id);
+                        lock(&self.failing).insert(id);
                     }
                     self.mark_changed(&session_result);
                     done(session_result);
@@ -1456,7 +1468,7 @@ impl Writer {
         if let Err(error) = &checkpoint {
             warn!(%error, "session database checkpoint failed while settling");
         }
-        if !self.failing.is_empty() {
+        if !lock(&self.failing).is_empty() {
             return Err(StorageError::Io(io::Error::other(WRITER_DRAIN_FAILED)).into());
         }
         if !usage.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -1658,13 +1670,13 @@ impl Writer {
     fn report(&mut self, id: CaudraId, result: &Result<(), impl std::fmt::Display>) {
         match result {
             Ok(()) => {
-                if self.failing.remove(&id) {
+                if lock(&self.failing).remove(&id) {
                     self.notify(SAVE_RECOVERED.to_string());
                 }
             }
             Err(e) => {
                 warn!(error = %e, %id, "session write failed");
-                if self.failing.insert(id) {
+                if lock(&self.failing).insert(id) {
                     self.notify(format!("{SAVE_FAILED_PREFIX}: {e}"));
                 }
             }
@@ -2259,7 +2271,7 @@ mod tests {
             passes: Arc::default(),
             warm_ledger: None,
             deleted_sessions: Arc::default(),
-            failing: HashSet::new(),
+            failing: Arc::default(),
             workspace_tabs_errors: HashMap::new(),
             size_warning_level: 0,
             session_size_warned: HashSet::new(),

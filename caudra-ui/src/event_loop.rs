@@ -224,6 +224,7 @@ const CWD_BUSY_ERR: &str = "Wait for all sessions to become idle before changing
 const CWD_REVERT_ERR: &str = "Resolve pending reverts before changing directory";
 const CD_SAVE_FAILED: &str = "cd: changed working directory but failed to persist every session";
 const SANDBOX_SAVE_FAILED: &str = "Session save failed; workspace unchanged";
+const WORKSPACE_UNSETTLED: &str = "Workspace unchanged, because saving a session keeps failing";
 const NOTHING_TO_NAME_ERR: &str = "Nothing said yet, so there is nothing to name";
 const NO_TITLE_ERR: &str = "The model returned nothing usable";
 const NAMING_SESSION: &str = "Naming the session…";
@@ -3493,7 +3494,7 @@ impl<'t> EventLoop<'t> {
                 Landing::Failed { error, .. } => {
                     return Err(format!("{SANDBOX_SAVE_FAILED}: {error}"));
                 }
-                Landing::Stored => {}
+                Landing::Stored => self.saves_settled()?,
             }
         }
         self.sandbox_admission(transition, None).map(Some)
@@ -5278,6 +5279,15 @@ impl<'t> EventLoop<'t> {
         )
     }
 
+    /// A change that restarts the UI stops the writer once every tab stopped, which fails while
+    /// a save keeps failing, so it is refused before it starts.
+    fn saves_settled(&self) -> Result<(), String> {
+        match self.ctx.storage_writer.failing_session() {
+            Some(id) => Err(format!("{WORKSPACE_UNSETTLED}: {id}")),
+            None => Ok(()),
+        }
+    }
+
     fn relocation_available(&self) -> Result<(), String> {
         if self.ctx.storage.is_ephemeral()
             || self
@@ -5319,7 +5329,9 @@ impl<'t> EventLoop<'t> {
                 return Dirty::NO;
             }
             Landing::Failed { id, error } => Err(format!("Failed to save session {id}: {error}")),
-            Landing::Stored => self.prepare_relocation(asked.request, asked.donor),
+            Landing::Stored => self
+                .saves_settled()
+                .and_then(|()| self.prepare_relocation(asked.request, asked.donor)),
         };
         let idx = self.position(asked.asker).unwrap_or(self.focused);
         match prepared {
@@ -5663,7 +5675,10 @@ impl<'t> EventLoop<'t> {
             RemovalProgress::Waiting(removal) => self.local_removal = Some(removal),
             RemovalProgress::Vacated { request, requester } => {
                 let idx = self.position(requester).unwrap_or(self.focused);
-                match self.prepare_worktree(request) {
+                match self
+                    .saves_settled()
+                    .and_then(|()| self.prepare_worktree(request))
+                {
                     Ok(pending) => {
                         self.focused = idx;
                         self.relocation = Some(pending);
