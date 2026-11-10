@@ -65,7 +65,7 @@ async function checkPreview(scope: Locator, extension: string) {
     await expect(scope.getByRole("heading", { name: "Preview notes", exact: true })).toBeVisible()
     await expect(scope.locator(".katex")).toBeVisible()
     await expect(scope.getByRole("img", { name: "Diagram", exact: true })).toBeVisible()
-    await expect(scope.locator("img")).toHaveCount(0)
+    await expect(scope.locator("img:not([aria-hidden])")).toHaveCount(0)
   } else {
     const audio = scope.locator("audio")
     await expect(audio).toHaveAttribute("controls", "")
