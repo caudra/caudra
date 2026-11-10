@@ -78,6 +78,7 @@ pub mod project;
 mod query;
 mod report;
 mod snapshot;
+mod stream;
 
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
 pub use card::{
@@ -127,6 +128,10 @@ pub use snapshot::{
     WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,
     WireQueueLane, WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,
     WireSnapshot,
+};
+pub use stream::{
+    BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,
+    StreamFrame,
 };
 
 #[cfg(test)]

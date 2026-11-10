@@ -1065,7 +1065,7 @@ pub(crate) mod tests {
         }]))
     }
 
-    fn tool_done(output: ToolOutput) -> ToolDoneEvent {
+    pub(crate) fn tool_done(output: ToolOutput) -> ToolDoneEvent {
         ToolDoneEvent {
             id: TOOL_ID.to_owned(),
             tool: Arc::from(TOOL_NAME),

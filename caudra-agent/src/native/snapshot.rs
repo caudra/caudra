@@ -285,7 +285,9 @@ impl WireSessionState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::iter;
+
     use serde_json::Value;
     use test_case::test_case;
 
@@ -547,7 +549,7 @@ mod tests {
         );
     }
 
-    fn host_sections() -> WireHostSections {
+    pub(crate) fn host_sections() -> WireHostSections {
         WireHostSections {
             queue_generation: 0,
             task_epoch: 0,
@@ -576,7 +578,7 @@ mod tests {
         }
     }
 
-    fn tab_sections() -> WireTabSections {
+    pub(crate) fn tab_sections() -> WireTabSections {
         WireTabSections {
             reports: 0,
             stop_latch: WireStopLatch { failed: false },
@@ -638,6 +640,45 @@ mod tests {
                 SessionEvent::Boundary(snapshot) => mirror.install(boundary_frame(&snapshot)),
             }
         }
+
+        let taken = json(&hub.snapshot().project());
+        assert_ne!(
+            at_attach.pointer(section),
+            taken.pointer(section),
+            "{SECTION_UNCHANGED}"
+        );
+        assert_eq!(
+            json(&mirror.session).pointer(section),
+            taken.pointer(section),
+            "{BOUNDARY_LOST}"
+        );
+    }
+
+    /// A front end that missed every event before a boundary holds what the boundary carried
+    /// once it installs it, with no event after it to fold the sequence or run boundary in.
+    #[test_case("/sequence" ; "sequence")]
+    #[test_case("/run_boundary" ; "run_boundary")]
+    fn installing_a_boundary_alone_takes_its_place_in_the_session(section: &str) {
+        let hub = SessionEvents::new(SessionSnapshot {
+            first_run_id: FIRST_RUN,
+            run_id: FIRST_RUN,
+            ..SessionSnapshot::default()
+        });
+        let tab = hub.subscribe();
+        let mut mirror = WireSnapshot::new(&tab.snapshot, host_sections(), tab_sections());
+        let at_attach = json(&mirror.session);
+        for envelope in before_attach() {
+            hub.publish(envelope).expect("the hub is open");
+        }
+        hub.reset_with(None, BOUNDARY_RUN, REWRITE_GENERATION, None, || {});
+
+        let boundary = iter::from_fn(|| tab.try_recv_event().ok())
+            .find_map(|event| match event {
+                SessionEvent::Boundary(snapshot) => Some(snapshot),
+                SessionEvent::Envelope(_) => None,
+            })
+            .expect("the tab hears the boundary");
+        mirror.install(boundary_frame(&boundary));
 
         let taken = json(&hub.snapshot().project());
         assert_ne!(

@@ -81,12 +81,16 @@ pub struct NativeDecoder {
 
 impl NativeDecoder {
     pub fn decode(&mut self, bytes: &[u8]) -> Result<DecodedFrame, NativeError> {
+        self.decode_value(serde_json::from_slice(bytes)?)
+    }
+
+    pub(super) fn decode_value(&mut self, frame: Value) -> Result<DecodedFrame, NativeError> {
         let RawFrame {
             sequence,
             epoch,
             optional,
             envelope,
-        } = serde_json::from_slice(bytes)?;
+        } = serde_json::from_value(frame)?;
         let variant = envelope
             .get("event")
             .and_then(|event| event.get(EVENT_TAG))
