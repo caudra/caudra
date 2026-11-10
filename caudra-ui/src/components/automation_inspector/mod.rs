@@ -39,6 +39,7 @@ use caudra_automation::snapshot::{
 };
 use caudra_automation::untrusted::UNTRUSTED_TAG;
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use caudra_workflow::RunSnapshot;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -65,6 +66,7 @@ use crate::components::{
     ModalScroll, Overlay, ascii_key, chevron_span, escape_terminal_controls, field_styles,
     hover_style, input_text_style, plain_char, visual_rows,
 };
+use crate::pointer;
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -2055,6 +2057,12 @@ impl AutomationInspector {
             Paragraph::new(lines).scroll((self.list_scroll.offset(), 0)),
             area,
         );
+        pointer::mark_rows(
+            area,
+            self.list_scroll.offset(),
+            self.list_rows.iter().map(|(row, _)| (*row, 1)),
+            PointerShape::Pointer,
+        );
     }
 
     fn render_tabs(&mut self, frame: &mut Frame, area: Rect) {
@@ -2094,6 +2102,12 @@ impl AutomationInspector {
                 .wrap(Wrap { trim: false })
                 .scroll((self.scroll.offset(), 0)),
             area,
+        );
+        pointer::mark_rows(
+            area,
+            self.scroll.offset(),
+            self.item_rows.iter().copied(),
+            PointerShape::Pointer,
         );
         self.scrollbar.set_hint(ScrollHint::lines(
             u32::from(self.scroll.offset()) + 1,

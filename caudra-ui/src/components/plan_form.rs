@@ -3,10 +3,11 @@ use crate::components::form::{footer_row, render_form, selected_prefix};
 use crate::components::keybindings::key;
 use crate::components::tooltip::Tip;
 use crate::components::{Hint, HintBar, VisualRows, hanging_lines, hint_hits, visual_rows};
-use crate::theme;
+use crate::{pointer, theme};
 
 use caudra_agent::permissions::AutopilotNote;
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -423,8 +424,10 @@ impl PlanForm {
             if height == 0 {
                 continue;
             }
+            let row = Rect::new(area.x + 1, area.y + 1 + offset, area.width - 2, height);
+            pointer::mark(row, PointerShape::Pointer);
             self.row_hits.push(PlanRowHit {
-                area: Rect::new(area.x + 1, area.y + 1 + offset, area.width - 2, height),
+                area: row,
                 menu_index,
             });
         }

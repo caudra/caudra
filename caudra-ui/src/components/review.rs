@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use caudra_grab::grab_scope;
 use caudra_markdown::render::SpanSource;
-use caudra_workbench::Clicks;
+use caudra_workbench::{Clicks, PointerShape};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -37,6 +37,7 @@ use super::text_editor::{EditorKey, EditorMouse, TextEditor};
 use super::{DisplaySource, Hint, HintBar, Overlay};
 use crate::components::docs_link::DocsTopic;
 use crate::markdown;
+use crate::pointer;
 use crate::provenance::{LineProvenance, Provenance};
 use crate::selection::{self, LineBreaks, ScreenSelection, line_chars, wrap_breaks};
 use crate::theme;
@@ -841,6 +842,7 @@ impl ReviewModal {
     fn render_passage(&mut self, frame: &mut Frame, area: Rect) {
         let Some(target) = &self.target else { return };
         grab_scope!("review_passage_text", area);
+        pointer::mark(area, PointerShape::Text);
         frame.render_widget(
             Paragraph::new(target.lines.clone())
                 .wrap(Wrap { trim: false })

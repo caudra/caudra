@@ -508,6 +508,13 @@ impl Bars {
             Bar::Explorer(section) => &mut self.explorer[section.index()],
         }
     }
+
+    fn all(&self) -> impl Iterator<Item = &Scrollbar> {
+        [&self.sidebar, &self.palette, &self.text]
+            .into_iter()
+            .chain(&self.sections)
+            .chain(&self.explorer)
+    }
 }
 
 /// `None` when the bar did not want the event, `Some(None)` when it took it
@@ -2981,20 +2988,30 @@ impl Workbench {
     /// open section above it. Whatever flexes below takes up the difference,
     /// so one border only ever moves one section's own height.
     fn drag_border(&mut self, stack: Stack, index: usize, row: u16) {
-        let rects: &[SectionRect] = match stack {
-            Stack::Scm => &self.panes.sections,
-            Stack::Explorer => &self.panes.explorer,
-        };
-        let Some(above) = (0..index).rev().find(|above| rects[*above].body.height > 0) else {
+        let Some(above) = self.section_above(stack, index) else {
             return;
         };
-        let height = row.saturating_sub(rects[above].body.y);
+        let height = row.saturating_sub(self.section_rects(stack)[above].body.y);
         match stack {
             Stack::Scm => self.scm.set_height(Section::ALL[above], height),
             Stack::Explorer => self
                 .explorer
                 .set_height(ExplorerSection::ALL[above], height),
         }
+    }
+
+    fn section_rects(&self, stack: Stack) -> &[SectionRect] {
+        match stack {
+            Stack::Scm => &self.panes.sections,
+            Stack::Explorer => &self.panes.explorer,
+        }
+    }
+
+    /// The nearest open section above section `index`, which is the one a drag
+    /// on its border resizes. `None` leaves that border nothing to move.
+    fn section_above(&self, stack: Stack, index: usize) -> Option<usize> {
+        let rects = self.section_rects(stack);
+        (0..index).rev().find(|above| rects[*above].body.height > 0)
     }
 
     /// The button came back up. A press that never moved was a click, which is

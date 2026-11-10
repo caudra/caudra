@@ -12,6 +12,7 @@ use caudra_config::InboundPolicy;
 use caudra_grab::grab_scope;
 use caudra_providers::PEER_SCRIPT_SENDER;
 use caudra_storage::sessions::StoredPeerControls;
+use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey, command_key, keyboard_text};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -32,6 +33,7 @@ use crate::components::key_freshness::{self, KeyFreshness};
 use crate::components::keybindings::key;
 use crate::components::modal::{FooterHits, FooterLine, Modal};
 use crate::components::{Overlay, field_styles, hover_style, input_text_style};
+use crate::pointer;
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -2367,6 +2369,20 @@ impl PeerManager {
         self.footer_hits
             .set(controls.iter().map(|(area, _)| *area).collect());
         self.controls = controls;
+        pointer::mark_all(
+            self.row_hits
+                .iter()
+                .map(|(area, _)| *area)
+                .chain(self.policy_hits.iter().map(|(area, _)| *area)),
+            PointerShape::Pointer,
+        );
+        for (area, target) in &self.panel_hits {
+            let shape = match target {
+                PanelFocus::Field => PointerShape::Text,
+                _ => PointerShape::Pointer,
+            };
+            pointer::mark(*area, shape);
+        }
         popup
     }
 

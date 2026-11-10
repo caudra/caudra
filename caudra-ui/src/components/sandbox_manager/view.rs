@@ -6,8 +6,10 @@ use super::{
 use crate::components::{
     Hint, HintBar, Overlay, escape_terminal_controls, json_text, keybindings::key,
 };
+use crate::pointer;
 use crate::sandbox::{NETWORK_SAVE_NOTICE, SandboxInstanceState, affected_network};
 use crate::theme;
+use caudra_workbench::PointerShape;
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -34,6 +36,13 @@ impl SandboxManager {
         }
         if let Some(state) = self.state.as_mut() {
             state.view(frame, area);
+            for (hit, control) in &state.hits {
+                let shape = match control {
+                    Control::Editor | Control::Search => PointerShape::Text,
+                    _ => PointerShape::Pointer,
+                };
+                pointer::mark(*hit, shape);
+            }
         }
         area
     }

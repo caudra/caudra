@@ -12,6 +12,7 @@ use caudra_agent::{McpPromptInfo, McpSnapshotReader};
 use caudra_config::FeatureFlags;
 use caudra_grab::grab_scope;
 use caudra_lua::{CompletionRequest, EventHandle, LuaCommandInfo, LuaCommandReader, LuaCompletion};
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Nucleo, Utf32String};
@@ -26,6 +27,7 @@ use crate::components::list_picker::{DISABLED_DIM, PickerItem};
 use crate::components::match_spans;
 use crate::components::mcp_completion::{AsyncAsk, CompletionAsk, complete};
 use crate::input_document::char_to_byte;
+use crate::pointer;
 use crate::repaint::Dirty;
 use crate::theme;
 
@@ -1711,6 +1713,10 @@ impl CommandPalette {
                 key: filtered[index].command_type.row_key(),
             })
             .collect();
+        pointer::mark_all(
+            self.row_hits.iter().map(|hit| hit.area),
+            PointerShape::Pointer,
+        );
         self.popup_area = Some(popup);
         self.viewport_height = viewport_height;
         self.scroll_offset = scroll_offset;
@@ -1832,6 +1838,10 @@ impl CommandPalette {
                 key: CommandRowKey::Suggestion(index),
             })
             .collect();
+        pointer::mark_all(
+            self.row_hits.iter().map(|hit| hit.area),
+            PointerShape::Pointer,
+        );
         self.popup_area = Some(popup);
         self.viewport_height = viewport;
         self.scroll_offset = scroll_offset;

@@ -8,6 +8,7 @@ use std::mem;
 
 use caudra_config::ClockFormat;
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -27,6 +28,7 @@ use crate::components::section_tabs::{SectionTab, tab_strip};
 use crate::components::{
     ModalScroll, Overlay, ascii_key, escape_terminal_controls, hover_style, plain_char,
 };
+use crate::pointer;
 use crate::repaint::{Cadence, Dirty};
 use crate::theme::{self, Theme};
 
@@ -711,6 +713,7 @@ impl<L: AuditLog, C: Copy> AuditPanel<L, C> {
         let (list, detail) = self.panes(body);
         self.list_area = list;
         self.body_area = detail;
+        pointer::mark(list, PointerShape::Pointer);
         match list.width {
             0 => self.list_bar = Scrollbar::default(),
             _ => self.render_list(frame, list, &rows, cursor, theme),

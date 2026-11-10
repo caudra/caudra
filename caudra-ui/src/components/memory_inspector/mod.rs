@@ -17,6 +17,7 @@ use caudra_agent::memory::tree::{Block, Line as ViewLine, Part, VIEW, zoom_path}
 use caudra_grab::grab_scope;
 use caudra_markdown::render::{MermaidStyle, TOOL_OUTPUT_MAX_LINE_BYTES};
 use caudra_storage::memory_journal::{EntryKind, EntryMeta, EntryOrigin};
+use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -40,6 +41,7 @@ use crate::components::{
     ModalScroll, Overlay, ascii_key, chevron_span, field_styles, input_text_style, visual_rows,
 };
 use crate::markdown::text_to_painted;
+use crate::pointer;
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -1038,6 +1040,15 @@ impl MemoryInspector {
         frame.render_widget(
             Paragraph::new(lines).scroll((self.outline_scroll.offset(), 0)),
             area,
+        );
+        pointer::mark_rows(
+            area,
+            self.outline_scroll.offset(),
+            (0u16..)
+                .zip(&self.outline_lines)
+                .filter(|(_, row)| row.is_some())
+                .map(|(line, _)| (line, 1)),
+            PointerShape::Pointer,
         );
     }
 

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use caudra_docs::line_starts;
 use caudra_markdown::render::SpanSource;
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -20,6 +21,7 @@ use ratatui::text::Line;
 use crate::components::document_view::{DocumentMouse, DocumentView, Jump, Painted};
 use crate::components::{highlight, hover_style, term_ranges};
 use crate::markdown::{LinkMap, text_to_rows};
+use crate::pointer;
 use crate::provenance::{LineProvenance, Provenance};
 use crate::selection::line_text;
 use crate::theme::{self, Theme};
@@ -346,6 +348,9 @@ impl<K: Copy + PartialEq> Reader<K> {
             }
         }
         self.document.draw(frame, bars, body);
+        if let Some(at) = pointer.filter(|_| hovered.is_some()) {
+            pointer::mark(Rect::new(at.x, at.y, 1, 1), PointerShape::Pointer);
+        }
         self.target(hovered?)
     }
 

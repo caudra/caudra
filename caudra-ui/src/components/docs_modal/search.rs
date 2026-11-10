@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use caudra_docs::{Hit, Library, Search, Target};
+use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, TextField};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::Frame;
@@ -13,6 +14,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{PaneContext, Pick, clicked, crumb, field_pick, list_move, prompt_line};
 use crate::components::{ModalScroll, hover_style, match_spans};
+use crate::pointer;
 use crate::theme::Theme;
 
 const SEARCH_LIMIT: usize = 100;
@@ -158,6 +160,14 @@ impl SearchView {
             .skip(offset % per_hit)
             .take(usize::from(results.height))
             .collect();
+        let drawn = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        pointer::mark(
+            Rect {
+                height: drawn,
+                ..results
+            },
+            PointerShape::Pointer,
+        );
         frame.render_widget(Paragraph::new(lines), results);
     }
 

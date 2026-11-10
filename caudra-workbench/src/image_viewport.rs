@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use crate::keys;
 
@@ -69,6 +69,24 @@ impl ImageViewport {
 
     pub fn geometry(&self) -> Option<&ImageGeometry> {
         self.geometry.as_ref()
+    }
+
+    /// Whether a held drag is moving the picture, wherever the pointer has
+    /// wandered since.
+    pub fn is_panning(&self) -> bool {
+        self.drag.is_some() && self.pannable()
+    }
+
+    /// Whether a drag starting at `at` would move the picture.
+    pub fn pans_at(&self, at: Position) -> bool {
+        self.pannable() && self.geometry.as_ref().is_some_and(|g| g.area.contains(at))
+    }
+
+    /// Only a picture cropped to its pane has anywhere to pan to.
+    fn pannable(&self) -> bool {
+        self.geometry
+            .as_ref()
+            .is_some_and(|g| g.crop.2 < g.source.0 || g.crop.3 < g.source.1)
     }
 
     pub fn clear_geometry(&mut self) {
@@ -295,6 +313,7 @@ mod tests {
     const SOURCE: (u32, u32) = (1600, 1600);
     const CELL: (f64, f64) = (8.0, 16.0);
     const AREA: Rect = Rect::new(10, 5, 80, 40);
+    const PAN_MISREAD: &str = "whether the picture pans was misread";
 
     fn viewport() -> ImageViewport {
         let mut view = ImageViewport::default();
@@ -394,6 +413,26 @@ mod tests {
         assert!(view.handle_mouse(event(MouseEventKind::Drag(MouseButton::Left), 0, 0)));
         assert!(view.handle_mouse(event(MouseEventKind::Up(MouseButton::Left), 0, 0)));
         assert!(!view.handle_mouse(event(MouseEventKind::Down(MouseButton::Left), 0, 0)));
+    }
+
+    #[test_case(false, false ; "a fitted picture has nowhere to pan")]
+    #[test_case(true, true ; "a picture cropped to its pane pans")]
+    fn only_a_cropped_picture_pans(actual_size: bool, expected: bool) {
+        let mut view = viewport();
+        if actual_size {
+            view.handle_key(keys::IMAGE_ACTUAL.to_key_event());
+        }
+        let inside = AREA.as_position();
+        assert_eq!(view.pans_at(inside), expected, "{PAN_MISREAD}");
+
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inside.x,
+            row: inside.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        view.handle_mouse(press);
+        assert_eq!(view.is_panning(), expected, "{PAN_MISREAD}");
     }
 
     #[test]

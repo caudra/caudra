@@ -5,6 +5,7 @@
 use std::mem;
 
 use caudra_docs::{Library, Target};
+use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, TextField};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -18,6 +19,7 @@ use super::{
     Current, PaneContext, Pick, SECTION_LEVEL, clicked, field_pick, list_move, prompt_line,
 };
 use crate::components::{ModalScroll, hover_style, match_spans};
+use crate::pointer;
 use crate::theme::Theme;
 
 const MARK: &str = "▸ ";
@@ -227,6 +229,14 @@ impl Contents {
                 row_line(library, row, &current, selected, hovered, theme)
             })
             .collect();
+        let drawn = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        pointer::mark(
+            Rect {
+                height: drawn,
+                ..self.list
+            },
+            PointerShape::Pointer,
+        );
         frame.render_widget(Paragraph::new(lines), self.list);
     }
 

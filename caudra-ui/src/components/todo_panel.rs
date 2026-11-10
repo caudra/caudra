@@ -9,6 +9,7 @@
 
 use caudra_agent::types::{TodoItem, TodoStatus};
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -20,7 +21,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::components::tooltip::{self, Tip, TipArea, TipKey};
 use crate::components::{apply_scroll_delta, hover_style};
-use crate::theme;
+use crate::{pointer, theme};
 
 const TITLE: &str = "Todos";
 const TASK_LABEL: &str = "Task:";
@@ -317,6 +318,7 @@ impl TodoPanel {
         );
         self.area = area;
         self.header = header;
+        pointer::mark(header, PointerShape::Pointer);
 
         frame.render_widget(Block::default().style(t.panel_style()), area);
         for y in area.y..area.bottom() {

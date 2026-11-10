@@ -13,8 +13,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 
 use caudra_grab::grab_leaf;
-use caudra_workbench::scroll;
+use caudra_workbench::{PointerShape, scroll};
 
+use crate::pointer;
 use crate::theme;
 
 pub use caudra_workbench::scroll::{ScrollHint, ScrollbarMouse};
@@ -75,6 +76,9 @@ impl Scrollbar {
             return;
         }
         self.0.place(area, total.into(), position.into());
+        if let Some(track) = self.0.track() {
+            pointer::mark(track.area(), PointerShape::Default);
+        }
         // The strip is a column of the region it was placed in, not the region,
         // and it is only known once placed. Recording the region instead would
         // put the bar over every row of the surface it belongs to. Written

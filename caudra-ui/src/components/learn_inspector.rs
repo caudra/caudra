@@ -12,6 +12,7 @@ use caudra_config::LearningTarget;
 use caudra_grab::grab_scope;
 use caudra_providers::token_label;
 use caudra_storage::learning::{LearningProject, LearningRun, StoredEdit};
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -28,6 +29,7 @@ use crate::components::{
     Hint, HintBar, ModalScroll, Overlay, escape_terminal_controls, format_elapsed, hover_style,
     visual_rows,
 };
+use crate::pointer;
 use crate::theme::{self, Theme};
 
 const TITLE: &str = " Learning ";
@@ -402,6 +404,14 @@ impl LearnInspector {
                 .wrap(Wrap { trim: false })
                 .scroll((offset, 0)),
             content,
+        );
+        pointer::mark_rows(
+            content,
+            offset,
+            self.hits
+                .iter()
+                .map(|(rows, _)| (rows.start, rows.len() as u16)),
+            PointerShape::Pointer,
         );
         self.scrollbar.draw(frame, inner, total, offset);
         let footer = Rect {

@@ -97,11 +97,11 @@ impl App {
         let render_chat = self.active_chat;
 
         self.render_background(frame);
-        self.render_messages(frame, &layout, render_chat);
         pointer::mark_all(
             iter::once(layout.msg_area).chain(self.composer_text_area(&layout)),
             PointerShape::Text,
         );
+        self.render_messages(frame, &layout, render_chat);
         self.render_update_banner(frame, layout.banner_area);
         self.render_bottom_panel(frame, &layout);
         self.render_splits(frame, &layout);
@@ -129,6 +129,7 @@ impl App {
         let hovered = self.tooltip.pointer().is_some_and(|at| area.contains(at));
         let style = hover_style(theme::current().panel_title, hovered);
         frame.render_widget(Span::styled(docs_link::BADGE, style), area);
+        pointer::mark(area, PointerShape::Pointer);
     }
 
     fn render_autoscroll_origin(&self, frame: &mut Frame) {
@@ -170,6 +171,7 @@ impl App {
             body = remaining;
         }
         self.workbench.view(frame, body);
+        pointer::mark_workbench(body);
         self.render_status_bar(frame, status, render_chat);
 
         let prompt = self.render_workbench_prompt(frame, body);
@@ -410,6 +412,7 @@ impl App {
             Span::styled(update::CLOSE, theme::current().status_dim),
             close,
         );
+        pointer::mark(area, PointerShape::Pointer);
         self.update_close = Some(close);
         self.update_text = Some(text);
     }
@@ -684,8 +687,11 @@ impl App {
 
     /// The permission prompt in `area`, over whatever was drawn there.
     fn render_prompt_over(&mut self, frame: &mut Frame, area: Rect) {
-        clear_dock(frame, area);
-        self.permission_prompt.view(frame, area);
+        pointer::overlay(|| {
+            clear_dock(frame, area);
+            self.permission_prompt.view(frame, area);
+            area
+        });
     }
 
     /// The docs draw above every modal but the chord list, since a `?` on any

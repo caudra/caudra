@@ -14,6 +14,7 @@ use caudra_grab::grab_scope;
 use caudra_storage::log::record::{Entry, Filter, Level, Record};
 use caudra_storage::log::tail::{LogTail, ScanOutcome};
 use caudra_storage::log::{self, DEFAULT_MAX_FILES};
+use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -31,6 +32,7 @@ use crate::components::{
     Hint, HintBar, Overlay, bar_area, chevron_span, escape_terminal_controls, field_styles,
     format_bytes, hover_style, input_text_style, is_ctrl,
 };
+use crate::pointer;
 use crate::repaint::{Cadence, Dirty};
 use crate::selection::{LineBreaks, RowStart, wrap_breaks};
 use crate::theme::{self, Theme};
@@ -738,6 +740,7 @@ impl LogsModal {
             height: body_height,
             ..padded
         };
+        pointer::mark(self.body, PointerShape::Text);
         self.anchor();
         let widest = self.widest_row(theme);
         self.max_pan = widest.saturating_sub(self.width);
@@ -774,6 +777,7 @@ impl LogsModal {
         let footer = next_row();
         let (line, level) = self.footer_line(theme);
         self.level_hit = hit_rect(footer, level);
+        pointer::mark(self.level_hit, PointerShape::Pointer);
         frame.render_widget(Paragraph::new(line), footer);
         let len = u16::try_from(self.total_rows()).unwrap_or(u16::MAX);
         let offset = u16::try_from(self.row_offset()).unwrap_or(u16::MAX);

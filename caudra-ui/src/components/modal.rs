@@ -4,9 +4,11 @@ use std::ops::Range;
 use crate::components::docs_link::BADGE_COLUMNS;
 use crate::components::hover_style;
 use crate::components::tooltip::{Tip, TipKey};
+use crate::pointer;
 use crate::theme;
 
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Position, Rect};
@@ -226,6 +228,7 @@ pub(crate) struct FooterHits {
 
 impl FooterHits {
     pub(crate) fn set(&mut self, hits: Vec<Rect>) {
+        pointer::mark_all(hits.iter().copied(), PointerShape::Pointer);
         self.hits = hits;
     }
 

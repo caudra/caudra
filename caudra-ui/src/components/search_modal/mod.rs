@@ -9,6 +9,7 @@ use std::cmp::Reverse;
 use caudra_grab::grab_scope;
 use caudra_storage::history_search::HistoryHit;
 use caudra_storage::id::CaudraId;
+use caudra_workbench::PointerShape;
 use caudra_workbench::keys::{LIST_FIRST, LIST_LAST};
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -25,6 +26,7 @@ use crate::components::modal::{CLOSE_HINT, ESC_LABEL, FooterHits, FooterLine, Mo
 use crate::components::scrollbar::{ScrollHint, Scrollbar, ScrollbarMouse};
 use crate::components::section_tabs::{SectionTab, tab_strip};
 use crate::components::{Overlay, field_styles, input_text_style, match_spans};
+use crate::pointer;
 use crate::repaint::Cadence;
 use crate::theme;
 use history::{PaneKey, PaneMouse};
@@ -631,6 +633,7 @@ impl SearchModal {
 
     fn render_chat(&mut self, frame: &mut Frame, list_area: Rect) {
         self.chat_area = list_area;
+        pointer::mark(history::without_bar(list_area), PointerShape::Text);
         let viewport_h = usize::from(list_area.height);
         self.viewport_height = viewport_h;
         self.row_hits.clear();
@@ -644,6 +647,10 @@ impl SearchModal {
                     match_index: self.scroll_offset + row,
                     segment_index: m.segment_index,
                 }),
+        );
+        pointer::mark_all(
+            self.row_hits.iter().map(|hit| hit.area),
+            PointerShape::Pointer,
         );
         self.render_list(frame, list_area, viewport_h);
         self.scrollbar.set_hint(ScrollHint::matches(

@@ -132,6 +132,7 @@ use caudra_providers::{
 use caudra_storage::accounts::AccountName;
 use caudra_storage::sessions::SessionRelocation;
 use caudra_storage::version::UpdateChannel;
+use caudra_workbench::PointerShape;
 use caudra_workbench::keys::{ListEnd, list_end};
 use caudra_workbench::text_field::FieldStyles;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -145,6 +146,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::LinkCommand;
 use crate::animation::live_elapsed;
+use crate::pointer;
 use crate::selection::wrap_breaks;
 use card_decisions::CardDecision;
 use keybindings::{Bind, key};
@@ -457,7 +459,12 @@ impl HintBar {
         let hits = hint_hits(&hints, area);
         self.hints = hints;
         self.hints.truncate(hits.len());
+        let inert: Vec<Rect> = iter::zip(&hits, &self.hints)
+            .filter(|(_, hint)| hint.press.is_none())
+            .map(|(&hit, _)| hit)
+            .collect();
         self.hits.set(hits);
+        pointer::mark_all(inert, PointerShape::Default);
         hint_line_hovered(&self.hints, self.hovered())
     }
 
@@ -2684,6 +2691,22 @@ mod tests {
         );
     }
 
+    #[test_case(0, PointerShape::Default ; "a_group_hint_is_inert")]
+    #[test_case(1, PointerShape::Pointer ; "a_pressable_hint_reads_as_a_control")]
+    fn a_hint_bar_marks_only_what_a_click_presses(index: usize, expected: PointerShape) {
+        let mut bar = HintBar::default();
+        pointer::begin_frame();
+        bar.line(HINT_ROW, vec![GROUP_HINT, HINTS[1]]);
+        let shapes = pointer::finish_frame();
+
+        assert_eq!(
+            shapes.at(bar.hits.hit(index).as_position()),
+            expected,
+            "{WRONG_POINTER}"
+        );
+    }
+
+    const WRONG_POINTER: &str = "the hint took the wrong pointer shape";
     const HINT_MEANING: &str = "Does what the hint says";
     const GROUP_HINT: Hint = Hint::inert("↑↓", "select").tip(HINT_MEANING);
     const HINT_TIP_MISSING: &str = "an explained hint must raise its box";

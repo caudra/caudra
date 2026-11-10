@@ -563,7 +563,7 @@ impl Workbench {
         }
     }
 
-    fn explorer_header_under(&self, at: (u16, u16)) -> Option<ExplorerSection> {
+    pub(crate) fn explorer_header_under(&self, at: (u16, u16)) -> Option<ExplorerSection> {
         self.panes
             .explorer
             .iter()
@@ -572,7 +572,7 @@ impl Workbench {
     }
 
     /// The section body under `at` and the rows it was drawn in.
-    fn explorer_body_under(&self, at: (u16, u16)) -> Option<(ExplorerSection, Rect)> {
+    pub(crate) fn explorer_body_under(&self, at: (u16, u16)) -> Option<(ExplorerSection, Rect)> {
         self.panes
             .explorer
             .iter()

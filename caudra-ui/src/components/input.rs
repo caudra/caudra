@@ -9,13 +9,14 @@ use crate::highlight;
 use crate::input_document::{
     InputDocument, InputDraft, PasteId, char_to_byte, should_summarize_paste,
 };
-use crate::{LinkCommand, theme};
+use crate::{LinkCommand, pointer, theme};
 
 use caudra_agent::commits::{self, CommitRef};
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::{McpSnapshotReader, PromptAdmission};
 use caudra_grab::grab_scope;
 use caudra_storage::input_history::InputHistory;
+use caudra_workbench::PointerShape;
 use caudra_workbench::buffer::Cursor;
 use caudra_workbench::text_field::is_newline_key;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -1174,8 +1175,10 @@ pub(crate) fn admission_hint(
             && x >= hint_area.x
             && x.saturating_add(control_width) <= hint_area.right()
         {
+            let area = Rect::new(x, hint_area.y, control_width, 1);
+            pointer::mark(area, PointerShape::Pointer);
             hits.push(AdmissionHit {
-                area: Rect::new(x, hint_area.y, control_width, 1),
+                area,
                 admission,
                 key,
             });
@@ -1230,6 +1233,7 @@ pub(crate) fn chord_hint(
         ),
         target,
     };
+    pointer::mark(hit.area, PointerShape::Pointer);
     (line, hit)
 }
 

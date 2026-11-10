@@ -16,7 +16,7 @@ use std::time::Instant;
 use caudra_grab::grab_scope;
 use caudra_workbench::buffer::Cursor;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
-use caudra_workbench::{Clicks, keys, render};
+use caudra_workbench::{Clicks, PointerShape, keys, render};
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -25,6 +25,7 @@ use ratatui::widgets::Paragraph;
 
 use super::scrollbar::{self, Scrollbar, ScrollbarMouse};
 use super::{field_styles, input_text_style};
+use crate::pointer;
 use unicode_width::UnicodeWidthChar;
 
 /// How far a drag that has run off the top or bottom of the body scrolls per
@@ -396,6 +397,7 @@ impl TextEditor {
             .collect::<Vec<Line<'static>>>();
 
         frame.render_widget(Paragraph::new(painted), body);
+        pointer::mark(body, PointerShape::Text);
         self.scrollbar.draw(
             frame,
             if gutter { area } else { Rect::ZERO },

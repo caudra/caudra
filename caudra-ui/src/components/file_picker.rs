@@ -18,7 +18,8 @@ use caudra_grab::grab_scope;
 use caudra_workbench::keys::{ListEnd, list_end};
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use caudra_workbench::{
-    BackendDriver, BackendError, BackendEvent, ResourceEntry, WorkbenchBackend, WorkbenchPath,
+    BackendDriver, BackendError, BackendEvent, PointerShape, ResourceEntry, WorkbenchBackend,
+    WorkbenchPath,
 };
 use caudra_workspace::{WorkspacePath, WorkspaceSession};
 
@@ -28,6 +29,7 @@ use crate::components::keybindings::key;
 use crate::components::modal::Modal;
 use crate::components::scrollbar::{Scrollbar, ScrollbarMouse};
 use crate::components::{Overlay, chevron_span, field_styles, input_text_style, match_spans};
+use crate::pointer;
 use crate::repaint::{Cadence, Dirty};
 use crate::theme;
 
@@ -635,8 +637,10 @@ fn render_list(frame: &mut Frame, area: Rect, s: &mut Session) {
     let mut lines: Vec<Line> = Vec::with_capacity(visible_rows + hint_row);
     for (i, m) in s.matches[s.scroll_offset..end].iter().enumerate() {
         let match_index = s.scroll_offset + i;
+        let row = Rect::new(area.x, area.y + i as u16, area.width, 1);
+        pointer::mark(row, PointerShape::Pointer);
         s.row_hits.push(FileRowHit {
-            area: Rect::new(area.x, area.y + i as u16, area.width, 1),
+            area: row,
             match_index,
         });
         lines.push(build_highlighted_line(

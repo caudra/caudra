@@ -27,6 +27,7 @@ use caudra_agent::types::{
     AnswerKind, AskedQuestion, QuestionDelivery, QuestionEvent, QuestionReply, QuestionSource,
 };
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use caudra_workbench::buffer::Cursor;
 use caudra_workbench::render::Row;
 use caudra_workbench::text_field::{FieldKind, FieldStyles, TextField, TextKey, is_newline_key};
@@ -38,6 +39,7 @@ use super::sweep::{self, Sweep};
 use super::tab_bar::{Tab, tab_spans};
 use super::tooltip::{Tip, TipKey};
 use super::{Hint, Overlay, VisualRows, field_styles, hanging_lines, visual_rows};
+use crate::pointer;
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -717,6 +719,13 @@ impl QuestionForm {
                 area,
                 target: FormTarget::Hint(index),
             });
+        }
+        for hit in &self.row_hits {
+            let shape = match hit.target {
+                FormTarget::Editor(_) | FormTarget::Note(_) => PointerShape::Text,
+                _ => PointerShape::Pointer,
+            };
+            pointer::mark(hit.area, shape);
         }
     }
 

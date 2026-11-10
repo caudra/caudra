@@ -11,10 +11,12 @@ use crate::components::modal::{CHROME_LINES, Modal};
 use crate::components::scrollbar::{Scrollbar, ScrollbarMouse};
 use crate::components::tooltip::{Anchor, Tip, TipKey};
 use crate::components::{Hint, HintBar, Overlay, chevron_span, field_styles, input_text_style};
+use crate::pointer;
 use crate::repaint::Cadence;
 use crate::theme;
 
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use caudra_workbench::keys::{ListEnd, list_end};
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -1424,6 +1426,7 @@ fn render_list<T: PickerItem>(
                 Span::styled(" ".repeat(mark_fill + usize::from(DETAIL_RIGHT_PAD)), style),
             ]);
         }
+        pointer::mark(row_area, PointerShape::Pointer);
         row_hits.push(PickerRowHit {
             area: row_area,
             filtered_index: i,

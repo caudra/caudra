@@ -11,11 +11,12 @@ use super::{RetryInfo, Status, escape_terminal_controls, format_elapsed, hover_s
 
 use crate::animation::spinner_frame;
 use crate::config_problems::ConfigProblem;
-use crate::{LinkStatus, theme};
+use crate::{LinkStatus, pointer, theme};
 
 use caudra_providers::accounts::{AccountTier, WindowKind};
 use caudra_providers::{NOT_BILLED_MARK, format_tokens};
 use caudra_storage::sessions::PermissionMode;
+use caudra_workbench::PointerShape;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -2768,10 +2769,11 @@ fn push_hit(
         && width > 0
         && x.saturating_add(width) <= area.right()
     {
-        hits.push(StatusBarHit {
-            area: Rect::new(x, area.y, width, 1),
-            target,
-        });
+        let area = Rect::new(x, area.y, width, 1);
+        if clickable(ctx, target) {
+            pointer::mark(area, PointerShape::Pointer);
+        }
+        hits.push(StatusBarHit { area, target });
     }
 }
 

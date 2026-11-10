@@ -9,6 +9,7 @@
 use std::ops::Range;
 
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Injector, Nucleo};
@@ -18,6 +19,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Widget};
 use std::sync::Arc;
 
+use crate::pointer;
 use crate::repaint::Dirty;
 use crate::theme;
 
@@ -257,6 +259,7 @@ impl Completion {
             height,
         };
         self.area = area;
+        pointer::mark(area, PointerShape::Pointer);
 
         grab_scope!(scope, area);
         let lines: Vec<Line> = self

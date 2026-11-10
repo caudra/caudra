@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     components::scrollbar::{Scrollbar, ScrollbarMouse},
-    theme,
+    pointer, theme,
 };
 use caudra_config::sandbox::{Revision, SandboxName};
 use caudra_sandbox::{
@@ -17,6 +17,7 @@ use caudra_sandbox::{
         AdminOperation, BuildRecipe, BuildRequest, ImportRequest, LocalHelper, validate_path,
     },
 };
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
@@ -610,6 +611,10 @@ impl HostPicker {
             self.clear_controls();
         }
         self.hits = hits;
+        pointer::mark_all(
+            self.hits.iter().map(|(area, _)| *area),
+            PointerShape::Pointer,
+        );
         for (area, control) in &self.hits {
             let label = match control {
                 PickerControl::Entry(index) => {

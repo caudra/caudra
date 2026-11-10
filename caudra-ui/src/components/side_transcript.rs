@@ -3,6 +3,7 @@
 //! window never runs anything. Its owner feeds it events, starts and settles
 //! runs, and acts on the [`SideAction`] a key or a click hands back.
 
+use std::iter;
 use std::mem;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use caudra_agent::{AgentEvent, format_live_duration, format_settled_duration};
 use caudra_grab::grab_scope;
 use caudra_providers::{Billing, TokenUsage, format_tokens};
 use caudra_storage::input_history::InputHistory;
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -29,6 +31,7 @@ use crate::components::status_bar::short_spend;
 use crate::components::tooltip::{Tip, TipKey};
 use crate::components::{DisplayMessage, DisplayRole, Overlay, counted};
 use crate::input_document::{InputDraft, PasteId};
+use crate::pointer;
 use crate::repaint::{Cadence, Dirty};
 use crate::selection::{Selection, SelectionZone, apply_highlight};
 use crate::theme;
@@ -948,6 +951,10 @@ impl SideTranscript {
                 height: header_rows,
                 ..inner
             },
+        );
+        pointer::mark_all(
+            iter::once(body).chain(input.map(input::content_area)),
+            PointerShape::Text,
         );
         if self.chat.message_count() > 0 {
             self.chat.view(frame, body, self.sweeping, false);

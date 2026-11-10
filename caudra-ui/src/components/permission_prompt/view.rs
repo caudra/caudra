@@ -8,6 +8,7 @@ use caudra_agent::permissions::{
 use caudra_agent::tools::native::plan;
 use caudra_config::ToolKey;
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, FieldStyles, TextField};
 use crossterm::event::KeyCode;
 use ratatui::Frame;
@@ -45,6 +46,7 @@ use crate::components::tooltip::TipArea;
 use crate::components::{
     Hint, field_styles, hanging_lines, hanging_spans, hint_hits, hint_line_hovered, hover_style,
 };
+use crate::pointer;
 use crate::theme::{self, Theme};
 
 const MAX_CONTENT_WIDTH: u16 = 112;
@@ -470,6 +472,7 @@ impl PermissionPrompt {
     pub fn view(&mut self, frame: &mut Frame, area: Rect) {
         grab_scope!("permission_prompt", area);
         self.view_with_theme(frame, area, &theme::current());
+        pointer::mark_all(self.hits.iter().map(|hit| hit.area), PointerShape::Pointer);
     }
 
     pub(super) fn view_with_theme(&mut self, frame: &mut Frame, area: Rect, t: &Theme) {

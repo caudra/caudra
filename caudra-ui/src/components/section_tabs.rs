@@ -2,11 +2,13 @@
 //! which falls back to bare digits when the names do not fit. It reports the
 //! cells each tab landed on, so a click names the tab it hit.
 
+use caudra_workbench::PointerShape;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::components::hover_style;
+use crate::pointer;
 use crate::theme;
 
 const TAB_GAP: &str = "  ";
@@ -93,6 +95,7 @@ pub(crate) fn tab_strip_of<T: SectionTab>(
         };
         let hit = Rect::new(x, area.y, width, 1);
         if hit.right() <= area.right() {
+            pointer::mark(hit, PointerShape::Pointer);
             hits.push((hit, tab));
         }
         spans.push(Span::styled(

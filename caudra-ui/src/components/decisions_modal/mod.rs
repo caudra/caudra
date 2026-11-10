@@ -15,6 +15,7 @@ use caudra_config::decisions::{DecisionKeySource, DecisionsConfig, FeatureMode};
 use caudra_grab::grab_scope;
 use caudra_storage::decision_log::{DecisionStats, LoggedDecision};
 use caudra_storage::sessions::PermissionMode;
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -30,6 +31,7 @@ use crate::components::modal::{ESC_LABEL, FooterHits, FooterLine, Modal, SEPARAT
 use crate::components::scrollbar::{Scrollbar, ScrollbarMouse};
 use crate::components::section_tabs::{SectionTab, tab_strip};
 use crate::components::{ModalScroll, Overlay, PAN_STEP, bar_area, now_secs, selectable_row};
+use crate::pointer;
 use crate::repaint::{Dirty, Watch};
 use crate::theme::{self, Theme};
 use lines::ModeChips;
@@ -469,6 +471,7 @@ impl DecisionsModal {
         let (list, detail) = self.panes(body, &rows);
         self.list_area = list;
         self.body_area = detail;
+        pointer::mark(list, PointerShape::Pointer);
         match list.width {
             0 => self.list_bar = Scrollbar::default(),
             _ => self.render_list(frame, list, rows, logged, &theme),
@@ -494,6 +497,10 @@ impl DecisionsModal {
             _ => {
                 self.render_body(frame, detail, footer.bottom(), lines);
                 self.mode_hits = self.mode_hits_in(detail, modes);
+                pointer::mark_all(
+                    self.mode_hits.iter().map(|(hit, _)| *hit),
+                    PointerShape::Pointer,
+                );
             }
         }
         self.render_footer(frame, footer, &theme);

@@ -11,6 +11,7 @@ use caudra_storage::history_search::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryRef, HistorySort, HistoryStream, NeighbourPreview,
 };
 use caudra_storage::id::CaudraId;
+use caudra_workbench::PointerShape;
 use caudra_workbench::keys::{LIST_FIRST, LIST_LAST};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use jiff::Timestamp;
@@ -29,6 +30,7 @@ use crate::components::scrollbar::{ScrollHint, Scrollbar, ScrollbarMouse};
 use crate::components::session_picker::age;
 use crate::components::status_bar::collapse_home;
 use crate::components::{match_spans, now_secs};
+use crate::pointer;
 use crate::theme::{self, Theme};
 
 const ROWS_PER_HIT: usize = 2;
@@ -495,6 +497,7 @@ impl HistoryPane {
         let (list, preview) = panes(area);
         self.list_area = list;
         self.preview_area = preview;
+        pointer::mark_all(self.text_panes(), PointerShape::Text);
         let viewport_hits = usize::from(list.height) / ROWS_PER_HIT;
         if viewport_hits != self.viewport_hits {
             self.viewport_hits = viewport_hits;
@@ -519,15 +522,14 @@ impl HistoryPane {
             let hit = &self.hits[index];
             let selected = index == self.selected;
             let row = u16::try_from((index - self.scroll) * ROWS_PER_HIT).unwrap_or(u16::MAX);
-            self.row_hits.push((
-                Rect::new(
-                    area.x,
-                    area.y.saturating_add(row),
-                    area.width.saturating_sub(1),
-                    ROWS_PER_HIT as u16,
-                ),
-                index,
-            ));
+            let row_area = Rect::new(
+                area.x,
+                area.y.saturating_add(row),
+                area.width.saturating_sub(1),
+                ROWS_PER_HIT as u16,
+            );
+            pointer::mark(row_area, PointerShape::Pointer);
+            self.row_hits.push((row_area, index));
             lines.push(self.title_line(hit, selected, width, now, &t));
             lines.push(snippet_line(hit, selected, width, &t));
         }

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use caudra_grab::grab_scope;
-use caudra_workbench::ImageViewport;
+use caudra_workbench::{ImageViewport, PointerShape};
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -15,6 +15,7 @@ use super::keybindings::key;
 use super::modal::Modal;
 use super::{Hint, HintBar, Overlay};
 use crate::inline_image::{self, ImageRef};
+use crate::pointer;
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -101,6 +102,11 @@ impl ImageViewer {
         self.viewport.scroll(column, row, f64::from(delta));
     }
 
+    /// Whether a held drag is moving the picture, wherever the pointer is.
+    pub(crate) fn is_panning(&self) -> bool {
+        self.image.is_some() && self.viewport.is_panning()
+    }
+
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         let Some(image) = &self.image else {
             return Rect::default();
@@ -133,6 +139,10 @@ impl ImageViewer {
                     Span::styled(format!("{}  ", picture.status), theme::current().item_desc),
                 );
                 frame.render_widget(Paragraph::new(picture.lines), picture.geometry.area);
+                let area = picture.geometry.area;
+                if self.viewport.pans_at(area.as_position()) {
+                    pointer::mark(area, PointerShape::Grab);
+                }
             }
             None => frame.render_widget(
                 Paragraph::new(Span::styled(NOT_DRAWN, theme::current().tool_dim)),

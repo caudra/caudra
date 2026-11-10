@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use caudra_agent::{PromptAdmission, QueueItemId};
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -11,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::hover_style;
 use super::tooltip::{Tip, TipArea, TipKey};
-use crate::theme;
+use crate::{pointer, theme};
 
 const ELLIPSIS: &str = "...";
 const GUIDE_SECTION: &str = "Guide";
@@ -237,6 +238,7 @@ pub(crate) fn view(
         Paragraph::new(lines).style(Style::new().fg(theme::current().foreground)),
         content_area,
     );
+    pointer::mark_all(hits.iter().map(|hit| hit.area), PointerShape::Pointer);
     QueueView { hits, cut_rows }
 }
 

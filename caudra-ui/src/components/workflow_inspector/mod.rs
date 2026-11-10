@@ -15,6 +15,7 @@ mod timeline;
 use caudra_agent::SubagentProgress;
 use caudra_agent::types::{PhaseMark, WorkflowRunCard};
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use caudra_workflow::{
     AgentRosterEntry, CallKind, CallState, MAX_AGENT_BUDGET, RosterState, RunCall, RunCallBody,
@@ -51,6 +52,7 @@ use crate::components::{
     now_secs, visual_rows,
 };
 use crate::markdown::text_to_painted;
+use crate::pointer;
 use crate::repaint::Cadence;
 use crate::theme;
 
@@ -1740,6 +1742,12 @@ impl WorkflowInspector {
             Paragraph::new(lines).scroll((self.list_scroll.offset(), 0)),
             area,
         );
+        pointer::mark_rows(
+            area,
+            self.list_scroll.offset(),
+            self.list_rows.iter().map(|(row, _)| (*row, 1)),
+            PointerShape::Pointer,
+        );
     }
 
     fn render_tabs(&mut self, frame: &mut Frame, area: Rect) {
@@ -1774,6 +1782,12 @@ impl WorkflowInspector {
                 .wrap(Wrap { trim: false })
                 .scroll((self.scroll.offset(), 0)),
             area,
+        );
+        pointer::mark_rows(
+            area,
+            self.scroll.offset(),
+            self.item_rows.iter().copied(),
+            PointerShape::Pointer,
         );
         self.scrollbar.set_hint(ScrollHint::lines(
             u32::from(self.scroll.offset()) + 1,

@@ -9,6 +9,7 @@ use crate::components::input::{CLICK_OR_PRESS, ChordHint};
 use crate::components::keybindings::key;
 use crate::components::queue_panel::QueueHitTarget;
 use crate::components::tooltip::{self, Tip, TipKey};
+use crate::pointer;
 use crate::update;
 
 use super::App;
@@ -43,7 +44,7 @@ impl App {
     /// pickers and the modals it may be explaining.
     pub(super) fn render_tooltip(&mut self, frame: &mut Frame) {
         let tip = self.tooltip_candidate();
-        self.tooltip.show(frame, tip, Instant::now());
+        pointer::overlay(|| self.tooltip.show(frame, tip, Instant::now()));
     }
 
     /// What the pointer rests on, asked of the topmost surface alone: a box

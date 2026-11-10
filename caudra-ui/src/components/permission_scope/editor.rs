@@ -14,6 +14,7 @@ use caudra_storage::permission_patterns::{
 use caudra_storage::permission_state::{
     PermissionLifetime, PermissionRuleRecord, StructuredPermissionEffect,
 };
+use caudra_workbench::PointerShape;
 use caudra_workbench::render::{self, Row};
 use caudra_workbench::text_field::{FieldKind, FieldStyles, TextField, TextKey, is_newline_key};
 use crossterm::event::{
@@ -43,6 +44,7 @@ use super::pattern::{PATTERN_CHIP_ROWS, PatternControl, PatternPanel};
 use super::view::ScopeView;
 use super::view::{Disclosure, ScopeControl};
 use crate::components::field_styles;
+use crate::pointer;
 use crate::theme::{self, Theme};
 
 const MAX_BUFFER_BYTES: usize = 64 * 1024;
@@ -2106,6 +2108,7 @@ impl ScopeEditor {
         grab_scope!("permission_scope_editor", area);
         let theme = theme::current();
         self.view_themed(frame, area, &theme);
+        pointer::mark_all(self.hits.iter().map(|hit| hit.area), PointerShape::Pointer);
     }
 
     fn view_themed(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {

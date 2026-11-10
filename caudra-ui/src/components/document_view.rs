@@ -8,6 +8,7 @@
 
 use std::ops::Range;
 
+use caudra_workbench::PointerShape;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -20,6 +21,7 @@ use crate::components::modal::{FooterHits, FooterLine, Modal};
 use crate::components::scrollbar::{Scrollbar, ScrollbarMouse};
 use crate::components::sweep::{Sweep, char_at_column};
 use crate::components::{ModalScroll, bar_area};
+use crate::pointer;
 use crate::selection::line_text;
 use crate::theme;
 
@@ -511,6 +513,7 @@ impl<K: PartialEq> DocumentView<K> {
 
         frame.render_widget(Paragraph::new(gutter), gutter_area);
         frame.render_widget(Paragraph::new(visible).scroll((0, pan)), content);
+        pointer::mark(content, PointerShape::Text);
         self.scrollbar.draw(frame, inner, rows, offset);
         self.pan_bar
             .draw(frame, bar_area(inner), painted.content_width, pan);

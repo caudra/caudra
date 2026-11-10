@@ -25,6 +25,7 @@ use caudra_config::{
     WebConfig, WorktreesConfig,
 };
 use caudra_grab::grab_scope;
+use caudra_workbench::PointerShape;
 use caudra_workcell::BackendStatus;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -42,6 +43,7 @@ use crate::components::modal::{ESC_LABEL, FooterHits, FooterLine, Modal, SEPARAT
 use crate::components::section_tabs::{SectionTab, digit_index, step_in, tab_strip_of};
 use crate::components::{Overlay, ascii_key, plain_char, selectable_row};
 use crate::event_loop::config_reload::ApplyTiming;
+use crate::pointer;
 use crate::theme::{self, Theme};
 use fields::{
     DOCS_BADGE, DOCS_BADGE_GAP, FieldKind, FieldRow, FieldState, current_bool, current_choice,
@@ -744,6 +746,9 @@ impl SettingsModal {
         }
         if let Some((form, _)) = self.list_form.as_mut() {
             form.view(frame, area);
+        }
+        if self.form.is_some() || self.list_form.is_some() {
+            pointer::mark(popup, PointerShape::Default);
         }
         popup
     }
@@ -1459,6 +1464,10 @@ impl SettingsModal {
                         (hit, mode)
                     })
                     .collect();
+                pointer::mark_all(
+                    self.mode_hits.iter().map(|(hit, _)| *hit),
+                    PointerShape::Pointer,
+                );
             }
             line
         } else if let Some(roles) = self.pstack.as_ref().filter(|_| self.pstack_shown()) {
@@ -1585,6 +1594,14 @@ impl SettingsModal {
                 )
             })
             .collect();
+        let drawn = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        pointer::mark(
+            Rect {
+                height: drawn,
+                ..area
+            },
+            PointerShape::Pointer,
+        );
         frame.render_widget(Paragraph::new(lines), area);
     }
 
@@ -1625,6 +1642,7 @@ impl SettingsModal {
                     )
                 })
             });
+        pointer::mark_all(self.docs_hit, PointerShape::Pointer);
     }
 
     fn info_lines(&self, theme: &Theme) -> Vec<Line<'static>> {
