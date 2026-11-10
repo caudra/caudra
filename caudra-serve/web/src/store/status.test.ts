@@ -460,3 +460,30 @@ test.each([
 
   expect(listings()).toBe(again ? 1 : 0)
 })
+
+test("a session seen to finish stays unseen across page loads, until it is opened", async () => {
+  const saved = new Map<string, string>()
+  const storage = {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => void saved.set(key, value),
+    removeItem: (key: string) => void saved.delete(key),
+  }
+  const opened = stream()
+  const { store } = statusStore([async () => opened.response], { storage })
+  store.getState().followEvents()
+  opened.send(frame(SNAPSHOT_EVENT, [status("s1", "working"), status("s2", "working")]))
+  await until(() => store.getState().statusLive)
+
+  opened.send(frame(STATUS_EVENT, status("s1", "idle")))
+  opened.send(frame(STATUS_EVENT, status("s2", "idle")))
+  await until(() => Object.hasOwn(store.getState().unseenSessions, "s2"))
+  store.getState().seeSession("s2")
+
+  expect(statusStore([], { storage }).store.getState().unseenSessions).toEqual({ s1: true })
+})
+
+test("a stored list of unseen sessions that is not one is read as empty", () => {
+  const storage = { getItem: () => "{", setItem: () => undefined, removeItem: () => undefined }
+
+  expect(statusStore([], { storage }).store.getState().unseenSessions).toEqual({})
+})

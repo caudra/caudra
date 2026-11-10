@@ -77,10 +77,15 @@ export function worktreeName(worktree: Worktree): string {
   return worktree.branch ?? baseName(worktree.root)
 }
 
-/** The project that holds `cwd` and its checkout's branch, by the longest
- * root that holds it, else the directory's own name. */
-export function placeLabel(cwd: string, projects: Project[]): string {
-  let found: { root: string; label: string } | null = null
+export interface Place {
+  root: string
+  label: string
+}
+
+/** The project or checkout that holds `cwd`, by the longest root that
+ * holds it, named by its project and its checkout's branch. */
+export function placeOf(cwd: string, projects: Project[]): Place | null {
+  let found: Place | null = null
   for (const project of projects) {
     const places = [
       { root: project.root, label: project.name },
@@ -91,7 +96,12 @@ export function placeLabel(cwd: string, projects: Project[]): string {
       if (holds && place.root.length >= (found?.root.length ?? 0)) found = place
     }
   }
-  return found?.label ?? baseName(cwd)
+  return found
+}
+
+/** Where `cwd` is, as {@link placeOf} names it, else the directory's own name. */
+export function placeLabel(cwd: string, projects: Project[]): string {
+  return placeOf(cwd, projects)?.label ?? baseName(cwd)
 }
 
 /** Whether a listed checkout, or a project outside git, holds `cwd`. */

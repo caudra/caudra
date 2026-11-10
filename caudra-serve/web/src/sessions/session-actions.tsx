@@ -6,7 +6,15 @@ import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
 import { pinOrder } from "@/sessions/organization"
 import RenameSession from "@/sessions/rename-form"
-import { actionFailed, ActionsTrigger, OpenSubagents, PIN_DRAG_TYPE } from "@/sessions/session-row"
+import {
+  actionFailed,
+  ActionsTrigger,
+  ARCHIVE,
+  ArchiveButton,
+  OpenSubagents,
+  PIN_DRAG_TYPE,
+  SESSION_ARCHIVED,
+} from "@/sessions/session-row"
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
@@ -87,6 +95,7 @@ export default function SessionActions({
         ) : (
           <div className="flex min-w-0 items-center">
             {children}
+            <ArchiveButton session={session} />
             <DropdownMenu.Trigger asChild>
               <ActionsTrigger title={title} />
             </DropdownMenu.Trigger>
@@ -147,11 +156,11 @@ export default function SessionActions({
                 void change(
                   session,
                   { archived: session.archivedAt == null },
-                  session.archivedAt == null ? "Session archived" : "Session restored"
+                  session.archivedAt == null ? SESSION_ARCHIVED : "Session restored"
                 ).catch(actionFailed)
               }
             >
-              {session.archivedAt == null ? "Archive" : "Unarchive"}
+              {session.archivedAt == null ? ARCHIVE : "Unarchive"}
             </DropdownMenu.Item>
             {!forkWithheld && (
               <DropdownMenu.Item

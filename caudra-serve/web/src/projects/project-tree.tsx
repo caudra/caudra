@@ -21,9 +21,11 @@ import {
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
-import { projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { placeOf, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { useLeaveSession } from "@/router"
+import { ATTENTION_LABELS, rollUp, sessionAttention } from "@/sessions/organization"
 import { Note } from "@/sessions/session-list"
+import { TONES } from "@/sessions/session-row"
 import {
   ADDING,
   machineOf,
@@ -74,6 +76,34 @@ function usePick(): (group: SessionGroup | null) => void {
     leaveSession()
     picked()
   }
+}
+
+/** A dot for the most pressing thing the sessions of `row` want, among the
+ * sessions a list showed. */
+function RollUp({ row }: { row: { root: string; node?: NodeId } }) {
+  const pill = useApp((state) => {
+    const projects = projectsOf(state, nodeOf(row)) ?? []
+    return rollUp(
+      [...Object.keys(state.statuses), ...Object.keys(state.unseenSessions)].flatMap((id) => {
+        const session = Object.hasOwn(state.known, id) ? state.known[id]! : null
+        return session !== null && nodeOf(session) === nodeOf(row) && placeOf(session.cwd, projects)?.root === row.root
+          ? [sessionAttention(state, id)]
+          : []
+      })
+    )
+  })
+  if (pill === null) {
+    return null
+  }
+  return (
+    <span
+      role="img"
+      aria-label={ATTENTION_LABELS[pill]}
+      className={cn("size-1.5 shrink-0 rounded-full bg-current", TONES[pill])}
+      data-testid="roll-up"
+      data-attention={pill}
+    />
+  )
 }
 
 function RowAction({
@@ -181,7 +211,8 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
         <SidebarMenuSubButton asChild isActive={picked} className="min-w-0 flex-1">
           <button type="button" onClick={() => pick(worktreeGroup(worktree))} title={worktree.root}>
             <GitBranchIcon />
-            <span>{worktreeName(worktree)}</span>
+            <span className="truncate">{worktreeName(worktree)}</span>
+            <RollUp row={worktree} />
           </button>
         </SidebarMenuSubButton>
         <RowAction
@@ -242,7 +273,8 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
           data-project-id={project.id}
         >
           <FolderIcon />
-          <span>{project.name}</span>
+          <span className="truncate">{project.name}</span>
+          <RollUp row={project} />
         </SidebarMenuButton>
         {project.worktrees !== null && (
           <RowAction

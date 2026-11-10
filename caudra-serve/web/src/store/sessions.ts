@@ -57,6 +57,12 @@ export interface SessionsState {
   held: Record<string, number | null>
   listError: string | null
   search: Search | null
+  /** Every row a list showed, by session id, so a session outside the
+   * picked row can still show. */
+  known: Record<string, ListedSession>
+  /** Lists every project's newest sessions for the `ids` no list showed,
+   * once for each. */
+  learnSessions: (ids: string[]) => Promise<void>
   pickProject: (group: SessionGroup | null) => void
   refreshSessions: () => Promise<void>
   /** Lists the sessions again, once the burst of changes `node` told of
@@ -66,6 +72,10 @@ export interface SessionsState {
   showMore: () => Promise<void>
   searchSessions: (words: string) => Promise<void>
   clearSearch: () => void
+}
+
+function byId(rows: ListedSession[]): Record<string, ListedSession> {
+  return Object.fromEntries(rows.map((row) => [row.id, row]))
 }
 
 function heldById(sessions: HeldSession[]): Record<string, number | null> {
@@ -153,6 +163,7 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
             }
           : null,
       })
+      set({ known: { ...get().known, [row.id]: updated } })
     }
     function current(row: ListedSession): ListedSession {
       return (
@@ -179,6 +190,9 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
         search: state.search
           ? { ...state.search, matches: state.search.matches?.map(update) ?? null }
           : null,
+        ...(Object.hasOwn(state.known, id)
+          ? { known: { ...state.known, [id]: update(state.known[id]!) } }
+          : {}),
         ...(Object.hasOwn(state.sessions, id)
           ? { sessions: { ...state.sessions, [id]: { ...state.sessions[id]!, title } } }
           : {}),
@@ -187,7 +201,23 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
 
     function showList(fields: Partial<SessionsState>) {
       revision++
-      set(fields)
+      set(fields.listed ? { ...fields, known: { ...get().known, ...byId(fields.listed) } } : fields)
+    }
+
+    /** The ids asked about, so one that no list holds is asked about once. */
+    const asked = new Set<string>()
+
+    async function learnSessions(ids: string[]) {
+      const unasked = ids.filter((id) => !asked.has(id))
+      if (unasked.length === 0) return
+      for (const id of unasked) asked.add(id)
+      try {
+        const page = await get().listSessions()
+        set({ known: { ...get().known, ...byId(page.sessions) } })
+      } catch (error) {
+        for (const id of unasked) asked.delete(id)
+        console.debug("could not list the sessions that need the user", error)
+      }
     }
 
     /** Every session while no row is picked, else those the row groups. */
@@ -360,6 +390,8 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
       held: {},
       listError: null,
       search: null,
+      known: {},
+      learnSessions,
       pickProject: (group) => {
         archiveRequest++
         showList({

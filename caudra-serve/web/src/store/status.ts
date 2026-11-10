@@ -25,6 +25,17 @@ export const STATUS_RETRY_MAX_MS = 15000
  * network without a word, so it is dropped and opened again. */
 export const STREAM_SILENCE_MS = 30_000
 export const STREAM_SILENT = "the event stream went silent"
+export const UNSEEN_KEY = "caudra-unseen-sessions"
+
+/** The sessions this browser saw finish and has not opened since. */
+function storedUnseen(storage: TokenStorage): Record<string, true> {
+  try {
+    const ids: unknown = JSON.parse(storage.getItem(UNSEEN_KEY) ?? "[]")
+    return Array.isArray(ids) ? Object.fromEntries(ids.filter((id) => typeof id === "string").map((id) => [id, true])) : {}
+  } catch {
+    return {}
+  }
+}
 
 export interface StatusDeps {
   fetch: Fetch
@@ -104,6 +115,11 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       }
     }
 
+    function unseen(sessions: Record<string, true>) {
+      deps.storage.setItem(UNSEEN_KEY, JSON.stringify(Object.keys(sessions)))
+      set({ unseenSessions: sessions })
+    }
+
     function hear(event: StreamEvent) {
       if (event.kind === INFO_EVENT) {
         set({ info: event.info })
@@ -125,12 +141,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
           previous?.state === "working" &&
           (event.status.state === "idle" || event.status.state === "done") &&
           state.activeSessionId !== event.status.session
-        set({
-          statuses: applied(state.statuses, event.status),
-          ...(finished
-            ? { unseenSessions: { ...state.unseenSessions, [event.status.session]: true } }
-            : {}),
-        })
+        set({ statuses: applied(state.statuses, event.status) })
+        if (finished) unseen({ ...state.unseenSessions, [event.status.session]: true })
         routeOwners([event.status])
       } else if (event.kind === NODE_EVENT) {
         get().hearNodes(event.presences)
@@ -206,12 +218,12 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     }
 
     return {
-      unseenSessions: {},
+      unseenSessions: storedUnseen(deps.storage),
       seeSession: (id) => {
         if (!Object.hasOwn(get().unseenSessions, id)) return
         const next = { ...get().unseenSessions }
         delete next[id]
-        set({ unseenSessions: next })
+        unseen(next)
       },
       statuses: {},
       statusLive: false,

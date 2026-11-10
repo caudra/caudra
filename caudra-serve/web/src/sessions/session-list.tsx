@@ -1,6 +1,7 @@
 import { SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useState, type FormEvent, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useState, type FormEvent, type ReactNode } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { Input } from "@/components/ui/input"
 import {
@@ -12,7 +13,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
-import { attention, pinOrder, section, type Section } from "@/sessions/organization"
+import { needsUser, pinOrder, section, sessionAttention, type Section } from "@/sessions/organization"
 import { SessionRow, PIN_DRAG_TYPE, actionFailed } from "@/sessions/session-row"
 import { useApp } from "@/store"
 
@@ -213,12 +214,34 @@ function Shelf({
   )
 }
 
-/** What needs the user first, then pins in their order, the rest newest
- * first, and last the sessions that work and need nobody. */
+/** The sessions that wait on the user and that `listed` leaves out, as
+ * another project's: their rows where a list showed them, which is asked
+ * for where none did. */
+function useNeedingOutside(listed: ListedSession[]): ListedSession[] {
+  const outside = useApp(
+    useShallow((state) =>
+      Object.keys(state.statuses).filter(
+        (id) => needsUser(sessionAttention(state, id)) && !listed.some((row) => row.id === id)
+      )
+    )
+  )
+  const known = useApp((state) => state.known)
+  const learn = useApp((state) => state.learnSessions)
+  const unknown = outside.filter((id) => !Object.hasOwn(known, id)).join()
+  useEffect(() => {
+    if (unknown !== "") void learn(unknown.split(","))
+  }, [unknown, learn])
+  return outside.flatMap((id) => (Object.hasOwn(known, id) ? [known[id]!] : []))
+}
+
+/** What needs the user first, whatever row is picked, then pins in their
+ * order, the rest newest first, and last the sessions that work and need
+ * nobody. */
 function OrganizedSessions({ listed }: { listed: ListedSession[] }) {
-  const statuses = useApp((state) => state.statuses)
-  const sessions = useApp((state) => state.sessions)
-  const unseen = useApp((state) => state.unseenSessions)
+  const pills = useApp(
+    useShallow((state) => Object.fromEntries(listed.map((row) => [row.id, sessionAttention(state, row.id)])))
+  )
+  const outside = useNeedingOutside(listed)
   const reorder = useApp((state) => state.reorderPin)
   const buckets: Record<Section, ListedSession[]> = {
     needs: [],
@@ -227,17 +250,8 @@ function OrganizedSessions({ listed }: { listed: ListedSession[] }) {
     working: [],
     archived: [],
   }
-  for (const row of listed)
-    buckets[
-      section(
-        row,
-        attention(
-          Object.hasOwn(statuses, row.id) ? statuses[row.id] : undefined,
-          Object.hasOwn(sessions, row.id) ? sessions[row.id] : undefined,
-          unseen[row.id] === true
-        )
-      )
-    ].push(row)
+  for (const row of listed) buckets[section(row, pills[row.id] ?? null)].push(row)
+  buckets.needs.push(...outside.filter((row) => row.archivedAt == null))
   buckets.pinned.sort(pinOrder)
   return (
     <div data-testid="sessions" className="space-y-3">

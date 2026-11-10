@@ -8,6 +8,7 @@ import {
   attention,
   JUST_NOW,
   pinOrder,
+  rollUp,
   section,
   type Attention,
   type Section,
@@ -130,4 +131,16 @@ test("ACP arrangements accept the discovery contract and tolerate old servers", 
       _meta: { caudra: { pinned: true, pinOrder: "bad", archivedAt: "bad" } },
     })
   ).toMatchObject({ pinned: true, pinOrder: null, archivedAt: null })
+})
+
+test.each<[(Attention | null)[], Attention | null]>([
+  [["working", "unseen", "failed", "input", "approval"], "approval"],
+  [["working", "unseen", "failed", "input"], "input"],
+  [["working", "unseen", "failed"], "failed"],
+  [["working", null, "unseen"], "unseen"],
+  [[null, "working"], "working"],
+  [[null], null],
+  [[], null],
+])("many sessions %j roll up to %s", (pills, expected) => {
+  expect(rollUp(pills)).toBe(expected)
 })

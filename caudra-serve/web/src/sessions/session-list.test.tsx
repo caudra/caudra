@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { undoHistory } from "@/lib/undo"
 import { PLACE_SEPARATOR, type Project, type SessionGroup } from "@/projects/api"
 import {
   heldPath,
@@ -72,7 +73,7 @@ const MATCH: SessionMatch = {
   ],
 }
 
-type Answer = (path: string) => Response
+type Answer = (path: string, init?: RequestInit) => Response
 type ListSessions = (cursor?: string) => Promise<SessionPage>
 type SetTimeout = (run: () => void, ms: number) => () => void
 
@@ -93,9 +94,9 @@ afterEach(() => {
 function sessionsStore(answer: Answer, listSessions: ListSessions, setTimeout: SetTimeout = () => () => undefined) {
   const fetched: string[] = []
   const store = createAppStore({
-    fetch: (async (path: string) => {
+    fetch: (async (path: string, init?: RequestInit) => {
       fetched.push(path)
-      return answer(path)
+      return answer(path, init)
     }) as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
@@ -478,4 +479,59 @@ test("a page that holds none of the project's sessions still offers the next one
 
   expect(markup).toContain(SHOW_MORE)
   expect(markup).not.toContain(NO_SESSIONS)
+})
+
+test("a session that waits on the user lists under any picked row, and one no list showed is asked for once", async () => {
+  const { answer } = groupedUnderApp(1)
+  let everywhere = NEWEST_FIRST
+  const listSessions = mock(async (_cursor?: string) => onePage(everywhere))
+  const { store } = sessionsStore(answer, listSessions)
+  await store.getState().refreshSessions()
+  store.getState().pickProject(APP_GROUP)
+  await landed()
+  store.setState({
+    statuses: { s3: statusOf("s3", { blocked: "permission" }), s1: statusOf("s1", "working") },
+  })
+
+  const container = mount(store, <SessionList />)
+
+  expect(sectionsOf(container)).toEqual([
+    ["needs", ["s3"]],
+    ["recent", ["g0"]],
+  ])
+  expect(listSessions).toHaveBeenCalledTimes(1)
+
+  everywhere = [listedIn("fresh", DOCS), ...NEWEST_FIRST]
+  act(() => store.setState({ statuses: { ...store.getState().statuses, fresh: statusOf("fresh", "error") } }))
+  await landed()
+  act(() => store.setState({ statuses: { ...store.getState().statuses, fresh: statusOf("fresh", { blocked: "question" }) } }))
+  await landed()
+
+  expect(sectionsOf(container)[0]).toEqual(["needs", ["s3", "fresh"]])
+  expect(listSessions).toHaveBeenCalledTimes(2)
+})
+
+test("the button on a row archives its session at once, and the change can be undone", async () => {
+  const changes: unknown[] = []
+  const { store } = sessionsStore(
+    (_path, init) => {
+      if (init?.method !== "PATCH") return Response.json([])
+      const change = JSON.parse(String(init.body)) as { archived: boolean }
+      changes.push(change)
+      return Response.json({ id: "s2", pinned: false, pinOrder: null, archivedAt: change.archived ? 1 : null })
+    },
+    async () => onePage(NEWEST_FIRST)
+  )
+  await store.getState().refreshSessions()
+  const container = mount(store, <SessionList />)
+
+  click(container.querySelector('[data-session-id="s2"]')!.closest("li")!.querySelector('[data-testid="archive-session"]'))
+  await landed()
+
+  expect(rowIds(container)).toEqual(["s3", "s1"])
+  expect(changes).toEqual([{ archived: true }])
+
+  await act(() => undoHistory.undo())
+
+  expect(rowIds(container)).toContain("s2")
 })

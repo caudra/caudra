@@ -1,6 +1,7 @@
 import type { ChatSession } from "@/chat/types"
 import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
+import type { AppState } from "@/store"
 
 export type Attention = "approval" | "input" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
@@ -33,11 +34,33 @@ export function attention(
   return unseen ? "unseen" : null
 }
 
+/** What the session `id` wants, from all the page knows of it. */
+export function sessionAttention(state: AppState, id: string): Attention | null {
+  return attention(
+    Object.hasOwn(state.statuses, id) ? state.statuses[id] : undefined,
+    Object.hasOwn(state.sessions, id) ? state.sessions[id] : undefined,
+    Object.hasOwn(state.unseenSessions, id)
+  )
+}
+
+/** Whether a session waits on the user rather than works or rests. */
+export function needsUser(pill: Attention | null): boolean {
+  return pill === "approval" || pill === "input" || pill === "failed"
+}
+
+const ROLL_UP: Attention[] = ["approval", "input", "failed", "unseen", "working"]
+
+/** The one mark for many sessions: what waits on the user before what
+ * only informs. */
+export function rollUp(pills: (Attention | null)[]): Attention | null {
+  return ROLL_UP.find((pill) => pills.includes(pill)) ?? null
+}
+
 export type Section = "needs" | "pinned" | "recent" | "working" | "archived"
 /** Where a row lists. A pin keeps its place while its session works. */
 export function section(row: ListedSession, pill: Attention | null): Section {
   if (row.archivedAt != null) return "archived"
-  if (pill === "approval" || pill === "input" || pill === "failed") return "needs"
+  if (needsUser(pill)) return "needs"
   if (row.pinned) return "pinned"
   return pill === "working" ? "working" : "recent"
 }

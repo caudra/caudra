@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
+import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { instancePath } from "@/nodes/routing"
@@ -458,4 +459,25 @@ test("a machine's refusal shows on its own row, never on the server's row of the
   expect(changes()).toEqual([{ path: instancePath(projectsPath(NODE), REMOTE_NODE.instances[0]!.instance), method: "POST", body: { path: REMOTE_ROOT } }])
   expect(machine()?.querySelector(REFUSAL)?.textContent).toBe(STOPPING)
   expect(container.querySelector(`${MACHINE_GROUP}[data-node="${SELF_NODE}"] ${REFUSAL}`)).toBeNull()
+})
+
+test("a project and a worktree each show a dot for the most pressing thing their own sessions want", async () => {
+  const { store, container } = await shown([APP, NOT_GIT])
+  const listed = (id: string, cwd: string) => ({ id, cwd, title: null, name: id })
+  const status = (session: string, state: SessionStatus["state"]): SessionStatus => ({ session, state, holder: "server", subagents: [], more: 0 })
+  act(() =>
+    store.setState({
+      known: { busy: listed("busy", MAIN), asks: listed("asks", `${LINKED}/src`), failed: listed("failed", LINKED) },
+      statuses: {
+        busy: status("busy", "working"),
+        asks: status("asks", { blocked: "permission" }),
+        failed: status("failed", "error"),
+        unlisted: status("unlisted", "error"),
+      },
+    })
+  )
+  const dot = (row: Element) => row.querySelector('[data-testid="roll-up"]')?.getAttribute("data-attention") ?? null
+
+  expect([...container.querySelectorAll(PROJECT_ROW)].map(dot)).toEqual(["working", null])
+  expect([...container.querySelectorAll(WORKTREE_ROW)].map(dot)).toEqual(["approval"])
 })

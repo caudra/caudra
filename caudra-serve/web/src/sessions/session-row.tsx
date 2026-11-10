@@ -1,4 +1,5 @@
 import {
+  ArchiveIcon,
   CircleAlertIcon,
   CircleIcon,
   LoaderCircleIcon,
@@ -18,28 +19,31 @@ import { useNow } from "@/hooks/use-now"
 import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import { age, attention, ATTENTION_LABELS, type Attention } from "@/sessions/organization"
+import { age, ATTENTION_LABELS, sessionAttention, type Attention } from "@/sessions/organization"
 import { SessionHolder, SessionSubagents, STOPPING, subagentsLabel, useSubagents } from "@/status/session-status"
-import { projectsOf, useApp } from "@/store"
+import { machineReachable, projectsOf, useApp } from "@/store"
 
 const SessionActions = lazy(() => import("@/sessions/session-actions"))
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
+export const ARCHIVE = "Archive"
+export const SESSION_ARCHIVED = "Session archived"
 export function actionFailed(error: unknown) {
   toast.error(error instanceof Error ? error.message : "Could not change the session")
 }
 
-const TONES: Record<Attention, string> = {
+export const TONES: Record<Attention, string> = {
   approval: "text-amber-600 dark:text-amber-400",
   input: "text-sky-600 dark:text-sky-400",
   failed: "text-destructive",
   working: "text-muted-foreground",
   unseen: "text-emerald-700 dark:text-emerald-400",
 }
-/** Hides what the actions button covers once a pointer or the keyboard shows it. */
+/** Leaves room for the row's buttons, and hides the word they cover once a
+ * pointer or the keyboard shows them. */
 const UNDER_ACTIONS =
-  "group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
-const ACTIONS_OVER_ROW =
-  "absolute top-1/2 right-1 size-7 -translate-y-1/2 opacity-0 group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"
+  "min-w-14 text-right group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
+const OVER_ROW =
+  "absolute top-1/2 size-7 -translate-y-1/2 opacity-0 group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100"
 
 function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolean }) {
   const tone = pill ? TONES[pill] : undefined
@@ -73,9 +77,33 @@ export function ActionsTrigger({ title, ...props }: ComponentProps<typeof Button
       size="icon"
       aria-label={`Actions for ${title}`}
       {...props}
-      className={touch ? "size-11 shrink-0" : ACTIONS_OVER_ROW}
+      className={touch ? "size-11 shrink-0" : cn(OVER_ROW, "right-1 aria-expanded:opacity-100")}
     >
       <MoreHorizontalIcon />
+    </Button>
+  )
+}
+
+/** Archives a listed session in one click, where a pointer or the keyboard
+ * reaches its row. A touch screen archives from the row's actions. */
+export function ArchiveButton({ session }: { session: ListedSession }) {
+  const change = useApp((state) => state.changeSession)
+  const reachable = useApp((state) => machineReachable(state, nodeOf(session), session.id))
+  const touch = useTouchTargets()
+  if (touch || !reachable || session.archivedAt != null) {
+    return null
+  }
+  return (
+    <Button
+      variant="ghost"
+      size="icon"
+      title={ARCHIVE}
+      aria-label={`${ARCHIVE} ${session.title || session.name}`}
+      className={cn(OVER_ROW, "right-8")}
+      onClick={() => void change(session, { archived: true }, SESSION_ARCHIVED).catch(actionFailed)}
+      data-testid="archive-session"
+    >
+      <ArchiveIcon />
     </Button>
   )
 }
@@ -91,13 +119,10 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
   const held = useApp((state) => !state.statusLive && Object.hasOwn(state.held, session.id))
-  const status = useApp((state) =>
-    Object.hasOwn(state.statuses, session.id) ? state.statuses[session.id] : undefined
+  const pill = useApp((state) => sessionAttention(state, session.id))
+  const stopping = useApp(
+    (state) => Object.hasOwn(state.statuses, session.id) && state.statuses[session.id]!.stopping === true
   )
-  const live = useApp((state) =>
-    Object.hasOwn(state.sessions, session.id) ? state.sessions[session.id] : undefined
-  )
-  const unseen = useApp((state) => state.unseenSessions[session.id] === true)
   const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
   const scope = useApp((state) =>
     state.group !== null && nodeOf(state.group) === nodeOf(session)
@@ -108,9 +133,8 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const { isMobile, setOpenMobile } = useSidebar()
   const touch = useTouchTargets()
   const [activated, setActivated] = useState(false)
-  const pill = attention(status, live, unseen)
   const title = session.title || session.name
-  const word = status?.stopping
+  const word = stopping
     ? STOPPING
     : pill
       ? ATTENTION_LABELS[pill]
@@ -179,6 +203,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
     >
       <div className="flex min-w-0 items-center">
         {content}
+        <ArchiveButton session={session} />
         <ActionsTrigger title={title} onClick={() => setActivated(true)} />
       </div>
       <OpenSubagents id={session.id} />

@@ -187,7 +187,11 @@ test("manage conversations, search messages, fork and finish a background turn",
     await expect(page.getByRole("dialog", { name: "Sidebar", exact: true })).not.toBeVisible()
   await sidebar()
   await expect(row(first)).toBeVisible()
-  await action(first, "Archive")
+  if (phone) await action(first, "Archive")
+  else {
+    await row(first).hover()
+    await row(first).locator("..").getByTestId("archive-session").click()
+  }
   await expect(row(first)).toHaveCount(0)
   await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Session archived" })).toHaveCount(0)
   await page.getByText("Archived", { exact: true }).click()
