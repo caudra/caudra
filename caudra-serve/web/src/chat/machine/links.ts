@@ -1,5 +1,5 @@
 import { TOO_BIG_CLOSE } from "@/acp/socket"
-import { linkEnd } from "@/lib/link-end"
+import { LINK_DISABLED_CLOSE, linkEnd } from "@/lib/link-end"
 import { SELF_NODE } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
 import type { Msg } from "@/chat/machine/messages"
@@ -27,7 +27,7 @@ export const TOO_BIG_TO_SHOW =
   "The server had more of this session to send at once than the browser takes, so it stopped loading. Open it again to try once more."
 
 function setLink(ctx: Ctx, key: string, target: InstanceTarget, change: Partial<LinkModel>) {
-  const link = ctx.m.links[key] ?? { target, channel: null, open: false, retryMs: RETRY_FIRST_MS, retrying: false }
+  const link = ctx.m.links[key] ?? { target, channel: null, open: false, retryMs: RETRY_FIRST_MS, retrying: false, off: null }
   ctx.m.links = { ...ctx.m.links, [key]: { ...link, ...change } }
 }
 
@@ -37,7 +37,7 @@ function retryTimer(key: string): string {
 
 export function openSocket(ctx: Ctx, key: string, target: InstanceTarget) {
   const channel = ++ctx.m.nextChannel
-  setLink(ctx, key, target, { channel, open: false, retrying: false })
+  setLink(ctx, key, target, { channel, open: false, retrying: false, off: null })
   if (connectionOf(ctx.m, target) === "idle") setConnection(ctx, target, "connecting")
   emit(ctx, { type: "OpenSocket", key, target, channel })
 }
@@ -55,13 +55,13 @@ export function kick(ctx: Ctx, key: string, target: InstanceTarget) {
  * reconnect. */
 export function dropLink(ctx: Ctx, key: string) {
   const link = ctx.m.links[key]!
-  if (link.channel === null && !link.retrying) return
+  if (link.channel === null && !link.retrying && link.off === null) return
   if (link.channel !== null) {
     emit(ctx, { type: "CloseSocket", key, channel: link.channel })
     lost(ctx, key, link.channel, null)
   }
   if (link.retrying) emit(ctx, { type: "CancelTimer", id: retryTimer(key) })
-  setLink(ctx, key, link.target, { channel: null, open: false, retrying: false })
+  setLink(ctx, key, link.target, { channel: null, open: false, retrying: false, off: null })
   if (connectionOf(ctx.m, link.target) !== "idle") setConnection(ctx, link.target, "idle")
 }
 
@@ -181,6 +181,11 @@ function socketClosed(ctx: Ctx, msg: Extract<Msg, { type: "SocketClosed" }>) {
   const end = linkEnd(msg.code)
   if (link.target.node !== SELF_NODE && end !== null) {
     changeNodeChat(ctx, link.target, { connection: "idle", ended: end })
+    return
+  }
+  if (link.target.node !== SELF_NODE && msg.code === LINK_DISABLED_CLOSE) {
+    setLink(ctx, msg.key, link.target, { off: { listing: ctx.world.nodeListing } })
+    setConnection(ctx, link.target, "idle")
     return
   }
   reconnectOrRest(ctx, msg.key, link.target)
