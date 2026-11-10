@@ -24,6 +24,8 @@ use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
 use flume::TryRecvError;
 use serde::Serialize;
+#[cfg(debug_assertions)]
+use strum::EnumDiscriminants;
 use strum::{EnumIter, IntoEnumIterator};
 
 use crate::agent::aside::{AsideQuestion, AsideReply, catch_up_question};
@@ -791,6 +793,11 @@ pub enum TaskSwitched {
     Retargeted(StoredSubagentTaskSpec),
 }
 
+#[cfg_attr(
+    debug_assertions,
+    derive(EnumDiscriminants),
+    strum_discriminants(name(SessionCommandKind), derive(EnumIter))
+)]
 pub enum SessionCommand {
     SetModel {
         spec: String,
@@ -1450,6 +1457,11 @@ pub enum QueuePrompt {
     Prepared(Box<AgentInput>),
 }
 
+#[cfg_attr(
+    debug_assertions,
+    derive(EnumDiscriminants),
+    strum_discriminants(name(QueueRequestKind), derive(EnumIter))
+)]
 pub enum QueueRequest {
     List {
         reply: ControlReply<QueueListing>,

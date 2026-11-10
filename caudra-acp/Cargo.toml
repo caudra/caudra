@@ -36,6 +36,7 @@ caudra-link = { workspace = true }
 caudra-workcell = { workspace = true }
 futures = { workspace = true }
 rusqlite = { workspace = true }
+strum = { workspace = true }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }

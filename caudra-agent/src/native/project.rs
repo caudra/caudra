@@ -7,25 +7,29 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use caudra_automation::snapshot::AutomationEvent;
+use caudra_config::InboundPolicy;
 use caudra_config::decisions::FeatureMode;
 use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, ImageSource, MessageKind,
-    PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role, StandingReminderKind,
-    SteeringOrigin, TaskEventOrigin, TokenUsage, WorkflowEventOrigin,
+    AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, HistoryItem, ImageSource,
+    MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
+    StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage, WorkflowEventOrigin,
 };
 use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
+use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
-    PermissionMode, StoredSubagentTaskSpec, StoredTokenUsage, UnrecordedCall,
+    PendingConversationRevert, PermissionMode, StoredPeerControls, StoredSubagentTaskSpec,
+    StoredTokenUsage, UnrecordedCall,
 };
+use caudra_storage::shell_history::ShellExecutionRecord;
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
-use caudra_workflow::WorkflowEvent;
+use caudra_workflow::{WorkflowEvent, WorkflowState};
 use caudra_workspace::PlanRef;
 use serde_json::Value;
 
@@ -190,6 +194,18 @@ carried!(
     ResponsesReasoning,
     MessageKind,
     Role,
+);
+
+carried!(
+    SystemTime,
+    HistoryItem,
+    JobKind,
+    JobOwner,
+    ShellExecutionRecord,
+    StoredPeerControls,
+    InboundPolicy,
+    WorkflowState,
+    PendingConversationRevert,
 );
 
 // A document rides as its stored reference: `data`, the inline bytes its

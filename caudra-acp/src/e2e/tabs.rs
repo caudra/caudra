@@ -801,21 +801,13 @@ fn a_natively_opened_session_shows_its_clients_no_prompt_its_native_client_sends
 
 /// A tab releasing its session for another process waits until the session has stopped and let
 /// go of its share of the lease, which waits on the lock every lease takes, so the session is
-/// free to lease once the release ends. Whether the host runs it in a slot or the tab attached
-/// it, and even once the session took longer to stop than the host gives it.
-#[test_case(true, STOP_WITHIN; "slot")]
-#[test_case(false, STOP_WITHIN; "attached")]
-#[test_case(true, Duration::ZERO; "slot_past_its_stop_time")]
-fn a_released_tab_session_lets_go_of_its_lease_before_the_release_ends(
-    slot: bool,
-    within: Duration,
-) {
+/// free to lease once the release ends, even once the session took longer to stop than the
+/// host gives it.
+#[test_case(STOP_WITHIN; "slot")]
+#[test_case(Duration::ZERO; "slot_past_its_stop_time")]
+fn a_released_tab_session_lets_go_of_its_lease_before_the_release_ends(within: Duration) {
     super::isolated(|| {
-        let host = if slot {
-            Host::for_tabs_with(None, None, within, |_| {})
-        } else {
-            Host::start()
-        };
+        let host = Host::for_tabs_with(None, None, within, |_| {});
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let storage = StateDir::resolve().unwrap();

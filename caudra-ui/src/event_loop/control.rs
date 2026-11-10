@@ -28,7 +28,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionLease, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
-use flume::{Receiver, Selector};
+use flume::{Receiver, Selector, Sender};
 
 use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
 use crate::app::queue::{
@@ -42,8 +42,9 @@ use super::restore_hold::{RestoreHoldRequest, RuntimeRestoreHold};
 #[cfg(test)]
 use super::vacate_hook::VacateAsk;
 use super::{
-    EventLoop, SessionRuntime, SessionTransition, SpawnCtx, canonical_cwd, cwd_change_blocker,
-    matching_remote_workspace_quiescent, matching_workspace_quiescent, prepend_preamble,
+    EventLoop, SessionRuntime, SessionTransition, SpawnCtx, answer_off_loop, canonical_cwd,
+    cwd_change_blocker, matching_remote_workspace_quiescent, matching_workspace_quiescent,
+    prepend_preamble,
 };
 
 const PROFILE_FIXED: &str = "System prompt is fixed by --system-prompt-profile for this invocation";
@@ -100,13 +101,16 @@ impl SessionControls<'_> {
                 )
                 .wait();
             match waited {
+                Ok(Landed::RestoreReserved(reserved)) => {
+                    self.land_restore_reserved(index, reserved);
+                }
                 Ok(landed) => {
                     if let Some(receipt) = self.sessions[index].land_step(landed, self.ctx)? {
                         return Ok(Some(receipt));
                     }
                 }
                 Err(Some(RestoreHoldRequest::Hold { session, reply })) => {
-                    let _ = reply.send(self.hold_for_runtime_restore(session));
+                    self.hold_for_runtime_restore(session, reply);
                 }
                 Err(_) => {}
             }
@@ -142,32 +146,63 @@ impl SessionControls<'_> {
         self.restore(index, restore, Finish::Controller(reply));
     }
 
+    /// Starts the restore once the tabs sharing session `index`'s workspace are held still off
+    /// the loop, unless the runtime that restores the session holds them.
     fn restore(&mut self, index: usize, restore: Restore, finish: Finish) {
-        match self.reserve_workspace_restore(index) {
-            Ok(()) => self.sessions[index].start_restore(restore, finish, self.ctx),
+        if self.sessions[index].app.runtime_records_events() {
+            return self.sessions[index].start_restore(restore, finish, self.ctx);
+        }
+        match self.hold_workspace(index) {
+            Ok(holding) => {
+                self.sessions[index].app.step = Some(Step::RestoreReserving {
+                    restore,
+                    finish,
+                    reserved: answer_off_loop(holding),
+                });
+            }
             Err(error) => finish.answer(Err(error), &mut self.sessions[index].app),
         }
     }
 
-    /// Holds the tabs sharing session `index`'s workspace still, unless the runtime that
-    /// restores the session holds them.
-    fn reserve_workspace_restore(&mut self, index: usize) -> Result<(), ControlError> {
-        if self.sessions[index].app.runtime_records_events() {
-            return Ok(());
+    /// Starts the restore session `index` reserved its workspace's tabs for, once they are
+    /// held still and still quiet.
+    fn land_restore_reserved(
+        &mut self,
+        index: usize,
+        reserved: Result<Vec<SessionTransition>, ControlError>,
+    ) {
+        let Some(Step::RestoreReserving {
+            restore, finish, ..
+        }) = self.sessions[index].app.step.take()
+        else {
+            return;
+        };
+        match reserved.and_then(|transitions| {
+            self.refuse_busy_workspace(index)?;
+            Ok(transitions)
+        }) {
+            Ok(transitions) => {
+                self.sessions[index].restore_transitions = transitions;
+                self.reinstall_peers();
+                self.sessions[index].start_restore(restore, finish, self.ctx);
+            }
+            Err(error) => finish.answer(Err(error), &mut self.sessions[index].app),
         }
-        self.sessions[index].restore_transitions = self.hold_workspace(index)?;
-        self.reinstall_peers();
-        Ok(())
     }
 
-    /// Holds the tabs sharing session `index`'s workspace still for a restore its runtime
-    /// runs, as a restore the tab runs holds them, until the runtime lets go of the hold.
-    /// `None` while one of them works, the tab's wait on this very restore aside.
-    fn hold_for_runtime_restore(&mut self, session: CaudraId) -> Option<SiblingHold> {
-        let index = self
+    /// Holds the tabs sharing `session`'s workspace still for a restore its runtime runs, as a
+    /// restore the tab runs holds them, until the runtime lets go of the hold. `reply` hears
+    /// the hold once they are held off the loop, `None` while one of them works, the tab's wait
+    /// on this very restore aside.
+    fn hold_for_runtime_restore(&mut self, session: CaudraId, reply: Sender<Option<SiblingHold>>) {
+        let Some(index) = self
             .sessions
             .iter()
-            .position(|runtime| runtime.id() == session)?;
+            .position(|runtime| runtime.id() == session)
+        else {
+            let _ = reply.send(None);
+            return;
+        };
         let mut restoring = self.sessions[index]
             .app
             .step
@@ -183,12 +218,18 @@ impl SessionControls<'_> {
         if restoring.is_some() {
             self.sessions[index].app.step = restoring;
         }
-        let transitions = held.ok()?;
-        let (hold, holding) =
-            RuntimeRestoreHold::new(transitions, self.ctx.restore_holds.requests.clone());
-        self.sessions[index].runtime_restore = holding;
+        let Ok(holding) = held else {
+            let _ = reply.send(None);
+            return;
+        };
+        let (hold, held) = RuntimeRestoreHold::new(self.ctx.restore_holds.requests.clone());
+        self.sessions[index].runtime_restore = held;
         self.reinstall_peers();
-        Some(Box::new(hold))
+        smol::spawn(async move {
+            let hold = hold.over(holding.await);
+            let _ = reply.send(hold.map(|hold| Box::new(hold) as SiblingHold));
+        })
+        .detach();
     }
 
     fn reinstall_peers(&mut self) {
@@ -198,9 +239,52 @@ impl SessionControls<'_> {
         }
     }
 
-    /// Reserves every tab sharing session `index`'s workspace, refused as busy while one of
-    /// them is not quiet.
-    fn hold_workspace(&self, index: usize) -> Result<Vec<SessionTransition>, ControlError> {
+    /// Reserves every tab sharing session `index`'s workspace, as a future that waits on no
+    /// tab's loop, refused as busy while one of them is not quiet.
+    fn hold_workspace(
+        &self,
+        index: usize,
+    ) -> Result<
+        impl Future<Output = Result<Vec<SessionTransition>, ControlError>> + Send + 'static,
+        ControlError,
+    > {
+        self.refuse_busy_workspace(index)?;
+        let target = &self.sessions[index].app.state.session;
+        let mut held = Vec::new();
+        for runtime in self.sessions.iter() {
+            let session = &runtime.app.state.session;
+            let same_workspace = match target.workspace_binding() {
+                Some(binding) => session
+                    .workspace_binding()
+                    .is_some_and(|other| binding.exact_scope_eq(other)),
+                None => {
+                    canonical_cwd(Path::new(&target.cwd)).map_err(ControlError::Failed)?
+                        == canonical_cwd(Path::new(&session.cwd)).map_err(ControlError::Failed)?
+                }
+            };
+            if same_workspace {
+                held.push((
+                    runtime.id(),
+                    runtime.handles.background(),
+                    runtime.handles.workflow_handle(),
+                ));
+            }
+        }
+        Ok(async move {
+            let mut transitions = Vec::with_capacity(held.len());
+            for (session_id, background, workflow) in held {
+                transitions.push(
+                    SessionTransition::reserve_held(background, workflow)
+                        .await
+                        .map_err(|_| ControlError::Busy { session_id })?,
+                );
+            }
+            Ok(transitions)
+        })
+    }
+
+    /// Refuses as busy while a tab sharing session `index`'s workspace is not quiet.
+    fn refuse_busy_workspace(&self, index: usize) -> Result<(), ControlError> {
         let target = &self.sessions[index].app.state.session;
         for (sibling, runtime) in self.sessions.iter().enumerate() {
             let session = &runtime.app.state.session;
@@ -221,27 +305,7 @@ impl SessionControls<'_> {
                 });
             }
         }
-        let mut transitions = Vec::new();
-        for runtime in self.sessions.iter() {
-            let session = &runtime.app.state.session;
-            let same_workspace = match target.workspace_binding() {
-                Some(binding) => session
-                    .workspace_binding()
-                    .is_some_and(|other| binding.exact_scope_eq(other)),
-                None => {
-                    canonical_cwd(Path::new(&target.cwd)).map_err(ControlError::Failed)?
-                        == canonical_cwd(Path::new(&session.cwd)).map_err(ControlError::Failed)?
-                }
-            };
-            if same_workspace {
-                transitions.push(SessionTransition::reserve(&runtime.handles).map_err(|_| {
-                    ControlError::Busy {
-                        session_id: runtime.id(),
-                    }
-                })?);
-            }
-        }
-        Ok(transitions)
+        Ok(())
     }
 }
 
@@ -254,8 +318,21 @@ impl EventLoop<'_> {
     }
 
     /// See [`SessionControls::hold_for_runtime_restore`].
-    pub(super) fn hold_for_runtime_restore(&mut self, session: CaudraId) -> Option<SiblingHold> {
-        self.controls().hold_for_runtime_restore(session)
+    pub(super) fn hold_for_runtime_restore(
+        &mut self,
+        session: CaudraId,
+        reply: Sender<Option<SiblingHold>>,
+    ) {
+        self.controls().hold_for_runtime_restore(session, reply);
+    }
+
+    /// See [`SessionControls::land_restore_reserved`].
+    pub(super) fn land_restore_reserved(
+        &mut self,
+        index: usize,
+        reserved: Result<Vec<SessionTransition>, ControlError>,
+    ) {
+        self.controls().land_restore_reserved(index, reserved);
     }
 
     /// See [`SessionControls::apply_own`].
@@ -307,7 +384,12 @@ pub(super) fn prepare_workspace_rebind(
     moving
         .iter()
         .map(|&index| {
-            SessionTransition::reserve(&sessions[index].handles).map_err(ControlError::Failed)
+            let handles = &sessions[index].handles;
+            smol::block_on(SessionTransition::reserve_held(
+                handles.background(),
+                handles.workflow_handle(),
+            ))
+            .map_err(ControlError::Failed)
         })
         .collect()
 }
@@ -436,12 +518,11 @@ impl SessionRuntime {
         ctx: &SpawnCtx,
     ) {
         if let Some(RestoreHoldRequest::Hold { session, reply }) = request {
-            let hold = SessionControls {
+            SessionControls {
                 sessions: slice::from_mut(self),
                 ctx,
             }
-            .hold_for_runtime_restore(session);
-            let _ = reply.send(hold);
+            .hold_for_runtime_restore(session, reply);
         }
     }
 
@@ -1424,6 +1505,14 @@ impl SessionRuntime {
         // lets it go.
         if let Landed::Reserved(_) = landed {
             self.app.step = None;
+            return Ok(None);
+        }
+        if let Landed::RestoreReserved(reserved) = landed {
+            SessionControls {
+                sessions: slice::from_mut(self),
+                ctx,
+            }
+            .land_restore_reserved(0, reserved);
             return Ok(None);
         }
         if let Landed::Restored(restored) = landed {
@@ -2705,7 +2794,9 @@ mod tests {
             ctx: &ctx,
         };
 
-        let held = controls.hold_for_runtime_restore(restoring).is_some();
+        let (reply, answer) = flume::bounded(1);
+        controls.hold_for_runtime_restore(restoring, reply);
+        let held = answer.try_recv().ok().flatten().is_some();
 
         assert!(!held, "{RUNTIME_RESTORE_BESIDE_WORK}");
         assert!(!sessions[0].restoring(), "{RUNTIME_RESTORE_BESIDE_WORK}");
@@ -2724,8 +2815,12 @@ mod tests {
             ctx: &ctx,
         };
 
-        let hold = controls
-            .hold_for_runtime_restore(restoring)
+        let (reply, answer) = flume::bounded(1);
+        controls.hold_for_runtime_restore(restoring, reply);
+        let hold = answer
+            .recv_timeout(REPLY_DEADLINE)
+            .ok()
+            .flatten()
             .expect(RUNTIME_RESTORE_UNHELD);
         let held = sessions[0].restoring();
         drop(hold);
@@ -3583,6 +3678,7 @@ mod tests {
     fn land_tab_saves(event_loop: &mut EventLoop<'_>) {
         let deadline = Instant::now() + REPLY_DEADLINE;
         while event_loop.relocating.is_some()
+            || event_loop.relocation_reserving.is_some()
             || event_loop.tab_saves.is_some()
             || event_loop.cd_saves.is_some()
         {
@@ -3861,7 +3957,12 @@ mod tests {
             .app
             .input_box
             .set_input(GUARDED_DRAFT.into());
-        let reserved = SessionTransition::reserve(&event_loop.sessions[0].handles).unwrap();
+        let handles = &event_loop.sessions[0].handles;
+        let reserved = smol::block_on(SessionTransition::reserve_held(
+            handles.background(),
+            handles.workflow_handle(),
+        ))
+        .unwrap();
         event_loop.sessions[0].restore_transitions.push(reserved);
         let deadline = Instant::now() + REPLY_DEADLINE;
         while !event_loop.sessions[0].restore_transitions.is_empty() {

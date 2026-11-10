@@ -1,0 +1,678 @@
+//! The session's state at one sequence, as a remote front end installs it, and the fold that
+//! keeps it current from the events published after it.
+//!
+//! [`WireSessionSnapshot`] is what the session's event hub captured under its publication lock.
+//! A front end folds every later event into it with [`WireSessionSnapshot::observe`], the same
+//! way the hub folds them into its own, so the two never disagree. The queue, where the session
+//! works and which session it is change without an event: a front end reads the queue again by
+//! its revision, and takes the rest from the next boundary.
+
+use std::path::PathBuf;
+
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::PermissionMode;
+use serde::{Deserialize, Serialize};
+
+use super::event::{WireEnvelope, WireEvent};
+use super::host::WireHostSections;
+use super::payload::{
+    WireAsideChange, WireAsideEvent, WireAutopilotEvent, WireController, WireSessionGoal,
+    WireSessionSelection, WireSessionStateChange,
+};
+use super::project::Project;
+use super::report::WireTabSections;
+use crate::QueueDelivery;
+use crate::editable_queue::QueueItemId;
+use crate::session::control::{QueueEntrySnapshot, QueueLane, QueueListing};
+use crate::session::{OpenAside, PendingAsk, RunBoundary, SessionSnapshot, SessionState};
+use crate::tools::native::plan::PlanWriteResult;
+use crate::types::{Envelope, LEARNING_EVENT_RUN_ID};
+
+impl Project for Envelope {
+    type Wire = WireEnvelope;
+
+    fn project(&self) -> WireEnvelope {
+        WireEnvelope::from(self)
+    }
+}
+
+wire_struct!(
+    /// A question or permission prompt nobody answered yet, with the event that opened it.
+    WirePendingAsk from PendingAsk {
+        request_id: String,
+        envelope: WireEnvelope,
+    }
+);
+
+wire_struct!(
+    /// The event that last ended the main agent's run or started its next from the queue.
+    WireRunBoundary from RunBoundary {
+        sequence: u64,
+        envelope: WireEnvelope,
+    }
+);
+
+wire_unit_enum!(WireQueueLane from QueueLane {
+    Submitted,
+    Queue,
+    Steer,
+    Interrupt,
+    Held,
+    Compact,
+});
+
+wire_unit_enum!(WireQueueDelivery from QueueDelivery {
+    Separate,
+    TogetherNextTurn,
+});
+
+wire_struct!(WireQueueEntry from QueueEntrySnapshot {
+    id: QueueItemId,
+    message_id: Option<CaudraId>,
+    lane: WireQueueLane,
+    controller: Option<WireController>,
+    summary: String,
+    editing: bool,
+});
+
+wire_struct!(
+    /// What waits in the queue at `revision`.
+    WireQueueListing from QueueListing {
+        revision: u64,
+        delivery: WireQueueDelivery,
+        entries: Vec<WireQueueEntry>,
+    }
+);
+
+wire_struct!(WireOpenAside from OpenAside {
+    aside_id: u64,
+    thread_id: u64,
+    task_id: Option<String>,
+    clarifying: bool,
+    controller: Option<WireController>,
+    question: String,
+});
+
+wire_struct!(WireSessionState from SessionState {
+    title: Option<String>,
+    selection: WireSessionSelection,
+    permission_mode: Option<PermissionMode>,
+    goal: Option<WireSessionGoal>,
+    autopilot: Option<u32>,
+    plan: Option<PlanWriteResult>,
+    pending_asks: Vec<WirePendingAsk>,
+    asides: Vec<WireOpenAside>,
+});
+
+wire_struct!(
+    /// The session as its event hub held it once the event at `sequence` was published.
+    WireSessionSnapshot from SessionSnapshot {
+        session_id: Option<CaudraId>,
+        sequence: u64,
+        run_id: u64,
+        first_run_id: u64,
+        epoch: u64,
+        history_revision: u64,
+        queue_revision: Option<u64>,
+        cwd: Option<PathBuf>,
+        queue: Option<Box<WireQueueListing>>,
+        state: Box<WireSessionState>,
+        run_boundary: Option<Box<WireRunBoundary>>,
+    }
+);
+
+impl WireSessionSnapshot {
+    /// Folds in the event the session published at `sequence`, the next after this snapshot's.
+    pub fn observe(&mut self, sequence: u64, envelope: &WireEnvelope) {
+        let main = envelope.run_id >= self.first_run_id
+            && envelope.run_id < LEARNING_EVENT_RUN_ID
+            && envelope.subagent.is_none()
+            && envelope.task.is_none()
+            && envelope.workflow.is_none();
+        self.sequence = sequence;
+        if main {
+            self.run_id = self.run_id.max(envelope.run_id);
+            if let WireEvent::CompactionDone { rewrite_generation } = envelope.event {
+                self.epoch = rewrite_generation;
+                self.history_revision = rewrite_generation;
+            }
+            if marks_run_boundary(&envelope.event) {
+                self.run_boundary = Some(Box::new(WireRunBoundary {
+                    sequence,
+                    envelope: envelope.clone(),
+                }));
+            }
+        }
+        self.state.observe(envelope);
+    }
+}
+
+/// Everything a front end installs to show the session: what the event hub held at
+/// `session.sequence`, what the host read beside it, and what the tab reports left at
+/// `tab.reports`. The two sequences are independent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireSnapshot {
+    pub session: WireSessionSnapshot,
+    pub host: WireHostSections,
+    pub tab: WireTabSections,
+}
+
+impl WireSnapshot {
+    pub fn new(session: &SessionSnapshot, host: WireHostSections, tab: WireTabSections) -> Self {
+        Self {
+            session: session.project(),
+            host,
+            tab,
+        }
+    }
+
+    /// Takes the boundary's snapshot in place of this one: the session changed what it shows
+    /// in a way no event folds in.
+    pub fn install(&mut self, boundary: WireBoundaryFrame) {
+        *self = boundary.snapshot;
+    }
+}
+
+/// A boundary the session opened: another conversation, a rewrite or a move. It carries the
+/// whole snapshot as of the boundary, read once the session's new resources were installed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireBoundaryFrame {
+    pub snapshot: WireSnapshot,
+}
+
+fn marks_run_boundary(event: &WireEvent) -> bool {
+    matches!(
+        event,
+        WireEvent::Done { .. }
+            | WireEvent::Error { .. }
+            | WireEvent::QueueItemConsumed { .. }
+            | WireEvent::QueueBatchConsumed { .. }
+    )
+}
+
+impl WireSessionState {
+    fn observe(&mut self, envelope: &WireEnvelope) {
+        let main = envelope.subagent.is_none() && envelope.task.is_none();
+        match &envelope.event {
+            WireEvent::SessionState(change) => self.apply(change),
+            WireEvent::SessionTitle {
+                title: Some(title), ..
+            } => self.title = Some(title.clone()),
+            WireEvent::SettingsChanged { model, thinking } if main => {
+                self.selection.model.clone_from(model);
+                self.selection.thinking.clone_from(thinking);
+            }
+            WireEvent::GoalFinished { .. } | WireEvent::GoalClearedAfterError { .. } if main => {
+                self.goal = None;
+            }
+            WireEvent::Autopilot(event) => match event.as_ref() {
+                WireAutopilotEvent::Engaged { engagement, .. } => {
+                    self.autopilot = Some(*engagement);
+                }
+                WireAutopilotEvent::Ended { .. } => self.autopilot = None,
+                _ => {}
+            },
+            WireEvent::Question(question) => self.ask(&question.request_id, envelope),
+            WireEvent::PermissionRequest(request)
+            | WireEvent::PermissionRequestUpdated(request) => {
+                self.ask(&request.id, envelope);
+            }
+            WireEvent::QuestionClosed { request_id }
+            | WireEvent::QuestionResolved { request_id, .. }
+            | WireEvent::PermissionRequestResolved { request_id, .. } => {
+                self.pending_asks
+                    .retain(|ask| ask.request_id != *request_id);
+            }
+            WireEvent::Aside(aside) => self.follow_aside(aside),
+            _ => {}
+        }
+    }
+
+    fn apply(&mut self, change: &WireSessionStateChange) {
+        match change {
+            WireSessionStateChange::Selection(selection) => self.selection.clone_from(selection),
+            WireSessionStateChange::PermissionMode { mode } => {
+                self.permission_mode = Some(mode.clone());
+            }
+            WireSessionStateChange::Goal { goal } => self.goal.clone_from(goal),
+            WireSessionStateChange::Title { title } => self.title = Some(title.clone()),
+            WireSessionStateChange::Plan { plan } => self.plan = Some(plan.clone()),
+        }
+    }
+
+    fn ask(&mut self, request_id: &str, envelope: &WireEnvelope) {
+        let ask = WirePendingAsk {
+            request_id: request_id.to_owned(),
+            envelope: envelope.clone(),
+        };
+        match self
+            .pending_asks
+            .iter_mut()
+            .find(|pending| pending.request_id == request_id)
+        {
+            Some(pending) => *pending = ask,
+            None => self.pending_asks.push(ask),
+        }
+    }
+
+    fn follow_aside(&mut self, aside: &WireAsideEvent) {
+        let WireAsideEvent {
+            aside_id,
+            thread_id,
+            task_id,
+            controller,
+            clarifying,
+            change,
+        } = aside;
+        match change {
+            WireAsideChange::Started { question } => {
+                self.asides.retain(|open| open.aside_id != *aside_id);
+                self.asides.push(WireOpenAside {
+                    aside_id: *aside_id,
+                    thread_id: *thread_id,
+                    task_id: task_id.clone(),
+                    clarifying: *clarifying,
+                    controller: controller.clone(),
+                    question: question.clone(),
+                });
+            }
+            WireAsideChange::Update { .. } => {}
+            WireAsideChange::Ended { .. } => {
+                self.asides.retain(|open| open.aside_id != *aside_id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent};
+    use crate::native::{
+        WireModelRoute, WirePeer, WireRestored, WireSelectedMode, WireStopLatch, WireTranscriptRef,
+    };
+    use crate::session::control::Controller;
+    use crate::session::{
+        SessionEvent, SessionEvents, SessionGoal, SessionSelection, SessionStateChange,
+    };
+    use crate::tools::native::plan::PlanTarget;
+    use crate::types::{AgentEvent, AutopilotEvent, DoneReason, QuestionEvent};
+
+    const FIRST_RUN: u64 = 3;
+    const NEXT_RUN: u64 = 4;
+    const LATER_RUN: u64 = 5;
+    const REWRITE_GENERATION: u64 = 9;
+    const ENGAGEMENT: u32 = 2;
+    const TITLE: &str = "a later title";
+    const MODEL: &str = "claude-opus";
+    const LATER_MODEL: &str = "claude-sonnet";
+    const CONDITION: &str = "the tests pass";
+    const PLAN_PATH: &str = "/plans/next.md";
+    const PLAN: &str = "1. write the fold";
+    const FIRST_ASK: &str = "first";
+    const SECOND_ASK: &str = "second";
+    const LATER_ASK: &str = "later";
+    const QUESTION: &str = "why?";
+    const ASKER: &str = "phone";
+    const FIRST_ASIDE: u64 = 1;
+    const SECOND_ASIDE: u64 = 2;
+    const LATER_ASIDE: u64 = 3;
+    const THREAD: u64 = 7;
+    const FOLD_DIVERGED: &str =
+        "a snapshot folded with the events after it must match the snapshot taken after them";
+    const SECTION_UNCHANGED: &str = "the events after the snapshot must change every section";
+    const BOUNDARY_LOST: &str = "a front end must hold what the boundary it installed carried";
+    const BOUNDARY_RUN: u64 = 20;
+    const FIRST_CWD: &str = "/projects/main";
+    const MOVED_TO: &str = "/projects/moved";
+
+    fn published(run_id: u64, event: AgentEvent) -> Envelope {
+        Envelope {
+            event,
+            subagent: None,
+            run_id,
+            workflow: None,
+            task: None,
+        }
+    }
+
+    fn question(request_id: &str) -> AgentEvent {
+        AgentEvent::Question(Box::new(QuestionEvent {
+            request_id: request_id.into(),
+            ..QuestionEvent::default()
+        }))
+    }
+
+    fn aside(aside_id: u64, change: AsideChange) -> AgentEvent {
+        AgentEvent::Aside(Box::new(AsideEvent {
+            aside_id,
+            thread_id: THREAD,
+            task_id: None,
+            controller: Some(Controller {
+                id: CaudraId::generate(),
+                label: ASKER.to_owned(),
+            }),
+            clarifying: false,
+            change,
+        }))
+    }
+
+    fn started(aside_id: u64) -> AgentEvent {
+        aside(
+            aside_id,
+            AsideChange::Started {
+                question: QUESTION.to_owned(),
+            },
+        )
+    }
+
+    fn selection(model: &str) -> AgentEvent {
+        SessionStateChange::Selection(SessionSelection {
+            model: model.to_owned(),
+            ..SessionSelection::default()
+        })
+        .into()
+    }
+
+    /// What the session publishes before a front end attaches, so the events after it have
+    /// something to replace and to take away.
+    fn before_attach() -> Vec<Envelope> {
+        vec![
+            published(FIRST_RUN, selection(MODEL)),
+            published(
+                FIRST_RUN,
+                SessionStateChange::Goal {
+                    goal: Some(SessionGoal {
+                        number: 1,
+                        condition: CONDITION.to_owned(),
+                    }),
+                }
+                .into(),
+            ),
+            published(FIRST_RUN, question(FIRST_ASK)),
+            published(FIRST_RUN, question(SECOND_ASK)),
+            published(FIRST_RUN, started(FIRST_ASIDE)),
+            published(FIRST_RUN, started(SECOND_ASIDE)),
+            published(
+                FIRST_RUN,
+                AgentEvent::Done {
+                    usage: Default::default(),
+                    num_turns: 1,
+                    reason: DoneReason::EndTurn,
+                },
+            ),
+        ]
+    }
+
+    /// What the session publishes after a front end attached: every section changes.
+    fn after_attach() -> Vec<Envelope> {
+        vec![
+            published(
+                NEXT_RUN,
+                SessionStateChange::Title {
+                    title: TITLE.to_owned(),
+                }
+                .into(),
+            ),
+            published(
+                NEXT_RUN,
+                AgentEvent::SettingsChanged {
+                    model: LATER_MODEL.to_owned(),
+                    thinking: None,
+                },
+            ),
+            published(
+                NEXT_RUN,
+                SessionStateChange::PermissionMode {
+                    mode: PermissionMode::Auto,
+                }
+                .into(),
+            ),
+            published(
+                NEXT_RUN,
+                AgentEvent::GoalClearedAfterError {
+                    condition: CONDITION.to_owned(),
+                    message: CONDITION.to_owned(),
+                    autopilot_owned: false,
+                },
+            ),
+            published(
+                NEXT_RUN,
+                AgentEvent::Autopilot(AutopilotEvent::Engaged {
+                    engagement: ENGAGEMENT,
+                    goal: None,
+                }),
+            ),
+            published(
+                NEXT_RUN,
+                SessionStateChange::Plan {
+                    plan: PlanWriteResult::new(
+                        PlanTarget::Local(PathBuf::from(PLAN_PATH)),
+                        PLAN.to_owned(),
+                    ),
+                }
+                .into(),
+            ),
+            published(
+                NEXT_RUN,
+                AgentEvent::QuestionResolved {
+                    request_id: FIRST_ASK.to_owned(),
+                    by: Default::default(),
+                },
+            ),
+            published(NEXT_RUN, question(LATER_ASK)),
+            published(
+                NEXT_RUN,
+                aside(
+                    FIRST_ASIDE,
+                    AsideChange::Ended {
+                        end: AsideEnd::cancelled(),
+                    },
+                ),
+            ),
+            published(NEXT_RUN, started(LATER_ASIDE)),
+            published(
+                LATER_RUN,
+                AgentEvent::CompactionDone {
+                    rewrite_generation: REWRITE_GENERATION,
+                },
+            ),
+            published(
+                LATER_RUN,
+                AgentEvent::Error {
+                    message: CONDITION.to_owned(),
+                },
+            ),
+        ]
+    }
+
+    fn json(snapshot: &WireSessionSnapshot) -> Value {
+        serde_json::to_value(snapshot).expect("a wire snapshot serializes")
+    }
+
+    /// The snapshot a front end attaching after [`before_attach`] takes, that snapshot folded
+    /// with the events after it, and the hub's own snapshot once they are all published.
+    fn folded_and_taken() -> (Value, Value, Value) {
+        let hub = SessionEvents::new(SessionSnapshot {
+            first_run_id: FIRST_RUN,
+            run_id: FIRST_RUN,
+            ..SessionSnapshot::default()
+        });
+        for envelope in before_attach() {
+            hub.publish(envelope).expect("the hub is open");
+        }
+        let attached = hub.subscribe();
+        for envelope in after_attach() {
+            hub.publish(envelope).expect("the hub is open");
+        }
+        let at_attach = attached.snapshot.project();
+        let mut mirror = at_attach.clone();
+        while let Ok(event) = attached.try_recv_sequenced() {
+            mirror.observe(event.sequence, &event.envelope.project());
+        }
+        (
+            json(&at_attach),
+            json(&mirror),
+            json(&hub.snapshot().project()),
+        )
+    }
+
+    #[test_case("/sequence" ; "sequence")]
+    #[test_case("/run_id" ; "run_id")]
+    #[test_case("/epoch" ; "epoch")]
+    #[test_case("/history_revision" ; "history_revision")]
+    #[test_case("/run_boundary" ; "run_boundary")]
+    #[test_case("/state/title" ; "title")]
+    #[test_case("/state/selection" ; "selection")]
+    #[test_case("/state/permission_mode" ; "permission_mode")]
+    #[test_case("/state/goal" ; "goal")]
+    #[test_case("/state/autopilot" ; "autopilot")]
+    #[test_case("/state/plan" ; "plan")]
+    #[test_case("/state/pending_asks" ; "pending_asks")]
+    #[test_case("/state/asides" ; "asides")]
+    fn a_snapshot_folded_with_the_events_after_it_matches_the_later_snapshot(section: &str) {
+        let (at_attach, folded, taken) = folded_and_taken();
+        assert_ne!(
+            at_attach.pointer(section),
+            taken.pointer(section),
+            "{SECTION_UNCHANGED}"
+        );
+        assert_eq!(
+            folded.pointer(section),
+            taken.pointer(section),
+            "{FOLD_DIVERGED}"
+        );
+    }
+
+    fn host_sections() -> WireHostSections {
+        WireHostSections {
+            queue_generation: 0,
+            task_epoch: 0,
+            effective_model: WireModelRoute {
+                model: MODEL.to_owned(),
+                home: None,
+            },
+            execution_mode: WireSelectedMode::Build,
+            btw_ready: false,
+            peer: WirePeer {
+                registration: None,
+                controls: None,
+            },
+            restored: WireRestored {
+                work: None,
+                dangling: Vec::new(),
+                resumes: false,
+            },
+            tasks: None,
+            workflows: None,
+            transcript: WireTranscriptRef {
+                epoch: 0,
+                rewrite_generation: 0,
+                length: 0,
+            },
+        }
+    }
+
+    fn tab_sections() -> WireTabSections {
+        WireTabSections {
+            reports: 0,
+            stop_latch: WireStopLatch { failed: false },
+            reconcile: None,
+            run_started: None,
+        }
+    }
+
+    fn boundary_frame(snapshot: &SessionSnapshot) -> WireBoundaryFrame {
+        let sent = serde_json::to_value(WireBoundaryFrame {
+            snapshot: WireSnapshot::new(snapshot, host_sections(), tab_sections()),
+        })
+        .expect("a boundary frame serializes");
+        serde_json::from_value(sent).expect("a boundary frame decodes")
+    }
+
+    #[test_case("/session_id" ; "session_id")]
+    #[test_case("/first_run_id" ; "first_run_id")]
+    #[test_case("/history_revision" ; "history_revision")]
+    #[test_case("/cwd" ; "cwd")]
+    #[test_case("/sequence" ; "sequence")]
+    #[test_case("/run_boundary" ; "run_boundary")]
+    fn a_boundary_frame_carries_the_snapshot_a_front_end_installs(section: &str) {
+        let hub = SessionEvents::new(SessionSnapshot {
+            session_id: Some(CaudraId::generate()),
+            first_run_id: FIRST_RUN,
+            run_id: FIRST_RUN,
+            cwd: Some(PathBuf::from(FIRST_CWD)),
+            ..SessionSnapshot::default()
+        });
+        for envelope in before_attach() {
+            hub.publish(envelope).expect("the hub is open");
+        }
+        let tab = hub.subscribe();
+        let mut mirror = WireSnapshot::new(&tab.snapshot, host_sections(), tab_sections());
+        let at_attach = json(&mirror.session);
+        hub.reset_with(
+            Some(CaudraId::generate()),
+            BOUNDARY_RUN,
+            REWRITE_GENERATION,
+            Some(PathBuf::from(MOVED_TO)),
+            || {},
+        );
+        hub.publish(published(
+            BOUNDARY_RUN,
+            AgentEvent::Error {
+                message: CONDITION.to_owned(),
+            },
+        ))
+        .expect("the hub is open");
+
+        while let Ok(event) = tab.try_recv_event() {
+            match event {
+                SessionEvent::Envelope(event) => {
+                    mirror
+                        .session
+                        .observe(event.sequence, &event.envelope.project());
+                }
+                SessionEvent::Boundary(snapshot) => mirror.install(boundary_frame(&snapshot)),
+            }
+        }
+
+        let taken = json(&hub.snapshot().project());
+        assert_ne!(
+            at_attach.pointer(section),
+            taken.pointer(section),
+            "{SECTION_UNCHANGED}"
+        );
+        assert_eq!(
+            json(&mirror.session).pointer(section),
+            taken.pointer(section),
+            "{BOUNDARY_LOST}"
+        );
+    }
+
+    #[test]
+    fn a_pending_ask_carries_the_event_that_opened_it() {
+        let (_, _, taken) = folded_and_taken();
+        let asks = taken["state"]["pending_asks"]
+            .as_array()
+            .expect("pending asks are a list");
+        let opened: Vec<_> = asks
+            .iter()
+            .map(|ask| {
+                (
+                    ask["request_id"].as_str(),
+                    ask["envelope"]["event"]["body"]["request_id"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                (Some(SECOND_ASK), Some(SECOND_ASK)),
+                (Some(LATER_ASK), Some(LATER_ASK))
+            ]
+        );
+    }
+}

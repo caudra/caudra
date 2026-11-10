@@ -4,14 +4,14 @@ use std::io;
 use std::mem;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
 use caudra_agent::automation::catalog::Frontend;
-use caudra_agent::headless::{InteractiveHandle, RemoteEnvironment, TabRuntime};
+use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::peers::PeerHost;
@@ -33,7 +33,7 @@ use caudra_storage::sessions::{OpenSession, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
 use color_eyre::eyre::{Context, eyre};
-use flume::{Receiver, SendError, Sender, WeakSender};
+use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
 use smol::io::{AsyncBufRead, AsyncWrite, BufReader};
 use smol::{Task, Timer, Unblock, future};
@@ -50,8 +50,8 @@ use crate::claims::{
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
 use crate::errors::{
-    LINE_TOO_LONG, SHUTTING_DOWN, START_FAILED, internal, invalid_request, request_cancelled,
-    source_settling, still_stopping,
+    LINE_TOO_LONG, SHUTTING_DOWN, internal, invalid_request, request_cancelled, source_settling,
+    still_stopping,
 };
 use crate::fork::WriteFork;
 use crate::lifecycle::{
@@ -81,6 +81,7 @@ const CUT_OFF: &str = "cut off an ACP connection that fell behind reading";
 const HANG_UP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const ALREADY_OPEN: &str = "the host already runs this session";
 pub(crate) const FOREIGN_LEASE: &str = "the lease handed over is another session's";
+pub(crate) const NO_TABS: &str = "the host serves no tabs to attach a session to";
 
 type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
@@ -359,8 +360,6 @@ pub(crate) struct Server {
     pub(crate) activity: Option<ActivitySink>,
     /// Where each session starting for a native client is handed over.
     pub(crate) native_opens: HashMap<SessionId, NativeReply>,
-    /// The sessions tabs attached, which the host hands over and never runs, while each runs.
-    pub(crate) attached: HashMap<SessionId, Weak<InteractiveHandle>>,
 }
 
 /// What a native client opens a session from.
@@ -379,9 +378,9 @@ pub enum Open {
     /// The tab's own `session`, stored or not yet, working in `cwd` under the `lease` the tab
     /// holds. The session starts from what the tab holds, prepared for its runtime with its
     /// workspace resumed, never from what storage holds; a tab with a sandbox hands over the
-    /// workspace it resumed it in. The host hands the session over and never runs it, so the
-    /// tab alone keeps it running and registers it for ACP clients itself. The session plans in
-    /// the tab's `plan`, and the host never looks for a stored one.
+    /// workspace it resumed it in. The host runs it in a slot its clients see only while the
+    /// tab publishes it, and a host that serves no tabs refuses it. The session plans in the
+    /// tab's `plan`, and the host never looks for a stored one.
     Attach {
         session: Box<StoredSession>,
         lease: Arc<SessionLease>,
@@ -616,18 +615,6 @@ impl AcpHost {
             STOP_WITHIN,
             activity,
             SessionOwnership::Tabs(tabs),
-        )
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn without_discovery(params: AcpParams, storage: StateDir) -> Self {
-        Self::start(
-            params,
-            storage,
-            Discovery::Off,
-            CONNECTION_BUDGET_BYTES,
-            STOP_WITHIN,
-            None,
         )
     }
 
@@ -1012,7 +999,6 @@ impl Server {
             drained: None,
             activity: None,
             native_opens: HashMap::new(),
-            attached: HashMap::new(),
         };
         server.reread_favorites();
         server
@@ -1265,6 +1251,7 @@ impl Server {
             } => self
                 .native_fork(source, item_id, cwd)
                 .map(|request| (SessionRef::generate(), request)),
+            Open::Attach { .. } if !self.serves_tabs() => Err(invalid_request(NO_TABS)),
             Open::Attach {
                 session,
                 lease,
@@ -1329,14 +1316,9 @@ impl Server {
         spawn_start(ctx, caller, session, request);
     }
 
-    /// Whether the host runs `session`, or hands it to the tab that attached it while it runs.
+    /// Whether the host runs `session`, or still stops a runtime of it that would not stop.
     fn runs(&self, session: &SessionId) -> bool {
-        self.sessions.contains_key(session)
-            || self.failed.contains_key(session)
-            || self
-                .attached
-                .get(session)
-                .is_some_and(|handle| handle.strong_count() > 0)
+        self.sessions.contains_key(session) || self.failed.contains_key(session)
     }
 
     /// The start of a fork of `source`, which a session this host runs writes from its
@@ -1544,10 +1526,6 @@ impl Server {
         native: Option<NativeReply>,
     ) {
         let (native, leased) = match native {
-            Some(NativeReply {
-                reply,
-                attaches: true,
-            }) if !self.serves_tabs() => return self.hand_over(session, started.state, &reply),
             Some(NativeReply { reply, attaches }) => (Some(reply), attaches),
             None => (None, false),
         };
@@ -1608,32 +1586,6 @@ impl Server {
         }
         self.sessions
             .insert(session.clone(), SessionSlot::Active(Box::new(state)));
-    }
-
-    /// Hands a tab the session it attached, which the host keeps no slot of. One the tab left
-    /// while it started stops.
-    fn hand_over(
-        &mut self,
-        session: &SessionId,
-        state: SessionState,
-        reply: &Sender<Result<NativeAttachment, AcpError>>,
-    ) {
-        let running = state.owner.weak_handle();
-        match NativeAttachment::attached(state) {
-            Ok(attachment) => {
-                self.attached.retain(|_, handle| handle.strong_count() > 0);
-                self.attached.insert(session.clone(), running);
-                if let Err(SendError(Ok(attachment))) = reply.send(Ok(attachment)) {
-                    warn!(%session, "stopping a session whose tab left while it attached");
-                    drop(attachment);
-                }
-            }
-            Err(state) => {
-                error!(%session, "an attached session started without its first events");
-                let _ = reply.send(Err(internal(START_FAILED)));
-                smol::spawn(close_unrun(*state)).detach();
-            }
-        }
     }
 
     /// The session is gone by now, so what waited on it sees that, and one

@@ -44,7 +44,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
-use super::{Host, Reply, isolated, methods, params};
+use super::{Host, Models, Reply, isolated, methods, params};
 use crate::lifecycle::WORKSPACE_IDENTITY_CHANGED;
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabAutomations, TabParams, TabWorkspace};
 use crate::test_support::{SELECTED_SPEC, TestAccounts};
@@ -491,7 +491,12 @@ fn a_tab_fork_is_stored_on_the_tabs_workspace(stored: bool) {
 #[test_case(false; "loaded")]
 fn an_attached_session_runs_where_its_tab_resumed_it(attached: bool) {
     isolated(|| {
-        let host = Host::start();
+        let spawning = |models: &Models| params(SELECTED_SPEC, models);
+        let host = if attached {
+            Host::tabs_on(spawning)
+        } else {
+            Host::start_with(CONNECTION_BUDGET_BYTES, spawning)
+        };
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let mut workspace = TAB_SANDBOX.workspace(&cwd);
@@ -565,7 +570,7 @@ fn plans_in(dir: &Path) -> usize {
 #[test_case(false; "loaded")]
 fn only_a_loaded_sandbox_session_adopts_its_legacy_plan(attached: bool) {
     isolated(|| {
-        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+        let documenting = |models: &Models| {
             let mut params = params(SELECTED_SPEC, models);
             let resolve = Arc::clone(&params.runtime_resolver);
             params.runtime_resolver = Arc::new(move |cwd, stored| {
@@ -576,7 +581,12 @@ fn only_a_loaded_sandbox_session_adopts_its_legacy_plan(attached: bool) {
                 })
             });
             params
-        });
+        };
+        let host = if attached {
+            Host::tabs_on(documenting)
+        } else {
+            Host::start_with(CONNECTION_BUDGET_BYTES, documenting)
+        };
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let documents = documents(&cwd);
@@ -910,7 +920,7 @@ fn a_tab_session_runs_autopilot_under_the_tabs_limits() {
 #[test_case(false; "the_stored_model")]
 fn a_signed_out_host_attaches_a_session_on_the_model_its_tab_hands_over(handed: bool) {
     isolated(|| {
-        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| AcpParams {
+        let host = Host::tabs_on(|models| AcpParams {
             accounts: TestAccounts::new(false),
             ..params(SELECTED_SPEC, models)
         });

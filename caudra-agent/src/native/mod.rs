@@ -71,9 +71,12 @@ mod buffer;
 mod card;
 mod event;
 mod frame;
+mod host;
 mod message;
 mod payload;
 pub mod project;
+mod report;
+mod snapshot;
 
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
 pub use card::{
@@ -83,6 +86,12 @@ pub use card::{
 };
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version};
+pub use host::{
+    HostReads, TRANSCRIPT_CHUNK_ITEMS, WireDanglingCall, WireHostSections, WireInterruptedCodeRun,
+    WireInterruptedJob, WireModelRoute, WireOwedCodeReport, WirePeer, WirePeerDescriptor,
+    WireRestored, WireRestoredWork, WireRunDeadline, WireStopCause, WireTasks, WireTranscriptChunk,
+    WireTranscriptRef,
+};
 pub use message::{WireContentBlock, WireMessage};
 pub use payload::{
     WireActionName, WireActivityChild, WireAsideChange, WireAsideDelta, WireAsideEnd,
@@ -98,6 +107,16 @@ pub use payload::{
     WireSubagentProgress,
 };
 pub use project::Project;
+pub use report::{
+    TabReportSources, TabReports, WireDeliveryReport, WireReconcileReport, WireRecovered,
+    WireRunStarted, WireScheduledRetry, WireStopLatch, WireTabReport, WireTabReportFrame,
+    WireTabSections,
+};
+pub use snapshot::{
+    WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,
+    WireQueueLane, WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,
+    WireSnapshot,
+};
 
 #[cfg(test)]
 pub(crate) use event::tests::wire_json;

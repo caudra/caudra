@@ -815,11 +815,28 @@ impl Host {
         within: Duration,
         adjust: impl FnOnce(&mut AcpParams),
     ) -> Self {
+        Self::serving_tabs(tabs, activity, within, |models| {
+            let mut params = params(SELECTED_SPEC, models);
+            adjust(&mut params);
+            params
+        })
+    }
+
+    /// A host serving tabs with no front end, on the params `params` builds, where a tab
+    /// attaches its session.
+    fn tabs_on(params: impl FnOnce(&Models) -> AcpParams) -> Self {
+        Self::serving_tabs(None, None, STOP_WITHIN, params)
+    }
+
+    fn serving_tabs(
+        tabs: Option<TabChannel>,
+        activity: Option<ActivitySink>,
+        within: Duration,
+        params: impl FnOnce(&Models) -> AcpParams,
+    ) -> Self {
         let models = Models::default();
-        let mut params = params(SELECTED_SPEC, &models);
-        adjust(&mut params);
         let host = AcpHost::start_as(
-            params,
+            params(&models),
             StateDir::resolve().unwrap(),
             Discovery::Off,
             CONNECTION_BUDGET_BYTES,

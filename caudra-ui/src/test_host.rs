@@ -94,19 +94,12 @@ impl AcpAccounts for ModelAccounts {
     }
 }
 
-/// Opens tabs' sessions on a host of their own over `storage`, which runs while the opener does.
-pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
-    owning(AcpHost::without_discovery(params(model), storage))
-}
-
 /// Opens tabs' sessions in slots of a host of their own over `storage`, as the TUI's embedded
-/// host runs them, which runs while the opener does.
-pub(crate) fn slot_opener(storage: StateDir, model: Model) -> TabOpener {
-    owning(AcpHost::for_tabs(params(model), storage, None, None))
-}
-
-fn owning(host: AcpHost) -> TabOpener {
-    let host = Arc::new(host);
+/// host runs them, which runs while the opener does. The host's stop closes every slot, so
+/// whoever holds the opener holds it until the tabs it opened are gone, as the TUI's host
+/// outlives its tabs.
+pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
+    let host = Arc::new(AcpHost::for_tabs(params(model), storage, None, None));
     Arc::new(move |open, tab| {
         let opening = host.open_native(open, tab);
         Box::pin(async move { opening.await.map_err(|error| error.to_string()) })
