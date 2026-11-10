@@ -8275,6 +8275,41 @@ mod tests {
         });
     }
 
+    /// The record carries the plan a selection picked before any run takes it, so a return to
+    /// plan mode before the first run revises that plan.
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_picked_before_any_run_is_the_sessions_plan() {
+        const PLAN_KEPT: &str = "a return to plan mode before any run revises the same plan";
+        const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            std::fs::set_permissions(
+                session.state_dir.persistent_path(),
+                Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
+            )
+            .unwrap();
+            let handle = session.spawn(false).await;
+            let select = |mode| {
+                let selecting = command(&handle, move |reply| SessionCommand::SetMode {
+                    mode,
+                    reply,
+                });
+                async move { selecting.await.map(|selected| selected.mode) }
+            };
+
+            let planned = select(StoredMode::Plan).await.unwrap();
+            assert_eq!(select(StoredMode::Build).await.unwrap(), AgentMode::Build);
+
+            assert_eq!(
+                select(StoredMode::Plan).await.unwrap(),
+                planned,
+                "{PLAN_KEPT}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
     #[test]
     fn selected_thinking_reaches_the_next_prompt() {
         const SELECTED: &str = "high";

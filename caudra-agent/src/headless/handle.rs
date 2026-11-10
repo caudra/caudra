@@ -1311,7 +1311,8 @@ impl InteractiveHandle {
     /// The agent mode `mode` runs in, planning in the plan the session has or
     /// a new one, selected as [`Self::set_mode`] selects it. Without
     /// `permission_mode`, the session keeps the one it has. A move to another mode also
-    /// moves the session to the model that mode was last left on.
+    /// moves the session to the model that mode was last left on. The record binds the plan
+    /// picked at once, so a return to plan before any run revises the same plan.
     pub fn select_mode(
         &self,
         mode: StoredMode,
@@ -1348,6 +1349,12 @@ impl InteractiveHandle {
             selecting
                 .select(agent_mode.clone(), permission_mode)
                 .await?;
+            if let Some(plan) = agent_mode.plan_target()
+                && let Some(store) = store.upgrade()
+                && let Some(store) = store.lock().await.as_mut()
+            {
+                store.bind_plan(plan);
+            }
             if let Some(moving) = moving.filter(|_| left != mode)
                 && let Err(error) = moving.await
             {
