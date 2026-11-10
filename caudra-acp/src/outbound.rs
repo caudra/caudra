@@ -406,6 +406,11 @@ impl Rendering {
 }
 
 impl Audience {
+    /// Whether the session was withdrawn, or released other than `releases` times.
+    fn released_since(&self, releases: u64) -> bool {
+        self.closed || self.releases != releases
+    }
+
     fn join(&mut self, connection: &Outbound) -> Vec<i64> {
         if let Some(buffer) = self.buffer.as_mut() {
             buffer.release_stored();
@@ -655,6 +660,23 @@ impl ReservedReplay {
 /// attached to the session.
 #[derive(Clone)]
 pub(crate) struct Outbound(Arc<Mutex<Audience>>);
+
+/// The release count a native client's join read before it subscribed.
+pub(crate) struct Served {
+    outbound: Outbound,
+    releases: u64,
+}
+
+impl Served {
+    /// Refuses the join once the session was withdrawn or released since the read, so no
+    /// client keeps a subscription it took while the host stopped serving the session.
+    pub(crate) fn still(&self) -> Result<(), AcpError> {
+        if locked(&self.outbound.0).released_since(self.releases) {
+            return Err(not_served());
+        }
+        Ok(())
+    }
+}
 
 /// Pins the bounded run buffer while storage is read without either lock.
 pub(crate) struct ReplayRead {
@@ -1019,6 +1041,19 @@ impl Outbound {
         Ok(audience.join(connection))
     }
 
+    /// How often the session was released, read before a native client joins it, which the
+    /// join checks again once it subscribed. Refused once the session was withdrawn.
+    pub(crate) fn served(&self) -> Result<Served, AcpError> {
+        let audience = locked(&self.0);
+        if audience.closed {
+            return Err(not_served());
+        }
+        Ok(Served {
+            outbound: self.clone(),
+            releases: audience.releases,
+        })
+    }
+
     pub(crate) fn begin_replay(&self) -> ReplayRead {
         let mut audience = locked(&self.0);
         let saved = audience.buffer.as_mut().map(|buffer| {
@@ -1079,7 +1114,7 @@ impl Outbound {
     ) -> Result<Vec<i64>, AcpError> {
         let joining = connection.members();
         let mut audience = locked(&self.0);
-        if releases.is_some_and(|releases| audience.closed || audience.releases != releases) {
+        if releases.is_some_and(|releases| audience.released_since(releases)) {
             return Err(not_served());
         }
         if audience

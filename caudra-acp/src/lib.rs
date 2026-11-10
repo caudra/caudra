@@ -73,6 +73,8 @@ use flume::Sender;
 
 #[cfg(test)]
 use lifecycle::{StartHook, ThreadHook};
+#[cfg(test)]
+use server::JoinHook;
 
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
@@ -112,6 +114,9 @@ pub struct AcpParams {
     /// Hears each session that was still stopping once its stop ended.
     #[cfg(test)]
     pub(crate) stopped: Option<Sender<SessionId>>,
+    /// Runs off the loop as a native client's admitted join of a session is about to subscribe.
+    #[cfg(test)]
+    pub(crate) joining: Option<JoinHook>,
 }
 
 pub type AcpRuntimeResolver = Arc<

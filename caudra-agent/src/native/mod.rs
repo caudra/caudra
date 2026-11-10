@@ -86,7 +86,9 @@ pub use card::{
     WireToolDone, WireToolOutput, WireToolOutputLimits, WireToolStart,
 };
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
-pub use frame::{NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version};
+pub use frame::{
+    DecodedFrame, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version,
+};
 pub use host::{
     HostReads, TRANSCRIPT_CHUNK_ITEMS, WireDanglingCall, WireHostSections, WireInterruptedCodeRun,
     WireInterruptedJob, WireModelRoute, WireOwedCodeReport, WirePeer, WirePeerDescriptor,
