@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use caudra_files::scm::graph::RowKind;
+use caudra_files::scm::graph::{GraphRow, RowKind};
 use caudra_grab::grab_scope;
 use caudra_highlight::StyledSegment;
 use ratatui::Frame;
@@ -544,14 +544,15 @@ impl Workbench {
             let row = self.scm.rows(section)[scroll + offset];
             let chosen = cursor.section == section && cursor.row == Some(scroll + offset);
             let on_row = pointer.filter(|at| (at.1 - rows.y) as usize == offset);
-            if let ScmRow::Commit(commit) = row {
-                owner = Some(commit);
-            }
-            // A row listed under a commit carries that commit's lanes down
-            // beside it, and is drawn in what the lanes leave.
-            let lanes = match (section, row) {
-                (Section::Graph, ScmRow::Commit(_) | ScmRow::Marker(_)) => Vec::new(),
-                (Section::Graph, _) => {
+            // A row listed under a commit or an incoming or outgoing row
+            // carries its lanes down beside it, and is drawn in what the lanes
+            // leave.
+            let lanes = match (section, self.scm.graph_row(row)) {
+                (Section::Graph, Some(graph_row)) => {
+                    owner = Some(graph_row);
+                    Vec::new()
+                }
+                (Section::Graph, None) => {
                     under_lanes(self.scm.history(), owner, &self.styles, rows.width)
                 }
                 _ => Vec::new(),
@@ -1481,7 +1482,9 @@ pub(crate) fn header_trailing(count: usize) -> u16 {
 /// change carries a git letter, so a folder's controls reach the margin.
 pub(crate) fn row_trailing(row: ScmRow) -> u16 {
     match row {
-        ScmRow::Change { .. } | ScmRow::CommitFile { .. } => CHANGE_TRAILING,
+        ScmRow::Change { .. } | ScmRow::CommitFile { .. } | ScmRow::RangeFile { .. } => {
+            CHANGE_TRAILING
+        }
         _ => 0,
     }
 }
@@ -1822,22 +1825,59 @@ fn scm_row(
             None,
         ),
         ScmRow::Marker(index) => (
-            marker_row(scm.history(), index, selected, styles, width),
+            marker_row(
+                scm.history(),
+                index,
+                scm.is_range_expanded(index),
+                selected,
+                styles,
+                width,
+            ),
             None,
         ),
         ScmRow::CommitFile {
             commit,
             index,
             depth,
-        } => match scm.commit_file(commit, index) {
-            Some(file) => {
-                let (line, cut) =
-                    commit_file_row(file, depth, scm.is_flat(), selected, styles, width);
-                (line, cut.then(|| file.relative.clone()))
-            }
-            None => (Line::default(), None),
-        },
+        } => file_row(
+            scm.commit_file(commit, index),
+            depth,
+            scm,
+            selected,
+            styles,
+            width,
+        ),
+        ScmRow::RangeFile {
+            marker,
+            index,
+            depth,
+        } => file_row(
+            scm.range_file(marker, index),
+            depth,
+            scm,
+            selected,
+            styles,
+            width,
+        ),
         ScmRow::Note(text) => (note_row(text, styles, width), None),
+    }
+}
+
+/// A path under a commit or an incoming or outgoing row.
+fn file_row(
+    file: Option<&CommitPath>,
+    depth: usize,
+    scm: &Scm,
+    selected: bool,
+    styles: &WorkbenchStyles,
+    width: u16,
+) -> (Line<'static>, Option<String>) {
+    match file {
+        Some(file) => {
+            let (line, cut) = commit_file_row(file, depth, scm.is_flat(), selected, styles, width);
+            (line, cut.then(|| file.relative.clone()))
+        }
+        None => (Line::default(), None),
     }
 }
 
@@ -2058,6 +2098,7 @@ fn ref_badges(refs: &[Ref], room: usize, styles: &WorkbenchStyles) -> Vec<Span<'
 fn marker_row(
     history: &History,
     index: usize,
+    expanded: bool,
     selected: bool,
     styles: &WorkbenchStyles,
     width: u16,
@@ -2065,10 +2106,14 @@ fn marker_row(
     let Some(row) = history.rows().get(index) else {
         return Line::default();
     };
+    let fold = match expanded {
+        true => EXPANDED_MARK,
+        false => COLLAPSED_MARK,
+    };
     let label = match (row.kind, history.upstream()) {
-        (RowKind::Incoming, Some(upstream)) => format!("{INCOMING_LABEL} ({upstream})"),
-        (RowKind::Incoming, None) => INCOMING_LABEL.to_owned(),
-        _ => OUTGOING_LABEL.to_owned(),
+        (RowKind::Incoming, Some(upstream)) => format!("{fold}{INCOMING_LABEL} ({upstream})"),
+        (RowKind::Incoming, None) => format!("{fold}{INCOMING_LABEL}"),
+        _ => format!("{fold}{OUTGOING_LABEL}"),
     };
     let style = match selected {
         true => styles.selected,
@@ -2086,18 +2131,15 @@ fn marker_row(
     chrome::status_line(left, Vec::new(), width, styles.background)
 }
 
-/// The lanes leaving commit `owner`, carried down beside a row listed under
+/// The lanes leaving graph row `owner`, carried down beside a row listed under
 /// it.
 fn under_lanes(
     history: &History,
-    owner: Option<usize>,
+    owner: Option<&GraphRow>,
     styles: &WorkbenchStyles,
     width: u16,
 ) -> Vec<Span<'static>> {
-    let cells = owner
-        .and_then(|commit| history.node(commit))
-        .map(graph::under)
-        .unwrap_or_default();
+    let cells = owner.map(graph::under).unwrap_or_default();
     graph_lanes(history, &cells, None, styles, width)
 }
 
@@ -2740,10 +2782,10 @@ mod tests {
         "first",
     ];
     const SAMPLE: [&str; 7] = [
-        "\u{25cc}   \u{2191} Outgoing changes",
+        "\u{25cc}   \u{25b8} \u{2191} Outgoing changes",
         "\u{25c6}   \u{25b8} f1 add the graph [main]     Tester",
         "\u{2502} \u{25cf} \u{25b8} u1 fix the remote [origin/main]",
-        "\u{2502} \u{25cc} \u{2193} Incoming changes (origin/main)",
+        "\u{2502} \u{25cc} \u{25b8} \u{2193} Incoming changes (origin/main)",
         "\u{25c9}\u{2500}\u{2524} \u{25b8} m1 merge topic [v1.0] [topic]",
         "\u{2502} \u{25cf} \u{25b8} t1 topic work               Tester",
         "\u{25cf}\u{2500}\u{256f} \u{25b8} b1 first                    Tester",
@@ -3285,7 +3327,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, row)| match row.id {
-                None => marker_row(history, index, false, &styles, width),
+                None => marker_row(history, index, false, false, &styles, width),
                 Some(_) => {
                     commit += 1;
                     commit_row(history, commit - 1, false, false, &styles, width)
@@ -3387,7 +3429,7 @@ mod tests {
     fn a_path_under_a_commit_keeps_its_lanes_unbroken(commit: usize) -> String {
         let history = merged();
         let styles = WorkbenchStyles::default();
-        let lanes = under_lanes(&history, Some(commit), &styles, GRAPH_WIDTH);
+        let lanes = under_lanes(&history, history.node(commit), &styles, GRAPH_WIDTH);
         let file = CommitPath {
             relative: TREE_NAME.to_owned(),
             from: None,
@@ -3408,8 +3450,8 @@ mod tests {
         text.chars().take(4).collect()
     }
 
-    #[test_case(0 => "\u{25cc}   \u{2191} Outgoing changes" ; "the outgoing row sits above HEAD")]
-    #[test_case(3 => "\u{2502} \u{25cc} \u{2193} Incoming changes (origin/main)" ; "the incoming row names the upstream above the merge base")]
+    #[test_case(0 => "\u{25cc}   \u{25b8} \u{2191} Outgoing changes" ; "the outgoing row sits above HEAD")]
+    #[test_case(3 => "\u{2502} \u{25cc} \u{25b8} \u{2193} Incoming changes (origin/main)" ; "the incoming row names the upstream above the merge base")]
     fn a_diverged_branch_shows_what_each_side_lacks(row: usize) -> String {
         graph_text(&graph_rows(&diverged(), GRAPH_WIDTH)[row])
     }

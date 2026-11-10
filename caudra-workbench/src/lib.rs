@@ -68,6 +68,7 @@ use scm::backend::{
     Error as ScmBackendError, Event as ScmEvent,
 };
 use scm::diff::DiffSides;
+use scm::graph::Range;
 use scm::repo::Commit;
 use scm::syntax_diffs::SyntaxDiffs;
 use scm::{MIN_SECTION_ROWS, Scm, Section};
@@ -3786,7 +3787,7 @@ impl Workbench {
             KeyCode::Left => self.scm.fold(),
             KeyCode::Right => {
                 if !self.scm.unfold() {
-                    self.expand_remote_commit();
+                    self.expand_remote_files();
                 }
             }
             KeyCode::Enter => self.activate_scm(),
@@ -3800,19 +3801,24 @@ impl Workbench {
         if self.scm.toggle_fold() {
             return;
         }
-        if self.expand_remote_commit() {
+        if self.expand_remote_files() {
             return;
         }
         self.open_scm_selection();
     }
 
-    fn expand_remote_commit(&mut self) -> bool {
+    /// Asks a workspace for what the commit or the incoming or outgoing row
+    /// under the cursor changed. Reports whether it asked.
+    fn expand_remote_files(&mut self) -> bool {
+        if let Some(range) = self.scm.selected_range() {
+            return self.expand_remote_range(range);
+        }
         let Some(commit) = self.scm.selected_commit().cloned() else {
             return false;
         };
         let Some(parent) = commit.parents.first() else {
             self.scm
-                .open_workspace_commit(&commit.id, scm::repo::CommitFiles::default());
+                .open_workspace_files(&commit.id, scm::repo::CommitFiles::default());
             return true;
         };
         let Some(repository) = self.scm.workspace_repository().cloned() else {
@@ -3828,6 +3834,21 @@ impl Workbench {
             return false;
         };
         driver.commit_files(&repository, commit_id, parent_id);
+        true
+    }
+
+    fn expand_remote_range(&mut self, range: Range) -> bool {
+        let Some(repository) = self.scm.workspace_repository().cloned() else {
+            return false;
+        };
+        let (Ok(base), Ok(head)) = (ScmRevision::new(range.base), ScmRevision::new(range.head))
+        else {
+            return false;
+        };
+        let Some(driver) = &mut self.remote_scm else {
+            return false;
+        };
+        driver.range_files(&repository, base, head);
         true
     }
 
@@ -4065,7 +4086,7 @@ impl Workbench {
             match self.remote_scm.is_some() {
                 true => {
                     self.pending_commit_detail = Some(commit.id.clone());
-                    self.expand_remote_commit();
+                    self.expand_remote_files();
                 }
                 false => self.scm.expand_commit(&commit.id),
             }
@@ -4118,6 +4139,10 @@ impl Workbench {
             self.open_remote_commit_diff();
             return;
         }
+        if self.scm.selected_range_file().is_some() {
+            self.open_range_file();
+            return;
+        }
         let (commit, file, old, new) = match self.scm.selected_commit_file_sides() {
             Ok(Some(opened)) => opened,
             Ok(None) => return,
@@ -4135,6 +4160,31 @@ impl Workbench {
             commit.id
         );
         let path = workdir.join(&commit.id).join(&file.relative);
+        self.push_diff_tab(&path, &file.relative, title, DiffSides::Change { old, new });
+        self.focus = Focus::Editor;
+    }
+
+    /// Opens one path under an incoming or outgoing row as a read-only diff
+    /// tab, filed under the range the way a commit's paths are filed under
+    /// its hash.
+    fn open_range_file(&mut self) {
+        let (range, file, old, new) = match self.scm.selected_range_file_sides() {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return,
+            Err(error) => {
+                self.flash = Some(error.to_string());
+                return;
+            }
+        };
+        let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
+            return;
+        };
+        let key = range.key();
+        let title = format!(
+            "{} \u{2194} {key}",
+            diff_name(file.relative.clone(), file.from.as_deref()),
+        );
+        let path = workdir.join(&key).join(&file.relative);
         self.push_diff_tab(&path, &file.relative, title, DiffSides::Change { old, new });
         self.focus = Focus::Editor;
     }
@@ -4199,24 +4249,30 @@ impl Workbench {
         }
     }
 
+    /// Opens the path under a commit, or under an incoming or outgoing row,
+    /// read between the commit's first parent and the commit, or the range's
+    /// two ends.
     fn open_remote_commit_diff(&mut self) {
-        let Some((commit, file)) = self
-            .scm
-            .selected_commit_file()
-            .map(|(commit, file)| (commit.clone(), file.clone()))
-        else {
-            return;
+        let selected = match self.scm.selected_range_file() {
+            Some((range, file)) => Some((range.base, range.head, file.relative.clone())),
+            None => self.scm.selected_commit_file().and_then(|(commit, file)| {
+                Some((
+                    commit.parents.first()?.clone(),
+                    commit.id.clone(),
+                    file.relative.clone(),
+                ))
+            }),
         };
-        let Some(parent) = commit.parents.first() else {
+        let Some((base, target, relative)) = selected else {
             return;
         };
         let Some(repository) = self.scm.workspace_repository().cloned() else {
             return;
         };
         let (Ok(path), Ok(base), Ok(target)) = (
-            WorkspacePath::new(file.relative),
-            ScmRevision::new(parent.clone()),
-            ScmRevision::new(commit.id),
+            WorkspacePath::new(relative),
+            ScmRevision::new(base),
+            ScmRevision::new(target),
         ) else {
             return;
         };
@@ -4302,9 +4358,19 @@ impl Workbench {
                 .collect(),
             truncated: result.truncated || result.incomplete,
         };
-        self.scm
-            .open_workspace_commit(result.commit.as_str(), files);
-        self.redraw_pending_commit_detail(result.commit.as_str());
+        match result.base {
+            Some(base) => {
+                let range = Range {
+                    base: base.as_str().to_owned(),
+                    head: result.commit.as_str().to_owned(),
+                };
+                self.scm.open_workspace_files(&range.key(), files);
+            }
+            None => {
+                self.scm.open_workspace_files(result.commit.as_str(), files);
+                self.redraw_pending_commit_detail(result.commit.as_str());
+            }
+        }
         if result.truncated || result.incomplete {
             self.flash = Some("Remote commit file list is incomplete".to_owned());
         }

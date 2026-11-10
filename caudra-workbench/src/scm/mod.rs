@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::path::Path;
 
+use caudra_files::scm::graph::GraphRow;
 use caudra_workspace::{
     ScmChangeKind, ScmRefKind, ScmRepository, ScmRepositoryRevisions, ScmRevision, ScmStatusEntry,
     WorkspacePath,
@@ -29,7 +30,7 @@ use caudra_workspace::{
 
 use crate::fs::tree::GitMark;
 use diff::DiffSides;
-use graph::History;
+use graph::{History, Range};
 use repo::{
     Change, Commit, CommitFiles, CommitPath, HistoryCommit, HistorySource, Ref, RefKind, Repo,
     ScmError, Upstream,
@@ -116,6 +117,13 @@ pub enum Row {
     /// The incoming or outgoing row of the graph, by its index among the
     /// graph's rows.
     Marker(usize),
+    /// One path an expanded incoming or outgoing row covers: the marker's
+    /// index among the graph's rows, and where the path sits in its changes.
+    RangeFile {
+        marker: usize,
+        index: usize,
+        depth: usize,
+    },
 }
 
 /// Where the pane's one cursor is. `row` is `None` on the section's header,
@@ -190,8 +198,9 @@ pub struct Scm {
     /// the same way under each; a folder under a commit is keyed under that
     /// commit's id, so two commits touching the same folder fold apart.
     folded: HashSet<String>,
-    /// What every expanded commit changed, by commit id. A commit is in here
-    /// exactly while it is open, which makes the map both the answer to "is it
+    /// What every expanded commit changed, by commit id, and every expanded
+    /// incoming or outgoing row, by its range's key. A row is in here exactly
+    /// while it is open, which makes the map both the answer to "is it
     /// expanded" and the read that answer was built from.
     opened: HashMap<String, CommitFiles>,
     /// Whether the change sections nest their paths under folders. Tree is the
@@ -289,7 +298,7 @@ impl Scm {
                 merge_base: upstream.merge_base.map(|base| base.as_str().to_owned()),
             }),
         );
-        self.forget_unlisted_commits();
+        self.forget_unlisted();
         self.rebuild(previous);
         if self.cursor.row.is_none() {
             self.select_first_row();
@@ -359,16 +368,22 @@ impl Scm {
                 }
             }
         }
-        self.forget_unlisted_commits();
+        self.forget_unlisted();
         self.rebuild(previous);
     }
 
     /// A commit that has fallen out of the graph has no row to hang its files
-    /// off, so its read is dropped rather than kept forever.
-    fn forget_unlisted_commits(&mut self) {
+    /// off, so its read is dropped rather than kept forever. So is a range
+    /// whose ends moved, which no incoming or outgoing row stands for anymore.
+    fn forget_unlisted(&mut self) {
         let commits = self.history.commits();
-        self.opened
-            .retain(|id, _| commits.iter().any(|commit| &commit.id == id));
+        let ranges: HashSet<String> = (0..self.history.rows().len())
+            .filter_map(|row| self.history.range(row))
+            .map(|range| range.key())
+            .collect();
+        self.opened.retain(|key, _| {
+            ranges.contains(key) || commits.iter().any(|commit| &commit.id == key)
+        });
     }
 
     /// Reads the next page of a local graph once `reach`, a row the reader can
@@ -541,12 +556,34 @@ impl Scm {
             .is_some_and(|entry| self.opened.contains_key(&entry.id))
     }
 
-    /// The commit a graph row is listed under: the commit on the row itself,
-    /// or the nearest above it.
-    pub fn owner(&self, row: usize) -> Option<usize> {
+    /// One path an expanded incoming or outgoing row covers.
+    pub fn range_file(&self, marker: usize, index: usize) -> Option<&CommitPath> {
+        let key = self.history.range(marker)?.key();
+        self.opened.get(&key)?.files.get(index)
+    }
+
+    /// Whether an incoming or outgoing row is showing the paths it covers.
+    pub fn is_range_expanded(&self, marker: usize) -> bool {
+        self.history
+            .range(marker)
+            .is_some_and(|range| self.opened.contains_key(&range.key()))
+    }
+
+    /// The graph row a body row is listed under: the commit or the incoming
+    /// or outgoing row on the row itself, or the nearest above it.
+    pub fn owner(&self, row: usize) -> Option<&GraphRow> {
         (0..=row)
             .rev()
-            .find_map(|candidate| self.commit_at(Section::Graph, candidate))
+            .find_map(|candidate| self.graph_row(self.row_at(Section::Graph, candidate)?))
+    }
+
+    /// The graph row a commit or an incoming or outgoing row is drawn on.
+    pub fn graph_row(&self, row: Row) -> Option<&GraphRow> {
+        match row {
+            Row::Commit(commit) => self.history.node(commit),
+            Row::Marker(marker) => self.history.rows().get(marker),
+            _ => None,
+        }
     }
 
     /// Whether every section has nothing to list, which is when the pane says
@@ -761,9 +798,7 @@ impl Scm {
             self.fold_dir(section, index, true);
             return;
         }
-        if let Some(commit) = self.commit_at(section, row)
-            && self.fold_commit(commit, true)
-        {
+        if self.fold_row(section, row, true) {
             return;
         }
         self.cursor.row = self.parent_of(section, row);
@@ -787,14 +822,12 @@ impl Scm {
             }
             return true;
         }
-        match self.commit_at(section, row) {
-            Some(commit) => self.fold_commit(commit, false) || self.is_expanded(commit),
-            None => false,
-        }
+        self.fold_row(section, row, false) || self.row_expanded(section, row)
     }
 
-    /// Folds or unfolds whatever the cursor is on. Reports whether it was
-    /// something foldable, so `Enter` can go on to open a file.
+    /// Folds or unfolds whatever the cursor is on. Reports whether anything
+    /// folded or unfolded, so `Enter` can go on to ask a workspace for what a
+    /// commit changed, or open a file.
     pub fn toggle_fold(&mut self) -> bool {
         self.follow_cursor();
         let section = self.cursor.section;
@@ -807,13 +840,8 @@ impl Scm {
             self.fold_dir(section, index, expanded);
             return true;
         }
-        match self.commit_at(section, row) {
-            Some(commit) => {
-                self.fold_commit(commit, self.is_expanded(commit));
-                true
-            }
-            None => false,
-        }
+        let expanded = self.row_expanded(section, row);
+        self.fold_row(section, row, expanded)
     }
 
     pub fn selected_change(&self) -> Option<&Change> {
@@ -827,9 +855,19 @@ impl Scm {
         self.commit(self.commit_at(self.cursor.section, self.cursor.row?)?)
     }
 
-    pub fn open_workspace_commit(&mut self, id: &str, files: CommitFiles) {
+    /// The range of the incoming or outgoing row under the cursor.
+    pub fn selected_range(&self) -> Option<Range> {
+        match self.row_at(self.cursor.section, self.cursor.row?)? {
+            Row::Marker(marker) => self.history.range(marker),
+            _ => None,
+        }
+    }
+
+    /// Opens what a workspace said a commit, keyed by its id, or a range,
+    /// keyed by [`Range::key`], changed.
+    pub fn open_workspace_files(&mut self, key: &str, files: CommitFiles) {
         let previous = self.anchor();
-        self.opened.insert(id.to_owned(), files);
+        self.opened.insert(key.to_owned(), files);
         self.rebuild(previous);
     }
 
@@ -961,13 +999,30 @@ impl Scm {
         self.commit(commit).zip(self.commit_file(commit, index))
     }
 
-    /// The repository-relative path of the change or commit path under the
-    /// cursor.
+    /// The path under an incoming or outgoing row the cursor is on, and the
+    /// range that row stands for.
+    pub fn selected_range_file(&self) -> Option<(Range, &CommitPath)> {
+        let Row::RangeFile { marker, index, .. } =
+            self.row_at(self.cursor.section, self.cursor.row?)?
+        else {
+            return None;
+        };
+        self.history
+            .range(marker)
+            .zip(self.range_file(marker, index))
+    }
+
+    /// The repository-relative path of the change, or of the path under a
+    /// commit or an incoming or outgoing row, the cursor is on.
     pub fn selected_relative(&self) -> Option<&str> {
         self.selected_change()
             .map(|change| change.relative.as_str())
             .or_else(|| {
                 self.selected_commit_file()
+                    .map(|(_, file)| file.relative.as_str())
+            })
+            .or_else(|| {
+                self.selected_range_file()
                     .map(|(_, file)| file.relative.as_str())
             })
     }
@@ -983,6 +1038,28 @@ impl Scm {
         };
         let (old, new) = repo.commit_sides(&commit.id, &file.relative, file.from.as_deref())?;
         Ok(Some((commit.clone(), file.clone(), old, new)))
+    }
+
+    /// The two sides of one path under an incoming or outgoing row, read at
+    /// the range's two ends.
+    pub fn selected_range_file_sides(
+        &self,
+    ) -> Result<Option<(Range, CommitPath, String, String)>, ScmError> {
+        let Some((repo, (range, file))) = self.repo.as_ref().zip(self.selected_range_file()) else {
+            return Ok(None);
+        };
+        let (old, new) = repo.range_sides(
+            &range.base,
+            &range.head,
+            &file.relative,
+            file.from.as_deref(),
+        )?;
+        Ok(Some((
+            range,
+            file.clone(),
+            String::from_utf8_lossy(&old).into_owned(),
+            String::from_utf8_lossy(&new).into_owned(),
+        )))
     }
 
     /// The marks the explorer paints at the end of its rows. A path changed in
@@ -1127,11 +1204,14 @@ impl Scm {
     }
 
     /// What holds the row, which `Left` steps out to: the folder around it, or
-    /// the commit it was listed under. A row at the top level of a change
-    /// section has neither, and the header stands in for it.
+    /// the commit or incoming or outgoing row it was listed under. A row at
+    /// the top level of a change section has neither, and the header stands
+    /// in for it.
     fn parent_of(&self, section: Section, row: usize) -> Option<usize> {
         let depth = match self.row_at(section, row)? {
-            Row::Change { depth, .. } | Row::CommitFile { depth, .. } => depth,
+            Row::Change { depth, .. }
+            | Row::CommitFile { depth, .. }
+            | Row::RangeFile { depth, .. } => depth,
             Row::Directory(index) => self.dir(section, index)?.depth,
             Row::Note(_) => 1,
             Row::Commit(_) | Row::Marker(_) => return None,
@@ -1141,7 +1221,11 @@ impl Scm {
                 .dir_at(section, *candidate)
                 .and_then(|index| self.dir(section, index))
                 .is_some_and(|dir| dir.depth < depth);
-            holds_it || self.commit_at(section, *candidate).is_some()
+            holds_it
+                || matches!(
+                    self.row_at(section, *candidate),
+                    Some(Row::Commit(_) | Row::Marker(_))
+                )
         })
     }
 
@@ -1194,9 +1278,9 @@ impl Scm {
     }
 
     /// The graph's body: every commit and incoming or outgoing row, and under
-    /// each expanded commit the tree of paths it touched. Dir indices are
-    /// shifted as the section's one `dirs` list grows, so a folder row still
-    /// names the folder the pane holds.
+    /// each expanded one the tree of paths it covers. Dir indices are shifted
+    /// as the section's one `dirs` list grows, so a folder row still names the
+    /// folder the pane holds.
     fn graph_rows(&self) -> (Vec<Row>, Vec<Dir>) {
         let mut rows = Vec::with_capacity(self.history.rows().len());
         let mut dirs = Vec::new();
@@ -1204,64 +1288,120 @@ impl Scm {
         for (index, row) in self.history.rows().iter().enumerate() {
             if row.id.is_none() {
                 rows.push(Row::Marker(index));
+                if let Some(key) = self.history.range(index).map(|range| range.key()) {
+                    self.list_files(&mut rows, &mut dirs, &key, |file, depth| Row::RangeFile {
+                        marker: index,
+                        index: file,
+                        depth,
+                    });
+                }
                 continue;
             }
             let Some((commit, entry)) = commits.next() else {
                 break;
             };
             rows.push(Row::Commit(commit));
-            let Some(files) = self.opened.get(&entry.id) else {
-                continue;
-            };
-            if files.files.is_empty() {
-                rows.push(Row::Note(EMPTY_COMMIT));
-                continue;
-            }
-            let paths: Vec<(usize, &str)> = files
-                .files
-                .iter()
-                .enumerate()
-                .map(|(index, file)| (index, file.relative.as_str()))
-                .collect();
-            let scope = commit_scope(&entry.id);
-            let layout = Layout {
-                flat: self.flat,
-                scope: &scope,
-                depth: 1,
-            };
-            let (nodes, found) = tree::rows(&paths, layout, &self.folded);
-            let base = dirs.len();
-            rows.extend(nodes.into_iter().map(|node| match node {
-                Node::Dir(index) => Row::Directory(index + base),
-                Node::Leaf { index, depth } => Row::CommitFile {
+            self.list_files(&mut rows, &mut dirs, &entry.id, |index, depth| {
+                Row::CommitFile {
                     commit,
                     index,
                     depth,
-                },
-            }));
-            dirs.extend(found);
-            if files.truncated {
-                rows.push(Row::Note(CUT_SHORT));
-            }
+                }
+            });
         }
         (rows, dirs)
     }
 
-    /// Reads what a commit changed and opens it, or closes one already open.
-    /// Answers whether the graph changed, which is what tells `Right` on an
-    /// open commit from `Right` on a closed one.
+    /// The tree of paths opened under `key`, if it is open, with `leaf` making
+    /// the row of each path from its index and depth.
+    fn list_files(
+        &self,
+        rows: &mut Vec<Row>,
+        dirs: &mut Vec<Dir>,
+        key: &str,
+        leaf: impl Fn(usize, usize) -> Row,
+    ) {
+        let Some(files) = self.opened.get(key) else {
+            return;
+        };
+        if files.files.is_empty() {
+            rows.push(Row::Note(EMPTY_COMMIT));
+            return;
+        }
+        let paths: Vec<(usize, &str)> = files
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| (index, file.relative.as_str()))
+            .collect();
+        let scope = commit_scope(key);
+        let layout = Layout {
+            flat: self.flat,
+            scope: &scope,
+            depth: 1,
+        };
+        let (nodes, found) = tree::rows(&paths, layout, &self.folded);
+        let base = dirs.len();
+        rows.extend(nodes.into_iter().map(|node| match node {
+            Node::Dir(index) => Row::Directory(index + base),
+            Node::Leaf { index, depth } => leaf(index, depth),
+        }));
+        dirs.extend(found);
+        if files.truncated {
+            rows.push(Row::Note(CUT_SHORT));
+        }
+    }
+
+    /// Whether the commit or incoming or outgoing row at `row` is open.
+    fn row_expanded(&self, section: Section, row: usize) -> bool {
+        match self.row_at(section, row) {
+            Some(Row::Commit(commit)) => self.is_expanded(commit),
+            Some(Row::Marker(marker)) => self.is_range_expanded(marker),
+            _ => false,
+        }
+    }
+
+    /// Opens or closes the commit or incoming or outgoing row at `row`.
+    /// Answers whether the graph changed.
+    fn fold_row(&mut self, section: Section, row: usize, fold: bool) -> bool {
+        match self.row_at(section, row) {
+            Some(Row::Commit(commit)) => self.fold_commit(commit, fold),
+            Some(Row::Marker(marker)) => {
+                let Some(range) = self.history.range(marker) else {
+                    return false;
+                };
+                self.fold_files(range.key(), fold, |repo, _| {
+                    repo.range_files(&range.base, &range.head)
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn fold_commit(&mut self, commit: usize, fold: bool) -> bool {
         let Some(id) = self.commit(commit).map(|entry| entry.id.clone()) else {
             return false;
         };
+        self.fold_files(id, fold, Repo::commit_files)
+    }
+
+    /// Reads what a commit or range changed and opens it under `key`, or
+    /// closes one already open. Answers whether the graph changed, which is
+    /// what tells `Right` on an open row from `Right` on a closed one.
+    fn fold_files(
+        &mut self,
+        key: String,
+        fold: bool,
+        read: impl FnOnce(&Repo, &str) -> Result<CommitFiles, ScmError>,
+    ) -> bool {
         if self.cursor.section == Section::Graph {
             self.follow_cursor();
         }
         if fold {
-            let was_open = self.opened.remove(&id).is_some();
+            let was_open = self.opened.remove(&key).is_some();
             // The folders under it are gone with it, and leaving their keys
             // behind would fold them again the next time it is opened.
-            let scope = commit_scope(&id);
+            let scope = commit_scope(&key);
             self.folded.retain(|path| !path.starts_with(&scope));
             if was_open {
                 let previous = self.anchor();
@@ -1269,14 +1409,14 @@ impl Scm {
             }
             return was_open;
         }
-        if self.opened.contains_key(&id) {
+        if self.opened.contains_key(&key) {
             return false;
         }
         let Some(repo) = &self.repo else {
             return false;
         };
-        match repo.commit_files(&id) {
-            Ok(files) => drop(self.opened.insert(id, files)),
+        match read(repo, &key) {
+            Ok(files) => drop(self.opened.insert(key, files)),
             Err(error) => {
                 self.error = Some(error.to_string());
                 return false;
@@ -1306,9 +1446,11 @@ impl Scm {
     /// it. Reports whether it found one, so a caller can say so rather than
     /// moving the reader somewhere they did not ask to go.
     pub fn reveal_commit(&mut self, id: &str) -> bool {
-        let Some(identity) = (0..self.sections[Section::Graph.index()].rows.len())
-            .filter_map(|row| self.identity(Section::Graph, row))
-            .find(|identity| identity.starts_with(id) || id.starts_with(identity))
+        let Some(identity) = self
+            .log()
+            .iter()
+            .find(|commit| commit.id.starts_with(id) || id.starts_with(&commit.id))
+            .map(|commit| commit.id.clone())
         else {
             return false;
         };
@@ -1343,6 +1485,14 @@ impl Scm {
                 Some(format!(
                     "{}{}",
                     commit_scope(&self.commit(commit)?.id),
+                    file.relative
+                ))
+            }
+            Row::RangeFile { marker, index, .. } => {
+                let file = self.range_file(marker, index)?;
+                Some(format!(
+                    "{}{}",
+                    commit_scope(&self.history.range(marker)?.key()),
                     file.relative
                 ))
             }
@@ -1463,7 +1613,8 @@ fn workspace_path_contains(parent: &WorkspacePath, candidate: &WorkspacePath) ->
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
-/// What a commit's folders and files are keyed under, which keeps the same
+/// What the folders and files under a commit, or under an incoming or
+/// outgoing row by its range's key, are keyed under, which keeps the same
 /// folder in two commits — and in a change section — three separate folds.
 fn commit_scope(id: &str) -> String {
     format!("{id}{SEPARATOR}")
@@ -1471,12 +1622,15 @@ fn commit_scope(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
     use gix::actor::SignatureRef;
     use gix::objs::Tree;
+    use gix::objs::tree::{Entry, EntryKind};
     use tempfile::TempDir;
 
+    use caudra_files::scm::graph::RowKind;
     use caudra_workspace::{
         ResourceId, ScmChangeKind, ScmCommit, ScmRepository, ScmRepositoryRevisions, ScmRevision,
         ScmStatusEntry, WorkspacePath,
@@ -1485,8 +1639,18 @@ mod tests {
 
     use super::{
         CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GRAPH_PAGE,
-        GitMark, History, HistoryCommit, Row, Scm, Section,
+        GitMark, History, HistoryCommit, Row, Scm, Section, Upstream,
     };
+
+    const MINE: &str = "mine";
+    const THEIRS: &str = "theirs";
+    const BASE: &str = "base";
+    const UPSTREAM: &str = "origin/main";
+    const ORIGIN_REF: &str = "refs/remotes/origin/main";
+    const THEIRS_FILE: &str = "theirs.rs";
+    const THEIRS_TEXT: &[u8] = b"fn theirs() {}\n";
+    const WRONG_RANGE: &str =
+        "an incoming or outgoing row does not list the paths its range covers";
 
     /// More than a page of history, and less than two.
     const PAGED_COMMITS: usize = GRAPH_PAGE + GRAPH_PAGE / 4;
@@ -2323,7 +2487,7 @@ mod tests {
         scm.select(Section::Graph, Some(0));
         scm.unfold();
         scm.set_scroll(Section::Graph, MANUAL_TOP, VIEWPORT);
-        scm.open_workspace_commit("f0", touched(&["src/a.rs"]));
+        scm.open_workspace_files("f0", touched(&["src/a.rs"]));
         scm.clamp_scroll(Section::Graph, VIEWPORT);
         assert_eq!(scm.scroll(Section::Graph), MANUAL_TOP, "{WRONG_SCROLL}");
     }
@@ -2626,5 +2790,174 @@ mod tests {
         scm.select(Section::Graph, Some(1));
 
         assert_eq!(scm.scope_len(), 0, "{WRONG_SCOPE}");
+    }
+
+    /// `MINE` checked out a commit ahead of its upstream, which is at `THEIRS`
+    /// a commit ahead of where the two parted.
+    fn diverged() -> Scm {
+        let on_base = |id: &str| Commit {
+            parents: vec![BASE.to_owned()],
+            ..commit(id)
+        };
+        let entries = [on_base(MINE), on_base(THEIRS), commit(BASE)]
+            .into_iter()
+            .map(|commit| HistoryCommit {
+                commit,
+                refs: Vec::new(),
+            })
+            .collect();
+        let upstream = Upstream {
+            name: UPSTREAM.to_owned(),
+            tip: Some(THEIRS.to_owned()),
+            ahead: 1,
+            behind: 1,
+            merge_base: Some(BASE.to_owned()),
+        };
+        let mut scm = Scm {
+            history: History::laid_out(entries, Some(MINE), Some(upstream)),
+            ..Scm::default()
+        };
+        scm.rebuild(None);
+        scm
+    }
+
+    /// The incoming or outgoing row of `kind`, by its index among the graph's
+    /// rows, and the pane row it is drawn on.
+    fn marker(scm: &Scm, kind: RowKind) -> (usize, usize) {
+        let marker = scm
+            .history
+            .rows()
+            .iter()
+            .position(|row| row.kind == kind)
+            .expect("a marker");
+        let at = scm
+            .rows(Section::Graph)
+            .iter()
+            .position(|row| *row == Row::Marker(marker))
+            .expect("a marker row");
+        (marker, at)
+    }
+
+    #[test_case(RowKind::Incoming => (BASE.to_owned(), THEIRS.to_owned()) ; "incoming runs to the upstream's tip")]
+    #[test_case(RowKind::Outgoing => (BASE.to_owned(), MINE.to_owned()) ; "outgoing runs to head")]
+    fn a_marker_stands_for_the_range_from_where_the_two_parted(kind: RowKind) -> (String, String) {
+        let scm = diverged();
+        let range = scm.history.range(marker(&scm, kind).0).expect("a range");
+        (range.base, range.head)
+    }
+
+    #[test]
+    fn an_expanded_marker_nests_the_paths_it_covers_under_itself() {
+        let mut scm = diverged();
+        let (marker, at) = marker(&scm, RowKind::Incoming);
+        let key = scm.history.range(marker).expect("a range").key();
+
+        scm.open_workspace_files(&key, touched(&["src/a.rs"]));
+
+        assert!(scm.is_range_expanded(marker), "{WRONG_RANGE}");
+        assert_eq!(
+            &scm.rows(Section::Graph)[at..at + 3],
+            &[
+                Row::Marker(marker),
+                Row::Directory(0),
+                Row::RangeFile {
+                    marker,
+                    index: 0,
+                    depth: 2
+                },
+            ],
+            "{WRONG_RANGE}"
+        );
+    }
+
+    #[test]
+    fn stepping_out_of_a_path_under_a_marker_lands_on_it_and_folds_it() {
+        let mut scm = diverged();
+        let (marker, at) = marker(&scm, RowKind::Outgoing);
+        let key = scm.history.range(marker).expect("a range").key();
+        scm.open_workspace_files(&key, touched(&["top.rs"]));
+        let closed = scm.rows(Section::Graph).len() - 1;
+        scm.select(Section::Graph, Some(at + 1));
+
+        scm.fold();
+        assert_eq!(scm.cursor().row, Some(at), "{WRONG_STOP}");
+        scm.fold();
+
+        assert!(!scm.is_range_expanded(marker), "{WRONG_RANGE}");
+        assert_eq!(scm.rows(Section::Graph).len(), closed, "{WRONG_RANGE}");
+    }
+
+    #[test]
+    fn a_range_whose_ends_moved_is_forgotten() {
+        let mut scm = diverged();
+        let (marker, _) = marker(&scm, RowKind::Incoming);
+        let key = scm.history.range(marker).expect("a range").key();
+        scm.open_workspace_files(&key, touched(&["top.rs"]));
+
+        scm.history = laid_out(vec![commit(MINE)]);
+        scm.forget_unlisted();
+
+        assert!(scm.opened.is_empty(), "{WRONG_RANGE}");
+    }
+
+    #[test]
+    fn unfolding_the_incoming_row_reads_what_the_upstream_changed() {
+        let dir = TempDir::new().expect("a directory");
+        let repo = gix::init(dir.path()).expect("a repository");
+        let who = SignatureRef {
+            name: "Workbench Test".into(),
+            email: "test@example.invalid".into(),
+            time: "1700000000 +0000",
+        };
+        let tree_of = |name: &str| {
+            let blob = repo.write_blob(THEIRS_TEXT).expect("a blob").detach();
+            let tree = Tree {
+                entries: vec![Entry {
+                    mode: EntryKind::Blob.into(),
+                    filename: name.into(),
+                    oid: blob,
+                }],
+            };
+            repo.write_object(tree).expect("a tree").detach()
+        };
+        let empty = repo.write_object(Tree::empty()).expect("a tree").detach();
+        let base = repo
+            .commit_as(who, who, "HEAD", BASE, empty, None::<gix::ObjectId>)
+            .expect("a commit")
+            .detach();
+        repo.commit_as(who, who, ORIGIN_REF, THEIRS, tree_of(THEIRS_FILE), [base])
+            .expect("a commit");
+        repo.commit_as(who, who, "HEAD", MINE, tree_of("mine.rs"), [base])
+            .expect("a commit");
+        let branch = repo
+            .head_name()
+            .expect("a head")
+            .expect("a branch")
+            .shorten()
+            .to_string();
+        let config = dir.path().join(".git").join("config");
+        let mut text = fs::read_to_string(&config).expect("a config");
+        text.push_str(&format!(
+            "[remote \"origin\"]\n\turl = .\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+             [branch \"{branch}\"]\n\tremote = origin\n\tmerge = refs/heads/{branch}\n"
+        ));
+        fs::write(&config, text).expect("a config written");
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        let (_, at) = marker(&scm, RowKind::Incoming);
+        scm.select(Section::Graph, Some(at));
+
+        assert!(scm.unfold(), "{WRONG_RANGE}");
+        scm.select(Section::Graph, Some(at + 1));
+
+        let (_, file, old, new) = scm
+            .selected_range_file_sides()
+            .expect("a read")
+            .expect("a path");
+        assert_eq!(
+            (file.relative.as_str(), old.as_str(), new.as_bytes()),
+            (THEIRS_FILE, "", THEIRS_TEXT),
+            "{WRONG_RANGE}"
+        );
     }
 }

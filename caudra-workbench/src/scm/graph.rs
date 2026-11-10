@@ -41,6 +41,21 @@ pub struct Stroke {
     pub color: LaneColor,
 }
 
+/// The changes between two commits, which is what an incoming or outgoing row
+/// stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Range {
+    pub base: String,
+    pub head: String,
+}
+
+impl Range {
+    /// What its folds and its open file list are keyed under.
+    pub fn key(&self) -> String {
+        format!("{}..{}", self.base, self.head)
+    }
+}
+
 /// The commits the graph section shows, newest first, with the refs pointing
 /// at each and the rows the layout gave them.
 #[derive(Debug, Default)]
@@ -52,7 +67,7 @@ pub struct History {
     /// The row each commit sits on.
     nodes: Vec<usize>,
     max_lanes: usize,
-    upstream: Option<String>,
+    upstream: Option<Upstream>,
     /// Where the next page of a local history starts.
     next: Option<usize>,
 }
@@ -86,7 +101,7 @@ impl History {
         let mut history = Self {
             commits,
             refs,
-            upstream: upstream.map(|upstream| upstream.name),
+            upstream,
             ..Self::default()
         };
         history.push_rows(layout.rows, layout.max_lanes);
@@ -95,7 +110,7 @@ impl History {
 
     /// Appends the next page of a local history.
     pub fn extend(&mut self, page: GraphPage) {
-        self.upstream = page.upstream.map(|upstream| upstream.name);
+        self.upstream = page.upstream;
         self.next = page.history.next;
         for entry in page.history.commits {
             let mut commit = entry.commit;
@@ -148,7 +163,30 @@ impl History {
 
     /// The branch the checked-out branch tracks, which the incoming row names.
     pub fn upstream(&self) -> Option<&str> {
-        self.upstream.as_deref()
+        self.upstream
+            .as_ref()
+            .map(|upstream| upstream.name.as_str())
+    }
+
+    /// What the incoming or outgoing row `row` stands for: everything from
+    /// where the branch and its upstream parted to the upstream's tip, or to
+    /// `HEAD`.
+    pub fn range(&self, row: usize) -> Option<Range> {
+        let upstream = self.upstream.as_ref()?;
+        let head = match self.rows.get(row)?.kind {
+            RowKind::Incoming => upstream.tip.clone()?,
+            RowKind::Outgoing => self
+                .rows
+                .iter()
+                .find(|row| row.kind == RowKind::Head)?
+                .id
+                .clone()?,
+            _ => return None,
+        };
+        Some(Range {
+            base: upstream.merge_base.clone()?,
+            head,
+        })
     }
 
     pub fn next(&self) -> Option<usize> {

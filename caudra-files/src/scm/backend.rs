@@ -53,6 +53,9 @@ pub struct DiffResult {
 #[derive(Debug, Clone)]
 pub struct CommitFilesResult {
     pub commit: ScmRevision,
+    /// Where a range read starts; `None` for a commit read against its first
+    /// parent.
+    pub base: Option<ScmRevision>,
     pub lines: Vec<ScmDiffLine>,
     pub truncated: bool,
     pub incomplete: bool,
@@ -206,6 +209,27 @@ impl Driver {
         commit: ScmRevision,
         parent: ScmRevision,
     ) -> RequestId {
+        self.tree_files(repository, commit, parent, false)
+    }
+
+    /// What changed from `base` to `head`, which is what an incoming or
+    /// outgoing row stands for.
+    pub fn range_files(
+        &mut self,
+        repository: &ScmRepository,
+        base: ScmRevision,
+        head: ScmRevision,
+    ) -> RequestId {
+        self.tree_files(repository, head, base, true)
+    }
+
+    fn tree_files(
+        &mut self,
+        repository: &ScmRepository,
+        commit: ScmRevision,
+        parent: ScmRevision,
+        range: bool,
+    ) -> RequestId {
         if let Some(request) = self.active_commit.replace(0) {
             self.cancelled.insert(request);
         }
@@ -215,6 +239,7 @@ impl Driver {
         let read = Arc::clone(&self.read);
         let repository = repository.clone();
         self.spawn(async move {
+            let base = range.then(|| parent.clone());
             let target = ScmDiffTarget::Tree {
                 base: parent,
                 target: commit.clone(),
@@ -225,6 +250,7 @@ impl Driver {
                     .await
                     .map(|page| CommitFilesResult {
                         commit,
+                        base,
                         lines: page.lines,
                         truncated: page.truncated,
                         incomplete: page.incomplete,
