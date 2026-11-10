@@ -9,6 +9,11 @@ use std::time::Duration;
 
 use caudra_files::fs::confined::EntryKind;
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
+use caudra_files::scm::ops::{
+    BRANCH_EXISTS, DETACHED, GitOutput, INVALID_BRANCH, INVALID_ID, INVALID_TAG, MESSAGE_REQUIRED,
+    NO_REMOTE, NO_SUCH_STASH, NOTHING_STAGED, ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE,
+    UNRESOLVED, Undone,
+};
 use caudra_files::scm::repo::{
     Commit, GraphPage, HistoryCommit, HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash,
     Upstream,
@@ -29,10 +34,8 @@ use url::form_urlencoded;
 use super::ErrorReply;
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
-    BRANCH_EXISTS, CommandReply, CommitDetail, CommitFile, DETACHED, DiffReply, GRAPH_RANGE,
-    INVALID_BRANCH, INVALID_ID, INVALID_TAG, MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH,
-    NOTHING_STAGED, REF_REQUIRED, ROOT_COMMIT, RefsReply, STASH_CHANGED, STASH_EXCLUSIVE,
-    StashesReply, StatusEntry, StatusReply, UNRESOLVED, UndoReply,
+    CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, REF_REQUIRED, RefsReply, StashesReply,
+    StatusEntry, StatusReply,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -1859,8 +1862,8 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
         "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, unified: None },
-        "command": CommandReply { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },
-        "undo": UndoReply { output: CommandReply { stdout: String::new(), stderr: String::new(), truncated: false }, commit, pushed: true },
+        "command": GitOutput { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },
+        "undo": Undone { output: GitOutput { stdout: String::new(), stderr: String::new(), truncated: false }, commit, pushed: true },
         "error": ErrorReply { error: HOOK_MESSAGE.to_owned() },
         "events": [
             Output::Ready,

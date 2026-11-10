@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::read::SaveError;
+use caudra_files::scm::ops::{OpsError, Refusal};
 use caudra_files::scm::repo::ScmError;
 use http::StatusCode;
 use serde::Serialize;
@@ -57,10 +58,6 @@ impl ApiError {
 
     fn bad(message: impl ToString) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
-    }
-
-    fn conflict(message: impl ToString) -> Self {
-        Self::new(StatusCode::CONFLICT, message)
     }
 }
 
@@ -118,6 +115,21 @@ impl From<ScmError> for ApiError {
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
         Self::new(status, error)
+    }
+}
+
+impl From<OpsError> for ApiError {
+    fn from(error: OpsError) -> Self {
+        let status = match error.refusal() {
+            Refusal::Invalid => StatusCode::BAD_REQUEST,
+            Refusal::Missing => StatusCode::NOT_FOUND,
+            Refusal::Conflict => StatusCode::CONFLICT,
+            Refusal::Failed => StatusCode::UNPROCESSABLE_ENTITY,
+        };
+        match error {
+            OpsError::Scm(error) => error.into(),
+            error => Self::new(status, error),
+        }
     }
 }
 
