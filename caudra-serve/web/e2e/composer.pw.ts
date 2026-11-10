@@ -140,6 +140,7 @@ test("composer shares its server queue, favourites, file context and rewind acro
   })
   await input.press("Enter")
   await expect(page.getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
   expect(
     prompts.find((entry) => entry.prompt.some((block) => block.text === imagePrompt))?.prompt
   ).toContainEqual(
