@@ -12,7 +12,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, GitGraph, GitStatus } from "../../schema"
 import { mountSourceControl, unmountAll } from "../testing"
-import GraphTab from "."
+import GraphTab, { GRAPH_SPLIT } from "."
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -54,6 +54,8 @@ const INCOMING: GitGraph = {
 const COMMAND_OUTPUT = { stdout: "", stderr: "", truncated: false }
 const CHANGED: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false }
 const VIEWPORT_PX = 600
+const STORED_SPLIT = `react-resizable-panels:${GRAPH_SPLIT}-horizontal`
+const SAVED_COMMITS_SIZE = 70
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 const mounted: Root[] = []
 
@@ -290,6 +292,13 @@ test("a search selects the first match, counts the matches, and Enter and Shift+
   await type("nothing like it")
   expect(counter()).toBe("No results")
   expect(box.getAttribute("aria-invalid")).toBe("true")
+})
+
+test("the split between the commits and the details comes back as it was saved", async () => {
+  localStorage.setItem(STORED_SPLIT, JSON.stringify({ commits: SAVED_COMMITS_SIZE, details: 100 - SAVED_COMMITS_SIZE }))
+  await mount()
+
+  expect(document.querySelector<HTMLElement>('[data-panel][id="commits"]')!.style.flexGrow).toBe(String(SAVED_COMMITS_SIZE))
 })
 
 test("opening the graph at a commit selects it", async () => {

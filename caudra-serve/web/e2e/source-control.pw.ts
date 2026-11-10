@@ -14,6 +14,11 @@ const RENAMED = "renamed.ts"
 const TRACKED = "Edit the readme"
 const RELEASE = "v1.0"
 const PATCH = "v1.0.1"
+const TWO_FILES = "Add x and y"
+const HOSTED_REMOTE = "https://github.com/example/demo.git"
+const OPEN_ON_HOST = "Open on github.com"
+const SHALLOW_DEPTH = "2"
+const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -188,4 +193,76 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   await renamed(staged).click()
   await expect(page.getByTestId("diff-tab").filter({ hasText: `a.ts → ${RENAMED}` })).toHaveAttribute("aria-selected", "true")
   expect(errors).toEqual([])
+})
+
+async function openGraph(page: Page, session: string) {
+  await page.goto(`${session}?panel=changes`)
+  await page.getByRole("button", { name: "More Actions…", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Open Graph", exact: true }).click()
+  await expect(page.getByTestId("graph-tab")).toHaveAttribute("aria-selected", "true")
+  return page.getByRole("grid", { name: "Commits", exact: true })
+}
+
+test("a commit opens in a tab of its own, with every file's diff, its parents and its page on the code host", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root, git } = await fixture(`scm-commit-${info.project.name}`)
+  await writeFile(join(root, "x.ts"), "export const x = 1\n")
+  await writeFile(join(root, "y.ts"), "export const y = 1\n")
+  await git("add", ".")
+  await git("commit", "-q", "-m", TWO_FILES)
+  await git("remote", "add", "origin", HOSTED_REMOTE)
+  const head = await git("rev-parse", "HEAD")
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const session = await signIn(page, runtime, root)
+
+  const commits = await openGraph(page, session)
+  const row = (name: string) => commits.getByRole("row", { name, exact: true })
+  await row(TWO_FILES).click()
+  const details = page.getByRole("region", { name: "Commit details", exact: true })
+  await expect(details.getByRole("button", { name: OPEN_ON_HOST, exact: true })).toBeVisible()
+  await row(TWO_FILES).click({ button: "right" })
+  await expect(page.getByRole("menuitem", { name: OPEN_ON_HOST, exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+
+  await commits.focus()
+  await page.keyboard.press("Enter")
+  const commitTab = page.getByTestId("commit-tab").filter({ hasText: TWO_FILES })
+  await expect(commitTab).toHaveAttribute("aria-selected", "true")
+  await expect(commitTab).toContainText(head.slice(0, 7))
+  const header = page.locator('header[aria-label="Commit"]').filter({ visible: true })
+  await expect(header).toContainText(head)
+  const file = (path: string) => page.getByRole("region", { name: path, exact: true }).filter({ visible: true })
+  await expect(file("x.ts").getByLabel("Diff for x.ts")).toBeVisible()
+  await expect(file("y.ts").getByLabel("Diff for y.ts")).toBeVisible()
+  await file("x.ts").getByRole("button", { name: "x.ts", exact: true }).click()
+  await expect(file("x.ts").getByRole("button", { name: "x.ts", exact: true })).toHaveAttribute("aria-expanded", "false")
+  await expect(file("x.ts").getByLabel("Diff for x.ts")).toHaveCount(0)
+
+  await page.context().route("https://github.com/**", route => route.fulfill({ body: "commit page" }))
+  const popup = page.context().waitForEvent("page")
+  await header.getByRole("button", { name: OPEN_ON_HOST, exact: true }).click()
+  await expect.poll(async () => (await popup).url()).toBe(`https://github.com/example/demo/commit/${head}`)
+  await (await popup).close()
+
+  await header.getByRole("button", { name: /^Open parent / }).click()
+  await expect(page.getByTestId("commit-tab").filter({ hasText: MERGE })).toHaveAttribute("aria-selected", "true")
+  expect(errors).toEqual([])
+})
+
+test("a shallow clone notes where its history ends, and Fetch More brings the rest", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root } = await fixture(`scm-origin-${info.project.name}`)
+  const clone = `${root}-shallow`
+  await exec("git", ["clone", "-q", "--depth", SHALLOW_DEPTH, `file://${root}`, clone], { env: runtime.env })
+  const session = await signIn(page, runtime, clone)
+  await page.goto(`${session}?panel=changes`)
+
+  const sidebarGraph = page.getByRole("tree", { name: "Commit graph" })
+  const notice = page.getByRole("note").filter({ hasText: SHALLOW_NOTICE })
+  await expect(notice).toBeVisible()
+  await expect(sidebarGraph.getByRole("treeitem", { name: "Initial commit", exact: true })).toHaveCount(0)
+  await notice.getByRole("button", { name: "Fetch More", exact: true }).click()
+  await expect(notice).toHaveCount(0, { timeout: GIT_TIMEOUT })
+  await expect(sidebarGraph.getByRole("treeitem", { name: "Initial commit", exact: true })).toBeAttached()
 })

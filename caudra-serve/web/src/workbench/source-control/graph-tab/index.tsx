@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { usePanelRef } from "react-resizable-panels"
+import { useDefaultLayout, usePanelRef } from "react-resizable-panels"
 import { cn } from "cn"
 import {
   ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, CloudDownloadIcon, ListFilterIcon, LoaderCircleIcon,
@@ -37,6 +37,8 @@ import { CommitTable } from "./table"
 /** How many pages a search or a jump to a commit reads looking for it before it gives up. */
 const MAX_SEEK_PAGES = 20
 const ALL_SOURCE: GraphQuery = { source: "all" }
+/** The storage id of the split between the commits and the details, which every graph tab shares. */
+export const GRAPH_SPLIT = "caudra-graph-tab-split"
 
 type GraphTabProps = { id: TabId; tab: WorktreeTab }
 
@@ -98,6 +100,8 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const scroll = useRef<HTMLDivElement>(null)
   const searchBox = useRef<HTMLInputElement>(null)
   const details = usePanelRef()
+  const orientation = smallScreen ? "vertical" : "horizontal"
+  const split = useDefaultLayout({ id: `${GRAPH_SPLIT}-${orientation}` })
   const rowPrefix = useId()
   const actions = remoteActions(client, git.run, syncState(refs))
   const busy = !!git.running
@@ -179,7 +183,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <Action label="Toggle Details" onClick={toggleDetails}><PanelRightIcon /></Action>
     </div>
     <GitOutputPanel git={git} />
-    <ResizablePanelGroup orientation={smallScreen ? "vertical" : "horizontal"} className="min-h-0 flex-1">
+    <ResizablePanelGroup orientation={orientation} className="min-h-0 flex-1" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
