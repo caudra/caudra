@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::future::Future;
@@ -56,6 +57,10 @@ const DEVICE_ATTRIBUTES_REQUEST: &[u8] = b"\x1b[c";
 const DEVICE_ATTRIBUTES_REPLY: &[u8] = b"\x1b[?62;22c";
 const OFF_REASON: &str = "linking turned off in the TUI";
 const REVOKED_REASON: &str = "this hub revoked the machine";
+const EVENT_FIELD: &str = "event: ";
+const DATA_FIELD: &str = "data: ";
+const SNAPSHOT_EVENT: &str = "snapshot";
+const STATUS_EVENT: &str = "status";
 const OFF_CODE: u16 = 1008;
 const REVOKED_CODE: u16 = 4003;
 const TIMEOUT: &str = "the native TUI link acceptance test exceeded its deadline";
@@ -683,23 +688,33 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
         .unwrap();
     let mut status = BufReader::new(hub.http.send(request).unwrap().into_body());
     let mut line = String::new();
-    let snapshot: Value = loop {
+    let mut event = String::new();
+    let mut statuses: HashMap<String, Value> = HashMap::new();
+    let held_by = |statuses: &HashMap<String, Value>, pid: u32| {
+        statuses.values().any(|entry| {
+            entry["node"] == node
+                && entry["held_by"]["kind"] == "tui"
+                && entry["held_by"]["pid"] == pid
+        })
+    };
+    while ![first.pid(), second.pid()]
+        .into_iter()
+        .all(|pid| held_by(&statuses, pid))
+    {
         line.clear();
         assert!(status.read_line(&mut line).unwrap() > 0);
-        if let Some(data) = line.strip_prefix("data: ") {
-            break serde_json::from_str(data).unwrap();
+        if let Some(name) = line.strip_prefix(EVENT_FIELD) {
+            event = name.trim_end().to_owned();
+        } else if let Some(data) = line.strip_prefix(DATA_FIELD) {
+            let told: Vec<Value> = match event.as_str() {
+                SNAPSHOT_EVENT => serde_json::from_str(data).unwrap(),
+                STATUS_EVENT => vec![serde_json::from_str(data).unwrap()],
+                _ => Vec::new(),
+            };
+            for entry in told {
+                statuses.insert(entry["session"].as_str().unwrap().to_owned(), entry);
+            }
         }
-    };
-    for pid in [first.pid(), second.pid()] {
-        assert!(
-            snapshot
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["node"] == node
-                    && entry["held_by"]["kind"] == "tui"
-                    && entry["held_by"]["pid"] == pid)
-        );
     }
     drop(status);
     first.command("/link off");
