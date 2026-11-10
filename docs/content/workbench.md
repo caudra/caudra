@@ -193,11 +193,10 @@ If the selected remote directory is not inside a Git repository, this pane shows
 │     one.rs    M │
 │     two.rs    U │
 │ ▾ GRAPH         │
-│ ● ▾ 4f2a1c fix  │
-│ │   src/        │
-│ │     one.rs  M │
-│ ◉ ▸ 91be07 merg │
-│ │○▸ 0cd334 wip  │
+│ ◆   ▸ 4f2a1c fix│
+│ ◉─╮ ▸ 91be07 me…│
+│ │ ● ▸ 0cd334 wip│
+│ ●─╯ ▸ 5e1d2a in…│
 └─────────────────┘
 ```
 
@@ -209,11 +208,13 @@ Drag a header to resize the section above it, and click one to fold that section
 
 All three sections nest paths as folders. A folder with one child is joined onto its parent, so `src/main/rust` is one row rather than three. `T` switches them to flat full paths, and the `TREE` or `FLAT` label on the right of the sidebar header does the same with the mouse.
 
-Rows in `GRAPH` carry a rail glyph: `●` for a commit on the chain of first parents, `◉` for a merge, and `│○` for a commit a merge brought in. The rail is one lane wide, so it says where a commit sits against the first-parent chain rather than drawing every branch.
+`GRAPH` shows the history of `HEAD` and of the branch it tracks, one lane per line of history. `◆` marks the commit `HEAD` is on, `◉` a merge, and `●` any other commit. Each line keeps one colour: one for the checked-out branch, one for the branch it tracks, one below the commit where they split, and five more that other lines take in turn. When both branches have new commits, an `↑ Outgoing changes` row sits above `HEAD` and a `↓ Incoming changes` row sits above the commit where they split.
+
+The lanes take at most a third of the row. Past that, the last lane stands for the rest and shows `…`, or the commit's own mark when the commit sits in a hidden lane. Branches and tags that point at a commit follow its subject, such as `[main]` or `[v1.0]`, and `+2` counts the ones without room. The graph reads 200 commits at a time and reads the next 200 as the cursor or scroll nears the end.
 
 `Enter` on a commit opens it into the paths it changed, laid out as a tree under it and marked with the same git letters the change sections use. `Enter` on one of those paths opens the diff for that path alone, read against the commit's first parent. Only the path you open is read, so a commit touching hundreds of files costs one tree walk to list and one file to show. The listing stops at 100 paths and says so.
 
-Each row shows only the commit subject. A commit with a longer message has a `¶` after its subject. `D` on a commit opens the whole message as a read-only tab: the hash, who wrote it and when, the parents it was built on, the message laid out as it was written, and the paths it touched. The tab is ordinary text, so `Ctrl+F` searches it and `Ctrl+C` copies from it. Long lines are left alone rather than rewrapped, because a message may hold a code fence or a table. `Ctrl+X z` wraps them if you prefer.
+Each row shows only the commit subject. A commit with a longer message has a `¶` after its subject. `D` on a commit opens the whole message as a read-only tab: the hash, the branches and tags pointing at it, who wrote it and when, the parents it was built on, the message laid out as it was written, and the paths it touched. The tab is ordinary text, so `Ctrl+F` searches it and `Ctrl+C` copies from it. Long lines are left alone rather than rewrapped, because a message may hold a code fence or a table. `Ctrl+X z` wraps them if you prefer.
 
 Clicking a closed commit does both at once: it lists the paths and opens the message. Clicking an open one only closes it, and leaves whatever tab you are reading where it is.
 

@@ -50,6 +50,25 @@ pub(crate) fn styles() -> WorkbenchStyles {
         match_highlight_selected: t.item_match_selected,
         current_match: t.item_selected,
         agent_touched: t.accent,
+        graph_current: ink(t.accent),
+        graph_remote: ink(t.active),
+        graph_base: Style::new().fg(t.mode_plan),
+        graph_palette: [
+            ink(t.tool_success),
+            ink(t.tool_path),
+            Style::new().fg(t.mode_bash),
+            ink(t.panel_title),
+            ink(t.error),
+        ],
+    }
+}
+
+/// Only the colour of a theme role, so a graph line borrows a hue without the
+/// weight or band the role carries elsewhere.
+fn ink(style: Style) -> Style {
+    Style {
+        fg: style.fg,
+        ..Style::new()
     }
 }
 

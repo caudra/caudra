@@ -27,8 +27,8 @@ use caudra_workspace::{
 
 use crate::fs::tree::GitMark;
 use diff::DiffSides;
-use graph::Rail;
-use repo::{Change, Commit, CommitFiles, CommitPath, Repo, ScmError};
+use graph::History;
+use repo::{Change, Commit, CommitFiles, CommitPath, HistorySource, Ref, Repo, ScmError};
 use tree::{Dir, Layout, Node, SEPARATOR};
 
 /// The body rows a section asks for before the frame has any say. Eight lists a
@@ -48,6 +48,11 @@ const MAX_WARNINGS: usize = 4;
 const EMPTY_COMMIT: &str = "no files changed";
 /// What an expanded commit says when its walk hit the per-commit cap.
 const CUT_SHORT: &str = "more files not listed";
+/// Commits a local graph reads at a time.
+const GRAPH_PAGE: usize = 200;
+/// How close to the end of the loaded graph the cursor or the scroll gets
+/// before the next page is read.
+const GRAPH_PREFETCH: usize = 20;
 
 /// One band of the pane. The declaration order is the order they are stacked,
 /// which is the order [`Section::ALL`] and every layout pass walk them in.
@@ -101,6 +106,9 @@ pub enum Row {
     },
     /// One line an expanded commit has to say for itself instead of a path.
     Note(&'static str),
+    /// The incoming or outgoing row of the graph, by its index among the
+    /// graph's rows.
+    Marker(usize),
 }
 
 /// Where the pane's one cursor is. `row` is `None` on the section's header,
@@ -167,8 +175,7 @@ pub struct Scm {
     workspace_repo: Option<ScmRepository>,
     workspace_status: Vec<ScmStatusEntry>,
     changes: Vec<Change>,
-    log: Vec<Commit>,
-    rails: Vec<Rail>,
+    history: History,
     sections: [SectionState; Section::COUNT],
     cursor: Cursor,
     /// Folders the reader closed, keyed on the repository-relative path. Shared
@@ -237,26 +244,26 @@ impl Scm {
         self.warnings = snapshot.warnings;
         self.error = None;
         self.changes = workspace_changes(&self.workspace_status);
-        self.log = snapshot
-            .commits
-            .into_iter()
-            .map(|commit| Commit {
-                id: commit.id.as_str().to_owned(),
-                summary: commit.summary,
-                body: commit.body,
-                author: commit.author_name,
-                email: commit.author_email,
-                committed: commit.committed_unix_seconds,
-                parents: commit
-                    .parents
-                    .into_iter()
-                    .map(|parent| parent.as_str().to_owned())
-                    .collect(),
-            })
-            .collect();
-        self.rails = graph::rails(&self.log);
-        self.opened
-            .retain(|id, _| self.log.iter().any(|commit| &commit.id == id));
+        self.history = History::laid_out(
+            snapshot
+                .commits
+                .into_iter()
+                .map(|commit| Commit {
+                    id: commit.id.as_str().to_owned(),
+                    summary: commit.summary,
+                    body: commit.body,
+                    author: commit.author_name,
+                    email: commit.author_email,
+                    committed: commit.committed_unix_seconds,
+                    parents: commit
+                        .parents
+                        .into_iter()
+                        .map(|parent| parent.as_str().to_owned())
+                        .collect(),
+                })
+                .collect(),
+        );
+        self.forget_unlisted_commits();
         self.rebuild(previous);
         if self.cursor.row.is_none() {
             self.select_first_row();
@@ -316,19 +323,46 @@ impl Scm {
             }
         }
         if graph && !self.sections[Section::Graph.index()].collapsed {
-            match repo.log() {
-                Ok(log) => self.log = log,
+            // As many commits as were showing, so a refresh never takes back
+            // the pages the reader scrolled into.
+            match read_history(repo, self.history.len().max(GRAPH_PAGE)) {
+                Ok(history) => self.history = history,
                 Err(error) => {
-                    self.log.clear();
+                    self.history = History::default();
                     self.error = Some(error.to_string());
                 }
             }
         }
-        self.rails = graph::rails(&self.log);
-        // A commit that has fallen out of the window has no row to hang its
-        // files off, so its read is dropped rather than kept forever.
+        self.forget_unlisted_commits();
+        self.rebuild(previous);
+    }
+
+    /// A commit that has fallen out of the graph has no row to hang its files
+    /// off, so its read is dropped rather than kept forever.
+    fn forget_unlisted_commits(&mut self) {
+        let commits = self.history.commits();
         self.opened
-            .retain(|id, _| self.log.iter().any(|commit| &commit.id == id));
+            .retain(|id, _| commits.iter().any(|commit| &commit.id == id));
+    }
+
+    /// Reads the next page of a local graph once `reach`, a row the reader can
+    /// see or has selected, comes near the end of what is loaded.
+    fn extend_graph(&mut self, reach: usize) {
+        let state = &self.sections[Section::Graph.index()];
+        if state.collapsed || reach.saturating_add(GRAPH_PREFETCH) < state.rows.len() {
+            return;
+        }
+        let (Some(repo), Some(next)) = (&self.repo, self.history.next()) else {
+            return;
+        };
+        match repo.graph(&HistorySource::Auto, next, GRAPH_PAGE) {
+            Ok(page) => self.history.extend(page),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        }
+        let previous = self.anchor();
         self.rebuild(previous);
     }
 
@@ -443,17 +477,28 @@ impl Scm {
     }
 
     pub fn commit(&self, index: usize) -> Option<&Commit> {
-        self.log.get(index)
+        self.history.commits().get(index)
     }
 
     /// The graph's commits, newest first. Read by the host to answer for a
     /// `#hash` in the composer, which needs the same history the pane shows.
     pub fn log(&self) -> &[Commit] {
-        &self.log
+        self.history.commits()
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn refs(&self, id: &str) -> &[Ref] {
+        self.log()
+            .iter()
+            .position(|commit| commit.id == id)
+            .map_or(&[], |index| self.history.refs(index))
     }
 
     pub fn commit_file(&self, commit: usize, index: usize) -> Option<&CommitPath> {
-        let id = &self.log.get(commit)?.id;
+        let id = &self.commit(commit)?.id;
         self.opened.get(id)?.files.get(index)
     }
 
@@ -466,13 +511,16 @@ impl Scm {
     /// Whether a commit is showing what it changed, which is what its row's
     /// fold marker says.
     pub fn is_expanded(&self, commit: usize) -> bool {
-        self.log
-            .get(commit)
+        self.commit(commit)
             .is_some_and(|entry| self.opened.contains_key(&entry.id))
     }
 
-    pub fn rail(&self, index: usize) -> Option<Rail> {
-        self.rails.get(index).copied()
+    /// The commit a graph row is listed under: the commit on the row itself,
+    /// or the nearest above it.
+    pub fn owner(&self, row: usize) -> Option<usize> {
+        (0..=row)
+            .rev()
+            .find_map(|candidate| self.commit_at(Section::Graph, candidate))
     }
 
     /// Whether every section has nothing to list, which is when the pane says
@@ -498,7 +546,7 @@ impl Scm {
         }
         // The log is only walked while the graph is open, so opening it is the
         // moment that walk has to happen.
-        if !collapsed && section == Section::Graph && (was_collapsed || self.log.is_empty()) {
+        if !collapsed && section == Section::Graph && (was_collapsed || self.log().is_empty()) {
             self.refresh();
         }
         self.follow_cursor();
@@ -526,6 +574,7 @@ impl Scm {
             .unwrap_or_default();
         self.cursor = stops[current.saturating_add_signed(delta).min(last)];
         self.follow_cursor();
+        self.extend_under_cursor();
     }
 
     pub fn select_first(&mut self) {
@@ -536,6 +585,17 @@ impl Scm {
     pub fn select_last(&mut self) {
         self.cursor = self.stops().last().copied().unwrap_or_default();
         self.follow_cursor();
+        self.extend_under_cursor();
+    }
+
+    fn extend_under_cursor(&mut self) {
+        if let Cursor {
+            section: Section::Graph,
+            row: Some(row),
+        } = self.cursor
+        {
+            self.extend_graph(row);
+        }
     }
 
     /// Puts the cursor on the first row of the first section that has one,
@@ -647,6 +707,10 @@ impl Scm {
         state.follow_pending = false;
         let max = state.rows.len().saturating_sub(viewport);
         state.scroll = state.scroll.saturating_add_signed(delta).min(max);
+        if section == Section::Graph {
+            let bottom = state.scroll + viewport;
+            self.extend_graph(bottom);
+        }
     }
 
     pub fn set_scroll(&mut self, section: Section, top: usize, viewport: usize) {
@@ -734,8 +798,7 @@ impl Scm {
     }
 
     pub fn selected_commit(&self) -> Option<&Commit> {
-        let index = self.commit_at(self.cursor.section, self.cursor.row?)?;
-        self.log.get(index)
+        self.commit(self.commit_at(self.cursor.section, self.cursor.row?)?)
     }
 
     pub fn open_workspace_commit(&mut self, id: &str, files: CommitFiles) {
@@ -864,7 +927,7 @@ impl Scm {
         else {
             return None;
         };
-        self.log.get(commit).zip(self.commit_file(commit, index))
+        self.commit(commit).zip(self.commit_file(commit, index))
     }
 
     /// The two sides of that one path, read against the commit's first parent.
@@ -1030,7 +1093,7 @@ impl Scm {
             Row::Change { depth, .. } | Row::CommitFile { depth, .. } => depth,
             Row::Directory(index) => self.dir(section, index)?.depth,
             Row::Note(_) => 1,
-            Row::Commit(_) => return None,
+            Row::Commit(_) | Row::Marker(_) => return None,
         };
         (0..row).rev().find(|candidate| {
             let holds_it = self
@@ -1069,7 +1132,7 @@ impl Scm {
         }
         let (rows, dirs) = self.graph_rows();
         let graph = &mut self.sections[Section::Graph.index()];
-        graph.count = self.log.len();
+        graph.count = self.history.len();
         graph.rows = rows;
         graph.dirs = dirs;
 
@@ -1089,13 +1152,22 @@ impl Scm {
         self.clamp_cursor();
     }
 
-    /// The graph's body: every commit, and under each expanded one the tree of
-    /// paths it touched. Dir indices are shifted as the section's one `dirs`
-    /// list grows, so a folder row still names the folder the pane holds.
+    /// The graph's body: every commit and incoming or outgoing row, and under
+    /// each expanded commit the tree of paths it touched. Dir indices are
+    /// shifted as the section's one `dirs` list grows, so a folder row still
+    /// names the folder the pane holds.
     fn graph_rows(&self) -> (Vec<Row>, Vec<Dir>) {
-        let mut rows = Vec::with_capacity(self.log.len());
+        let mut rows = Vec::with_capacity(self.history.rows().len());
         let mut dirs = Vec::new();
-        for (commit, entry) in self.log.iter().enumerate() {
+        let mut commits = self.log().iter().enumerate();
+        for (index, row) in self.history.rows().iter().enumerate() {
+            if row.id.is_none() {
+                rows.push(Row::Marker(index));
+                continue;
+            }
+            let Some((commit, entry)) = commits.next() else {
+                break;
+            };
             rows.push(Row::Commit(commit));
             let Some(files) = self.opened.get(&entry.id) else {
                 continue;
@@ -1138,7 +1210,7 @@ impl Scm {
     /// Answers whether the graph changed, which is what tells `Right` on an
     /// open commit from `Right` on a closed one.
     fn fold_commit(&mut self, commit: usize, fold: bool) -> bool {
-        let Some(id) = self.log.get(commit).map(|entry| entry.id.clone()) else {
+        let Some(id) = self.commit(commit).map(|entry| entry.id.clone()) else {
             return false;
         };
         if self.cursor.section == Section::Graph {
@@ -1177,7 +1249,7 @@ impl Scm {
     /// Opens a commit by id rather than by row, so the detail tab and the
     /// graph share one read of what it changed.
     pub fn expand_commit(&mut self, id: &str) {
-        if let Some(index) = self.log.iter().position(|commit| commit.id == id) {
+        if let Some(index) = self.log().iter().position(|commit| commit.id == id) {
             self.fold_commit(index, false);
         }
     }
@@ -1224,16 +1296,16 @@ impl Scm {
         match self.row_at(section, row)? {
             Row::Change { index, .. } => Some(self.changes.get(index)?.relative.clone()),
             Row::Directory(index) => Some(self.dir(section, index)?.path.clone()),
-            Row::Commit(index) => Some(self.log.get(index)?.id.clone()),
+            Row::Commit(index) => Some(self.commit(index)?.id.clone()),
             Row::CommitFile { commit, index, .. } => {
                 let file = self.commit_file(commit, index)?;
                 Some(format!(
                     "{}{}",
-                    commit_scope(&self.log.get(commit)?.id),
+                    commit_scope(&self.commit(commit)?.id),
                     file.relative
                 ))
             }
-            Row::Note(_) => None,
+            Row::Note(_) | Row::Marker(_) => None,
         }
     }
 
@@ -1252,6 +1324,19 @@ impl Scm {
             _ => None,
         };
     }
+}
+
+/// The first `count` commits of the history of `HEAD` and its upstream, or all
+/// of it when it is shorter, read a page at a time.
+fn read_history(repo: &Repo, count: usize) -> Result<History, ScmError> {
+    let mut history = History::default();
+    history.extend(repo.graph(&HistorySource::Auto, 0, count)?);
+    while let Some(next) = history.next()
+        && history.len() < count
+    {
+        history.extend(repo.graph(&HistorySource::Auto, next, count - history.len())?);
+    }
+    Ok(history)
 }
 
 fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
@@ -1335,6 +1420,10 @@ fn commit_scope(id: &str) -> String {
 mod tests {
     use std::path::PathBuf;
 
+    use gix::actor::SignatureRef;
+    use gix::objs::Tree;
+    use tempfile::TempDir;
+
     use caudra_workspace::{
         ResourceId, ScmChangeKind, ScmCommit, ScmRepository, ScmRepositoryRevisions, ScmRevision,
         ScmStatusEntry, WorkspacePath,
@@ -1342,9 +1431,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GitMark, Row,
-        Scm, Section, graph,
+        CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GRAPH_PAGE,
+        GitMark, History, Row, Scm, Section,
     };
+
+    /// More than a page of history, and less than two.
+    const PAGED_COMMITS: usize = GRAPH_PAGE + GRAPH_PAGE / 4;
+    const WRONG_PAGES: &str = "the graph did not read the pages of history it was walked into";
 
     const WRONG_STOP: &str = "the cursor is not where walking the pane should have put it";
     const SELECTION_LOST: &str = "the cursor must stay on the change it was on";
@@ -1884,7 +1977,8 @@ mod tests {
                 })
                 .collect(),
         );
-        scm.log = (0..SCROLL_ROWS).map(|n| commit(&format!("f{n}"))).collect();
+        scm.history =
+            History::laid_out((0..SCROLL_ROWS).map(|n| commit(&format!("f{n}"))).collect());
         scm.rebuild(None);
         scm
     }
@@ -2092,7 +2186,7 @@ mod tests {
         let previous = scm.anchor();
         scm.changes
             .retain(|change| (0..rows).any(|n| change.relative == format!("f{n}.rs")));
-        scm.log.truncate(rows);
+        scm.history = History::laid_out(scm.log()[..rows].to_vec());
         scm.rebuild(previous);
         for section in Section::ALL {
             scm.clamp_scroll(section, viewport);
@@ -2113,7 +2207,7 @@ mod tests {
     fn workspace_refresh_keeps_manual_scroll_even_when_selecting_a_first_row(row: Option<usize>) {
         let mut scm = scrollable();
         let mut snapshot = commit_snapshot(
-            scm.log
+            scm.log()
                 .iter()
                 .map(|commit| ScmCommit {
                     id: scm_revision(&commit.id),
@@ -2265,11 +2359,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn walking_to_the_end_of_the_graph_reads_the_next_page_and_a_refresh_keeps_it() {
+        let dir = TempDir::new().expect("a directory");
+        let repo = gix::init(dir.path()).expect("a repository");
+        let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
+        let who = SignatureRef {
+            name: "Workbench Test".into(),
+            email: "test@example.invalid".into(),
+            time: "1700000000 +0000",
+        };
+        let mut parent = None;
+        for index in 0..PAGED_COMMITS {
+            let message = format!("commit {index}");
+            parent = Some(
+                repo.commit_as(who, who, "HEAD", message, tree, parent)
+                    .expect("a commit")
+                    .detach(),
+            );
+        }
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        assert_eq!(scm.log().len(), GRAPH_PAGE, "{WRONG_PAGES}");
+
+        scm.select_last();
+        assert_eq!(scm.log().len(), PAGED_COMMITS, "{WRONG_PAGES}");
+
+        scm.refresh();
+        assert_eq!(scm.log().len(), PAGED_COMMITS, "{WRONG_PAGES}");
+    }
+
     /// A graph of two commits, each having touched the same folder, with
     /// `opened` standing in for the reads a repository would have answered.
     fn graph(opened: &[(&str, CommitFiles)]) -> Scm {
         let mut scm = Scm {
-            log: vec![commit(ONE), commit(TWO)],
+            history: History::laid_out(vec![commit(ONE), commit(TWO)]),
             opened: opened
                 .iter()
                 .map(|(id, files)| {
@@ -2284,7 +2408,6 @@ mod tests {
                 .collect(),
             ..Scm::default()
         };
-        scm.rails = graph::rails(&scm.log);
         scm.rebuild(None);
         scm
     }

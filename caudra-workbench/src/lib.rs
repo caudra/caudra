@@ -4034,7 +4034,11 @@ impl Workbench {
     }
 
     fn push_commit_detail(&mut self, commit: &Commit) {
-        let rendered = scm::commit::detail(commit, self.scm.commit_files(&commit.id));
+        let rendered = scm::commit::detail(
+            commit,
+            self.scm.refs(&commit.id),
+            self.scm.commit_files(&commit.id),
+        );
         let Some(path) = self.commit_detail_path(&commit.id) else {
             return;
         };

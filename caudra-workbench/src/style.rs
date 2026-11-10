@@ -4,9 +4,13 @@
 //! and would be a circular dependency, so it builds this struct instead and
 //! hands it over whenever the theme generation moves.
 
+use caudra_files::scm::graph::{LaneColor, PALETTE_SIZE};
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::editor::text_field::FieldStyles;
+
+/// One style per accent colour the graph layout hands out.
+pub const GRAPH_PALETTE: usize = PALETTE_SIZE as usize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkbenchStyles {
@@ -45,9 +49,27 @@ pub struct WorkbenchStyles {
     /// The match the cursor is on, told apart from the rest of them.
     pub current_match: Style,
     pub agent_touched: Style,
+    /// The checked-out branch's line in the commit graph.
+    pub graph_current: Style,
+    /// The line of the branch the checked-out branch tracks.
+    pub graph_remote: Style,
+    /// The shared line below where the two diverged.
+    pub graph_base: Style,
+    /// The colours every other line takes in turn.
+    pub graph_palette: [Style; GRAPH_PALETTE],
 }
 
 impl WorkbenchStyles {
+    /// The style a line of the commit graph is drawn in.
+    pub fn lane(&self, color: LaneColor) -> Style {
+        match color {
+            LaneColor::Current => self.graph_current,
+            LaneColor::Remote => self.graph_remote,
+            LaneColor::Base => self.graph_base,
+            LaneColor::Palette(index) => self.graph_palette[usize::from(index) % GRAPH_PALETTE],
+        }
+    }
+
     /// A one-line field in the buffer's own caret and selection, so typing
     /// anywhere in the workbench looks like typing in a file.
     pub fn field(&self) -> FieldStyles {
@@ -97,6 +119,17 @@ impl Default for WorkbenchStyles {
             match_highlight_selected: Style::default().fg(Color::Black).bg(Color::Yellow),
             current_match: Style::default().fg(Color::Black).bg(Color::Cyan),
             agent_touched: Style::default().fg(Color::Magenta),
+            graph_current: Style::default().fg(Color::Cyan),
+            graph_remote: Style::default().fg(Color::Blue),
+            graph_base: Style::default().fg(Color::Magenta),
+            graph_palette: [
+                Color::Green,
+                Color::Yellow,
+                Color::LightBlue,
+                Color::LightMagenta,
+                Color::Red,
+            ]
+            .map(|color| Style::default().fg(color)),
         }
     }
 }

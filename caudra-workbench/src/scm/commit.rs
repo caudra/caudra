@@ -14,7 +14,7 @@
 use jiff::{Timestamp, tz::TimeZone};
 
 use super::diff::Diff;
-use super::repo::{Commit, CommitFiles};
+use super::repo::{Commit, CommitFiles, Ref};
 use super::{CUT_SHORT, EMPTY_COMMIT};
 use crate::editor::DiffKind;
 
@@ -26,6 +26,8 @@ const AUTHOR_LABEL: &str = "Author: ";
 const DATE_LABEL: &str = "Date:   ";
 const PARENT_LABEL: &str = "Parent: ";
 const PARENT_GAP: &str = " ";
+const REFS_LABEL: &str = "Refs:   ";
+const REFS_GAP: &str = ", ";
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S %:z";
 const UNKNOWN_DATE: &str = "unknown";
 /// What the file section says when the walk that would have filled it has not
@@ -34,9 +36,19 @@ const UNKNOWN_DATE: &str = "unknown";
 const FILES_PENDING: &str = "files not listed yet";
 const ONE_FILE: &str = "1 file changed";
 
-pub fn detail(commit: &Commit, files: Option<&CommitFiles>) -> Diff {
+pub fn detail(commit: &Commit, refs: &[Ref], files: Option<&CommitFiles>) -> Diff {
     let mut diff = Diff::default();
     diff.push(format!("{TITLE}{}", commit.id), DiffKind::Header);
+    if !refs.is_empty() {
+        let names: Vec<&str> = refs
+            .iter()
+            .map(|reference| reference.name.as_str())
+            .collect();
+        diff.push(
+            format!("{REFS_LABEL}{}", names.join(REFS_GAP)),
+            DiffKind::Header,
+        );
+    }
     diff.push(
         format!("{AUTHOR_LABEL}{} <{}>", commit.author, commit.email),
         DiffKind::Header,
@@ -108,11 +120,11 @@ fn date(seconds: i64) -> String {
 mod tests {
     use super::{
         AUTHOR_LABEL, CUT_SHORT, Commit, CommitFiles, EMPTY_COMMIT, FILES_PENDING, ONE_FILE,
-        PARENT_GAP, PARENT_LABEL, TITLE, detail,
+        PARENT_GAP, PARENT_LABEL, REFS_GAP, REFS_LABEL, Ref, TITLE, detail,
     };
     use crate::editor::DiffKind;
     use crate::fs::tree::GitMark;
-    use crate::scm::repo::CommitPath;
+    use crate::scm::repo::{CommitPath, RefKind};
 
     const SUBJECT: &str = "rewrite the scheduler";
     const BODY: &str = "The old one woke every tick.\n\nSigned-off-by: A <a@example.com>";
@@ -122,6 +134,8 @@ mod tests {
     const AUTHOR: &str = "Ada";
     const EMAIL: &str = "ada@example.com";
     const FILE: &str = "src/main.rs";
+    const BRANCH: &str = "main";
+    const TAG: &str = "v1.0";
     const MISSING_LINE: &str = "the detail does not say what the commit says";
     const STRAY_LINE: &str = "the detail says something the commit does not";
 
@@ -152,7 +166,7 @@ mod tests {
 
     #[test]
     fn the_detail_names_the_commit_and_lays_its_message_out_whole() {
-        let rendered = detail(&commit(Some(BODY), &[PARENT]), Some(&files(1, false)));
+        let rendered = detail(&commit(Some(BODY), &[PARENT]), &[], Some(&files(1, false)));
         let lines = rendered.lines();
 
         assert!(lines.contains(&format!("{TITLE}{ID}")), "{MISSING_LINE}");
@@ -167,8 +181,35 @@ mod tests {
     }
 
     #[test]
+    fn the_detail_lists_the_refs_pointing_at_the_commit_and_none_when_there_are_none() {
+        let refs = [
+            Ref {
+                kind: RefKind::Head,
+                name: BRANCH.to_owned(),
+            },
+            Ref {
+                kind: RefKind::Tag,
+                name: TAG.to_owned(),
+            },
+        ];
+        let named = detail(&commit(None, &[PARENT]), &refs, None);
+        assert!(
+            named
+                .lines()
+                .contains(&format!("{REFS_LABEL}{BRANCH}{REFS_GAP}{TAG}")),
+            "{MISSING_LINE}"
+        );
+
+        let bare = detail(&commit(None, &[PARENT]), &[], None);
+        assert!(
+            !bare.lines().iter().any(|line| line.starts_with(REFS_LABEL)),
+            "{STRAY_LINE}"
+        );
+    }
+
+    #[test]
     fn a_subject_only_commit_renders_no_body() {
-        let rendered = detail(&commit(None, &[PARENT]), Some(&files(1, false)));
+        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(1, false)));
 
         assert_eq!(
             rendered
@@ -183,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_merge_names_both_parents_and_a_root_commit_names_none() {
-        let merge = detail(&commit(None, &[PARENT, OTHER_PARENT]), None);
+        let merge = detail(&commit(None, &[PARENT, OTHER_PARENT]), &[], None);
         assert!(
             merge
                 .lines()
@@ -191,7 +232,7 @@ mod tests {
             "{MISSING_LINE}"
         );
 
-        let root = detail(&commit(None, &[]), None);
+        let root = detail(&commit(None, &[]), &[], None);
         assert!(
             !root
                 .lines()
@@ -203,7 +244,7 @@ mod tests {
 
     #[test]
     fn the_file_list_carries_its_marks_and_says_when_it_was_cut_short() {
-        let rendered = detail(&commit(None, &[PARENT]), Some(&files(2, true)));
+        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(2, true)));
         let lines = rendered.lines();
 
         assert!(
@@ -219,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_commit_that_touched_one_path_counts_it_in_the_singular() {
-        let rendered = detail(&commit(None, &[PARENT]), Some(&files(1, false)));
+        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(1, false)));
 
         assert!(
             rendered.lines().contains(&ONE_FILE.to_owned()),
@@ -229,7 +270,7 @@ mod tests {
 
     #[test]
     fn a_commit_that_touched_nothing_says_so_rather_than_listing_nothing() {
-        let rendered = detail(&commit(None, &[PARENT]), Some(&files(0, false)));
+        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(0, false)));
 
         assert!(
             rendered.lines().contains(&EMPTY_COMMIT.to_owned()),
@@ -239,7 +280,7 @@ mod tests {
 
     #[test]
     fn a_commit_whose_paths_have_not_arrived_says_so() {
-        let rendered = detail(&commit(None, &[PARENT]), None);
+        let rendered = detail(&commit(None, &[PARENT]), &[], None);
 
         assert!(
             rendered.lines().contains(&FILES_PENDING.to_owned()),
@@ -249,7 +290,7 @@ mod tests {
 
     #[test]
     fn the_header_block_is_marked_apart_from_the_message() {
-        let rendered = detail(&commit(Some(BODY), &[PARENT]), Some(&files(1, false)));
+        let rendered = detail(&commit(Some(BODY), &[PARENT]), &[], Some(&files(1, false)));
         let subject = rendered
             .rows
             .iter()

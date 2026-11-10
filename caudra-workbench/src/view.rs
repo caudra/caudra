@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 
+use caudra_files::scm::graph::RowKind;
 use caudra_grab::grab_scope;
 use caudra_highlight::StyledSegment;
 use ratatui::Frame;
@@ -24,8 +25,8 @@ use crate::fs::backend::WorkbenchPath;
 use crate::fs::tree::{GitMark, Row as TreeRow};
 use crate::menu::{Item, Menu};
 use crate::scm::diff::DiffRow;
-use crate::scm::graph::Rail;
-use crate::scm::repo::{Change, Commit, CommitPath};
+use crate::scm::graph::{self, History, LANE_WIDTH, Stroke};
+use crate::scm::repo::{Change, CommitPath, Ref, RefKind};
 use crate::scm::tree::{Dir, SEPARATOR};
 use crate::scm::{Row as ScmRow, Scm, Section};
 use crate::scroll::ScrollHint;
@@ -54,15 +55,18 @@ const REGEX_TOGGLE: &str = ".*";
 /// Every workbench field has a label beside it to say what it wants instead.
 const NO_PLACEHOLDER: &str = "";
 const SUMMARY_GAP: &str = " ";
-/// The two-column rail down the left of the graph. A commit on the chain of
-/// first parents sits on the trunk, one a merge brought in hangs beside it.
-const RAIL_TRUNK: &str = "\u{25cf} ";
-const RAIL_MERGE: &str = "\u{25c9} ";
-const RAIL_SIDE: &str = "\u{2502}\u{25cb}";
-/// The rail under an expanded commit, which keeps drawing the lines still live
-/// beside it so its files do not leave a hole in the graph column.
-const RAIL_UNDER_TRUNK: &str = "\u{2502} ";
-const RAIL_UNDER_SIDE: &str = "\u{2502}\u{2502}";
+/// The graph column never takes more than this fraction of a row: past it,
+/// lanes fold into one slot rather than squeeze the summary.
+const GRAPH_SHARE: usize = 3;
+/// The least of a commit row's room its ref badges keep against a long
+/// summary, as a fraction of it.
+const BADGE_SHARE: usize = 3;
+const BADGE_OPEN: &str = "[";
+const BADGE_CLOSE: &str = "]";
+/// Counts the refs that had no room for a badge of their own.
+const MORE_REFS: &str = "+";
+const INCOMING_LABEL: &str = "\u{2193} Incoming changes";
+const OUTGOING_LABEL: &str = "\u{2191} Outgoing changes";
 const TREE_LABEL: &str = "TREE";
 const FLAT_LABEL: &str = "FLAT";
 const FOLD_LABEL: &str = "FOLD";
@@ -532,10 +536,26 @@ impl Workbench {
         let scroll = self.scm.scroll(section);
         let cursor = self.scm.cursor();
         let pointer = self.hovering(rows);
+        let mut owner = match section {
+            Section::Graph => self.scm.owner(scroll),
+            _ => None,
+        };
         for offset in 0..height.min(total.saturating_sub(scroll)) {
             let row = self.scm.rows(section)[scroll + offset];
             let chosen = cursor.section == section && cursor.row == Some(scroll + offset);
             let on_row = pointer.filter(|at| (at.1 - rows.y) as usize == offset);
+            if let ScmRow::Commit(commit) = row {
+                owner = Some(commit);
+            }
+            // A row listed under a commit carries that commit's lanes down
+            // beside it, and is drawn in what the lanes leave.
+            let lanes = match (section, row) {
+                (Section::Graph, ScmRow::Commit(_) | ScmRow::Marker(_)) => Vec::new(),
+                (Section::Graph, _) => {
+                    under_lanes(self.scm.history(), owner, &self.styles, rows.width)
+                }
+                _ => Vec::new(),
+            };
             let (line, cut) = scm_row(
                 &self.scm,
                 section,
@@ -543,8 +563,10 @@ impl Workbench {
                 chosen,
                 self.scm_strip(on_row, rows, section, Some(row)),
                 &self.styles,
-                rows.width,
+                rows.width
+                    .saturating_sub(chrome::spans_width(&lanes) as u16),
             );
+            let line = behind(lanes, line);
             let line = emphasize(line, on_row.is_some() && !chosen, &self.styles);
             if let Some(path) = cut {
                 self.cut_rows.push((line_at(rows, offset), path));
@@ -1787,34 +1809,43 @@ fn scm_row(
             }
             None => (Line::default(), None),
         },
-        ScmRow::Commit(index) => match (scm.commit(index), scm.rail(index)) {
-            (Some(commit), Some(rail)) => (
-                commit_row(
-                    commit,
-                    rail,
-                    scm.is_expanded(index),
-                    selected,
-                    styles,
-                    width,
-                ),
-                None,
+        ScmRow::Commit(index) => (
+            commit_row(
+                scm.history(),
+                index,
+                scm.is_expanded(index),
+                selected,
+                styles,
+                width,
             ),
-            _ => (Line::default(), None),
-        },
+            None,
+        ),
+        ScmRow::Marker(index) => (
+            marker_row(scm.history(), index, selected, styles, width),
+            None,
+        ),
         ScmRow::CommitFile {
             commit,
             index,
             depth,
-        } => match (scm.commit_file(commit, index), scm.rail(commit)) {
-            (Some(file), Some(rail)) => {
+        } => match scm.commit_file(commit, index) {
+            Some(file) => {
                 let (line, cut) =
-                    commit_file_row(file, rail, depth, scm.is_flat(), selected, styles, width);
+                    commit_file_row(file, depth, scm.is_flat(), selected, styles, width);
                 (line, cut.then(|| file.relative.clone()))
             }
-            _ => (Line::default(), None),
+            None => (Line::default(), None),
         },
         ScmRow::Note(text) => (note_row(text, styles, width), None),
     }
+}
+
+/// `line` drawn after `lanes`, keeping the line's own background.
+fn behind(lanes: Vec<Span<'static>>, line: Line<'static>) -> Line<'static> {
+    let style = line.style;
+    let mut spans = lanes;
+    spans.extend(line.spans);
+    Line::from(spans).style(style)
 }
 
 fn directory_row(
@@ -1907,17 +1938,21 @@ fn change_row(
     )
 }
 
-/// Author on the right, rail, fold marker, hash and summary on the left, so a
-/// narrow sidebar drops the author rather than the line that identifies the
-/// commit. The marker says the row opens into what the commit changed.
+/// Author on the right; lanes, fold marker, hash, summary and ref badges on
+/// the left, so a narrow sidebar drops the author rather than the line that
+/// identifies the commit. The marker says the row opens into what the commit
+/// changed.
 fn commit_row(
-    commit: &Commit,
-    rail: Rail,
+    history: &History,
+    index: usize,
     expanded: bool,
     selected: bool,
     styles: &WorkbenchStyles,
     width: u16,
 ) -> Line<'static> {
+    let (Some(commit), Some(row)) = (history.commits().get(index), history.node(index)) else {
+        return Line::default();
+    };
     let style = match selected {
         true => styles.selected,
         false => styles.text,
@@ -1926,33 +1961,168 @@ fn commit_row(
         true => EXPANDED_MARK,
         false => COLLAPSED_MARK,
     };
-    let mark = rail_mark(rail);
     let body = match commit.body.is_some() {
         true => BODY_MARK,
         false => "",
     };
-    let budget = (width as usize).saturating_sub(
-        commit.id.len() + mark.width() + fold.width() + SUMMARY_GAP.len() + body.width(),
+    let mut left = graph_lanes(
+        history,
+        &graph::strokes(row),
+        Some(row.column),
+        styles,
+        width,
     );
-    let left = vec![
-        Span::styled(mark, styles.dim),
+    let room = (width as usize).saturating_sub(
+        chrome::spans_width(&left)
+            + fold.width()
+            + commit.id.width()
+            + SUMMARY_GAP.len()
+            + body.width(),
+    );
+    let badge_room = room
+        .saturating_sub(commit.summary.width())
+        .max(room / BADGE_SHARE);
+    let badges = ref_badges(history.refs(index), badge_room, styles);
+    let summary = chrome::fit(
+        &commit.summary,
+        room.saturating_sub(chrome::spans_width(&badges)),
+    );
+    left.extend([
         Span::styled(fold, styles.dim),
         Span::styled(commit.id.clone(), styles.accent),
-        Span::styled(
-            format!("{SUMMARY_GAP}{}", chrome::fit(&commit.summary, budget)),
-            style,
-        ),
+        Span::styled(format!("{SUMMARY_GAP}{summary}"), style),
         Span::styled(body, styles.dim),
-    ];
+    ]);
+    left.extend(badges);
     let right = vec![Span::styled(commit.author.clone(), styles.dim)];
     chrome::status_line(left, right, width, styles.background)
 }
 
-/// One path an expanded commit touched, drawn like a change row but over the
-/// rail instead of a control strip: nothing in the graph can be staged.
+/// The refs pointing at a commit as badges within `room` columns, the
+/// checked-out branch picked out from the rest, and those left without room
+/// counted at the end.
+fn ref_badges(refs: &[Ref], room: usize, styles: &WorkbenchStyles) -> Vec<Span<'static>> {
+    let more = |hidden: usize| format!("{SUMMARY_GAP}{MORE_REFS}{hidden}");
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (shown, reference) in refs.iter().enumerate() {
+        let badge = format!("{SUMMARY_GAP}{BADGE_OPEN}{}{BADGE_CLOSE}", reference.name);
+        let after = match refs.len() - shown - 1 {
+            0 => 0,
+            hidden => more(hidden).width(),
+        };
+        if used + badge.width() + after > room {
+            let rest = more(refs.len() - shown);
+            if used + rest.width() <= room {
+                spans.push(Span::styled(rest, styles.dim));
+            }
+            break;
+        }
+        used += badge.width();
+        let style = match reference.kind {
+            RefKind::Head => styles.accent.add_modifier(Modifier::BOLD),
+            _ => styles.dim,
+        };
+        spans.push(Span::styled(badge, style));
+    }
+    spans
+}
+
+/// The row standing for what the upstream has that the branch lacks, or the
+/// other way round.
+fn marker_row(
+    history: &History,
+    index: usize,
+    selected: bool,
+    styles: &WorkbenchStyles,
+    width: u16,
+) -> Line<'static> {
+    let Some(row) = history.rows().get(index) else {
+        return Line::default();
+    };
+    let label = match (row.kind, history.upstream()) {
+        (RowKind::Incoming, Some(upstream)) => format!("{INCOMING_LABEL} ({upstream})"),
+        (RowKind::Incoming, None) => INCOMING_LABEL.to_owned(),
+        _ => OUTGOING_LABEL.to_owned(),
+    };
+    let style = match selected {
+        true => styles.selected,
+        false => styles.dim,
+    };
+    let mut left = graph_lanes(
+        history,
+        &graph::strokes(row),
+        Some(row.column),
+        styles,
+        width,
+    );
+    let room = (width as usize).saturating_sub(chrome::spans_width(&left));
+    left.push(Span::styled(chrome::fit(&label, room), style));
+    chrome::status_line(left, Vec::new(), width, styles.background)
+}
+
+/// The lanes leaving commit `owner`, carried down beside a row listed under
+/// it.
+fn under_lanes(
+    history: &History,
+    owner: Option<usize>,
+    styles: &WorkbenchStyles,
+    width: u16,
+) -> Vec<Span<'static>> {
+    let cells = owner
+        .and_then(|commit| history.node(commit))
+        .map(graph::under)
+        .unwrap_or_default();
+    graph_lanes(history, &cells, None, styles, width)
+}
+
+/// The graph column as spans, as many lanes wide as the widest loaded row so
+/// the summaries line up. Past a third of the row the lanes fold: the last
+/// slot stands for every lane from it rightwards, showing the node when it
+/// sits out there and an ellipsis when only lines do.
+fn graph_lanes(
+    history: &History,
+    cells: &[Option<Stroke>],
+    column: Option<usize>,
+    styles: &WorkbenchStyles,
+    width: u16,
+) -> Vec<Span<'static>> {
+    let cap = (usize::from(width) / GRAPH_SHARE / LANE_WIDTH).max(1);
+    let folded = history.max_lanes() > cap;
+    let slots = history.max_lanes().min(cap);
+    let shown = (slots - usize::from(folded)) * LANE_WIDTH;
+    let blank = (' ', styles.dim);
+    let paint = |cell: Option<&Option<Stroke>>| match cell {
+        Some(Some(stroke)) => (stroke.glyph, styles.lane(stroke.color)),
+        _ => blank,
+    };
+    let mut painted: Vec<(char, Style)> = (0..shown).map(|at| paint(cells.get(at))).collect();
+    if folded {
+        let hidden = cells.get(shown..).unwrap_or_default();
+        let node = column
+            .map(|column| column * LANE_WIDTH)
+            .filter(|at| *at >= shown)
+            .map(|at| paint(cells.get(at)));
+        painted.push(match node {
+            Some(node) => node,
+            None if hidden.iter().any(Option::is_some) => (chrome::ELLIPSIS, styles.dim),
+            None => blank,
+        });
+        painted.push(blank);
+    }
+    painted
+        .chunk_by(|before, after| before.1 == after.1)
+        .map(|run| {
+            let text: String = run.iter().map(|(glyph, _)| glyph).collect();
+            Span::styled(text, run[0].1)
+        })
+        .collect()
+}
+
+/// One path an expanded commit touched, drawn like a change row but without a
+/// control strip: nothing in the graph can be staged.
 fn commit_file_row(
     file: &CommitPath,
-    rail: Rail,
     depth: usize,
     flat: bool,
     selected: bool,
@@ -1963,15 +2133,11 @@ fn commit_file_row(
         true => styles.selected,
         false => styles.text,
     };
-    let mark = match rail {
-        Rail::Side => RAIL_UNDER_SIDE,
-        _ => RAIL_UNDER_TRUNK,
-    };
     let right = vec![Span::styled(
         format!("{CONTROL_GAP}{}", file.mark.letter()),
         git_style(file.mark, styles),
     )];
-    let budget = (width as usize).saturating_sub(CHANGE_TRAILING as usize + mark.width());
+    let budget = (width as usize).saturating_sub(CHANGE_TRAILING as usize);
     let (label, cut) = match flat {
         true => (
             chrome::fit_end(&file.relative, budget),
@@ -1994,7 +2160,7 @@ fn commit_file_row(
             )
         }
     };
-    let left = vec![Span::styled(mark, styles.dim), Span::styled(label, style)];
+    let left = vec![Span::styled(label, style)];
     (
         chrome::status_line(left, right, width, styles.background),
         cut,
@@ -2003,20 +2169,12 @@ fn commit_file_row(
 
 /// What an expanded commit says instead of a path, when it has none to list.
 fn note_row(text: &'static str, styles: &WorkbenchStyles, width: u16) -> Line<'static> {
-    let label = format!("{RAIL_UNDER_TRUNK}{LEAF_INDENT}{text}");
+    let label = format!("{LEAF_INDENT}{text}");
     Line::from(Span::styled(
         chrome::fit(&label, width as usize),
         styles.dim,
     ))
     .style(styles.background)
-}
-
-const fn rail_mark(rail: Rail) -> &'static str {
-    match rail {
-        Rail::Trunk => RAIL_TRUNK,
-        Rail::Merge => RAIL_MERGE,
-        Rail::Side => RAIL_SIDE,
-    }
 }
 
 fn field_row(
@@ -2487,19 +2645,21 @@ mod tests {
 
     use super::menu_panel;
     use super::{
-        CHANGE_TRAILING, COLLAPSED_MARK, Commit, CommitPath, Control, DiffColumns, DiffKind,
-        DiffRow, EXPANDED_MARK, Editor, Focus, GOTO_HINTS, GitMark, Line, MARK_MOVED, MENU_MARK,
-        MIN_CODE_COLUMNS, RAIL_TRUNK, RAIL_UNDER_SIDE, RAIL_UNDER_TRUNK, Rail, ScmRow, Section,
-        SidebarView, Style, Surface, Tab, TabHit, TabPart, Toggle, TreeRow, Workbench,
-        WorkbenchStyles, chrome, commit_file_row, commit_row, control_at, diff_gutter, header_at,
-        hint_rects, hints, keys, on_menu_mark, paint_tab, scm_controls, scroll_column, tab_at,
-        toggle_at, tree_row, tree_style, visible_range,
+        CHANGE_TRAILING, COLLAPSED_MARK, CommitPath, Control, DiffColumns, DiffKind, DiffRow,
+        EXPANDED_MARK, Editor, Focus, GOTO_HINTS, GitMark, History, Line, MARK_MOVED, MENU_MARK,
+        MIN_CODE_COLUMNS, Modifier, Ref, RefKind, ScmRow, Section, SidebarView, Style, Surface,
+        Tab, TabHit, TabPart, Toggle, TreeRow, Workbench, WorkbenchStyles, behind, chrome,
+        commit_file_row, commit_row, control_at, diff_gutter, header_at, hint_rects, hints, keys,
+        marker_row, on_menu_mark, paint_tab, ref_badges, scm_controls, scroll_column, tab_at,
+        toggle_at, tree_row, tree_style, under_lanes, visible_range,
     };
     use crate::fs::backend::WorkbenchPath;
     use crate::fs::tree::EntryKind;
     use crate::menu::{Menu, RowOffer};
     use crate::scm::diff::unified;
+    use crate::scm::repo::{Commit, GraphPage, HistoryCommit, HistoryPage, Upstream};
     use caudra_diff::Counterpart;
+    use caudra_files::scm::graph::{GraphCommit, GraphContext, layout};
 
     const WRONG_TAB: &str = "the column does not fall on the tab the strip painted there";
     const WRONG_CONTROL: &str = "the column does not fall on the control the row painted there";
@@ -2521,7 +2681,35 @@ mod tests {
     const TREE_NAME: &str = "a.rs";
     const TREE_WIDTH: u16 = 40;
     const COMMIT_ID: &str = "abc1234";
+    const COMMIT_SUMMARY: &str = "did a thing";
+    const COMMIT_AUTHOR: &str = "Tester";
+    const UPSTREAM: &str = "origin/main";
     const GRAPH_WIDTH: u16 = 48;
+    /// The sidebar at its narrowest, which leaves the graph two lanes.
+    const NARROW_GRAPH_WIDTH: u16 = 16;
+    /// Exactly the width of every badge in [`ref_badges_truncate_into_a_count`].
+    const BADGE_ROOM_ALL: usize = 28;
+    const BADGE_ROOM_ONE: usize = 20;
+    const BADGE_ROOM_COUNT: usize = 4;
+    const WRONG_LANES: &str = "the graph column does not draw the lanes the layout describes";
+    const WRONG_BADGE: &str = "the checked-out branch's badge is not picked out from the rest";
+    const SAMPLE_WIDTH: u16 = 40;
+    const SAMPLE_SUMMARIES: [&str; 5] = [
+        "add the graph",
+        "fix the remote",
+        "merge topic",
+        "topic work",
+        "first",
+    ];
+    const SAMPLE: [&str; 7] = [
+        "\u{25cc}   \u{2191} Outgoing changes",
+        "\u{25c6}   \u{25b8} f1 add the graph [main]     Tester",
+        "\u{2502} \u{25cf} \u{25b8} u1 fix the remote [origin/main]",
+        "\u{2502} \u{25cc} \u{2193} Incoming changes (origin/main)",
+        "\u{25c9}\u{2500}\u{2524} \u{25b8} m1 merge topic [v1.0] [topic]",
+        "\u{2502} \u{25cf} \u{25b8} t1 topic work               Tester",
+        "\u{25cf}\u{2500}\u{256f} \u{25b8} b1 first                    Tester",
+    ];
     /// Room for the longest menu either target builds, with edges close enough
     /// to reach. Away from the origin, so a clamp that forgets where the frame
     /// starts is caught.
@@ -2959,62 +3147,314 @@ mod tests {
             .to_owned()
     }
 
-    fn a_commit(id: &str) -> Commit {
+    fn a_commit(id: &str, parents: &[&str]) -> Commit {
         Commit {
             id: id.to_owned(),
-            summary: "did a thing".to_owned(),
+            summary: COMMIT_SUMMARY.to_owned(),
             body: None,
-            author: "Tester".to_owned(),
+            author: COMMIT_AUTHOR.to_owned(),
             email: String::new(),
             committed: 0,
-            parents: Vec::new(),
+            parents: parents.iter().map(|parent| (*parent).to_owned()).collect(),
         }
     }
 
-    #[test_case(false => format!("{RAIL_TRUNK}{COLLAPSED_MARK}{COMMIT_ID}") ; "a closed commit says it opens")]
-    #[test_case(true => format!("{RAIL_TRUNK}{EXPANDED_MARK}{COMMIT_ID}") ; "an open one says it closes")]
+    fn a_ref(kind: RefKind, name: &str) -> Ref {
+        Ref {
+            kind,
+            name: name.to_owned(),
+        }
+    }
+
+    /// `log` laid out as a local repository pages it out, `HEAD` on its first
+    /// commit, with `refs` pointing at the commits in order.
+    fn history(log: Vec<Commit>, refs: Vec<Vec<Ref>>, upstream: Option<Upstream>) -> History {
+        let head = log.first().map(|commit| commit.id.clone());
+        let graph: Vec<GraphCommit<'_>> = log
+            .iter()
+            .map(|commit| GraphCommit {
+                id: &commit.id,
+                parents: &commit.parents,
+            })
+            .collect();
+        let context = GraphContext {
+            head: head.as_deref(),
+            upstream: upstream.as_ref(),
+            changes: true,
+        };
+        let layout = layout(&graph, &context, 0..graph.len());
+        let mut refs = refs.into_iter();
+        let commits = log
+            .into_iter()
+            .map(|commit| HistoryCommit {
+                commit,
+                refs: refs.next().unwrap_or_default(),
+            })
+            .collect();
+        let mut history = History::default();
+        history.extend(GraphPage {
+            history: HistoryPage {
+                commits,
+                next: None,
+                head,
+            },
+            layout,
+            upstream,
+        });
+        history
+    }
+
+    /// `h` on `m`, which merges `s` into `b`, both on the root `a`.
+    fn merged() -> History {
+        history(
+            vec![
+                a_commit("h", &["m"]),
+                a_commit("m", &["b", "s"]),
+                a_commit("s", &["a"]),
+                a_commit("b", &["a"]),
+                a_commit("a", &[]),
+            ],
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// One branch and its upstream a commit apart each way.
+    fn diverged() -> History {
+        history(
+            vec![
+                a_commit("h", &["base"]),
+                a_commit("u", &["base"]),
+                a_commit("base", &[]),
+            ],
+            Vec::new(),
+            Some(Upstream {
+                name: UPSTREAM.to_owned(),
+                tip: Some("u".to_owned()),
+                ahead: 1,
+                behind: 1,
+                merge_base: Some("base".to_owned()),
+            }),
+        )
+    }
+
+    /// Every row of `history` as painted, incoming and outgoing rows included.
+    fn graph_rows(history: &History, width: u16) -> Vec<Line<'static>> {
+        let styles = WorkbenchStyles::default();
+        let mut commit = 0;
+        history
+            .rows()
+            .iter()
+            .enumerate()
+            .map(|(index, row)| match row.id {
+                None => marker_row(history, index, false, &styles, width),
+                Some(_) => {
+                    commit += 1;
+                    commit_row(history, commit - 1, false, false, &styles, width)
+                }
+            })
+            .collect()
+    }
+
+    /// The graph column of every row: its first `cells` cells.
+    fn graph_columns(history: &History, width: u16, cells: usize) -> Vec<String> {
+        graph_rows(history, width)
+            .iter()
+            .map(|line| graph_text(line).chars().take(cells).collect())
+            .collect()
+    }
+
+    #[test_case(false => format!("\u{25c6} {COLLAPSED_MARK}{COMMIT_ID}") ; "a closed commit says it opens")]
+    #[test_case(true => format!("\u{25c6} {EXPANDED_MARK}{COMMIT_ID}") ; "an open one says it closes")]
     fn a_commit_row_says_whether_it_is_showing_what_it_changed(expanded: bool) -> String {
+        let history = history(vec![a_commit(COMMIT_ID, &[])], Vec::new(), None);
         let line = commit_row(
-            &a_commit(COMMIT_ID),
-            Rail::Trunk,
+            &history,
+            0,
             expanded,
             false,
             &WorkbenchStyles::default(),
             GRAPH_WIDTH,
         );
 
-        assert!(graph_text(&line).ends_with("Tester"), "{WRONG_PAINT}");
-        line.spans[..3]
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
+        let text = graph_text(&line);
+        assert!(text.ends_with(COMMIT_AUTHOR), "{WRONG_PAINT}");
+        let end = text.find(COMMIT_ID).expect("the id") + COMMIT_ID.len();
+        text[..end].to_owned()
     }
 
-    #[test_case(Rail::Trunk => RAIL_UNDER_TRUNK.to_owned() ; "a file under the trunk keeps the trunk beside it")]
-    #[test_case(Rail::Merge => RAIL_UNDER_TRUNK.to_owned() ; "and so does one under a merge")]
-    #[test_case(Rail::Side => RAIL_UNDER_SIDE.to_owned() ; "one under a side branch keeps both lines")]
-    fn a_path_under_a_commit_keeps_the_rail_unbroken(rail: Rail) -> String {
+    #[test]
+    fn a_linear_history_runs_down_one_lane() {
+        let history = history(
+            vec![
+                a_commit("c", &["b"]),
+                a_commit("b", &["a"]),
+                a_commit("a", &[]),
+            ],
+            Vec::new(),
+            None,
+        );
+
+        assert_eq!(
+            graph_columns(&history, GRAPH_WIDTH, 2),
+            ["\u{25c6} ", "\u{25cf} ", "\u{25cf} "],
+            "{WRONG_LANES}"
+        );
+    }
+
+    #[test]
+    fn a_branch_leaves_a_merge_and_rejoins_at_its_base() {
+        assert_eq!(
+            graph_columns(&merged(), GRAPH_WIDTH, 4),
+            [
+                "\u{25c6}   ",
+                "\u{25c9}\u{2500}\u{256e} ",
+                "\u{2502} \u{25cf} ",
+                "\u{25cf} \u{2502} ",
+                "\u{25cf}\u{2500}\u{256f} ",
+            ],
+            "{WRONG_LANES}"
+        );
+    }
+
+    #[test]
+    fn lanes_past_a_third_of_the_row_fold_into_one_slot() {
+        let history = history(
+            vec![
+                a_commit("m", &["a", "b", "c"]),
+                a_commit("c", &[]),
+                a_commit("b", &[]),
+                a_commit("a", &[]),
+            ],
+            Vec::new(),
+            None,
+        );
+
+        assert_eq!(
+            graph_columns(&history, NARROW_GRAPH_WIDTH, 4),
+            [
+                "\u{25c6}\u{2500}\u{2026} ",
+                "\u{2502} \u{25cf} ",
+                "\u{2502} \u{25cf} ",
+                "\u{25cf}   ",
+            ],
+            "{WRONG_LANES}"
+        );
+    }
+
+    #[test_case(0 => "\u{2502}   " ; "under the tip its one lane runs on")]
+    #[test_case(1 => "\u{2502} \u{2502} " ; "under a merge both parents' lanes run on")]
+    #[test_case(2 => "\u{2502} \u{2502} " ; "under a branch commit the trunk runs beside it")]
+    #[test_case(4 => "    " ; "under the root nothing runs on")]
+    fn a_path_under_a_commit_keeps_its_lanes_unbroken(commit: usize) -> String {
+        let history = merged();
+        let styles = WorkbenchStyles::default();
+        let lanes = under_lanes(&history, Some(commit), &styles, GRAPH_WIDTH);
         let file = CommitPath {
             relative: TREE_NAME.to_owned(),
             mark: GitMark::Modified,
             stats: None,
         };
-
-        let (line, _) = commit_file_row(
+        let (row, _) = commit_file_row(
             &file,
-            rail,
             1,
             false,
             false,
-            &WorkbenchStyles::default(),
-            GRAPH_WIDTH,
+            &styles,
+            GRAPH_WIDTH - chrome::spans_width(&lanes) as u16,
         );
 
-        assert!(
-            graph_text(&line).ends_with(GitMark::Modified.letter()),
-            "{WRONG_PAINT}"
+        let text = graph_text(&behind(lanes, row));
+        assert!(text.ends_with(GitMark::Modified.letter()), "{WRONG_PAINT}");
+        text.chars().take(4).collect()
+    }
+
+    #[test_case(0 => "\u{25cc}   \u{2191} Outgoing changes" ; "the outgoing row sits above HEAD")]
+    #[test_case(3 => "\u{2502} \u{25cc} \u{2193} Incoming changes (origin/main)" ; "the incoming row names the upstream above the merge base")]
+    fn a_diverged_branch_shows_what_each_side_lacks(row: usize) -> String {
+        graph_text(&graph_rows(&diverged(), GRAPH_WIDTH)[row])
+    }
+
+    #[test_case(BADGE_ROOM_ALL => " [main] [origin/main] [v1.0]" ; "every badge that fits is shown")]
+    #[test_case(BADGE_ROOM_ONE => " [main] +2" ; "the rest are counted")]
+    #[test_case(BADGE_ROOM_COUNT => " +3" ; "with no room for a badge only the count is left")]
+    #[test_case(0 => "" ; "with no room at all nothing is")]
+    fn ref_badges_truncate_into_a_count(room: usize) -> String {
+        let refs = [
+            a_ref(RefKind::Head, "main"),
+            a_ref(RefKind::Remote, UPSTREAM),
+            a_ref(RefKind::Tag, "v1.0"),
+        ];
+        let styles = WorkbenchStyles::default();
+        let badges = ref_badges(&refs, room, &styles);
+
+        if let [first, second, ..] = badges.as_slice()
+            && room >= BADGE_ROOM_ALL
+        {
+            assert_eq!(
+                first.style,
+                styles.accent.add_modifier(Modifier::BOLD),
+                "{WRONG_BADGE}"
+            );
+            assert_eq!(second.style, styles.dim, "{WRONG_BADGE}");
+        }
+        badges.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    /// A branch a commit ahead of its upstream and one behind, over a merge,
+    /// painted into a buffer the width of a narrow sidebar.
+    #[test]
+    fn a_small_graph_paints_lanes_beside_its_commits() {
+        let mut log = vec![
+            a_commit("f1", &["m1"]),
+            a_commit("u1", &["m1"]),
+            a_commit("m1", &["b1", "t1"]),
+            a_commit("t1", &["b1"]),
+            a_commit("b1", &[]),
+        ];
+        for (commit, summary) in log.iter_mut().zip(SAMPLE_SUMMARIES) {
+            commit.summary = summary.to_owned();
+        }
+        let history = history(
+            log,
+            vec![
+                vec![a_ref(RefKind::Head, "main")],
+                vec![a_ref(RefKind::Remote, UPSTREAM)],
+                vec![a_ref(RefKind::Tag, "v1.0"), a_ref(RefKind::Branch, "topic")],
+            ],
+            Some(Upstream {
+                name: UPSTREAM.to_owned(),
+                tip: Some("u1".to_owned()),
+                ahead: 1,
+                behind: 1,
+                merge_base: Some("m1".to_owned()),
+            }),
         );
-        line.spans[0].content.as_ref().to_owned()
+        let lines = graph_rows(&history, SAMPLE_WIDTH);
+        let area = Rect::new(0, 0, SAMPLE_WIDTH, lines.len() as u16);
+        let mut buffer = Surface::empty(area);
+        for (y, line) in lines.into_iter().enumerate() {
+            chrome::render_line(
+                &mut buffer,
+                Rect {
+                    y: y as u16,
+                    height: 1,
+                    ..area
+                },
+                line,
+            );
+        }
+
+        let painted: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(painted, SAMPLE, "{WRONG_LANES}");
     }
 
     #[test]
