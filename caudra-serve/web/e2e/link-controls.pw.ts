@@ -56,7 +56,7 @@ async function stop(child: ChildProcess) {
   try { await ended } finally { clearTimeout(force) }
 }
 
-test("a same-state TUI accepts linked control, hides private tabs, and offers Take over after unlinking", async ({ page }, info) => {
+test("a same-state TUI accepts linked control, hides private tabs, and offers Move to server after unlinking", async ({ page }, info) => {
   test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
   test.setTimeout(90_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
