@@ -197,6 +197,11 @@ impl WorkflowHandle {
             .map_err(|_| WorkflowError::Unavailable)?
     }
 
+    /// Whether the runtime shut down, which interrupted every run it still had.
+    pub fn closed(&self) -> bool {
+        **self.health.load() == RuntimeHealth::Closed
+    }
+
     pub fn state(&self) -> Arc<WorkflowState> {
         self.published.state.load_full()
     }

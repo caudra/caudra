@@ -5981,7 +5981,7 @@ mod tests {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
             let handle = session.spawn(true).await;
-            handle.runtimes().retire_workflow().await;
+            handle.runtimes().abandon_workflow();
             handle.cancel_tx.send(()).unwrap();
             handle.queue.sender().request_adoption(AgentInput {
                 thinking: ThinkingConfig::Adaptive,
@@ -6176,12 +6176,43 @@ mod tests {
         });
     }
 
+    /// A stop after the workflow runtime shut down, as quiesce shuts it down ahead of a
+    /// release, finds nothing left to stop: the shutdown interrupted every run.
+    #[test]
+    fn a_stop_after_the_workflow_runtime_closed_lets_the_next_run_go() {
+        const CLOSED_RUNTIME_STOP_FAILED: &str =
+            "a stop failed on a workflow runtime that had already shut down";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let handle = session.spawn(true).await;
+            handle.runtimes().retire_workflow().await;
+            handle.cancel_tx.send(()).unwrap();
+            let _ = handle.rewind(None).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let errors: Vec<String> = ended_events(handle)
+                .await
+                .into_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::Error { message } => Some(message),
+                    _ => None,
+                })
+                .collect();
+
+            assert_eq!(errors, Vec::<String>::new(), "{CLOSED_RUNTIME_STOP_FAILED}");
+            assert_eq!(
+                session.provider.user_prompts().len(),
+                1,
+                "{CLOSED_RUNTIME_STOP_FAILED}"
+            );
+        });
+    }
+
     #[test]
     fn a_failed_stop_refuses_the_next_run() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
             let handle = session.spawn(true).await;
-            handle.runtimes().retire_workflow().await;
+            handle.runtimes().abandon_workflow();
             handle.cancel_tx.send(()).unwrap();
             // The loop takes a stop before it answers a transition.
             let _ = handle.rewind(None).await;

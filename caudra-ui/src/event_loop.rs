@@ -7301,7 +7301,7 @@ mod tests {
             runtime.handles.workflow_handle().is_some(),
             "{STOP_FAILURE_UNSHOWN}"
         );
-        runtime.handles.quiesce();
+        runtime.handles.abandon_workflow();
         let control = runtime
             .app
             .session_runtime

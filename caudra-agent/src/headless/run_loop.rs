@@ -10512,7 +10512,7 @@ mod tests {
             fail_next_save();
             responses.send(text_answer()).unwrap();
             let owed = next_report().await.unwrap();
-            handle.runtimes().retire_workflow().await;
+            handle.runtimes().abandon_workflow();
             handle.cancel_tx.send(()).unwrap();
             let stop_failed = next_report().await.unwrap();
             let (held, release) = handle.pick_hold.arm();

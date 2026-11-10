@@ -505,6 +505,12 @@ impl AgentHandles {
         });
     }
 
+    /// Drops the session's workflow runtime unclosed, as a shutdown that timed out does.
+    #[cfg(test)]
+    pub(crate) fn abandon_workflow(&self) {
+        self.runtimes.abandon_workflow();
+    }
+
     /// Stops the session, in the order headless closes one, and waits until it has.
     /// Idempotent, so exit can call it ahead of the join.
     pub(crate) fn close(&mut self) {
