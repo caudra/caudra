@@ -42,6 +42,7 @@ const detailOf = (id: string): CommitDetail => ({
   ...GRAPH.commits.find(commit => commit.id === id)!,
   files: [{ path: "src/b.ts", status: "M", stats: { additions: 3, deletions: 1 } }, { path: "a.ts", status: "A", stats: { additions: 1, deletions: 0 } }],
   truncated: false,
+  web_url: null,
 })
 const TIP = "e1e1e1e1"
 const INCOMING: GitGraph = {

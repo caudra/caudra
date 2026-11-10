@@ -115,6 +115,8 @@ pub(super) struct CommitDetail {
     pub refs: Vec<Ref>,
     pub files: Vec<CommitFile>,
     pub truncated: bool,
+    /// The commit's page on the code host the upstream remote lives on.
+    pub web_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +303,7 @@ pub(super) async fn commit_detail(
             refs: refs_at(repo.refs()?, &commit.id),
             files: commit_files(listed.files),
             truncated: listed.truncated,
+            web_url: repo.web_remote()?.map(|web| web.commit_url(&commit.id)),
             commit,
         }))
     })

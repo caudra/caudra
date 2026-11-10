@@ -32,6 +32,7 @@ use tracing::{debug, warn};
 use crate::fs::confined::MAX_FILE_BYTES;
 use crate::fs::tree::GitMark;
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
+use crate::scm::remote::WebRemote;
 
 const LOG_LIMIT: usize = 200;
 const ID_LENGTH: usize = 7;
@@ -505,6 +506,31 @@ impl Repo {
             .into_iter()
             .map(|name| name.to_string())
             .collect())
+    }
+
+    /// The code host page of the remote the checked-out branch tracks, else of
+    /// `origin`, else of the only remote. `None` when that remote has no web
+    /// page or cannot be read.
+    pub fn web_remote(&self) -> Result<Option<WebRemote>, ScmError> {
+        let repo = self.open()?;
+        let tracked = repo
+            .head_name()
+            .ok()
+            .flatten()
+            .and_then(|branch| repo.branch_remote(branch.shorten(), Direction::Fetch));
+        let remote = tracked.or_else(|| {
+            let name = repo.remote_default_name(Direction::Fetch)?;
+            Some(repo.find_remote(name.as_bstr()))
+        });
+        let remote = match remote {
+            Some(Ok(remote)) => remote,
+            Some(Err(error)) => {
+                warn!(%error, "cannot read the remote to link commits to");
+                return Ok(None);
+            }
+            None => return Ok(None),
+        };
+        Ok(remote.url(Direction::Fetch).and_then(WebRemote::from_url))
     }
 
     /// The commit `revision` names, which is a full or abbreviated id or any
@@ -1552,6 +1578,12 @@ mod tests {
     const ORIGIN: &str = "origin";
     const CLONE: &str = "clone";
     const ORIGIN_MAIN: &str = "origin/main";
+    const MIRROR: &str = "mirror";
+    const FORK: &str = "fork";
+    const LOCAL: &str = "local";
+    const ORIGIN_PAGE: &str = "https://origin.example.com/team/repo/commit/";
+    const MIRROR_PAGE: &str = "https://mirror.example.com/team/repo/commit/";
+    const WRONG_REMOTE: &str = "the commit links to the wrong remote's code host";
     /// Read as an absent file, which keeps the developer's own git settings,
     /// such as commit signing, out of the fixtures.
     const NO_GLOBAL_CONFIG: &str = "no-global-gitconfig";
@@ -2691,6 +2723,40 @@ mod tests {
         ));
         assert_eq!(repo.remote_names().unwrap(), [ORIGIN]);
         assert_eq!(repo.current_branch().unwrap().as_deref(), Some(MAIN));
+    }
+
+    #[test_case(&[], None, None; "no_remote")]
+    #[test_case(&[MIRROR], None, Some(MIRROR_PAGE); "the_only_remote")]
+    #[test_case(&[MIRROR, ORIGIN], None, Some(ORIGIN_PAGE); "origin_among_several")]
+    #[test_case(&[MIRROR, ORIGIN], Some(MIRROR), Some(MIRROR_PAGE); "the_tracked_remote")]
+    #[test_case(&[MIRROR, FORK], None, None; "several_without_origin")]
+    #[test_case(&[LOCAL], None, None; "a_local_path")]
+    fn commits_link_to_the_remote_the_branch_tracks(
+        remotes: &[&str],
+        tracked: Option<&str>,
+        page: Option<&str>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        for remote in remotes {
+            git(&dir, &["remote", "add", remote, &remote_url(remote)]);
+        }
+        if let Some(remote) = tracked {
+            git(&dir, &["config", &format!("branch.{MAIN}.remote"), remote]);
+        }
+        let web = Repo::discover(&dir).unwrap().web_remote().unwrap();
+        assert_eq!(
+            web.map(|web| web.commit_url(SUBJECT)),
+            page.map(|page| format!("{page}{SUBJECT}")),
+            "{WRONG_REMOTE}"
+        );
+    }
+
+    fn remote_url(remote: &str) -> String {
+        match remote {
+            LOCAL => format!("/srv/git/{remote}.git"),
+            _ => format!("git@{remote}.example.com:team/repo.git"),
+        }
     }
 
     #[test]

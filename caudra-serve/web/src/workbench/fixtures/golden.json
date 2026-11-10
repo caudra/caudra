@@ -175,7 +175,8 @@
         }
       }
     ],
-    "truncated": false
+    "truncated": false,
+    "web_url": "https://example.com/team/repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "range": {
     "files": [
