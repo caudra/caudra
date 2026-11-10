@@ -48,14 +48,14 @@ export const refsSchema = z.strictObject({
   branches: z.array(refTarget), remotes: z.array(refTarget), tags: z.array(refTarget),
   current: z.string().nullable(), upstream: upstreamSchema.nullable(), remote_names: z.array(z.string()),
 })
-export const commitDetailSchema = z.strictObject({
-  ...commitFields,
-  refs: z.array(refSchema),
+const changedFiles = {
   files: z.array(z.strictObject({
     path: z.string(), from: z.string().optional(), status: statusLetter, stats: z.strictObject({ additions: natural, deletions: natural }).nullable(),
   })),
   truncated: z.boolean(),
-})
+}
+export const commitDetailSchema = z.strictObject({ ...commitFields, refs: z.array(refSchema), ...changedFiles })
+export const rangeSchema = z.strictObject(changedFiles)
 export const stashesSchema = z.strictObject({
   stashes: z.array(z.strictObject({
     index: natural, id: z.string(), message: z.string(), branch: z.string().nullable(), committed: z.number().int(),
@@ -101,6 +101,7 @@ export type FileDiff = z.infer<typeof diffSchema>
 export type GitGraph = z.infer<typeof graphSchema>
 export type GitRefs = z.infer<typeof refsSchema>
 export type CommitDetail = z.infer<typeof commitDetailSchema>
+export type RangeFiles = z.infer<typeof rangeSchema>
 export type Stash = z.infer<typeof stashesSchema>["stashes"][number]
 export type GraphQuery = { offset?: number; limit?: number } & ({ source?: "auto" | "all" } | { source: "ref"; ref: string })
 export type CommitRequest = { message: string; amend?: boolean }
@@ -133,5 +134,5 @@ export type DiffQuery = {
 } & (
   | { target?: "working" | "staged" }
   | { target: "commit"; revision: string }
-  | { target: "branch"; base: string; revision?: string }
+  | { target: "range"; base: string; revision: string }
 )

@@ -7,7 +7,7 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, Con
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { SHORT_HASH } from "../../model"
-import type { CommitDetail } from "../../schema"
+import type { RangeFiles } from "../../schema"
 import { changeTitle, type ChangeRow, type Status } from "../model"
 import { Action, Chevron, FileName, ON_HOVER, StatusLetter } from "../parts"
 import { NOT_IN_WORKTREE } from "../working-tree"
@@ -66,7 +66,7 @@ type CommitRowProps = {
   label?: string
   expanded?: boolean
   toggle?: () => void
-  detail?: CommitDetail
+  detail?: RangeFiles
   loadDetail: () => void
   actions?: CommitActions
   /** Whether this row's hover card is the graph's one open card. */
@@ -129,7 +129,7 @@ export function CommitMenuItems({ id, actions }: { id: string; actions: CommitAc
   </>
 }
 
-export function sum(detail: CommitDetail, key: "additions" | "deletions"): number {
+export function sum(detail: RangeFiles, key: "additions" | "deletions"): number {
   return detail.files.reduce((total, file) => total + (file.stats?.[key] ?? 0), 0)
 }
 

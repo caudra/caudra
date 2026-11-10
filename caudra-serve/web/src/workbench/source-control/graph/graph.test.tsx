@@ -48,6 +48,7 @@ async function mount(children = WORKTREE_FILES) {
     refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }),
     graph: mock(async () => GRAPH),
     commitDetail: mock(async (_id: string) => DETAIL),
+    range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false })),
   }
   return { client, ...await mountSourceControl(client, STATUS, children) }
 }
@@ -64,7 +65,20 @@ test("rows show the outgoing and incoming changes, each commit's lanes, summary,
   expect(merge.querySelector('[title="main"]')).not.toBeNull()
   expect(merge.textContent).toContain("+2")
   expect(merge.querySelectorAll("svg path").length).toBeGreaterThan(0)
-  expect(row("Outgoing Changes").getAttribute("aria-expanded")).toBeNull()
+  expect(row("Outgoing Changes").getAttribute("aria-expanded")).toBe("false")
+})
+
+test.each([["Incoming Changes (origin/main)", "c3"], ["Outgoing Changes", "c2"]])("%s lists what changed since the merge base, each file opening its change across the range", async (name, tip) => {
+  const { client, store } = await mount()
+
+  await act(async () => row(name).click())
+  expect(client.range).toHaveBeenCalledWith(UPSTREAM.merge_base, tip)
+  expect(row(name).getAttribute("aria-expanded")).toBe("true")
+  expect(row("src").getAttribute("aria-expanded")).toBe("true")
+  await act(async () => row("src/a.ts, M").click())
+
+  const tab = { kind: "diff" as const, ...WORKTREE, path: "src/a.ts", target: "range" as const, base: UPSTREAM.merge_base, revision: tip }
+  expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
 })
 
 test("a click on a commit lists its files, and a click on a file opens its change in that commit", async () => {

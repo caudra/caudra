@@ -6,8 +6,9 @@ import type { workbenchClient } from "../../client"
 import type { ActionDialog } from "../../dialogs"
 import { SHORT_HASH } from "../../model"
 import type { useOpenInTab } from "../../open"
+import type { RangeFiles } from "../../schema"
 import type { GitRunner } from "../use-git"
-import type { GraphCommit } from "./use-graph"
+import type { GraphCommit, GraphItem, GraphState } from "./use-graph"
 
 export type CommitActions = {
   copyId: () => void
@@ -20,8 +21,26 @@ export type CommitActions = {
   showInGraph?: () => void
 }
 
-/** What a commit's file offers: its change in the commit `revision`, the
- * file as it is now when `present` there, or the file as the commit left it. */
+/** What an expanded graph row lists: one commit's files, or, with a `base`,
+ * every file that changed from `base` to `revision`. `key` names it. */
+export type Changeset = { key: string; revision: string; base?: string }
+
+/** A commit's changeset, or for the incoming and outgoing rows the range
+ * from where the branch and its upstream met to the upstream's tip or to
+ * `HEAD`. Null when there is no such range to list. */
+export function changesetOf({ commit, row }: GraphItem, { head, upstream }: Pick<GraphState, "head" | "upstream">): Changeset | null {
+  if (commit) return { key: commit.id, revision: commit.id }
+  const base = upstream?.merge_base
+  const revision = row.kind === "incoming" ? upstream?.tip : row.kind === "outgoing" ? head : null
+  return base && revision ? { key: `${base}..${revision}`, revision, base } : null
+}
+
+export function changesetFiles(client: ReturnType<typeof workbenchClient>, { revision, base }: Changeset): Promise<RangeFiles> {
+  return base ? client.range(base, revision) : client.commitDetail(revision)
+}
+
+/** What a changeset's file offers: its change there, the file as it is now
+ * when `present` there, or the file as `revision` left it. */
 export type FileCommands = {
   revision: string
   openChanges: (file: { path: string; from?: string }, pin: boolean) => void
@@ -30,10 +49,10 @@ export type FileCommands = {
   present: (path: string) => boolean
 }
 
-export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktree: WorktreeRef, revision: string, present: (path: string) => boolean): FileCommands {
+export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktree: WorktreeRef, { revision, base }: Changeset, present: (path: string) => boolean): FileCommands {
   return {
     revision,
-    openChanges: ({ path, from }, pin) => openInTab.diff(worktree, path, "commit", { pin, revision, from }),
+    openChanges: ({ path, from }, pin) => openInTab.diff(worktree, path, base ? "range" : "commit", { pin, revision, base, from }),
     openFile: path => openInTab.reveal(worktree, path),
     openAt: path => openInTab.diff(worktree, path, "revision", { pin: true, revision }),
     present,

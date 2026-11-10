@@ -159,6 +159,16 @@ interface TabFace {
 }
 
 /** What a tab shows of itself: an icon, a name, and a note on its state. */
+/** What a diff tab compares: the index, the working tree, a commit, or a range of commits. */
+function diffLabel({ target, revision = "", base = "" }: Extract<CenterTab, { kind: "diff" }>): string {
+  switch (target) {
+    case "staged": return "staged"
+    case "commit": return revision.slice(0, SHORT_HASH)
+    case "range": return `${base.slice(0, SHORT_HASH)}..${revision.slice(0, SHORT_HASH)}`
+    default: return "diff"
+  }
+}
+
 function useTabFace(tab: CenterTab): TabFace {
   const terminal = useApp((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
@@ -218,7 +228,7 @@ function useTabFace(tab: CenterTab): TabFace {
       const name = tab.kind === "diff" && tab.from ? `${baseName(tab.from)} → ${baseName(tab.path)}` : baseName(tab.path)
       return {
         icon: <FileTypeIcon path={tab.path} className="size-3.5 shrink-0" />,
-        label: tab.kind === "file" ? name : tab.target === "revision" ? `${name} @ ${tab.revision?.slice(0, SHORT_HASH)}` : `${name} (${tab.target === "commit" ? tab.revision?.slice(0, SHORT_HASH) : tab.target === "staged" ? "staged" : "diff"})`,
+        label: tab.kind === "file" ? name : tab.target === "revision" ? `${name} @ ${tab.revision?.slice(0, SHORT_HASH)}` : `${name} (${diffLabel(tab)})`,
         title: tab.kind === "diff" && tab.from ? `${tab.from} → ${tab.path}` : tab.path,
         extra: (
           <>

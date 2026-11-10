@@ -42,6 +42,12 @@ const detailOf = (id: string): CommitDetail => ({
   files: [{ path: "src/b.ts", status: "M", stats: { additions: 3, deletions: 1 } }, { path: "a.ts", status: "A", stats: { additions: 1, deletions: 0 } }],
   truncated: false,
 })
+const TIP = "e1e1e1e1"
+const INCOMING: GitGraph = {
+  ...GRAPH,
+  layout: { ...GRAPH.layout, rows: [{ id: null, kind: "incoming", column: 0, color: "remote", input: [], output: [{ id: C3, color: "current" }] }, ...GRAPH.layout.rows] },
+  upstream: { name: "origin/main", tip: TIP, ahead: 0, behind: 1, merge_base: C3 },
+}
 const COMMAND_OUTPUT = { stdout: "", stderr: "", truncated: false }
 const CHANGED: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false }
 const VIEWPORT_PX = 600
@@ -77,14 +83,15 @@ function onlineStore(): AppStore {
   return store
 }
 
-async function mount(commit?: string) {
+async function mount(commit?: string, graph = GRAPH) {
   const store = onlineStore()
   store.getState().openGraph(WORKTREE, commit)
   const client = {
     worktreeId: WORKTREE.worktree,
     refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [] }),
-    graph: mock(async () => GRAPH),
+    graph: mock(async () => graph),
     commitDetail: mock(async (id: string) => detailOf(id)),
+    range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false })),
   }
   const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
@@ -190,6 +197,18 @@ test("Enter on a selected commit opens its first file's diff", async () => {
   await press("Enter")
 
   const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "commit" as const, revision: C3 }
+  expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("the incoming changes list their files, and Open All Changes opens the first across the range", async () => {
+  const { store, client } = await mount(undefined, INCOMING)
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Incoming Changes (origin/main)"]')!.click())
+
+  expect(client.range).toHaveBeenCalledWith(C3, TIP)
+  expect(details()!.textContent).toContain("2 files changed")
+  await act(async () => [...details()!.querySelectorAll("button")].find(button => button.textContent === "Open All Changes")!.click())
+
+  const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "range" as const, base: C3, revision: TIP }
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
 })
 

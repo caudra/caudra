@@ -16,8 +16,8 @@ use caudra_files::scm::ops::{
     SwitchRequest, TagRequest, Undone,
 };
 use caudra_files::scm::repo::{
-    Commit, GraphPage, HISTORY_WALK_LIMIT, HistorySource, IndexKind, IndexedFile, LineStats, Ref,
-    RefKind, Refs, Repo, Stash, Upstream,
+    Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, IndexKind, IndexedFile,
+    LineStats, Ref, RefKind, Refs, Repo, Stash, Upstream,
 };
 use caudra_terminal_host::bounded_process::{ProcessGroups, run_apart};
 use http::StatusCode;
@@ -117,6 +117,19 @@ pub(super) struct CommitDetail {
     pub truncated: bool,
 }
 
+#[derive(Deserialize)]
+pub(super) struct RangeQuery {
+    base: String,
+    head: String,
+}
+
+/// What changed from `base` to `head`.
+#[derive(Serialize)]
+pub(super) struct RangeReply {
+    pub files: Vec<CommitFile>,
+    pub truncated: bool,
+}
+
 #[derive(Serialize)]
 pub(super) struct StashesReply {
     pub stashes: Vec<Stash>,
@@ -129,7 +142,7 @@ enum DiffTarget {
     Working,
     Staged,
     Commit,
-    Branch,
+    Range,
 }
 
 #[derive(Deserialize)]
@@ -286,21 +299,41 @@ pub(super) async fn commit_detail(
         let listed = repo.commit_files(&commit.id)?;
         Ok(Json(CommitDetail {
             refs: refs_at(repo.refs()?, &commit.id),
-            files: listed
-                .files
-                .into_iter()
-                .map(|file| CommitFile {
-                    path: file.relative,
-                    from: file.from,
-                    status: file.mark.letter().to_owned(),
-                    stats: file.stats,
-                })
-                .collect(),
+            files: commit_files(listed.files),
             truncated: listed.truncated,
             commit,
         }))
     })
     .await
+}
+
+pub(super) async fn range(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<RangeQuery>,
+) -> Result<Json<RangeReply>, ApiError> {
+    ops::checked_id(&query.base)?;
+    ops::checked_id(&query.head)?;
+    run(state, id, Access::Read, move |root, _| {
+        let listed = repository(root)?.range_files(&query.base, &query.head)?;
+        Ok(Json(RangeReply {
+            files: commit_files(listed.files),
+            truncated: listed.truncated,
+        }))
+    })
+    .await
+}
+
+fn commit_files(files: Vec<CommitPath>) -> Vec<CommitFile> {
+    files
+        .into_iter()
+        .map(|file| CommitFile {
+            path: file.relative,
+            from: file.from,
+            status: file.mark.letter().to_owned(),
+            stats: file.stats,
+        })
+        .collect()
 }
 
 /// The refs naming `id`, the checked-out branch first.
@@ -380,7 +413,7 @@ pub(super) async fn diff(
                 &query.path,
                 from,
             )?,
-            DiffTarget::Branch => repo.branch_sides(
+            DiffTarget::Range => repo.range_sides(
                 query
                     .base
                     .as_deref()

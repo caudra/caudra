@@ -553,59 +553,17 @@ impl Repo {
     pub fn commit_files(&self, id: &str) -> Result<CommitFiles, ScmError> {
         let repo = self.open()?;
         let (tree, parent) = self.sides_of(&repo, id)?;
+        tree_files(&repo, &parent, &tree)
+    }
 
-        let mut cache = repo
-            .diff_resource_cache_for_tree_diff()
-            .map_err(read_error)?;
-        let mut files = Vec::new();
-        let mut truncated = false;
-        parent
-            .changes()
-            .map_err(|error| ScmError::Read(error.to_string()))?
-            .options(|options| {
-                options.track_rewrites(Some(Rewrites::default()));
-            })
-            .for_each_to_obtain_tree(&tree, |change| {
-                if files.len() >= COMMIT_DIFF_FILES {
-                    truncated = true;
-                    return Ok(Action::Break(()));
-                }
-                let relative = change.location().to_str_lossy().into_owned();
-                let (mark, from) = match change {
-                    TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
-                        (GitMark::Added, None)
-                    }
-                    TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob() => {
-                        (GitMark::Deleted, None)
-                    }
-                    TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob() => {
-                        (GitMark::Modified, None)
-                    }
-                    TreeChange::Rewrite {
-                        source_location,
-                        entry_mode,
-                        copy: false,
-                        ..
-                    } if entry_mode.is_blob() => (
-                        GitMark::Renamed,
-                        Some(source_location.to_str_lossy().into_owned()),
-                    ),
-                    _ => return Ok(Action::Continue(())),
-                };
-                let stats = line_stats(&change, &mut cache)?;
-                files.push(CommitPath {
-                    relative,
-                    from,
-                    mark,
-                    stats,
-                });
-                Ok(Action::Continue(()))
-            })
-            .map_err(|error| ScmError::Read(error.to_string()))?;
-        // Rename tracking holds additions back until every deletion is seen.
-        files.sort_by(|a, b| a.relative.cmp(&b.relative));
-
-        Ok(CommitFiles { files, truncated })
+    /// Every path that differs between the trees of `base` and `head`, the
+    /// way [`Repo::commit_files`] lists one commit's: what a branch brought
+    /// in since it left `base`, when `base` is where the two met.
+    pub fn range_files(&self, base: &str, head: &str) -> Result<CommitFiles, ScmError> {
+        let repo = self.open()?;
+        let (old, _) = self.sides_of(&repo, base)?;
+        let (new, _) = self.sides_of(&repo, head)?;
+        tree_files(&repo, &old, &new)
     }
 
     /// The two sides of one path a commit touched. A path absent from a side
@@ -830,16 +788,18 @@ impl Repo {
         ))
     }
 
-    pub fn branch_sides(
+    /// One path's side at `base` and at `head`, its `base` side read at
+    /// `from` when it was renamed.
+    pub fn range_sides(
         &self,
         base: &str,
-        branch: &str,
+        head: &str,
         relative: &str,
         from: Option<&str>,
     ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
         let repo = self.open()?;
         let (mut old, _) = self.sides_of(&repo, base)?;
-        let (mut new, _) = self.sides_of(&repo, branch)?;
+        let (mut new, _) = self.sides_of(&repo, head)?;
         Ok((
             bounded_blob(&repo, entry_id(&mut old, from.unwrap_or(relative))?)?,
             bounded_blob(&repo, entry_id(&mut new, relative)?)?,
@@ -1298,6 +1258,66 @@ fn count_hiding(repo: &Repository, from: ObjectId, hidden: ObjectId) -> Result<u
         .map_err(read_error)?
         .try_fold(0, |count, info| info.map(|_| count + 1))
         .map_err(read_error)
+}
+
+/// What changed from `old` to `new`, renames tracked, each path with its line
+/// counts, up to [`COMMIT_DIFF_FILES`] paths.
+fn tree_files(
+    repo: &Repository,
+    old: &gix::Tree<'_>,
+    new: &gix::Tree<'_>,
+) -> Result<CommitFiles, ScmError> {
+    let mut cache = repo
+        .diff_resource_cache_for_tree_diff()
+        .map_err(read_error)?;
+    let mut files = Vec::new();
+    let mut truncated = false;
+    old.changes()
+        .map_err(|error| ScmError::Read(error.to_string()))?
+        .options(|options| {
+            options.track_rewrites(Some(Rewrites::default()));
+        })
+        .for_each_to_obtain_tree(new, |change| {
+            if files.len() >= COMMIT_DIFF_FILES {
+                truncated = true;
+                return Ok(Action::Break(()));
+            }
+            let relative = change.location().to_str_lossy().into_owned();
+            let (mark, from) = match change {
+                TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
+                    (GitMark::Added, None)
+                }
+                TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob() => {
+                    (GitMark::Deleted, None)
+                }
+                TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob() => {
+                    (GitMark::Modified, None)
+                }
+                TreeChange::Rewrite {
+                    source_location,
+                    entry_mode,
+                    copy: false,
+                    ..
+                } if entry_mode.is_blob() => (
+                    GitMark::Renamed,
+                    Some(source_location.to_str_lossy().into_owned()),
+                ),
+                _ => return Ok(Action::Continue(())),
+            };
+            let stats = line_stats(&change, &mut cache)?;
+            files.push(CommitPath {
+                relative,
+                from,
+                mark,
+                stats,
+            });
+            Ok(Action::Continue(()))
+        })
+        .map_err(|error| ScmError::Read(error.to_string()))?;
+    // Rename tracking holds additions back until every deletion is seen.
+    files.sort_by(|a, b| a.relative.cmp(&b.relative));
+
+    Ok(CommitFiles { files, truncated })
 }
 
 fn line_stats(
@@ -1845,6 +1865,61 @@ mod tests {
             .unwrap();
         assert_eq!(old, BEFORE_RENAME, "{WRONG_SIDE}");
         assert_eq!(new, AFTER_RENAME, "{WRONG_SIDE}");
+    }
+
+    #[test]
+    fn a_range_lists_every_path_its_commits_changed_together_with_renames() {
+        let (tmp, repo) = renamed();
+        let base = repo.log().unwrap()[0].id.clone();
+        stage_rename(&repo);
+        commit(tmp.path(), "move the file");
+        fs::write(tmp.path().join("tracked.txt"), "one\nthree\n").unwrap();
+        repo.stage("tracked.txt").unwrap();
+        commit(tmp.path(), "edit the tracked file");
+
+        let listed = repo.range_files(&base, "HEAD").unwrap();
+
+        let touched: Vec<(&str, Option<&str>, GitMark, Option<LineStats>)> = listed
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file.relative.as_str(),
+                    file.from.as_deref(),
+                    file.mark,
+                    file.stats.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            touched,
+            vec![
+                (
+                    RENAME_TARGET,
+                    Some(RENAME_SOURCE),
+                    GitMark::Renamed,
+                    Some(LineStats {
+                        additions: 1,
+                        deletions: 0
+                    })
+                ),
+                (
+                    "tracked.txt",
+                    None,
+                    GitMark::Modified,
+                    Some(LineStats {
+                        additions: 1,
+                        deletions: 1
+                    })
+                ),
+            ],
+            "{NOT_RENAMED}"
+        );
+        let (old, new) = repo
+            .range_sides(&base, "HEAD", RENAME_TARGET, Some(RENAME_SOURCE))
+            .unwrap();
+        assert_eq!(old, BEFORE_RENAME.as_bytes(), "{WRONG_SIDE}");
+        assert_eq!(new, AFTER_RENAME.as_bytes(), "{WRONG_SIDE}");
     }
 
     #[test]

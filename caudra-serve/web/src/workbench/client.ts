@@ -1,7 +1,7 @@
 import { z } from "zod"
 import {
   commandSchema, commitDetailSchema, diffSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
+  quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema,
   type DiffQuery, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest,
   type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
@@ -76,6 +76,7 @@ export function workbenchClient(id: string, options: Options) {
     graph: (query: GraphQuery = {}) => get(graphSchema, "git/graph", { ...query }),
     refs: () => get(refsSchema, "git/refs"),
     commitDetail: (commitId: string) => get(commitDetailSchema, "git/commit", { id: commitId }),
+    range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),
     stashes: () => get(stashesSchema, "git/stashes"),
     diff: (query: DiffQuery) => get(diffSchema, "git/diff", { ...query }),
     async read(filePath: string, readOptions: ReadOptions = {}): Promise<FileRead> {

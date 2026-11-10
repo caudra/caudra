@@ -175,6 +175,20 @@
     ],
     "truncated": false
   },
+  "range": {
+    "files": [
+      {
+        "path": "renamed.txt",
+        "from": "hello.txt",
+        "status": "R",
+        "stats": {
+          "additions": 1,
+          "deletions": 1
+        }
+      }
+    ],
+    "truncated": true
+  },
   "stashes": {
     "stashes": [
       {

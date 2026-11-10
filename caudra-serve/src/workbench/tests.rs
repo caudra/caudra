@@ -34,8 +34,8 @@ use url::form_urlencoded;
 use super::ErrorReply;
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
-    CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, REF_REQUIRED, RefsReply, StashesReply,
-    StatusEntry, StatusReply,
+    CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, REF_REQUIRED, RangeReply, RefsReply,
+    StashesReply, StatusEntry, StatusReply,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -600,7 +600,7 @@ fn git_status_mutations_diff_graph_and_refs(_: ()) {
         ORIGINAL
     );
     assert_eq!(
-        fixture.json("git/diff?path=hello.txt&target=branch&base=HEAD")["old"],
+        fixture.json("git/diff?path=hello.txt&target=range&base=HEAD")["old"],
         ORIGINAL
     );
 }
@@ -646,6 +646,30 @@ fn a_rename_carries_its_old_path_through_status_diffs_and_commits(staged: bool) 
     ));
     assert_eq!(diff["old"], ORIGINAL);
     assert_eq!(diff["new"], ORIGINAL);
+}
+
+#[test_case((); "renamed_and_edited")]
+fn a_range_lists_what_changed_since_its_base_and_diffs_each_file_across_it(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let base = fixture.head();
+    fs::rename(root.join(FILE), root.join(RENAMED)).unwrap();
+    fixture.post("git/stage", json!({"paths": [FILE, RENAMED]}));
+    fixture.ok("git/commit", json!({"message": SECOND}));
+    let head = fixture.head();
+
+    let range = fixture.json(&format!("git/range?base={base}&head={head}"));
+
+    assert_eq!(
+        range,
+        json!({"files": [{"path": RENAMED, "from": FILE, "status": "R", "stats": {"additions": 0, "deletions": 0}}], "truncated": false})
+    );
+    let diff = fixture.json(&format!(
+        "git/diff?path={RENAMED}&from={FILE}&target=range&base={base}&revision={head}"
+    ));
+    assert_eq!(diff["old"], ORIGINAL);
+    assert_eq!(diff["new"], ORIGINAL);
+    fixture.refused_read(&format!("git/range?base=HEAD&head={head}"), INVALID_ID);
 }
 
 #[cfg(unix)]
@@ -1860,6 +1884,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
         },
         "refs": RefsReply { refs: Refs { branches: vec![RefTarget { name: MAIN.to_owned(), target: commit.id.clone() }], remotes: vec![RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }], tags: vec![], current: Some(MAIN.to_owned()) }, upstream: Some(upstream), remote_names: vec![ORIGIN.to_owned()] },
         "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false },
+        "range": RangeReply { files: vec![CommitFile { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 1, deletions: 1 }) }], truncated: true },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
         "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, unified: None },
         "command": GitOutput { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },

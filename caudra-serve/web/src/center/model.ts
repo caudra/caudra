@@ -25,7 +25,7 @@ export interface WorktreeRef {
 }
 
 /** What a diff tab compares, or, for `revision`, the file as a commit left it, read-only. */
-export type DiffTarget = "working" | "staged" | "commit" | "revision"
+export type DiffTarget = "working" | "staged" | "commit" | "range" | "revision"
 
 export type CenterTab =
   | { kind: "chat" }
@@ -33,9 +33,10 @@ export type CenterTab =
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
   | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string }
   | ({ kind: "file"; path: string } & WorktreeRef)
-  /** A commit diff, or a file at a commit, names the commit as its `revision`.
-   * A renamed file's diff reads its old side at `from`. */
-  | ({ kind: "diff"; path: string; target: DiffTarget; revision?: string; from?: string } & WorktreeRef)
+  /** A commit diff, or a file at a commit, names the commit as its `revision`;
+   * a range diff runs from `base` to `revision`. A renamed file's diff reads
+   * its old side at `from`. */
+  | ({ kind: "diff"; path: string; target: DiffTarget; revision?: string; base?: string; from?: string } & WorktreeRef)
   | ({ kind: "graph" } & WorktreeRef)
 
 export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" }>
@@ -98,7 +99,7 @@ export function tabId(tab: CenterTab): TabId {
     case "file":
       return `file:${worktreeKey(tab)}/${tab.path}`
     case "diff":
-      return `diff:${worktreeKey(tab)}/${tab.target}${tab.revision ? `@${tab.revision}` : ""}/${tab.path}`
+      return `diff:${worktreeKey(tab)}/${tab.target}${tab.revision ? `@${tab.base ? `${tab.base}..` : ""}${tab.revision}` : ""}/${tab.path}`
     case "graph":
       return `graph:${worktreeKey(tab)}`
   }
@@ -370,6 +371,7 @@ export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => bo
   return next
 }
 
+const commitId = z.string().regex(/^[0-9a-f]+$/)
 const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) }
 const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
 const tabSchema = z.discriminatedUnion("kind", [
@@ -378,7 +380,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("file"), ...worktreeFields }),
-  z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit", "revision"]), revision: z.string().regex(/^[0-9a-f]+$/).optional(), from: z.string().min(1).optional() }),
+  z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit", "range", "revision"]), revision: commitId.optional(), base: commitId.optional(), from: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("graph"), ...worktreeRefFields }),
 ])
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>

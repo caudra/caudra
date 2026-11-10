@@ -178,6 +178,7 @@ test("file and diff ids name the worktree, the target and the path", () => {
   expect(tabId({ kind: "file", node: SELF_NODE, instance: "i/1", worktree: "w 1", path: "src/a.ts" })).toBe(`file:${SELF_NODE}/i%2F1/w%201/src/a.ts`)
   expect(tabId(diff("a.ts", "staged"))).toBe(`diff:${SELF_NODE}//main/staged/a.ts`)
   expect(tabId(diff("a.ts"))).not.toBe(tabId(diff("a.ts", "staged")))
+  expect(tabId({ kind: "diff", ...WORKTREE, path: "a.ts", target: "range", base: "b1", revision: "c2" })).toBe(`diff:${SELF_NODE}//main/range@b1..c2/a.ts`)
 })
 
 test("a preview takes the place, focus and history of the preview before it", () => {

@@ -18,17 +18,19 @@ type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind
 type DiffTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "diff" }> }
 
 /** A changed file's diff in a tab, against the index when staged. A commit's
- * diff steps through that commit's files, and so does a file at a commit,
- * which shows read-only as the commit left it. */
+ * diff steps through that commit's files, a range's through the range's, and
+ * a file at a commit, which shows read-only as the commit left it, through
+ * that commit's. */
 export default function DiffTab(props: DiffTabProps) {
   return <HostedTab id={props.id} tab={props.tab}>{hosted => <Diff {...props} hosted={hosted} />}</HostedTab>
 }
 
 function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hosted: HostedWorkbench }) {
-  const { path, target, revision, from } = tab
+  const { path, target, revision, base, from } = tab
   const staged = target === "staged"
   const atRevision = target === "revision"
-  const commit = target === "commit" || atRevision
+  const range = target === "range"
+  const history = target === "commit" || atRevision || range
   const smallScreen = useSmallScreen()
   const replace = useApp(state => state.replaceCenterTab)
   const open = useOpenInTab()
@@ -38,24 +40,24 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const [error, setError] = useState<string | null>(null)
   const { status, batch } = workbench
   const [commitFiles, setCommitFiles] = useState<{ path: string; from?: string }[]>([])
-  const files = commit ? commitFiles.map(file => ({ ...file, target })) : changedFiles(status)
+  const files = history ? commitFiles.map(file => ({ ...file, target })) : changedFiles(status)
   const index = files.findIndex(file => file.path === path && file.target === target)
   const entry = (staged ? status?.staged : [...status?.conflicts ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []])?.find(file => file.path === path)?.status
   const [moved, setMoved] = useState(batch.sequence)
   if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path))) setMoved(batch.sequence)
   const show = (file: { path: string; from?: string; target: DiffTarget }) => replace(id, { ...tab, ...file })
   useEffect(() => {
-    if (!commit || !revision) return
+    if (!history || !revision) return
     let disposed = false
-    client.commitDetail(revision).then(detail => { if (!disposed) setCommitFiles(detail.files.map(file => ({ path: file.path, from: file.from }))) }, () => undefined)
+    void (range ? client.range(base ?? "", revision) : client.commitDetail(revision)).then(detail => { if (!disposed) setCommitFiles(detail.files.map(file => ({ path: file.path, from: file.from }))) }, () => undefined)
     return () => { disposed = true }
-  }, [client, commit, revision])
+  }, [client, history, range, base, revision])
   useEffect(() => {
     let disposed = false
     setDiff({ kind: "loading" })
-    void client.diff(commit ? { path, from, target: "commit", revision: revision ?? "" } : { path, from, target }).then(value => { if (!disposed) setDiff({ kind: "ready", value }) }).catch(error => { if (!disposed) setDiff({ kind: "error", error: errorMessage(error) }) })
+    void client.diff(range ? { path, from, target: "range", base: base ?? "", revision: revision ?? "" } : history ? { path, from, target: "commit", revision: revision ?? "" } : { path, from, target }).then(value => { if (!disposed) setDiff({ kind: "ready", value }) }).catch(error => { if (!disposed) setDiff({ kind: "error", error: errorMessage(error) }) })
     return () => { disposed = true }
-  }, [client, path, from, target, revision, moved, entry])
+  }, [client, path, from, target, range, history, base, revision, moved, entry])
   const stage = async () => {
     setBusy(true)
     setError(null)
@@ -67,8 +69,8 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   }
   return <>
     <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
-      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={changeTitle(tab)}><span className="font-mono">{changeTitle(tab)}</span> · {atRevision ? `At ${revision?.slice(0, SHORT_HASH)}, read-only` : commit ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : "Working tree"}</span>
-      {!commit && <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>}
+      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={changeTitle(tab)}><span className="font-mono">{changeTitle(tab)}</span> · {atRevision ? `At ${revision?.slice(0, SHORT_HASH)}, read-only` : range ? `Changes ${base?.slice(0, SHORT_HASH)}..${revision?.slice(0, SHORT_HASH)}` : history ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : "Working tree"}</span>
+      {!history && <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>}
       <button className="wb-action" onClick={() => open.file(tab, path)}>Open file</button>
       {!smallScreen && !atRevision && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>{split ? "Unified" : "Split"}</button>}
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous changed file" disabled={index <= 0} onClick={() => show(files[index - 1]!)}><ChevronLeftIcon /></Button>

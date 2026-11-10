@@ -44,7 +44,7 @@ export interface OpenFileOptions {
   pin?: boolean
 }
 
-export type DiffOptions = Pick<OpenFileOptions, "pin"> & { revision?: string; from?: string }
+export type DiffOptions = Pick<OpenFileOptions, "pin"> & { revision?: string; base?: string; from?: string }
 
 /** The commit a graph tab selects and scrolls to: a new `nonce` does it again. */
 export interface CommitReveal {
@@ -130,8 +130,8 @@ export function createCenterSlice(
         const nonce = (get().reveal[id]?.nonce ?? 0) + 1
         set({ reveal: { ...get().reveal, [id]: { line: options.line, nonce } } })
       },
-      openDiff: (worktree, path, target, { pin, revision, from } = {}) =>
-        update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(from ? { from } : {}) }, { focus: true, preview: !pin })),
+      openDiff: (worktree, path, target, { pin, revision, base, from } = {}) =>
+        update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}) }, { focus: true, preview: !pin })),
       openGraph: (worktree, commit) => {
         const tab: CenterTab = { kind: "graph", ...worktreeRef(worktree) }
         update((layout) => openTab(layout, tab, { focus: true }))

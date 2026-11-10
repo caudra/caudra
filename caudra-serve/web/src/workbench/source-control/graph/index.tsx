@@ -8,14 +8,14 @@ import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "../../model"
 import { useOpenInTab } from "../../open"
-import type { CommitDetail, GitRefs, GraphQuery } from "../../schema"
+import type { GitRefs, GraphQuery, RangeFiles } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
 import { changeRows, syncState, type ChangeRow } from "../model"
 import { Action, INDENT, Section } from "../parts"
 import { gitMoved, remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
-import { commitActions, fileCommands } from "./actions"
+import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, rowGraph, type RowGraph } from "./lanes"
 import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, inHoverCard, Lanes, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
@@ -23,16 +23,16 @@ import { OVERSCAN, useGraph, type GraphItem } from "./use-graph"
 
 const FILE_INDENT = 12
 
-type Detail = CommitDetail | { error: string }
+type Detail = RangeFiles | { error: string }
 type Line =
-  | { kind: "commit"; key: string; item: GraphItem; graph: RowGraph }
-  | { kind: "change"; key: string; commit: string; row: ChangeRow; lanes: LaneLines }
+  | { kind: "commit"; key: string; item: GraphItem; graph: RowGraph; changeset: Changeset | null }
+  | { kind: "change"; key: string; changeset: Changeset; row: ChangeRow; lanes: LaneLines }
   | { kind: "note"; key: string; text: string; lanes: LaneLines }
   | { kind: "loading"; key: string }
 
 /** The commit graph: HEAD and its upstream, every branch, or one ref. A
- * click on a commit lists its files below it, and a click on a file opens
- * its change in that commit. */
+ * click on a commit, or on the incoming or outgoing changes, lists its files
+ * below it, and a click on a file opens its change there. */
 export function GraphSection({ hosted, git, refs, open, toggle, className }: { hosted: HostedWorkbench; git: GitRunner; refs: GitRefs | null; open: boolean; toggle: () => void; className?: string }) {
   const { client, workbench, worktree } = hosted
   const openInTab = useOpenInTab()
@@ -51,38 +51,41 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const actions = remoteActions(client, git.run, syncState(refs))
   const busy = !!git.running
 
-  const loadDetail = (id: string) => {
-    if (requested.current.has(id)) return
-    requested.current.add(id)
-    client.commitDetail(id).then(detail => setDetails(previous => ({ ...previous, [id]: detail })), error => {
-      requested.current.delete(id)
-      setDetails(previous => ({ ...previous, [id]: { error: errorMessage(error) } }))
+  const loadDetail = (changeset: Changeset) => {
+    const { key } = changeset
+    if (requested.current.has(key)) return
+    requested.current.add(key)
+    changesetFiles(client, changeset).then(detail => setDetails(previous => ({ ...previous, [key]: detail })), error => {
+      requested.current.delete(key)
+      setDetails(previous => ({ ...previous, [key]: { error: errorMessage(error) } }))
     })
   }
-  const toggleCommit = (id: string) => {
-    loadDetail(id)
-    setExpanded(previous => { const next = new Set(previous); if (!next.delete(id)) next.add(id); return next })
+  const toggleChangeset = (changeset: Changeset) => {
+    loadDetail(changeset)
+    setExpanded(previous => { const next = new Set(previous); if (!next.delete(changeset.key)) next.add(changeset.key); return next })
   }
   const graphs = useMemo(() => graph.items.map(item => rowGraph(item.row, item.commit?.parents.length ?? 0)), [graph.items])
   const lines = useMemo(() => {
     const result: Line[] = []
     for (const [index, item] of graph.items.entries()) {
       const { commit, row } = item
-      result.push({ kind: "commit", key: commit?.id ?? `${row.kind}:${index}`, item, graph: graphs[index]! })
-      if (!commit || !expanded.has(commit.id)) continue
+      const changeset = changesetOf(item, { head: graph.head, upstream: graph.upstream })
+      result.push({ kind: "commit", key: commit?.id ?? `${row.kind}:${index}`, item, graph: graphs[index]!, changeset })
+      if (!changeset || !expanded.has(changeset.key)) continue
+      const { key } = changeset
       const lanes = { width: LANE_WIDTH * (row.output.length + 1), paths: laneLines(row.output) }
-      const detail = details[commit.id]
-      if (!detail) result.push({ kind: "note", key: `${commit.id}:loading`, text: "Loading files…", lanes })
-      else if ("error" in detail) result.push({ kind: "note", key: `${commit.id}:error`, text: detail.error, lanes })
+      const detail = details[key]
+      if (!detail) result.push({ kind: "note", key: `${key}:loading`, text: "Loading files…", lanes })
+      else if ("error" in detail) result.push({ kind: "note", key: `${key}:error`, text: detail.error, lanes })
       else {
-        for (const change of changeRows(detail.files, tree, closed[commit.id] ?? new Set())) result.push({ kind: "change", key: `${commit.id}:${change.kind}:${change.path}`, commit: commit.id, row: change, lanes })
-        if (detail.files.length === 0) result.push({ kind: "note", key: `${commit.id}:empty`, text: "No files changed", lanes })
-        if (detail.truncated) result.push({ kind: "note", key: `${commit.id}:truncated`, text: "More files changed than shown", lanes })
+        for (const change of changeRows(detail.files, tree, closed[key] ?? new Set())) result.push({ kind: "change", key: `${key}:${change.kind}:${change.path}`, changeset, row: change, lanes })
+        if (detail.files.length === 0) result.push({ kind: "note", key: `${key}:empty`, text: "No files changed", lanes })
+        if (detail.truncated) result.push({ kind: "note", key: `${key}:truncated`, text: "More files changed than shown", lanes })
       }
     }
     if (graph.loading && graph.items.length > 0) result.push({ kind: "loading", key: "loading" })
     return result
-  }, [graph.items, graph.loading, graphs, expanded, details, tree, closed])
+  }, [graph.items, graph.loading, graph.head, graph.upstream, graphs, expanded, details, tree, closed])
 
   const present = useInWorktree(workbench, useMemo(() => lines.flatMap(line => line.kind === "change" && line.row.kind === "file" ? [line.row.path] : []), [lines]))
 
@@ -92,10 +95,10 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const { more } = graph
   useEffect(() => { if (open && last >= 0 && last >= lines.length - shown.length * 2) more() }, [open, last, lines.length, shown.length, more])
 
-  const toggleFolder = (commit: string, path: string) => setClosed(previous => {
-    const next = new Set(previous[commit])
+  const toggleFolder = (changeset: string, path: string) => setClosed(previous => {
+    const next = new Set(previous[changeset])
     if (!next.delete(path)) next.add(path)
-    return { ...previous, [commit]: next }
+    return { ...previous, [changeset]: next }
   })
   useEffect(() => {
     const close = () => setCard(null)
@@ -132,13 +135,13 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
           const line = lines[virtual.index]!
           return <div key={line.key} className="absolute left-0 w-full" style={{ top: virtual.start, height: ROW_HEIGHT }}>
             {line.kind === "commit" ? <CommitRow item={line.item} graph={line.graph} label={markerLabel(line.item)}
-              expanded={line.item.commit ? expanded.has(line.item.commit.id) : undefined} toggle={line.item.commit ? () => toggleCommit(line.item.commit!.id) : undefined}
+              expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
               card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cardFor(line.item.commit.id) : undefined}
-              detail={line.item.commit ? detailOf(details[line.item.commit.id]) : undefined} loadDetail={() => { if (line.item.commit) loadDetail(line.item.commit.id) }}
+              detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
               actions={line.item.commit ? commitActions(line.item.commit, client, git, setDialog, () => openInTab.graph(worktreeRefOf(worktree), line.item.commit!.id)) : undefined} />
               : line.kind === "change" ? line.row.kind === "file"
-                ? <CommitFileRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.commit, present)} />
-                : <CommitFolderRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} toggle={() => toggleFolder(line.commit, line.row.path)} />
+                ? <CommitFileRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.changeset, present)} />
+                : <CommitFolderRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} toggle={() => toggleFolder(line.changeset.key, line.row.path)} />
               : line.kind === "note" ? <div className={`${GRAPH_ROW} h-[22px] text-xs text-muted-foreground`}><Lanes {...line.lanes} /><span style={{ width: FILE_INDENT }} />{line.text}</div>
               : <div role="status" className="flex h-[22px] items-center gap-2 px-3 text-xs text-muted-foreground"><span className="h-2 w-24 animate-pulse rounded bg-muted" />Loading more…</div>}
           </div>
@@ -149,6 +152,6 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   </Section>
 }
 
-function detailOf(detail: Detail | undefined): CommitDetail | undefined {
+function detailOf(detail: Detail | undefined): RangeFiles | undefined {
   return detail && !("error" in detail) ? detail : undefined
 }

@@ -5,11 +5,11 @@ import { FileTypeIcon } from "@/components/file-icon"
 import { Button } from "@/components/ui/button"
 import type { workbenchClient } from "../../client"
 import { errorMessage, SHORT_HASH } from "../../model"
-import type { CommitDetail } from "../../schema"
+import type { RangeFiles } from "../../schema"
 import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
 import { changeRows, changeTitle } from "../model"
 import { Action, Chevron, FileName, INDENT, StatusLetter } from "../parts"
-import { copy, type FileCommands } from "../graph/actions"
+import { changesetFiles, copy, type Changeset, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
 import { Badge, CommitFileMenu, OpenFileAction, sum } from "../graph/row"
@@ -17,26 +17,27 @@ import type { GraphItem } from "../graph/use-graph"
 
 const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
 
-type Detail = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; detail: CommitDetail }
+type Detail = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; detail: RangeFiles }
 
-/** The commit `id`'s files and message, read once and kept while the tab is open. */
-export function useCommitDetail(client: ReturnType<typeof workbenchClient>, id: string | null): Detail | null {
-  const cache = useRef(new Map<string, CommitDetail>())
-  const [state, setState] = useState<{ id: string; detail: Detail } | null>(null)
+/** The files of `changeset`, read once and kept while the tab is open. */
+export function useChangesetFiles(client: ReturnType<typeof workbenchClient>, changeset: Changeset | null): Detail | null {
+  const cache = useRef(new Map<string, RangeFiles>())
+  const [state, setState] = useState<{ key: string; detail: Detail } | null>(null)
   useEffect(() => {
-    if (id === null || cache.current.has(id)) return
+    if (changeset === null || cache.current.has(changeset.key)) return
+    const { key } = changeset
     let live = true
-    setState({ id, detail: { kind: "loading" } })
-    client.commitDetail(id).then(detail => {
-      cache.current.set(id, detail)
-      if (live) setState({ id, detail: { kind: "ready", detail } })
-    }, error => { if (live) setState({ id, detail: { kind: "error", error: errorMessage(error) } }) })
+    setState({ key, detail: { kind: "loading" } })
+    changesetFiles(client, changeset).then(detail => {
+      cache.current.set(key, detail)
+      if (live) setState({ key, detail: { kind: "ready", detail } })
+    }, error => { if (live) setState({ key, detail: { kind: "error", error: errorMessage(error) } }) })
     return () => { live = false }
-  }, [client, id])
-  if (id === null) return null
-  const cached = cache.current.get(id)
+  }, [client, changeset])
+  if (changeset === null) return null
+  const cached = cache.current.get(changeset.key)
   if (cached) return { kind: "ready", detail: cached }
-  return state?.id === id ? state.detail : { kind: "loading" }
+  return state?.key === changeset.key ? state.detail : { kind: "loading" }
 }
 
 /** `text` with its web addresses as links. */
@@ -52,7 +53,7 @@ type DetailPaneProps = {
   upstream: string | null
   close: () => void
   select: (id: string) => void
-  /** What the selected commit's files do, once it is a commit. */
+  /** What the selected row's files do, when it has files. */
   commands: FileCommands | null
 }
 
@@ -64,13 +65,19 @@ export function DetailPane({ item, detail, upstream, close, select, commands }: 
     <span className="min-w-0 flex-1 truncate text-xs font-semibold">{title}</span>
     <Action label="Close Details" onClick={close}><XIcon /></Action>
   </div>
+  const files = detail?.kind === "error" ? <p role="alert" className="text-xs text-destructive">{detail.error}</p>
+    : detail?.kind === "ready" && commands ? <Files detail={detail.detail} commands={commands} />
+    : detail && <p role="status" className="text-xs text-muted-foreground">Loading files…</p>
   if (!commit) {
     const incoming = row.kind === "incoming"
     return <section aria-label="Commit details" className="flex min-h-0 flex-1 flex-col">
       {header(incoming ? "Incoming Changes" : "Outgoing Changes")}
-      <p className="wb-empty">{incoming
-        ? `Commits on ${upstream ?? "the upstream branch"} that this branch does not have yet. Pull to bring them in.`
-        : "Commits on this branch that its upstream does not have yet. Push to share them."}</p>
+      <div className="min-h-0 flex-1 space-y-3 overflow-auto p-3 text-[13px]">
+        <p className="text-xs text-muted-foreground">{incoming
+          ? `Commits on ${upstream ?? "the upstream branch"} that this branch does not have yet. Pull to bring them in.`
+          : "Commits on this branch that its upstream does not have yet. Push to share them."}</p>
+        {files}
+      </div>
     </section>
   }
   const color = paint(row.color)
@@ -98,18 +105,16 @@ export function DetailPane({ item, detail, upstream, close, select, commands }: 
         </>}
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
-      {detail?.kind === "error" ? <p role="alert" className="text-xs text-destructive">{detail.error}</p>
-        : detail?.kind === "ready" && commands ? <Files detail={detail.detail} commands={commands} />
-        : <p role="status" className="text-xs text-muted-foreground">Loading files…</p>}
+      {files}
     </div>
   </section>
 }
 
-function FileStats({ stats }: { stats: CommitDetail["files"][number]["stats"] }) {
+function FileStats({ stats }: { stats: RangeFiles["files"][number]["stats"] }) {
   return stats && <span className="shrink-0 text-xs tabular-nums"><span className="text-(--git-added)">+{stats.additions}</span> <span className="text-destructive">−{stats.deletions}</span></span>
 }
 
-function Files({ detail, commands }: { detail: CommitDetail; commands: FileCommands }) {
+function Files({ detail, commands }: { detail: RangeFiles; commands: FileCommands }) {
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const stats = new Map(detail.files.map(file => [file.path, file.stats]))
