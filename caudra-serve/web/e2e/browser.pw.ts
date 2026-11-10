@@ -5,6 +5,8 @@ import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { showScreencast } from "./grab-page"
+
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
 const AGENT_PROTOCOL_VERSION = 2
 const UNSANDBOXED = "Running without Chromium's sandbox:"
@@ -188,9 +190,9 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     await expect(address).toBeEnabled()
     await address.fill(app.url)
     await address.press("Enter")
-    const canvas = page.getByTestId("browser-canvas")
-    await expect(canvas).toHaveAttribute("data-frame", /\d+/)
     await expect(page.getByRole("tab", { name: /Browser fixture/ })).toBeVisible()
+    await showScreencast(page)
+    const canvas = page.getByTestId("browser-canvas")
     await canvasClick(page, 40, 80, phone)
     await expect.poll(() => app.state.focused).toBe(true)
     const keyboard = page.getByRole("textbox", { name: "Type into browser page" })
@@ -346,8 +348,8 @@ test("the screencast selects page text with the mouse and copies it", async ({ p
     await address.fill(`${app.url}${SELECT_PATH}`)
     await address.press("Enter")
     await expect(page.getByRole("tab", { name: /Select fixture/ })).toBeVisible()
+    await showScreencast(page)
     const canvas = page.getByTestId("browser-canvas")
-    await expect(canvas).toHaveAttribute("data-frame", /\d+/)
     const box = (await canvas.boundingBox())!
     const onLine = async (x: number) => {
       const position = await canvasPosition(page, x, SELECT_LINE_HEIGHT / 2)
@@ -454,7 +456,6 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
     const fixtureTab = page.getByRole("tab", { name: /Browser fixture/, selected: true })
     await expect(fixtureTab).toBeVisible()
     const fixtureId = await fixtureTab.locator("..").getAttribute("data-tab-id")
-    await page.getByRole("tab", { name: "DOM (experimental)", exact: true }).click()
     const iframe = page.getByTitle("DOM browser page")
     await expect(iframe).toHaveAttribute("sandbox", "allow-scripts")
     const copy = page.frameLocator('iframe[title="DOM browser page"]')

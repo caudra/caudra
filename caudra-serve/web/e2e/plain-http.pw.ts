@@ -4,7 +4,7 @@ import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { SAVE_BUTTON, canvasClick, grabFixture, openBrowserTab, shot } from "./grab-page"
+import { SAVE_BUTTON, canvasClick, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { CITE_LABEL, CITE_REPLY as CITE_REPLY_LABEL } from "../src/chat/cite-source"
 
@@ -39,6 +39,7 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await expect(chips.filter({ hasText: CITE_REPLY_LABEL })).toContainText(CITE_QUOTE)
 
     await openBrowserTab(page, app.url)
+    await showScreencast(page)
     await page.getByRole("button", { name: "Grab", exact: true }).click()
     await canvasClick(page, SAVE_BUTTON, false)
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to / })).toBeVisible()

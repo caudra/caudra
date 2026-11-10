@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { ERROR, INFO, LOG_BUTTON, SAVE_BUTTON, WARNING, canvasClick, dragArea, grabFixture, openBrowserTab, shot } from "./grab-page"
+import { ERROR, INFO, LOG_BUTTON, SAVE_BUTTON, WARNING, canvasClick, dragArea, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -59,7 +59,6 @@ test("browser grabs an element into the composer and shows the page console", as
     await openBrowserTab(page, app.url)
     const grab = page.getByRole("button", { name: "Grab", exact: true })
 
-    await page.getByRole("tab", { name: "DOM (experimental)", exact: true }).click()
     const copy = page.frameLocator('iframe[title="DOM browser page"]')
     await expect(copy.locator("#save")).toBeVisible()
     await grab.click()
@@ -90,9 +89,7 @@ test("browser grabs an element into the composer and shows the page console", as
       expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("Save changes")
     }
     const domGrabs = grabbed.length
-    await page.getByRole("tab", { name: "Screencast", exact: true }).click()
-    await expect(page.getByRole("tab", { name: "Screencast", exact: true })).toHaveAttribute("aria-selected", "true")
-    await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-frame", /\d+/)
+    await showScreencast(page)
 
     await canvasClick(page, LOG_BUTTON, phone)
     const toggle = page.getByRole("button", { name: /^Console, 1 error, 1 warning$/ })

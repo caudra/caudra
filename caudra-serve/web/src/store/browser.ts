@@ -27,9 +27,9 @@ export interface BrowserState {
 export function createBrowserSlice(
   storage: TokenStorage
 ): StateCreator<AppState, [], [], BrowserState> {
-  let browserView: ViewerKind = "screencast"
+  let browserView: ViewerKind = "dom"
   try {
-    if (storage.getItem(VIEW_KEY) === "dom") browserView = "dom"
+    if (storage.getItem(VIEW_KEY) === "screencast") browserView = "screencast"
   } catch {}
   return (set, get) => ({
     browserView,

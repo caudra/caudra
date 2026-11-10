@@ -53,6 +53,12 @@ export async function grabFixture() {
   }
 }
 
+/** Switches the browser tab from the default DOM view to the screencast and waits for a frame. */
+export async function showScreencast(page: Page) {
+  await page.getByRole("tab", { name: "Screencast", exact: true }).click()
+  await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-frame", /\d+/)
+}
+
 /** Opens a browser tab beside the open session and loads `url` in it. */
 export async function openBrowserTab(page: Page, url: string) {
   await page.getByRole("button", { name: "New tab", exact: true }).click()
@@ -61,6 +67,5 @@ export async function openBrowserTab(page: Page, url: string) {
   await expect(address).toBeEnabled()
   await address.fill(url)
   await address.press("Enter")
-  await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-frame", /\d+/)
   await expect(page.getByRole("tab", { name: /Grab fixture/, selected: true })).toBeVisible()
 }

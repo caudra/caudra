@@ -97,9 +97,9 @@ describe("opaque DOM frame messages", () => {
   })
 })
 
-test("fallback stays with its tab, preserves the device choice, and requires an explicit retry", () => {
+function memoryStorage() {
   const values = new Map<string, string>()
-  const storage = {
+  return {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => {
       values.set(key, value)
@@ -108,10 +108,21 @@ test("fallback stays with its tab, preserves the device choice, and requires an 
       values.delete(key)
     }
   }
-  const store = createStore<AppState>()(
-    (...args) => createBrowserSlice(storage)(...args) as AppState
-  )
-  expect(store.getState().browserView).toBe("screencast")
+}
+
+const browserStore = (storage: ReturnType<typeof memoryStorage>) =>
+  createStore<AppState>()((...args) => createBrowserSlice(storage)(...args) as AppState)
+
+test("a device keeps the screencast it chose over the DOM view default", () => {
+  const storage = memoryStorage()
+  expect(browserStore(storage).getState().browserView).toBe("dom")
+  browserStore(storage).getState().chooseBrowserView("screencast", null)
+  expect(browserStore(storage).getState().browserView).toBe("screencast")
+})
+
+test("fallback stays with its tab, preserves the device choice, and requires an explicit retry", () => {
+  const storage = memoryStorage()
+  const store = browserStore(storage)
   store.getState().chooseBrowserView("dom", "p:tab")
   store.getState().fallbackBrowserView("p:tab", "tooLarge")
   const state: BrowserState = store.getState()
@@ -120,10 +131,7 @@ test("fallback stays with its tab, preserves the device choice, and requires an 
   expect(state.browserFallbacks["p:other"]).toBeUndefined()
   store.getState().chooseBrowserView("dom", "p:tab")
   expect(store.getState().browserFallbacks).toEqual({})
-  const reopened = createStore<AppState>()(
-    (...args) => createBrowserSlice(storage)(...args) as AppState
-  )
-  expect(reopened.getState().browserView).toBe("dom")
+  expect(browserStore(storage).getState().browserView).toBe("dom")
 })
 
 describe("DOM touch and text", () => {

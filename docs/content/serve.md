@@ -563,9 +563,9 @@ A screenshot needs a `path`, and a relative one starts at the session's director
 
 ### DOM view (experimental)
 
-The DOM view shows a tab as a copy of its page rather than as video. A recorder in the server's Chromium sends the page's DOM. The server removes scripts, event handlers, and `javascript:` URLs from it, and the web UI rebuilds it in a sandboxed frame where no page script runs. The frame loads images, fonts, and stylesheets through the server, which fetches them the way the tab does, with the tab's cookies. Clicks, typing, scrolling, and touch go to the element in the page that they aim at. The screencast stays the default and is always available.
+The DOM view shows a tab as a copy of its page rather than as video. A recorder in the server's Chromium sends the page's DOM. The server removes scripts, event handlers, and `javascript:` URLs from it, and the web UI rebuilds it in a sandboxed frame where no page script runs. The frame loads images, fonts, and stylesheets through the server, which fetches them the way the tab does, with the tab's cookies. Clicks, typing, scrolling, and touch go to the element in the page that they aim at. Browser tabs open in the DOM view, and the screencast is always available.
 
-Choose **DOM (experimental)** in the Browser toolbar, on desktop or phone, to show tabs in the DOM view. **Screencast** switches back, and the page remembers the choice on this device. When the DOM view cannot show a tab, a notice says why, and that tab shows the screencast until you choose **DOM (experimental)** again.
+Choose **Screencast** in the Browser toolbar, on desktop or phone, to show tabs as video instead. **DOM (experimental)** switches back, and the page remembers the choice on this device. When the DOM view cannot show a tab, a notice says why, and that tab shows the screencast until you choose **DOM (experimental)** again.
 
 The DOM view has these limits:
 

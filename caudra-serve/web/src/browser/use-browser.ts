@@ -154,6 +154,10 @@ export function useBrowserPage(
     if (!available || !visible) return
     setCapability(null)
     const release = holdDiscovery(node, project)
+    /** Whether the viewer's first tab list has arrived. The server sends it before reading any
+     * request, so none of its tabs is a new one asked for on this connection, even one the user
+     * owns. */
+    let listed = false
     const socket = connectViewer((events) => client.connect(kind, events), {
       state: (state, reason) => {
         setConnection(state)
@@ -177,11 +181,15 @@ export function useBrowserPage(
             failDom(message.reason)
             break
           case "tabs": {
+            const waiting = waitingForNewTab.current
+            if (waiting && !listed) for (const tab of message.tabs) waiting.add(tab.id)
             const opened =
-              waitingForNewTab.current &&
-              message.tabs.find(
-                (tab) => !waitingForNewTab.current!.has(tab.id) && tab.owner === "user"
-              )
+              listed &&
+              waiting &&
+              message.tabs.find((tab) => !waiting.has(tab.id) && tab.owner === "user")
+            listed = true
+            // A new tab asked for before the next render must not take one of these for its own.
+            tabsRef.current = message.tabs
             if (opened) {
               waitingForNewTab.current = null
               created(opened.id)
