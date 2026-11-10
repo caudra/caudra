@@ -830,6 +830,11 @@ impl SessionRuntime {
         self.app.stepping()
     }
 
+    /// Whether the tab holds the tabs its `/cd` moves still.
+    fn reserving(&self) -> bool {
+        matches!(self.app.step, Some(Step::Reserving { .. }))
+    }
+
     /// Whether a revert, unrevert or rewind of the session's waits to land.
     fn restore_pending(&self) -> bool {
         matches!(
@@ -2351,7 +2356,7 @@ pub(crate) struct EventLoop<'t> {
     pointer: PointerOutput,
 }
 
-struct SessionTransition {
+pub(crate) struct SessionTransition {
     _background: Option<BackgroundTransition>,
     _workflow: Option<WorkflowTransition>,
 }
@@ -2407,11 +2412,11 @@ impl SessionTransition {
     }
 
     /// [`Self::reserve`] for every tab in order, as a future that waits on no tab's loop.
-    fn reserve_all(
-        sessions: &[SessionRuntime],
+    fn reserve_all<'a>(
+        sessions: impl IntoIterator<Item = &'a SessionRuntime>,
     ) -> impl Future<Output = Result<Vec<Self>, String>> + Send + 'static {
         let held: Vec<_> = sessions
-            .iter()
+            .into_iter()
             .map(|runtime| {
                 (
                     runtime.handles.background(),
@@ -2426,6 +2431,19 @@ impl SessionTransition {
             }
             Ok(reserved)
         }
+    }
+
+    /// [`Self::reserve_all`] off the loop, answering on the returned receiver.
+    fn reserve_off_loop<'a>(
+        sessions: impl IntoIterator<Item = &'a SessionRuntime>,
+    ) -> flume::Receiver<Result<Vec<Self>, String>> {
+        let reserving = Self::reserve_all(sessions);
+        let (answer, reserved) = flume::bounded(1);
+        smol::spawn(async move {
+            let _ = answer.send(reserving.await);
+        })
+        .detach();
+        reserved
     }
 
     /// Holds only the session's background tasks still, for a tab that moves alone.
@@ -3427,6 +3445,10 @@ impl<'t> EventLoop<'t> {
     fn land_step(&mut self, index: usize, landed: Landed) {
         if let Landed::Reopened(opened) = landed {
             return self.land_reopen(index, *opened);
+        }
+        if let Landed::Reserved(reserved) = landed {
+            self.land_cd(index, reserved);
+            return;
         }
         let runtime = &mut self.sessions[index];
         match runtime.land_step(landed, &self.ctx) {
@@ -5596,9 +5618,9 @@ impl<'t> EventLoop<'t> {
         })
     }
 
-    /// Whether the process moved to `cwd`, with the tabs [`tabs_moving_with_cd`]
-    /// picks; a refusal is flashed.
-    fn change_working_directory(&mut self, idx: usize, cwd: PathBuf) -> bool {
+    /// Holds the tabs [`tabs_moving_with_cd`] picks still off the loop, for
+    /// [`Self::land_cd`] to move the process and them to `cwd`; a refusal is flashed.
+    fn change_working_directory(&mut self, idx: usize, cwd: PathBuf) {
         let moving = tabs_moving_with_cd(
             self.sessions
                 .iter()
@@ -5606,13 +5628,57 @@ impl<'t> EventLoop<'t> {
             idx,
             &self.ctx.permissions.project_cwd(),
         );
-        let transitions = match control::prepare_workspace_rebind(&self.sessions, &moving) {
-            Ok(transitions) => transitions,
+        if let Err(error) = control::refuse_busy_rebind(&self.sessions, &moving) {
+            self.sessions[idx].app.flash(error.to_string());
+            return;
+        }
+        let reserved =
+            SessionTransition::reserve_off_loop(moving.iter().map(|&index| &self.sessions[index]));
+        let moving = moving
+            .iter()
+            .map(|&index| self.sessions[index].id())
+            .collect();
+        self.sessions[idx].app.step = Some(Step::Reserving {
+            cwd,
+            moving,
+            reserved,
+        });
+    }
+
+    /// [`Self::change_working_directory`] waited out: whether the process moved.
+    #[cfg(test)]
+    fn change_working_directory_now(&mut self, idx: usize, cwd: PathBuf) -> bool {
+        self.change_working_directory(idx, cwd);
+        let Some(step) = &self.sessions[idx].app.step else {
+            return false;
+        };
+        let Landed::Reserved(reserved) = step.wait() else {
+            return false;
+        };
+        self.land_cd(idx, reserved)
+    }
+
+    /// Whether the process moved to where tab `idx`'s `/cd` asked, with the tabs it held
+    /// still and that are still open, checked again now that they are; a refusal is flashed.
+    fn land_cd(&mut self, idx: usize, reserved: Result<Vec<SessionTransition>, String>) -> bool {
+        let Some(Step::Reserving { cwd, moving, .. }) = self.sessions[idx].app.step.take() else {
+            return false;
+        };
+        let (moving, transitions): (Vec<_>, Vec<_>) = match reserved {
+            Ok(transitions) => moving
+                .into_iter()
+                .zip(transitions)
+                .filter_map(|(id, reserved)| Some((self.position(id)?, reserved)))
+                .unzip(),
             Err(error) => {
-                self.sessions[idx].app.flash(error.to_string());
+                self.sessions[idx].app.flash(error);
                 return false;
             }
         };
+        if let Err(error) = control::refuse_busy_rebind(&self.sessions, &moving) {
+            self.sessions[idx].app.flash(error.to_string());
+            return false;
+        }
         for &index in &moving {
             self.sessions[index].close_peer();
         }
@@ -7451,7 +7517,7 @@ mod tests {
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
 
-        assert!(event_loop.change_working_directory(0, cwd.clone()));
+        assert!(event_loop.change_working_directory_now(0, cwd.clone()));
 
         let app = &event_loop.sessions[0].app;
         let moved = format!("cd {}", cwd.display());
@@ -7542,7 +7608,7 @@ mod tests {
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
 
         let moved =
-            event_loop.change_working_directory(0, canonical_cwd(destination.path()).unwrap());
+            event_loop.change_working_directory_now(0, canonical_cwd(destination.path()).unwrap());
 
         let app = &event_loop.sessions[0].app;
         assert!(!moved);
@@ -10166,6 +10232,59 @@ mod tests {
         drive_while(&mut event_loop, |event_loop| {
             !event_loop.input.receiver().is_empty()
         });
+        assert!(
+            event_loop.input.receiver().is_empty(),
+            "{KEY_UNTAKEN_ONCE_RESERVED}"
+        );
+        close_tabs(event_loop);
+    }
+
+    const CD_STALLED: &str = "a local cd must not wait on the loop for the tabs it moves";
+    const CD_UNLANDED: &str = "the tab never moved once the tabs it moves were held";
+
+    /// A local `/cd` holds the tabs it moves still off the loop: while the workflow runtime is
+    /// busy, the tab paints and holds the keys pressed, then it moves and takes them.
+    #[test]
+    fn a_local_cd_never_waits_on_the_loop_for_a_busy_workflow_runtime() {
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let (entered, parked) = flume::bounded(1);
+        let (lift, release) = flume::bounded(1);
+        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let destination = tempfile::tempdir().unwrap();
+        let cwd = canonical_cwd(destination.path()).unwrap();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
+        let (reserving, watchdog) = lift_when_told(lift);
+
+        event_loop.change_working_directory(0, cwd.clone());
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let held = event_loop.input.receiver().len();
+        let _ = reserving.send(());
+
+        assert!(!watchdog.join().unwrap(), "{CD_STALLED}");
+        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
+        assert_eq!(held, 1, "{KEY_TAKEN_WHILE_RESERVING}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].stepping() || !event_loop.input.receiver().is_empty()
+        });
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(
+            app.state.session.cwd,
+            cwd.to_string_lossy(),
+            "{CD_UNLANDED}"
+        );
+        let moved = format!("cd {}", cwd.display());
+        assert_eq!(app.status_bar.flash_text(), Some(moved.as_str()));
         assert!(
             event_loop.input.receiver().is_empty(),
             "{KEY_UNTAKEN_ONCE_RESERVED}"

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use caudra_acp::NativeAttachment;
@@ -17,9 +18,11 @@ use super::{App, RestoreMode};
 use crate::AppSession;
 use crate::agent::{REOPEN_ABANDONED, Reopening};
 use crate::components::{Action, PlanHandoff};
+use crate::event_loop::SessionTransition;
 
 pub(crate) const REMOTE_CD_UNSAVED: &str =
     "cd: session persistence failed; directory was not changed";
+const RESERVATION_ABANDONED: &str = "the tabs stopped being held before they were";
 #[cfg(test)]
 const NO_RESTORE: &str = "the tab started no restore";
 
@@ -71,6 +74,14 @@ pub(crate) enum Step {
         /// A plan the session the tab opens implements, after `then`.
         implement: Option<Box<PlanHandoff>>,
     },
+    /// The tabs a local `/cd` moves are held still off the loop, and the tab moves the process
+    /// and them to `cwd` once they are.
+    Reserving {
+        cwd: PathBuf,
+        /// The sessions the move takes along, in the order `reserved` holds them.
+        moving: Vec<CaudraId>,
+        reserved: Receiver<Result<Vec<SessionTransition>, String>>,
+    },
 }
 
 /// Where a revert, unrevert or rewind goes.
@@ -116,6 +127,7 @@ pub(crate) enum Landed {
     Restored(Option<Box<Restored>>),
     RuntimeRestored(Result<RestoreOutcome, ControlError>),
     Reopened(Box<Result<NativeAttachment, String>>),
+    Reserved(Result<Vec<SessionTransition>, String>),
 }
 
 impl Step {
@@ -141,6 +153,9 @@ impl Step {
             Self::Reopening { reopening, .. } => selector.recv(&reopening.opened, move |answer| {
                 wake(Landed::reopened(answer))
             }),
+            Self::Reserving { reserved, .. } => {
+                selector.recv(reserved, move |answer| wake(Landed::reserved(answer)))
+            }
         }
     }
 
@@ -152,6 +167,7 @@ impl Step {
             Self::Restore { restored, .. } => Landed::Restored(restored.recv().ok()),
             Self::RuntimeRestore { answered, .. } => Landed::runtime_restored(answered.recv()),
             Self::Reopening { reopening, .. } => Landed::reopened(reopening.opened.recv()),
+            Self::Reserving { reserved, .. } => Landed::reserved(reserved.recv()),
         }
     }
 }
@@ -178,6 +194,10 @@ impl Landed {
         Self::Reopened(Box::new(
             answer.unwrap_or_else(|_| Err(REOPEN_ABANDONED.into())),
         ))
+    }
+
+    fn reserved(answer: Result<Result<Vec<SessionTransition>, String>, RecvError>) -> Self {
+        Self::Reserved(answer.unwrap_or_else(|_| Err(RESERVATION_ABANDONED.into())))
     }
 
     fn runtime_restored(answer: Result<Result<RestoreOutcome, ControlError>, RecvError>) -> Self {

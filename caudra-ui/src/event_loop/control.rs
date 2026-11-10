@@ -280,21 +280,32 @@ impl EventLoop<'_> {
     }
 }
 
-/// Holds the sessions at `moving` still for a change of directory, refused
-/// while any of them works or holds a revert.
-pub(super) fn prepare_workspace_rebind(
+/// Refuses a change of directory while any of the sessions at `moving` works or holds a
+/// revert.
+pub(super) fn refuse_busy_rebind(
     sessions: &[SessionRuntime],
     moving: &[usize],
-) -> Result<Vec<SessionTransition>, ControlError> {
-    if let Some(error) = cwd_change_blocker(moving.iter().map(|&index| {
+) -> Result<(), ControlError> {
+    match cwd_change_blocker(moving.iter().map(|&index| {
         let runtime = &sessions[index];
         (
             runtime.quiescent(),
             runtime.app.state.session.meta.pending_revert.is_some(),
         )
     })) {
-        return Err(ControlError::Failed(error.into()));
+        Some(error) => Err(ControlError::Failed(error.into())),
+        None => Ok(()),
     }
+}
+
+/// Holds the sessions at `moving` still for a change of directory, as
+/// [`refuse_busy_rebind`] lets it.
+#[cfg(test)]
+pub(super) fn prepare_workspace_rebind(
+    sessions: &[SessionRuntime],
+    moving: &[usize],
+) -> Result<Vec<SessionTransition>, ControlError> {
+    refuse_busy_rebind(sessions, moving)?;
     moving
         .iter()
         .map(|&index| {
@@ -1405,6 +1416,12 @@ impl SessionRuntime {
                 ctx.releases.let_go(lease);
             }
             return reopened.map(Some).map_err(ControlError::Failed);
+        }
+        // A `/cd` moves other tabs too, which only the loop lands, so a caller that blocks
+        // lets it go.
+        if let Landed::Reserved(_) = landed {
+            self.app.step = None;
+            return Ok(None);
         }
         if let Landed::Restored(restored) = landed {
             if let Some(restoring) = self.app.restore_landed(restored) {
@@ -3284,7 +3301,7 @@ mod tests {
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
 
         let id = event_loop.sessions[0].id();
-        let moved = event_loop.change_working_directory(0, cwd.clone());
+        let moved = event_loop.change_working_directory_now(0, cwd.clone());
         land_tab_saves(&mut event_loop);
         let recorded = SessionDatabase::open_state(&event_loop.ctx.storage)
             .unwrap()
