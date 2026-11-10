@@ -7,6 +7,7 @@ use std::mem;
 
 use caudra_agent::SettingsChange;
 use caudra_agent::session::control::{LiveCommand, LiveControl, TaskSwitched};
+use caudra_agent::session::query::SessionQuery;
 use caudra_providers::{Model, ThinkingConfig};
 use caudra_storage::sessions::StoredSubagentTaskSpec;
 use caudra_storage::thinking::StoredThinking;
@@ -153,10 +154,10 @@ impl App {
     /// Follows a stopped task to the settings another controller moved it to, read from the
     /// session's task records once they change, as the tab follows a move it made itself.
     pub(super) fn poll_retargets(&mut self) -> Dirty {
-        let Some(store) = &self.subagent_history else {
+        self.follow_session(SessionQuery::SubagentHistory);
+        let Some(records) = self.session_subagent_history() else {
             return Dirty::NO;
         };
-        let records = store.snapshot();
         let changed = records.revision() != self.followed_tasks.revision();
         let followed = mem::replace(&mut self.followed_tasks, records);
         if !changed {

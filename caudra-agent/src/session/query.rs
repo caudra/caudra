@@ -84,52 +84,69 @@ pub enum BoundPrefix {
 /// The prefix a side question over `task` would continue: the task's own while the store
 /// keeps it, else the main conversation's prompt. Its revision counts both sources' writes.
 pub fn bound_prefix(
-    context: &ContextStore,
-    main: Arc<BtwPrompt>,
+    context: Option<&ContextStore>,
+    main: Option<Arc<BtwPrompt>>,
     task: Option<&str>,
-) -> Revisioned<BoundPrefix> {
-    let task = task.map(|task| context.request_prefix_at(&ContextKey::task(task)));
-    let context_revision = task.as_ref().map_or(0, |task| task.revision);
-    let revision = context_revision + main.revision;
+) -> Option<Revisioned<BoundPrefix>> {
+    let task = task
+        .zip(context)
+        .map(|(task, context)| context.request_prefix_at(&ContextKey::task(task)));
+    let revision = task.as_ref().map_or(0, |task| task.revision)
+        + main.as_ref().map_or(0, |main| main.revision);
     let value = match task.and_then(|task| task.value) {
         Some(prefix) => BoundPrefix::Task(prefix),
-        None => BoundPrefix::Main(main),
+        None => BoundPrefix::Main(main?),
     };
-    Revisioned { revision, value }
+    Some(Revisioned { revision, value })
 }
 
-/// What a session's runtime answers a [`SessionQuery`] from.
+/// What a session's runtime answers a [`SessionQuery`] from: every source in the runtime's own
+/// process, and those of them a tab shares with an in-process runtime.
+#[derive(Default)]
 pub struct QuerySources<'a> {
-    pub context: &'a ContextStore,
-    pub tools_preview: &'a ToolsPreviewSource,
-    pub btw_prompt: Arc<BtwPrompt>,
-    pub subagent_history: &'a SubagentHistoryStore,
-    pub permissions: &'a PermissionManager,
+    pub context: Option<&'a ContextStore>,
+    pub tools_preview: Option<&'a ToolsPreviewSource>,
+    pub btw_prompt: Option<Arc<BtwPrompt>>,
+    pub subagent_history: Option<&'a SubagentHistoryStore>,
+    pub permissions: Option<&'a PermissionManager>,
 }
 
 impl QuerySources<'_> {
-    pub fn answer(self, query: SessionQuery) -> Revisioned<QueryAnswer> {
+    /// Whether these sources hold what `query` reads.
+    pub fn serve(&self, query: &SessionQuery) -> bool {
         match query {
+            SessionQuery::ToolsPreview(_) => self.tools_preview.is_some(),
+            SessionQuery::Context(_) => self.context.is_some(),
+            SessionQuery::SubagentHistory => self.subagent_history.is_some(),
+            SessionQuery::RequestPrefix(_) => self.context.is_some() || self.btw_prompt.is_some(),
+            SessionQuery::PendingRequest(_) => self.permissions.is_some(),
+        }
+    }
+
+    /// What `query` reads, with the revision it read. Nothing when these sources do not hold
+    /// it, or when a prefix has neither the task's nor the main prompt to give.
+    pub fn answer(self, query: SessionQuery) -> Option<Revisioned<QueryAnswer>> {
+        Some(match query {
             SessionQuery::ToolsPreview(selection) => self
-                .tools_preview
+                .tools_preview?
                 .preview(&selection)
                 .map(QueryAnswer::ToolsPreview),
-            SessionQuery::Context(key) => self.context.latest_at(&key).map(QueryAnswer::Context),
+            SessionQuery::Context(key) => self.context?.latest_at(&key).map(QueryAnswer::Context),
             SessionQuery::SubagentHistory => {
-                let snapshot = self.subagent_history.snapshot();
+                let snapshot = self.subagent_history?.snapshot();
                 Revisioned {
                     revision: snapshot.revision(),
                     value: QueryAnswer::SubagentHistory(snapshot),
                 }
             }
             SessionQuery::RequestPrefix(task) => {
-                bound_prefix(self.context, self.btw_prompt, task.as_deref())
+                bound_prefix(self.context, self.btw_prompt, task.as_deref())?
                     .map(QueryAnswer::RequestPrefix)
             }
             SessionQuery::PendingRequest(request_id) => self
-                .permissions
+                .permissions?
                 .pending_request_at(&request_id)
                 .map(|request| QueryAnswer::PendingRequest(request.map(Box::new))),
-        }
+        })
     }
 }

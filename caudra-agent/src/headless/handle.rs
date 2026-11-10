@@ -469,14 +469,17 @@ impl InteractiveHandle {
             }
             SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
-            SessionCommand::Query { query, reply } => reply.send(Ok(QuerySources {
-                context: &self.context,
-                tools_preview: &self.tools_preview,
-                btw_prompt: self.btw_prompt.load_full(),
-                subagent_history: &self.shares.subagent_history,
-                permissions: &self.permissions,
-            }
-            .answer(query))),
+            SessionCommand::Query { query, reply } => reply.send(
+                QuerySources {
+                    context: Some(&self.context),
+                    tools_preview: Some(&self.tools_preview),
+                    btw_prompt: Some(self.btw_prompt.load_full()),
+                    subagent_history: Some(&self.shares.subagent_history),
+                    permissions: Some(&self.permissions),
+                }
+                .answer(query)
+                .ok_or(ControlError::Unsupported(capability)),
+            ),
             SessionCommand::CancelRun { target, reply } => reply.send(Ok(self.cancel_run(target))),
             SessionCommand::Conversation {
                 task_id: Some(task_id),

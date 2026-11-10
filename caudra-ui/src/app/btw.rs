@@ -20,6 +20,7 @@ use caudra_agent::session::control::{
     AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest, ControlError, ControlReply,
     Controller, SessionCommand,
 };
+use caudra_agent::session::query::{BoundPrefix, SessionQuery};
 use caudra_providers::{CacheKey, ImageSource, format_tokens};
 use caudra_storage::id::SessionRef;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
@@ -512,6 +513,7 @@ impl App {
             return;
         }
         let asker = self.question_asker();
+        self.follow_session(SessionQuery::RequestPrefix(asker.as_deref().map(Arc::from)));
         if self.btw_prompt_for(asker.as_deref()).is_none() {
             self.flash(PROMPT_INITIALIZING.into());
             return;
@@ -543,6 +545,7 @@ impl App {
     /// sees everything up to then.
     pub(super) fn open_btw_prompt(&mut self) {
         let task = self.active_subagent_id().map(str::to_owned);
+        self.follow_session(SessionQuery::RequestPrefix(task.as_deref().map(Arc::from)));
         if self.btw_prompt_for(task.as_deref()).is_none() {
             self.flash(PROMPT_INITIALIZING.into());
             return;
@@ -973,17 +976,12 @@ impl App {
     /// from an earlier process has none, so it borrows the main session's.
     fn btw_prompt_for(&self, task: Option<&str>) -> Option<Arc<RequestPrefix>> {
         self.session_runtime.as_ref()?;
-        if let Some(prefix) = task.and_then(|task| {
-            self.context_store
-                .as_ref()?
-                .request_prefix(&ContextKey::task(task))
-        }) {
-            return Some(prefix);
+        match self.session_prefix(task)? {
+            BoundPrefix::Task(prefix) => Some(prefix),
+            BoundPrefix::Main(prompt) => (!prompt.system.is_empty()).then(|| {
+                Arc::new(prompt.prefix(CacheKey::session(&SessionRef::from(self.state.session.id))))
+            }),
         }
-        let prompt = self.btw_prompt.as_ref()?.load_full();
-        (!prompt.system.is_empty()).then(|| {
-            Arc::new(prompt.prefix(CacheKey::session(&SessionRef::from(self.state.session.id))))
-        })
     }
 
     /// The model a side question over `task` would ask, as far as the window
@@ -1010,10 +1008,8 @@ impl App {
         {
             return Ok(ConversationMark::live(&mirror.load()));
         }
-        self.subagent_history
-            .as_ref()
-            .and_then(|store| {
-                let snapshot = store.snapshot();
+        self.session_subagent_history()
+            .and_then(|snapshot| {
                 snapshot
                     .records()
                     .get(task)

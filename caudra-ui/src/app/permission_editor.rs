@@ -1095,7 +1095,12 @@ impl App {
             self.resolve_permission_prompt(&decision.request_id);
             return;
         }
-        if manager.pending_request(&decision.request_id).is_none() {
+        let pending = if Arc::ptr_eq(&manager, &self.permissions) {
+            self.session_pending_request(&decision.request_id)
+        } else {
+            manager.pending_request(&decision.request_id)
+        };
+        if pending.is_none() {
             self.resolve_permission_prompt(&decision.request_id);
             return;
         }
