@@ -2162,6 +2162,7 @@ mod tests {
     use crate::agent::cache_warming::{CacheWarmer, WarmerContext};
     use crate::automation::frontend::saved_controls;
     use crate::automation::manager::PAUSED_BY_SDK;
+    use crate::headless::AdoptionPolicy;
     use crate::headless::completion_messages;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
@@ -5782,6 +5783,72 @@ mod tests {
                 autopilot.stored().map(|stored| stored.continuations),
                 Some(1),
                 "{COUNTED_ONCE}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// A tab's mode selection while it plans calls off none of the runs owed since: the plan
+    /// autopilot chose still runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_selection_on_a_tab_keeps_the_implement_run_its_plan_owes() {
+        const IMPLEMENT_KEPT: &str = "a selection on a tab must keep the implement run owed";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.tab.mode_adoption = AdoptionPolicy::Deferred;
+            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            session.host_cwd = Some(session.project.clone());
+            for private in [session.state_dir.persistent_path(), &session.project] {
+                std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
+                    .unwrap();
+            }
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+            handle.engage_autopilot(false);
+            handle
+                .set_mode(
+                    AgentMode::Plan(session.project.join(PLAN_FILE)),
+                    PermissionMode::Yolo,
+                )
+                .await
+                .unwrap();
+            responses.send(plan_write_response()).unwrap();
+
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            command(&handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Plan,
+                reply,
+            })
+            .await
+            .unwrap();
+            for response in [
+                answer_text(PLAN_READY),
+                answer_text(IMPLEMENT_VERDICT),
+                text_answer(),
+            ] {
+                responses.send(response).unwrap();
+            }
+            wait_for_turn(&handle.event_rx).await;
+            within(IMPLEMENT_KEPT, wait_for_turn(&handle.event_rx)).await;
+
+            let requests = session.provider.requests.lock().unwrap().clone();
+            assert!(
+                requests
+                    .last()
+                    .expect(IMPLEMENT_KEPT)
+                    .iter()
+                    .any(|message| {
+                        message
+                            .autopilot_event
+                            .as_ref()
+                            .is_some_and(|origin| origin.kind == AutopilotMessageKind::Implement)
+                    }),
+                "{IMPLEMENT_KEPT}"
             );
             shutdown_interactive(handle).await;
         });

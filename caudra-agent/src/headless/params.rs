@@ -13,7 +13,7 @@ use flume::Sender;
 
 #[cfg(debug_assertions)]
 use super::PickHold;
-use super::{ClientImplement, RemoteEnvironment, RunStarts, SubmissionRefusal};
+use super::{AdoptionPolicy, ClientImplement, RemoteEnvironment, RunStarts, SubmissionRefusal};
 use crate::agent::change_recording::RecorderSlot;
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::Decisions;
@@ -162,6 +162,9 @@ pub struct TabRuntime {
     pub without_background: bool,
     /// Whether a move into plan mode stops the session's background tasks and workflow runs.
     pub plan_entry: PlanEntry,
+    /// When a mode selection takes over: a tab leaves the runs nobody prompted in the mode in
+    /// force and calls off none of them.
+    pub mode_adoption: AdoptionPolicy,
     /// What only the front end knows of whether the session's peer may take messages and work.
     pub peer_hold: Option<PeerHold>,
     /// The hold a test arms to act between the session picking its next run and arming it.

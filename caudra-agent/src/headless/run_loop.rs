@@ -29,18 +29,18 @@ use super::IdleWatch;
 use super::handle::InteractiveHandle;
 use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
-    AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery, ClientImplement,
-    CloseAnswers, FileScope, GoalDeferral, InteractiveModeRoute, InteractiveModelRoute,
-    InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta,
-    LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED, PendingAutomations, PlanHandoff,
-    PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState,
-    RevertAction, RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun,
-    Saving, SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
-    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
-    WorkStop, acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host,
-    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
-    count_autopilot_continuation, goal_kickoff_input, implement_message, lock_selected,
-    messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery,
+    ClientImplement, CloseAnswers, FileScope, GoalDeferral, InteractiveModeRoute,
+    InteractiveModelRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
+    LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
+    PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
+    RemoteEnvironment, RemoteWorkspaceState, RevertAction, RewindError, RunEndHold, RunStarts,
+    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations, Selected, SelectionNews,
+    SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
+    TaskConversations, TaskRestarter, TransitionRequest, WorkStop, acknowledge_workflow_messages,
+    adopt_mode, announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
+    completion_messages, count_autopilot_continuation, goal_kickoff_input, implement_message,
+    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
     publish_stored_permissions, record_aside_spend, record_keeper, record_subagent_autopilot_spend,
     record_subagent_goal_usage, resting_continuation, restored_cost, routed_mode,
     serve_host_events, session_permissions, session_save, session_title, session_vars,
@@ -279,7 +279,10 @@ pub(super) async fn spawn_prepared_session(
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (transition_tx, transition_rx) = flume::unbounded::<TransitionRequest>();
     let (workflow_wake_tx, workflow_wake_rx) = flume::bounded::<()>(1);
-    let mode_route = Arc::new(InteractiveModeRoute::default());
+    let mode_route = Arc::new(InteractiveModeRoute {
+        policy: params.tab.mode_adoption,
+        ..InteractiveModeRoute::default()
+    });
     let (queue_tx, queue_rx) = queue();
     let generations = Arc::new(QueueGenerations::default());
     let session_queue = SessionQueue::new(queue_tx, Arc::clone(&generations), {
@@ -1623,6 +1626,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             #[cfg(test)]
             idle_watch,
             mailbox,
+            mode_route,
             peer,
             #[cfg(debug_assertions)]
             pick_hold,
@@ -1688,7 +1692,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 || last_run.is_some_and(|last| goal_deferral.deferred(last)))
                 && cancels.epoch() == *run_epoch
                 && goal_mode_ready()
-                && (client_mode.is_some()
+                && (mode_route.policy == AdoptionPolicy::Deferred
                     || continuation.is_some()
                     || *resumed_checkin
                     || (goal.wait_over() && wait_fallback.is_some()))
@@ -2434,9 +2438,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     /// The input of a goal's check-in.
     fn check_in(&self, autopilots_run: bool) -> ControlFlow<Cut, AgentInput> {
         let Self {
+            assembler,
             autopilot_fallback,
             goal,
             goal_deferral,
+            mode_route,
             params,
             wait_fallback,
             continuation,
@@ -2450,9 +2456,12 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             .filter(|_| autopilots_run)
             .or(wait_fallback.as_ref().filter(|_| waited))
             .map(|(mode, fast)| (mode(), params.thinking.clone(), *fast));
-        let drafted = self
-            .client_goal_mode()
-            .map(|mode| (mode, params.thinking.clone(), false))
+        // A session that defers selections checks in on the mode in force.
+        let drafted = (mode_route.policy == AdoptionPolicy::Deferred)
+            .then(|| {
+                let in_force = AgentMode::clone(&assembler.shared_mode().load());
+                (in_force, params.thinking.clone(), false)
+            })
             .or_else(|| continuation.clone())
             .or(resumed);
         let (Some(continuation), Some(active)) = (drafted, goal.snapshot()) else {
@@ -2499,7 +2508,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             let before = selection_news.selection();
             mode_route.mode.store(Some(Arc::new(AgentMode::Build)));
             selection_news.announce_change(&before);
-            automatic_input(continuation, vec![implement_message(seq, &plan)])
+            let mut input = automatic_input(continuation, vec![implement_message(seq, &plan)]);
+            input.mode = AgentMode::Build;
+            input
         };
         ControlFlow::Continue(input)
     }
@@ -2971,7 +2982,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             continuation,
             ..
         } = self;
-        if let Some(mode) = mode_route.mode.load_full() {
+        if let Some(mode) = mode_route.mode.load_full()
+            && !(automatic && mode_route.policy == AdoptionPolicy::Deferred)
+        {
             input.mode = (*mode).clone();
         }
         {
@@ -8307,6 +8320,89 @@ mod tests {
                 "{PLAN_KEPT}"
             );
             shutdown_interactive(handle).await;
+        });
+    }
+
+    /// A mode selection calls off the runs owed since, a goal's check-in or wait and a plan's
+    /// implement run, which each hold only while the epoch they were owed under stands, unless
+    /// the session defers selections as a tab does.
+    #[test_case(AdoptionPolicy::Immediate, true; "immediate_calls_them_off")]
+    #[test_case(AdoptionPolicy::Deferred, false; "deferred_keeps_them")]
+    fn a_mode_selection_calls_off_owed_runs_as_the_session_adopts(
+        policy: AdoptionPolicy,
+        calls_off: bool,
+    ) {
+        const OWED_RUNS: &str = "a mode selection calls off the owed runs as its policy says";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                mode_adoption: policy,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn(false).await;
+            let owed_under = handle.cancels.epoch();
+
+            command(&handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Build,
+                reply,
+            })
+            .await
+            .unwrap();
+            let called_off = handle.cancels.epoch() != owed_under;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(called_off, calls_off, "{OWED_RUNS}");
+        });
+    }
+
+    /// A tab keeps the check-in its goal owes through a mode selection, and checks in on the
+    /// mode in force rather than the one selected.
+    #[cfg(unix)]
+    #[test]
+    fn a_selection_on_a_tab_keeps_the_owed_checkin_in_the_mode_in_force() {
+        const CHECKIN_KEPT: &str = "a selection on a tab must keep the check-in its goal owes";
+        const IN_FORCE: &str = "a tab checks in on the mode in force, not the one selected";
+        const CHILD: &str = "deferring-child";
+        const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+        smol::block_on(async {
+            let mut session = AutomatedSession::new();
+            session.session.tab.mode_adoption = AdoptionPolicy::Deferred;
+            std::fs::set_permissions(
+                session.session.state_dir.persistent_path(),
+                Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
+            )
+            .unwrap();
+            session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
+            let (responses, rx) = flume::unbounded();
+            *session.session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+            let _child =
+                defer_goal_check_past_an_empty_pick(&session, &handle, &responses, CHILD).await;
+
+            command(&handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Plan,
+                reply,
+            })
+            .await
+            .unwrap();
+            tasks.stop().await.unwrap();
+            responses.send(text_answer()).unwrap();
+            responses.send(goal_met()).unwrap();
+            within(CHECKIN_KEPT, wait_for_turn(&handle.event_rx)).await;
+            let started: Vec<_> = handle.run_rx.drain().collect();
+            let checkin = last_request_texts(&session.session);
+            eof(handle).await;
+
+            assert!(
+                matches!(&started[..], [run] if run.started_by == Some(StartedBy::Goal)),
+                "{CHECKIN_KEPT}"
+            );
+            assert!(
+                !checkin
+                    .iter()
+                    .any(|text| text.contains(crate::prompt::PLAN_MODE_MARKER)),
+                "{IN_FORCE}"
+            );
         });
     }
 

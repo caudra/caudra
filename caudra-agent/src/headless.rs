@@ -2553,8 +2553,21 @@ impl Drop for StoringRun {
     }
 }
 
+/// When a mode selection takes over, as the session's opener says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdoptionPolicy {
+    /// A selection takes over between runs and calls off every run owed since, such as a goal's
+    /// check-in or a plan's implement run, and runs nobody prompted take it up.
+    #[default]
+    Immediate,
+    /// As a tab selects: a selection calls off nothing, the runs a person starts take it up,
+    /// and runs nobody prompted keep the mode in force.
+    Deferred,
+}
+
 #[derive(Default)]
 struct InteractiveModeRoute {
+    policy: AdoptionPolicy,
     mode: ArcSwapOption<AgentMode>,
     admission: Mutex<()>,
     turn: Mutex<()>,
@@ -2594,9 +2607,10 @@ impl InteractiveModeRoute {
         });
     }
 
-    /// Adopts a pending mode change between runs, with both locks held. Only a
-    /// move into plan calls off the work build mode admitted, as `work` says;
-    /// then the new permission mode takes over, and every controller hears of it.
+    /// Adopts a pending mode change between runs, with both locks held, calling off the runs
+    /// owed since as [`Self::policy`] says. Only a move into plan calls off the work build mode
+    /// admitted, as `work` says; then the new permission mode takes over, and every controller
+    /// hears of it.
     async fn adopt(
         &self,
         cancels: &RunCancels,
@@ -2607,7 +2621,9 @@ impl InteractiveModeRoute {
         let Some(adoption) = self.adoption().take() else {
             return Ok(());
         };
-        cancels.bump_epoch();
+        if self.policy == AdoptionPolicy::Immediate {
+            cancels.bump_epoch();
+        }
         let planning = self
             .mode
             .load()

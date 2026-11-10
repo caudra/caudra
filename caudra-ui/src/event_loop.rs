@@ -54,7 +54,7 @@ use caudra_acp::{
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::automation::catalog::Frontend;
-use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
+use caudra_agent::headless::{AdoptionPolicy, RemoteEnvironment, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionWriter};
@@ -1762,6 +1762,7 @@ impl SpawnCtx {
                 drops_empty: Some(app.ui_config.default_mode),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
+                mode_adoption: AdoptionPolicy::Deferred,
                 ..TabRuntime::default()
             },
             prompt_slots: Some(Arc::new(self.lua_event_handle.clone())),
