@@ -96,6 +96,7 @@ const SECTION_STEP: i16 = 1;
 const STAGED: &str = "index";
 const WORKING: &str = "worktree";
 const CONFLICT: &str = "conflict";
+const NOT_IN_WORKTREE: &str = " is not in the working tree";
 /// Between the path a rename left and the one it made, in a diff tab's title.
 const RENAMED_TO: &str = " \u{2192} ";
 const SAVE_LABEL: &str = "Save";
@@ -2830,19 +2831,31 @@ impl Workbench {
         match control {
             Control::Stage => self.stage_selected(),
             Control::Revert => self.revert_selected(),
-            Control::Open => {
-                let Some(change) = self.scm.selected_change().cloned() else {
-                    return;
-                };
-                if self.remote_scm.is_some() {
-                    if let Ok(path) = WorkspacePath::new(change.relative) {
-                        self.open_workbench_path(&WorkbenchPath::Remote(path), OpenPurpose::Open);
-                    }
-                } else {
-                    self.open_path(&change.path);
-                }
-            }
+            Control::Open => self.open_selected_file(),
         }
+    }
+
+    /// Opens the working-tree file behind the change or commit path under the
+    /// cursor, and shows it selected in the explorer with its folders open. A
+    /// path the working tree no longer has is only named.
+    fn open_selected_file(&mut self) {
+        let Some(relative) = self.scm.selected_relative().map(str::to_owned) else {
+            return;
+        };
+        let path = match self.scm.workdir() {
+            Some(workdir) => WorkbenchPath::Local(workdir.join(&relative)),
+            None => match WorkspacePath::new(relative.clone()) {
+                Ok(path) => WorkbenchPath::Remote(path),
+                Err(_) => return,
+            },
+        };
+        if path.local().is_some_and(|path| !path.exists()) {
+            self.flash = Some(format!("{relative}{NOT_IN_WORKTREE}"));
+            return;
+        }
+        self.open_workbench_path(&path, OpenPurpose::Open);
+        self.show_explorer();
+        self.reveal_in_explorer(&path, true);
     }
 
     /// The section header the pointer is on, by index into [`Section::ALL`].
@@ -3747,6 +3760,10 @@ impl Workbench {
         }
         if keys::TOGGLE_TREE.matches(key) {
             self.scm.toggle_flat();
+            return;
+        }
+        if keys::OPEN_FILE.matches(key) {
+            self.open_selected_file();
             return;
         }
         if keys::OPEN_DIFF.matches(key) {
@@ -4968,9 +4985,9 @@ mod tests {
         Ask, Choice, Confirm, Cursor, DEFAULT_SIDEBAR_WIDTH, DISCARD_LABEL, DocumentKey, Drag,
         EDGE_SCROLL_LINES, ExplorerSection, Focus, HOST_FILE_UNMENTIONABLE, Input, InputKind,
         Layout, LocalSourceError, MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS,
-        MIN_SIDEBAR_WIDTH, MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, PaintedMarkdown,
-        RENAMED_TO, RENDERED_READ_ONLY, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section,
-        SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench,
+        MIN_SIDEBAR_WIDTH, MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE,
+        PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout,
+        Section, SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench,
         WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections,
         remote_change_sides, scm,
     };
@@ -5219,6 +5236,9 @@ mod tests {
         "a workspace change reads the sides it has, which for a conflict is HEAD and the disk";
     /// What [`nested_repository`] commits.
     const NESTED_TEXT: &str = "one\n";
+    const NESTED_CHANGE: &str = "src/a.txt";
+    const FILE_NOT_OPENED: &str =
+        "the open key must open the working-tree file, or say the tree no longer has it";
     /// Longer than what was committed: a rewrite of the same length within the
     /// same second is racily clean, and status would call it unchanged.
     const NESTED_REWRITE: &str = "one\ntwo\n";
@@ -7750,6 +7770,63 @@ mod tests {
                 .diff_rows()
                 .is_none(),
             "{CONTROL_IGNORED}: a diff opened instead of the file"
+        );
+    }
+
+    /// Puts the cursor on the row of `section` that stands for `relative`.
+    fn select_relative(workbench: &mut Workbench, section: Section, relative: &str) {
+        for row in 0..workbench.scm.rows(section).len() {
+            workbench.scm.select(section, Some(row));
+            if workbench.scm.selected_relative() == Some(relative) {
+                return;
+            }
+        }
+        panic!("{CHANGE_MISSING}: {relative}");
+    }
+
+    #[test_case(Section::Unstaged ; "a change")]
+    #[test_case(Section::Graph ; "a path under a commit")]
+    fn the_open_key_opens_the_file_and_reveals_it_in_the_explorer(section: Section) {
+        let (dir, mut workbench) = nested_repository();
+        if section == Section::Graph {
+            workbench.scm.select(Section::Graph, Some(0));
+            workbench.handle_key(key(KeyCode::Enter));
+        }
+        select_relative(&mut workbench, section, NESTED_CHANGE);
+
+        workbench.handle_key(press(keys::OPEN_FILE));
+
+        let path: WorkbenchPath = dir.path().join(NESTED_CHANGE).into();
+        let tab = workbench.editor.active().expect(NO_TAB);
+        assert_eq!(tab.path, path, "{FILE_NOT_OPENED}");
+        assert!(tab.diff_rows().is_none(), "{FILE_NOT_OPENED}");
+        assert_eq!(workbench.sidebar, SidebarView::Explorer, "{NOT_REVEALED}");
+        assert_eq!(
+            workbench.tree.selected().map(|row| row.path.clone()),
+            Some(path),
+            "{NOT_REVEALED}"
+        );
+    }
+
+    #[test]
+    fn the_open_key_only_names_a_file_the_working_tree_no_longer_has() {
+        let (dir, mut workbench) = nested_repository();
+        fs::remove_file(dir.path().join(NESTED_CHANGE)).expect("the deleted file");
+        workbench.handle_key(key(keys::REFRESH.code));
+        select_relative(&mut workbench, Section::Unstaged, NESTED_CHANGE);
+
+        workbench.handle_key(press(keys::OPEN_FILE));
+
+        assert!(workbench.editor.active().is_none(), "{FILE_NOT_OPENED}");
+        assert_eq!(
+            workbench.sidebar,
+            SidebarView::SourceControl,
+            "{FILE_NOT_OPENED}"
+        );
+        assert_eq!(
+            workbench.flash,
+            Some(format!("{NESTED_CHANGE}{NOT_IN_WORKTREE}")),
+            "{FILE_NOT_OPENED}"
         );
     }
 

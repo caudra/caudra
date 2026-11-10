@@ -2257,6 +2257,11 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::WorkbenchSourceControl,
     },
     Keybind {
+        label: KeyLabel::Single(wb::OPEN_FILE.label),
+        description: "Open the file and reveal it in the explorer",
+        context: KeybindContext::WorkbenchSourceControl,
+    },
+    Keybind {
         label: KeyLabel::Single(wb::DISCARD.label),
         description: "Discard changes (press twice)",
         context: KeybindContext::WorkbenchSourceControl,

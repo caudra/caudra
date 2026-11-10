@@ -1225,6 +1225,7 @@ impl Workbench {
             return vec![
                 (keys::STAGE_TOGGLE, "stage"),
                 (keys::OPEN_DIFF, "diff"),
+                (keys::OPEN_FILE, "open"),
                 (keys::DISCARD, "discard"),
                 (keys::TOGGLE_TREE, other),
                 (keys::CLOSE, "back"),

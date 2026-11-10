@@ -176,6 +176,7 @@ pub fn list_end(key: KeyEvent, filter_empty: bool) -> Option<ListEnd> {
 
 pub const STAGE_TOGGLE: Bind = bind!(KeyCode::Char(' '), NONE, "Space");
 pub const OPEN_DIFF: Bind = bind!(KeyCode::Char('d'), NONE, "D");
+pub const OPEN_FILE: Bind = bind!(KeyCode::Char('o'), NONE, "O");
 pub const DISCARD: Bind = bind!(KeyCode::Char('x'), NONE, "X");
 pub const TOGGLE_TREE: Bind = bind!(KeyCode::Char('t'), NONE, "T");
 
@@ -274,7 +275,7 @@ const TEXT_BINDS: &[Bind] = &[
 /// they are checked against the global set too: a collision there would take
 /// the key away from every other pane.
 #[cfg(test)]
-const SOURCE_CONTROL_BINDS: &[Bind] = &[STAGE_TOGGLE, OPEN_DIFF, DISCARD, TOGGLE_TREE];
+const SOURCE_CONTROL_BINDS: &[Bind] = &[STAGE_TOGGLE, OPEN_DIFF, OPEN_FILE, DISCARD, TOGGLE_TREE];
 
 /// Binds that only reach the explorer, checked the same way and for the same
 /// reason as the source control set.

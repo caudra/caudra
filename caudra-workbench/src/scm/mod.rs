@@ -938,6 +938,17 @@ impl Scm {
         self.commit(commit).zip(self.commit_file(commit, index))
     }
 
+    /// The repository-relative path of the change or commit path under the
+    /// cursor.
+    pub fn selected_relative(&self) -> Option<&str> {
+        self.selected_change()
+            .map(|change| change.relative.as_str())
+            .or_else(|| {
+                self.selected_commit_file()
+                    .map(|(_, file)| file.relative.as_str())
+            })
+    }
+
     /// The two sides of that one path, read against the commit's first parent.
     /// Only this path's blobs are fetched.
     pub fn selected_commit_file_sides(
