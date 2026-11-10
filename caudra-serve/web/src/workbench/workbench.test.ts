@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test"
 import { z } from "zod"
 import { workbenchClient, WorkbenchError } from "./client"
 import {
-  branchesSchema, commandSchema, diffSchema, errorSchema, eventSchema, hashSchema,
-  logSchema, quickOpenSchema, replaceApplySchema, replacePreviewSchema, statusSchema, treeSchema,
+  commandSchema, commitDetailSchema, diffSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
+  undoCommitSchema,
 } from "./schema"
 
 const HASH = "d".repeat(64)
@@ -12,8 +13,8 @@ const REFUSAL = "The file changed since it was read; reload it before saving"
 
 const fixtureSchema = z.strictObject({
   tree: treeSchema, hash: hashSchema, quick: quickOpenSchema, status: statusSchema,
-  log: logSchema, diff: diffSchema, command: commandSchema, branches: branchesSchema,
-  error: errorSchema, events: z.array(eventSchema),
+  graph: graphSchema, refs: refsSchema, commit: commitDetailSchema, stashes: stashesSchema,
+  diff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, events: z.array(eventSchema),
 })
 
 describe("workbench wire contracts", () => {
@@ -33,7 +34,8 @@ describe("workbench wire contracts", () => {
     expect(hashSchema.safeParse({ hash: "not-a-hash" }).success).toBe(false)
     expect(replaceApplySchema.safeParse({ files: [{ path: "a.txt", status: "replaced", count: 1 }] }).success).toBe(false)
     expect(replaceApplySchema.safeParse({ files: [{ path: "a.txt", status: "skipped", reason: "unknown" }] }).success).toBe(false)
-    expect(statusSchema.safeParse({ branch: "main", staged: [{ path: "a", status: "unknown" }], unstaged: [], untracked: [], truncated: false }).success).toBe(false)
+    expect(statusSchema.safeParse({ branch: "main", conflicts: [], staged: [{ path: "a", status: "unknown" }], unstaged: [], untracked: [], truncated: false }).success).toBe(false)
+    expect(statusSchema.safeParse({ branch: "main", staged: [], unstaged: [], untracked: [], truncated: false }).success).toBe(false)
   })
 })
 

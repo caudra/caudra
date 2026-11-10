@@ -346,10 +346,16 @@ fn status_frame(mut status: StatusReply) -> Option<String> {
         let Output::Git { status: mut cut } = output else {
             return None;
         };
-        if cut.staged.is_empty() && cut.unstaged.is_empty() && cut.untracked.is_empty() {
+        let lists = [
+            &mut cut.conflicts,
+            &mut cut.staged,
+            &mut cut.unstaged,
+            &mut cut.untracked,
+        ];
+        if lists.iter().all(|list| list.is_empty()) {
             return None;
         }
-        for list in [&mut cut.staged, &mut cut.unstaged, &mut cut.untracked] {
+        for list in lists {
             list.truncate(list.len() / 2);
         }
         cut.truncated = true;

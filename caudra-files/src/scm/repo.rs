@@ -47,7 +47,18 @@ const DETACHED_HEAD: &str = "HEAD";
 const COMMIT_DIFF_FILES: usize = 100;
 /// The heads git leaves behind while an operation that can stop on a conflict
 /// is under way, each naming the commit being brought in.
-const MERGING_HEADS: [&str; 3] = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"];
+const MERGING_HEADS: [&str; 3] = [MERGE_HEAD, "REBASE_HEAD", "CHERRY_PICK_HEAD"];
+const MERGE_HEAD: &str = "MERGE_HEAD";
+const STASH_REF: &str = "refs/stash";
+/// How `git stash` opens the reflog message of a stash it named itself, and of
+/// one given a message.
+const STASH_PREFIXES: [&str; 2] = ["WIP on ", "On "];
+const STASH_BRANCH_END: &str = ": ";
+/// What a stash made on a detached `HEAD` names as its branch.
+const STASH_NO_BRANCH: &str = "(no branch)";
+const BRANCH_PREFIX: &str = "refs/heads/";
+const TAG_PREFIX: &str = "refs/tags/";
+const OPTION_PREFIX: char = '-';
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
@@ -63,6 +74,8 @@ pub enum ScmError {
     TooLarge,
     #[error("no branch, remote branch or tag is named {0}")]
     UnknownRef(String),
+    #[error("no commit is named {0}")]
+    UnknownCommit(String),
 }
 
 /// One path the repository has something to say about. A path modified both in
@@ -232,6 +245,20 @@ pub struct Refs {
     /// The checked-out branch, also before its first commit; `None` when
     /// `HEAD` is detached.
     pub current: Option<String>,
+}
+
+/// One entry of the stash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Stash {
+    /// The `n` of `stash@{n}`, which shifts as newer entries come and go.
+    pub index: usize,
+    /// The stash commit, which names the entry for as long as it exists.
+    pub id: String,
+    pub message: String,
+    /// The branch it was made on; `None` for a detached `HEAD`.
+    pub branch: Option<String>,
+    /// Seconds since the Unix epoch.
+    pub committed: i64,
 }
 
 /// One commit of a walk, as much as ordering it needs.
@@ -445,6 +472,73 @@ impl Repo {
         Ok(refs)
     }
 
+    /// The checked-out branch, also before its first commit; `None` when
+    /// `HEAD` is detached.
+    pub fn current_branch(&self) -> Result<Option<String>, ScmError> {
+        let repo = self.open()?;
+        let current = repo.head_name().map_err(read_error)?;
+        Ok(current.map(|name| name.shorten().to_string()))
+    }
+
+    /// Every configured remote by name, in name order.
+    pub fn remote_names(&self) -> Result<Vec<String>, ScmError> {
+        Ok(self
+            .open()?
+            .remote_names()
+            .into_iter()
+            .map(|name| name.to_string())
+            .collect())
+    }
+
+    /// The commit `revision` names, which is a full or abbreviated id or any
+    /// other revision git understands.
+    pub fn commit(&self, revision: &str) -> Result<Commit, ScmError> {
+        let repo = self.open()?;
+        let id = repo
+            .rev_parse_single(revision)
+            .map_err(|_| ScmError::UnknownCommit(revision.to_owned()))?
+            .detach();
+        if !is_commit(&repo, id) {
+            return Err(ScmError::UnknownCommit(revision.to_owned()));
+        }
+        commit_of(&repo, id)
+    }
+
+    /// The commit `HEAD` points at; `None` before the first commit.
+    pub fn head_commit(&self) -> Result<Option<Commit>, ScmError> {
+        let repo = self.open()?;
+        let Ok(head) = repo.head_id() else {
+            return Ok(None);
+        };
+        commit_of(&repo, head.detach()).map(Some)
+    }
+
+    /// Whether a merge is under way, which a commit concludes even when it
+    /// records no change against `HEAD`.
+    pub fn merging(&self) -> Result<bool, ScmError> {
+        Ok(self
+            .open()?
+            .try_find_reference(MERGE_HEAD)
+            .map_err(read_error)?
+            .is_some())
+    }
+
+    /// The stash, newest first, as `stash@{index}` numbers it.
+    pub fn stashes(&self) -> Result<Vec<Stash>, ScmError> {
+        let repo = self.open()?;
+        let Some(reference) = repo.try_find_reference(STASH_REF).map_err(read_error)? else {
+            return Ok(Vec::new());
+        };
+        let mut log = reference.log_iter();
+        let Some(lines) = log.rev().map_err(read_error)? else {
+            return Ok(Vec::new());
+        };
+        lines
+            .enumerate()
+            .map(|(index, line)| Ok(stash_of(index, &line.map_err(read_error)?)))
+            .collect()
+    }
+
     /// Every path a commit changed against its first parent, how, and by how
     /// many lines. The blobs are read only to count those lines: the text a
     /// reader sees is fetched for the one path they open.
@@ -641,6 +735,10 @@ impl Repo {
                 index.remove_entries(|_, entry, _| entry == name);
             }
             Some((id, mode, stat)) => {
+                let name: &BStr = relative.into();
+                index.remove_entries(|_, path, entry| {
+                    path == name && entry.stage() != Stage::Unconflicted
+                });
                 match index.entry_mut_by_path_and_stage(relative.into(), Stage::Unconflicted) {
                     Some(entry) => {
                         entry.id = id;
@@ -714,22 +812,6 @@ impl Repo {
             bounded_blob(&repo, entry_id(&mut old, relative)?)?,
             bounded_blob(&repo, entry_id(&mut new, relative)?)?,
         ))
-    }
-
-    pub fn branches(&self) -> Result<Vec<String>, ScmError> {
-        let repo = self.open()?;
-        let references = repo
-            .references()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
-        references
-            .local_branches()
-            .map_err(|error| ScmError::Read(error.to_string()))?
-            .map(|reference| {
-                reference
-                    .map(|reference| reference.name().shorten().to_string())
-                    .map_err(|error| ScmError::Read(error.to_string()))
-            })
-            .collect()
     }
 
     pub fn unstage(&self, relative: &str) -> Result<(), ScmError> {
@@ -884,6 +966,49 @@ impl Repo {
             .find_object(entry.id)
             .map_err(|error| ScmError::Read(error.to_string()))?;
         Ok(Some(object.data.clone()))
+    }
+}
+
+/// Whether `name` can name a new local branch. A name git would read as an
+/// option is refused too, so it never reaches a command line as one.
+pub fn valid_branch_name(name: &str) -> bool {
+    !name.starts_with(OPTION_PREFIX)
+        && gix::validate::reference::branch_name(
+            format!("{BRANCH_PREFIX}{name}").as_bytes().as_bstr(),
+        )
+        .is_ok()
+}
+
+/// Whether `name` can name a new tag, refusing what reads as an option.
+pub fn valid_tag_name(name: &str) -> bool {
+    !name.starts_with(OPTION_PREFIX)
+        && gix::validate::reference::name(format!("{TAG_PREFIX}{name}").as_bytes().as_bstr())
+            .is_ok()
+}
+
+/// A stash's reflog line, split into the branch it was made on and what it
+/// says. A message `git stash` did not write is kept whole.
+fn stash_of(index: usize, line: &gix::refs::log::Line) -> Stash {
+    let text = line.message.to_str_lossy();
+    let (branch, message) = STASH_PREFIXES
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .and_then(|rest| rest.split_once(STASH_BRANCH_END))
+        .map_or_else(
+            || (None, text.to_string()),
+            |(branch, message)| {
+                (
+                    (branch != STASH_NO_BRANCH).then(|| branch.to_owned()),
+                    message.to_owned(),
+                )
+            },
+        );
+    Stash {
+        index,
+        id: line.new_oid.to_string(),
+        message,
+        branch,
+        committed: line.signature.time.seconds,
     }
 }
 
@@ -1334,6 +1459,10 @@ mod tests {
     /// such as commit signing, out of the fixtures.
     const NO_GLOBAL_CONFIG: &str = "no-global-gitconfig";
     const PAGE: usize = 50;
+    const STASHED: &str = "stashed.txt";
+    const STASH_MESSAGE: &str = "halfway through";
+    const WRONG_STASH: &str = "the stash does not list what was stashed, newest first";
+    const WRONG_NAME: &str = "the name is not judged the way git judges it";
 
     /// A repository with one committed file, so both `HEAD` and the index have
     /// something to say.
@@ -2187,6 +2316,92 @@ mod tests {
             ],
             "{WRONG_STATS}"
         );
+    }
+
+    #[test]
+    fn the_stash_lists_newest_first_with_branch_and_message() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        fs::write(dir.join(STASHED), "one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        let head = commit_at(&dir, SUBJECT, TEST_SECONDS);
+        fs::write(dir.join(STASHED), "two\n").unwrap();
+        git(&dir, &["stash", "push", "-q", "-m", STASH_MESSAGE]);
+        fs::write(dir.join(STASHED), "three\n").unwrap();
+        git(&dir, &["stash", "push", "-q"]);
+        git(&dir, &["checkout", "-q", "--detach"]);
+        fs::write(dir.join(STASHED), "four\n").unwrap();
+        git(&dir, &["stash", "push", "-q", "-m", STASH_MESSAGE]);
+
+        let stashes = Repo::discover(&dir).unwrap().stashes().unwrap();
+
+        let listed: Vec<(usize, &str, Option<&str>)> = stashes
+            .iter()
+            .map(|stash| (stash.index, stash.message.as_str(), stash.branch.as_deref()))
+            .collect();
+        let named = format!("{} {SUBJECT}", &head[..ID_LENGTH]);
+        assert_eq!(
+            listed,
+            [
+                (0, STASH_MESSAGE, None),
+                (1, named.as_str(), Some(MAIN)),
+                (2, STASH_MESSAGE, Some(MAIN)),
+            ],
+            "{WRONG_STASH}"
+        );
+        assert_eq!(
+            stashes[0].id,
+            git(&dir, &["rev-parse", "stash@{0}"]),
+            "{WRONG_STASH}"
+        );
+    }
+
+    #[test]
+    fn a_repository_without_a_stash_lists_none() {
+        let (_tmp, repo) = repository();
+        assert_eq!(repo.stashes().unwrap(), [], "{WRONG_STASH}");
+    }
+
+    #[test_case("feature/one", true ; "nested")]
+    #[test_case("-delete", false ; "an_option")]
+    #[test_case("HEAD", false ; "head")]
+    #[test_case("two..dots", false ; "a_range")]
+    #[test_case("trailing.lock", false ; "a_lock_file")]
+    #[test_case("with space", false ; "a_space")]
+    #[test_case("", false ; "empty")]
+    fn branch_names_are_validated_as_git_would(name: &str, valid: bool) {
+        assert_eq!(super::valid_branch_name(name), valid, "{WRONG_NAME}");
+    }
+
+    #[test_case("v1.0", true ; "a_version")]
+    #[test_case("-v1", false ; "an_option")]
+    #[test_case("v1~", false ; "a_revision_suffix")]
+    fn tag_names_are_validated_as_git_would(name: &str, valid: bool) {
+        assert_eq!(super::valid_tag_name(name), valid, "{WRONG_NAME}");
+    }
+
+    #[test]
+    fn a_commit_is_read_by_abbreviated_id_and_an_unknown_one_is_named() {
+        let (_tmp, _origin, clone) = cloned(&[SUBJECT]);
+        let repo = Repo::discover(&clone).unwrap();
+        let head = repo.head_commit().unwrap().expect("a commit");
+
+        assert_eq!(repo.commit(&head.id[..ID_LENGTH]).unwrap(), head);
+        assert!(matches!(
+            repo.commit(&"f".repeat(ID_LENGTH)),
+            Err(ScmError::UnknownCommit(_))
+        ));
+        assert_eq!(repo.remote_names().unwrap(), [ORIGIN]);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some(MAIN));
+    }
+
+    #[test]
+    fn an_empty_repository_has_no_head_commit() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        let repo = Repo::discover(&dir).unwrap();
+        assert_eq!(repo.head_commit().unwrap(), None);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some(MAIN));
     }
 
     #[test]

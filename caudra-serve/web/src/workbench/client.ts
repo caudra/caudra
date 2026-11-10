@@ -1,8 +1,10 @@
 import { z } from "zod"
 import {
-  branchesSchema, commandSchema, diffSchema, errorSchema, eventSchema, hashSchema,
-  logSchema, quickOpenSchema, replaceApplySchema, replacePreviewSchema, statusSchema, ticketSchema, treeSchema,
-  type DiffQuery, type ReplaceApplyRequest, type ReplaceRequest, type SearchInput, type WorkbenchEvent,
+  commandSchema, commitDetailSchema, diffSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
+  treeSchema, undoCommitSchema,
+  type DiffQuery, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest,
+  type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
@@ -71,9 +73,11 @@ export function workbenchClient(id: string, options: Options) {
     tree: (filePath = "", include_ignored = false) => get(treeSchema, "tree", { path: filePath, include_ignored }),
     quickOpen: (q: string, include_ignored = false, limit = 50) => get(quickOpenSchema, "quick-open", { q, include_ignored, limit }),
     status: () => get(statusSchema, "git/status"),
-    log: (offset = 0, limit = 50) => get(logSchema, "git/log", { offset, limit }),
+    graph: (query: GraphQuery = {}) => get(graphSchema, "git/graph", { ...query }),
+    refs: () => get(refsSchema, "git/refs"),
+    commitDetail: (commitId: string) => get(commitDetailSchema, "git/commit", { id: commitId }),
+    stashes: () => get(stashesSchema, "git/stashes"),
     diff: (query: DiffQuery) => get(diffSchema, "git/diff", { ...query }),
-    branches: () => get(branchesSchema, "git/branches"),
     async read(filePath: string, readOptions: ReadOptions = {}): Promise<FileRead> {
       const headers = new Headers()
       if (readOptions.etag) headers.set("If-None-Match", readOptions.etag)
@@ -99,9 +103,20 @@ export function workbenchClient(id: string, options: Options) {
     async stage(paths: string[]) { await post("git/stage", { paths }) },
     async unstage(paths: string[]) { await post("git/unstage", { paths }) },
     async discard(paths: string[]) { await post("git/discard", { paths }) },
-    commit: (message: string) => command("commit", { message }),
-    push: () => command("push"),
-    pull: () => command("pull"),
+    commit: (message: string, amend = false) => command("commit", { message, amend }),
+    async undoCommit() { return undoCommitSchema.parse(await (await post("git/undo-commit")).json()) },
+    fetchRemote: (remote?: string) => command("fetch", { remote }),
+    push: (request: PushRequest = {}) => command("push", request),
+    pull: (request: PullRequest = {}) => command("pull", request),
+    switchBranch: (branch: string) => command("switch", { branch }),
+    createBranch: (name: string, from?: string) => command("branch", { name, from }),
+    checkoutDetached: (commitId: string) => command("checkout-detached", { id: commitId }),
+    tag: (request: TagRequest) => command("tag", request),
+    cherryPick: (commitId: string) => command("cherry-pick", { id: commitId }),
+    stash: (request: StashRequest = {}) => command("stash", request),
+    stashApply: (entry: StashEntry) => command("stash/apply", entry),
+    stashPop: (entry: StashEntry) => command("stash/pop", entry),
+    stashDrop: (entry: StashEntry) => command("stash/drop", entry),
     async connect(kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void, include_ignored = false) {
       const { ticket } = ticketSchema.parse(await (await post(`${kind}/ticket`)).json())
       const url = new URL(path(`${kind}/connect`, { include_ignored }), options.origin ?? globalThis.location.origin)

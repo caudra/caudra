@@ -9,26 +9,64 @@ export const treeSchema = z.strictObject({
 })
 export const hashSchema = z.strictObject({ hash })
 export const quickOpenSchema = z.array(z.string())
-const statusEntry = z.strictObject({ path: z.string(), status: z.enum(["M", "A", "D", "U", "!"]) })
+const statusLetter = z.enum(["M", "A", "D", "U", "!"])
+const statusEntry = z.strictObject({ path: z.string(), status: statusLetter })
 export const statusSchema = z.strictObject({
   branch: z.string().nullable(),
+  conflicts: z.array(statusEntry),
   staged: z.array(statusEntry),
   unstaged: z.array(statusEntry),
   untracked: z.array(statusEntry),
   truncated: z.boolean(),
 })
-export const logSchema = z.strictObject({
-  commits: z.array(z.strictObject({
-    id: z.string(), summary: z.string(), body: z.string().nullable(),
-    author: z.string(), email: z.string(), committed: z.number().int(), parents: z.array(z.string()),
+const commitFields = {
+  id: z.string(), summary: z.string(), body: z.string().nullable(),
+  author: z.string(), email: z.string(), committed: z.number().int(), parents: z.array(z.string()),
+}
+const commitSchema = z.strictObject(commitFields)
+const refSchema = z.strictObject({ kind: z.enum(["head", "branch", "remote", "tag"]), name: z.string() })
+const laneColor = z.union([z.enum(["current", "remote", "base"]), z.strictObject({ palette: natural })])
+const lane = z.strictObject({ id: z.string(), color: laneColor })
+const upstreamSchema = z.strictObject({
+  name: z.string(), tip: z.string().nullable(), ahead: natural, behind: natural, merge_base: z.string().nullable(),
+})
+export const graphSchema = z.strictObject({
+  commits: z.array(z.strictObject({ ...commitFields, refs: z.array(refSchema) })),
+  next: natural.nullable(),
+  head: z.string().nullable(),
+  layout: z.strictObject({
+    rows: z.array(z.strictObject({
+      id: z.string().nullable(), kind: z.enum(["node", "merge", "head", "incoming", "outgoing"]),
+      column: natural, color: laneColor, input: z.array(lane), output: z.array(lane),
+    })),
+    max_lanes: natural,
+  }),
+  upstream: upstreamSchema.nullable(),
+})
+const refTarget = z.strictObject({ name: z.string(), target: z.string() })
+export const refsSchema = z.strictObject({
+  branches: z.array(refTarget), remotes: z.array(refTarget), tags: z.array(refTarget),
+  current: z.string().nullable(), upstream: upstreamSchema.nullable(), remote_names: z.array(z.string()),
+})
+export const commitDetailSchema = z.strictObject({
+  ...commitFields,
+  refs: z.array(refSchema),
+  files: z.array(z.strictObject({
+    path: z.string(), status: statusLetter, stats: z.strictObject({ additions: natural, deletions: natural }).nullable(),
   })),
-  next_offset: natural.nullable(),
+  truncated: z.boolean(),
+})
+export const stashesSchema = z.strictObject({
+  stashes: z.array(z.strictObject({
+    index: natural, id: z.string(), message: z.string(), branch: z.string().nullable(), committed: z.number().int(),
+  })),
 })
 export const diffSchema = z.strictObject({
   path: z.string(), old: z.string(), new: z.string(), binary: z.boolean(), unified: z.string().nullable(),
 })
-export const commandSchema = z.strictObject({ stdout: z.string(), stderr: z.string(), truncated: z.boolean() })
-export const branchesSchema = z.strictObject({ current: z.string().nullable(), branches: z.array(z.string()) })
+const commandFields = { stdout: z.string(), stderr: z.string(), truncated: z.boolean() }
+export const commandSchema = z.strictObject(commandFields)
+export const undoCommitSchema = z.strictObject({ ...commandFields, commit: commitSchema, pushed: z.boolean() })
 export const ticketSchema = z.strictObject({ ticket: z.string().min(1) })
 export const errorSchema = z.strictObject({ error: z.string() })
 export const replacePreviewSchema = z.strictObject({
@@ -60,6 +98,17 @@ export type TreeEntry = Tree["entries"][number]
 export type GitStatus = z.infer<typeof statusSchema>
 export type GitEntry = GitStatus["staged"][number]
 export type FileDiff = z.infer<typeof diffSchema>
+export type GitGraph = z.infer<typeof graphSchema>
+export type GitRefs = z.infer<typeof refsSchema>
+export type CommitDetail = z.infer<typeof commitDetailSchema>
+export type Stash = z.infer<typeof stashesSchema>["stashes"][number]
+export type GraphQuery = { offset?: number; limit?: number } & ({ source?: "auto" | "all" } | { source: "ref"; ref: string })
+export type CommitRequest = { message: string; amend?: boolean }
+export type PushRequest = { remote?: string; set_upstream?: boolean; force?: boolean }
+export type PullRequest = { remote?: string; rebase?: boolean }
+export type TagRequest = { name: string; id: string; message?: string }
+export type StashRequest = { message?: string; staged_only?: boolean; include_untracked?: boolean }
+export type StashEntry = { index: number; id?: string }
 export type SearchRequest = {
   op: "search"
   id: number

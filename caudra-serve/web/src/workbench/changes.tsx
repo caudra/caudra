@@ -10,7 +10,7 @@ import { dirty, errorMessage } from "./model"
 import { useOpenInTab } from "./open"
 import { worktreeRefOf } from "./use-worktree"
 
-const GROUPS = [{ key: "staged", label: "Staged" }, { key: "unstaged", label: "Changes" }, { key: "untracked", label: "Untracked" }] as const
+const GROUPS = [{ key: "conflicts", label: "Merge Changes" }, { key: "staged", label: "Staged" }, { key: "unstaged", label: "Changes" }, { key: "untracked", label: "Untracked" }] as const
 const MAX_PATHS = 1000
 
 /** The worktree's branch and changed files. A click opens a file's diff in the preview tab, a double click keeps it open. */

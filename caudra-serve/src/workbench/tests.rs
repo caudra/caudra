@@ -8,7 +8,11 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_files::fs::confined::EntryKind;
-use caudra_files::scm::repo::Commit;
+use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
+use caudra_files::scm::repo::{
+    Commit, GraphPage, HistoryCommit, HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash,
+    Upstream,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, RANGE, REFERRER_POLICY};
 use http::{Method, Request, StatusCode};
@@ -24,7 +28,12 @@ use url::form_urlencoded;
 
 use super::ErrorReply;
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
-use super::git::{BranchesReply, CommandReply, DiffReply, LogReply, StatusEntry, StatusReply};
+use super::git::{
+    BRANCH_EXISTS, CommandReply, CommitDetail, CommitFile, DETACHED, DiffReply, GRAPH_RANGE,
+    INVALID_BRANCH, INVALID_ID, INVALID_TAG, MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH,
+    NOTHING_STAGED, REF_REQUIRED, ROOT_COMMIT, RefsReply, STASH_CHANGED, STASH_EXCLUSIVE,
+    StashesReply, StatusEntry, StatusReply, UNRESOLVED, UndoReply,
+};
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
 use crate::SERVE_LIMITS;
@@ -66,6 +75,25 @@ const INCLUDE_IGNORED: &str = "&include_ignored=true";
 const PLAY_TICKET: &str = "play-ticket";
 const SVG_FRAME_TICKET: &str = "svg-frame-ticket";
 const DIAGRAM: &str = "diagram.svg";
+const MAIN: &str = "main";
+const ORIGIN: &str = "origin";
+const ORIGIN_MAIN: &str = "origin/main";
+const FEATURE: &str = "feature";
+const FROM_INITIAL: &str = "from-initial";
+const INITIAL: &str = "initial";
+const SECOND: &str = "second";
+const AMENDED: &str = "reworded";
+const TWO_LINES: &str = "edited workbench\nmore\n";
+const THEIRS: &str = "theirs\n";
+const TAG: &str = "v1.0";
+const TAG_MESSAGE: &str = "first release";
+const STASH_MESSAGE: &str = "halfway through";
+const UNTRACKED: &str = "new.txt";
+const SHORT_ID: usize = 7;
+const SHA_LENGTH: usize = 40;
+const UNKNOWN_ID: &str = "f";
+const MERGE_DID_NOT_CONFLICT: &str = "the fixture merge was meant to stop on a conflict";
+const UNDO_NOT_WARNED: &str = "undoing a pushed commit must say it was pushed";
 const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -81,7 +109,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = TempDir::new().unwrap();
-        git(root.path(), &["init", "-b", "main"]);
+        git(root.path(), &["init", "-b", MAIN]);
         for (key, value) in [
             ("user.name", "Workbench Test"),
             ("user.email", "test@example.invalid"),
@@ -99,7 +127,7 @@ impl Fixture {
         );
         fs::write(root.path().join(FILE), ORIGINAL).unwrap();
         git(root.path(), &["add", FILE]);
-        git(root.path(), &["commit", "-m", "initial"]);
+        git(root.path(), &["commit", "-m", INITIAL]);
         let (sender, receiver) = mpsc::channel();
         let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
             let projects = projects_of(state);
@@ -148,6 +176,61 @@ impl Fixture {
         serde_json::from_str(&reply.body).unwrap()
     }
 
+    fn ok(&self, suffix: &str, body: Value) -> Value {
+        let reply = self.post(suffix, body);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    fn refused(&self, suffix: &str, body: Value, status: StatusCode, message: &str) {
+        let reply = self.post(suffix, body);
+        assert_eq!(reply.status, status, "{}", reply.body);
+        assert!(reply.body.contains(message), "{}", reply.body);
+    }
+
+    fn refused_read(&self, suffix: &str, message: &str) {
+        let reply = self.get(suffix);
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert!(reply.body.contains(message), "{}", reply.body);
+    }
+
+    fn head(&self) -> String {
+        git(self.root.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned()
+    }
+
+    fn read_file(&self) -> String {
+        fs::read_to_string(self.root.path().join(FILE)).unwrap()
+    }
+
+    /// Commits `contents` as the fixture file and returns the new commit.
+    fn commit_file(&self, contents: &str, message: &str) -> String {
+        fs::write(self.root.path().join(FILE), contents).unwrap();
+        git(self.root.path(), &["commit", "-qam", message]);
+        self.head()
+    }
+
+    /// Adds an empty bare repository as `origin`, which the caller keeps.
+    fn with_origin(&self) -> TempDir {
+        let remote = TempDir::new().unwrap();
+        git(remote.path(), &["init", "-q", "--bare", "-b", MAIN]);
+        git(
+            self.root.path(),
+            &["remote", "add", ORIGIN, remote.path().to_str().unwrap()],
+        );
+        remote
+    }
+
+    fn upstream_is(&self, ahead: usize, behind: usize) {
+        let upstream = &self.json("git/refs")["upstream"];
+        assert_eq!(
+            (upstream["ahead"].as_u64(), upstream["behind"].as_u64()),
+            (Some(ahead as u64), Some(behind as u64)),
+            "{upstream}"
+        );
+    }
+
     fn ticket(&self, stream: &str) -> String {
         let reply = self.post(&format!("{stream}/ticket"), json!({}));
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
@@ -178,9 +261,11 @@ fn git(root: &Path, args: &[&str]) -> String {
 #[test_case("read?path=hello.txt"; "read")]
 #[test_case("quick-open?q=hello"; "quick_open")]
 #[test_case("git/status"; "status")]
-#[test_case("git/log"; "log")]
+#[test_case("git/graph"; "graph")]
 #[test_case("git/diff?path=hello.txt"; "diff")]
-#[test_case("git/branches"; "branches")]
+#[test_case("git/refs"; "refs")]
+#[test_case("git/stashes"; "stashes")]
+#[test_case("git/commit?id=abcd"; "commit_detail")]
 fn endpoints_require_a_credential(suffix: &str) {
     let fixture = Fixture::new();
     let reply = fixture
@@ -464,7 +549,7 @@ fn binary_ignore_and_size_limits(_: ()) {
 }
 
 #[test_case((); "git_lifecycle")]
-fn git_status_mutations_diff_log_and_branches(_: ()) {
+fn git_status_mutations_diff_graph_and_refs(_: ()) {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
     fs::write(fixture.root.path().join("new.txt"), ORIGINAL).unwrap();
@@ -501,10 +586,10 @@ fn git_status_mutations_diff_log_and_branches(_: ()) {
         ORIGINAL
     );
     assert!(!fixture.root.path().join("new.txt").exists());
-    assert_eq!(fixture.json("git/branches")["branches"], json!(["main"]));
+    assert_eq!(fixture.json("git/refs")["branches"][0]["name"], MAIN);
     assert_eq!(
-        fixture.json("git/log?limit=1")["commits"][0]["summary"],
-        "initial"
+        fixture.json("git/graph?limit=1")["commits"][0]["summary"],
+        INITIAL
     );
     assert_eq!(
         fixture.json("git/diff?path=hello.txt&target=commit&revision=HEAD")["new"],
@@ -607,10 +692,10 @@ fn commit_runs_hooks_and_returns_their_errors(fail: bool) {
     if fail {
         assert!(commit.body.contains(HOOK_MESSAGE));
     } else {
-        assert_eq!(fixture.json("git/log?limit=1")["next_offset"], 1);
+        assert_eq!(fixture.json("git/graph?limit=1")["next"], 1);
         assert_eq!(
-            fixture.json("git/log?offset=1&limit=1")["commits"][0]["summary"],
-            "initial"
+            fixture.json("git/graph?offset=1&limit=1")["commits"][0]["summary"],
+            INITIAL
         );
     }
 }
@@ -619,7 +704,7 @@ fn commit_runs_hooks_and_returns_their_errors(fail: bool) {
 fn push_and_pull_use_git(_: ()) {
     let fixture = Fixture::new();
     let remote = TempDir::new().unwrap();
-    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    git(remote.path(), &["init", "--bare", "-b", MAIN]);
     git(
         fixture.root.path(),
         &["remote", "add", "origin", remote.path().to_str().unwrap()],
@@ -636,6 +721,340 @@ fn push_and_pull_use_git(_: ()) {
         let reply = fixture.post(&format!("git/{action}"), json!({}));
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     }
+}
+
+fn summaries(page: &Value) -> Vec<&str> {
+    page["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commit| commit["summary"].as_str().unwrap())
+        .collect()
+}
+
+#[test_case((); "graph_sources_and_pages")]
+fn graph_follows_its_source_and_pages(_: ()) {
+    let fixture = Fixture::new();
+    git(fixture.root.path(), &["switch", "-qc", FEATURE]);
+    fixture.commit_file(CHANGED, SECOND);
+    git(fixture.root.path(), &["switch", "-q", MAIN]);
+
+    assert_eq!(summaries(&fixture.json("git/graph?source=auto")), [INITIAL]);
+    assert_eq!(
+        summaries(&fixture.json("git/graph?source=all")),
+        [SECOND, INITIAL]
+    );
+    assert_eq!(
+        summaries(&fixture.json(&format!("git/graph?source=ref&ref={FEATURE}"))),
+        [SECOND, INITIAL]
+    );
+    let first = fixture.json("git/graph?source=all&limit=1");
+    assert_eq!(summaries(&first), [SECOND]);
+    assert_eq!(first["next"], 1);
+    assert_eq!(first["head"], fixture.head());
+    let last = fixture.json("git/graph?source=all&offset=1&limit=1");
+    assert_eq!(summaries(&last), [INITIAL]);
+    assert_eq!(last["next"], Value::Null);
+
+    assert_eq!(
+        fixture.get("git/graph?source=ref&ref=missing").status,
+        StatusCode::NOT_FOUND
+    );
+    fixture.refused_read("git/graph?source=ref", REF_REQUIRED);
+    fixture.refused_read("git/graph?limit=0", GRAPH_RANGE);
+    fixture.refused_read("git/graph?limit=201", GRAPH_RANGE);
+}
+
+#[test_case((); "commit_detail")]
+fn commit_detail_lists_files_refs_and_line_counts(_: ()) {
+    let fixture = Fixture::new();
+    let id = fixture.commit_file(TWO_LINES, SECOND);
+    git(fixture.root.path(), &["tag", TAG]);
+
+    let detail = fixture.json(&format!("git/commit?id={}", &id[..SHORT_ID]));
+
+    assert_eq!(detail["id"], id);
+    assert_eq!(detail["summary"], SECOND);
+    assert_eq!(detail["parents"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        detail["refs"],
+        json!([{"kind": "head", "name": MAIN}, {"kind": "tag", "name": TAG}])
+    );
+    assert_eq!(
+        detail["files"],
+        json!([{"path": FILE, "status": "M", "stats": {"additions": 2, "deletions": 1}}])
+    );
+    assert_eq!(detail["truncated"], false);
+    fixture.refused_read("git/commit?id=zzzz", INVALID_ID);
+    assert_eq!(
+        fixture
+            .get(&format!("git/commit?id={}", UNKNOWN_ID.repeat(SHA_LENGTH)))
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test_case((); "commit_amend_undo")]
+fn commits_amend_and_undo(_: ()) {
+    let fixture = Fixture::new();
+    fixture.refused(
+        "git/commit",
+        json!({"message": SECOND}),
+        StatusCode::CONFLICT,
+        NOTHING_STAGED,
+    );
+    fixture.refused(
+        "git/commit",
+        json!({"message": " \n"}),
+        StatusCode::BAD_REQUEST,
+        MESSAGE_REQUIRED,
+    );
+    fixture.refused(
+        "git/undo-commit",
+        json!({}),
+        StatusCode::CONFLICT,
+        ROOT_COMMIT,
+    );
+
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    fixture.post("git/stage", json!({"paths": [FILE]}));
+    fixture.ok("git/commit", json!({"message": SECOND}));
+    fs::write(fixture.root.path().join(FILE), TWO_LINES).unwrap();
+    fixture.post("git/stage", json!({"paths": [FILE]}));
+    fixture.ok("git/commit", json!({"message": "", "amend": true}));
+    assert_eq!(summaries(&fixture.json("git/graph")), [SECOND, INITIAL]);
+    assert_eq!(
+        git(fixture.root.path(), &["show", &format!("HEAD:{FILE}")]),
+        TWO_LINES
+    );
+    fixture.ok("git/commit", json!({"message": AMENDED, "amend": true}));
+    assert_eq!(summaries(&fixture.json("git/graph")), [AMENDED, INITIAL]);
+
+    let undone = fixture.ok("git/undo-commit", json!({}));
+
+    assert_eq!(undone["commit"]["summary"], AMENDED);
+    assert_eq!(undone["pushed"], false);
+    assert_eq!(summaries(&fixture.json("git/graph")), [INITIAL]);
+    assert_eq!(fixture.json("git/status")["staged"][0]["path"], FILE);
+}
+
+#[test_case((); "merge_conflict")]
+fn conflicts_are_listed_apart_and_block_commits(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    git(root, &["switch", "-qc", FEATURE]);
+    fixture.commit_file(THEIRS, SECOND);
+    git(root, &["switch", "-q", MAIN]);
+    fixture.commit_file(CHANGED, AMENDED);
+    let merged = Command::new("git")
+        .current_dir(root)
+        .args(["merge", "-q", FEATURE])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NO_CONFIG)
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "{MERGE_DID_NOT_CONFLICT}");
+
+    let status = fixture.json("git/status");
+
+    assert_eq!(status["conflicts"], json!([{"path": FILE, "status": "!"}]));
+    assert_eq!(status["staged"], json!([]));
+    assert_eq!(status["unstaged"], json!([]));
+    fixture.refused(
+        "git/commit",
+        json!({"message": SECOND}),
+        StatusCode::CONFLICT,
+        UNRESOLVED,
+    );
+    fs::write(root.join(FILE), THEIRS).unwrap();
+    fixture.post("git/stage", json!({"paths": [FILE]}));
+    assert_eq!(fixture.json("git/status")["conflicts"], json!([]));
+    fixture.ok("git/commit", json!({"message": SECOND}));
+    assert_eq!(
+        fixture.json("git/graph?limit=1")["commits"][0]["parents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test_case((); "local_origin")]
+fn refs_tell_the_upstream_and_sync_moves_it(_: ()) {
+    let fixture = Fixture::new();
+    fixture.refused(
+        "git/push",
+        json!({"set_upstream": true}),
+        StatusCode::CONFLICT,
+        NO_REMOTE,
+    );
+    let remote = fixture.with_origin();
+    fixture.ok("git/push", json!({"set_upstream": true}));
+    let refs = fixture.json("git/refs");
+    assert_eq!(refs["current"], MAIN);
+    assert_eq!(refs["remote_names"], json!([ORIGIN]));
+    assert_eq!(refs["remotes"][0]["name"], ORIGIN_MAIN);
+    assert_eq!(refs["upstream"]["name"], ORIGIN_MAIN);
+
+    let other = TempDir::new().unwrap();
+    git(
+        other.path(),
+        &["clone", "-q", remote.path().to_str().unwrap(), "."],
+    );
+    git(
+        other.path(),
+        &[
+            "-c",
+            "user.name=Other",
+            "-c",
+            "user.email=other@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            THEIRS,
+        ],
+    );
+    git(
+        other.path(),
+        &["push", "-q", "origin", "HEAD:main", "HEAD:remote-only"],
+    );
+    fixture.commit_file(CHANGED, SECOND);
+    fixture.ok("git/fetch", json!({"remote": ORIGIN}));
+    fixture.upstream_is(1, 1);
+    fixture.ok("git/pull", json!({"rebase": true}));
+    fixture.upstream_is(1, 0);
+    fixture.ok("git/push", json!({}));
+    fixture.upstream_is(0, 0);
+    assert_eq!(
+        fixture.ok("git/undo-commit", json!({}))["pushed"],
+        true,
+        "{UNDO_NOT_WARNED}"
+    );
+
+    fixture.ok("git/switch", json!({"branch": "origin/remote-only"}));
+    assert_eq!(fixture.json("git/refs")["current"], "remote-only");
+    assert_eq!(
+        fixture
+            .post("git/fetch", json!({"remote": "nowhere"}))
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test_case((); "branch_tag_pick")]
+fn branches_tags_detached_heads_and_picks(_: ()) {
+    let fixture = Fixture::new();
+    let initial = fixture.head();
+    fixture.ok("git/branch", json!({"name": FEATURE}));
+    assert_eq!(fixture.json("git/refs")["current"], FEATURE);
+    let picked = fixture.commit_file(CHANGED, SECOND);
+    fixture.ok("git/switch", json!({"branch": MAIN}));
+    assert_eq!(fixture.read_file(), ORIGINAL);
+
+    fixture.ok("git/cherry-pick", json!({"id": picked}));
+    assert_eq!(summaries(&fixture.json("git/graph")), [SECOND, INITIAL]);
+    assert_eq!(fixture.read_file(), CHANGED);
+
+    fixture.ok(
+        "git/tag",
+        json!({"name": TAG, "id": initial, "message": TAG_MESSAGE}),
+    );
+    assert_eq!(
+        fixture.json("git/refs")["tags"],
+        json!([{"name": TAG, "target": initial}])
+    );
+    fixture.refused(
+        "git/branch",
+        json!({"name": FEATURE}),
+        StatusCode::CONFLICT,
+        BRANCH_EXISTS,
+    );
+    fixture.ok("git/branch", json!({"name": FROM_INITIAL, "from": initial}));
+    assert_eq!(fixture.head(), initial);
+
+    fixture.ok("git/checkout-detached", json!({"id": &picked[..SHORT_ID]}));
+    assert_eq!(fixture.json("git/refs")["current"], Value::Null);
+    assert_eq!(fixture.head(), picked);
+    fixture.refused("git/push", json!({}), StatusCode::CONFLICT, DETACHED);
+    assert_eq!(
+        fixture
+            .post("git/switch", json!({"branch": "missing"}))
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fixture
+            .post(
+                "git/cherry-pick",
+                json!({"id": UNKNOWN_ID.repeat(SHA_LENGTH)})
+            )
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test_case((); "stash_lifecycle")]
+fn stash_pushes_lists_applies_pops_and_drops(_: ()) {
+    let fixture = Fixture::new();
+    let untracked = fixture.root.path().join(UNTRACKED);
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    fs::write(&untracked, ORIGINAL).unwrap();
+    fixture.ok(
+        "git/stash",
+        json!({"message": STASH_MESSAGE, "include_untracked": true}),
+    );
+    assert_eq!(fixture.read_file(), ORIGINAL);
+    assert!(!untracked.exists());
+    let listed = fixture.json("git/stashes")["stashes"].clone();
+    assert_eq!(listed[0]["index"], 0);
+    assert_eq!(listed[0]["message"], STASH_MESSAGE);
+    assert_eq!(listed[0]["branch"], MAIN);
+    let id = listed[0]["id"].as_str().unwrap().to_owned();
+
+    fixture.refused(
+        "git/stash/apply",
+        json!({"index": 1}),
+        StatusCode::NOT_FOUND,
+        NO_SUCH_STASH,
+    );
+    fixture.refused(
+        "git/stash/pop",
+        json!({"index": 0, "id": UNKNOWN_ID.repeat(SHA_LENGTH)}),
+        StatusCode::CONFLICT,
+        STASH_CHANGED,
+    );
+    fixture.ok("git/stash/apply", json!({"index": 0, "id": id}));
+    assert_eq!(fixture.read_file(), CHANGED);
+    assert_eq!(fixture.json("git/stashes")["stashes"][0]["id"], id);
+    git(fixture.root.path(), &["reset", "-q", "--hard"]);
+    fs::remove_file(&untracked).unwrap();
+    fixture.ok("git/stash/pop", json!({"index": 0, "id": id}));
+    assert_eq!(fixture.read_file(), CHANGED);
+    assert!(untracked.exists());
+    assert_eq!(fixture.json("git/stashes")["stashes"], json!([]));
+
+    fixture.post("git/stage", json!({"paths": [FILE]}));
+    fixture.ok("git/stash", json!({"staged_only": true}));
+    let status = fixture.json("git/status");
+    assert_eq!(status["staged"], json!([]));
+    assert_eq!(status["untracked"][0]["path"], UNTRACKED);
+    fixture.ok("git/stash/drop", json!({"index": 0}));
+    assert_eq!(fixture.json("git/stashes")["stashes"], json!([]));
+    assert_eq!(fixture.read_file(), ORIGINAL);
+}
+
+#[test_case("git/branch", json!({"name": "-D"}), INVALID_BRANCH; "branch_option")]
+#[test_case("git/branch", json!({"name": "a..b"}), INVALID_BRANCH; "branch_range")]
+#[test_case("git/branch", json!({"name": "ok", "from": "--orphan"}), INVALID_ID; "branch_from_option")]
+#[test_case("git/tag", json!({"name": "-f", "id": "abcd"}), INVALID_TAG; "tag_option")]
+#[test_case("git/tag", json!({"name": "v1", "id": "HEAD"}), INVALID_ID; "tag_symbolic_id")]
+#[test_case("git/checkout-detached", json!({"id": "abc"}), INVALID_ID; "short_id")]
+#[test_case("git/cherry-pick", json!({"id": "-n"}), INVALID_ID; "id_option")]
+#[test_case("git/stash", json!({"staged_only": true, "include_untracked": true}), STASH_EXCLUSIVE; "stash_exclusive")]
+fn invalid_requests_are_refused_before_git_runs(suffix: &str, body: Value, message: &str) {
+    let fixture = Fixture::new();
+    fixture.refused(suffix, body, StatusCode::BAD_REQUEST, message);
 }
 
 #[test_case("tree"; "read")]
@@ -1363,22 +1782,48 @@ fn file_svg_frame_opens_once_with_its_styles(_: ()) {
 
 #[test_case((); "golden_contract")]
 fn write_and_check_web_contract_fixture(_: ()) {
+    let commit = Commit {
+        id: "a".repeat(40),
+        summary: "initial".to_owned(),
+        body: None,
+        author: "Test".to_owned(),
+        email: "test@example.invalid".to_owned(),
+        committed: 1,
+        parents: vec![],
+    };
+    let upstream = Upstream {
+        name: ORIGIN_MAIN.to_owned(),
+        tip: Some("b".repeat(40)),
+        ahead: 1,
+        behind: 0,
+        merge_base: Some("b".repeat(40)),
+    };
     let value = json!({
         "tree": TreeReply { entries: vec![TreeEntry { path: FILE.to_owned(), kind: EntryKind::File, symlink: false, bytes: ORIGINAL.len() as u64 }], truncated: false },
         "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
         "quick": vec![FILE.to_owned()],
-        "status": StatusReply { branch: Some("main".to_owned()), staged: vec![StatusEntry { path: FILE.to_owned(), status: "M".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
-        "log": LogReply { commits: vec![Commit { id: "a".repeat(40), summary: "initial".to_owned(), body: None, author: "Test".to_owned(), email: "test@example.invalid".to_owned(), committed: 1, parents: vec![] }], next_offset: None },
+        "status": StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), status: "M".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
+        "graph": GraphPage {
+            history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }] }], next: Some(1), head: Some(commit.id.clone()) },
+            layout: GraphLayout { rows: vec![
+                GraphRow { id: None, kind: RowKind::Outgoing, column: 0, color: LaneColor::Current, input: vec![], output: vec![Lane { id: commit.id.clone(), color: LaneColor::Current }] },
+                GraphRow { id: Some(commit.id.clone()), kind: RowKind::Head, column: 0, color: LaneColor::Current, input: vec![Lane { id: commit.id.clone(), color: LaneColor::Current }], output: vec![Lane { id: "b".repeat(40), color: LaneColor::Palette(1) }] },
+            ], max_lanes: 1 },
+            upstream: Some(upstream.clone()),
+        },
+        "refs": RefsReply { refs: Refs { branches: vec![RefTarget { name: MAIN.to_owned(), target: commit.id.clone() }], remotes: vec![RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }], tags: vec![], current: Some(MAIN.to_owned()) }, upstream: Some(upstream), remote_names: vec![ORIGIN.to_owned()] },
+        "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), status: "M".to_owned(), stats: None }], truncated: false },
+        "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
         "diff": DiffReply { path: FILE.to_owned(), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, unified: None },
         "command": CommandReply { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },
-        "branches": BranchesReply { current: Some("main".to_owned()), branches: vec!["main".to_owned()] },
+        "undo": UndoReply { output: CommandReply { stdout: String::new(), stderr: String::new(), truncated: false }, commit, pushed: true },
         "error": ErrorReply { error: HOOK_MESSAGE.to_owned() },
         "events": [
             Output::Ready,
             Output::Hit { id: 1, path: FILE.to_owned(), line: 1, text: ORIGINAL.to_owned(), start: 6, end: 15 },
             Output::Done { id: 1, truncated: false, cancelled: false },
             Output::Changes { sequence: 1, paths: vec![FILE.to_owned()], structural: false, git: true, resync: false },
-            Output::Git { status: StatusReply { branch: Some("main".to_owned()), staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), status: "M".to_owned() }], untracked: vec![], truncated: false } },
+            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), status: "M".to_owned() }], untracked: vec![], truncated: false } },
             Output::Error { error: HOOK_MESSAGE.to_owned() },
         ]
     });

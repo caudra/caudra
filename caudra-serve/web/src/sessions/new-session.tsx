@@ -74,9 +74,9 @@ export default function NewSession({
     const main = project?.worktrees?.find((tree) => tree.main)
     if (main)
       void workbenchClient(main.id, { node: main.node, instance: main.instance, token: () => localStorage.getItem(DEVICE_TOKEN) })
-        .branches()
+        .refs()
         .then((result) => {
-          if (!disposed) setBranches(result.branches)
+          if (!disposed) setBranches(result.branches.map((branch) => branch.name))
         })
         .catch(() => undefined)
     return () => {

@@ -32,7 +32,7 @@ export function fileLocation(value: string): { path: string; line: number } {
 export function changedFiles(status: GitStatus | null): { path: string; target: DiffTarget }[] {
   return [
     ...(status?.staged ?? []).map(entry => ({ path: entry.path, target: "staged" as const })),
-    ...[...status?.unstaged ?? [], ...status?.untracked ?? []].map(entry => ({ path: entry.path, target: "working" as const })),
+    ...[...status?.conflicts ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []].map(entry => ({ path: entry.path, target: "working" as const })),
   ]
 }
 
@@ -61,7 +61,7 @@ export function projectTree(children: Record<string, Tree>, expanded: ReadonlySe
 
 export function statusDecorations(status: GitStatus | null): Map<string, GitEntry["status"]> {
   const result = new Map<string, GitEntry["status"]>()
-  for (const entry of [...status?.untracked ?? [], ...status?.staged ?? [], ...status?.unstaged ?? []]) {
+  for (const entry of [...status?.untracked ?? [], ...status?.staged ?? [], ...status?.unstaged ?? [], ...status?.conflicts ?? []]) {
     result.set(entry.path, entry.status)
     const parts = entry.path.split("/")
     while (parts.length > 1) {

@@ -58,6 +58,10 @@ impl ApiError {
     fn bad(message: impl ToString) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
+
+    fn conflict(message: impl ToString) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -108,10 +112,10 @@ impl From<ProjectError> for ApiError {
 
 impl From<ScmError> for ApiError {
     fn from(error: ScmError) -> Self {
-        let status = if matches!(error, ScmError::TooLarge) {
-            StatusCode::PAYLOAD_TOO_LARGE
-        } else {
-            StatusCode::UNPROCESSABLE_ENTITY
+        let status = match error {
+            ScmError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) => StatusCode::NOT_FOUND,
+            _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
         Self::new(status, error)
     }
@@ -176,15 +180,33 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/replace/preview", post(replace::preview))
         .route("/worktrees/{id}/replace/apply", post(replace::apply))
         .route("/worktrees/{id}/git/status", get(git::status))
-        .route("/worktrees/{id}/git/log", get(git::log))
+        .route("/worktrees/{id}/git/graph", get(git::graph))
+        .route("/worktrees/{id}/git/refs", get(git::refs))
+        .route("/worktrees/{id}/git/stashes", get(git::stashes))
         .route("/worktrees/{id}/git/diff", get(git::diff))
         .route("/worktrees/{id}/git/stage", post(git::stage))
         .route("/worktrees/{id}/git/unstage", post(git::unstage))
         .route("/worktrees/{id}/git/discard", post(git::discard))
-        .route("/worktrees/{id}/git/commit", post(git::commit))
+        .route(
+            "/worktrees/{id}/git/commit",
+            get(git::commit_detail).post(git::commit),
+        )
+        .route("/worktrees/{id}/git/undo-commit", post(git::undo_commit))
+        .route("/worktrees/{id}/git/fetch", post(git::fetch))
         .route("/worktrees/{id}/git/push", post(git::push))
         .route("/worktrees/{id}/git/pull", post(git::pull))
-        .route("/worktrees/{id}/git/branches", get(git::branches))
+        .route("/worktrees/{id}/git/switch", post(git::switch))
+        .route("/worktrees/{id}/git/branch", post(git::branch))
+        .route(
+            "/worktrees/{id}/git/checkout-detached",
+            post(git::checkout_detached),
+        )
+        .route("/worktrees/{id}/git/tag", post(git::tag))
+        .route("/worktrees/{id}/git/cherry-pick", post(git::cherry_pick))
+        .route("/worktrees/{id}/git/stash", post(git::stash))
+        .route("/worktrees/{id}/git/stash/apply", post(git::stash_apply))
+        .route("/worktrees/{id}/git/stash/pop", post(git::stash_pop))
+        .route("/worktrees/{id}/git/stash/drop", post(git::stash_drop))
         .route("/worktrees/{id}/{stream}/ticket", post(streams::ticket))
         .route(PLAY_TICKET_PATH, post(files::play_ticket))
         .route(SVG_FRAME_TICKET_PATH, post(files::svg_frame_ticket))

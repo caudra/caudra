@@ -33,7 +33,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const { status, batch } = workbench
   const files = changedFiles(status)
   const index = files.findIndex(file => file.path === path && file.target === target)
-  const entry = (staged ? status?.staged : [...status?.unstaged ?? [], ...status?.untracked ?? []])?.find(file => file.path === path)?.status
+  const entry = (staged ? status?.staged : [...status?.conflicts ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []])?.find(file => file.path === path)?.status
   const [moved, setMoved] = useState(batch.sequence)
   if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path))) setMoved(batch.sequence)
   const show = (file: { path: string; target: typeof target }) => replace(id, { ...tab, ...file })

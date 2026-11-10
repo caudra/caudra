@@ -18,6 +18,12 @@
   ],
   "status": {
     "branch": "main",
+    "conflicts": [
+      {
+        "path": "new-directory/nested.txt",
+        "status": "!"
+      }
+    ],
     "staged": [
       {
         "path": "hello.txt",
@@ -28,7 +34,7 @@
     "untracked": [],
     "truncated": false
   },
-  "log": {
+  "graph": {
     "commits": [
       {
         "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -37,10 +43,134 @@
         "author": "Test",
         "email": "test@example.invalid",
         "committed": 1,
-        "parents": []
+        "parents": [],
+        "refs": [
+          {
+            "kind": "head",
+            "name": "main"
+          },
+          {
+            "kind": "tag",
+            "name": "v1.0"
+          }
+        ]
       }
     ],
-    "next_offset": null
+    "next": 1,
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "layout": {
+      "rows": [
+        {
+          "id": null,
+          "kind": "outgoing",
+          "column": 0,
+          "color": "current",
+          "input": [],
+          "output": [
+            {
+              "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "color": "current"
+            }
+          ]
+        },
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "kind": "head",
+          "column": 0,
+          "color": "current",
+          "input": [
+            {
+              "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "color": "current"
+            }
+          ],
+          "output": [
+            {
+              "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "color": {
+                "palette": 1
+              }
+            }
+          ]
+        }
+      ],
+      "max_lanes": 1
+    },
+    "upstream": {
+      "name": "origin/main",
+      "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ahead": 1,
+      "behind": 0,
+      "merge_base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "refs": {
+    "branches": [
+      {
+        "name": "main",
+        "target": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "remotes": [
+      {
+        "name": "origin/main",
+        "target": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    ],
+    "tags": [],
+    "current": "main",
+    "upstream": {
+      "name": "origin/main",
+      "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ahead": 1,
+      "behind": 0,
+      "merge_base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "remote_names": [
+      "origin"
+    ]
+  },
+  "commit": {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "summary": "initial",
+    "body": null,
+    "author": "Test",
+    "email": "test@example.invalid",
+    "committed": 1,
+    "parents": [],
+    "refs": [
+      {
+        "kind": "head",
+        "name": "main"
+      }
+    ],
+    "files": [
+      {
+        "path": "hello.txt",
+        "status": "A",
+        "stats": {
+          "additions": 1,
+          "deletions": 0
+        }
+      },
+      {
+        "path": "image.png",
+        "status": "M",
+        "stats": null
+      }
+    ],
+    "truncated": false
+  },
+  "stashes": {
+    "stashes": [
+      {
+        "index": 0,
+        "id": "cccccccccccccccccccccccccccccccccccccccc",
+        "message": "halfway through",
+        "branch": null,
+        "committed": 1
+      }
+    ]
   },
   "diff": {
     "path": "hello.txt",
@@ -54,11 +184,20 @@
     "stderr": "",
     "truncated": false
   },
-  "branches": {
-    "current": "main",
-    "branches": [
-      "main"
-    ]
+  "undo": {
+    "stdout": "",
+    "stderr": "",
+    "truncated": false,
+    "commit": {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "summary": "initial",
+      "body": null,
+      "author": "Test",
+      "email": "test@example.invalid",
+      "committed": 1,
+      "parents": []
+    },
+    "pushed": true
   },
   "error": {
     "error": "hook rejected this commit"
@@ -96,6 +235,7 @@
       "type": "git",
       "status": {
         "branch": "main",
+        "conflicts": [],
         "staged": [],
         "unstaged": [
           {
