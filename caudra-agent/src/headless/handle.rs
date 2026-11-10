@@ -56,12 +56,13 @@ use crate::session::control::{
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
     ControlError, ControlReply, Controller, Departed, EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING,
     ForkInto, ForkedSession, GoalAdmission, GoalRequest, LearnerControl, Leave, LiveCommand,
-    LiveControl, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission, QueueControl,
-    QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
-    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition, UnsupportedControl,
-    VacateHook, VacateRequest, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    LiveControl, ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission,
+    QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
+    QueuedMessage, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
+    SessionControl, SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture,
+    TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition,
+    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
@@ -550,8 +551,13 @@ impl InteractiveHandle {
                 })
                 .detach();
             }
-            SessionCommand::SetMode { mode, reply } => {
-                let selecting = self.select_mode(mode, None);
+            SessionCommand::SetMode {
+                mode,
+                plan,
+                model,
+                reply,
+            } => {
+                let selecting = self.select_mode(mode, plan, model, None);
                 let choices = self.choices.clone();
                 let keeping = self.keep_pick();
                 smol::spawn(async move {
@@ -1308,14 +1314,16 @@ impl InteractiveHandle {
             .and_then(|spec| self.choices.models.resolve(&spec).ok())
     }
 
-    /// The agent mode `mode` runs in, planning in the plan the session has or
-    /// a new one, selected as [`Self::set_mode`] selects it. Without
-    /// `permission_mode`, the session keeps the one it has. A move to another mode also
-    /// moves the session to the model that mode was last left on. The record binds the plan
+    /// The agent mode `mode` runs in, planning in the plan `named` names, else the one the
+    /// session has, else a new one, selected as [`Self::set_mode`] selects it. Without
+    /// `permission_mode`, the session keeps the one it has. A move to another mode leaves the
+    /// session on the model `model` names. The record binds the plan
     /// picked at once, so a return to plan before any run revises the same plan.
     pub fn select_mode(
         &self,
         mode: StoredMode,
+        named: Option<PlanTarget>,
+        model: ModeModel,
         permission_mode: Option<PermissionMode>,
     ) -> impl Future<Output = Result<AgentMode, String>> + Send + 'static + use<> {
         let route = Arc::clone(&self.mode_route);
@@ -1325,17 +1333,19 @@ impl InteractiveHandle {
         let workspace = self.remote_workspace_session();
         let session_id = self.session_id.to_string();
         let selecting = self.mode_selector();
-        let moving = self
-            .remembered_model(mode)
+        let moving = (model == ModeModel::Remembered)
+            .then(|| self.remembered_model(mode))
+            .flatten()
             .map(|model| self.set_model(model));
         async move {
             let left = picking_mode(&route, &store).await;
-            let plan = match route
-                .mode
-                .load()
-                .as_deref()
-                .and_then(AgentMode::plan_target)
-            {
+            let plan = match named.or_else(|| {
+                route
+                    .mode
+                    .load()
+                    .as_deref()
+                    .and_then(AgentMode::plan_target)
+            }) {
                 Some(plan) => Some(plan),
                 None => stored_plan(&store).await,
             };
@@ -4408,6 +4418,8 @@ mod tests {
             .unwrap();
             let ModeSelected { model, .. } = command(&handle, |reply| SessionCommand::SetMode {
                 mode: StoredMode::Plan,
+                plan: None,
+                model: ModeModel::Remembered,
                 reply,
             })
             .await
@@ -5822,6 +5834,8 @@ mod tests {
             session.started.recv_async().await.unwrap();
             command(&handle, |reply| SessionCommand::SetMode {
                 mode: StoredMode::Plan,
+                plan: None,
+                model: ModeModel::Remembered,
                 reply,
             })
             .await

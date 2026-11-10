@@ -36,7 +36,7 @@ use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::PlanPlace;
-use caudra_agent::session::control::WorkflowControl;
+use caudra_agent::session::control::{ModeModel, WorkflowControl};
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session_fork::{ForkStart, ForkTarget, fork_stored_session};
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -2437,8 +2437,12 @@ fn handle_control_request(
                 Some(mode) => {
                     let execution_mode =
                         mode.preserve_plan(prompts.shared.lock().unwrap().permission_mode);
-                    let selecting =
-                        handle.select_mode(execution_mode.stored_mode(), Some(mode.storage_mode()));
+                    let selecting = handle.select_mode(
+                        execution_mode.stored_mode(),
+                        None,
+                        ModeModel::Remembered,
+                        Some(mode.storage_mode()),
+                    );
                     match smol::block_on(selecting) {
                         Ok(agent_mode) => {
                             let mut shared = prompts.shared.lock().unwrap();

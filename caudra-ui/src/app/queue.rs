@@ -2391,7 +2391,7 @@ mod tests {
             Mode::Build => Mode::Plan,
             Mode::Plan => Mode::Build,
         };
-        app.select_mode(picked).unwrap();
+        app.select_mode(picked);
         app.checkpoint_with(Duration::ZERO);
 
         let state = requests

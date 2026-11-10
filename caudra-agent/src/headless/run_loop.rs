@@ -2490,28 +2490,24 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             ..
         } = self;
         let chosen = last_run.and_then(|last| plan_handoff.take(last));
-        // The client leaves plan mode as the run starts, so the session's mode stays its own.
-        let input = if let Some(decided) = &client_implement {
+        let mut input = if let Some(decided) = &client_implement {
             let opening = decided
                 .swap(None)
                 .and_then(|decided| decided.opening.clone());
             let (Some(continuation), Some(opening)) = (&continuation, opening) else {
                 return ControlFlow::Break(Cut::NextTurn);
             };
-            let mut input = automatic_input(continuation, vec![opening]);
-            input.mode = AgentMode::Build;
-            input
+            automatic_input(continuation, vec![opening])
         } else {
             let (Some(continuation), Some((seq, plan))) = (&continuation, chosen) else {
                 return ControlFlow::Break(Cut::NextTurn);
             };
-            let before = selection_news.selection();
-            mode_route.mode.store(Some(Arc::new(AgentMode::Build)));
-            selection_news.announce_change(&before);
-            let mut input = automatic_input(continuation, vec![implement_message(seq, &plan)]);
-            input.mode = AgentMode::Build;
-            input
+            automatic_input(continuation, vec![implement_message(seq, &plan)])
         };
+        let before = selection_news.selection();
+        mode_route.mode.store(Some(Arc::new(AgentMode::Build)));
+        selection_news.announce_change(&before);
+        input.mode = AgentMode::Build;
         ControlFlow::Continue(input)
     }
 
@@ -2982,8 +2978,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             continuation,
             ..
         } = self;
+        // A session that defers selections runs each input in the mode it names: a prompt was
+        // drafted in the mode then selected, and a run nobody prompted keeps the one in force.
         if let Some(mode) = mode_route.mode.load_full()
-            && !(automatic && mode_route.policy == AdoptionPolicy::Deferred)
+            && mode_route.policy == AdoptionPolicy::Immediate
         {
             input.mode = (*mode).clone();
         }
@@ -3717,10 +3715,10 @@ mod tests {
         AgentCommand, AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest,
         AutopilotRequest, CancelOutcome, CancelTarget, ClientState, ControlReply, Controller,
         EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, GoalAdmission, GoalRequest, LeaveOrder,
-        LiveCommand, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueItem, QueueLane,
-        QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, QueuedMessage, RecoveredQueue,
-        RestoreMode, RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl,
-        SessionSettings, TaskGuideReceipt, TaskGuideState, TaskSwitched,
+        LiveCommand, ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueItem,
+        QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, QueuedMessage,
+        RecoveredQueue, RestoreMode, RestoreOutcome, RestoreRefusal, SessionCommand,
+        SessionControl, SessionSettings, TaskGuideReceipt, TaskGuideState, TaskSwitched,
     };
     use crate::session::goal::GOAL_SUBMISSION_ERR;
     use crate::session::peer_steward::PeerHold;
@@ -7891,6 +7889,8 @@ mod tests {
             let ModeSelected { mode: planned, .. } =
                 command(&handle, |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 })
                 .await
@@ -8259,6 +8259,8 @@ mod tests {
             let select = |mode| {
                 let selecting = command(&handle, move |reply| SessionCommand::SetMode {
                     mode,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 });
                 async move { selecting.await.map(|selected| selected.mode) }
@@ -8306,6 +8308,8 @@ mod tests {
             let select = |mode| {
                 let selecting = command(&handle, move |reply| SessionCommand::SetMode {
                     mode,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 });
                 async move { selecting.await.map(|selected| selected.mode) }
@@ -8343,6 +8347,8 @@ mod tests {
 
             command(&handle, |reply| SessionCommand::SetMode {
                 mode: StoredMode::Build,
+                plan: None,
+                model: ModeModel::Remembered,
                 reply,
             })
             .await
@@ -8381,6 +8387,8 @@ mod tests {
 
             command(&handle, |reply| SessionCommand::SetMode {
                 mode: StoredMode::Plan,
+                plan: None,
+                model: ModeModel::Remembered,
                 reply,
             })
             .await
@@ -8531,6 +8539,8 @@ mod tests {
             session.started.recv_async().await.unwrap();
             command(&handle, |reply| SessionCommand::SetMode {
                 mode: StoredMode::Plan,
+                plan: None,
+                model: ModeModel::Remembered,
                 reply,
             })
             .await
@@ -8817,6 +8827,8 @@ mod tests {
 
             command(&handle, |reply| SessionCommand::SetMode {
                 mode: StoredMode::Build,
+                plan: None,
+                model: ModeModel::Remembered,
                 reply,
             })
             .await

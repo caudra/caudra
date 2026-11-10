@@ -14,19 +14,20 @@ use caudra_agent::session::control::VacateRequest;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutopilotReceipt, AutopilotRequest, CancelOutcome,
     CancelTarget, ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
-    ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome,
-    QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal, RemoteDirectoryChange,
-    RestoreOutcome, Restored, RunControl, SessionCommand, SessionModel, TaskSwitched, Transition,
-    TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
+    ModeModel, ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
+    QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
+    RemoteDirectoryChange, RestoreOutcome, Restored, RunControl, SessionCommand, SessionModel,
+    TaskSwitched, Transition, TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
 use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::transition::Swap;
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{SessionLease, normalize_title};
+use caudra_storage::sessions::{SessionLease, StoredMode, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
 #[cfg(test)]
@@ -38,7 +39,7 @@ use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome, UNTAGGED_RUN,
 };
 use crate::app::step::{Finish, Landed, Restore, Restoring, Step};
-use crate::app::{App, Msg};
+use crate::app::{App, Mode, Msg};
 use crate::components::{Action, LoadedSession, Status};
 
 use super::restore_hold::{RestoreHoldRequest, RuntimeRestoreHold};
@@ -623,19 +624,13 @@ impl SessionRuntime {
                         .map_err(ControlError::Failed),
                 );
             }
-            SessionCommand::SetMode { mode, reply } => {
-                let result = self.app.select_mode(mode.into()).map(|model| {
-                    if let Some(spec) = model
-                        && let Err(error) = self.change_model_with(&spec, App::select_model, ctx)
-                    {
-                        self.app.flash(error);
-                    }
-                    ModeSelected {
-                        mode: self.app.agent_mode(),
-                        model: self.session_model(),
-                    }
-                });
-                reply.send(result.map_err(ControlError::Failed));
+            SessionCommand::SetMode {
+                mode,
+                plan,
+                model,
+                reply,
+            } => {
+                reply.send(self.select_mode(mode, plan, model));
             }
             SessionCommand::SetThinking { thinking, reply } => {
                 reply.send(
@@ -897,11 +892,42 @@ impl SessionRuntime {
         Ok(())
     }
 
-    /// Puts what the app selected in force in the session's runtime, which its runs read.
+    /// Puts what the app selected in force in the session's runtime, which its runs read, and
+    /// has the runtime select the mode the person picked, in the plan the tab keeps.
     pub(super) fn commit_selection(&mut self) {
         let state = &self.app.state;
         self.handles
             .commit_selection(&state.model, &state.thinking, state.fast);
+        if let Some(mode) = self.app.mode_pick.take()
+            && let Err(error) =
+                self.select_mode(mode.into(), self.app.state.plan.target(), ModeModel::Kept)
+        {
+            self.app.state.mode = match mode {
+                Mode::Build => Mode::Plan,
+                Mode::Plan => Mode::Build,
+            };
+            self.app.flash(error.to_string());
+        }
+    }
+
+    /// Has the session's runtime select `mode`, planning in `plan` if the tab names one and
+    /// leaving the session on the model `model` names, and shows what it selected.
+    fn select_mode(
+        &mut self,
+        mode: StoredMode,
+        plan: Option<PlanTarget>,
+        model: ModeModel,
+    ) -> Result<ModeSelected, ControlError> {
+        let (forwarded, answer) = ControlReply::channel();
+        self.handles.forward(SessionCommand::SetMode {
+            mode,
+            plan,
+            model,
+            reply: forwarded,
+        });
+        let selected = answer.recv().unwrap_or(Err(ControlError::Closed))?;
+        self.app.adopt_mode_selected(&selected.mode);
+        Ok(selected)
     }
 
     /// Shows the pick another controller made as the tab's own; see
@@ -1712,7 +1738,7 @@ mod tests {
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
         ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
-        LiveCommand, ModeSelected, QueueAdmission, QueueControl, QueueItem, QueueLane,
+        LiveCommand, ModeModel, ModeSelected, QueueAdmission, QueueControl, QueueItem, QueueLane,
         QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
         RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored, RunControl, SessionCommand,
         SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
@@ -1894,6 +1920,7 @@ mod tests {
     const EXPECTED_MESSAGE: &str = "queued input was not delivered";
     const CONTROLLED_MODEL: &str = "ollama/controlled-model";
     const REASONING_MODEL: &str = "anthropic/claude-opus-5";
+    const LEFT_ON_MODEL: &str = "anthropic/claude-left-on";
     const SELECTED_THINKING: &str = "high";
     const MODEL_CONTROL_CHILD: &str = "CAUDRA_TEST_UNFOCUSED_MODEL_CONTROL";
     const MODEL_CONTROL_TEST: &str = "event_loop::control::tests::a_controller_changes_the_unfocused_session_not_the_native_composer";
@@ -2220,16 +2247,17 @@ mod tests {
     #[test_case(false; "local_plan")]
     #[test_case(true; "remote_document")]
     fn mode_control_resolves_and_reuses_the_owners_plan_without_cancelling(remote: bool) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
         runtime.app.state.mode = Mode::Build;
         runtime.app.state.plan = PlanState::None;
         if remote {
-            let workspace = remote_workspace_session();
-            runtime.app.local_documents = Some(Arc::new(LocalDocumentStore::remote(
+            // The session's runtime picks the plan, so the tab opens it on the workspace and the
+            // documents it keeps plans in.
+            ctx.local_documents = Some(Arc::new(LocalDocumentStore::remote(
                 runtime.app.storage.clone(),
-                workspace.binding(),
+                remote_workspace_session().binding(),
             )));
-            runtime.app.workspace_session = Some(workspace);
+            remote_rebind_target(&mut runtime, &mut ctx);
         }
         runtime.app.status = Status::Streaming;
         let run = runtime.app.run_id;
@@ -2238,6 +2266,8 @@ mod tests {
             .own(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -2255,6 +2285,8 @@ mod tests {
             .own(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Build,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -2266,6 +2298,8 @@ mod tests {
             .own(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -4871,6 +4905,8 @@ mod tests {
             .control(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -5724,7 +5760,8 @@ mod tests {
 
         fn select_mode(runtime: &mut SessionRuntime, planning: bool) {
             let mode = if planning { Mode::Plan } else { Mode::Build };
-            runtime.app.select_mode(mode).unwrap();
+            runtime.app.select_mode(mode);
+            runtime.commit_selection();
         }
 
         /// A hub's prompt to a tab runs in the mode the tab had selected when it published its
@@ -8359,6 +8396,8 @@ mod tests {
             .control(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -8376,6 +8415,153 @@ mod tests {
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].admission, PromptAdmission::Queue);
         assert_eq!(prompts[0].mode, Some(StoredMode::Plan));
+        runtime.handles.cancel();
+    }
+
+    /// A toggle the person makes after another controller picked the tab's mode reaches the
+    /// next prompt, and the tab shows that mode in force once the prompt ran.
+    #[test]
+    fn a_toggle_after_a_controllers_pick_reaches_the_next_prompt() {
+        const TOGGLE_LOST: &str = "the toggle after a controller's pick must reach the next run";
+        let (mut runtime, ctx, script) = gated_runtime();
+        runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        runtime.follow_until(|app| app.state.mode == Mode::Plan);
+
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        runtime
+            .own(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+            .unwrap();
+        let request = script
+            .requests
+            .recv_timeout(REPLY_DEADLINE)
+            .expect(NO_RUN_STARTED);
+        script
+            .responses
+            .send(crate::app::tests::btw_reply(LOCAL_PROMPT))
+            .unwrap();
+        runtime.follow_until(|app| app.status == Status::Idle);
+        let _ = runtime.sync_adopted_selection();
+
+        assert!(
+            !request
+                .messages
+                .iter()
+                .filter_map(Message::first_text_content)
+                .any(|text| text.contains(caudra_agent::prompt::PLAN_MODE_MARKER)),
+            "{TOGGLE_LOST}"
+        );
+        assert_eq!(runtime.app.state.mode, Mode::Build, "{TOGGLE_LOST}");
+        assert_eq!(
+            runtime.app.execution_agent_mode(),
+            AgentMode::Build,
+            "{TOGGLE_LOST}"
+        );
+        runtime.handles.cancel();
+    }
+
+    /// A toggle into plan has the session's runtime pick the plan: the tab plans in it, and a
+    /// controller's pick of plan mode later revises the same one.
+    #[test]
+    fn a_toggle_into_plan_plans_in_the_plan_the_runtime_picks() {
+        const UNPICKED: &str =
+            "a toggle into plan must plan in the plan the session's runtime picked";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.plan = PlanState::None;
+
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        let picked = runtime.app.state.plan.target();
+        let ModeSelected { mode, .. } = runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert!(picked.is_some(), "{UNPICKED}");
+        assert_eq!(mode.plan_target(), picked, "{UNPICKED}");
+        runtime.handles.cancel();
+    }
+
+    /// Another controller's pick of another mode moves the tab's session to the model that
+    /// mode was last left on.
+    #[test]
+    fn a_controllers_mode_pick_moves_to_the_modes_model() {
+        const MODEL_KEPT: &str = "a controller's mode pick must move to that mode's model";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime
+            .change_model_with(REASONING_MODEL, App::select_model, &ctx)
+            .unwrap();
+        runtime
+            .app
+            .prefs
+            .select_model(StoredMode::Plan, LEFT_ON_MODEL);
+
+        let ModeSelected { model, .. } = runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(model.model.spec(), LEFT_ON_MODEL, "{MODEL_KEPT}");
+        runtime.handles.cancel();
+    }
+
+    /// The tab a Clear-and-Implement leaves keeps the model in force: its plan went to a
+    /// session of its own, and leaving plan for that never moves it to Build's model.
+    #[test]
+    fn the_tab_a_plan_handoff_leaves_keeps_the_plan_model() {
+        const MODEL_MOVED: &str = "the tab a Clear-and-Implement leaves must keep the plan model";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        runtime
+            .change_model_with(REASONING_MODEL, App::select_model, &ctx)
+            .unwrap();
+        runtime
+            .app
+            .prefs
+            .select_model(StoredMode::Build, LEFT_ON_MODEL);
+
+        runtime.app.consume_plan();
+        runtime.commit_selection();
+        settle(&runtime);
+        while let Ok(envelope) = runtime.handles.agent_rx.try_recv() {
+            drop(runtime.handle_agent(Box::new(envelope)));
+        }
+
+        assert_eq!(runtime.app.state.mode, Mode::Build);
+        assert_eq!(
+            runtime.app.session_selection.model, REASONING_MODEL,
+            "{MODEL_MOVED}"
+        );
+        assert_eq!(
+            runtime.app.state.model.spec(),
+            REASONING_MODEL,
+            "{MODEL_MOVED}"
+        );
         runtime.handles.cancel();
     }
 

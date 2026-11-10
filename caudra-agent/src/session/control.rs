@@ -38,6 +38,7 @@ use crate::session::changes::RestoreReport;
 use crate::session::query::{QueryAnswer, Revisioned, SessionQuery};
 use crate::session::turn::ModelSlot;
 use crate::session_fork::BeforePrompt;
+use crate::tools::native::plan::PlanTarget;
 use crate::types::Answerer;
 use crate::workflow::WorkflowHandle;
 use crate::{
@@ -826,6 +827,12 @@ pub enum SessionCommand {
     },
     SetMode {
         mode: StoredMode,
+        /// The plan a controller that keeps its plan names for the mode, planned in and bound
+        /// in place of the one the session would pick.
+        plan: Option<PlanTarget>,
+        /// The model a move to another mode leaves the session on. Never on the wire: a
+        /// remote controller's pick takes the remembered one.
+        model: ModeModel,
         reply: ControlReply<ModeSelected>,
     },
     SetThinking {
@@ -1070,6 +1077,15 @@ pub struct SessionModel {
     pub model: Model,
     pub thinking: ThinkingConfig,
     pub fast: bool,
+}
+
+/// The model a mode switch leaves the session on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeModel {
+    /// The one the new mode was last left on.
+    Remembered,
+    /// The one in force: the controller moves the model itself, as a tab does.
+    Kept,
 }
 
 /// What a mode switch leaves the session on: the mode, and the model, level and speed the

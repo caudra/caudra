@@ -11,7 +11,7 @@ use caudra_agent::native::WireSelectedMode;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientSpend, ControlError, ControlReply, Controller, ForkedSession, GoalRequest,
-    LiveCommand, QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored,
+    LiveCommand, ModeModel, QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored,
     SessionCommand, SessionControl, SessionModel, SessionSettings, TaskGuideReceipt,
     TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
 };
@@ -261,7 +261,12 @@ impl HostRpc {
                 },
             ),
             WireOperation::SetMode { mode } => self.ask(
-                |reply| SessionCommand::SetMode { mode, reply },
+                |reply| SessionCommand::SetMode {
+                    mode,
+                    plan: None,
+                    model: ModeModel::Remembered,
+                    reply,
+                },
                 WireOutcome::from,
             ),
             WireOperation::SetThinking { thinking } => self.ask(

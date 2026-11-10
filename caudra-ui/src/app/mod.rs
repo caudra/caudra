@@ -851,6 +851,8 @@ pub struct App {
     pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
     /// What the session's runtime announced its next prompted run starts with.
     pub(crate) session_selection: SessionSelection,
+    /// A mode the person picked that the session's runtime has yet to select.
+    pub(crate) mode_pick: Option<Mode>,
     pub(crate) storage_slot: Arc<ArcSwapOption<StorageFetchState>>,
     decisions_slot: Arc<ArcSwapOption<DecisionsFetchState>>,
     pub(crate) shared_history: Option<SharedHistory>,
@@ -1242,6 +1244,7 @@ impl App {
             model_list_refresh: None,
             usage_slot: Arc::new(ArcSwapOption::empty()),
             session_selection: SessionSelection::default(),
+            mode_pick: None,
             storage_slot: Arc::new(ArcSwapOption::empty()),
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
@@ -8691,6 +8694,7 @@ impl App {
     pub(crate) fn consume_plan(&mut self) {
         self.state.plan = PlanState::None;
         self.leave_plan();
+        self.mode_pick = Some(Mode::Build);
     }
 
     /// Back to Build with the plan drafting again: the session keeps it, and

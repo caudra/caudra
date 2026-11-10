@@ -393,24 +393,30 @@ impl App {
             Mode::Build => Mode::Plan,
             Mode::Plan => Mode::Build,
         };
-        match self.select_mode(mode) {
-            Ok(model) => model.map(super::Action::ChangeModel).into_iter().collect(),
-            Err(error) => {
-                self.flash(error);
-                Vec::new()
-            }
-        }
+        self.select_mode(mode)
+            .map(super::Action::ChangeModel)
+            .into_iter()
+            .collect()
     }
 
-    pub(crate) fn select_mode(&mut self, mode: Mode) -> Result<Option<String>, String> {
+    /// Picks `mode` for the next prompted run. The session's runtime selects it, with the plan
+    /// it plans in, once the tab commits its selection.
+    pub(crate) fn select_mode(&mut self, mode: Mode) -> Option<String> {
         if self.state.mode == mode {
-            return Ok(None);
+            return None;
         }
-        match mode {
-            Mode::Build => self.state.mode = Mode::Build,
-            Mode::Plan => self.try_enter_plan()?,
-        }
-        Ok(self.remembered_model())
+        self.state.mode = mode;
+        self.mode_pick = Some(mode);
+        self.remembered_model()
+    }
+
+    /// Shows the mode the session's runtime selected for the tab and the plan it plans in, as
+    /// the selection the runtime announces.
+    pub(crate) fn adopt_mode_selected(&mut self, mode: &AgentMode) {
+        let selected = SelectedMode::from(mode);
+        self.state.mode = Mode::from(&selected);
+        self.state.plan.follow(&selected);
+        self.session_selection.mode = Some(selected);
     }
 
     /// Asks for the model the new mode was last used with, so plan and build
