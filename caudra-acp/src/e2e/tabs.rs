@@ -51,6 +51,8 @@ const TAB_MODE: &str = "a client's prompt to a tab's session runs in the tab's m
 const PLAN_FILE: &str = "plan.md";
 const CLIENT_PROMPT: &str = "now rename bar to baz";
 const CLIENT_REPLY: &str = "Renamed again.";
+const NATIVE_PROMPT_UNSHOWN: &str =
+    "a session that is not a tab shows its clients no prompt its native client sends";
 /// How long a release must keep waiting while another process holds the lock every lease takes.
 const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
 
@@ -697,6 +699,34 @@ fn a_tabs_clients_hear_each_prompt_once_whoever_sent_it() {
             texts(&heard, updates::USER_MESSAGE_CHUNK),
             [CLIENT_PROMPT, PROMPT],
             "{heard:#?}"
+        );
+    });
+}
+
+/// A session the host runs for a native client that is not a tab shows its ACP clients the turn
+/// of a prompt that native client sends, but not the prompt itself.
+#[test]
+fn a_natively_opened_session_shows_its_clients_no_prompt_its_native_client_sends() {
+    super::isolated(|| {
+        let host = Host::start();
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let attachment = smol::block_on(
+            host.host
+                .open_native(Open::New { cwd: cwd.clone() }, TabParams::default()),
+        )
+        .unwrap();
+        let sid = json!(attachment.events.snapshot.session_id.unwrap().to_string());
+        client.reopen(methods::SESSION_RESUME, &sid, &cwd);
+
+        queue(&attachment, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        let heard = client.until(|frame| said(frame, REPLY));
+        host.shutdown();
+
+        assert!(
+            texts(&heard, updates::USER_MESSAGE_CHUNK).is_empty(),
+            "{NATIVE_PROMPT_UNSHOWN}: {heard:#?}"
         );
     });
 }
