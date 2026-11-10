@@ -202,13 +202,21 @@ If the selected remote directory is not inside a Git repository, this pane shows
 
 Each header carries a chevron, a title, and how many rows the section holds. `Space` on a header stages or unstages every path the section lists, so one press empties `CHANGES` into `STAGED CHANGES`.
 
-Resting the pointer on a row brings up what it can do, to the left of the git letter. Whichever button the pointer is over is lit, so the row says what a click would press. A row under `CHANGES` offers `+` to stage it, and one under `STAGED CHANGES` offers `-` to unstage it. Both work on a folder as well as a file, and on the header, where they cover the whole section. A file also offers `↗`, which opens the file itself rather than the diff a plain click gives you. An unstaged row offers `↺`, which discards its changes. That one is destructive, so it takes two clicks: the first says what it is about to throw away in the status row, and anything else you click cancels it. A folder and the section header offer it too, covering everything they list, and those raise a dialog that says how many files it would reach.
+Resting the pointer on a row brings up what it can do, to the left of the git letter. Whichever button the pointer is over is lit, so the row says what a click would press. A row under `CHANGES` offers `+` to stage it, and one under `STAGED CHANGES` offers `-` to unstage it. Both work on a folder as well as a file, and on the header, where they cover the whole section. A file also offers `↗`, which opens the file itself rather than the diff a plain click gives you, and selects it in the explorer with the folders above it open. `O` does the same on a change or on a path under a commit. When the working tree no longer has that path, the status row says so. An unstaged row offers `↺`, which discards its changes. That one is destructive, so it takes two clicks: the first says what it is about to throw away in the status row, and anything else you click cancels it. A folder and the section header offer it too, covering everything they list, and those raise a dialog that says how many files it would reach.
 
 Drag a header to resize the section above it, and click one to fold that section away. A section with nothing in it is drawn folded. The bottom open section takes whatever room is left, so resizing the terminal moves that border and leaves the others where you dragged them. `Ctrl+X ↑` and `Ctrl+X ↓` do the same from the keyboard.
 
 All three sections nest paths as folders. A folder with one child is joined onto its parent, so `src/main/rust` is one row rather than three. `T` switches them to flat full paths, and the `TREE` or `FLAT` label on the right of the sidebar header does the same with the mouse.
 
-`GRAPH` shows the history of `HEAD` and of the branch it tracks, one lane per line of history. `◆` marks the commit `HEAD` is on, `◉` a merge, and `●` any other commit. Each line keeps one colour: one for the checked-out branch, one for the branch it tracks, one below the commit where they split, and five more that other lines take in turn. When `HEAD` has commits its upstream lacks, an `↑ Outgoing changes` row sits above it. When the upstream has commits `HEAD` lacks, an `↓ Incoming changes` row that names the upstream sits above the commit where they split.
+A renamed file is one row that reads `new ← old`, filed under its new path and marked `R`. Staging, unstaging, or discarding it covers both paths, and its diff reads the old side from the path the file left. A commit lists its renames the same way.
+
+`GRAPH` shows the history of `HEAD` and of the branch it tracks, one lane per line of history. `◆` marks the commit `HEAD` is on, `◉` a merge, and `●` any other commit. Each line keeps one colour: one for the checked-out branch, one for the branch it tracks, one below the commit where they split, and five more that other lines take in turn. When `HEAD` has commits its upstream lacks, an `↑ Outgoing changes` row sits above it. When the upstream has commits `HEAD` lacks, an `↓ Incoming changes` row that names the upstream sits above the commit where they split. `Enter` on either row opens it into the paths that changed from the commit where they split to the upstream's tip or to `HEAD`, and `Enter` on one of those paths opens its diff across that range.
+
+The header names the history the graph walks. `Auto` is `HEAD` and its upstream. `B` picks another: `All` for every branch, or one branch. `/` searches the loaded commits by message, author, or the start of a hash at least four characters long, and moves to the first match. `N` and `Shift+N` step to the next and previous match, reading up to 10 more pages of history to find one. The header shows where the cursor is among the matches, such as `2 of 5`, or `no match`.
+
+`F` fetches, `P` pulls, which only fast-forwards, and `Shift+P` pushes, publishing a branch that has no upstream. Resting the pointer on the `GRAPH` header brings up `⎇`, `⇣`, `↓`, and `↑`, which pick the history, fetch, pull, and push. Right-click the pane, or press `Ctrl+X .`, for the same actions in a menu. Git runs in the background, one operation at a time, and the header says which one is running. When it ends, the status row shows the last line git wrote, or why it failed, and the graph reads the repository again.
+
+In a shallow clone, the graph ends with `history is shallow: older commits were not cloned`, and `Shift+F` fetches 100 more commits of history.
 
 The lanes take at most a third of the row. Past that, the last lane stands for the rest and shows `…`, or the commit's own mark when the commit sits in a hidden lane. Branches and tags that point at a commit follow its subject, such as `[main]` or `[v1.0]`, and `+2` counts the ones without room. The graph reads 200 commits at a time and reads the next 200 as the cursor or scroll nears the end.
 
@@ -225,8 +233,14 @@ Any number of commits can stay open at once, and a folder folded under one commi
 | `Space` | Stage or unstage the file, the folder, or the whole section |
 | `Enter` | Open the diff, or fold what the cursor is on |
 | `D` | Open the diff, or the whole message when the cursor is on a commit |
+| `O` | Open the file and select it in the explorer |
 | `X` | Discard changes, twice to confirm |
 | `T` | Switch between tree and flat |
+| `/` | Search the graph's commits |
+| `N` / `Shift+N` | Next / previous match |
+| `B` | Pick the history the graph walks |
+| `F` / `Shift+F` | Fetch / fetch older history of a shallow clone |
+| `P` / `Shift+P` | Pull / push |
 | `Left` / `Right` | Fold and unfold a folder, a commit, or a section |
 | `Ctrl+X ↑` / `Ctrl+X ↓` | Resize the section the cursor is in |
 
@@ -234,7 +248,9 @@ Diffs open as read-only tabs. Discarding is destructive. On one file it asks for
 
 A file with a merge conflict, marked `!`, opens as two diffs against the common ancestor git recorded. The first shows ours, which is `HEAD`, and the second shows theirs, the commit being merged. Each section header names the branch when Caudra can find one. When a hunk changes base lines that the other side also changed, its header says `conflicts with theirs` or `conflicts with ours`. A side that deleted the file is one row that says so. A remote workspace has no conflict view yet, so open the file itself to read its conflict markers.
 
-Caudra reads and writes the repository directly with [gix](https://github.com/GitoxideLabs/gitoxide), so nothing here shells out to `git`. Staging works on whole files. Hunk-level staging, committing, and branch operations are not part of this view, so use the terminal or ask the agent.
+Caudra reads and writes the repository directly with [gix](https://github.com/GitoxideLabs/gitoxide). Only fetch, pull, and push run `git`. Staging works on whole files. Hunk-level staging, committing, and branch operations are not part of this view, so use the terminal or ask the agent.
+
+In a [remote workspace](/docs/remote-workspaces/), the graph shows branch and tag names and the incoming and outgoing rows as it does locally. Fetch, pull, push, and picking the history need a repository on this machine, and the status row says so.
 
 A directory outside a repository says so rather than failing.
 
