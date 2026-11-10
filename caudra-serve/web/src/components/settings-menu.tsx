@@ -71,9 +71,6 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           >
             <SettingsIcon />
             {SETTINGS}
-            <span className="ml-auto truncate text-xs text-muted-foreground" data-testid="server-version">
-              {version}
-            </span>
           </Button>
         </DropdownMenuTrigger>
       )}
@@ -110,7 +107,9 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           Nodes…
         </DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuLabel className="font-normal">{version}</DropdownMenuLabel>
+        <DropdownMenuLabel className="font-normal" data-testid="server-version">
+          {version}
+        </DropdownMenuLabel>
       </DropdownMenuContent>
     </DropdownMenu>
   )

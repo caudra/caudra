@@ -18,6 +18,7 @@ const DARK = "Dark"
 const CLOSE = "Close"
 const DARK_CLASS = "dark"
 const TRIGGER = `[aria-label="${SETTINGS}"]`
+const SERVER_VERSION = '[data-testid="server-version"]'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -105,6 +106,15 @@ const sheet = (title: string) =>
 
 /** Lets a closed dialog hand the keyboard back, which Radix does on a timer. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+
+test("the server's version shows in the menu, not on the button", async () => {
+  await mount("online")
+  expect(document.querySelector(SERVER_VERSION)).toBeNull()
+
+  await openMenu()
+
+  expect(document.querySelector(`[role="menu"] ${SERVER_VERSION}`)).not.toBeNull()
+})
 
 test("picking a theme saves it and shows the page in it", async () => {
   await mount("online")

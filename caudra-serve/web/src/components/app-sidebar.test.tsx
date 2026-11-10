@@ -37,7 +37,6 @@ const PROJECT: Project = {
 const SESSION_ROW = '[data-testid="session-row"]'
 const SIDEBAR_BUTTONS = '[data-testid="sidebar-buttons"]'
 const SETTINGS_BUTTON = '[data-testid="settings"]'
-const SERVER_VERSION = '[data-testid="server-version"]'
 const SESSION_SEARCH = '[data-testid="session-search"]'
 /** A session the list has not held. */
 const NEW_SESSION = "fresh"
@@ -205,7 +204,7 @@ test.each([
 
   expect(buttonNames(container, SIDEBAR_BUTTONS)).toEqual(["Toggle Sidebar", "Search everything", "New session"])
   expect(container.querySelector(SETTINGS_BUTTON)).not.toBeNull()
-  expect(container.querySelector(SERVER_VERSION) === null).toBe(railed)
+  expect(container.querySelector(SETTINGS_BUTTON)!.textContent === "").toBe(railed)
   expect(container.querySelector(SESSION_SEARCH)!.closest(".hidden") !== null).toBe(railed)
   expect(container.querySelector(SESSION_ROW)!.closest(".invisible") !== null).toBe(railed)
 
