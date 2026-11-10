@@ -63,7 +63,7 @@ use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
 use flume::TryRecvError;
-use peers::{PeerRegistration, Release, Vacating};
+use peers::{MovingOut, PeerRegistration, Release, Vacating};
 
 use crate::sandbox::{
     LiveOperation, NETWORK_RECOVERY, NetworkGate, SandboxAttachment, SandboxConnector,
@@ -735,6 +735,7 @@ struct SessionRuntime {
     /// apply is not asked for again every tick.
     requested_adoption: Option<(AgentMode, String)>,
     vacating: Option<Vacating>,
+    moving_out: Option<MovingOut>,
     /// The MCP servers of the directory the tab works in.
     mcp: Arc<RootMcp>,
 }
@@ -830,9 +831,9 @@ impl SessionRuntime {
         self.app.stepping()
     }
 
-    /// Whether the tab holds the tabs its `/cd` moves still.
+    /// Whether the tab waits for the tabs its `/cd` moves, or for itself, to be held still.
     fn reserving(&self) -> bool {
-        matches!(self.app.step, Some(Step::Reserving { .. }))
+        self.moving_out.is_some() || matches!(self.app.step, Some(Step::Reserving { .. }))
     }
 
     /// Whether a revert, unrevert or rewind of the session's waits to land.
@@ -2102,6 +2103,7 @@ impl SpawnCtx {
             restore_saving: None,
             requested_adoption: None,
             vacating: None,
+            moving_out: None,
             mcp,
         })
     }
@@ -2437,26 +2439,28 @@ impl SessionTransition {
     fn reserve_off_loop<'a>(
         sessions: impl IntoIterator<Item = &'a SessionRuntime>,
     ) -> flume::Receiver<Result<Vec<Self>, String>> {
-        let reserving = Self::reserve_all(sessions);
-        let (answer, reserved) = flume::bounded(1);
-        smol::spawn(async move {
-            let _ = answer.send(reserving.await);
-        })
-        .detach();
-        reserved
+        answer_off_loop(Self::reserve_all(sessions))
     }
 
-    /// Holds only the session's background tasks still, for a tab that moves alone.
-    fn reserve_background(handles: &AgentHandles) -> Result<Self, String> {
-        Ok(Self {
-            _background: handles
-                .background()
-                .as_ref()
-                .map(crate::agent::reserve_background_transition)
-                .transpose()?,
-            _workflow: None,
-        })
+    /// Holds only the session's background tasks still off the loop, for a tab that moves
+    /// alone.
+    fn reserve_background_off_loop(
+        handles: &AgentHandles,
+    ) -> flume::Receiver<Result<Self, String>> {
+        answer_off_loop(Self::reserve_held(handles.background(), None))
     }
+}
+
+/// What `work` comes to, answered on the returned receiver by a task off the loop.
+fn answer_off_loop<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> flume::Receiver<T> {
+    let (answer, answered) = flume::bounded(1);
+    smol::spawn(async move {
+        let _ = answer.send(work.await);
+    })
+    .detach();
+    answered
 }
 
 /// Every tab's transitions, reserved off the loop: a session's workflow runtime takes the
@@ -3288,7 +3292,8 @@ impl<'t> EventLoop<'t> {
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
         let holding = !self.pending_opens.is_empty()
             || self.sandbox_reserving.is_some()
-            || self.sessions.iter().any(SessionRuntime::stepping);
+            || self.sessions.iter().any(SessionRuntime::stepping)
+            || self.sessions.iter().any(SessionRuntime::reserving);
         let mut sel = flume::Selector::new();
         if !holding {
             sel = sel.recv(self.input.receiver(), |res| match res {
@@ -10128,7 +10133,10 @@ mod tests {
         (told, watchdog)
     }
 
-    fn drive_while(event_loop: &mut EventLoop<'_>, busy: impl Fn(&EventLoop<'_>) -> bool) {
+    pub(super) fn drive_while(
+        event_loop: &mut EventLoop<'_>,
+        busy: impl Fn(&EventLoop<'_>) -> bool,
+    ) {
         let deadline = Instant::now() + OPEN_DEADLINE;
         while busy(event_loop) && Instant::now() < deadline {
             if let Some(wake) = event_loop.next_wake(OPEN_DEADLINE) {

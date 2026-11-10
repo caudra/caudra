@@ -22,7 +22,7 @@ use crate::event_loop::SessionTransition;
 
 pub(crate) const REMOTE_CD_UNSAVED: &str =
     "cd: session persistence failed; directory was not changed";
-const RESERVATION_ABANDONED: &str = "the tabs stopped being held before they were";
+pub(crate) const RESERVATION_ABANDONED: &str = "the tabs stopped being held before they were";
 #[cfg(test)]
 const NO_RESTORE: &str = "the tab started no restore";
 

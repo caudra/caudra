@@ -28,9 +28,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionLease, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
-#[cfg(test)]
-use flume::Receiver;
-use flume::Selector;
+use flume::{Receiver, Selector};
 
 use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
 use crate::app::queue::{
@@ -1214,14 +1212,19 @@ impl SessionRuntime {
         response.try_recv().map_err(|_| ControlError::Closed)?
     }
 
-    /// Holds this tab's background tasks still for a move it makes alone, once it may move.
-    pub(super) fn reserve_own_rebind(&self) -> Result<SessionTransition, ControlError> {
+    /// Holds this tab's background tasks still off the loop for a move it makes alone, once
+    /// it may move.
+    pub(super) fn reserve_own_rebind(
+        &self,
+    ) -> Result<Receiver<Result<SessionTransition, String>>, ControlError> {
         self.refuse_busy_rebind()?;
-        SessionTransition::reserve_background(&self.handles).map_err(ControlError::Failed)
+        Ok(SessionTransition::reserve_background_off_loop(
+            &self.handles,
+        ))
     }
 
     /// Refuses a move to another directory while the session works or holds a revert.
-    fn refuse_busy_rebind(&self) -> Result<(), ControlError> {
+    pub(super) fn refuse_busy_rebind(&self) -> Result<(), ControlError> {
         match cwd_change_blocker([(
             self.quiescent(),
             self.app.state.session.meta.pending_revert.is_some(),
@@ -4140,6 +4143,8 @@ mod tests {
         advance_departures(&mut event_loop);
         let agreed = agreed.try_recv();
         let gone = order.go();
+        let _ = event_loop.advance_vacates();
+        event_loop.sessions[0].wait_held(REPLY_DEADLINE);
         let _ = event_loop.advance_vacates();
         let gone = within_deadline(gone);
 

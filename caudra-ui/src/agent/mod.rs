@@ -75,6 +75,7 @@ fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
         && selection.fast == pick.fast
 }
 
+#[cfg(test)]
 pub(crate) fn reserve_background_transition(
     tasks: &BackgroundTasks,
 ) -> Result<BackgroundTransition, String> {
