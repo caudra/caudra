@@ -9,7 +9,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use caudra_acp::{
     AcpAccounts, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp, TabAutomations,
-    TabMcp, TabParams,
+    TabChannel, TabMcp, TabParams,
 };
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
@@ -44,6 +44,7 @@ use crate::{AppSession, TabOpener};
 
 const TABS_ONLY: &str = "a test host opens only the sessions its tabs hand it";
 const NO_ASIDES: &str = "the app must ask a test's runtime its side questions";
+const HOST_STOPPED: &str = "the test's host stopped";
 
 /// Makes the guard each session a tab opens stops its runtime through.
 pub(crate) type StopGuards = Arc<dyn Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync>;
@@ -95,24 +96,48 @@ impl AcpAccounts for ModelAccounts {
 
 /// Opens tabs' sessions on a host of their own over `storage`, which runs while the opener does.
 pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
-    let host = Arc::new(AcpHost::without_discovery(
-        AcpParams {
-            model: model.clone(),
-            timeouts: Timeouts::default(),
-            thinking: Some(ThinkingConfig::default()),
-            system_prompt_profile_override: None,
-            permission_mode: None,
-            model_policy: Arc::default(),
-            runtime_resolver: Arc::new(|_, _| Err(TABS_ONLY.to_owned())),
-            accounts: Arc::new(ModelAccounts(model)),
-            stored_tools: Arc::default(),
-        },
-        storage,
-    ));
+    let host = Arc::new(AcpHost::without_discovery(params(model), storage));
     Arc::new(move |open, tab| {
         let opening = host.open_native(open, tab);
         Box::pin(async move { opening.await.map_err(|error| error.to_string()) })
     })
+}
+
+/// A host over `storage` serving a TUI's tabs, which opens what its clients create or fork
+/// through `tabs`.
+pub(crate) fn tab_host(storage: StateDir, model: Model, tabs: TabChannel) -> Arc<AcpHost> {
+    Arc::new(AcpHost::for_tabs(params(model), storage, None, Some(tabs)))
+}
+
+/// Opens tabs' sessions on `host` while it runs, leaving the test to shut it down.
+pub(crate) fn opener_on(host: &Arc<AcpHost>) -> TabOpener {
+    let host = Arc::downgrade(host);
+    Arc::new(move |open, tab| {
+        let opening = host
+            .upgrade()
+            .ok_or(HOST_STOPPED)
+            .map(|host| host.open_native(open, tab));
+        Box::pin(async move {
+            match opening {
+                Ok(opening) => opening.await.map_err(|error| error.to_string()),
+                Err(stopped) => Err(stopped.to_owned()),
+            }
+        })
+    })
+}
+
+fn params(model: Model) -> AcpParams {
+    AcpParams {
+        model: model.clone(),
+        timeouts: Timeouts::default(),
+        thinking: Some(ThinkingConfig::default()),
+        system_prompt_profile_override: None,
+        permission_mode: None,
+        model_policy: Arc::default(),
+        runtime_resolver: Arc::new(|_, _| Err(TABS_ONLY.to_owned())),
+        accounts: Arc::new(ModelAccounts(model)),
+        stored_tools: Arc::default(),
+    }
 }
 
 /// What the tab showing a test's app hands the host each time it opens a session there, as the

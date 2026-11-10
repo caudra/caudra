@@ -1,6 +1,4 @@
 mod activity;
-mod adopted;
-mod adopting;
 mod asks;
 mod auth;
 mod btw;
@@ -25,6 +23,7 @@ mod mcp_servers;
 pub mod methods;
 mod outbound;
 mod owner;
+mod ownership;
 pub mod permissions;
 mod plan_drafts;
 mod policy;
@@ -35,6 +34,7 @@ mod rewind;
 mod server;
 mod session;
 mod structured;
+mod tabs;
 mod tasks;
 #[cfg(all(test, unix))]
 mod test_link;
@@ -74,20 +74,18 @@ use flume::Sender;
 use lifecycle::{StartHook, ThreadHook};
 
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
-pub use adopting::{NewSession, NewSessionError, NewSessionFuture, NewSessionHandoff};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use errors::still_stopping_notice;
 pub use lifecycle::STOP_WITHIN;
 pub use outbound::ConnectionId;
-pub use owner::{
-    AdoptError, AdoptedSession, Adopter, Adoption, AttachedSession, ForkFuture, ForkHandoff,
-    NativeAttachment, NativeReads, SessionResources, SessionView, StopFence,
-};
+pub use owner::{AttachedSession, NativeAttachment, NativeReads, SessionView, StopFence};
+pub use ownership::{NewSession, NewSessionError, OwnerModel};
 pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 pub use server::{
     AcpHost, Open, SharedMcp, SharedMcpStart, TabAutomations, TabMcp, TabParams, TabWorkspace, host,
 };
+pub use tabs::{Publication, PublishError, Publisher, TabChannel, TabFuture, TabOpen};
 
 pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.

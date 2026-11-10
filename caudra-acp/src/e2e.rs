@@ -44,8 +44,11 @@ use serde_json::{Value, json};
 use smol::Unblock;
 use tempfile::TempDir;
 
+use crate::activity::ActivitySink;
 use crate::lifecycle::STOP_WITHIN;
+use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Discovery, serve_on};
+use crate::tabs::TabChannel;
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestAccounts};
 use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
@@ -55,6 +58,7 @@ mod native;
 mod reverts;
 mod start_stack;
 mod tab_inputs;
+mod tabs;
 mod tool_paths;
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
@@ -796,6 +800,23 @@ impl Host {
         }
     }
 
+    /// A host serving a front end's tabs, asking it for each tab a client opens through
+    /// `tabs`, and telling `activity` what each published session does.
+    fn for_tabs(tabs: Option<TabChannel>, activity: Option<ActivitySink>) -> Self {
+        let models = Models::default();
+        let host = AcpHost::for_tabs(
+            params(SELECTED_SPEC, &models),
+            StateDir::resolve().unwrap(),
+            activity,
+            tabs,
+        );
+        Self {
+            host,
+            models,
+            projects: Arc::new(TempDir::new().unwrap()),
+        }
+    }
+
     /// A client past `initialize`.
     fn connect(&self) -> Client {
         self.connect_as(&json!({}))
@@ -811,17 +832,33 @@ impl Host {
     /// A client past `initialize` that takes lines of at most `max_line`
     /// bytes, as a browser does.
     fn connect_taking(&self, max_line: usize) -> Client {
-        let mut client = self.connect_limited_through(max_line, None, |pipe| pipe);
+        let mut client = self.connect_limited_through(max_line, None, None, |pipe| pipe);
         client.initialize_as(&json!({}));
         client
     }
 
     /// A client past `initialize` whom its hub names `controller`.
     fn connect_held_by(&self, controller: &str) -> Client {
+        let mut client = self.connect_limited_through(
+            UNLIMITED_LINE_BYTES,
+            Some(controller.into()),
+            None,
+            |pipe| pipe,
+        );
+        client.initialize_as(&json!({}));
+        client
+    }
+
+    /// A client past `initialize` from a hub, held to whatever `policy` says at each message.
+    fn connect_under(&self, policy: &Arc<Mutex<ConnectionPolicy>>) -> Client {
+        let policy = Arc::clone(policy);
+        let source: PolicySource = Arc::new(move || RemotePolicy {
+            connection: locked(&policy).clone(),
+            paused: false,
+            enabled: true,
+        });
         let mut client =
-            self.connect_limited_through(UNLIMITED_LINE_BYTES, Some(controller.into()), |pipe| {
-                pipe
-            });
+            self.connect_limited_through(UNLIMITED_LINE_BYTES, None, Some(source), |pipe| pipe);
         client.initialize_as(&json!({}));
         client
     }
@@ -832,13 +869,14 @@ impl Host {
         &self,
         output: impl FnOnce(PipeWriter) -> W,
     ) -> Client {
-        self.connect_limited_through(UNLIMITED_LINE_BYTES, None, output)
+        self.connect_limited_through(UNLIMITED_LINE_BYTES, None, None, output)
     }
 
     fn connect_limited_through<W: Write + Send + 'static>(
         &self,
         max_line: usize,
         controller: Option<String>,
+        policy: Option<PolicySource>,
         output: impl FnOnce(PipeWriter) -> W,
     ) -> Client {
         let pipes = Pipes::new();
@@ -847,7 +885,7 @@ impl Host {
             Unblock::new(output(pipes.server_out)),
             max_line,
             controller,
-            None,
+            policy,
         );
         Client {
             input: Some(pipes.input),
@@ -1105,9 +1143,11 @@ mod methods {
     pub(super) const SESSION_LIST: &str = "session/list";
     pub(super) const SESSION_FORK: &str = "session/fork";
     pub(super) const SESSION_CLOSE: &str = "session/close";
+    pub(super) const SESSION_DELETE: &str = "session/delete";
     pub(super) const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
     pub(super) const SESSION_REWIND: &str = "_caudra/session/rewind";
     pub(super) const SESSION_REWOUND: &str = "_caudra/session/rewound";
+    pub(super) const SESSION_BOUNDARY: &str = "_caudra/session/boundary";
     pub(super) const SESSION_FORK_BEFORE: &str = "_caudra/session/fork";
     pub(super) const SESSION_RETRY: &str = "_caudra/session/retry";
     pub(super) const SESSION_RENAME: &str = "_caudra/session/rename";
@@ -1172,6 +1212,7 @@ fn orca_initialize() -> Value {
 }
 
 mod tests {
+    use std::cell::Cell;
     use std::fs::File;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -1301,6 +1342,7 @@ mod tests {
     const BTW_FOLLOW_UP: &str = "and qux?";
     const BTW_ANSWER: &str = "Bar was the name the issue asked for.";
     const DEVICE: &str = "Pixel 8";
+    const UNNAMED_CONTROLLER: &str = "ACP ";
     const GUIDANCE: &str = "Skip the generated files.";
     const GUIDANCE_QUEUED: &str = "queued";
     const GUIDANCE_QUEUED_EVENT: &str = "task_guidance_queued";
@@ -1310,8 +1352,9 @@ mod tests {
     const TRANSCRIPT_SAVED_EVENT: &str = "task_transcript_saved";
     const FROM_END: &str = "end";
     /// Fields whose values differ from run to run.
-    const VOLATILE_FIELDS: [&str; 6] = [
+    const VOLATILE_FIELDS: [&str; 7] = [
         "sessionId",
+        "controller",
         "messageId",
         "promptId",
         "durationMs",
@@ -1981,7 +2024,7 @@ mod tests {
         let registry = ToolRegistry::default();
         let deadline = Instant::now() + FRAME_TIMEOUT;
         loop {
-            let stored = replay_stored(&registry, &storage, session, cwd).map(|replayed| {
+            let stored = replay_stored(&registry, &storage, session, cwd, false).map(|replayed| {
                 replayed
                     .into_iter()
                     .map(|update| serde_json::to_value(update).unwrap())
@@ -2462,6 +2505,45 @@ mod tests {
         });
     }
 
+    /// The other connections of a session Caudra runs itself are shown who sent a prompt and
+    /// the run that took it in, on its echo and on every update of its turn.
+    #[test]
+    fn a_prompt_echo_names_the_controller_and_run_that_sent_it() {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let mut observer = host.connect();
+            let (cwd, script) = opener.project(PROJECT);
+            let (sid, _) = opener.open(&cwd);
+            observer.load(&sid, &cwd);
+            script.reply(Reply::Text(REPLY));
+            let id = opener.prompt(&sid, PROMPT);
+            opener.until_response(id);
+            let seen = drained(&mut observer);
+            host.shutdown();
+
+            let named = |kind| {
+                seen.iter()
+                    .filter(|frame| update_kind(frame) == Some(kind))
+                    .map(|frame| &frame["params"]["_meta"]["caudra"])
+                    .collect::<Vec<_>>()
+            };
+            let echoed = named(updates::USER_MESSAGE_CHUNK);
+            let replied = named(updates::AGENT_MESSAGE_CHUNK);
+            assert_eq!(echoed.len(), 1, "{seen:#?}");
+            assert!(!replied.is_empty(), "{seen:#?}");
+            let label = echoed[0]["controller"]["label"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(label.starts_with(UNNAMED_CONTROLLER), "{seen:#?}");
+            assert!(echoed[0]["runId"].is_u64(), "{seen:#?}");
+            for update in replied {
+                assert_eq!(update["controller"], echoed[0]["controller"]);
+                assert_eq!(update["runId"], echoed[0]["runId"]);
+            }
+        });
+    }
+
     /// The text of every prompt `frames` show.
     fn prompts(frames: &[Value]) -> Vec<&Value> {
         frames
@@ -2565,9 +2647,9 @@ mod tests {
     }
 
     /// A retry runs the last prompt again, or the one sent in its place:
-    /// every connection hears of the rewind before it is shown the rerun
-    /// prompt, the retrying one too, and a load shows the rerun turn where
-    /// the one it replaced was.
+    /// every connection hears of the rewind and of the boundary it opened,
+    /// the retrying one too, and a load shows the rerun turn where the one
+    /// it replaced was.
     #[test_case(None, STEER ; "the_same_prompt")]
     #[test_case(Some(EDITED), EDITED ; "an_edited_prompt")]
     fn a_retry_runs_the_last_prompt_again_in_its_place(edited: Option<&str>, rerun: &str) {
@@ -2585,8 +2667,15 @@ mod tests {
 
             let id = opener.request(methods::SESSION_RETRY, retry);
             let answered = opener.until_response(id);
-            let seen = observer
-                .until(|frame| frame["params"]["update"]["content"]["text"] == RETRIED_REPLY);
+            let notices = Cell::new(0);
+            let seen = observer.until(|frame| {
+                if frame["method"] == methods::SESSION_REWOUND
+                    || frame["method"] == methods::SESSION_BOUNDARY
+                {
+                    notices.set(notices.get() + 1);
+                }
+                notices.get() == 2
+            });
             let replayed = host.connect().load(&sid, &cwd);
             host.shutdown();
 
@@ -2594,13 +2683,14 @@ mod tests {
             for frames in [&answered, &seen] {
                 let told = frames
                     .iter()
-                    .position(|frame| frame["method"] == methods::SESSION_REWOUND);
-                let shown = frames.iter().position(|frame| {
-                    update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK)
-                        && frame["params"]["update"]["content"]["text"] == rerun
-                });
-                assert!(told.is_some() && told < shown, "{frames:#?}");
-                assert_eq!(frames[told.unwrap()]["params"], rewound);
+                    .find(|frame| frame["method"] == methods::SESSION_REWOUND);
+                assert_eq!(told.map(|frame| &frame["params"]), Some(&rewound));
+                assert!(
+                    frames
+                        .iter()
+                        .any(|frame| frame["method"] == methods::SESSION_BOUNDARY),
+                    "{frames:#?}"
+                );
             }
             assert_eq!(answered.last().unwrap()["result"]["stopReason"], END_TURN);
             assert_eq!(prompts(&replayed), [PROMPT, rerun]);
@@ -3398,6 +3488,7 @@ mod tests {
             );
             client.until_response(retry);
             let resent = script.last_sent();
+            client.load(&sid, &cwd);
             let rewind = client.request(
                 methods::SESSION_REWIND,
                 json!({"sessionId": sid, "messageId": retried}),
@@ -3499,6 +3590,7 @@ mod tests {
             );
             let mut rewound = client.response(rewind);
             let prompt = rewound["result"]["prompt"].take();
+            client.load(&sid, &cwd);
             script.reply(Reply::Text(RETRIED_REPLY));
             let resend = client.request(
                 methods::SESSION_PROMPT,
@@ -4641,23 +4733,26 @@ mod tests {
         });
     }
 
-    /// An owner outside the host's loop, such as the TUI opening a tab,
-    /// finds a claimed worktree being removed, anywhere inside it, until
-    /// the claim is dropped.
+    /// A front end opening a tab outside the host's loop finds a claimed
+    /// worktree being removed, anywhere inside it, until the claim is
+    /// dropped.
     #[test]
-    fn an_adopter_finds_a_claimed_worktree_being_removed_until_the_claim_goes() {
+    fn a_front_end_finds_a_claimed_worktree_being_removed_until_the_claim_goes() {
         isolated(|| {
             let host = Host::start();
             let client = host.connect();
             let (cwd, _script) = client.project(PROJECT);
             let inside = cwd.join(NESTED_DIR);
-            let adopter = host.host.adopter();
+            let publisher = host.host.publisher();
             let claim = smol::block_on(host.host.claim(&cwd)).unwrap();
 
-            let while_claimed = (adopter.being_removed(&cwd), adopter.being_removed(&inside));
+            let while_claimed = (
+                publisher.being_removed(&cwd),
+                publisher.being_removed(&inside),
+            );
             drop(claim);
             smol::block_on(host.host.sessions());
-            let after = adopter.being_removed(&cwd);
+            let after = publisher.being_removed(&cwd);
 
             assert_eq!(while_claimed, (true, true));
             assert!(!after);

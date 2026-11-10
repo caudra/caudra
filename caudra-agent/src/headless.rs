@@ -2728,6 +2728,8 @@ pub struct InteractiveHandle {
     goal_deferral: Arc<GoalDeferral>,
     #[cfg(test)]
     pick_hold: Arc<PickHold>,
+    #[cfg(test)]
+    idle_watch: Arc<IdleWatch>,
     pub task: smol::Task<()>,
 }
 
@@ -3066,6 +3068,29 @@ impl PickHold {
         if let Some((held, release)) = armed {
             let _ = held.send(());
             let _ = release.recv();
+        }
+    }
+}
+
+/// Tells a test when the loop next finds nothing to take up and waits for its next input, so the
+/// test reads what the loop settled before that wait.
+#[cfg(test)]
+#[derive(Default)]
+struct IdleWatch(StdMutex<Option<flume::Sender<()>>>);
+
+#[cfg(test)]
+impl IdleWatch {
+    /// Hears the loop's next wait for input.
+    fn arm(&self) -> flume::Receiver<()> {
+        let (idle_tx, idle_rx) = flume::bounded(1);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(idle_tx);
+        idle_rx
+    }
+
+    fn waiting(&self) {
+        let armed = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(idle) = armed {
+            let _ = idle.send(());
         }
     }
 }
@@ -4346,6 +4371,27 @@ enum TransitionRequest {
     Swap(Box<BoundarySwap>),
 }
 
+/// The rewinds a test session was asked for, each waiting on the test's answer.
+#[cfg(debug_assertions)]
+pub struct HeldRewinds(flume::Receiver<TransitionRequest>);
+
+#[cfg(debug_assertions)]
+impl HeldRewinds {
+    /// The next rewind asked for: the prompt it targets and where its answer goes.
+    pub async fn next(
+        &self,
+    ) -> (
+        Option<CaudraId>,
+        flume::Sender<Result<BeforePrompt, RewindError>>,
+    ) {
+        match self.0.recv_async().await {
+            Ok(TransitionRequest::Rewind { message, response }) => (message, response),
+            Ok(_) => panic!("the session was asked for a transition other than a rewind"),
+            Err(_) => panic!("the session ended before it was asked to rewind"),
+        }
+    }
+}
+
 /// Where a client that opens the session's transition boundaries itself hands
 /// the session each swap, which the session's loop takes up as the client's
 /// own loop did.
@@ -5205,6 +5251,21 @@ impl InteractiveHandle {
         });
     }
 
+    /// Has `hook` decide each removal's [`SessionCommand::Vacate`], as a tab's front end does.
+    #[cfg(debug_assertions)]
+    pub fn with_vacate_hook(mut self, hook: Arc<dyn VacateHook>) -> Self {
+        self.vacate_hook = Some(hook);
+        self
+    }
+
+    /// Hands each rewind this session is asked for to the returned [`HeldRewinds`] to answer.
+    #[cfg(debug_assertions)]
+    pub fn holding_rewinds(mut self) -> (Self, HeldRewinds) {
+        let (transitions, held) = flume::unbounded();
+        self.transition_tx = transitions;
+        (self, HeldRewinds(held))
+    }
+
     #[cfg(debug_assertions)]
     pub fn for_test(
         state_dir: StateDir,
@@ -5326,6 +5387,8 @@ impl InteractiveHandle {
             goal_deferral: Arc::default(),
             #[cfg(test)]
             pick_hold: Arc::default(),
+            #[cfg(test)]
+            idle_watch: Arc::default(),
             task: smol::spawn(async {}),
         }
     }
@@ -7254,6 +7317,10 @@ async fn spawn_prepared_session(
     let pick_hold = params.tab.pick_hold.clone().unwrap_or_default();
     #[cfg(test)]
     let host_pick_hold = Arc::clone(&pick_hold);
+    #[cfg(test)]
+    let idle_watch = Arc::new(IdleWatch::default());
+    #[cfg(test)]
+    let host_idle_watch = Arc::clone(&idle_watch);
     let run_end = Arc::new(RunEndHold::default());
 
     let (run_tx, run_rx) = flume::unbounded();
@@ -8407,6 +8474,11 @@ async fn spawn_prepared_session(
                             }
                             polled => {
                                 release();
+                                // Polled last, so pending here leaves the loop nothing to take up.
+                                #[cfg(test)]
+                                if polled.is_pending() {
+                                    idle_watch.waiting();
+                                }
                                 polled.map(|next| (next, None))
                             }
                         }
@@ -9893,6 +9965,8 @@ async fn spawn_prepared_session(
         goal_deferral: host_goal_deferral,
         #[cfg(test)]
         pick_hold: host_pick_hold,
+        #[cfg(test)]
+        idle_watch: host_idle_watch,
         task,
     })
 }
@@ -25166,12 +25240,22 @@ return { report: first.output };
             handle.runtimes().retire_workflow().await;
             handle.cancel_tx.send(()).unwrap();
             let stop_failed = next_report().await.unwrap();
+            let (held, release) = handle.pick_hold.arm();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            within(REARM_KEPT_THE_BACKOFF, held.recv_async())
+                .await
+                .unwrap();
+            // Armed while the loop holds the prompt it picked, so the first wait it hears comes
+            // after the loop refused that prompt and took up whatever was due.
+            let idle = handle.idle_watch.arm();
+            release.send(()).unwrap();
             let refused = next_report().await.unwrap();
-            // The loop takes up the owed save before the next prompt it could pick.
+            within(REARM_KEPT_THE_BACKOFF, idle.recv_async())
+                .await
+                .unwrap();
+            let saved = handle.saved_run.snapshot().1;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let refused_again = next_report().await.unwrap();
-            let saved = handle.saved_run.snapshot().1;
             shutdown_interactive(handle).await;
 
             let attempt = |report: &DeliveryReport| match report {

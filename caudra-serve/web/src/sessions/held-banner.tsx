@@ -8,8 +8,11 @@ import { useApp } from "@/store"
 
 export const HELD_DETAIL = "Close the session in that process, then open it here to continue."
 export const TAKE_OVER_DETAIL =
-  "This TUI is not serving the session here. Take over to continue here once its turn ends, or Take over now to stop the turn. The TUI closes its tab."
-export const TAKE_OVER_NOW_QUESTION = "Stop the turn running in the terminal and take the session over now?"
+  "This TUI is not serving the session here. Move it to the server to continue here once its turn ends, or move it now to stop the turn. The TUI closes its tab."
+export const TAKE_OVER_NOW_QUESTION = "Stop the turn running in the terminal and move the session to the server now?"
+export const MOVE_TO_SERVER = "Move to server"
+export const MOVE_TO_SERVER_NOW = "Move to server now"
+export const STOP_AND_MOVE = "Stop and move"
 export const TAKING_OVER: Record<TakeOverWhen, string> = {
   idle: "Waiting for the terminal to finish its turn and let go…",
   now: "Stopping the terminal's turn…",
@@ -49,8 +52,8 @@ export function HeldBanner({ session, holder }: { session: ChatSession; holder: 
   )
 }
 
-/** Take over once the terminal's turn ends, or now, which asks first; the
- * wait while the terminal lets go, and why it kept the session. */
+/** Move to the server once the terminal's turn ends, or now, which asks
+ * first; the wait while the terminal lets go, and why it kept the session. */
 function TakeOver({ sessionId }: { sessionId: string }) {
   const takeOver = useApp((state) => state.takeOver)
   const [asking, setAsking] = useState(false)
@@ -70,7 +73,7 @@ function TakeOver({ sessionId }: { sessionId: string }) {
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-foreground">{TAKE_OVER_NOW_QUESTION}</span>
           <Button size="sm" variant="destructive" onClick={() => start("now")} data-testid="confirm-take-over-now">
-            Stop and take over
+            {STOP_AND_MOVE}
           </Button>
           <Button size="sm" variant="outline" onClick={() => setAsking(false)} data-testid="cancel-take-over-now">
             Keep waiting
@@ -79,7 +82,7 @@ function TakeOver({ sessionId }: { sessionId: string }) {
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" disabled={waiting !== null} onClick={() => start("idle")} data-testid="take-over">
-            Take over
+            {MOVE_TO_SERVER}
           </Button>
           <Button
             size="sm"
@@ -88,7 +91,7 @@ function TakeOver({ sessionId }: { sessionId: string }) {
             onClick={() => setAsking(true)}
             data-testid="take-over-now"
           >
-            Take over now
+            {MOVE_TO_SERVER_NOW}
           </Button>
         </div>
       )}

@@ -6,6 +6,9 @@ export type LinkEnd = "refused" | "version"
 /** The node's link dropped, was slow or was replaced by a newer one: the
  * page connects again on its own, as after any drop. */
 export const LINK_LOST_CLOSE = 4001
+/** The node turned its link off: the hub lists it offline next, though
+ * that word may come before or after the close. */
+export const LINK_DISABLED_CLOSE = 1008
 export const LINK_REFUSED_CLOSE = 4003
 export const LINK_VERSION_CLOSE = 4006
 

@@ -4647,7 +4647,7 @@ impl<'t> EventLoop<'t> {
 
     fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
         rt.install_peer();
-        rt.sync_link(&self.ctx, self.linked.as_ref());
+        rt.sync_link(self.linked.as_ref());
         self.sessions.push(rt);
         self.refresh_link_status();
         self.sessions.len() - 1
@@ -8449,7 +8449,7 @@ mod tests {
         ));
     }
 
-    fn idle_runtime_configured(
+    pub(super) fn idle_runtime_configured(
         configure: impl FnOnce(&mut SpawnCtx),
     ) -> (SessionRuntime, SpawnCtx) {
         estimate_tokens("");

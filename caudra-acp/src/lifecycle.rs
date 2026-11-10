@@ -188,26 +188,24 @@ impl Closed {
 }
 
 /// Stops `state` and the runtime it ran on, which may take a while, so off
-/// the executor the server and its connections share, for up to `within`.
+/// the executor the server and its connections share, for up to `within`. A session whose
+/// tab holds its lease lets its stop fence go only once the stop has ended, however long it
+/// outlasts `within`.
 pub(crate) async fn close_session(state: SessionState, within: Duration) -> Closed {
-    close_releasing(state, within, LeaseRelease::Awaited, None).await
+    let release = match state.stop_fence {
+        Some(_) => LeaseRelease::Detached,
+        None => LeaseRelease::Awaited,
+    };
+    close_releasing(state, within, release).await
 }
 
-/// How a stopped session lets go of its lease, which waits on the lock every lease takes.
-enum LeaseRelease {
-    /// The close ends once the lease is free, so no other process resumes the session meanwhile.
-    Awaited,
-    /// The close ends without waiting, for a native tab that never waits on another process.
-    Detached,
-}
-
-/// `in_flight`, when given, goes only once the stop has ended, however long it outlasts `within`.
-async fn close_releasing(
-    state: SessionState,
+/// Stops `state` as [`close_session`] does, letting go of its lease as `release` says.
+pub(crate) async fn close_releasing(
+    mut state: SessionState,
     within: Duration,
     release: LeaseRelease,
-    in_flight: Option<Sender<()>>,
 ) -> Closed {
+    let in_flight = state.stop_fence.take();
     let mut stopping = smol::spawn(async move {
         let failure = stop_session(state.id(), state, release).await;
         drop(in_flight);
@@ -222,6 +220,14 @@ async fn close_releasing(
         Some(failure) => Closed::Stopped(failure),
         None => Closed::StillStopping(stopping),
     }
+}
+
+/// How a stopped session lets go of its lease, which waits on the lock every lease takes.
+pub(crate) enum LeaseRelease {
+    /// The close ends once the lease is free, so no other process resumes the session meanwhile.
+    Awaited,
+    /// The close ends without waiting, for a native tab that never waits on another process.
+    Detached,
 }
 
 /// Tells the server's loop how the close `of` a session went. One still
@@ -274,10 +280,7 @@ async fn stop_session(
     release: LeaseRelease,
 ) -> Option<FailedRuntime> {
     let outbound = state.outbound.clone();
-    let Some((lease, guard)) = state.stop().await else {
-        outbound.end_activity();
-        return None;
-    };
+    let (lease, guard) = state.stop().await;
     let failure = match guard {
         Some(guard) => smol::unblock(move || shut_down(session, guard)).await,
         None => None,
@@ -296,10 +299,40 @@ pub(crate) async fn close_unrun(state: SessionState) {
     settle(close_session(state, STOP_WITHIN).await);
 }
 
-/// Stops a session a native tab attached without waiting for its lease to come free, holding
-/// `in_flight` until its runtime has stopped.
-pub(crate) async fn close_attached(state: SessionState, in_flight: Sender<()>) {
-    settle(close_releasing(state, STOP_WITHIN, LeaseRelease::Detached, Some(in_flight)).await);
+/// Stops a session a native tab attached, which the tab still holds the lease of, letting go
+/// of the session's own share as `release` says.
+pub(crate) async fn close_attached(state: SessionState, release: LeaseRelease) {
+    settle(close_releasing(state, STOP_WITHIN, release).await);
+}
+
+/// Stops the session a tab's slot runs, letting go of its lease as `release` says, and tells
+/// the server how it went. `closed` goes once the server was told the slot closed, or once
+/// `within` passed while it still stops.
+pub(crate) fn spawn_tab_close(
+    events: Sender<Incoming>,
+    state: SessionState,
+    within: Duration,
+    release: LeaseRelease,
+    incarnation: Incarnation,
+    closed: Sender<()>,
+) {
+    smol::spawn(async move {
+        let of = CloseOf {
+            session: state.id(),
+            incarnation,
+        };
+        match close_releasing(state, within, release).await {
+            outcome @ Closed::StillStopping(_) => {
+                drop(closed);
+                report_closed(events, of, outcome).await;
+            }
+            outcome => {
+                report_closed(events, of, outcome).await;
+                drop(closed);
+            }
+        }
+    })
+    .detach();
 }
 
 fn settle(closed: Closed) {
@@ -532,9 +565,7 @@ impl StartReport {
     fn send(self, mut result: Result<Started, AcpError>, resolved: Resolved) {
         let failure = match &mut result {
             Ok(started) => {
-                if let Owner::Spawned { guard, .. } = &mut started.state.owner {
-                    *guard = resolved;
-                }
+                *started.state.owner.guard_mut() = resolved;
                 None
             }
             Err(_) => resolved.and_then(|guard| shut_down(self.session.clone(), guard)),
@@ -1335,6 +1366,8 @@ impl Starter<'_> {
             mcp,
             shares_mcp,
             tab: self.ctx.tab.is_some(),
+            published: false,
+            stop_fence: None,
             current_mode: mode,
             plan: None,
             model,
@@ -1364,13 +1397,7 @@ impl Starter<'_> {
 /// A load names the local directory the session works in now, so a client
 /// that reloads follows a move whose boundary notice it never heard.
 pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
-    let mut meta = methods::session_meta(
-        state,
-        state
-            .owner
-            .spawned()
-            .and_then(|handle| interrupted_meta(handle, true)),
-    );
+    let mut meta = methods::session_meta(state, interrupted_meta(state.owner.handle(), true));
     if !state.remote {
         meta.entry(META_NAMESPACE.to_owned())
             .or_insert_with(|| json!({}))[META_CWD] = json!(state.cwd);
@@ -1408,10 +1435,7 @@ fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> Agen
             .config_options(state.hand_over_options(model_specs))
             .meta(methods::session_meta(
                 state,
-                state
-                    .owner
-                    .spawned()
-                    .and_then(|handle| interrupted_meta(handle, tells)),
+                interrupted_meta(state.owner.handle(), tells),
             )),
     )
 }

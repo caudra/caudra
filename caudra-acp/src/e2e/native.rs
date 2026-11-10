@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::Permissions;
 use std::future::{Future, ready};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -16,20 +16,17 @@ use caudra_agent::mcp::config::{
 use caudra_agent::mcp::{McpCommand, McpHandle, start_with_config};
 use caudra_agent::peers::{PeerDescriptor, PeerHost};
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
+use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::control::{ControlError, ControlReply, QueueRequest, SessionCommand};
 use caudra_agent::session::turn::PromptSlotSource;
-use caudra_agent::session::{
-    NativeSubscription, SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
-};
 use caudra_agent::types::{AgentEvent, Answerer};
 use caudra_agent::{AgentConfig, AgentInput, AgentMode, StoredSession};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_config::{Feature, InboundPolicy};
-use caudra_providers::model::Model;
 use caudra_providers::{ContentBlock, Message, Role, ThinkingConfig};
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -42,7 +39,7 @@ use super::{
 use crate::AcpParams;
 use crate::asks::NATIVE_PERMISSION_RESOLVED;
 use crate::locked;
-use crate::owner::{AdoptedSession, NativeAttachment, SessionResources, SessionView};
+use crate::owner::NativeAttachment;
 use crate::server::{
     ALREADY_OPEN, CONNECTION_BUDGET_BYTES, FOREIGN_LEASE, Open, SharedMcp, SharedMcpStart, TabMcp,
     TabParams,
@@ -61,12 +58,12 @@ const TAB_DECISION_TIMEOUT_MS: u64 = 4321;
 const MCP_SERVER: &str = "shared";
 const PEER_NAME: &str = "elsewhere";
 const NOT_HOSTED: &str = "the host hands an attached session over and never lists it as its own";
-const ADOPTED: &str = "the tab's adoption registers the session it attached";
 const HELD_PROMPT: &str = "the tab still holds this";
 const HELD_REPLY: &str = "Held.";
 const STORED_PROMPT: &str = "storage holds only this";
 const GUARDED_CALL: &str = "toolu_guarded";
 const ALLOW_ONCE: &str = "allow_once";
+const CONTROLLER_LABEL: &str = "ACP ";
 const HELD_ONLY: &str =
     "an attached session runs on the conversation its tab holds, never on what storage holds";
 
@@ -174,8 +171,8 @@ fn a_native_client_loads_a_stored_session_the_host_does_not_run() {
 }
 
 /// A tab attaches its own session, stored or not yet, under the lease it holds: the host opens
-/// it under that id without leasing it again, hands it over unlisted, and refuses to open it
-/// once more while it runs. The tab's adoption then lists it.
+/// it under that id without leasing it again, hands it over unlisted, so no client of the host
+/// lists or loads it, and refuses to open it once more while it runs.
 #[test_case(true; "stored")]
 #[test_case(false; "never_stored")]
 fn a_tab_attaches_its_own_session_under_the_lease_it_holds(stored: bool) {
@@ -214,18 +211,16 @@ fn a_tab_attaches_its_own_session_under_the_lease_it_holds(stored: bool) {
             &mut attachment.events.snapshot.sequence.clone(),
         );
         let listed_attached = listed(&host, id);
+        let loaded = client.load(&json!(id.to_string()), &cwd).pop().unwrap();
         let again = attach().err().unwrap();
-        let adoption = smol::block_on(host.host.adopt(adopted(&attachment, id, &cwd))).unwrap();
-        let listed_adopted = listed(&host, id);
-        drop(adoption);
         smol::block_on(attachment.session.unwrap().close());
         host.shutdown();
 
         assert_eq!(attachment.events.snapshot.session_id, Some(id));
         assert_eq!(heard, [REPLY]);
         assert!(!listed_attached, "{NOT_HOSTED}");
+        assert!(loaded.get("error").is_some(), "{NOT_HOSTED}: {loaded}");
         assert_eq!(again.message, ALREADY_OPEN);
-        assert!(listed_adopted, "{ADOPTED}");
     });
 }
 
@@ -318,37 +313,6 @@ fn listed(host: &Host, id: CaudraId) -> bool {
     smol::block_on(host.host.sessions())
         .iter()
         .any(|open| open.id == id)
-}
-
-/// The tab's own adapter over the session it attached, as the link registers it.
-fn adopted(attachment: &NativeAttachment, id: CaudraId, cwd: &Path) -> AdoptedSession {
-    AdoptedSession {
-        control: Arc::clone(&attachment.control),
-        events: SessionEvents::new(SessionSnapshot {
-            session_id: Some(id),
-            ..SessionSnapshot::default()
-        }),
-        resources: SessionResources {
-            session: SessionRef::from_id(id),
-            live: SessionResourceSlot::new(SessionReadResources {
-                history: Arc::default(),
-                answers: Arc::clone(&attachment.reads.answers),
-                background: None,
-                workflow: None,
-            }),
-            storage: StateDir::resolve().unwrap(),
-            permissions: Arc::clone(&attachment.reads.permissions),
-        },
-        cwd: cwd.to_path_buf(),
-        remote: false,
-        model: Model::from_spec(SELECTED_SPEC).unwrap(),
-        mode: AgentMode::Build,
-        thinking: ThinkingConfig::Off,
-        fast: false,
-        mcp: None,
-        runtime: SessionView::default(),
-        fork: None,
-    }
 }
 
 /// What the host opens for a native client that opens `opened` for a tab asking `tab`.
@@ -664,7 +628,7 @@ fn a_tab_session_registers_with_the_tabs_peer_host() {
 }
 
 /// A tab's agent asks its own questions and permissions, so an ACP client attached to the tab's
-/// session is told who settled each, even one it answered itself.
+/// session is told which client settled each, even one it answered itself.
 #[test]
 fn a_tab_session_tells_its_clients_who_answered_a_permission() {
     super::isolated(|| {
@@ -691,6 +655,10 @@ fn a_tab_session_tells_its_clients_who_answered_a_permission() {
             .find(|frame| frame["method"] == NATIVE_PERMISSION_RESOLVED)
             .unwrap_or_else(|| panic!("{frames:#?}"))["params"];
         assert_eq!(resolved["sessionId"], sid);
-        assert_eq!(resolved["by"], json!(Answerer::User));
+        let by: Answerer = serde_json::from_value(resolved["by"].clone()).unwrap();
+        assert!(
+            matches!(&by, Answerer::Controller { label } if label.starts_with(CONTROLLER_LABEL)),
+            "{by:?}"
+        );
     });
 }

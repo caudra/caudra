@@ -371,7 +371,7 @@ test("a directory picked while a reconnect still looks the session up keeps the 
   )
 })
 
-test("a session held by an unlinked TUI offers Take over without replaying its transcript", () => {
+test("a session held by an unlinked TUI offers Move to server without replaying its transcript", () => {
   chatStory(
     given(),
     ...held(),

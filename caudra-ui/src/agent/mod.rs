@@ -168,6 +168,7 @@ impl RunControl for AgentHandles {
 
 impl AgentHandles {
     /// The control of the session's runtime, which the tab's other controllers reach it by.
+    #[cfg(test)]
     pub(crate) fn runtime_control(&self) -> Arc<dyn SessionControl> {
         Arc::clone(&self.control)
     }
@@ -397,9 +398,10 @@ impl AgentHandles {
     }
 
     /// Holds the runs the session starts on its own account while a removal decides whether
-    /// the tab leaves, and says whether the session already had a run current or picked that
-    /// the tab may not have heard of yet, or is picking one. It never waits for the runtime.
-    pub(crate) fn begin_vacate(&self) -> bool {
+    /// the tab leaves, and answers whether the session already had a run current or picked that
+    /// the tab may not have heard of yet: at once, or once the runtime lets go of its dispatch
+    /// lock when it holds it. It never waits for the runtime.
+    pub(crate) fn begin_vacate(&self) -> flume::Receiver<bool> {
         self.queue.begin_vacate()
     }
 
@@ -661,6 +663,19 @@ impl AgentHandles {
     pub(crate) fn cancel(self) {
         self.queue.fence_for_stop();
         let _ = self.run_command(AgentCommand::CancelAll);
+    }
+
+    /// Cancels every run and stops the session for another process to open, letting go of
+    /// everything else the tab reads it through now. What comes back ends once the session has
+    /// stopped and let go of its share of the lease.
+    pub(crate) fn release(mut self) -> impl Future<Output = ()> + Send + 'static {
+        let session = self.take_session();
+        let _ = self.run_command(AgentCommand::CancelAll);
+        async move {
+            if let Some(session) = session {
+                session.release().await;
+            }
+        }
     }
 
     /// Background subagents plus the workflow runs in progress: both keep

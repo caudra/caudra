@@ -337,20 +337,6 @@ impl Queue {
             .saturating_sub(self.load.live.load(Ordering::Relaxed))
     }
 
-    pub(super) fn hold_live(&self, bytes: usize) -> Option<HeldLive> {
-        self.load
-            .live
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                let total = held.checked_add(bytes)?;
-                (total <= self.load.budget).then_some(total)
-            })
-            .ok()?;
-        Some(HeldLive {
-            load: Arc::clone(&self.load),
-            bytes,
-        })
-    }
-
     /// Queues `line` as this connection takes it, shaped for it alone.
     pub(super) fn push_line(&self, line: &Line, flush: bool) -> Pushed {
         self.push(&Shaped::live(line, [self]), flush)
@@ -520,17 +506,6 @@ impl Queue {
 
     pub(super) fn end(&self) {
         let _ = self.frames.send(Frame::End);
-    }
-}
-
-pub(super) struct HeldLive {
-    load: Arc<Load>,
-    bytes: usize,
-}
-
-impl Drop for HeldLive {
-    fn drop(&mut self) {
-        self.load.live.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 

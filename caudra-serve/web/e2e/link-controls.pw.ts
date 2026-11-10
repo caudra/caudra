@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { expect, test } from "@playwright/test"
 
-import { loggedEffects } from "./actions"
+import { lastLogged, loggedSince } from "./actions"
 import { instanceKey } from "../src/nodes/routing"
 import { IMAGE_PROMPT, IMAGE_REPLY, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 import type { SessionStatus } from "../src/events/stream"
@@ -199,12 +199,19 @@ allow_new_sessions = false
     await page.goto(`/sessions/${status.session}`)
     await expect(page.getByText(NODE_REPLY, { exact: true })).toBeVisible()
 
+    const beforeOff = await lastLogged(page)
     command("/link off")
     await expect.poll(() => page.evaluate((id) => window.linkStatuses[id], status.session)).toMatchObject({ node: "self", holder: "terminal" })
     const fallback = await page.evaluate((id) => window.linkStatuses[id], status.session)
     expect(fallback!.held_by).toBeUndefined()
     const linkedKey = instanceKey(status.held_by!.node, status.held_by!.instance)
-    await expect.poll(() => loggedEffects(page, "CloseSocket")).toContainEqual(expect.objectContaining({ key: linkedKey }))
+    await expect(page.getByTestId("node-chip")).toHaveAttribute("data-reach", "offline")
+    await expect
+      .poll(async () => (await loggedSince(page, beforeOff)).map((entry) => entry.msg))
+      .toContainEqual(expect.objectContaining({ type: "SocketClosed", key: linkedKey }))
+    const afterOff = (await loggedSince(page, beforeOff)).flatMap((entry) => entry.effects)
+    expect(afterOff).not.toContainEqual(expect.objectContaining({ type: "OpenSocket", key: linkedKey }))
+    expect(afterOff).not.toContainEqual(expect.objectContaining({ type: "StartTimer", then: { type: "RetryElapsed", key: linkedKey } }))
 
     await page.goto(`/sessions/${status.session}`)
     const held = page.getByTestId("held-banner")

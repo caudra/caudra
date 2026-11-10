@@ -36,7 +36,6 @@ const BUDGET: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
 const BUFFER_BYTES: usize = 8192;
 const SCREEN_LIMIT: usize = 1 << 17;
-const LINK_STATUS: &str = "ADE · ";
 const LEAVE_ALT_SCREEN: &str = "\x1b[?1049l";
 const EXIT: &str = "exit";
 const TIMEOUT: &str = "the small-stack TUI test exceeded its deadline";
@@ -198,7 +197,7 @@ fn a_linked_tui_starts_and_exits_within_a_one_mebibyte_stack() {
     };
 
     wait("linked and drawn", &mut || {
-        output().contains(LINK_STATUS) && linked(&hub, pid)
+        output().contains(MODEL) && linked(&hub, pid)
     });
     write!(input, "\x01\x7f\x1b[200~{EXIT}\x1b[201~\r").unwrap();
     input.flush().unwrap();

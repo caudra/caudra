@@ -18,7 +18,6 @@ use crate::dispatch::ext_response;
 use crate::errors::{control_error, invalid_params, invalid_request, parse_params};
 use crate::locked;
 use crate::outbound::Caller;
-use crate::owner::Owner;
 use crate::server::Server;
 
 pub(crate) const BTW_ASK: &str = "_caudra/btw/ask";
@@ -33,9 +32,6 @@ pub(crate) const NO_ASIDES: &str = "this session cannot answer side questions";
 pub(crate) const EMPTY_QUESTION: &str = "the side question is empty";
 pub(crate) const QUESTION_TOO_LARGE: &str = "the side question is over 64 KiB";
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
-const RUN_ID_REQUIRED: &str = "cancelling an adopted side question requires its runId";
-const RETAINED_THREAD: &str =
-    "the session owner retains side threads; newThread is not supported here";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,15 +162,7 @@ impl Server {
             Ok(prepared) => prepared,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        if ask.new_thread && matches!(state.owner, Owner::Adopted { .. }) {
-            return self.respond(caller, Err(invalid_params(RETAINED_THREAD)));
-        }
-        let controller = match &state.owner {
-            Owner::Adopted { .. } => locked(&state.pending)
-                .turns
-                .controller(caller.connection, &state.outbound),
-            Owner::Spawned { .. } => state.outbound.controller(caller.connection),
-        };
+        let controller = state.outbound.controller(caller.connection);
         let prompt = match ask.new_thread {
             true => AsidePrompt::NewThread(ask.question.into()),
             false => AsidePrompt::Question(ask.question.into()),
@@ -216,15 +204,9 @@ impl Server {
             Ok(prepared) => prepared,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        let run_id = match (&state.owner, target.run_id) {
-            (_, Some(run_id)) => run_id,
-            (Owner::Adopted { .. }, None) => {
-                return self.respond(caller, Err(invalid_params(RUN_ID_REQUIRED)));
-            }
-            (Owner::Spawned { .. }, None) => match *locked(&state.btw.0) {
-                Some(run_id) => run_id,
-                None => return self.respond(caller, ext_response(&Cancelled { cancelled: false })),
-            },
+        let run_id = match target.run_id.or(*locked(&state.btw.0)) {
+            Some(run_id) => run_id,
+            None => return self.respond(caller, ext_response(&Cancelled { cancelled: false })),
         };
         let stopping = state
             .owner
@@ -244,16 +226,14 @@ impl Server {
 mod tests {
     use caudra_agent::agent::aside::{AsideDelta, AsideEnd, AsideOutcome, AsideToolStatus};
     use caudra_agent::session::SessionEvents;
-    use caudra_agent::session::control::{AsideRefusal, SessionRequest};
+
     use flume::Receiver;
     use test_case::test_case;
 
     use super::*;
-    use crate::outbound::{ConnectionId, Frame};
+    use crate::outbound::Frame;
     use crate::session::EventPump;
-    use crate::test_support::{
-        PROMPT_ID, TestServer, chat_fixture, control_request, no_server, settled,
-    };
+    use crate::test_support::{PROMPT_ID, TestServer, chat_fixture, no_server, settled};
 
     const SID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
     const QUESTION: &str = "what does the retry loop back off to?";
@@ -268,81 +248,6 @@ mod tests {
     const ASKER: &str = "Firefox on macOS";
     const CONTROLLER_ID: &str = "CDcHjQuzqZTiHXXc2Xiib";
     const BTW_FRAME: &str = "a side question notification";
-
-    #[test]
-    fn an_adopted_aside_names_its_asker_and_leaves_its_end_to_the_session_stream() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        test.server
-            .handle_message(json!({"id": PROMPT_ID, "method": BTW_ASK, "params": {
-                "sessionId": test.sid, "taskId": TASK_ID, "question": QUESTION,
-            }}));
-        let SessionRequest::Command(SessionCommand::Aside(AsideRequest::Start {
-            task_id,
-            prompt,
-            controller,
-            reply,
-        })) = control_request(&requests)
-        else {
-            panic!("expected native aside request")
-        };
-        assert_eq!(task_id.as_deref(), Some(TASK_ID));
-        assert!(matches!(
-            prompt,
-            AsidePrompt::Question(ask) if ask.header == QUESTION && ask.question.text == QUESTION
-        ));
-        assert_eq!(
-            controller.map(|controller| controller.label),
-            Some(format!("ACP {}", ConnectionId::TEST))
-        );
-        let (_finished, completion) = flume::bounded(1);
-        reply.send(Ok(AsideAdmission::Started {
-            run_id: RUN_ID,
-            completion,
-        }));
-        assert_eq!(
-            test.awaited_message()["result"],
-            json!({"asideId": RUN_ID.to_string(), "runId": RUN_ID})
-        );
-        assert!(test.frames.is_empty());
-    }
-
-    #[test_case(AsideAdmission::Busy, STILL_ANSWERING; "busy")]
-    #[test_case(AsideAdmission::Refused(AsideRefusal::NoConversation), NO_ASIDES; "no_conversation")]
-    #[test_case(AsideAdmission::Refused(AsideRefusal::Unreadable(String::new())), NO_ASIDES; "unreadable")]
-    #[test_case(AsideAdmission::Refused(AsideRefusal::NothingToCatchUp), NO_ASIDES; "nothing_to_catch_up")]
-    #[test_case(AsideAdmission::Refused(AsideRefusal::FrontEndOnly), NO_ASIDES; "front_end_only")]
-    fn an_adopted_refusal_says_why(admission: AsideAdmission, reason: &str) {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        test.server
-            .handle_message(json!({"id": PROMPT_ID, "method": BTW_ASK, "params": {
-                "sessionId": test.sid, "question": QUESTION,
-            }}));
-        let SessionRequest::Command(SessionCommand::Aside(AsideRequest::Start { reply, .. })) =
-            control_request(&requests)
-        else {
-            panic!("expected native aside request")
-        };
-        reply.send(Ok(admission));
-        assert_eq!(test.awaited_message()["error"]["message"], json!(reason));
-    }
-
-    #[test_case(BTW_ASK, json!({"question": QUESTION, "newThread": true}), RETAINED_THREAD; "no_silent_new_thread")]
-    #[test_case(BTW_CANCEL, json!({}), RUN_ID_REQUIRED; "no_unfenced_native_stop")]
-    fn adopted_aside_requests_do_not_silently_change_meaning(
-        method: &str,
-        mut params: Value,
-        error: &str,
-    ) {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        params["sessionId"] = json!(test.sid);
-        test.server
-            .handle_message(json!({"id": PROMPT_ID, "method": method, "params": params}));
-        assert_eq!(test.next_message()["error"]["data"], error);
-        assert!(requests.is_empty());
-    }
 
     fn running(summary: Option<&str>) -> AsideDelta {
         AsideDelta::Tool {
@@ -401,7 +306,6 @@ mod tests {
     fn an_owner_aside_reaches_every_attached_client(controller: Option<Controller>) {
         smol::block_on(Box::pin(async {
             let mut test = Box::new(TestServer::with_session());
-            let _requests = test.adopt_session_control();
             let (other, other_frames) = test.connect();
             assert!(
                 test.session()

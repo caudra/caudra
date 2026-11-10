@@ -10,20 +10,17 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{RequestId, SessionId};
 use caudra_agent::answers::PendingAnswer;
-use caudra_agent::headless::{InteractiveHandle, Live};
+use caudra_agent::headless::{HeldRewinds, InteractiveHandle, Live};
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
 use caudra_agent::session::control::{
-    ControlCapabilities, Controller, QueueControl, QueueItem, QueueRemoval, SessionController,
-    SessionRequest,
+    Controller, QueueControl, QueueItem, QueueRemoval, SessionRequest, VacateHook, VacateRequest,
 };
 use caudra_agent::session::queue::{QueueReceiver, queue};
 use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::session::{
-    EnvelopeSender, SessionEvents, SessionReadResources, SessionResourceSlot,
-};
+use caudra_agent::session::{EnvelopeSender, SessionEvents};
 use caudra_agent::types::HOST_EVENT_RUN_ID;
 use caudra_agent::{
     AgentEvent, AgentInput, AnswerBroker, Envelope, EventSender, PromptAdmission, QueueItemId,
@@ -43,7 +40,6 @@ use smol::{Timer, future};
 use tempfile::TempDir;
 use tracing::subscriber;
 
-use crate::adopting::SessionOwnership;
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::btw::Btw;
 use crate::catalog::ModelSpecs;
@@ -54,11 +50,11 @@ use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
 use crate::outbound::{
     AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState, TURN_STARTED_METHOD,
 };
-use crate::owner::{Owner, SessionResources};
+use crate::ownership::SessionOwnership;
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::{LiveMode, SessionState};
 use crate::translate::META_NAMESPACE;
-use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity, Turns};
+use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
@@ -92,7 +88,7 @@ const TURN_TOOK_PROMPT: &str = "the run took the prompt";
 /// How long an ask settled at once may take before the test fails instead
 /// of waiting on it for good.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
-const CONTROL_REQUEST_MISSING: &str = "the adopted owner did not receive its command";
+const CONTROL_REQUEST_MISSING: &str = "the session did not receive its command";
 pub(crate) const GUARD_REFUSED: &str = "plugin host would not stop";
 #[cfg(unix)]
 pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
@@ -249,6 +245,15 @@ impl Write for Logs {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// A tab's front end, which hands each removal asking its session to leave to the test.
+struct FrontEnd(Sender<VacateRequest>);
+
+impl VacateHook for FrontEnd {
+    fn vacate(&self, request: VacateRequest) {
+        let _ = self.0.send(request);
     }
 }
 
@@ -724,46 +729,59 @@ impl TestServer {
         Self::with_asks(permission_manager(), HashMap::new())
     }
 
-    pub(crate) fn adopt_session_control(&mut self) -> Receiver<SessionRequest> {
-        let (control, requests) = SessionController::channel(ControlCapabilities::all());
-        let state = self.session_mut();
-        let resources = SessionResources {
-            session: state.owner.session().clone(),
-            live: SessionResourceSlot::new(SessionReadResources {
-                history: Arc::default(),
-                answers: state.owner.answers(),
-                background: state.owner.background(),
-                workflow: state.owner.workflow(),
-            }),
-            storage: state.owner.storage().clone(),
-            permissions: Arc::clone(state.owner.permissions()),
-        };
-        state.owner = Owner::adopted(
-            Arc::new(control),
-            state.owner.events().clone(),
-            resources,
-            None,
-        );
-        locked(&state.pending).turns = Turns::adopted();
-        requests
+    /// A server with one session whose rewinds wait on the returned [`HeldRewinds`].
+    pub(crate) fn with_held_rewinds() -> (Self, HeldRewinds) {
+        let mut test = Self::initialized();
+        let mut held = None;
+        test.sid = test.add_session_with(|handle| {
+            let (handle, rewinds) = handle.holding_rewinds();
+            held = Some(rewinds);
+            handle
+        });
+        (test, held.expect("the session was added"))
     }
 
     /// Adds a live session sharing this server's permission broker; the first
     /// one added answers its elicitations on [`Self::answers`].
     pub(crate) fn add_session(&mut self) -> SessionId {
+        self.add_session_with(|handle| handle)
+    }
+
+    /// Adds a tab's session, whose front end the returned requests stand in for when a
+    /// removal asks it to leave its worktree.
+    pub(crate) fn add_tab_session(&mut self) -> (SessionId, Receiver<VacateRequest>) {
+        let (requests, asked) = flume::unbounded();
+        let sid =
+            self.add_session_with(|handle| handle.with_vacate_hook(Arc::new(FrontEnd(requests))));
+        if let Some(SessionSlot::Active(state)) = self.server.sessions.get_mut(&sid) {
+            state.tab = true;
+        }
+        (sid, asked)
+    }
+
+    fn add_session_with(
+        &mut self,
+        prepare: impl FnOnce(InteractiveHandle) -> InteractiveHandle,
+    ) -> SessionId {
         let answers = Arc::new(AnswerBroker::default());
         if self.server.sessions.is_empty() {
             self.answers = pending_answer(&answers);
         }
         let session = SessionRef::from(CaudraId::generate());
         let lease = Arc::new(SessionLease::acquire(&state_dir(), session.id()).unwrap());
-        let handle =
-            InteractiveHandle::for_test(state_dir(), lease, Arc::clone(&self.permissions), answers);
+        let handle = prepare(InteractiveHandle::for_test(
+            state_dir(),
+            lease,
+            Arc::clone(&self.permissions),
+            answers,
+        ));
         let state = SessionState {
             owner: crate::owner::Owner::sharing(handle),
             mcp: Live::default(),
             shares_mcp: false,
             tab: false,
+            published: false,
+            stop_fence: None,
             current_mode: LiveMode::default(),
             plan: None,
             model: Model::from_spec(SELECTED_SPEC).unwrap(),
@@ -809,11 +827,17 @@ impl TestServer {
     /// The session's agent events come from the returned sender, and its
     /// pump answers prompts the way a live session does.
     pub(crate) fn pumped(&mut self) -> EnvelopeSender {
-        let (event_tx, _, events) = SessionEvents::channel(Default::default());
+        self.pumped_hub().0
+    }
+
+    /// [`Self::pumped`], with the hub its events come from, whose boundaries the pump hears.
+    pub(crate) fn pumped_hub(&mut self) -> (EnvelopeSender, SessionEvents) {
+        let (event_tx, hub, mut events) = SessionEvents::channel(Default::default());
+        hub.hear_boundaries(&mut events);
         let mut pump = self.session_mut().event_pump(no_server(), None);
         pump.events = events;
         pump.spawn();
-        event_tx
+        (event_tx, hub)
     }
 
     pub(crate) fn session_mut(&mut self) -> &mut SessionState {

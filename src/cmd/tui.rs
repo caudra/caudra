@@ -2036,7 +2036,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             initial_prompt.take(),
         );
         if let Some(process) = linked_process {
-            link_state = linked::LinkState::of(&process);
+            link_state.follow(&process);
             if let Err(error) = process.disconnect() {
                 tracing::warn!(%error, "TUI links did not disconnect cleanly");
             }
@@ -4030,7 +4030,7 @@ mod tests {
         );
     }
 
-    #[test_case(true; "private_before_adoption")]
+    #[test_case(true; "private_before_publication")]
     #[test_case(false; "public_stays_public")]
     fn sandbox_restart_restores_process_only_tab_privacy(private: bool) {
         let temp = tempfile::tempdir().unwrap();

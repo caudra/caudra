@@ -336,11 +336,7 @@ impl SessionState {
                 }))
             }
         };
-        let listing = self
-            .owner
-            .spawned()
-            .filter(|_| delivery != Delivery::Start)
-            .map(|handle| handle.queue.listing());
+        let listing = (delivery != Delivery::Start).then(|| self.owner.handle().queue.listing());
         let pending = Arc::clone(&self.pending);
         let outbound = self.outbound.clone();
         let sid = self.id();
@@ -395,12 +391,11 @@ mod tests {
     use agent_client_protocol_schema::v1::{ErrorCode, RequestId};
     use caudra_agent::session::EnvelopeSender;
     use caudra_agent::session::control::{
-        Controller, QueueControl, QueueEntrySnapshot, QueueItem, QueueRemoval, QueuedMessage,
-        SessionRequest,
+        Controller, QueueControl, QueueEntrySnapshot, QueueItem, QueuedMessage,
     };
     use caudra_agent::types::{AgentEvent, CompactOutcome};
     use caudra_agent::{DoneReason, Envelope};
-    use flume::Receiver;
+
     use test_case::test_case;
 
     use super::*;
@@ -409,7 +404,7 @@ mod tests {
     use crate::server::{Hosting, Incoming};
     use crate::test_support::{
         AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PROMPT_ID,
-        SECOND_PROMPT_ID, TestServer, assert_turn_of, control_request, web_fixture,
+        SECOND_PROMPT_ID, TestServer, assert_turn_of, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
@@ -971,24 +966,8 @@ mod tests {
         }
     }
 
-    fn answer_listing(requests: &Receiver<SessionRequest>, listing: QueueListing) {
-        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::List { reply })) =
-            control_request(requests)
-        else {
-            panic!("expected the native queue listing");
-        };
-        reply.send(Ok(listing));
-    }
-
     #[test]
-    fn adopted_listing_uses_the_owner_revision_and_every_lane() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        test.server.handle_message(request(
-            QUEUE_REQUEST_ID,
-            QUEUE_LIST,
-            json!({"sessionId": test.sid}),
-        ));
+    fn a_listing_shows_the_owner_revision_and_every_lane() {
         let listing = native_listing();
         let ids: Vec<_> = listing
             .entries
@@ -1000,10 +979,11 @@ mod tests {
             .iter()
             .map(|entry| json!(entry.controller.as_ref().unwrap().id))
             .collect();
-        answer_listing(&requests, listing);
-        let result = test.awaited_message()["result"].clone();
-        assert_eq!(result["revision"], NEXT_REVISION);
-        let items = result["items"].as_array().unwrap();
+
+        let shown = queue_listing(listing);
+
+        assert_eq!(shown["revision"], NEXT_REVISION);
+        let items = shown["items"].as_array().unwrap();
         let lanes = [
             "submitted",
             "queue",
@@ -1024,160 +1004,80 @@ mod tests {
         assert_ne!(items[0]["controller"]["id"], items[1]["controller"]["id"]);
     }
 
-    #[test_case(QUEUE_EDIT, true; "edit_stale")]
-    #[test_case(QUEUE_MOVE, true; "move_stale")]
-    #[test_case(QUEUE_REMOVE, true; "remove_stale")]
-    #[test_case(QUEUE_ADMISSION, true; "admission_stale")]
-    #[test_case(QUEUE_EDIT, false; "edit_applied")]
-    #[test_case(QUEUE_MOVE, false; "move_applied")]
-    #[test_case(QUEUE_REMOVE, false; "remove_applied")]
-    #[test_case(QUEUE_ADMISSION, false; "admission_applied")]
-    fn adopted_queue_mutations_use_the_client_revision_and_return_the_current_view(
-        method: &str,
-        stale: bool,
-    ) {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        let id = QueueItemId::new();
+    /// A running session with [`FIRST`] queued behind its turn, and the queue as announced.
+    fn running_with_one_queued() -> (TestServer, AgentQueue, EnvelopeSender, Value) {
+        let (mut test, inputs, events) = running();
+        let sid = test.sid.clone();
+        test.server
+            .handle_message(queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_QUEUE));
+        let announced = test.awaited_message();
+        assert_eq!(announced["method"], QUEUE_CHANGED);
+        (test, inputs, events, announced["params"].clone())
+    }
+
+    #[test_case(QUEUE_EDIT; "edit")]
+    #[test_case(QUEUE_MOVE; "move")]
+    #[test_case(QUEUE_REMOVE; "remove")]
+    #[test_case(QUEUE_ADMISSION; "admission")]
+    fn a_stale_queue_change_is_refused_with_the_current_view(method: &str) {
+        let (mut test, _inputs, _events, listing) = running_with_one_queued();
+        let actual = listing["revision"].as_u64().unwrap();
+        let expected = actual + 1;
+
         test.server.handle_message(request(
             QUEUE_REQUEST_ID,
             method,
             json!({
-                "sessionId": test.sid, "id": id, "expectedRevision": QUEUE_REVISION,
-                "prompt": [{"type": "text", "text": EDITED}], "up": false, "admission": "interrupt",
+                "sessionId": test.sid, "id": listing["items"][0]["id"], "expectedRevision": expected,
+                "prompt": [{"type": "text", "text": EDITED}], "up": false, "admission": "steer",
             }),
         ));
-        let SessionRequest::Command(SessionCommand::Queue(command)) = control_request(&requests)
-        else {
-            panic!("expected native queue mutation");
-        };
-        assert_eq!(command.expected_revision(), Some(QUEUE_REVISION));
-        let changed = if stale {
-            Err(ControlError::StaleQueue {
-                expected: QUEUE_REVISION,
-                actual: NEXT_REVISION,
-            })
-        } else {
-            Ok(true)
-        };
-        assert!(requests.is_empty());
-        let target = match (method, command) {
-            (
-                QUEUE_EDIT,
-                QueueRequest::Edit {
-                    id, input, reply, ..
-                },
-            ) => {
-                assert_eq!(input.message, EDITED);
-                reply.send(changed);
-                id
-            }
-            (QUEUE_MOVE, QueueRequest::Move { id, up, reply, .. }) => {
-                assert!(!up);
-                reply.send(changed);
-                id
-            }
-            (QUEUE_REMOVE, QueueRequest::Remove { id, reply, .. }) => {
-                reply.send(changed.map(|_| {
-                    Some(QueueRemoval {
-                        id,
-                        message_id: None,
-                    })
-                }));
-                id
-            }
-            (
-                QUEUE_ADMISSION,
-                QueueRequest::SetAdmission {
-                    id,
-                    admission,
-                    reply,
-                    ..
-                },
-            ) => {
-                assert_eq!(admission, PromptAdmission::Interrupt);
-                reply.send(changed);
-                id
-            }
-            _ => panic!("wrong native queue mutation"),
-        };
-        assert_eq!(target, id);
-        let listing = native_listing();
-        let returned_id = listing.entries[0].id;
-        let returned_count = listing.entries.len();
-        answer_listing(&requests, listing);
-        let response = if stale {
-            test.awaited_message()
-        } else {
-            let changed = test.awaited_message();
-            assert_eq!(changed["method"], QUEUE_CHANGED);
-            assert_eq!(changed["params"]["revision"], NEXT_REVISION);
-            test.awaited_message()
-        };
-        assert!(response.get("error").is_none());
+
+        let response = test.awaited_message();
         assert_eq!(response["id"], QUEUE_REQUEST_ID);
         assert_eq!(
             response["result"]["outcome"],
-            if stale {
-                json!({"status": "stale", "expectedRevision": QUEUE_REVISION, "actualRevision": NEXT_REVISION})
-            } else {
-                json!({"status": "applied"})
-            }
+            json!({"status": "stale", "expectedRevision": expected, "actualRevision": actual})
         );
-        assert_eq!(response["result"]["queue"]["revision"], NEXT_REVISION);
-        assert_eq!(
-            response["result"]["queue"]["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            returned_count
-        );
-        assert_eq!(
-            response["result"]["queue"]["items"][0]["id"],
-            json!(returned_id)
-        );
-        assert!(requests.is_empty());
+        assert_eq!(response["result"]["queue"]["revision"], actual);
+        assert_eq!(response["result"]["queue"]["items"], listing["items"]);
+        assert!(test.frames.drain().next().is_none());
     }
 
     #[test]
-    fn an_edited_owner_entry_returns_a_typed_refusal_with_the_current_view() {
-        let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
-        let mut listing = native_listing();
-        let entry = listing
-            .entries
-            .iter_mut()
-            .find(|entry| entry.lane == QueueLane::Held)
-            .unwrap();
-        let id = entry.id;
-        entry.editing = true;
+    fn a_change_to_an_entry_being_edited_returns_a_typed_refusal_with_the_current_view() {
+        let (mut test, _inputs, _events, listing) = running_with_one_queued();
+        let id: QueueItemId = serde_json::from_value(listing["items"][0]["id"].clone()).unwrap();
+        let editing = test.session().owner.command(|reply| {
+            SessionCommand::Queue(QueueRequest::BeginEdit {
+                id,
+                expected_revision: None,
+                reply,
+            })
+        });
+        assert!(smol::block_on(editing).unwrap().is_some());
+        test.server.handle_message(request(
+            QUEUE_REQUEST_ID,
+            QUEUE_LIST,
+            json!({"sessionId": test.sid}),
+        ));
+        let revision = test.awaited_message()["result"]["revision"].clone();
+
         test.server.handle_message(request(
             QUEUE_REQUEST_ID,
             QUEUE_REMOVE,
-            json!({
-                "sessionId": test.sid, "id": id, "expectedRevision": NEXT_REVISION,
-            }),
+            json!({"sessionId": test.sid, "id": id, "expectedRevision": revision}),
         ));
-        let command = control_request(&requests);
-        assert!(
-            matches!(&command, SessionRequest::Command(SessionCommand::Queue(QueueRequest::Remove { id: target, .. })) if *target == id)
-        );
-        command.reject(ControlError::QueueEditing { id });
-        answer_listing(&requests, listing);
+
         let response = test.awaited_message();
         assert!(response.get("error").is_none());
         assert_eq!(
             response["result"]["outcome"],
             json!({"status": "notApplied", "reason": "beingEdited", "id": id})
         );
-        let entry = response["result"]["queue"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["id"] == json!(id))
-            .unwrap();
+        let entry = &response["result"]["queue"]["items"][0];
+        assert_eq!(entry["id"], json!(id));
         assert_eq!(entry["editing"], true);
-        assert_eq!(entry["lane"], "held");
         assert!(test.frames.drain().next().is_none());
     }
 
@@ -1185,9 +1085,8 @@ mod tests {
     #[test_case(QUEUE_MOVE; "move")]
     #[test_case(QUEUE_REMOVE; "remove")]
     #[test_case(QUEUE_ADMISSION; "admission")]
-    fn adopted_queue_mutations_require_a_revision(method: &str) {
+    fn queue_mutations_require_a_revision(method: &str) {
         let mut test = TestServer::with_session();
-        let requests = test.adopt_session_control();
         test.server.handle_message(request(QUEUE_REQUEST_ID, method, json!({
             "sessionId": test.sid, "id": QueueItemId::new(), "prompt": [{"type": "text", "text": EDITED}], "up": false, "admission": "queue",
         })));
@@ -1195,7 +1094,6 @@ mod tests {
             test.next_message()["error"]["code"],
             i32::from(ErrorCode::InvalidParams)
         );
-        assert!(requests.is_empty());
     }
 
     fn request(id: i64, method: &str, params: Value) -> Value {

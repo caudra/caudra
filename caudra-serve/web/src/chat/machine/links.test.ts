@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test"
 
-import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
+import { LINK_DISABLED_CLOSE, LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
 import { linkEndedText } from "@/chat/machine/selectors"
 import { NEW_SESSIONS_OFF, SESSION_NOT_SERVED } from "@/nodes/routing"
-import { RETRY_FIRST_MS, RETRY_MAX_MS } from "@/chat/machine/model"
+import { RETRY_FIRST_MS, RETRY_MAX_MS, type ChatModel } from "@/chat/machine/model"
 import {
   ALLOWED,
   ASKED,
@@ -256,6 +256,65 @@ test("a revoked node's socket closes", () => {
     world({ nodeListing: listing(linkedNode(undefined, { revoked_at: 1 })) }),
     effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
     effects.ignore("AbortDirectories")
+  )
+})
+
+const LINK_OFF = { nodeListing: listing(linkedNode(undefined, { online: false })) }
+const CLOSED_OFF = message({ type: "SocketClosed", key: LINKED_KEY, channel: 1, code: LINK_DISABLED_CLOSE })
+const LINK_OFF_ORDERS = {
+  "closed before the listing": [
+    CLOSED_OFF,
+    effects.expectExact([{ type: "AbortDirectories", key: LINKED_KEY }]),
+    model((current) => expect(current.nodeChats[LINKED_KEY]?.connection).toBe("idle")),
+    world({ statuses: {} }),
+    effects.none(),
+    world(LINK_OFF),
+    effects.none(),
+  ],
+  "listed before the close": [
+    world(LINK_OFF),
+    effects.expectExact([
+      { type: "CloseSocket", key: LINKED_KEY, channel: 1 },
+      { type: "AbortDirectories", key: LINKED_KEY },
+    ]),
+    CLOSED_OFF,
+    effects.none(),
+  ],
+}
+type LinkOffOrder = keyof typeof LINK_OFF_ORDERS
+
+function linkTurnedOff(order: LinkOffOrder): ChatModel {
+  return chatStory(given({}, LINKED_LISTING), ...linkedReady(), ...LINK_OFF_ORDERS[order])
+}
+
+test.each(Object.keys(LINK_OFF_ORDERS) as LinkOffOrder[])("a node that turns its link off, %s, leaves its socket closed with no reconnect waiting", (order) => {
+  const ended = linkTurnedOff(order)
+  expect(ended.links[LINKED_KEY]).toEqual({
+    target: { node: LINKED, instance: INSTANCE },
+    channel: null,
+    open: false,
+    retryMs: RETRY_FIRST_MS,
+    retrying: false,
+    off: null,
+  })
+  expect(ended.nodeChats[LINKED_KEY]).toMatchObject({ connection: "idle", ended: null })
+})
+
+test("a node that turns its link off ends the same whichever the page hears first", () => {
+  expect(linkTurnedOff("closed before the listing")).toEqual(linkTurnedOff("listed before the close"))
+})
+
+test("a node that turned its link off connects again once the hub lists it anew", () => {
+  chatStory(
+    given({}, LINKED_LISTING),
+    ...linkedReady(),
+    CLOSED_OFF,
+    effects.ignore("AbortDirectories"),
+    world(LINKED_LISTING),
+    effects.none(),
+    world({ nodeListing: listing(linkedNode()) }),
+    effects.expectExact([{ type: "OpenSocket", key: LINKED_KEY, target: { node: LINKED, instance: INSTANCE }, channel: 2 }]),
+    model((current) => expect(current.links[LINKED_KEY]?.off).toBeNull())
   )
 })
 

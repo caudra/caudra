@@ -61,6 +61,9 @@ export interface LinkModel {
   retryMs: number
   /** A reconnect waits for its timer. */
   retrying: boolean
+  /** The node turned its link off while the hub listed `listing`: the page
+   * connects again once the hub lists anew, not on a timer. */
+  off: { listing: NodeListing | null } | null
 }
 
 /** A request that needs the socket to an instance open while it runs. */

@@ -1797,7 +1797,7 @@ fn push_automations(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, chip: &Au
 }
 
 fn push_link(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, status: Option<&LinkStatus>) {
-    if let Some(status) = status {
+    if let Some(status) = status.filter(|status| status.clients_seen) {
         strip.chip(
             ctx,
             StatusBarHitTarget::Link,
@@ -3412,15 +3412,8 @@ mod tests {
         draw_bar(&mut bar, &fixture.into_ctx(), width, rows)
     }
 
-    #[test_case(SINGLE_ROW; "one_row")]
-    #[test_case(SPLIT_ROWS; "split_rows")]
-    #[test_case(THREE_ROWS; "three_rows")]
-    fn linked_tui_indicator_has_a_status_hit_and_live_details(rows: u16) {
-        let fixture = Fixture::default();
-        let width = fixture.width;
-        let ctx = fixture.into_ctx();
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
-        bar.set_link(Some(LinkStatus {
+    fn link_status(clients_seen: bool) -> LinkStatus {
+        LinkStatus {
             condition: LinkCondition::Connected,
             hubs: vec![LinkedHub {
                 label: LINK_HUB.into(),
@@ -3432,7 +3425,19 @@ mod tests {
             permission_cap: LINK_CAP.into(),
             allow_new_sessions: false,
             private: false,
-        }));
+            clients_seen,
+        }
+    }
+
+    #[test_case(SINGLE_ROW; "one_row")]
+    #[test_case(SPLIT_ROWS; "split_rows")]
+    #[test_case(THREE_ROWS; "three_rows")]
+    fn linked_tui_indicator_has_a_status_hit_and_live_details(rows: u16) {
+        let fixture = Fixture::default();
+        let width = fixture.width;
+        let ctx = fixture.into_ctx();
+        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        bar.set_link(Some(link_status(true)));
         let drawn = draw_bar(&mut bar, &ctx, width, rows);
         assert!(drawn.rows.iter().any(|row| row.contains(LINK_LABEL)));
         assert!(
@@ -3454,6 +3459,28 @@ mod tests {
                 .iter()
                 .any(|hit| hit.target == StatusBarHitTarget::Link)
         );
+    }
+
+    #[test_case(LinkCondition::Offline; "offline")]
+    #[test_case(LinkCondition::Off; "off")]
+    #[test_case(LinkCondition::Paused; "paused")]
+    fn no_chip_until_a_client_ever_connected(condition: LinkCondition) {
+        let fixture = Fixture::default();
+        let width = fixture.width;
+        let ctx = fixture.into_ctx();
+        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let shows_chip = |bar: &mut StatusBar, clients_seen: bool| {
+            bar.set_link(Some(LinkStatus {
+                condition,
+                ..link_status(clients_seen)
+            }));
+            draw_bar(bar, &ctx, width, SINGLE_ROW)
+                .hits
+                .iter()
+                .any(|hit| hit.target == StatusBarHitTarget::Link)
+        };
+        assert!(!shows_chip(&mut bar, false));
+        assert!(shows_chip(&mut bar, true));
     }
 
     fn render(global_cost: Option<f64>, show_global: bool, yolo: bool) -> String {

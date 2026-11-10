@@ -25,8 +25,9 @@ still fork an active session, because the child gets a new ID.
 
 On Linux and macOS, with the experimental
 [web server](/docs/serve/#take-over-a-session) on, a browser signed in to it
-can take over a session that a TUI holds. The TUI saves the session and closes
-its tab with a notice, and the server opens it at once, so `caudra --session <id>`
+can move a session that a TUI holds to the server. The TUI saves the session,
+closes its tab with a notice, and stops the session there. The server then opens
+it at once, so `caudra --session <id>`
 then reports the session in use. When no browser opens the session within a
 minute, the server closes it again, and the TUI can open it. Unsaved workbench
 edits, and a sandbox transfer or workspace change under way, keep the session in

@@ -12,8 +12,8 @@ use caudra_serve::{
 };
 use caudra_storage::{StateDir, paths};
 use caudra_ui::{
-    HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub, LinkedTabs, ModelsListed,
-    TabHandoff,
+    ClientsSeen, HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub, LinkedTabs,
+    ModelsListed, TabHandoff,
 };
 use color_eyre::Result;
 
@@ -23,9 +23,12 @@ use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
 
+/// What `/reload` keeps of a process's links: their switches, and whether a
+/// client ever connected.
 pub(super) struct LinkState {
     enabled: bool,
     paused: bool,
+    clients_seen: Arc<ClientsSeen>,
 }
 
 impl Default for LinkState {
@@ -33,17 +36,16 @@ impl Default for LinkState {
         Self {
             enabled: true,
             paused: false,
+            clients_seen: Arc::default(),
         }
     }
 }
 
 impl LinkState {
-    pub(super) fn of(process: &LinkedProcess) -> Self {
+    pub(super) fn follow(&mut self, process: &LinkedProcess) {
         let policy = process.policy().snapshot();
-        Self {
-            enabled: policy.enabled,
-            paused: policy.paused,
-        }
+        self.enabled = policy.enabled;
+        self.paused = policy.paused;
     }
 }
 
@@ -68,11 +70,11 @@ pub(super) fn start(
 ) -> Embedded {
     let handoff = TabHandoff::default();
     let status = StatusFeed::new(Arc::new(PeerTerminals));
-    let host = AcpHost::adopting(
+    let host = AcpHost::for_tabs(
         host_params(config, model, storage),
         storage.clone(),
         Some(told_to(&status)),
-        Some(handoff.new_session()),
+        Some(handoff.channel()),
     );
     let models_listed: ModelsListed = Arc::new(host.models_listed());
     let unlinked = |host| Embedded {
@@ -95,7 +97,7 @@ pub(super) fn start(
         }
     };
     let changed = handoff.link_updates();
-    let tabs = handoff.attach(host.adopter());
+    let tabs = handoff.attach(host.publisher());
     let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).open_only());
     let process = match connect(config, storage, hubs, &host, store, policy, status) {
         Ok(process) => process,
@@ -111,7 +113,11 @@ pub(super) fn start(
     };
     let control = process.control();
     let mut watch = control.watch();
-    let tabs = tabs.with_controls(Arc::new(Controls(control)), async move {
+    let controls = Controls {
+        control,
+        clients_seen: Arc::clone(&state.clients_seen),
+    };
+    let tabs = tabs.with_controls(Arc::new(controls), async move {
         while watch.changed().await && changed() {}
     });
     Embedded {
@@ -203,12 +209,15 @@ fn connect(
     )?)
 }
 
-struct Controls(LinkedControl);
+struct Controls {
+    control: LinkedControl,
+    clients_seen: Arc<ClientsSeen>,
+}
 
 impl LinkControl for Controls {
     fn status(&self) -> LinkStatus {
-        let status = self.0.status();
-        let snapshot = self.0.policy();
+        let status = self.control.status();
+        let snapshot = self.control.policy();
         let policy = &snapshot.policy;
         let condition = if !status.enabled {
             LinkCondition::Off
@@ -239,7 +248,7 @@ impl LinkControl for Controls {
                 clients: hub.clients,
             })
             .collect();
-        LinkStatus {
+        self.clients_seen.note(LinkStatus {
             condition,
             hubs,
             roots: policy.roots.paths().into_owned(),
@@ -254,25 +263,28 @@ impl LinkControl for Controls {
                 .unwrap_or_default(),
             allow_new_sessions: policy.allow_new_sessions,
             private: false,
-        }
+            clients_seen: false,
+        })
     }
 
     fn set_enabled(&self, enabled: bool) -> Result<(), String> {
-        self.0
+        self.control
             .set_enabled(enabled)
             .map_err(|error| error.to_string())
     }
 
     fn set_paused(&self, paused: bool) -> Result<(), String> {
-        self.0.set_paused(paused).map_err(|error| error.to_string())
+        self.control
+            .set_paused(paused)
+            .map_err(|error| error.to_string())
     }
 
     fn list(&self) -> Result<String, String> {
-        self.0.list().map_err(|error| error.to_string())
+        self.control.list().map_err(|error| error.to_string())
     }
 
     fn pair(&self, invitation: &str) -> Result<String, String> {
-        self.0
+        self.control
             .pair(invitation)
             .map(|label| {
                 format!("Paired with {label}. This TUI keeps its selected hubs and policy.")

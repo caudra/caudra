@@ -1,6 +1,6 @@
 import { SELF_NODE } from "@/lib/node"
 import { sessionTarget, type InstanceTarget } from "@/nodes/routing"
-import type { ChatModel, World } from "@/chat/machine/model"
+import type { ChatModel, LinkModel, World } from "@/chat/machine/model"
 import { endedFor, keyOf, type Ctx } from "@/chat/machine/ctx"
 import { dropLink, openSocket } from "@/chat/machine/links"
 
@@ -44,13 +44,19 @@ export function wantedSockets(m: ChatModel, world: World): Map<string, InstanceT
   return wanted
 }
 
-/** Opens each wanted socket that is neither open, opening, nor waiting to
- * reconnect, and closes each socket no longer wanted. */
+/** The node turned its link off, and the hub has listed nothing since. */
+function waitsForListing(link: LinkModel, world: World): boolean {
+  return link.off !== null && link.off.listing === world.nodeListing
+}
+
+/** Opens each wanted socket that is neither open, opening, waiting to
+ * reconnect, nor waiting for the hub to list anew, and closes each socket
+ * no longer wanted. */
 export function reconcileSockets(ctx: Ctx) {
   const wanted = wantedSockets(ctx.m, ctx.world)
   for (const [key, target] of wanted) {
     const link = ctx.m.links[key]
-    if (link === undefined || (link.channel === null && !link.retrying)) openSocket(ctx, key, target)
+    if (link === undefined || (link.channel === null && !link.retrying && !waitsForListing(link, ctx.world))) openSocket(ctx, key, target)
   }
   for (const key in ctx.m.links) {
     if (!wanted.has(key)) dropLink(ctx, key)
