@@ -46,6 +46,7 @@ use tempfile::TempDir;
 
 use crate::activity::ActivitySink;
 use crate::lifecycle::STOP_WITHIN;
+use crate::ownership::SessionOwnership;
 use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Discovery, serve_on};
 use crate::tabs::TabChannel;
@@ -803,19 +804,29 @@ impl Host {
     /// A host serving a front end's tabs, asking it for each tab a client opens through
     /// `tabs`, and telling `activity` what each published session does.
     fn for_tabs(tabs: Option<TabChannel>, activity: Option<ActivitySink>) -> Self {
-        Self::for_tabs_with(tabs, activity, |_| {})
+        Self::for_tabs_with(tabs, activity, STOP_WITHIN, |_| {})
     }
 
-    /// A host serving tabs, as [`Self::for_tabs`] starts one, on the params `adjust` changed.
+    /// A host serving tabs, as [`Self::for_tabs`] starts one, that gives each closing session
+    /// `within` to stop, on the params `adjust` changed.
     fn for_tabs_with(
         tabs: Option<TabChannel>,
         activity: Option<ActivitySink>,
+        within: Duration,
         adjust: impl FnOnce(&mut AcpParams),
     ) -> Self {
         let models = Models::default();
         let mut params = params(SELECTED_SPEC, &models);
         adjust(&mut params);
-        let host = AcpHost::for_tabs(params, StateDir::resolve().unwrap(), activity, tabs);
+        let host = AcpHost::start_as(
+            params,
+            StateDir::resolve().unwrap(),
+            Discovery::Off,
+            CONNECTION_BUDGET_BYTES,
+            within,
+            activity,
+            SessionOwnership::Tabs(tabs),
+        );
         Self {
             host,
             models,

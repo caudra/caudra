@@ -650,7 +650,7 @@ impl AcpHost {
         )
     }
 
-    fn start_as(
+    pub(crate) fn start_as(
         params: AcpParams,
         storage: StateDir,
         discovery: Discovery,

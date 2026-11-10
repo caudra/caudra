@@ -24,7 +24,7 @@ use crate::activity::{ActivityChange, ActivitySink};
 use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
 use crate::fork::NO_HANDOFF;
-use crate::lifecycle::StartStep;
+use crate::lifecycle::{STOP_WITHIN, StartStep};
 use crate::owner::NativeAttachment;
 use crate::ownership::NewSessionError;
 use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
@@ -279,7 +279,7 @@ fn a_withdrawn_publication_closes_its_clients_and_nothing_after(vacated: bool) {
 fn a_load_reading_past_a_dropped_publication_attaches_nothing(republished: bool) {
     super::isolated(|| {
         let mut holding = None;
-        let host = Host::for_tabs_with(None, None, |params| {
+        let host = Host::for_tabs_with(None, None, STOP_WITHIN, |params| {
             holding = Some(HeldStarts::hold(params, |_, step| {
                 step == StartStep::ReadingHistory
             }));
@@ -802,13 +802,17 @@ fn a_natively_opened_session_shows_its_clients_no_prompt_its_native_client_sends
 /// A tab releasing its session for another process waits until the session has stopped and let
 /// go of its share of the lease, which waits on the lock every lease takes, so the session is
 /// free to lease once the release ends. Whether the host runs it in a slot or the tab attached
-/// it.
-#[test_case(true; "slot")]
-#[test_case(false; "attached")]
-fn a_released_tab_session_lets_go_of_its_lease_before_the_release_ends(slot: bool) {
+/// it, and even once the session took longer to stop than the host gives it.
+#[test_case(true, STOP_WITHIN; "slot")]
+#[test_case(false, STOP_WITHIN; "attached")]
+#[test_case(true, Duration::ZERO; "slot_past_its_stop_time")]
+fn a_released_tab_session_lets_go_of_its_lease_before_the_release_ends(
+    slot: bool,
+    within: Duration,
+) {
     super::isolated(|| {
         let host = if slot {
-            Host::for_tabs(None, None)
+            Host::for_tabs_with(None, None, within, |_| {})
         } else {
             Host::start()
         };
@@ -831,12 +835,12 @@ fn a_released_tab_session_lets_go_of_its_lease_before_the_release_ends(slot: boo
                 false
             },
         ));
+        assert!(!ended_while_locked, "{RELEASED_EARLY}");
         drop(catalog);
         smol::block_on(releasing);
         let leased_again = SessionLease::acquire(&storage, session.id).is_ok();
         host.shutdown();
 
-        assert!(!ended_while_locked, "{RELEASED_EARLY}");
         assert!(leased_again, "{STILL_LEASED}");
     });
 }
