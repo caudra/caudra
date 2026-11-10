@@ -83,6 +83,14 @@
     --sidebar-ring: oklch(0.556 0 0);
     --git-added: oklch(0.52 0.14 145);
     --git-modified: oklch(0.58 0.13 75);
+    --graph-current: oklch(0.55 0.19 255);
+    --graph-remote: oklch(0.55 0.2 305);
+    --graph-base: oklch(0.64 0.19 45);
+    --graph-1: oklch(0.74 0.16 75);
+    --graph-2: oklch(0.58 0.22 0);
+    --graph-3: oklch(0.5 0.1 60);
+    --graph-4: oklch(0.64 0.11 185);
+    --graph-5: oklch(0.64 0.2 300);
 }
 
 .dark {
@@ -119,6 +127,14 @@
     --sidebar-ring: oklch(0.65 0 0);
     --git-added: oklch(0.76 0.14 145);
     --git-modified: oklch(0.83 0.13 85);
+    --graph-current: oklch(0.68 0.16 255);
+    --graph-remote: oklch(0.68 0.17 305);
+    --graph-base: oklch(0.72 0.17 45);
+    --graph-1: oklch(0.82 0.16 80);
+    --graph-2: oklch(0.66 0.2 0);
+    --graph-3: oklch(0.62 0.1 60);
+    --graph-4: oklch(0.74 0.11 185);
+    --graph-5: oklch(0.72 0.17 300);
 }
 
 @layer base {

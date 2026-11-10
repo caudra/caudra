@@ -1,16 +1,37 @@
 import { useState } from "react"
+import { usePanelRef } from "react-resizable-panels"
 
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import { useTouchTargets } from "@/hooks/use-mobile"
 import type { HostedWorkbench } from "../editors"
 import { ChangesSection } from "./changes"
+import { GraphSection } from "./graph"
 import { useGitRunner, useRefs } from "./use-git"
 
-/** The worktree's source control: its branch, changes and commit box. */
+const ROW_PX = 22
+const TOUCH_PX = 44
+const MIN_ROWS = 4
+
+/** The worktree's source control: its changes above its commit graph, each
+ * collapsible to its header, with a handle to resize them. */
 export function SourceControl({ hosted }: { hosted: HostedWorkbench }) {
   const { workbench, client } = hosted
   const git = useGitRunner(workbench.settle)
   const refs = useRefs(client, workbench.batch, git.generation)
-  const [open, setOpen] = useState(true)
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <ChangesSection hosted={hosted} git={git} refs={refs} open={open} toggle={() => setOpen(!open)} className={open ? "flex-1" : undefined} />
-  </div>
+  const header = useTouchTargets() ? TOUCH_PX : ROW_PX
+  const changes = usePanelRef()
+  const graph = usePanelRef()
+  const [changesOpen, setChangesOpen] = useState(true)
+  const [graphOpen, setGraphOpen] = useState(true)
+  const toggle = (panel: typeof changes) => { if (panel.current?.isCollapsed()) panel.current.expand(); else panel.current?.collapse() }
+  const sizes = { collapsible: true, collapsedSize: `${header}px`, minSize: `${header + MIN_ROWS * ROW_PX}px` }
+  return <ResizablePanelGroup orientation="vertical" className="min-h-0 flex-1">
+    <ResizablePanel id="changes" panelRef={changes} defaultSize="60%" {...sizes} className="flex flex-col" onResize={() => setChangesOpen(!changes.current?.isCollapsed())}>
+      <ChangesSection hosted={hosted} git={git} refs={refs} open={changesOpen} toggle={() => toggle(changes)} className="flex-1" />
+    </ResizablePanel>
+    <ResizableHandle aria-label="Resize Changes and Graph" />
+    <ResizablePanel id="graph" panelRef={graph} defaultSize="40%" {...sizes} className="flex flex-col" onResize={() => setGraphOpen(!graph.current?.isCollapsed())}>
+      <GraphSection hosted={hosted} git={git} refs={refs} open={graphOpen} toggle={() => toggle(graph)} className="flex-1" />
+    </ResizablePanel>
+  </ResizablePanelGroup>
 }

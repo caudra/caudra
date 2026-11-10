@@ -1,15 +1,8 @@
 import { afterEach, expect, mock, test } from "bun:test"
-import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
-import { createRoot, type Root } from "react-dom/client"
 
-import { TooltipProvider } from "@/components/ui/tooltip"
-import { EVENTS_PATH } from "@/events/stream"
-import { appRouter } from "@/router"
-import { createAppStore, StoreContext } from "@/store"
-import type { HostedWorkbench } from "../editors"
 import type { GitRefs, GitStatus } from "../schema"
-import { SourceControl } from "."
+import { mountSourceControl, unmountAll } from "./testing"
 
 const STATUS: GitStatus = {
   branch: "main",
@@ -23,48 +16,17 @@ const REFS: GitRefs = { branches: [{ name: "main", target: "c1" }], remotes: [],
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const MESSAGE = "fix: the thing"
 
-declare global {
-  var IS_REACT_ACT_ENVIRONMENT: boolean
-}
-
-globalThis.IS_REACT_ACT_ENVIRONMENT = true
-const mounted: Root[] = []
-
-afterEach(() => {
-  for (const root of mounted.splice(0)) act(() => root.unmount())
-  document.body.replaceChildren()
-})
+afterEach(unmountAll)
 
 async function mount(status: GitStatus) {
   const client = {
-    worktreeId: "w1",
     refs: async () => REFS,
+    graph: () => new Promise(() => undefined),
     stashes: async () => ({ stashes: [] }),
     stage: mock(async (_paths: string[]) => undefined),
     commit: mock(async (_message: string, _amend?: boolean) => COMMAND),
   }
-  const workbench = { status, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined, refresh: async () => undefined }
-  const hosted = { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench
-  const store = createAppStore({
-    fetch: async (path) => (path === EVENTS_PATH ? new Promise<Response>(() => undefined) : Response.json([])),
-    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
-    openSocket: () => new Promise(() => undefined),
-    route: { read: () => null, write: () => undefined },
-    schedule: (flush) => queueMicrotask(flush),
-    newPromptId: () => crypto.randomUUID(),
-    setTimeout: () => () => undefined,
-  })
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
-  await router.load()
-  const container = document.createElement("div")
-  document.body.append(container)
-  const root = createRoot(container)
-  mounted.push(root)
-  await act(async () => root.render(
-    <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><TooltipProvider><SourceControl hosted={hosted} /></TooltipProvider></StoreContext.Provider>
-    </RouterContextProvider>
-  ))
+  await mountSourceControl(client, status)
   return client
 }
 

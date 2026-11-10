@@ -1,0 +1,126 @@
+import { cn } from "cn"
+import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, TagIcon } from "lucide-react"
+
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { SHORT_HASH } from "../../model"
+import type { CommitDetail } from "../../schema"
+import { StatusLetter } from "../parts"
+import { badgeRefs, relativeTime, type Ref } from "./format"
+import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
+import type { GraphItem } from "./use-graph"
+
+const HOVER_DELAY = 500
+export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
+
+export type CommitActions = {
+  copyId: () => void
+  copyMessage: () => void
+  checkout: () => void
+  branch: () => void
+  tag: () => void
+  cherryPick: () => void
+}
+
+export function Lanes({ width, paths, cx, circles }: { width: number; paths: GraphPath[]; cx?: number; circles?: RowGraph["circles"] }) {
+  return <svg aria-hidden width={width} height={ROW_HEIGHT} className="shrink-0">
+    {paths.map((path, index) => <path key={index} d={path.d} fill="none" stroke={paint(path.color)} strokeWidth={1} strokeLinecap="round" />)}
+    {cx !== undefined && circles?.map((circle, index) => <circle key={index} cx={cx} cy={ROW_HEIGHT / 2} r={circle.r} fill={paint(circle.fill)}
+      stroke={circle.stroke && paint(circle.stroke)} strokeWidth={circle.strokeWidth} strokeDasharray={circle.dashed ? "4 2" : undefined} />)}
+  </svg>
+}
+
+const REF_ICON = { head: GitBranchIcon, branch: GitBranchIcon, remote: CloudIcon, tag: TagIcon }
+
+function Badge({ reference, color }: { reference: Ref; color: string }) {
+  const Icon = REF_ICON[reference.kind]
+  const head = reference.kind === "head"
+  return <span className={cn("flex h-4 min-w-0 shrink items-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none", head && "font-semibold")}
+    style={head ? { backgroundColor: color, borderColor: color, color: "var(--background)" } : { borderColor: color }} title={reference.name}>
+    <Icon className="size-3 shrink-0" style={head ? undefined : { color }} /><span className="truncate">{reference.name}</span>
+  </span>
+}
+
+export function RefBadges({ refs, color }: { refs: readonly Ref[]; color: string }) {
+  const { shown, hidden } = badgeRefs(refs)
+  if (!shown) return null
+  return <span className="flex max-w-[45%] min-w-0 shrink-0 items-center gap-1">
+    <Badge reference={shown} color={color} />
+    {hidden.length > 0 && <Tooltip>
+      <TooltipTrigger asChild><span className="h-4 shrink-0 rounded-full border px-1.5 text-[11px] leading-[14px]" style={{ borderColor: color }}>+{hidden.length}</span></TooltipTrigger>
+      <TooltipContent className="flex-col items-start">{hidden.map(ref => <span key={`${ref.kind}:${ref.name}`}>{ref.name}</span>)}</TooltipContent>
+    </Tooltip>}
+  </span>
+}
+
+type CommitRowProps = {
+  item: GraphItem
+  graph: RowGraph
+  label?: string
+  expanded?: boolean
+  toggle?: () => void
+  detail?: CommitDetail
+  loadDetail: () => void
+  actions?: CommitActions
+}
+
+/** A commit, or the incoming or outgoing changes, on the graph. A commit
+ * shows its details on hover and its commands on right-click. */
+export function CommitRow({ item: { row, commit }, graph, label, expanded, toggle, detail, loadDetail, actions }: CommitRowProps) {
+  const color = paint(row.color)
+  const summary = commit?.summary ?? label
+  const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
+    className={cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring", expanded && "bg-accent/60")}
+    onClick={toggle} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
+    <Lanes {...graph} />
+    <span className={cn("min-w-0 shrink truncate", !commit && "italic text-muted-foreground")}>{summary}</span>
+    {commit && <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>}
+    {commit ? <RefBadges refs={commit.refs} color={color} /> : <span className="flex-1" />}
+  </div>
+  if (!commit || !actions) return line
+  return <ContextMenu>
+    <HoverCard openDelay={HOVER_DELAY} closeDelay={0} onOpenChange={open => { if (open) loadDetail() }}>
+      <ContextMenuTrigger asChild><HoverCardTrigger asChild>{line}</HoverCardTrigger></ContextMenuTrigger>
+      <HoverCardContent side="right" align="start" className="w-80 space-y-2 text-xs">
+        <p className="font-medium break-words whitespace-pre-wrap">{[commit.summary, commit.body].filter(Boolean).join("\n\n")}</p>
+        <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
+        <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
+        {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
+        <p className="flex items-center gap-2">
+          <code>{commit.id.slice(0, SHORT_HASH)}</code>
+          <button className="inline-flex items-center gap-1 rounded px-1 hover:bg-accent" onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>
+          {detail && <span className="ml-auto text-muted-foreground">{detail.files.length} {detail.files.length === 1 ? "file" : "files"}, <span className="text-(--git-added)">+{sum(detail, "additions")}</span> <span className="text-destructive">−{sum(detail, "deletions")}</span></span>}
+        </p>
+      </HoverCardContent>
+    </HoverCard>
+    <ContextMenuContent className="w-52">
+      <ContextMenuItem onSelect={actions.copyId}>Copy Commit ID</ContextMenuItem>
+      <ContextMenuItem onSelect={actions.copyMessage}>Copy Message</ContextMenuItem>
+      <ContextMenuSeparator />
+      <ContextMenuItem onSelect={actions.checkout}>Checkout (Detached)…</ContextMenuItem>
+      <ContextMenuItem onSelect={actions.branch}>Create Branch…</ContextMenuItem>
+      <ContextMenuItem onSelect={actions.tag}>Create Tag…</ContextMenuItem>
+      <ContextMenuItem onSelect={actions.cherryPick}>Cherry Pick…</ContextMenuItem>
+    </ContextMenuContent>
+  </ContextMenu>
+}
+
+function sum(detail: CommitDetail, key: "additions" | "deletions"): number {
+  return detail.files.reduce((total, file) => total + (file.stats?.[key] ?? 0), 0)
+}
+
+/** A file of an expanded commit, with the commit's lanes running past it. */
+export function CommitFileRow({ file, lanes, depth, open }: { file: CommitDetail["files"][number]; lanes: { width: number; paths: GraphPath[] }; depth: number; open: (pin: boolean) => void }) {
+  const slash = file.path.lastIndexOf("/")
+  return <div role="treeitem" aria-level={2} tabIndex={0} aria-label={`${file.path}, ${file.status}`} title={file.path}
+    className={cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring")}
+    onClick={() => open(false)} onDoubleClick={() => open(true)} onKeyDown={event => { if (event.key === "Enter") open(true) }}>
+    <Lanes {...lanes} />
+    <span style={{ width: depth }} className="shrink-0" />
+    <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+    <span className={cn("shrink-0 truncate", file.status === "D" && "line-through")}>{file.path.slice(slash + 1)}</span>
+    <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{slash < 0 ? "" : file.path.slice(0, slash)}</span>
+    <StatusLetter status={file.status} />
+  </div>
+}

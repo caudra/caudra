@@ -1,0 +1,61 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+
+import type { workbenchClient } from "../../client"
+import { errorMessage } from "../../model"
+import type { GitGraph, GraphQuery } from "../../schema"
+import type { GraphRow } from "./lanes"
+
+export const PAGE = 100
+const MAX_PAGE = 200
+
+export type GraphCommit = GitGraph["commits"][number]
+/** A row of the graph and its commit, which an incoming or outgoing row lacks. */
+export type GraphItem = { row: GraphRow; commit: GraphCommit | null }
+export type GraphState = {
+  items: GraphItem[]
+  next: number | null
+  head: string | null
+  upstream: GitGraph["upstream"]
+  loading: boolean
+  error: string | null
+}
+
+const EMPTY: GraphState = { items: [], next: null, head: null, upstream: null, loading: true, error: null }
+
+function items(page: GitGraph): GraphItem[] {
+  const commits = new Map(page.commits.map(commit => [commit.id, commit]))
+  return page.layout.rows.map(row => ({ row, commit: row.id === null ? null : commits.get(row.id) ?? null }))
+}
+
+/** The graph of `query`, a page at a time. A change of `reload` reads it
+ * again from the top, as many commits as were shown, so the scroll stays. */
+export function useGraph(client: ReturnType<typeof workbenchClient>, query: GraphQuery, reload: string) {
+  const [state, setState] = useState(EMPTY)
+  const request = useRef(0)
+  const shown = useRef(0)
+  const key = JSON.stringify(query)
+  const shownKey = useRef(key)
+  useEffect(() => {
+    const id = ++request.current
+    if (shownKey.current === key) setState(previous => ({ ...previous, loading: true, error: null }))
+    else { shownKey.current = key; shown.current = 0; setState(EMPTY) }
+    const limit = Math.min(MAX_PAGE, Math.max(PAGE, shown.current))
+    client.graph({ ...query, offset: 0, limit }).then(page => {
+      if (id !== request.current) return
+      const next = items(page)
+      shown.current = page.commits.length
+      setState({ items: next, next: page.next, head: page.head, upstream: page.upstream, loading: false, error: null })
+    }, error => { if (id === request.current) setState(previous => ({ ...previous, loading: false, error: errorMessage(error) })) })
+  }, [client, key, reload])
+  const more = useCallback(() => {
+    if (state.loading || state.next === null) return
+    const id = ++request.current
+    setState(previous => ({ ...previous, loading: true }))
+    client.graph({ ...query, offset: state.next, limit: PAGE }).then(page => {
+      if (id !== request.current) return
+      shown.current += page.commits.length
+      setState(previous => ({ ...previous, items: [...previous.items, ...items(page)], next: page.next, loading: false }))
+    }, error => { if (id === request.current) setState(previous => ({ ...previous, loading: false, error: errorMessage(error) })) })
+  }, [client, key, state.loading, state.next])
+  return { ...state, more }
+}
