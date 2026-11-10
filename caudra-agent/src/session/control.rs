@@ -35,6 +35,7 @@ use crate::headless::{GuideError, RewindError, TitleError};
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
 use crate::session::changes::RestoreReport;
+use crate::session::query::{QueryAnswer, Revisioned, SessionQuery};
 use crate::session::turn::ModelSlot;
 use crate::session_fork::BeforePrompt;
 use crate::types::Answerer;
@@ -171,6 +172,8 @@ pub enum UnsupportedControl {
     Vacate,
     #[error("save a controller's draft and unsent work")]
     ClientState,
+    #[error("read what the session's runtime holds")]
+    Query,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -952,6 +955,11 @@ pub enum SessionCommand {
     /// Takes what a controller spent for the session outside its runs as the session's own
     /// side spend.
     ClientSpend(Box<ClientSpend>),
+    /// Reads what the session's runtime holds, answered with the revision it read.
+    Query {
+        query: SessionQuery,
+        reply: ControlReply<Revisioned<QueryAnswer>>,
+    },
 }
 
 /// What a controller spent for its session outside the session's runs, such as `/extract`,
@@ -1184,6 +1192,7 @@ impl SessionCommand {
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
             Self::Vacate { .. } => UnsupportedControl::Vacate,
             Self::SaveClientState { .. } | Self::ClientSpend(_) => UnsupportedControl::ClientState,
+            Self::Query { .. } => UnsupportedControl::Query,
         }
     }
 
@@ -1218,6 +1227,7 @@ impl SessionCommand {
             | Self::Vacate { reply, .. }
             | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
             Self::Answer { reply, .. } | Self::RunLearner { reply } => reply.send(Err(error)),
+            Self::Query { reply, .. } => reply.send(Err(error)),
             Self::ClientSpend(_) => {}
         }
     }

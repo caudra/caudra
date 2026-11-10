@@ -3,20 +3,23 @@
 //! question continues, the context gauge and the tools preview.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(debug_assertions)]
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::{AgentConfig, ModelPolicy, ProfileToolPolicy};
+use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::Provider;
-use caudra_providers::{CacheKey, Model, RequestOptions, ThinkingConfig};
+use caudra_providers::{CacheKey, Model, ModelPurpose, RequestOptions, ThinkingConfig};
 #[cfg(debug_assertions)]
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use serde_json::Value;
 use tracing::warn;
 
+use super::query::{Revisioned, ToolsPreviewSelection};
 use super::sender::EnvelopeSender;
 use super::turn::{
     BoundPrefix, ModelSlot, PrefixHook, PreparedTurn, RemoteRefresh, ToolSurface, TurnAssembler,
@@ -30,7 +33,7 @@ use crate::context::{
 };
 use crate::learning::runner::Spend;
 use crate::learning::{Learner, LearnerDeps, LearnerHandle};
-use crate::mcp::McpSession;
+use crate::mcp::{McpSession, McpSnapshot};
 use crate::memory::compactor::{Ledger, Pump};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile, TaskProfileBindings};
@@ -45,6 +48,9 @@ use crate::{AgentMode, AnswerBroker, CancelToken, EventSender, History};
 
 const CWD_VAR: &str = "{cwd}";
 const TASK_CONTEXT_UNAVAILABLE: &str = "Remote project context unavailable for task continuation";
+
+/// Counts every tools preview any source answered, so a later answer always reads higher.
+static PREVIEW_REVISIONS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(debug_assertions)]
 static CONTEXT_GATES: Gates = Gates::new();
@@ -80,6 +86,8 @@ pub struct BtwPrompt {
     pub profile: Option<Arc<SystemPromptProfile>>,
     /// The plan the run works on, which a side question reads.
     pub plan: Option<PlanTarget>,
+    /// How many prompts its publisher stored, this one included.
+    pub revision: u64,
 }
 
 impl BtwPrompt {
@@ -121,6 +129,7 @@ impl From<&RequestPrefix> for BtwPrompt {
             opts: prefix.opts.clone(),
             profile: None,
             plan: prefix.plan.clone(),
+            revision: 0,
         }
     }
 }
@@ -148,6 +157,7 @@ impl PrefixPublisher {
                 opts: RequestOptions::default(),
                 profile: None,
                 plan: None,
+                revision: 0,
             })),
             main: MainPrefix::default(),
             cache_key,
@@ -171,6 +181,7 @@ impl PrefixPublisher {
                 opts: prefix.opts,
                 profile: prefix.profile,
                 plan,
+                revision: 0,
             });
         })
     }
@@ -203,10 +214,12 @@ impl PrefixPublisher {
                 .mode()
                 .plan_target()
                 .or_else(|| assembler.plan().cloned()),
+            revision: 0,
         });
     }
 
-    fn store(&self, prompt: BtwPrompt) {
+    fn store(&self, mut prompt: BtwPrompt) {
+        prompt.revision = self.prompt.load().revision + 1;
         self.main
             .store(Some(Arc::new(prompt.request(self.cache_key.clone()))));
         self.prompt.store(Arc::new(prompt));
@@ -571,6 +584,44 @@ pub struct ToolsPreviewSource {
     workflows_available: bool,
     background_available: bool,
     pub mcp: Option<McpSession>,
+    /// The preview it answered last, which it answers again until what it read moves.
+    previewed: Mutex<Option<Previewed>>,
+}
+
+/// What a tools preview read, which a later selection reads again only when it moved.
+#[derive(PartialEq)]
+struct PreviewKey {
+    mode: AgentMode,
+    session_plan: bool,
+    chat_model: String,
+    model: String,
+    bindings: [Option<Binding>; ModelPurpose::ALL.len()],
+    window: u32,
+    thinking: ThinkingConfig,
+    cwd: String,
+    registry_revision: u64,
+}
+
+impl PreviewKey {
+    fn of(selection: &ToolsPreviewSelection, registry: &ToolRegistry) -> Self {
+        Self {
+            mode: selection.mode.clone(),
+            session_plan: selection.session_plan,
+            chat_model: selection.chat_model.spec(),
+            model: selection.model.spec(),
+            bindings: ModelPurpose::ALL.map(model_registry::binding),
+            window: selection.model.context_window,
+            thinking: selection.thinking.clone(),
+            cwd: selection.cwd.clone(),
+            registry_revision: registry.authority_snapshot().revision(),
+        }
+    }
+}
+
+struct Previewed {
+    key: PreviewKey,
+    mcp: Option<Arc<McpSnapshot>>,
+    answer: Revisioned<Option<Arc<ContextSnapshot>>>,
 }
 
 impl ToolsPreviewSource {
@@ -586,6 +637,7 @@ impl ToolsPreviewSource {
             workflows_available: assembler.workflows_available(),
             background_available: base.background.is_some(),
             mcp: assembler.mcp().cloned(),
+            previewed: Mutex::default(),
         }
     }
 
@@ -606,11 +658,60 @@ impl ToolsPreviewSource {
             workflows_available: false,
             background_available: false,
             mcp: None,
+            previewed: Mutex::default(),
         }
     }
 
     pub fn profile_name(&self) -> &str {
         &self.profile_name
+    }
+
+    /// What the next user message would carry under `selection`, read again only once the
+    /// selection, the registry, the model bindings or MCP moved. Nothing under a profile this
+    /// source is not bound to.
+    pub fn preview(
+        &self,
+        selection: &ToolsPreviewSelection,
+    ) -> Revisioned<Option<Arc<ContextSnapshot>>> {
+        if selection.profile != *self.profile_name {
+            return Revisioned {
+                revision: PREVIEW_REVISIONS.fetch_add(1, Ordering::AcqRel) + 1,
+                value: None,
+            };
+        }
+        let key = PreviewKey::of(selection, &self.registry);
+        let mcp = self.mcp.as_ref().map(|mcp| mcp.reader().load_full());
+        let mut previewed = self
+            .previewed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = previewed.as_ref().filter(|held| {
+            held.key == key
+                && match (&held.mcp, &mcp) {
+                    (Some(held), Some(current)) => Arc::ptr_eq(held, current),
+                    (held, current) => held.is_none() && current.is_none(),
+                }
+        }) {
+            return held.answer.clone();
+        }
+        let snapshot = self.snapshot(
+            &selection.model,
+            &selection.chat_model,
+            &selection.thinking,
+            &selection.mode,
+            selection.session_plan,
+            &selection.cwd,
+        );
+        let answer = Revisioned {
+            revision: PREVIEW_REVISIONS.fetch_add(1, Ordering::AcqRel) + 1,
+            value: Some(Arc::new(snapshot)),
+        };
+        *previewed = Some(Previewed {
+            key,
+            mcp,
+            answer: answer.clone(),
+        });
+        answer
     }
 
     fn definitions(

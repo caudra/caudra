@@ -7,6 +7,7 @@ pub mod events;
 pub mod goal;
 pub mod peer_steward;
 pub mod persist;
+pub mod query;
 pub mod queue;
 mod resources;
 pub mod restore_guard;

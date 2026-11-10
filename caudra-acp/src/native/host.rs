@@ -859,7 +859,7 @@ mod tests {
     use crate::native::{OperationLedger, Settled};
     use crate::test_support::OFFLINE_SPEC;
 
-    const SESSION_COMMANDS: usize = 31;
+    const SESSION_COMMANDS: usize = 32;
     const QUEUE_REQUESTS: usize = 14;
     const CONTROLLER_LABEL: &str = "remote laptop";
     const PROMPT: &str = "rename foo to bar";
@@ -988,6 +988,7 @@ mod tests {
             Kind::AutomationSignal => Row::Remote(Op::AutomationSignal {
                 signal: WireAutomationSignal::Pause,
             }),
+            Kind::Query => Row::HostOnly("answered on the host until the native query lands"),
             Kind::Vacate => Row::HostOnly("a local worktree removal (C3)"),
             Kind::SaveClientState => {
                 Row::HostOnly("only the controller that opened the slot saves its state (N4)")
@@ -1267,7 +1268,8 @@ mod tests {
                 }
                 SessionCommand::SendInput { .. }
                 | SessionCommand::Vacate { .. }
-                | SessionCommand::SaveClientState { .. } => panic!("{HOST_ONLY_REACHED}"),
+                | SessionCommand::SaveClientState { .. }
+                | SessionCommand::Query { .. } => panic!("{HOST_ONLY_REACHED}"),
             }
         }
 

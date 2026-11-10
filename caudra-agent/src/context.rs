@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use arc_swap::ArcSwapOption;
@@ -18,6 +19,7 @@ use crate::code::hosted::hosted_module;
 use crate::mcp::{McpSession, McpToolStatus};
 use crate::memory::tree::Block;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, TaskProfileBindings};
+use crate::session::query::Revisioned;
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::native::{memory, skill};
 use crate::tools::{
@@ -78,6 +80,8 @@ pub struct ContextStore {
     snapshots: Keyed<Arc<ContextSnapshot>>,
     prefixes: Keyed<Arc<RequestPrefix>>,
     live_histories: Keyed<SharedHistory>,
+    /// Counts the snapshots and prefixes published, each under the lock it wrote.
+    revision: Arc<AtomicU64>,
 }
 
 impl ContextStore {
@@ -96,9 +100,37 @@ impl ContextStore {
         read(&self.snapshots).get(key).cloned()
     }
 
+    /// [`Self::latest`], with the revision of the store it read.
+    pub fn latest_at(&self, key: &ContextKey) -> Revisioned<Option<Arc<ContextSnapshot>>> {
+        let snapshots = read(&self.snapshots);
+        Revisioned {
+            revision: self.revision.load(Ordering::Acquire),
+            value: snapshots.get(key).cloned(),
+        }
+    }
+
     /// Kept after the task ends, so a finished task's prefix is still warm.
     pub fn request_prefix(&self, key: &ContextKey) -> Option<Arc<RequestPrefix>> {
         read(&self.prefixes).get(key).cloned()
+    }
+
+    /// [`Self::request_prefix`], with the revision of the store it read.
+    pub fn request_prefix_at(&self, key: &ContextKey) -> Revisioned<Option<Arc<RequestPrefix>>> {
+        let prefixes = read(&self.prefixes);
+        Revisioned {
+            revision: self.revision.load(Ordering::Acquire),
+            value: prefixes.get(key).cloned(),
+        }
+    }
+
+    fn written<T>(
+        &self,
+        map: &RwLock<HashMap<ContextKey, T>>,
+        change: impl FnOnce(&mut HashMap<ContextKey, T>),
+    ) {
+        let mut entries = write(map);
+        change(&mut entries);
+        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The transcript of a task that is open right now.
@@ -119,19 +151,25 @@ impl ContextPublisher {
     }
 
     pub fn publish(&self, snapshot: ContextSnapshot) {
-        write(&self.store.snapshots).insert(self.key.clone(), Arc::new(snapshot));
+        self.store.written(&self.store.snapshots, |snapshots| {
+            snapshots.insert(self.key.clone(), Arc::new(snapshot));
+        });
     }
 
     /// Publishes `snapshot` only while nothing describes this key yet, so a
     /// snapshot counted off the caller's thread never replaces a newer one.
     pub fn publish_if_absent(&self, snapshot: ContextSnapshot) {
-        write(&self.store.snapshots)
-            .entry(self.key.clone())
-            .or_insert_with(|| Arc::new(snapshot));
+        self.store.written(&self.store.snapshots, |snapshots| {
+            snapshots
+                .entry(self.key.clone())
+                .or_insert_with(|| Arc::new(snapshot));
+        });
     }
 
     pub fn publish_prefix(&self, prefix: RequestPrefix) {
-        write(&self.store.prefixes).insert(self.key.clone(), Arc::new(prefix));
+        self.store.written(&self.store.prefixes, |prefixes| {
+            prefixes.insert(self.key.clone(), Arc::new(prefix));
+        });
     }
 
     /// Lists `mirror` under this key until the guard drops.

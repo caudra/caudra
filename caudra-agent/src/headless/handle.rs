@@ -66,6 +66,7 @@ use crate::session::control::{
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{SessionWriter, acknowledged};
+use crate::session::query::QuerySources;
 use crate::session::queue::QueueReceiver;
 use crate::session::restore_guard::{RestoreGuard, TurnHold};
 use crate::session::session_queue::{SessionQueue, drafted_input};
@@ -468,6 +469,14 @@ impl InteractiveHandle {
             }
             SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
+            SessionCommand::Query { query, reply } => reply.send(Ok(QuerySources {
+                context: &self.context,
+                tools_preview: &self.tools_preview,
+                btw_prompt: self.btw_prompt.load_full(),
+                subagent_history: &self.shares.subagent_history,
+                permissions: &self.permissions,
+            }
+            .answer(query))),
             SessionCommand::CancelRun { target, reply } => reply.send(Ok(self.cancel_run(target))),
             SessionCommand::Conversation {
                 task_id: Some(task_id),
@@ -718,7 +727,8 @@ impl InteractiveHandle {
             | UnsupportedControl::Mcp
             | UnsupportedControl::Fork
             | UnsupportedControl::Vacate
-            | UnsupportedControl::ClientState => true,
+            | UnsupportedControl::ClientState
+            | UnsupportedControl::Query => true,
         };
         if supported {
             Ok(())
@@ -987,6 +997,7 @@ impl InteractiveHandle {
                 opts: RequestOptions::default(),
                 profile: None,
                 plan: None,
+                revision: 0,
             })),
             shares,
             session_id: SessionRef::from(session_lease.id()),

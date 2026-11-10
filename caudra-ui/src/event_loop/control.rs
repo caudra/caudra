@@ -708,6 +708,7 @@ impl SessionRuntime {
                 }));
             }
             command @ SessionCommand::GuideTask { .. } => self.handles.forward(command),
+            command @ SessionCommand::Query { .. } => self.handles.forward(command),
             SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::RunLearner { reply } => match self.app.prepare_learner_run() {
                 Ok(()) => self.handles.forward(SessionCommand::RunLearner { reply }),

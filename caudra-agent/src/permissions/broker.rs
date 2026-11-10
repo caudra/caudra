@@ -1,4 +1,5 @@
 use super::{AutopilotNote, PermissionAnswer, PermissionManager, PermissionRequest};
+use crate::session::query::Revisioned;
 use crate::types::Answerer;
 use crate::{AgentEvent, CancelToken, CancelTrigger, EventSender};
 use event_listener::Event;
@@ -18,6 +19,8 @@ pub(super) struct PermissionBroker {
     pub(super) changed: Event,
     pub(super) passive_revision: AtomicU64,
     pub(super) passive_changed: Event,
+    /// Counts every hold of `pending`, so a read of it is ordered after each change before it.
+    pending_revision: AtomicU64,
 }
 
 impl PermissionBroker {
@@ -153,10 +156,12 @@ impl PermissionManager {
     pub(super) fn pending(
         &self,
     ) -> MutexGuard<'_, HashMap<u64, HashMap<String, PendingPermission>>> {
-        self.broker.pending.lock().unwrap_or_else(|error| {
+        let pending = self.broker.pending.lock().unwrap_or_else(|error| {
             warn!("permission request mutex was poisoned, recovering");
             error.into_inner()
-        })
+        });
+        self.broker.pending_revision.fetch_add(1, Ordering::AcqRel);
+        pending
     }
 
     pub(super) fn notify_policy_changed(&self, source_request_id: &str) {
@@ -269,10 +274,19 @@ impl PermissionManager {
     }
 
     pub fn pending_request(&self, request_id: &str) -> Option<PermissionRequest> {
-        self.pending()
-            .get(&self.id)
-            .and_then(|requests| requests.get(request_id))
-            .map(|pending| pending.request.clone())
+        self.pending_request_at(request_id).value
+    }
+
+    /// [`Self::pending_request`], with the revision of the pending requests it read.
+    pub fn pending_request_at(&self, request_id: &str) -> Revisioned<Option<PermissionRequest>> {
+        let pending = self.pending();
+        Revisioned {
+            revision: self.broker.pending_revision.load(Ordering::Acquire),
+            value: pending
+                .get(&self.id)
+                .and_then(|requests| requests.get(request_id))
+                .map(|pending| pending.request.clone()),
+        }
     }
 }
 
