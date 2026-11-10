@@ -6,7 +6,8 @@ use caudra_storage::sessions::PermissionMode;
 use caudra_workspace::PlanRef;
 use serde::Serialize;
 
-use crate::session::control::QueueListing;
+use crate::agent::aside::{AsideChange, AsideEvent};
+use crate::session::control::{Controller, QueueListing};
 use crate::tools::native::plan::PlanWriteResult;
 use crate::types::{AgentEvent, AutopilotEvent, Envelope};
 use crate::{AgentMode, GoalSnapshot};
@@ -76,6 +77,19 @@ pub struct SessionState {
     pub plan: Option<PlanWriteResult>,
     /// Questions and permission prompts nobody answered yet, oldest first.
     pub pending_asks: Vec<PendingAsk>,
+    /// Side questions still being answered, oldest first.
+    pub asides: Vec<OpenAside>,
+}
+
+/// A side question whose run has not ended, as its `Started` event told it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAside {
+    pub aside_id: u64,
+    pub thread_id: u64,
+    pub task_id: Option<String>,
+    pub clarifying: bool,
+    pub controller: Option<Controller>,
+    pub question: String,
 }
 
 /// A change one controller made that every other controller shows. Each carries the whole of
@@ -181,7 +195,34 @@ impl SessionState {
                 self.pending_asks
                     .retain(|ask| ask.request_id != *request_id);
             }
+            AgentEvent::Aside(aside) => self.follow_aside(aside),
             _ => {}
+        }
+    }
+
+    fn follow_aside(&mut self, aside: &AsideEvent) {
+        let AsideEvent {
+            aside_id,
+            thread_id,
+            task_id,
+            controller,
+            clarifying,
+            change,
+        } = aside;
+        match change {
+            AsideChange::Started { question } => {
+                self.asides.retain(|open| open.aside_id != *aside_id);
+                self.asides.push(OpenAside {
+                    aside_id: *aside_id,
+                    thread_id: *thread_id,
+                    task_id: task_id.clone(),
+                    clarifying: *clarifying,
+                    controller: controller.clone(),
+                    question: question.clone(),
+                });
+            }
+            AsideChange::Update { .. } => {}
+            AsideChange::Ended { .. } => self.asides.retain(|open| open.aside_id != *aside_id),
         }
     }
 
@@ -221,6 +262,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{SessionGoal, SessionState, SessionStateChange};
+    use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent};
     use crate::types::{
         AgentEvent, Answerer, AutopilotEvent, Envelope, HOST_EVENT_RUN_ID, QuestionEvent,
     };
@@ -229,6 +271,8 @@ mod tests {
     const SECOND_ASK: &str = "second";
     const CONDITION: &str = "the tests pass";
     const ENGAGEMENT: u32 = 3;
+    const FIRST_SIDE: u64 = 1;
+    const SECOND_SIDE: u64 = 2;
 
     fn published(event: AgentEvent) -> Arc<Envelope> {
         Arc::new(Envelope {
@@ -268,6 +312,39 @@ mod tests {
             .map(|ask| ask.request_id.as_str())
             .collect();
         assert_eq!(pending, [SECOND_ASK]);
+    }
+
+    fn aside(aside_id: u64, change: AsideChange) -> Arc<Envelope> {
+        published(AgentEvent::Aside(Box::new(AsideEvent {
+            aside_id,
+            thread_id: aside_id,
+            task_id: None,
+            controller: None,
+            clarifying: false,
+            change,
+        })))
+    }
+
+    #[test]
+    fn an_ended_aside_leaves_the_open_ones() {
+        let mut state = SessionState::default();
+        for aside_id in [FIRST_SIDE, SECOND_SIDE] {
+            state.observe(&aside(
+                aside_id,
+                AsideChange::Started {
+                    question: CONDITION.into(),
+                },
+            ));
+        }
+        state.observe(&aside(
+            FIRST_SIDE,
+            AsideChange::Ended {
+                end: AsideEnd::cancelled(),
+            },
+        ));
+
+        let open: Vec<_> = state.asides.iter().map(|open| open.aside_id).collect();
+        assert_eq!(open, [SECOND_SIDE]);
     }
 
     #[test]

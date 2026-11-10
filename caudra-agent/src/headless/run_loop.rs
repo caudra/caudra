@@ -384,6 +384,7 @@ pub(super) async fn spawn_prepared_session(
             autopilot: autopilot.as_ref().and_then(AutopilotHandle::engagement),
             plan: None,
             pending_asks: Vec::new(),
+            asides: Vec::new(),
         }),
         ..SessionSnapshot::default()
     });

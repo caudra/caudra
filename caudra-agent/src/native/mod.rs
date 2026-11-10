@@ -74,6 +74,7 @@ mod frame;
 mod message;
 mod payload;
 pub mod project;
+mod snapshot;
 
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
 pub use card::{
@@ -98,6 +99,10 @@ pub use payload::{
     WireSubagentProgress,
 };
 pub use project::Project;
+pub use snapshot::{
+    WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry, WireQueueLane,
+    WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,
+};
 
 #[cfg(test)]
 pub(crate) use event::tests::wire_json;

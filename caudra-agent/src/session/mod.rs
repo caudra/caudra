@@ -35,8 +35,8 @@ pub use sidecars::{
     BtwPrompt, PrefixPublisher, SessionSidecars, SharedBtwPrompt, SidecarDeps, ToolsPreviewSource,
 };
 pub use snapshot::{
-    PendingAsk, RunBoundary, SelectedMode, SessionGoal, SessionSelection, SessionSnapshot,
-    SessionState, SessionStateChange,
+    OpenAside, PendingAsk, RunBoundary, SelectedMode, SessionGoal, SessionSelection,
+    SessionSnapshot, SessionState, SessionStateChange,
 };
 pub use turn::{
     BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RemoteRefresh, RunKind, SessionCwd,
