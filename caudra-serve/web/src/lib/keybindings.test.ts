@@ -14,6 +14,14 @@ test.each([
   expect(matchesKey(new KeyboardEvent("keydown", { key: "b", ...modifiers }), "mod+b", mac)).toBe(matched)
 })
 
+test.each([
+  ["mac option letter", { key: "∑", code: "KeyW" }, true],
+  ["non-latin layout", { key: "ц", code: "KeyW" }, true],
+  ["latin letter wins over position", { key: "z", code: "KeyW" }, false],
+] as const)("alt letter shortcut matches %s", (_, keys, matched) => {
+  expect(matchesKey(new KeyboardEvent("keydown", { ...keys, altKey: true }), "alt+w", true)).toBe(matched)
+})
+
 test.each(["input", "textarea", "select", "div"])("typing in %s keeps its own keys", (tag) => {
   const element = document.createElement(tag)
   if (tag === "div") element.setAttribute("contenteditable", "true")

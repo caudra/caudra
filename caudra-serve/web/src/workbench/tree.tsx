@@ -4,20 +4,19 @@ import { cn } from "cn"
 import { MoreHorizontalIcon, PlusIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { CHAT_TAB, worktreeKey } from "@/center/model"
+import { worktreeKey } from "@/center/model"
 import { worktreeFileMention, type Attachment } from "@/composer/draft"
 import { FileTypeIcon } from "@/components/file-icon"
-import { usePhoneLayout } from "@/hooks/use-mobile"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { dirty, projectTree, statusDecorations, type TreeRow } from "./model"
-import { useOpenInTab } from "./open"
+import { useAddToChat, useOpenInTab } from "./open"
 import { Action, Chevron, INDENT, ON_HOVER, ROW, StatusLetter, treeMove, useRowHeight } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
-import { copyText } from "@/lib/clipboard"
+import { copy } from "@/lib/clipboard"
 
 /** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds.
  * A reveal request expands the folders above its file, then selects and scrolls to it once the tree is `shown`. */
@@ -25,14 +24,12 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored } = workbench
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
-  const phone = usePhoneLayout()
   const rowHeight = useRowHeight()
-  const { sessionId, setPanel } = usePanel()
+  const { sessionId } = usePanel()
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd : undefined)
-  const addAttachments = useApp(state => state.addAttachments)
-  const focusTab = useApp(state => state.focusCenterTab)
+  const addAttachment = useAddToChat()
   const addToChat = (attachment: Attachment) => {
-    if (sessionId && addAttachments(sessionId, [attachment])) toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(CHAT_TAB); if (phone) setPanel("chat") } } })
+    addAttachment(attachment)
     setMenu(null)
   }
   const open = (path: string, keep = false) => openInTab.file(worktreeRefOf(worktree), path, { keep })
@@ -142,7 +139,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         <button className="wb-action" onClick={() => create(false)}>New file</button><button className="wb-action" onClick={() => create(true)}>New folder</button>
         {menu !== "root" && <>
           {mention !== undefined && <button className="wb-action" disabled={!mention} onClick={() => { if (mention) addToChat(mention) }}>Add to chat</button>}
-          <button className="wb-action" onClick={() => { void copyText(menu.path).then(() => toast("Path copied")).catch(() => toast.error("Could not copy the path")); setMenu(null) }}>Copy path</button>
+          <button className="wb-action" onClick={() => { copy(menu.path, "Path"); setMenu(null) }}>Copy path</button>
           <button className="wb-action" disabled={hasDrafts(menu.path)} onClick={() => {
             const from = menu.path
             setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: from, action: "Rename", run: async to => {

@@ -1,0 +1,384 @@
+import { Fragment, useContext, useState, type ReactNode } from "react"
+import { useShallow } from "zustand/react/shallow"
+
+import { bulkTargets, closeWaits, plural, useCloseTabs } from "@/center/close-tabs"
+import { useCenter } from "@/center/context"
+import {
+  activeTab,
+  browserProjectKey,
+  groupOf,
+  groupOrder,
+  isPinned,
+  MAX_GROUPS,
+  pinnedCount,
+  worktreeKey,
+  type CenterTab,
+  type CloseScope,
+  type DiffTarget,
+  type Edge,
+  type GroupId,
+  type TabId,
+} from "@/center/model"
+import { worktreeFileMention } from "@/composer/draft"
+import {
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuRadioGroup,
+  ContextMenuRadioItem,
+  ContextMenuSeparator,
+  ContextMenuShortcut,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+} from "@/components/ui/context-menu"
+import {
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+} from "@/components/ui/dropdown-menu"
+import { copy } from "@/lib/clipboard"
+import { shellContext, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
+import { nodeOf, type NodeId } from "@/lib/node"
+import { usePanel } from "@/router"
+import { newTerminalRefusal, StoreContext, terminalKey, useApp, type AppState } from "@/store"
+import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
+import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
+import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
+import { useAddToChat, useOpenInTab } from "@/workbench/open"
+import type { GitStatus } from "@/workbench/schema"
+import { findWorktree, keyOf, useWorktree } from "@/workbench/use-worktree"
+
+export const NOTIFY_ME = "Notify me when terminals ring"
+export const NEW_TERMINAL_HERE = "New terminal here"
+export const LOCAL_ECHO = "Local echo"
+export const PREDICT_LABELS: Record<PredictSetting, string> = {
+  adaptive: "On slow connections",
+  always: "Always",
+  never: "Never",
+}
+export const SCREEN_UPDATES = "Screen updates"
+export const MODE_LABELS: Record<ModeSetting, string> = {
+  adaptive: "On slow connections",
+  raw: "Every byte",
+  sync: "Latest screen",
+}
+export const KEEP_OPEN = "Keep open"
+export const CLOSE_TAB = "Close tab"
+export const SKIPS_PINNED = "Skips pinned tabs"
+export const COPY_PATH = "Copy path"
+export const COPY_RELATIVE_PATH = "Copy relative path"
+export const REVEAL_IN_FILES = "Reveal in Files"
+export const PIN_TAB = "Pin tab"
+export const UNPIN_TAB = "Unpin tab"
+const BULK: { scope: CloseScope; label: string }[] = [
+  { scope: "others", label: "Close others" },
+  { scope: "right", label: "Close to the right" },
+  { scope: "saved", label: "Close saved" },
+  { scope: "all", label: "Close all" },
+]
+const SPLITS: { edge: Edge; label: string }[] = [
+  { edge: "right", label: "Split right" },
+  { edge: "bottom", label: "Split down" },
+  { edge: "left", label: "Split left" },
+  { edge: "top", label: "Split up" },
+]
+const AT_END = Infinity
+
+export type MenuKind = "context" | "dropdown"
+
+interface TabCopy {
+  label: string
+  /** What the toast says was copied. */
+  what: string
+  /** Null while it is unknown. */
+  text: string | null
+  keys?: string
+}
+
+function terminalDirectory(state: AppState, id: number, node: NodeId): string | undefined {
+  return state.terminalStatus[terminalKey(id, node)]?.cwd ?? state.terminals.find((listed) => listed.id === id && nodeOf(listed) === node)?.cwd
+}
+
+/** What a tab's Copy items put on the clipboard. A terminal's path is where
+ * its shell last said it was, else where it started. */
+function tabCopies(state: AppState, tab: CenterTab): TabCopy[] {
+  switch (tab.kind) {
+    case "file":
+    case "diff": {
+      const root = hostedWorkbench(worktreeKey(tab))?.worktree.root ?? findWorktree(state, tab)?.root
+      return [
+        { label: COPY_PATH, what: "Path", text: root === undefined ? null : `${root}/${tab.path}`, keys: TAB_KEYS.copyPath },
+        { label: COPY_RELATIVE_PATH, what: "Relative path", text: tab.path, keys: TAB_KEYS.copyRelativePath },
+      ]
+    }
+    case "terminal":
+      return [{ label: COPY_PATH, what: "Path", text: terminalDirectory(state, tab.id, tab.node) ?? null, keys: TAB_KEYS.copyPath }]
+    case "browser": {
+      const page = state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page)
+      return [{ label: "Copy link address", what: "Link", text: page?.url ?? null }]
+    }
+    case "commit":
+      return [{ label: "Copy commit ID", what: "Commit ID", text: tab.id }]
+    default:
+      return []
+  }
+}
+
+function copyTab(state: AppState, tab: CenterTab, keys: string) {
+  const item = tabCopies(state, tab).find((candidate) => candidate.keys === keys)
+  if (item?.text) copy(item.text, item.what)
+}
+
+/** Which diff shows the changes to `path`: the working tree's, else the staged one. */
+function changeTarget(status: GitStatus | null, path: string): DiffTarget | null {
+  const has = (entries: { path: string }[] | undefined) => entries?.some((entry) => entry.path === path) ?? false
+  if (has(status?.unstaged) || has(status?.untracked) || has(status?.conflicts)) return "working"
+  return has(status?.staged) ? "staged" : null
+}
+
+/** Whether `id` is its pane's preview, which the next file opened there replaces. */
+export function usePreview(id: TabId): boolean {
+  return useApp((state) => {
+    const group = groupOf(state.center, id)
+    return group !== undefined && state.center.groups[group]!.preview === id
+  })
+}
+
+/** The shortcuts for the active pane's shown tab. */
+export function useTabBindings(): Keybinding[] {
+  const store = useContext(StoreContext)!
+  const close = useCloseTabs()
+  const onShown = (run: (state: AppState, id: TabId, tab: CenterTab) => void) => () => {
+    const state = store.getState()
+    const id = activeTab(state.center)
+    run(state, id, state.center.tabs[id]!)
+  }
+  return [
+    {
+      id: "close-tab",
+      keys: TAB_KEYS.close,
+      label: CLOSE_TAB,
+      when: shellContext,
+      run: onShown((state, id) => {
+        if (!isPinned(state.center, id)) return close([id])
+        const unpinned = state.center.groups[state.center.activeGroup]!.recent.find((other) => !isPinned(state.center, other))
+        if (unpinned !== undefined) state.focusCenterTab(unpinned)
+      }),
+    },
+    {
+      id: "close-all-tabs",
+      keys: TAB_KEYS.closeAll,
+      label: "Close all unpinned tabs in the pane",
+      when: shellContext,
+      run: onShown((state, id) => close(bulkTargets(state.center, id, "all"))),
+    },
+    {
+      id: "pin-tab",
+      keys: TAB_KEYS.pin,
+      label: "Pin or unpin tab",
+      when: shellContext,
+      run: onShown((state, id) => (isPinned(state.center, id) ? state.unpinCenterTab(id) : state.pinCenterTab(id))),
+    },
+    {
+      id: "copy-tab-path",
+      keys: TAB_KEYS.copyPath,
+      label: "Copy tab's path",
+      when: shellContext,
+      run: onShown((state, _, tab) => copyTab(state, tab, TAB_KEYS.copyPath)),
+    },
+    {
+      id: "copy-tab-relative-path",
+      keys: TAB_KEYS.copyRelativePath,
+      label: "Copy tab's relative path",
+      when: shellContext,
+      run: onShown((state, _, tab) => copyTab(state, tab, TAB_KEYS.copyRelativePath)),
+    },
+  ]
+}
+
+/** The tab menu and the pane's actions menu, in groups: close, copy, files,
+ * keep and pin, split and move, then a terminal's own items. */
+export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: MenuKind }) {
+  const { flat } = useCenter()
+  const context = kind === "context"
+  const Item = context ? ContextMenuItem : DropdownMenuItem
+  const Separator = context ? ContextMenuSeparator : DropdownMenuSeparator
+  const Hint = context ? ContextMenuShortcut : DropdownMenuShortcut
+  const Note = context ? ContextMenuLabel : DropdownMenuLabel
+  const store = useContext(StoreContext)!
+  const tab = useApp((state) => state.center.tabs[id])
+  const lone = useApp((state) => state.center.groups[group]?.tabs.length === 1)
+  const others = useApp(useShallow((state) => groupOrder(state.center.root)))
+  const counts = useApp(useShallow((state) => BULK.map(({ scope }) => bulkTargets(state.center, id, scope).length)))
+  const pinnedHere = useApp((state) => state.center.groups[group] !== undefined && pinnedCount(state.center.groups[group]) > 0)
+  const pinned = useApp((state) => isPinned(state.center, id))
+  const split = useApp((state) => state.splitCenterTab)
+  const move = useApp((state) => state.moveCenterTab)
+  const keep = useApp((state) => state.keepCenterTab)
+  const pin = useApp((state) => state.pinCenterTab)
+  const unpin = useApp((state) => state.unpinCenterTab)
+  const preview = usePreview(id)
+  const close = useCloseTabs()
+  if (tab === undefined) return null
+  const copies = tabCopies(store.getState(), tab)
+  const full = others.length >= MAX_GROUPS
+  const sections: ReactNode[] = [
+    <>
+      {tab.kind !== "chat" && (
+        <Item disabled={closeWaits(tab)} onSelect={() => close([id])}>
+          {CLOSE_TAB}
+          <Hint>{TAB_KEYS.close}</Hint>
+        </Item>
+      )}
+      {BULK.map(({ scope, label }, index) => (
+        <Item key={scope} disabled={counts[index] === 0} onSelect={() => close(bulkTargets(store.getState().center, id, scope))}>
+          {label}
+          <Hint>{scope === "all" ? `${plural(counts[index]!, "tab")} · ${TAB_KEYS.closeAll}` : plural(counts[index]!, "tab")}</Hint>
+        </Item>
+      ))}
+      {pinnedHere && <Note className="font-normal">{SKIPS_PINNED}</Note>}
+    </>,
+    copies.length > 0 &&
+      copies.map((item) => (
+        <Item key={item.label} disabled={item.text === null} onSelect={() => item.text !== null && copy(item.text, item.what)}>
+          {item.label}
+          {item.keys && <Hint>{item.keys}</Hint>}
+        </Item>
+      )),
+    (tab.kind === "file" || tab.kind === "diff") && <FileItems tab={tab} kind={kind} />,
+    <>
+      {preview && <Item onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
+      <Item onSelect={() => (pinned ? unpin(id) : pin(id))}>
+        {pinned ? UNPIN_TAB : PIN_TAB}
+        <Hint>{TAB_KEYS.pin}</Hint>
+      </Item>
+    </>,
+    !flat && (
+      <>
+        {SPLITS.map(({ edge, label }) => (
+          <Item key={edge} disabled={lone || full} onSelect={() => split(id, group, edge)}>
+            {label}
+          </Item>
+        ))}
+        {others.map(
+          (other, index) =>
+            other !== group && (
+              <Item key={other} onSelect={() => move(id, other, AT_END)}>
+                Move to pane {index + 1}
+              </Item>
+            )
+        )}
+      </>
+    ),
+    tab.kind === "terminal" && <TerminalItems id={tab.id} node={tab.node} kind={kind} />,
+  ]
+  return sections
+    .filter((section) => section !== false)
+    .map((section, index) => (
+      <Fragment key={index}>
+        {index > 0 && <Separator />}
+        {section}
+      </Fragment>
+    ))
+}
+
+/** A file's or a diff's place in Files and in Git, and the chat's link to it. */
+function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "diff" }>; kind: MenuKind }) {
+  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const { sessionId, setPanel } = usePanel()
+  const cwd = useApp((state) => (sessionId ? state.sessions[sessionId]?.cwd : undefined))
+  const reveal = useApp((state) => state.revealInFiles)
+  const open = useOpenInTab()
+  const addToChat = useAddToChat()
+  const current = useWorktree()
+  const hosted = useHostedWorkbench(worktreeKey(tab))
+  const changes = tab.kind === "file" ? changeTarget(hosted?.workbench.status ?? null, tab.path) : null
+  const mention = cwd && hosted ? worktreeFileMention(cwd, hosted.worktree.root, tab.path) : null
+  return (
+    <>
+      <Item
+        disabled={current === null || keyOf(current) !== worktreeKey(tab)}
+        onSelect={() => {
+          reveal(tab, tab.path)
+          setPanel("files")
+        }}
+      >
+        {REVEAL_IN_FILES}
+      </Item>
+      {changes !== null && <Item onSelect={() => open.diff(tab, tab.path, changes)}>Open changes</Item>}
+      {tab.kind === "diff" && <Item onSelect={() => open.file(tab, tab.path)}>Open file</Item>}
+      {sessionId !== null && (
+        <Item disabled={mention === null} onSelect={() => mention && addToChat(mention)}>
+          Add to chat
+        </Item>
+      )}
+    </>
+  )
+}
+
+/** Whether the browser may still be asked to show notifications. */
+function mayAskToNotify(): boolean {
+  return typeof Notification !== "undefined" && Notification.permission === "default"
+}
+
+/** A terminal tab's own items: a new terminal where its shell is, the
+ * one-time request to notify when a hidden terminal rings or notifies,
+ * when every terminal shows typing before the shell echoes it, and when it
+ * shows the latest screen rather than every byte. */
+function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
+  const context = kind === "context"
+  const Item = context ? ContextMenuItem : DropdownMenuItem
+  const Sub = context ? ContextMenuSub : DropdownMenuSub
+  const SubTrigger = context ? ContextMenuSubTrigger : DropdownMenuSubTrigger
+  const SubContent = context ? ContextMenuSubContent : DropdownMenuSubContent
+  const RadioGroup = context ? ContextMenuRadioGroup : DropdownMenuRadioGroup
+  const RadioItem = context ? ContextMenuRadioItem : DropdownMenuRadioItem
+  const predict = useApp((state) => state.terminalPredict)
+  const setPredict = useApp((state) => state.setTerminalPredict)
+  const mode = useApp((state) => state.terminalMode)
+  const setMode = useApp((state) => state.setTerminalMode)
+  const cwd = useApp((state) => terminalDirectory(state, id, node))
+  const refusal = useApp((state) => newTerminalRefusal(state, node))
+  const openTerminal = useApp((state) => state.openTerminal)
+  const [askToNotify, setAskToNotify] = useState(mayAskToNotify)
+  return (
+    <>
+      <Item disabled={cwd === undefined || refusal !== null} onSelect={() => cwd !== undefined && void openTerminal(cwd, undefined, node)}>
+        {NEW_TERMINAL_HERE}
+      </Item>
+      {askToNotify && (
+        <Item onSelect={() => void Notification.requestPermission().finally(() => setAskToNotify(mayAskToNotify()))}>{NOTIFY_ME}</Item>
+      )}
+      <Sub>
+        <SubTrigger>{LOCAL_ECHO}</SubTrigger>
+        <SubContent>
+          <RadioGroup value={predict} onValueChange={(value) => setPredict(PREDICT_SETTINGS.find((setting) => setting === value) ?? predict)}>
+            {PREDICT_SETTINGS.map((setting) => (
+              <RadioItem key={setting} value={setting}>
+                {PREDICT_LABELS[setting]}
+              </RadioItem>
+            ))}
+          </RadioGroup>
+        </SubContent>
+      </Sub>
+      <Sub>
+        <SubTrigger>{SCREEN_UPDATES}</SubTrigger>
+        <SubContent>
+          <RadioGroup value={mode} onValueChange={(value) => setMode(MODE_SETTINGS.find((setting) => setting === value) ?? mode)}>
+            {MODE_SETTINGS.map((setting) => (
+              <RadioItem key={setting} value={setting}>
+                {MODE_LABELS[setting]}
+              </RadioItem>
+            ))}
+          </RadioGroup>
+        </SubContent>
+      </Sub>
+    </>
+  )
+}

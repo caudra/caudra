@@ -1,4 +1,7 @@
-import type { DiffTarget, WorktreeRef } from "@/center/model"
+import { toast } from "sonner"
+
+import { CHAT_TAB, type DiffTarget, type WorktreeRef } from "@/center/model"
+import type { Attachment } from "@/composer/draft"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
@@ -21,5 +24,16 @@ export function useOpenInTab() {
     diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { openDiff(worktree, path, target, options); show() },
     graph: (worktree: WorktreeRef, commit?: string) => { openGraph(worktree, commit); show() },
     commit: (worktree: WorktreeRef, id: string) => { openCommit(worktree, id); show() },
+  }
+}
+
+/** Adds `attachment` to the open session's draft, with a toast that shows the chat. */
+export function useAddToChat() {
+  const phone = usePhoneLayout()
+  const { sessionId, setPanel } = usePanel()
+  const addAttachments = useApp(state => state.addAttachments)
+  const focusTab = useApp(state => state.focusCenterTab)
+  return (attachment: Attachment) => {
+    if (sessionId && addAttachments(sessionId, [attachment])) toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(CHAT_TAB); if (phone) setPanel("chat") } } })
   }
 }

@@ -1,7 +1,5 @@
-import { toast } from "sonner"
-
 import type { WorktreeRef } from "@/center/model"
-import { copyText } from "@/lib/clipboard"
+import { copy } from "@/lib/clipboard"
 import { WorkbenchError } from "../../client"
 import type { ActionDialog } from "../../dialogs"
 import { SHORT_HASH } from "../../model"
@@ -79,10 +77,6 @@ export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktre
     openAt: path => openInTab.diff(worktree, path, "revision", { keep: true, revision }),
     present,
   }
-}
-
-export function copy(text: string, what: string) {
-  void copyText(text).then(() => toast(`${what} copied`)).catch(() => toast.error(`Could not copy the ${what.toLowerCase()}`))
 }
 
 export function commitMessage(commit: Pick<GraphCommit, "summary" | "body">): string {

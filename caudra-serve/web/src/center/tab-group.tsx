@@ -19,19 +19,17 @@ import { Favicon } from "@/browser/favicon"
 import { attachmentsWaiting } from "@/browser/target"
 import { useCloseTabs } from "@/center/close-tabs"
 import { useCenter } from "@/center/context"
+import { TabActionItems, usePreview } from "@/center/tab-menu"
 import { draggedTab, dropZone, endTabDrag, insertionIndex, startTabDrag, useDraggedTab, type DropZone } from "@/center/dnd"
 import {
   activeTab,
   browserProjectKey,
   flatTabs,
-  groupOf,
   groupOrder,
   isWorktreeTab,
-  MAX_GROUPS,
   worktreeKey,
   isPinned,
   type CenterTab,
-  type Edge,
   type GroupId,
   type TabId,
 } from "@/center/model"
@@ -40,37 +38,22 @@ import { Button } from "@/components/ui/button"
 import {
   ContextMenu,
   ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuRadioGroup,
-  ContextMenuRadioItem,
-  ContextMenuSeparator,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeOf, SELF_NODE } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { usePanel } from "@/router"
 import { NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, terminalKey, useApp } from "@/store"
-import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import type { TerminalInfo } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
-import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 import { useHostedWorkbench } from "@/workbench/editors"
 import { dirty, SHORT_HASH } from "@/workbench/model"
 import { useCommitDetail } from "@/workbench/source-control/commit-detail"
@@ -78,20 +61,6 @@ import { keyOf, useWorktree } from "@/workbench/use-worktree"
 
 export const EXITED = "Exited"
 export const NEEDS_ATTENTION = "Rang the bell"
-export const NOTIFY_ME = "Notify me when terminals ring"
-export const NEW_TERMINAL_HERE = "New terminal here"
-export const LOCAL_ECHO = "Local echo"
-export const PREDICT_LABELS: Record<PredictSetting, string> = {
-  adaptive: "On slow connections",
-  always: "Always",
-  never: "Never",
-}
-export const SCREEN_UPDATES = "Screen updates"
-export const MODE_LABELS: Record<ModeSetting, string> = {
-  adaptive: "On slow connections",
-  raw: "Every byte",
-  sync: "Latest screen",
-}
 export const SYNC_MARK = "sync"
 export const SYNC_NOTE = "Shows the latest screen rather than every byte"
 const PROGRESS_FAILED = 2
@@ -99,14 +68,7 @@ const PROGRESS_PAUSED = 4
 export const NO_DIRECTORY = "Pick a project or open a session first, so the terminal knows where to start."
 export const NO_BROWSER_PROJECT = "Pick a project or open a session first, so the browser knows which project it serves."
 export const ADDS_PROJECT = "Adds this directory as a project first."
-export const KEEP_OPEN = "Keep open"
 export const UNSAVED = "Unsaved changes"
-const SPLITS: { edge: Edge; label: string }[] = [
-  { edge: "right", label: "Split right" },
-  { edge: "bottom", label: "Split down" },
-  { edge: "left", label: "Split left" },
-  { edge: "top", label: "Split up" },
-]
 const ZONE_CLASS: Record<DropZone, string> = {
   left: "inset-y-0 left-0 w-1/2",
   right: "inset-y-0 right-0 w-1/2",
@@ -118,7 +80,6 @@ const COARSE_POINTER = "(pointer: coarse)"
 const MIDDLE_BUTTON = 1
 const TAB_ACTION =
   "flex min-h-9 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"
-const AT_END = Infinity
 const FOCUS_STEP: Record<string, (index: number, count: number) => number> = {
   ArrowLeft: (index, count) => (index - 1 + count) % count,
   ArrowRight: (index, count) => (index + 1) % count,
@@ -266,114 +227,6 @@ function useTabFace(tab: CenterTab): TabFace {
   }
 }
 
-type MenuKind = "context" | "dropdown"
-
-/** Split, move and close, for the tab menu and the pane's actions menu:
- * the keyboard's way to do what dragging does. */
-function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: MenuKind }) {
-  const { flat } = useCenter()
-  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
-  const Separator = kind === "context" ? ContextMenuSeparator : DropdownMenuSeparator
-  const tab = useApp((state) => state.center.tabs[id])
-  const lone = useApp((state) => state.center.groups[group]?.tabs.length === 1)
-  const others = useApp(useShallow((state) => groupOrder(state.center.root)))
-  const split = useApp((state) => state.splitCenterTab)
-  const move = useApp((state) => state.moveCenterTab)
-  const preview = usePreview(id)
-  const keep = useApp((state) => state.keepCenterTab)
-  const close = useCloseTabs()
-  if (tab === undefined) return null
-  const full = others.length >= MAX_GROUPS
-  return (
-    <>
-      {preview && <Item onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
-      {!flat &&
-        SPLITS.map(({ edge, label }) => (
-          <Item key={edge} disabled={lone || full} onSelect={() => split(id, group, edge)}>
-            {label}
-          </Item>
-        ))}
-      {!flat &&
-        others.map(
-          (other, index) =>
-            other !== group && (
-              <Item key={other} onSelect={() => move(id, other, AT_END)}>
-                Move to pane {index + 1}
-              </Item>
-            )
-        )}
-      {tab.kind === "terminal" && <TerminalItems id={tab.id} node={tab.node} kind={kind} />}
-      {tab.kind !== "chat" && (
-        <>
-          {!flat && <Separator />}
-          <Item onSelect={() => close([id])}>Close tab</Item>
-        </>
-      )}
-    </>
-  )
-}
-
-/** Whether the browser may still be asked to show notifications. */
-function mayAskToNotify(): boolean {
-  return typeof Notification !== "undefined" && Notification.permission === "default"
-}
-
-/** A terminal tab's own items: a new terminal where its shell is, the
- * one-time request to notify when a hidden terminal rings or notifies,
- * when every terminal shows typing before the shell echoes it, and when it
- * shows the latest screen rather than every byte. */
-function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
-  const context = kind === "context"
-  const Item = context ? ContextMenuItem : DropdownMenuItem
-  const Sub = context ? ContextMenuSub : DropdownMenuSub
-  const SubTrigger = context ? ContextMenuSubTrigger : DropdownMenuSubTrigger
-  const SubContent = context ? ContextMenuSubContent : DropdownMenuSubContent
-  const RadioGroup = context ? ContextMenuRadioGroup : DropdownMenuRadioGroup
-  const RadioItem = context ? ContextMenuRadioItem : DropdownMenuRadioItem
-  const predict = useApp((state) => state.terminalPredict)
-  const setPredict = useApp((state) => state.setTerminalPredict)
-  const mode = useApp((state) => state.terminalMode)
-  const setMode = useApp((state) => state.setTerminalMode)
-  const cwd = useApp((state) => state.terminalStatus[terminalKey(id, node)]?.cwd ?? state.terminals.find((listed) => listed.id === id && nodeOf(listed) === node)?.cwd)
-  const refusal = useApp((state) => newTerminalRefusal(state, node))
-  const openTerminal = useApp((state) => state.openTerminal)
-  const [askToNotify, setAskToNotify] = useState(mayAskToNotify)
-  return (
-    <>
-      <Item disabled={cwd === undefined || refusal !== null} onSelect={() => cwd !== undefined && void openTerminal(cwd, undefined, node)}>
-        {NEW_TERMINAL_HERE}
-      </Item>
-      {askToNotify && (
-        <Item onSelect={() => void Notification.requestPermission().finally(() => setAskToNotify(mayAskToNotify()))}>{NOTIFY_ME}</Item>
-      )}
-      <Sub>
-        <SubTrigger>{LOCAL_ECHO}</SubTrigger>
-        <SubContent>
-          <RadioGroup value={predict} onValueChange={(value) => setPredict(PREDICT_SETTINGS.find((setting) => setting === value) ?? predict)}>
-            {PREDICT_SETTINGS.map((setting) => (
-              <RadioItem key={setting} value={setting}>
-                {PREDICT_LABELS[setting]}
-              </RadioItem>
-            ))}
-          </RadioGroup>
-        </SubContent>
-      </Sub>
-      <Sub>
-        <SubTrigger>{SCREEN_UPDATES}</SubTrigger>
-        <SubContent>
-          <RadioGroup value={mode} onValueChange={(value) => setMode(MODE_SETTINGS.find((setting) => setting === value) ?? mode)}>
-            {MODE_SETTINGS.map((setting) => (
-              <RadioItem key={setting} value={setting}>
-                {MODE_LABELS[setting]}
-              </RadioItem>
-            ))}
-          </RadioGroup>
-        </SubContent>
-      </Sub>
-    </>
-  )
-}
-
 function NewTabMenu({ group }: { group: GroupId }) {
   const directory = useApp(newTerminalDirectory)
   const terminalNode = useApp(newTerminalNode)
@@ -439,14 +292,6 @@ function NewTabMenu({ group }: { group: GroupId }) {
       </DropdownMenuContent>
     </DropdownMenu>
   )
-}
-
-/** Whether `id` is its pane's preview, which the next file opened there replaces. */
-function usePreview(id: TabId): boolean {
-  return useApp((state) => {
-    const group = groupOf(state.center, id)
-    return group !== undefined && state.center.groups[group]!.preview === id
-  })
 }
 
 /** How many attachments wait in the open chat's draft while `hidden`. */

@@ -1,3 +1,6 @@
+const LETTER = /^[a-z]$/
+const LETTER_CODE = /^Key([A-Z])$/
+
 export interface KeyContext {
   typing: boolean
   terminal: boolean
@@ -24,6 +27,13 @@ export const SHELL_KEYS = {
   previousSession: "mod+alt+arrowup",
   nextNeeding: "mod+shift+arrowdown",
   undo: "mod+z",
+} as const
+export const TAB_KEYS = {
+  close: "alt+w",
+  closeAll: "alt+shift+w",
+  pin: "alt+shift+p",
+  copyPath: "alt+shift+c",
+  copyRelativePath: "mod+alt+shift+c",
 } as const
 export const RESERVED_KEYS = [
   { id: "quick-open", keys: "mod+p", label: "Quick open" },
@@ -52,12 +62,19 @@ export function matchesKey(event: KeyboardEvent, shortcut: string, mac: boolean)
   const ctrl = parts.includes("ctrl") || (parts.includes("mod") && !mac)
   const meta = parts.includes("meta") || (parts.includes("mod") && mac)
   return (
-    event.key.toLowerCase() === key &&
+    pressedKey(event) === key &&
     event.ctrlKey === ctrl &&
     event.metaKey === meta &&
     event.altKey === parts.includes("alt") &&
     (key === "?" || event.shiftKey === parts.includes("shift"))
   )
+}
+
+function pressedKey(event: KeyboardEvent) {
+  const key = event.key.toLowerCase()
+  if (LETTER.test(key)) return key
+  const physical = LETTER_CODE.exec(event.code)
+  return physical ? physical[1].toLowerCase() : key
 }
 
 export function dispatchKey(

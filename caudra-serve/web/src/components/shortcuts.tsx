@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react"
 import { useRouter } from "@tanstack/react-router"
 import { KeyboardIcon, PlusIcon, SearchIcon } from "lucide-react"
 
+import { useTabBindings } from "@/center/tab-menu"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
 import { Button } from "@/components/ui/button"
@@ -66,6 +67,7 @@ export function Shortcuts() {
   const addContext = useApp((state) => state.addContext)
   const start = () => setCreating(true)
   const organized = useOrganized()
+  const tabBindings = useTabBindings()
   useTitleCount(organized.needs.length)
   const step = (rows: ListedSession[], direction: -1 | 1) => {
     const row = stepped(rows, active, direction)
@@ -177,6 +179,7 @@ export function Shortcuts() {
         if (active) cite(addContext, active)
       },
     },
+    ...tabBindings,
     ...RESERVED_KEYS.filter((binding) => binding.id !== "quick-open").map((binding) => ({
       ...binding,
       when: shellContext,

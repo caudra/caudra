@@ -198,7 +198,7 @@ function withoutPreview({ preview: _preview, ...group }: TabGroup): TabGroup {
   return group
 }
 
-function pinnedCount(group: TabGroup): number {
+export function pinnedCount(group: TabGroup): number {
   return group.pinned ?? 0
 }
 

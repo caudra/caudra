@@ -1,7 +1,7 @@
 import { useContext } from "react"
 
 import { closeBrowserPage } from "@/browser/discovery"
-import { worktreeKey, type CenterTab, type TabId } from "@/center/model"
+import { closeTargets, worktreeKey, type CenterLayout, type CenterTab, type CloseScope, type TabId } from "@/center/model"
 import { StoreContext, useApp } from "@/store"
 import { WorkbenchDialog } from "@/workbench/dialogs"
 import { hostedWorkbench } from "@/workbench/editors"
@@ -27,7 +27,12 @@ export function closeWaits(tab: CenterTab): boolean {
   return fileDocument(tab)?.saving ?? false
 }
 
-function plural(count: number, noun: string): string {
+/** The tabs a bulk close from `id` closes: `saved` leaves files with unsaved edits. */
+export function bulkTargets(layout: CenterLayout, id: TabId, scope: CloseScope): TabId[] {
+  return closeTargets(layout, id, scope, (target) => layout.tabs[target] !== undefined && unsaved(layout.tabs[target]))
+}
+
+export function plural(count: number, noun: string): string {
   return count === 1 ? `1 ${noun}` : `${count} ${noun}s`
 }
 

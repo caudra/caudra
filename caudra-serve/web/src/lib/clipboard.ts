@@ -1,3 +1,5 @@
+import { toast } from "sonner"
+
 const COPY_REFUSED = "The browser refused to copy."
 
 /**
@@ -22,4 +24,9 @@ export async function copyText(text: string): Promise<void> {
     field.remove()
     if (focused instanceof HTMLElement) focused.focus({ preventScroll: true })
   }
+}
+
+/** Copies `text`, and says whether `what` was copied. */
+export function copy(text: string, what: string) {
+  void copyText(text).then(() => toast(`${what} copied`)).catch(() => toast.error(`Could not copy the ${what.toLowerCase()}`))
 }

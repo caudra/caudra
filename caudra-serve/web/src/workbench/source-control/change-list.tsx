@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { useOpenInTab } from "../open"
 import type { GitStatus } from "../schema"
-import { copy } from "./graph/actions"
+import { copy } from "@/lib/clipboard"
 import { changeLines, changeTitle, GROUPS, linePaths, parentLine, STATUS_NAMES, toggled, type ChangeLine, type GroupKey } from "./model"
 import { Action, Chevron, FileName, INDENT, ON_HOVER, ROW, StatusLetter, treeMove, useRowHeight } from "./parts"
 
