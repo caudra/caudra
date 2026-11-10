@@ -24,12 +24,13 @@ use crate::activity::{ActivityChange, ActivitySink};
 use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
 use crate::fork::NO_HANDOFF;
+use crate::lifecycle::StartStep;
 use crate::owner::NativeAttachment;
 use crate::ownership::NewSessionError;
 use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
 use crate::server::{ALREADY_OPEN, Open, TabParams};
 use crate::tabs::{Publication, TAB_SESSION, TabChannel, TabOpen};
-use crate::test_support::{FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC};
+use crate::test_support::{FRAME_TIMEOUT, HeldStarts, OFFLINE_SPEC, SELECTED_SPEC};
 use crate::translate::META_NAMESPACE;
 
 const FORKED: &str = "_caudra/session/forked";
@@ -48,6 +49,7 @@ const STILL_LEASED: &str = "a released session is free to lease once the release
 const STORED_UNKNOWN: &str = "a stored session no tab serves answers as one never stored";
 const NEVER_ASKED: &str = "a refused session never reaches the front end";
 const TAB_MODE: &str = "a client's prompt to a tab's session runs in the tab's mode";
+const UNATTACHED: &str = "a client a refused load left unattached prompts as a stranger does";
 const PLAN_FILE: &str = "plan.md";
 const CLIENT_PROMPT: &str = "now rename bar to baz";
 const CLIENT_REPLY: &str = "Renamed again.";
@@ -265,6 +267,72 @@ fn a_withdrawn_publication_closes_its_clients_and_nothing_after(vacated: bool) {
             "{NOTHING_AFTER}: {frames:#?}"
         );
         assert!(!hosted, "{HIDDEN}");
+    });
+}
+
+/// A load admitted while the tab published its session, which reads the conversation past the
+/// drop of that publication, is refused as a session the host does not serve, even once the tab
+/// published it again. The client hears nothing of the turn the tab runs after, and its prompt
+/// is refused as a stranger's.
+#[test_case(false; "dropped")]
+#[test_case(true; "republished")]
+fn a_load_reading_past_a_dropped_publication_attaches_nothing(republished: bool) {
+    super::isolated(|| {
+        let mut holding = None;
+        let host = Host::for_tabs_with(None, None, |params| {
+            holding = Some(HeldStarts::hold(params, |_, step| {
+                step == StartStep::ReadingHistory
+            }));
+        });
+        let starts = holding.expect("the host was given its params");
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let (session, lease) = held(&cwd);
+        let id = session.id;
+        let attachment = attach(&host, &session, &lease, &cwd).unwrap();
+        let publication = publish(&host, id);
+        let load = client.request(
+            methods::SESSION_LOAD,
+            json!({"sessionId": id.to_string(), "cwd": cwd, "mcpServers": []}),
+        );
+
+        let reading = starts.next();
+        drop(publication);
+        let republication = republished.then(|| publish(&host, id));
+        drop(reading);
+        let answer = client.response(load);
+        queue(&attachment, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        texts_until_reply(
+            &attachment.events,
+            &mut attachment.events.snapshot.sequence.clone(),
+        );
+        let sid = json!(id.to_string());
+        let prompted = client.prompt(&sid, CLIENT_PROMPT);
+        script.reply(Reply::Text(CLIENT_REPLY));
+        let mut frames = client.until_response(prompted);
+        let prompted = frames.pop().unwrap();
+        let mut stranger = host.connect();
+        let stranger_prompted = stranger.prompt(&sid, CLIENT_PROMPT);
+        let stranger_prompted = stranger.response(stranger_prompted);
+        drop(republication);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+        frames.extend(client.rest());
+
+        assert_eq!(answer["error"]["message"], NOT_SERVED, "{HIDDEN}: {answer}");
+        assert_eq!(answer["error"]["data"]["kind"], NOT_SERVED_KIND);
+        assert!(prompted.get("result").is_none(), "{UNATTACHED}: {prompted}");
+        assert_eq!(
+            prompted["error"], stranger_prompted["error"],
+            "{UNATTACHED}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| update_kind(frame) == Some(updates::AGENT_MESSAGE_CHUNK)),
+            "{NOTHING_AFTER}: {frames:#?}"
+        );
     });
 }
 

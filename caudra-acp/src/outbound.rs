@@ -33,7 +33,7 @@ use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::claims::SESSION_CLOSED_METHOD;
-use crate::errors::{PAUSED, PAUSED_KIND, replay_changed, still_replaying};
+use crate::errors::{PAUSED, PAUSED_KIND, not_served, replay_changed, still_replaying};
 use crate::locked;
 use crate::structured::{OutputCache, OutputRequest};
 use crate::turn::{CancelSignal, Turns};
@@ -389,6 +389,9 @@ struct Audience {
     /// Whether the session was withdrawn, after which its connections hear
     /// nothing more of it but the answers to their own requests.
     closed: bool,
+    /// How often the session was released, each release ending the audience
+    /// the replay reads begun before it were admitted to.
+    releases: u64,
 }
 
 impl Rendering {
@@ -403,6 +406,22 @@ impl Rendering {
 }
 
 impl Audience {
+    fn join(&mut self, connection: &Outbound) -> Vec<i64> {
+        if let Some(buffer) = self.buffer.as_mut() {
+            buffer.release_stored();
+        }
+        let mut unsent = Vec::new();
+        for (id, member) in connection.members() {
+            if !self.members.contains_key(&id) {
+                self.show_info(&member.queue);
+                self.show_turn(id, &member.queue);
+                self.show_children(&member.queue);
+                unsent.extend(admit(self, id, member));
+            }
+        }
+        unsent
+    }
+
     fn detach(&mut self, gone: impl Fn(ConnectionId) -> bool) {
         self.members.retain(|&id, _| !gone(id));
         self.told_unshown.retain(|&id| !gone(id));
@@ -643,6 +662,7 @@ pub(crate) struct ReplayRead {
     saved: Option<SavedRun>,
     paused: Vec<ConnectionId>,
     boundary: Arc<()>,
+    releases: u64,
 }
 
 impl ReplayRead {
@@ -666,6 +686,25 @@ impl ReplayRead {
 
     pub(crate) fn belongs_to(&self, outbound: &Outbound) -> bool {
         Arc::ptr_eq(&self.outbound.0, &outbound.0)
+    }
+
+    /// Attaches `connection` as [`Outbound::attach_snapshot`] does, unless the session was
+    /// withdrawn or released since the read began, which leaves its client as unserved as one
+    /// that never asked.
+    pub(crate) fn attach(
+        &self,
+        connection: &Outbound,
+        sid: &SessionId,
+        updates: Vec<SessionUpdate>,
+        loaded_through: Option<u64>,
+    ) -> Result<Vec<i64>, AcpError> {
+        self.outbound.attach_since(
+            Some(self.releases),
+            connection,
+            sid,
+            updates,
+            loaded_through,
+        )
     }
 
     pub(crate) fn read(
@@ -967,20 +1006,17 @@ impl Outbound {
     /// already attached stays as it is.
     /// Names the open requests it could send none, as [`admit`] does.
     pub(crate) fn join(&self, connection: &Outbound) -> Vec<i64> {
+        locked(&self.0).join(connection)
+    }
+
+    /// Attaches `connection` as [`Self::join`] does, unless the session was
+    /// withdrawn, which leaves its client as unserved as one that never asked.
+    pub(crate) fn join_served(&self, connection: &Outbound) -> Result<Vec<i64>, AcpError> {
         let mut audience = locked(&self.0);
-        if let Some(buffer) = audience.buffer.as_mut() {
-            buffer.release_stored();
+        if audience.closed {
+            return Err(not_served());
         }
-        let mut unsent = Vec::new();
-        for (id, member) in connection.members() {
-            if !audience.members.contains_key(&id) {
-                audience.show_info(&member.queue);
-                audience.show_turn(id, &member.queue);
-                audience.show_children(&member.queue);
-                unsent.extend(admit(&mut audience, id, member));
-            }
-        }
-        unsent
+        Ok(audience.join(connection))
     }
 
     pub(crate) fn begin_replay(&self) -> ReplayRead {
@@ -995,6 +1031,7 @@ impl Outbound {
             saved,
             paused: Vec::new(),
             boundary: Arc::new(()),
+            releases: audience.releases,
         }
     }
 
@@ -1010,6 +1047,17 @@ impl Outbound {
         self.attach_snapshot(connection, sid, updates, through)
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_snapshot(
+        &self,
+        connection: &Outbound,
+        sid: &SessionId,
+        updates: Vec<SessionUpdate>,
+        loaded_through: Option<u64>,
+    ) -> Result<Vec<i64>, AcpError> {
+        self.attach_since(None, connection, sid, updates, loaded_through)
+    }
+
     /// Attaches `connection`: the stored conversation and the
     /// session's name, then the turn still running, then the updates of the
     /// runs storage does not hold yet, then the session's subagents as they
@@ -1019,9 +1067,11 @@ impl Outbound {
     /// One already attached is replayed again, but told of the turn and the
     /// questions only once, and introduced again to each subagent whose
     /// question it holds. Names the open requests it could send none, as
-    /// [`admit`] does.
-    pub(crate) fn attach_snapshot(
+    /// [`admit`] does. Attaches nobody once the session was withdrawn, or
+    /// released other than `releases` times.
+    fn attach_since(
         &self,
+        releases: Option<u64>,
         connection: &Outbound,
         sid: &SessionId,
         updates: Vec<SessionUpdate>,
@@ -1029,6 +1079,9 @@ impl Outbound {
     ) -> Result<Vec<i64>, AcpError> {
         let joining = connection.members();
         let mut audience = locked(&self.0);
+        if releases.is_some_and(|releases| audience.closed || audience.releases != releases) {
+            return Err(not_served());
+        }
         if audience
             .buffer
             .as_ref()
@@ -1126,6 +1179,7 @@ impl Outbound {
         let mut audience = locked(&self.0);
         audience.detach(|_| true);
         audience.closed = false;
+        audience.releases += 1;
     }
 
     /// Stops each connection's writer once what is queued ahead is written.
@@ -1881,7 +1935,7 @@ mod tests {
     use super::run_buffer::RUN_BUFFER_BYTES;
     use super::*;
     use crate::activity::{ActivityChange, SessionActivity};
-    use crate::errors::session_ended;
+    use crate::errors::{NOT_SERVED, session_ended};
     use crate::{permissions, translate};
 
     const SESSION: &str = "session";
@@ -2018,6 +2072,59 @@ mod tests {
         session.run_update(&sid(), Some(RUN), chunk(NEXT), None, None);
         assert!(session.attached(id));
         assert_eq!(texts(&frames), [STORED, NEXT]);
+    }
+
+    /// A replay read attaches only while the session is neither withdrawn nor
+    /// released since the read began, so it never outlives the audience its
+    /// load was admitted to.
+    #[test_case(true, false; "begun_before_the_withdrawal")]
+    #[test_case(true, true; "begun_before_the_release")]
+    #[test_case(false, false; "begun_while_withdrawn")]
+    #[test_case(false, true; "begun_after_the_release")]
+    fn a_replay_read_attaches_only_within_the_release_it_began_in(before: bool, released: bool) {
+        let (_, session, _) = opened();
+        let early = before.then(|| session.begin_replay());
+        session.close(json!({ "sessionId": sid() }));
+        if released {
+            session.release();
+        }
+        let reading = early.unwrap_or_else(|| session.begin_replay());
+        let (id, late, frames) = connection(&AskCaps::default());
+        let attached = reading.attach(&late, &sid(), vec![chunk(STORED)], None);
+        session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
+
+        let attaches = released && !before;
+        assert_eq!(attached.is_ok(), attaches, "{attached:?}");
+        assert_eq!(session.attached(id), attaches);
+        if attaches {
+            assert_eq!(texts(&frames), [STORED, LIVE]);
+        } else {
+            assert_eq!(attached.unwrap_err().message, NOT_SERVED);
+            assert!(texts(&frames).is_empty());
+        }
+    }
+
+    /// A withdrawn session admits no connection that joins it until it is released.
+    #[test_case(false; "withdrawn")]
+    #[test_case(true; "released")]
+    fn a_withdrawn_session_is_joined_only_once_released(released: bool) {
+        let (_, session, _) = opened();
+        session.close(json!({ "sessionId": sid() }));
+        if released {
+            session.release();
+        }
+        let (id, late, frames) = connection(&AskCaps::default());
+        let joined = session.join_served(&late);
+        session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
+
+        assert_eq!(joined.is_ok(), released, "{joined:?}");
+        assert_eq!(session.attached(id), released);
+        if released {
+            assert_eq!(texts(&frames), [LIVE]);
+        } else {
+            assert_eq!(joined.unwrap_err().message, NOT_SERVED);
+            assert!(texts(&frames).is_empty());
+        }
     }
 
     fn connection(asks: &AskCaps) -> (ConnectionId, Outbound, Receiver<Frame>) {

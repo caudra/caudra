@@ -803,13 +803,19 @@ impl Host {
     /// A host serving a front end's tabs, asking it for each tab a client opens through
     /// `tabs`, and telling `activity` what each published session does.
     fn for_tabs(tabs: Option<TabChannel>, activity: Option<ActivitySink>) -> Self {
+        Self::for_tabs_with(tabs, activity, |_| {})
+    }
+
+    /// A host serving tabs, as [`Self::for_tabs`] starts one, on the params `adjust` changed.
+    fn for_tabs_with(
+        tabs: Option<TabChannel>,
+        activity: Option<ActivitySink>,
+        adjust: impl FnOnce(&mut AcpParams),
+    ) -> Self {
         let models = Models::default();
-        let host = AcpHost::for_tabs(
-            params(SELECTED_SPEC, &models),
-            StateDir::resolve().unwrap(),
-            activity,
-            tabs,
-        );
+        let mut params = params(SELECTED_SPEC, &models);
+        adjust(&mut params);
+        let host = AcpHost::for_tabs(params, StateDir::resolve().unwrap(), activity, tabs);
         Self {
             host,
             models,
