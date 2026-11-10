@@ -692,11 +692,49 @@ pub struct ScmLogRequest {
     pub continuation: Option<ContinuationToken>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScmRefKind {
+    /// The checked-out branch, or `HEAD` itself when it is detached.
+    Head,
+    Branch,
+    Remote,
+    Tag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScmRef {
+    /// Short form: `main`, `origin/main`, `v1.0`, or `HEAD` when detached.
+    pub name: String,
+    pub kind: ScmRefKind,
+    pub target: ScmRevision,
+}
+
+/// The branch the checked-out branch tracks, and how far the two have moved
+/// apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScmUpstream {
+    /// Short form, such as `origin/main`.
+    pub name: String,
+    /// `None` when the tracking branch is gone.
+    pub tip: Option<ScmRevision>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub merge_base: Option<ScmRevision>,
+}
+
+/// A page of the history of `HEAD` and its upstream, children before their
+/// parents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScmLogPage {
     pub head_revision: ScmRevision,
     pub collection_revision: CollectionRevision,
     pub commits: Vec<ScmCommit>,
+    /// The refs naming this page's commits.
+    pub refs: Vec<ScmRef>,
+    /// The commit `HEAD` points at; `None` before the first commit.
+    pub head: Option<ScmRevision>,
+    pub upstream: Option<ScmUpstream>,
     pub truncated: bool,
     pub incomplete: bool,
     pub continuation: Option<ContinuationToken>,

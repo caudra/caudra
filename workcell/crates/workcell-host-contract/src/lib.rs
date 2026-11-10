@@ -95,6 +95,7 @@ pub const MAX_SCM_STATUS_ENTRIES: u32 = 500;
 pub const MAX_SCM_STATUS_PATHS: u32 = 10_000;
 pub const MAX_SCM_LOG_ENTRIES: u32 = 200;
 pub const MAX_SCM_LOG_COMMITS: u32 = 10_000;
+pub const MAX_SCM_LOG_REFS: u32 = 1_024;
 pub const MAX_SCM_CONFIG_BYTES: u64 = 1_024 * 1_024;
 pub const MAX_SCM_COMMIT_BYTES: u64 = 1_024 * 1_024;
 pub const MAX_SCM_LOG_SCAN_BYTES: u64 = 16 * 1_024 * 1_024;
@@ -784,6 +785,42 @@ pub struct ScmLogRequest {
     pub cursor: Option<Cursor>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScmRefKind {
+    /// The checked-out branch, or `HEAD` itself when it is detached.
+    Head,
+    Branch,
+    Remote,
+    Tag,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ScmRef {
+    /// Short form: `main`, `origin/main`, `v1.0`, or `HEAD` when detached.
+    pub name: ScmText,
+    pub kind: ScmRefKind,
+    /// The commit it names, an annotated tag peeled to it.
+    pub target: Revision,
+}
+
+/// The branch the checked-out branch tracks, and how far the two have moved
+/// apart, each count stopping at [`MAX_SCM_LOG_COMMITS`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ScmUpstream {
+    /// Short form, such as `origin/main`.
+    pub name: ScmText,
+    /// `None` when the tracking branch is gone.
+    pub tip: Option<Revision>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub merge_base: Option<Revision>,
+}
+
+/// A page of the history of `HEAD` and its upstream, children before their
+/// parents and the newer commit first among those that could go next.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ScmLogResponse {
@@ -792,6 +829,12 @@ pub struct ScmLogResponse {
     pub revision: Revision,
     #[serde(deserialize_with = "deserialize_scm_log_entries")]
     pub commits: Vec<ScmCommit>,
+    /// The refs naming this page's commits, by kind and then name.
+    #[serde(deserialize_with = "deserialize_scm_log_refs")]
+    pub refs: Vec<ScmRef>,
+    /// The commit `HEAD` points at; `None` before the first commit.
+    pub head: Option<Revision>,
+    pub upstream: Option<ScmUpstream>,
     pub truncated: bool,
     pub next_cursor: Option<Cursor>,
 }
@@ -2702,6 +2745,13 @@ where
     deserialize_bounded_vec(deserializer, MAX_SCM_LOG_ENTRIES as usize, "commits")
 }
 
+fn deserialize_scm_log_refs<'de, D>(deserializer: D) -> Result<Vec<ScmRef>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec(deserializer, MAX_SCM_LOG_REFS as usize, "refs")
+}
+
 fn deserialize_scm_diff_lines<'de, D>(deserializer: D) -> Result<Vec<ScmDiffLine>, D::Error>
 where
     D: Deserializer<'de>,
@@ -3423,6 +3473,63 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ScmCommit>(null_body).unwrap().body,
             None
+        );
+    }
+
+    #[test_case(None, None ; "gone upstream")]
+    #[test_case(Some("sha256:tip"), Some("sha256:base") ; "diverged upstream")]
+    fn a_log_page_round_trips_its_refs_head_and_upstream(
+        tip: Option<&str>,
+        merge_base: Option<&str>,
+    ) {
+        let reference = |name: &str, kind: ScmRefKind| ScmRef {
+            name: ScmText::new(name).unwrap(),
+            kind,
+            target: Revision::new("sha256:head").unwrap(),
+        };
+        let page = ScmLogResponse {
+            version: ContractVersion::V1,
+            head_revision: Revision::new("sha256:head").unwrap(),
+            revision: Revision::new("sha256:log").unwrap(),
+            commits: Vec::new(),
+            refs: vec![
+                reference("main", ScmRefKind::Head),
+                reference("origin/main", ScmRefKind::Remote),
+                reference("v1.0", ScmRefKind::Tag),
+            ],
+            head: Some(Revision::new("sha256:head").unwrap()),
+            upstream: Some(ScmUpstream {
+                name: ScmText::new("origin/main").unwrap(),
+                tip: tip.map(|tip| Revision::new(tip).unwrap()),
+                ahead: 2,
+                behind: 1,
+                merge_base: merge_base.map(|base| Revision::new(base).unwrap()),
+            }),
+            truncated: false,
+            next_cursor: None,
+        };
+
+        let value = serde_json::to_value(&page).unwrap();
+        assert_eq!(value["refs"][1]["kind"], json!("remote"));
+        assert_eq!(
+            serde_json::from_value::<ScmLogResponse>(value).unwrap(),
+            page
+        );
+    }
+
+    #[test]
+    fn a_log_page_with_too_many_refs_is_rejected() {
+        let reference = json!({"name":"v1","kind":"tag","target":"sha256:head"});
+        let page = |refs: usize| {
+            json!({
+                "version":"v1", "headRevision":"sha256:head", "revision":"sha256:log",
+                "commits":[], "refs":vec![reference.clone(); refs], "head":null,
+                "upstream":null, "truncated":false, "nextCursor":null
+            })
+        };
+        assert!(serde_json::from_value::<ScmLogResponse>(page(MAX_SCM_LOG_REFS as usize)).is_ok());
+        assert!(
+            serde_json::from_value::<ScmLogResponse>(page(MAX_SCM_LOG_REFS as usize + 1)).is_err()
         );
     }
 

@@ -1240,7 +1240,7 @@ impl Workbench {
             match event {
                 ScmEvent::Refreshed { result, .. } => match result {
                     Ok(snapshot) => {
-                        self.scm.apply_workspace_snapshot(snapshot);
+                        self.scm.apply_workspace_snapshot(*snapshot);
                         self.apply_marks();
                     }
                     Err(ScmBackendError::Workspace(WorkspaceError::NotRepository)) => {
@@ -6008,6 +6008,9 @@ mod tests {
                             body: None,
                         })
                         .collect(),
+                    refs: Vec::new(),
+                    head: None,
+                    upstream: None,
                     warnings: Vec::new(),
                 });
                 workbench.scm.set_collapsed(Section::Graph, false);

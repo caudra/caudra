@@ -3,7 +3,8 @@
 #[cfg(unix)]
 use std::path::Component;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fs::{File, Metadata},
     io::Read,
     mem::size_of,
@@ -13,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use gix::objs::FindExt;
+use gix::{objs::FindExt, refs::TargetRef, remote::Direction};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -28,13 +29,14 @@ use uuid::Uuid;
 use workcell_host_contract::{
     ContractVersion, Cursor, MAX_SCM_COMMIT_BYTES, MAX_SCM_CONFIG_BYTES, MAX_SCM_DIFF_BYTES,
     MAX_SCM_DIFF_LINES, MAX_SCM_DIFF_PARSED_LINES, MAX_SCM_DIFF_SCAN_BYTES, MAX_SCM_LOG_COMMITS,
-    MAX_SCM_LOG_ENTRIES, MAX_SCM_LOG_SCAN_BYTES, MAX_SCM_PATHS, MAX_SCM_SHALLOW_BYTES,
-    MAX_SCM_SHALLOW_COMMITS, MAX_SCM_SIDE_BYTES, MAX_SCM_SIDE_LINES, MAX_SCM_STATUS_ENTRIES,
-    ResourceId, Revision, ScmChangeKind, ScmCommit, ScmDiffLine, ScmDiffLineKind, ScmDiffRequest,
-    ScmDiffResponse, ScmDiffTarget, ScmDiscoverRequest, ScmDiscoverResponse, ScmLogRequest,
-    ScmLogResponse, ScmMutation, ScmMutationPreview, ScmMutationResponse, ScmReadSideRequest,
-    ScmReadSideResponse, ScmRepository, ScmRepositoryRevisions, ScmSide, ScmStatusEntry,
-    ScmStatusRequest, ScmStatusResponse, ScmText, WorkspacePath, WorkspaceRequestBinding,
+    MAX_SCM_LOG_ENTRIES, MAX_SCM_LOG_REFS, MAX_SCM_LOG_SCAN_BYTES, MAX_SCM_PATHS,
+    MAX_SCM_SHALLOW_BYTES, MAX_SCM_SHALLOW_COMMITS, MAX_SCM_SIDE_BYTES, MAX_SCM_SIDE_LINES,
+    MAX_SCM_STATUS_ENTRIES, ResourceId, Revision, ScmChangeKind, ScmCommit, ScmDiffLine,
+    ScmDiffLineKind, ScmDiffRequest, ScmDiffResponse, ScmDiffTarget, ScmDiscoverRequest,
+    ScmDiscoverResponse, ScmLogRequest, ScmLogResponse, ScmMutation, ScmMutationPreview,
+    ScmMutationResponse, ScmReadSideRequest, ScmReadSideResponse, ScmRef, ScmRefKind,
+    ScmRepository, ScmRepositoryRevisions, ScmSide, ScmStatusEntry, ScmStatusRequest,
+    ScmStatusResponse, ScmText, ScmUpstream, WorkspacePath, WorkspaceRequestBinding,
 };
 use workcell_mcp_files::{FileToolGroup, WorkspaceError, WorkspaceRepositoryResource};
 
@@ -54,6 +56,12 @@ const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_GIT_VERSION_BYTES: usize = 128;
 const CONFIG_FILE_NAME: &str = "config";
 const SHALLOW_FILE_NAME: &str = "shallow";
+/// The ref a detached `HEAD` is listed as.
+const DETACHED_HEAD: &str = "HEAD";
+/// Which of `HEAD` and its upstream reach a commit, as bits.
+const FROM_HEAD: u8 = 1;
+const FROM_UPSTREAM: u8 = 2;
+const FROM_BOTH: u8 = FROM_HEAD | FROM_UPSTREAM;
 pub const MAX_CONCURRENT_SCM_OPERATIONS: usize = 4;
 
 fn concurrency() -> &'static Arc<Semaphore> {
@@ -514,51 +522,70 @@ impl ScmGroup {
         let repo = verify_repository(&repository.resource)?;
         let head_id = head_object_id(&repo)?;
         let head = revision_from_head(head_id.as_ref())?;
+        let tracking = tracking(&repo)?;
+        let upstream_tip = tracking.as_ref().and_then(|(_, tip)| *tip);
         let request_revision = digest(&(&request.repository_handle, "log"))?;
+        let result_revision = digest(&(head.as_str(), upstream_tip.map(|tip| tip.to_string())))?;
         let offset = self.cursor_offset(
             request.cursor.as_ref(),
             CursorKind::Log,
             &request.binding,
             &request_revision,
-            &head,
+            &result_revision,
         )?;
-        let page_size = request.page_size as usize;
-        if offset.saturating_add(page_size)
-            > usize::try_from(MAX_SCM_LOG_COMMITS).unwrap_or(usize::MAX)
-        {
-            return Err(ScmError::LimitExceeded);
-        }
-        let page = match head_id {
-            Some(head_id) => {
-                let shallow_commits =
-                    read_shallow_commits(&repo, repository.resource.git_dir(), token)?;
-                collect_log_page(&repo, head_id, &shallow_commits, offset, page_size, token)?
-            }
-            None => LogPage::default(),
+        let shallow_commits = if head_id.is_some() || upstream_tip.is_some() {
+            read_shallow_commits(&repo, repository.resource.git_dir(), token)?
+        } else {
+            HashSet::new()
         };
-        let has_more = page.has_more;
-        let scan_limit_reached = page.scan_limit_reached;
-        let page = page.commits;
-        let next_offset = offset.saturating_add(page.len());
-        let next_cursor = (has_more
-            && !scan_limit_reached
-            && next_offset < usize::try_from(MAX_SCM_LOG_COMMITS).unwrap_or(usize::MAX))
-        .then(|| {
-            self.insert_cursor(
-                CursorKind::Log,
-                request.binding.clone(),
-                request_revision,
-                head.clone(),
-                next_offset,
-            )
-        })
-        .transpose()?;
+        let page = collect_log_page(
+            &repo,
+            head_id,
+            upstream_tip,
+            &shallow_commits,
+            offset,
+            request.page_size as usize,
+            token,
+        )?;
+        let refs = page_refs(&repo, &page.commits, head_id)?;
+        let next_offset = offset.saturating_add(page.commits.len());
+        let next_cursor = page
+            .has_more
+            .then(|| {
+                self.insert_cursor(
+                    CursorKind::Log,
+                    request.binding.clone(),
+                    request_revision,
+                    result_revision.clone(),
+                    next_offset,
+                )
+            })
+            .transpose()?;
+        let divergence = page.divergence.unwrap_or_default();
+        let upstream = tracking
+            .map(|(name, tip)| {
+                Ok::<_, ScmError>(ScmUpstream {
+                    name: ScmText::new(name).map_err(|_| ScmError::LimitExceeded)?,
+                    tip: tip.as_ref().map(object_revision).transpose()?,
+                    ahead: divergence.ahead,
+                    behind: divergence.behind,
+                    merge_base: divergence
+                        .merge_base
+                        .as_ref()
+                        .map(object_revision)
+                        .transpose()?,
+                })
+            })
+            .transpose()?;
         Ok(ScmLogResponse {
             version: ContractVersion::V1,
-            head_revision: head.clone(),
-            revision: head,
-            commits: page,
-            truncated: has_more || scan_limit_reached,
+            head_revision: head,
+            revision: result_revision,
+            commits: page.commits,
+            refs,
+            head: head_id.as_ref().map(object_revision).transpose()?,
+            upstream,
+            truncated: page.has_more || !page.complete,
             next_cursor,
         })
     }
@@ -1011,17 +1038,41 @@ struct StatusSnapshot {
     entries: Vec<ScmStatusEntry>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct LogPage {
     commits: Vec<ScmCommit>,
     has_more: bool,
-    scan_limit_reached: bool,
+    /// Whether the walk reached every commit, rather than stopping at the
+    /// commit count or the scan budget.
+    complete: bool,
+    divergence: Option<Divergence>,
+}
+
+/// How far `HEAD` and its upstream have moved apart within the walk.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Divergence {
+    ahead: u32,
+    behind: u32,
+    merge_base: Option<gix::ObjectId>,
+}
+
+/// One walked commit, as much as ordering it needs.
+struct LogNode {
+    id: gix::ObjectId,
+    parents: Vec<gix::ObjectId>,
+    time: i64,
+}
+
+struct LogWalk {
+    nodes: Vec<LogNode>,
+    complete: bool,
 }
 
 enum CommitDecode {
     Commit {
         commit: Option<ScmCommit>,
         parents: Vec<gix::ObjectId>,
+        time: i64,
     },
     ScanLimitReached,
 }
@@ -1055,60 +1106,279 @@ impl CommitObjectStore for gix::Repository {
     }
 }
 
+/// One page of the history of `head` and `upstream`. Every page walks the
+/// whole history the bounds allow and orders it before slicing, so pages agree
+/// on one order; only the page's own commits are decoded in full, and they
+/// were charged to the scan budget when the walk read them.
 fn collect_log_page(
     objects: &impl CommitObjectStore,
-    head: gix::ObjectId,
+    head: Option<gix::ObjectId>,
+    upstream: Option<gix::ObjectId>,
     shallow_commits: &HashSet<gix::ObjectId>,
     offset: usize,
     page_size: usize,
     token: &CancellationToken,
 ) -> Result<LogPage, ScmError> {
-    let traversal_limit = usize::try_from(MAX_SCM_LOG_COMMITS).unwrap_or(usize::MAX);
-    let traversal_target = offset
-        .saturating_add(page_size)
-        .saturating_add(1)
-        .min(traversal_limit);
-    let mut pending = VecDeque::from([head]);
-    let mut seen = HashSet::from([head]);
+    let walk = walk_log(
+        objects,
+        head.into_iter().chain(upstream),
+        shallow_commits,
+        token,
+    )?;
+    let nodes = topological(walk.nodes);
+    let divergence = head
+        .zip(upstream)
+        .map(|(head, upstream)| divergence(&nodes, head, upstream));
+    let end = offset.saturating_add(page_size).min(nodes.len());
     let mut buffer = Vec::new();
-    let mut commits = Vec::with_capacity(page_size.saturating_add(1));
-    let mut traversed = 0usize;
     let mut remaining_scan_bytes = MAX_SCM_LOG_SCAN_BYTES;
-    let mut scan_limit_reached = false;
+    let commits = nodes
+        .get(offset..end)
+        .unwrap_or_default()
+        .iter()
+        .map(|node| {
+            check_cancelled(token)?;
+            match decode_bounded_commit(
+                objects,
+                node.id,
+                &mut buffer,
+                true,
+                &mut remaining_scan_bytes,
+            )? {
+                CommitDecode::Commit {
+                    commit: Some(commit),
+                    ..
+                } => Ok(commit),
+                _ => Err(ScmError::OperationFailed),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(LogPage {
+        commits,
+        has_more: end < nodes.len(),
+        complete: walk.complete,
+        divergence,
+    })
+}
 
-    while traversed < traversal_target {
-        check_cancelled(token)?;
-        let Some(id) = pending.pop_front() else {
-            break;
-        };
-        let retain = traversed >= offset;
-        let CommitDecode::Commit { commit, parents } =
-            decode_bounded_commit(objects, id, &mut buffer, retain, &mut remaining_scan_bytes)?
-        else {
-            scan_limit_reached = true;
-            break;
-        };
-        traversed = traversed.saturating_add(1);
-        if let Some(commit) = commit {
-            commits.push(commit);
+/// The commits `tips` reach, newest first, up to [`MAX_SCM_LOG_COMMITS`] and
+/// the scan budget. A shallow boundary's parents are never followed.
+fn walk_log(
+    objects: &impl CommitObjectStore,
+    tips: impl IntoIterator<Item = gix::ObjectId>,
+    shallow_commits: &HashSet<gix::ObjectId>,
+    token: &CancellationToken,
+) -> Result<LogWalk, ScmError> {
+    let limit = usize::try_from(MAX_SCM_LOG_COMMITS).unwrap_or(usize::MAX);
+    let mut buffer = Vec::new();
+    let mut remaining_scan_bytes = MAX_SCM_LOG_SCAN_BYTES;
+    let mut seen = HashSet::new();
+    let mut ready = BinaryHeap::new();
+    let mut nodes = Vec::new();
+    let mut discovered: Vec<gix::ObjectId> = tips.into_iter().collect();
+    loop {
+        for id in discovered.drain(..) {
+            if !seen.insert(id) {
+                continue;
+            }
+            check_cancelled(token)?;
+            let CommitDecode::Commit { parents, time, .. } =
+                decode_bounded_commit(objects, id, &mut buffer, false, &mut remaining_scan_bytes)?
+            else {
+                return Ok(LogWalk {
+                    nodes,
+                    complete: false,
+                });
+            };
+            ready.push((time, Reverse(seen.len()), id, parents));
         }
+        if nodes.len() == limit {
+            return Ok(LogWalk {
+                complete: ready.is_empty(),
+                nodes,
+            });
+        }
+        let Some((time, _, id, parents)) = ready.pop() else {
+            return Ok(LogWalk {
+                nodes,
+                complete: true,
+            });
+        };
         if !shallow_commits.contains(&id) {
-            for parent in parents {
-                if seen.insert(parent) {
-                    pending.push_back(parent);
+            discovered.extend_from_slice(&parents);
+        }
+        nodes.push(LogNode { id, parents, time });
+    }
+}
+
+/// Orders `nodes` so every commit comes before its parents, taking the newest
+/// commit among those whose children have all been placed. Parents outside
+/// the walk impose nothing.
+fn topological(nodes: Vec<LogNode>) -> Vec<LogNode> {
+    let index = node_index(&nodes);
+    let mut children = vec![0_usize; nodes.len()];
+    for parent in nodes.iter().flat_map(|node| &node.parents) {
+        if let Some(&position) = index.get(parent) {
+            children[position] += 1;
+        }
+    }
+    let mut ready: BinaryHeap<(i64, Reverse<usize>)> = children
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count == 0)
+        .map(|(position, _)| (nodes[position].time, Reverse(position)))
+        .collect();
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some((_, Reverse(position))) = ready.pop() {
+        order.push(position);
+        for parent in &nodes[position].parents {
+            if let Some(&parent) = index.get(parent) {
+                children[parent] -= 1;
+                if children[parent] == 0 {
+                    ready.push((nodes[parent].time, Reverse(parent)));
                 }
             }
         }
     }
+    let mut slots: Vec<Option<LogNode>> = nodes.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|position| slots[position].take())
+        .collect()
+}
 
-    let has_more =
-        commits.len() > page_size || (traversed == traversal_limit && !pending.is_empty());
-    commits.truncate(page_size);
-    Ok(LogPage {
-        commits,
-        has_more,
-        scan_limit_reached,
+/// Counts the commits only `head` reaches and those only `upstream` reaches,
+/// and takes the first commit both reach as their merge base. `nodes` come
+/// children first, so a commit's reach is whole by the time it is counted.
+fn divergence(nodes: &[LogNode], head: gix::ObjectId, upstream: gix::ObjectId) -> Divergence {
+    let index = node_index(nodes);
+    let mut reach = vec![0_u8; nodes.len()];
+    for (tip, side) in [(head, FROM_HEAD), (upstream, FROM_UPSTREAM)] {
+        if let Some(&position) = index.get(&tip) {
+            reach[position] |= side;
+        }
+    }
+    let mut divergence = Divergence::default();
+    for (position, node) in nodes.iter().enumerate() {
+        let sides = reach[position];
+        match sides {
+            FROM_HEAD => divergence.ahead += 1,
+            FROM_UPSTREAM => divergence.behind += 1,
+            FROM_BOTH => {
+                divergence.merge_base.get_or_insert(node.id);
+            }
+            _ => {}
+        }
+        for parent in &node.parents {
+            if let Some(&parent) = index.get(parent) {
+                reach[parent] |= sides;
+            }
+        }
+    }
+    divergence
+}
+
+fn node_index(nodes: &[LogNode]) -> HashMap<gix::ObjectId, usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(position, node)| (node.id, position))
+        .collect()
+}
+
+/// The refs naming one of `commits`, by kind and then name, the checked-out
+/// branch as `HEAD`'s, or `HEAD` itself when it is detached. A remote's
+/// symbolic `HEAD` only repeats one of its branches.
+fn page_refs(
+    repository: &gix::Repository,
+    commits: &[ScmCommit],
+    head: Option<gix::ObjectId>,
+) -> Result<Vec<ScmRef>, ScmError> {
+    let page: HashSet<&str> = commits.iter().map(|commit| commit.id.as_str()).collect();
+    let current = repository
+        .head_name()
+        .map_err(|_| ScmError::RepositoryUnavailable)?;
+    let platform = repository
+        .references()
+        .map_err(|_| ScmError::RepositoryUnavailable)?;
+    let mut refs = Vec::new();
+    for (kind, references) in [
+        (ScmRefKind::Branch, platform.local_branches()),
+        (ScmRefKind::Remote, platform.remote_branches()),
+        (ScmRefKind::Tag, platform.tags()),
+    ] {
+        for reference in references.map_err(|_| ScmError::RepositoryUnavailable)? {
+            let mut reference = reference.map_err(|_| ScmError::RepositoryUnavailable)?;
+            if matches!(reference.target(), TargetRef::Symbolic(_)) {
+                continue;
+            }
+            let Ok(target) = reference.peel_to_id() else {
+                continue;
+            };
+            let target = target.to_string();
+            if !page.contains(target.as_str()) {
+                continue;
+            }
+            let checked_out = current
+                .as_ref()
+                .is_some_and(|current| current.as_ref() == reference.name());
+            let kind = match kind {
+                ScmRefKind::Branch if checked_out => ScmRefKind::Head,
+                kind => kind,
+            };
+            refs.push(scm_ref(
+                reference.name().shorten().to_string(),
+                kind,
+                target,
+            )?);
+        }
+    }
+    if current.is_none()
+        && let Some(head) = head.map(|head| head.to_string())
+        && page.contains(head.as_str())
+    {
+        refs.push(scm_ref(DETACHED_HEAD.to_owned(), ScmRefKind::Head, head)?);
+    }
+    refs.sort_by(|left, right| {
+        (left.kind, left.name.as_str()).cmp(&(right.kind, right.name.as_str()))
+    });
+    refs.truncate(MAX_SCM_LOG_REFS as usize);
+    Ok(refs)
+}
+
+fn scm_ref(name: String, kind: ScmRefKind, target: String) -> Result<ScmRef, ScmError> {
+    Ok(ScmRef {
+        name: ScmText::new(name).map_err(|_| ScmError::LimitExceeded)?,
+        kind,
+        target: Revision::new(target).map_err(|_| ScmError::OperationFailed)?,
     })
+}
+
+/// The short name of the branch the checked-out branch tracks and the commit
+/// it points at, which is `None` when the tracking branch is gone. A detached
+/// `HEAD`, or a branch whose upstream cannot be worked out, tracks nothing.
+fn tracking(
+    repository: &gix::Repository,
+) -> Result<Option<(String, Option<gix::ObjectId>)>, ScmError> {
+    let Some(branch) = repository
+        .head_name()
+        .map_err(|_| ScmError::RepositoryUnavailable)?
+    else {
+        return Ok(None);
+    };
+    let Some(Ok(tracking)) =
+        repository.branch_remote_tracking_ref_name(branch.as_ref(), Direction::Fetch)
+    else {
+        return Ok(None);
+    };
+    let tip = repository
+        .try_find_reference(tracking.as_ref())
+        .ok()
+        .flatten()
+        .and_then(|mut reference| reference.peel_to_id().ok())
+        .map(gix::Id::detach)
+        .filter(|tip| repository.has_object(tip));
+    Ok(Some((tracking.shorten().to_string(), tip)))
 }
 
 fn decode_bounded_commit(
@@ -1152,8 +1422,16 @@ fn decode_bounded_commit(
         return Err(ScmError::LimitExceeded);
     }
     let parents = decoded.parents().collect();
+    let time = decoded
+        .time()
+        .map_err(|_| ScmError::RepositoryUnavailable)?
+        .seconds;
     let commit = retain.then(|| commit_dto(id, &decoded)).transpose()?;
-    Ok(CommitDecode::Commit { commit, parents })
+    Ok(CommitDecode::Commit {
+        commit,
+        parents,
+        time,
+    })
 }
 
 async fn status_snapshot(
@@ -1939,10 +2217,14 @@ fn head_revision(repository: &gix::Repository) -> Result<Revision, ScmError> {
 
 fn revision_from_head(head: Option<&gix::ObjectId>) -> Result<Revision, ScmError> {
     if let Some(head) = head {
-        Revision::new(head.to_string()).map_err(|_| ScmError::OperationFailed)
+        object_revision(head)
     } else {
         Revision::new("unborn").map_err(|_| ScmError::OperationFailed)
     }
+}
+
+fn object_revision(id: &gix::ObjectId) -> Result<Revision, ScmError> {
+    Revision::new(id.to_string()).map_err(|_| ScmError::OperationFailed)
 }
 
 async fn index_revision(
@@ -2372,6 +2654,7 @@ mod tests {
     use std::{cell::RefCell, fs as std_fs, process::Command as StdCommand};
 
     use tempfile::TempDir;
+    use test_case::test_case;
     use workcell_host_contract::{
         HostBinding, Identifier, ScmDiscoverRequest, ScmLogRequest, ScmStatusRequest,
         WorkspaceRequestBinding,
@@ -2380,6 +2663,11 @@ mod tests {
     use super::*;
 
     const NOT_REPOSITORY_CODE: &str = "not_repository";
+    /// Commit times past the fixture's own initial commit, so the tests order
+    /// their commits whatever the clock says.
+    const BASE_TIME: i64 = 1_900_000_000;
+    const ORIGIN: &str = "origin";
+    const UPSTREAM: &str = "origin/main";
 
     #[tokio::test]
     async fn discovery_distinguishes_absent_repositories_from_corrupt_or_missing_roots() {
@@ -3332,7 +3620,8 @@ mod tests {
 
         let collected = collect_log_page(
             &objects,
-            head,
+            Some(head),
+            None,
             &HashSet::new(),
             0,
             MAX_SCM_LOG_ENTRIES as usize,
@@ -3340,20 +3629,21 @@ mod tests {
         )
         .unwrap();
 
-        assert!(collected.scan_limit_reached);
+        assert!(!collected.complete);
         let body_load_count = {
             let header_reads = objects.header_reads.borrow();
             let body_loads = objects.body_loads.borrow();
+            let walked = body_loads.len() / 2;
+            let (walk, page) = body_loads.split_at(walked);
+            assert_eq!(walk, page);
+            assert_eq!(collected.commits.len(), walked);
             assert_eq!(header_reads.len(), body_loads.len() + 1);
-            assert_eq!(&header_reads[..body_loads.len()], body_loads.as_slice());
-            let scanned_bytes = body_loads
+            assert_eq!(&header_reads[..walked], walk);
+            let scanned_bytes = walk
                 .iter()
                 .map(|id| repository.object_header(id).unwrap().1)
                 .sum::<u64>();
-            let blocked_bytes = repository
-                .object_header(header_reads.last().unwrap())
-                .unwrap()
-                .1;
+            let blocked_bytes = repository.object_header(&header_reads[walked]).unwrap().1;
             assert!(
                 header_reads
                     .iter()
@@ -3361,7 +3651,7 @@ mod tests {
             );
             assert!(scanned_bytes <= MAX_SCM_LOG_SCAN_BYTES);
             assert!(scanned_bytes.saturating_add(blocked_bytes) > MAX_SCM_LOG_SCAN_BYTES);
-            body_loads.len()
+            walked
         };
 
         let response = fixture
@@ -3396,7 +3686,8 @@ mod tests {
         let head = head_object_id(&repository).unwrap().unwrap();
         let fitting_commits = collect_log_page(
             &repository,
-            head,
+            Some(head),
+            None,
             &HashSet::new(),
             0,
             MAX_SCM_LOG_ENTRIES as usize,
@@ -3696,7 +3987,8 @@ mod tests {
         assert_eq!(
             collect_log_page(
                 &objects,
-                head,
+                Some(head),
+                None,
                 &HashSet::new(),
                 0,
                 1,
@@ -3746,7 +4038,8 @@ mod tests {
         assert_eq!(
             collect_log_page(
                 &objects,
-                head,
+                Some(head),
+                None,
                 &HashSet::new(),
                 0,
                 2,
@@ -3783,6 +4076,249 @@ mod tests {
                 .unwrap_err(),
             ScmError::LimitExceeded
         );
+    }
+
+    #[tokio::test]
+    async fn log_puts_children_before_parents_and_the_newer_first_against_the_clock() {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        git(root, &["checkout", "--quiet", "-b", "side"]);
+        commit_at(root, "side-1", BASE_TIME + 100);
+        git(root, &["checkout", "--quiet", "main"]);
+        commit_at(root, "main-1", BASE_TIME + 200);
+        commit_at(root, "main-2", BASE_TIME + 300);
+        git_at(
+            root,
+            BASE_TIME + 400,
+            &["merge", "--quiet", "--no-ff", "-m", "merge", "side"],
+        );
+        commit_at(root, "skewed", BASE_TIME);
+
+        let log = fixture
+            .group
+            .log(&log_request(&fixture, 10), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            summaries(&log),
+            ["skewed", "merge", "main-2", "main-1", "side-1", "initial"]
+        );
+        assert!(!log.truncated);
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let mut request = log_request(&fixture, 2);
+            request.cursor = cursor;
+            let page = fixture
+                .group
+                .log(&request, &CancellationToken::new())
+                .await
+                .unwrap();
+            paged.extend(summaries(&page).into_iter().map(str::to_owned));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged, summaries(&log));
+    }
+
+    #[test_case(false, &[
+        (ScmRefKind::Head, "main", "main-1"),
+        (ScmRefKind::Remote, UPSTREAM, "initial"),
+        (ScmRefKind::Tag, "light", "initial"),
+        (ScmRefKind::Tag, "v1", "main-1"),
+    ] ; "on a branch")]
+    #[test_case(true, &[
+        (ScmRefKind::Head, "HEAD", "main-1"),
+        (ScmRefKind::Branch, "main", "main-1"),
+        (ScmRefKind::Remote, UPSTREAM, "initial"),
+        (ScmRefKind::Tag, "light", "initial"),
+        (ScmRefKind::Tag, "v1", "main-1"),
+    ] ; "detached")]
+    #[tokio::test]
+    async fn log_names_the_refs_on_its_commits(
+        detached: bool,
+        expected: &[(ScmRefKind, &str, &str)],
+    ) {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        git(root, &["tag", "light"]);
+        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(
+            root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(root, &["checkout", "--quiet", "-b", "side"]);
+        commit_at(root, "side-1", BASE_TIME + 100);
+        git(root, &["checkout", "--quiet", "main"]);
+        commit_at(root, "main-1", BASE_TIME + 200);
+        git(root, &["tag", "-a", "v1", "-m", "release"]);
+        if detached {
+            git(root, &["checkout", "--quiet", "--detach"]);
+        }
+
+        let log = fixture
+            .group
+            .log(&log_request(&fixture, 10), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let refs: Vec<_> = log
+            .refs
+            .iter()
+            .map(|reference| {
+                (
+                    reference.kind,
+                    reference.name.as_str(),
+                    summary_of(&log, &reference.target),
+                )
+            })
+            .collect();
+        assert_eq!(refs, expected);
+        assert_eq!(log.head.as_ref(), Some(&log.commits[0].id));
+    }
+
+    #[test_case(diverge_from_origin, Some((Some("upstream-1"), 2, 1, Some("initial"))), &["local-2", "local-1", "upstream-1", "initial"] ; "diverged")]
+    #[test_case(lose_origin, Some((None, 0, 0, None)), &["local-2", "local-1", "initial"] ; "gone")]
+    #[test_case(commit_locally, None, &["local-2", "local-1", "initial"] ; "untracked")]
+    #[test_case(detach_from_origin, None, &["local-2", "local-1", "initial"] ; "detached")]
+    #[tokio::test]
+    async fn log_walks_the_upstream_and_counts_how_far_it_moved_apart(
+        setup: fn(&Path),
+        expected: Option<(Option<&str>, u32, u32, Option<&str>)>,
+        expected_summaries: &[&str],
+    ) {
+        let fixture = fixture(true).await;
+        setup(fixture._root.path());
+
+        let log = fixture
+            .group
+            .log(&log_request(&fixture, 10), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(summaries(&log), expected_summaries);
+        let upstream = log.upstream.as_ref().map(|upstream| {
+            assert_eq!(upstream.name.as_str(), UPSTREAM);
+            (
+                upstream.tip.as_ref().map(|tip| summary_of(&log, tip)),
+                upstream.ahead,
+                upstream.behind,
+                upstream
+                    .merge_base
+                    .as_ref()
+                    .map(|base| summary_of(&log, base)),
+            )
+        });
+        assert_eq!(upstream, expected);
+    }
+
+    #[tokio::test]
+    async fn moving_the_upstream_makes_a_log_cursor_stale() {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        diverge_from_origin(root);
+        let first = fixture
+            .group
+            .log(&log_request(&fixture, 1), &CancellationToken::new())
+            .await
+            .unwrap();
+        git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
+
+        let mut request = log_request(&fixture, 1);
+        request.cursor = first.next_cursor;
+        assert_eq!(
+            fixture
+                .group
+                .log(&request, &CancellationToken::new())
+                .await
+                .unwrap_err(),
+            ScmError::StaleCursor
+        );
+    }
+
+    fn track_origin(root: &Path) {
+        for (key, value) in [
+            (
+                "remote.origin.url",
+                "https://example.invalid/repository.git",
+            ),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("branch.main.remote", ORIGIN),
+            ("branch.main.merge", "refs/heads/main"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+    }
+
+    fn commit_locally(root: &Path) {
+        commit_at(root, "local-1", BASE_TIME + 200);
+        commit_at(root, "local-2", BASE_TIME + 300);
+    }
+
+    fn diverge_from_origin(root: &Path) {
+        track_origin(root);
+        git(root, &["checkout", "--quiet", "-b", "incoming"]);
+        commit_at(root, "upstream-1", BASE_TIME + 100);
+        git(
+            root,
+            &["update-ref", "refs/remotes/origin/main", "incoming"],
+        );
+        git(root, &["checkout", "--quiet", "main"]);
+        git(root, &["branch", "--quiet", "-D", "incoming"]);
+        commit_locally(root);
+    }
+
+    fn lose_origin(root: &Path) {
+        track_origin(root);
+        commit_locally(root);
+    }
+
+    fn detach_from_origin(root: &Path) {
+        diverge_from_origin(root);
+        git(root, &["checkout", "--quiet", "--detach"]);
+    }
+
+    fn commit_at(root: &Path, message: &str, seconds: i64) {
+        git_at(root, seconds, &["commit", "--allow-empty", "-m", message]);
+    }
+
+    fn git_at(path: &Path, seconds: i64, arguments: &[&str]) {
+        let date = format!("@{seconds} +0000");
+        let status = StdCommand::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(arguments)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git command failed: {arguments:?}");
+    }
+
+    fn summaries(log: &ScmLogResponse) -> Vec<&str> {
+        log.commits
+            .iter()
+            .map(|commit| commit.summary.as_str())
+            .collect()
+    }
+
+    fn summary_of<'a>(log: &'a ScmLogResponse, id: &Revision) -> &'a str {
+        log.commits
+            .iter()
+            .find(|commit| &commit.id == id)
+            .unwrap()
+            .summary
+            .as_str()
     }
 
     fn commit_oversized_message(root: &Path) {

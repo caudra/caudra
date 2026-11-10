@@ -1537,6 +1537,9 @@ mod tests {
                 summary: "summary".to_owned(),
                 body: None,
             }],
+            refs: Vec::new(),
+            head: Some(scm_revision("commit-1")),
+            upstream: None,
             warnings: vec!["Remote status is incomplete".to_owned()],
         };
         let mut scm = Scm::default();
@@ -1578,7 +1581,10 @@ mod tests {
                 },
             },
             status: Vec::new(),
+            head: commits.first().map(|commit| commit.id.clone()),
             commits,
+            refs: Vec::new(),
+            upstream: None,
             warnings: Vec::new(),
         }
     }

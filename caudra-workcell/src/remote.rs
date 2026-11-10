@@ -30,9 +30,9 @@ use caudra_workspace::{
     ResourceScope, ResourceSelector, ScmChangeKind, ScmCommit, ScmDiffLine, ScmDiffLineKind,
     ScmDiffPage, ScmDiffRequest, ScmDiffTarget, ScmDiscoverRequest, ScmDiscoverResult, ScmLogPage,
     ScmLogRequest, ScmMutation, ScmMutationPreview, ScmMutationResult, ScmReadSidePage,
-    ScmReadSideRequest, ScmRepository, ScmRepositoryRevisions, ScmRevision, ScmSide,
-    ScmStatusEntry, ScmStatusPage, ScmStatusRequest, SearchHit, SearchPage, SearchRequest,
-    SearchScanCounts, SequenceMetadata, SessionBindingId, SessionWorkspaceBinding,
+    ScmReadSideRequest, ScmRef, ScmRefKind, ScmRepository, ScmRepositoryRevisions, ScmRevision,
+    ScmSide, ScmStatusEntry, ScmStatusPage, ScmStatusRequest, ScmUpstream, SearchHit, SearchPage,
+    SearchRequest, SearchScanCounts, SequenceMetadata, SessionBindingId, SessionWorkspaceBinding,
     SourceTrustAnchor, TextContent, ToolPrepareRequest, WatchCloseResult, WatchCursor,
     WatchEventPage, WatchOpenRequest, WatchPollRequest, WatchPollState, WatchResyncReason,
     WatchSubscription, WatchSubscriptionId, WorkspaceAssetService, WorkspaceCapabilities,
@@ -4562,6 +4562,13 @@ impl WorkspaceScmReadService for RemoteWorkcellClient {
                 .iter()
                 .map(scm_commit)
                 .collect::<Result<_, _>>()?,
+            refs: response
+                .refs
+                .iter()
+                .map(scm_ref)
+                .collect::<Result<_, _>>()?,
+            head: response.head.as_ref().map(scm_revision).transpose()?,
+            upstream: response.upstream.as_ref().map(scm_upstream).transpose()?,
             truncated,
             incomplete,
             continuation: response
@@ -6720,6 +6727,29 @@ fn scm_commit(commit: &contract::ScmCommit) -> Result<ScmCommit, WorkspaceError>
         committed_unix_seconds: commit.committed_unix_seconds,
         summary: commit.summary.as_str().to_owned(),
         body: commit.body.as_ref().map(|body| body.as_str().to_owned()),
+    })
+}
+
+fn scm_ref(reference: &contract::ScmRef) -> Result<ScmRef, WorkspaceError> {
+    Ok(ScmRef {
+        name: reference.name.as_str().to_owned(),
+        kind: match reference.kind {
+            contract::ScmRefKind::Head => ScmRefKind::Head,
+            contract::ScmRefKind::Branch => ScmRefKind::Branch,
+            contract::ScmRefKind::Remote => ScmRefKind::Remote,
+            contract::ScmRefKind::Tag => ScmRefKind::Tag,
+        },
+        target: scm_revision(&reference.target)?,
+    })
+}
+
+fn scm_upstream(upstream: &contract::ScmUpstream) -> Result<ScmUpstream, WorkspaceError> {
+    Ok(ScmUpstream {
+        name: upstream.name.as_str().to_owned(),
+        tip: upstream.tip.as_ref().map(scm_revision).transpose()?,
+        ahead: upstream.ahead,
+        behind: upstream.behind,
+        merge_base: upstream.merge_base.as_ref().map(scm_revision).transpose()?,
     })
 }
 

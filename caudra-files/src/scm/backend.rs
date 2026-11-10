@@ -7,9 +7,9 @@ use std::time::Duration;
 use caudra_workspace::{
     OperationState, PreparedScmMutation, ScmCommit, ScmDiffLine, ScmDiffPage, ScmDiffRequest,
     ScmDiffTarget, ScmDiscoverRequest, ScmLogPage, ScmLogRequest, ScmMutation, ScmMutationResult,
-    ScmReadSidePage, ScmReadSideRequest, ScmRepository, ScmRevision, ScmSide, ScmStatusEntry,
-    ScmStatusPage, ScmStatusRequest, WorkspaceError, WorkspacePath, WorkspaceScmMutationService,
-    WorkspaceScmReadService, WorkspaceSession,
+    ScmReadSidePage, ScmReadSideRequest, ScmRef, ScmRepository, ScmRevision, ScmSide,
+    ScmStatusEntry, ScmStatusPage, ScmStatusRequest, ScmUpstream, WorkspaceError, WorkspacePath,
+    WorkspaceScmMutationService, WorkspaceScmReadService, WorkspaceSession,
 };
 
 use crate::fs::backend::MutationGate;
@@ -30,7 +30,13 @@ pub type RequestId = u64;
 pub struct Snapshot {
     pub repository: ScmRepository,
     pub status: Vec<ScmStatusEntry>,
+    /// The history of `HEAD` and its upstream, children before their parents.
     pub commits: Vec<ScmCommit>,
+    /// The refs naming any of `commits`.
+    pub refs: Vec<ScmRef>,
+    /// The commit `HEAD` points at; `None` before the first commit.
+    pub head: Option<ScmRevision>,
+    pub upstream: Option<ScmUpstream>,
     pub warnings: Vec<String>,
 }
 
@@ -56,7 +62,7 @@ pub struct CommitFilesResult {
 pub enum Event {
     Refreshed {
         request: RequestId,
-        result: Result<Snapshot, Error>,
+        result: Result<Box<Snapshot>, Error>,
     },
     Diffed {
         request: RequestId,
@@ -154,7 +160,7 @@ impl Driver {
         self.spawn(async move {
             Event::Refreshed {
                 request,
-                result: snapshot(&session, read.as_ref()).await,
+                result: snapshot(&session, read.as_ref()).await.map(Box::new),
             }
         });
         request
@@ -396,6 +402,9 @@ async fn snapshot_once(
         repository,
         status: status.entries,
         commits: log.commits,
+        refs: log.refs,
+        head: log.head,
+        upstream: log.upstream,
         warnings,
     })
 }
@@ -468,10 +477,13 @@ async fn log_pages(
         if let Some(current) = &mut combined {
             if current.collection_revision != page.collection_revision
                 || current.head_revision != page.head_revision
+                || current.head != page.head
+                || current.upstream != page.upstream
             {
                 return Err(Error::StaleResponse);
             }
             current.commits.extend(page.commits);
+            current.refs.extend(page.refs);
             current.truncated = page.truncated;
             current.incomplete |= page.incomplete;
             current.continuation = page.continuation;
@@ -785,7 +797,7 @@ mod tests {
         AuthenticatedPrincipalId, AuthorityIdentity, CancellationResult, CollectionRevision,
         ContinuationToken, CwdHandle, OperationHandle, OperationId, OperationPhase,
         OperationStatus, ProjectIdentity, ProjectKey, ReleaseResult, ResourceId, ResourceScope,
-        ScmChangeKind, ScmDiffLineKind, ScmDiscoverResult, ScmMutationPreview,
+        ScmChangeKind, ScmDiffLineKind, ScmDiscoverResult, ScmMutationPreview, ScmRefKind,
         ScmRepositoryRevisions, SequenceMetadata, SessionBindingId, SessionWorkspaceBinding,
         SourceTrustAnchor, WorkspaceCapabilities, WorkspaceCapability, WorkspaceCursor,
         WorkspaceHandle, WorkspaceServices,
@@ -794,6 +806,7 @@ mod tests {
     use super::*;
 
     const PATH: &str = "src/lib.rs";
+    const UPSTREAM: &str = "origin/main";
     const PREVIEW_MISMATCH: &str = "prepared mutation preview must match the requested repository";
     const PAGINATION_LOST: &str = "all structured SCM pages must be combined without reparsing";
     const LIFECYCLE_LOST: &str = "prepared mutation lifecycle was not completed";
@@ -919,6 +932,19 @@ mod tests {
                     summary: id.to_owned(),
                     body: None,
                 }],
+                refs: vec![ScmRef {
+                    name: id.to_owned(),
+                    kind: ScmRefKind::Branch,
+                    target: revision(id),
+                }],
+                head: Some(revision("commit-2")),
+                upstream: Some(ScmUpstream {
+                    name: UPSTREAM.to_owned(),
+                    tip: Some(revision("commit-1")),
+                    ahead: 1,
+                    behind: 0,
+                    merge_base: Some(revision("commit-1")),
+                }),
                 truncated: !second,
                 incomplete: false,
                 continuation: (!second)
@@ -1167,6 +1193,20 @@ mod tests {
             let snapshot = snapshot(&session, fake.as_ref()).await.expect("snapshot");
             assert_eq!(snapshot.status.len(), 2, "{PAGINATION_LOST}");
             assert_eq!(snapshot.commits.len(), 2, "{PAGINATION_LOST}");
+            assert_eq!(
+                snapshot
+                    .refs
+                    .iter()
+                    .map(|reference| reference.target.as_str())
+                    .collect::<Vec<_>>(),
+                ["commit-2", "commit-1"],
+                "{PAGINATION_LOST}"
+            );
+            assert_eq!(snapshot.head, Some(revision("commit-2")));
+            assert_eq!(
+                snapshot.upstream.map(|upstream| upstream.name),
+                Some(UPSTREAM.to_owned())
+            );
             assert_eq!(snapshot.repository.revisions, fake.revisions());
 
             let result = diff(
