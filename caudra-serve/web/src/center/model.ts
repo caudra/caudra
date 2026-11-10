@@ -34,8 +34,9 @@ export type CenterTab =
   | ({ kind: "file"; path: string } & WorktreeRef)
   /** A commit diff names the commit as its `revision`. */
   | ({ kind: "diff"; path: string; target: DiffTarget; revision?: string } & WorktreeRef)
+  | ({ kind: "graph" } & WorktreeRef)
 
-export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" }>
+export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" }>
 
 export interface TabGroup {
   tabs: TabId[]
@@ -75,7 +76,7 @@ export function worktreeKey({ node, instance, worktree }: WorktreeRef): string {
 }
 
 export function isWorktreeTab(tab: CenterTab): tab is WorktreeTab {
-  return tab.kind === "file" || tab.kind === "diff"
+  return tab.kind === "file" || tab.kind === "diff" || tab.kind === "graph"
 }
 
 export function worktreeRef({ node, instance, worktree }: WorktreeRef): WorktreeRef {
@@ -96,6 +97,8 @@ export function tabId(tab: CenterTab): TabId {
       return `file:${worktreeKey(tab)}/${tab.path}`
     case "diff":
       return `diff:${worktreeKey(tab)}/${tab.target}${tab.revision ? `@${tab.revision}` : ""}/${tab.path}`
+    case "graph":
+      return `graph:${worktreeKey(tab)}`
   }
 }
 
@@ -365,7 +368,8 @@ export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => bo
   return next
 }
 
-const worktreeFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1), path: z.string().min(1) }
+const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) }
+const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
 const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("chat") }),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
@@ -373,6 +377,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("file"), ...worktreeFields }),
   z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit"]), revision: z.string().regex(/^[0-9a-f]+$/).optional() }),
+  z.strictObject({ kind: z.literal("graph"), ...worktreeRefFields }),
 ])
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>
   z.union([

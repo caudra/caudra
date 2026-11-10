@@ -4,6 +4,7 @@ import {
   EllipsisIcon,
   FileDiffIcon,
   FileIcon,
+  GitGraphIcon,
   GlobeIcon,
   LoaderCircleIcon,
   MessageSquareIcon,
@@ -230,6 +231,10 @@ function useTabFace(tab: CenterTab): TabFace {
         busy: document?.saving,
       }
     }
+    case "graph": {
+      const name = hosted ? baseName(hosted.worktree.root) : "Graph"
+      return { icon: <GitGraphIcon aria-hidden />, label: name, title: `Graph of ${name}`, data: { "data-testid": "graph-tab" } }
+    }
   }
 }
 
@@ -256,6 +261,7 @@ function useCloseTab(): (id: TabId, tab: CenterTab) => void {
       }
       case "browser-new":
       case "diff":
+      case "graph":
         drop(id)
     }
   }

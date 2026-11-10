@@ -45,16 +45,25 @@ export interface OpenFileOptions {
 
 export type DiffOptions = Pick<OpenFileOptions, "pin"> & { revision?: string }
 
+/** The commit a graph tab selects and scrolls to: a new `nonce` does it again. */
+export interface CommitReveal {
+  commit: string
+  nonce: number
+}
+
 /** The tabs beside the chat, in groups the page splits and sizes, kept in
  * this browser for every session. */
 export interface CenterState {
   center: CenterLayout
   reveal: Record<TabId, Reveal>
+  revealCommit: Record<TabId, CommitReveal>
   /** The file tab whose unsaved edits wait on the user before it closes. */
   closingTab: TabId | null
   openCenterTab: (tab: CenterTab, options?: OpenOptions) => void
   openFile: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => void
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
+  /** Opens the worktree's commit graph, or shows the one open, at `commit` when given. */
+  openGraph: (worktree: WorktreeRef, commit?: string) => void
   pinCenterTab: (id: TabId) => void
   replaceCenterTab: (from: TabId, tab: CenterTab) => void
   setClosingTab: (id: TabId | null) => void
@@ -98,6 +107,7 @@ export function createCenterSlice(
     return {
       center,
       reveal: {},
+      revealCommit: {},
       closingTab: null,
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
       openFile: (worktree, path, options = {}) => {
@@ -110,6 +120,14 @@ export function createCenterSlice(
       },
       openDiff: (worktree, path, target, { pin, revision } = {}) =>
         update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}) }, { focus: true, preview: !pin })),
+      openGraph: (worktree, commit) => {
+        const tab: CenterTab = { kind: "graph", ...worktreeRef(worktree) }
+        update((layout) => openTab(layout, tab, { focus: true }))
+        if (commit === undefined) return
+        const id = tabId(tab)
+        const nonce = (get().revealCommit[id]?.nonce ?? 0) + 1
+        set({ revealCommit: { ...get().revealCommit, [id]: { commit, nonce } } })
+      },
       pinCenterTab: (id) => update((layout) => pinTab(layout, id)),
       replaceCenterTab: (from, tab) => update((layout) => replaceTab(layout, from, tab)),
       setClosingTab: (id) => set({ closingTab: id }),

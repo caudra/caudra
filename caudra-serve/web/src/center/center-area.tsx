@@ -16,6 +16,7 @@ const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module)
 const BrowserPage = lazy(() => import("@/browser/page"))
 const FileTab = lazy(() => import("@/workbench/file-tab"))
 const DiffTab = lazy(() => import("@/workbench/diff-tab"))
+const GraphTab = lazy(() => import("@/workbench/source-control/graph-tab"))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
 const MIN_PANE = "160px"
 const LOADING = "p-6 text-sm text-muted-foreground"
@@ -113,6 +114,12 @@ function TabContent({ id }: { id: TabId }) {
           <DiffTab id={id} tab={tab} />
         </Suspense>
       ) : null
+    case "graph":
+      return (
+        <Suspense fallback={<p className={LOADING}>Loading graph…</p>}>
+          <GraphTab id={id} tab={tab} />
+        </Suspense>
+      )
   }
 }
 

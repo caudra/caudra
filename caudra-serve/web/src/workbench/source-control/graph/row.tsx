@@ -1,27 +1,19 @@
 import { cn } from "cn"
 import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, TagIcon } from "lucide-react"
 
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { SHORT_HASH } from "../../model"
 import type { CommitDetail } from "../../schema"
 import { StatusLetter } from "../parts"
+import { commitMessage, type CommitActions } from "./actions"
 import { badgeRefs, relativeTime, type Ref } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphItem } from "./use-graph"
 
 const HOVER_DELAY = 500
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
-
-export type CommitActions = {
-  copyId: () => void
-  copyMessage: () => void
-  checkout: () => void
-  branch: () => void
-  tag: () => void
-  cherryPick: () => void
-}
 
 export function Lanes({ width, paths, cx, circles }: { width: number; paths: GraphPath[]; cx?: number; circles?: RowGraph["circles"] }) {
   return <svg aria-hidden width={width} height={ROW_HEIGHT} className="shrink-0">
@@ -33,7 +25,7 @@ export function Lanes({ width, paths, cx, circles }: { width: number; paths: Gra
 
 const REF_ICON = { head: GitBranchIcon, branch: GitBranchIcon, remote: CloudIcon, tag: TagIcon }
 
-function Badge({ reference, color }: { reference: Ref; color: string }) {
+export function Badge({ reference, color }: { reference: Ref; color: string }) {
   const Icon = REF_ICON[reference.kind]
   const head = reference.kind === "head"
   return <span className={cn("flex h-4 min-w-0 shrink items-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none", head && "font-semibold")}
@@ -83,7 +75,7 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, toggl
     <HoverCard openDelay={HOVER_DELAY} closeDelay={0} onOpenChange={open => { if (open) loadDetail() }}>
       <ContextMenuTrigger asChild><HoverCardTrigger asChild>{line}</HoverCardTrigger></ContextMenuTrigger>
       <HoverCardContent side="right" align="start" className="w-80 space-y-2 text-xs">
-        <p className="font-medium break-words whitespace-pre-wrap">{[commit.summary, commit.body].filter(Boolean).join("\n\n")}</p>
+        <p className="font-medium break-words whitespace-pre-wrap">{commitMessage(commit)}</p>
         <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
         <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
         {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
@@ -94,19 +86,26 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, toggl
         </p>
       </HoverCardContent>
     </HoverCard>
-    <ContextMenuContent className="w-52">
-      <ContextMenuItem onSelect={actions.copyId}>Copy Commit ID</ContextMenuItem>
-      <ContextMenuItem onSelect={actions.copyMessage}>Copy Message</ContextMenuItem>
-      <ContextMenuSeparator />
-      <ContextMenuItem onSelect={actions.checkout}>Checkout (Detached)…</ContextMenuItem>
-      <ContextMenuItem onSelect={actions.branch}>Create Branch…</ContextMenuItem>
-      <ContextMenuItem onSelect={actions.tag}>Create Tag…</ContextMenuItem>
-      <ContextMenuItem onSelect={actions.cherryPick}>Cherry Pick…</ContextMenuItem>
-    </ContextMenuContent>
+    <ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions} /></ContextMenuContent>
   </ContextMenu>
 }
 
-function sum(detail: CommitDetail, key: "additions" | "deletions"): number {
+/** The commit menu, headed with the commit's short hash. */
+export function CommitMenuItems({ id, actions }: { id: string; actions: CommitActions }) {
+  return <>
+    <ContextMenuLabel className="font-mono text-xs text-muted-foreground">{id.slice(0, SHORT_HASH)}</ContextMenuLabel>
+    {actions.showInGraph && <ContextMenuItem onSelect={actions.showInGraph}>Show in Graph</ContextMenuItem>}
+    <ContextMenuItem onSelect={actions.copyId}>Copy Commit ID</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.copyMessage}>Copy Message</ContextMenuItem>
+    <ContextMenuSeparator />
+    <ContextMenuItem onSelect={actions.checkout}>Checkout (Detached)…</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.branch}>Create Branch…</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.tag}>Create Tag…</ContextMenuItem>
+    <ContextMenuItem onSelect={actions.cherryPick}>Cherry Pick…</ContextMenuItem>
+  </>
+}
+
+export function sum(detail: CommitDetail, key: "additions" | "deletions"): number {
   return detail.files.reduce((total, file) => total + (file.stats?.[key] ?? 0), 0)
 }
 

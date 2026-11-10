@@ -16,7 +16,7 @@ import { worktreeRefOf } from "../use-worktree"
 import { BranchPicker } from "./branch-picker"
 import { CommitBox, type CommitMode } from "./commit-box"
 import { changeRows, commitBlocker, groupEntries, GROUPS, STATUS_NAMES, syncState, type ChangeRow, type GroupKey } from "./model"
-import { Action, Chevron, ON_HOVER, Section, StatusLetter } from "./parts"
+import { Action, Chevron, GitOutputPanel, ON_HOVER, Section, StatusLetter } from "./parts"
 import { MoreMenu, SyncButton } from "./toolbar"
 import { joined, remoteActions, type GitRunner } from "./use-git"
 
@@ -81,7 +81,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   return <Section title="Changes" open={open} toggle={toggle} className={className} actions={<>
     <Action label="Commit" reason={blocked} onClick={() => { void commit("commit") }}><CheckIcon /></Action>
     <Action label="Refresh" disabled={!!git.running} onClick={() => { void git.run("Refresh", async () => { await workbench.refresh() }) }}><RefreshCwIcon /></Action>
-    <MoreMenu client={client} git={git} sync={sync} actions={actions} tree={tree} setTree={setTree} confirm={setDialog} />
+    <MoreMenu client={client} git={git} sync={sync} actions={actions} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} />
   </>}>
     <div className="min-h-0 flex-1 overflow-auto overscroll-contain" data-testid="workbench-changes">
       <div className="flex min-h-7 items-center gap-1 px-2">
@@ -124,10 +124,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
         </section>
       })}
     </div>
-    {git.output && <div className="max-h-48 shrink-0 overflow-auto border-t p-2">
-      <div className="flex items-center justify-between text-xs"><span>{git.output.title}</span><button className="wb-action" onClick={() => git.setOutput(null)}>Dismiss</button></div>
-      <pre role={git.output.failed ? "alert" : "status"} className={cn("text-xs break-all whitespace-pre-wrap", git.output.failed && "text-destructive")}>{git.output.text}</pre>
-    </div>}
+    <GitOutputPanel git={git} />
     {picking && <BranchPicker refs={refs} close={() => setPicking(false)} choose={choose} />}
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
   </Section>

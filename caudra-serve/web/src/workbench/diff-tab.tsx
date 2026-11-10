@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react"
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
 
-import type { TabId, WorktreeTab } from "@/center/model"
+import type { DiffTarget, TabId, WorktreeTab } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { useSmallScreen } from "@/hooks/use-mobile"
 import { useApp } from "@/store"
@@ -15,7 +15,8 @@ const DiffView = lazy(() => import("./diff-view"))
 type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; value: FileDiff }
 type DiffTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "diff" }> }
 
-/** A changed file's diff in a tab, against the index when staged. */
+/** A changed file's diff in a tab, against the index when staged. A commit's
+ * diff steps through that commit's files. */
 export default function DiffTab(props: DiffTabProps) {
   return <HostedTab id={props.id} tab={props.tab}>{hosted => <Diff {...props} hosted={hosted} />}</HostedTab>
 }
@@ -32,12 +33,19 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const { status, batch } = workbench
-  const files = changedFiles(status)
+  const [commitFiles, setCommitFiles] = useState<string[]>([])
+  const files = commit ? commitFiles.map(file => ({ path: file, target })) : changedFiles(status)
   const index = files.findIndex(file => file.path === path && file.target === target)
   const entry = (staged ? status?.staged : [...status?.conflicts ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []])?.find(file => file.path === path)?.status
   const [moved, setMoved] = useState(batch.sequence)
   if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path))) setMoved(batch.sequence)
-  const show = (file: { path: string; target: "working" | "staged" }) => replace(id, { ...tab, ...file })
+  const show = (file: { path: string; target: DiffTarget }) => replace(id, { ...tab, ...file })
+  useEffect(() => {
+    if (!commit || !revision) return
+    let disposed = false
+    client.commitDetail(revision).then(detail => { if (!disposed) setCommitFiles(detail.files.map(file => file.path)) }, () => undefined)
+    return () => { disposed = true }
+  }, [client, commit, revision])
   useEffect(() => {
     let disposed = false
     setDiff({ kind: "loading" })
@@ -59,10 +67,8 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
       {!commit && <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>}
       <button className="wb-action" onClick={() => open.file(tab, path)}>Open file</button>
       {!smallScreen && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>{split ? "Unified" : "Split"}</button>}
-      {!commit && <>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous changed file" disabled={index <= 0} onClick={() => show(files[index - 1]!)}><ChevronLeftIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next changed file" disabled={index < 0 || index >= files.length - 1} onClick={() => show(files[index + 1]!)}><ChevronRightIcon /></Button>
-      </>}
     </div>
     {error && <p role="alert" className="wb-error">{error}</p>}
     {diff.kind === "loading" ? <p className="wb-empty">Loading diff…</p>

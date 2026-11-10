@@ -5,6 +5,7 @@ import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { Status } from "./model"
+import type { GitRunner } from "./use-git"
 
 /** Shows its children only while the row or header around it is hovered or
  * focused, and always on a screen without hover. */
@@ -50,5 +51,14 @@ export function Section({ title, open, toggle, actions, children, className }: {
       {open && <div className={ON_HOVER}>{actions}</div>}
     </div>
     {open && children}
+  </div>
+}
+
+/** The last Git operation's output, when it failed or the user asked to see it. */
+export function GitOutputPanel({ git }: { git: GitRunner }) {
+  if (!git.output) return null
+  return <div className="max-h-48 shrink-0 overflow-auto border-t p-2">
+    <div className="flex items-center justify-between text-xs"><span>{git.output.title}</span><button className="wb-action" onClick={() => git.setOutput(null)}>Dismiss</button></div>
+    <pre role={git.output.failed ? "alert" : "status"} className={cn("text-xs break-all whitespace-pre-wrap", git.output.failed && "text-destructive")}>{git.output.text}</pre>
   </div>
 }

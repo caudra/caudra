@@ -39,10 +39,11 @@ type MoreMenuProps = {
   tree: boolean
   setTree: (tree: boolean) => void
   confirm: (dialog: ActionDialog) => void
+  openGraph: () => void
 }
 
-/** Pull, push, fetch and stash commands, and how the changes show. */
-export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm }: MoreMenuProps) {
+/** Pull, push, fetch and stash commands, the graph tab, and how the changes show. */
+export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm, openGraph }: MoreMenuProps) {
   const [open, setOpen] = useState(false)
   const stashes = useStashes(client, open, git.generation)
   const remote = sync.kind === "sync" || sync.kind === "fetch"
@@ -92,6 +93,7 @@ export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm }:
         </DropdownMenuSubContent>
       </DropdownMenuSub>
       <DropdownMenuSeparator />
+      <DropdownMenuItem onSelect={openGraph}>Open Graph</DropdownMenuItem>
       <DropdownMenuItem onSelect={() => setTree(!tree)}>{tree ? "View as List" : "View as Tree"}</DropdownMenuItem>
     </DropdownMenuContent>
   </DropdownMenu>

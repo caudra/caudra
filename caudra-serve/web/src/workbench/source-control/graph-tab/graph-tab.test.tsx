@@ -1,0 +1,194 @@
+import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { tabId, worktreeKey, type WorktreeTab } from "@/center/model"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { EVENTS_PATH } from "@/events/stream"
+import { SELF_NODE } from "@/lib/node"
+import { appRouter } from "@/router"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
+import type { CommitDetail, GitGraph } from "../../schema"
+import GraphTab from "."
+
+const WORKTREE = { node: SELF_NODE, worktree: "w1" }
+const KEY = worktreeKey(WORKTREE)
+const TAB: WorktreeTab = { kind: "graph", ...WORKTREE }
+const ID = tabId(TAB)
+const COMMIT = { body: null, email: "ada@example.invalid", committed: 1_700_000_000, refs: [] }
+const C3 = "c3c3c3c3"
+const C2 = "c2c2c2c2"
+const C1 = "c1c1c1c1"
+const BODY = "Explains the change.\nSee https://example.invalid/issue/1"
+const GRAPH: GitGraph = {
+  commits: [
+    { ...COMMIT, id: C3, summary: "Fix login", author: "Ada", parents: [C2], refs: [{ kind: "head", name: "main" }] },
+    { ...COMMIT, id: C2, summary: "Add logout", body: BODY, author: "Grace", parents: [C1] },
+    { ...COMMIT, id: C1, summary: "Fix typo", author: "Ada", parents: [] },
+  ],
+  next: null,
+  head: C3,
+  layout: {
+    rows: [C3, C2, C1].map((id, index) => ({ id, kind: index === 0 ? "head" : "node", column: 0, color: "current", input: index === 0 ? [] : [{ id, color: "current" }], output: index === 2 ? [] : [{ id: [C2, C1][index]!, color: "current" }] })),
+    max_lanes: 1,
+  },
+  upstream: null,
+}
+const detailOf = (id: string): CommitDetail => ({
+  ...GRAPH.commits.find(commit => commit.id === id)!,
+  files: [{ path: "src/b.ts", status: "M", stats: { additions: 3, deletions: 1 } }, { path: "a.ts", status: "A", stats: { additions: 1, deletions: 0 } }],
+  truncated: false,
+})
+const VIEWPORT_PX = 600
+const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
+const mounted: Root[] = []
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => VIEWPORT_PX }) })
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  retractWorkbench(KEY)
+  document.body.replaceChildren()
+  localStorage.clear()
+})
+afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
+
+function onlineStore(): AppStore {
+  const store = createAppStore({
+    fetch: async (path) => (path === EVENTS_PATH ? new Promise<Response>(() => undefined) : Response.json([])),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  store.setState({ connection: "online" })
+  return store
+}
+
+async function mount(commit?: string) {
+  const store = onlineStore()
+  store.getState().openGraph(WORKTREE, commit)
+  const client = {
+    worktreeId: WORKTREE.worktree,
+    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [] }),
+    graph: mock(async () => GRAPH),
+    commitDetail: mock(async (id: string) => detailOf(id)),
+  }
+  const workbench = { status: null, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  await router.load()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}><TooltipProvider><GraphTab id={ID} tab={TAB} /></TooltipProvider></StoreContext.Provider>
+    </RouterContextProvider>
+  ))
+  return { store, client }
+}
+
+const grid = () => document.querySelector<HTMLElement>('[role="grid"][aria-label="Commits"]')!
+const selectedRow = () => grid().querySelector('[role="row"][aria-selected="true"]')?.getAttribute("aria-label") ?? null
+const press = (key: string, target: HTMLElement = grid(), shiftKey = false) => act(async () => { target.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true })) })
+const details = () => document.querySelector<HTMLElement>('[aria-label="Commit details"]')
+
+test("opening the graph again shows the tab already open", () => {
+  const store = onlineStore()
+  store.getState().openGraph(WORKTREE)
+  store.getState().openFile(WORKTREE, "a.ts", { pin: true })
+  const opened = Object.keys(store.getState().center.tabs).length
+  store.getState().openGraph(WORKTREE, C2)
+
+  expect(Object.keys(store.getState().center.tabs)).toHaveLength(opened)
+  expect(store.getState().center.groups.main!.active).toBe(ID)
+  expect(store.getState().revealCommit[ID]?.commit).toBe(C2)
+})
+
+test("the keyboard moves the selection, and Escape clears it", async () => {
+  await mount()
+  expect(selectedRow()).toBeNull()
+
+  await press("ArrowDown")
+  expect(selectedRow()).toBe("Fix login")
+  await press("ArrowDown")
+  expect(selectedRow()).toBe("Add logout")
+  await press("End")
+  expect(selectedRow()).toBe("Fix typo")
+  await press("ArrowDown")
+  expect(selectedRow()).toBe("Fix typo")
+  await press("Home")
+  expect(selectedRow()).toBe("Fix login")
+  await press("Escape")
+  expect(selectedRow()).toBeNull()
+})
+
+test("the details show the message, author, hash, parents and files, and a file opens its commit diff", async () => {
+  const { store, client } = await mount()
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+
+  expect(client.commitDetail).toHaveBeenCalledWith(C2)
+  const pane = details()!
+  expect(pane.textContent).toContain("Explains the change.")
+  expect(pane.querySelector<HTMLAnchorElement>('a[href="https://example.invalid/issue/1"]')).not.toBeNull()
+  expect(pane.textContent).toContain("Grace")
+  expect(pane.textContent).toContain(C2)
+  expect(pane.textContent).toContain("2 files changed")
+  expect(pane.textContent).toContain("+4")
+  await act(async () => pane.querySelector<HTMLElement>(`[aria-label="Select parent ${C1.slice(0, 7)}"]`)!.click())
+  expect(selectedRow()).toBe("Fix typo")
+
+  await act(async () => details()!.querySelector<HTMLElement>('[aria-label="src/b.ts, M"]')!.click())
+  const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "commit" as const, revision: C1 }
+  expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("Enter on a selected commit opens its first file's diff", async () => {
+  const { store } = await mount()
+  await press("ArrowDown")
+  await press("Enter")
+
+  const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "commit" as const, revision: C3 }
+  expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("a search selects the first match, counts the matches, and Enter and Shift+Enter step through them", async () => {
+  await mount()
+  const box = document.querySelector<HTMLInputElement>('input[aria-label="Search commits"]')!
+  const type = (text: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(box, text)
+    box.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  const counter = () => box.closest("div")!.parentElement!.querySelector('[role="status"]')!.textContent
+
+  await type("fix")
+  expect(selectedRow()).toBe("Fix login")
+  expect(counter()).toBe("1 of 2")
+  expect(grid().querySelectorAll("mark")).toHaveLength(2)
+  await press("Enter", box)
+  expect(selectedRow()).toBe("Fix typo")
+  await press("Enter", box)
+  expect(selectedRow()).toBe("Fix login")
+  await press("Enter", box, true)
+  expect(selectedRow()).toBe("Fix typo")
+
+  await type("nothing like it")
+  expect(counter()).toBe("No results")
+  expect(box.getAttribute("aria-invalid")).toBe("true")
+})
+
+test("opening the graph at a commit selects it", async () => {
+  await mount(C1)
+
+  expect(selectedRow()).toBe("Fix typo")
+})

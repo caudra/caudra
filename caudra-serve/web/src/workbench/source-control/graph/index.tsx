@@ -1,31 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ArrowDownIcon, ArrowUpIcon, CloudDownloadIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
-import { toast } from "sonner"
+import { ArrowDownIcon, ArrowUpIcon, CloudDownloadIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
-import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuSub,
-  DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import { copyText } from "@/lib/clipboard"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
-import { errorMessage, SHORT_HASH } from "../../model"
+import { errorMessage } from "../../model"
 import { useOpenInTab } from "../../open"
 import type { CommitDetail, GitRefs, GraphQuery } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { syncState } from "../model"
 import { Action, Section } from "../parts"
 import { gitMoved, remoteActions, type GitRunner } from "../use-git"
+import { commitActions } from "./actions"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, rowGraph, type GraphPath, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitRow, GRAPH_ROW, Lanes, type CommitActions } from "./row"
-import { useGraph, type GraphCommit, type GraphItem } from "./use-graph"
+import { CommitFileRow, CommitRow, GRAPH_ROW, Lanes } from "./row"
+import { AUTO_SOURCE, SourceMenu } from "./source-menu"
+import { useGraph, type GraphItem } from "./use-graph"
 
 const OVERSCAN = 10
 const FILE_INDENT = 12
-const AUTO = "auto"
-const ALL = "all"
 
 type Detail = CommitDetail | { error: string }
 type Line =
@@ -34,21 +28,13 @@ type Line =
   | { kind: "note"; key: string; text: string; lanes: { width: number; paths: GraphPath[] } }
   | { kind: "loading"; key: string }
 
-function sourceValue(query: GraphQuery): string {
-  return query.source === "ref" ? `ref:${query.ref}` : query.source ?? AUTO
-}
-
-function sourceQuery(value: string): GraphQuery {
-  return value.startsWith("ref:") ? { source: "ref", ref: value.slice("ref:".length) } : { source: value === ALL ? ALL : AUTO }
-}
-
 /** The commit graph: HEAD and its upstream, every branch, or one ref. A
  * click on a commit lists its files below it, and a click on a file opens
  * its change in that commit. */
 export function GraphSection({ hosted, git, refs, open, toggle, className }: { hosted: HostedWorkbench; git: GitRunner; refs: GitRefs | null; open: boolean; toggle: () => void; className?: string }) {
   const { client, workbench, worktree } = hosted
   const openInTab = useOpenInTab()
-  const [query, setQuery] = useState<GraphQuery>({ source: AUTO })
+  const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
   const [moved, setMoved] = useState(workbench.batch.sequence)
   if (moved !== workbench.batch.sequence && gitMoved(workbench.batch)) setMoved(workbench.batch.sequence)
   const graph = useGraph(client, query, `${moved}:${git.generation}`)
@@ -105,51 +91,11 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
     virtualizer.scrollToIndex(index, { align: "center" })
     requestAnimationFrame(() => scroll.current?.querySelector<HTMLElement>(`[data-commit="${graph.head}"]`)?.focus())
   }
-  const commitActions = (commit: GraphCommit): CommitActions => {
-    const short = commit.id.slice(0, SHORT_HASH)
-    const copy = (text: string, what: string) => { void copyText(text).then(() => toast(`${what} copied`)).catch(() => toast.error(`Could not copy the ${what.toLowerCase()}`)) }
-    return {
-      copyId: () => copy(commit.id, "Commit ID"),
-      copyMessage: () => copy([commit.summary, commit.body].filter(Boolean).join("\n\n"), "Message"),
-      checkout: () => setDialog({
-        title: `Check out ${short}?`, description: "HEAD moves to this commit, detached from any branch. Commits made there belong to no branch until you create one.", action: "Checkout",
-        run: async () => { await git.run(`Checkout ${short}`, () => client.checkoutDetached(commit.id)) },
-      }),
-      branch: () => setDialog({
-        title: "Create branch", description: `The new branch starts at ${short} and becomes the checked-out branch.`, action: "Create Branch", initial: "", label: "Branch name",
-        run: async name => { await git.run(`Create branch ${name}`, () => client.createBranch(name, commit.id)) },
-      }),
-      tag: () => setDialog({
-        title: "Create tag", description: `The tag names ${short}. With a message, it is an annotated tag.`, action: "Create Tag", initial: "", label: "Tag name", note: "Tag message (optional)",
-        run: async (name, message) => { await git.run(`Create tag ${name}`, () => client.tag({ name, id: commit.id, ...message.trim() ? { message: message.trim() } : {} })) },
-      }),
-      cherryPick: () => setDialog({
-        title: `Cherry-pick ${short}?`, description: `${commit.summary} is applied on top of the checked-out branch as a new commit.`, action: "Cherry Pick",
-        run: async () => { await git.run(`Cherry-pick ${short}`, () => client.cherryPick(commit.id)) },
-      }),
-    }
-  }
   const markerLabel = (item: GraphItem) => item.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
 
   return <Section title="Graph" open={open} toggle={toggle} className={className} actions={<>
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-56">
-        <DropdownMenuRadioGroup value={sourceValue(query)} onValueChange={value => setQuery(sourceQuery(value))}>
-          <DropdownMenuRadioItem value={AUTO}>Auto</DropdownMenuRadioItem>
-          <DropdownMenuRadioItem value={ALL}>All Branches</DropdownMenuRadioItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger disabled={!refs}>Branch</DropdownMenuSubTrigger>
-            <DropdownMenuSubContent className="max-h-80 max-w-72 overflow-auto">
-              <DropdownMenuRadioGroup value={sourceValue(query)} onValueChange={value => setQuery(sourceQuery(value))}>
-                {[...refs?.branches ?? [], ...refs?.remotes ?? []].map(branch => <DropdownMenuRadioItem key={branch.name} value={`ref:${branch.name}`}><span className="truncate">{branch.name}</span></DropdownMenuRadioItem>)}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
-        </DropdownMenuRadioGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <Action label="Open Graph" onClick={() => openInTab.graph(worktreeRefOf(worktree))}><GitGraphIcon /></Action>
+    <SourceMenu query={query} setQuery={setQuery} refs={refs}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
     <Action label="Go to Current History Item" disabled={!graph.head} onClick={goToCurrent}><LocateFixedIcon /></Action>
     <Action label="Fetch" disabled={busy} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
     <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
@@ -167,7 +113,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
             {line.kind === "commit" ? <CommitRow item={line.item} graph={line.graph} label={markerLabel(line.item)}
               expanded={line.item.commit ? expanded.has(line.item.commit.id) : undefined} toggle={line.item.commit ? () => toggleCommit(line.item.commit!.id) : undefined}
               detail={line.item.commit ? detailOf(details[line.item.commit.id]) : undefined} loadDetail={() => { if (line.item.commit) loadDetail(line.item.commit.id) }}
-              actions={line.item.commit ? commitActions(line.item.commit) : undefined} />
+              actions={line.item.commit ? commitActions(line.item.commit, client, git, setDialog, () => openInTab.graph(worktreeRefOf(worktree), line.item.commit!.id)) : undefined} />
               : line.kind === "file" ? <CommitFileRow file={line.file} lanes={line.lanes} depth={FILE_INDENT}
                 open={pin => openInTab.diff(worktreeRefOf(worktree), line.file.path, "commit", { pin, revision: line.commit })} />
               : line.kind === "note" ? <div className={`${GRAPH_ROW} h-[22px] text-xs text-muted-foreground`}><Lanes {...line.lanes} /><span style={{ width: FILE_INDENT }} />{line.text}</div>
