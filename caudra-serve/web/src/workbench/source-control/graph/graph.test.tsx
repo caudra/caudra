@@ -4,6 +4,7 @@ import { act } from "react"
 import { tabId } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import type { CommitDetail, GitGraph, GitStatus } from "../../schema"
+import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
 
 const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
@@ -34,7 +35,7 @@ const VIEWPORT_PX = 600
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 
 beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => VIEWPORT_PX }) })
-afterEach(unmountAll)
+afterEach(() => { unmountAll(); localStorage.clear() })
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
 async function mount() {
@@ -72,4 +73,19 @@ test("a click on a commit lists its files, and a click on a file opens its chang
 
   const tab = { kind: "diff" as const, node: SELF_NODE, worktree: "w1", path: "src/a.ts", target: "commit" as const, revision: "c2" }
   expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
+})
+
+test("an expanded commit lists its files in folders that fold, until View as List lists them flat", async () => {
+  await mount()
+  await act(async () => row(MERGE).click())
+
+  expect(row("src").getAttribute("aria-expanded")).toBe("true")
+  expect(row("src/a.ts, M").getAttribute("aria-level")).toBe("3")
+  await act(async () => row("src").click())
+  expect(row("src/a.ts, M")).toBeUndefined()
+
+  await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="View as List"]')!.click())
+  expect(row("src")).toBeUndefined()
+  expect(row("src/a.ts, M").textContent).toContain("src")
+  expect(localStorage.getItem(GRAPH_VIEW)).toBe("list")
 })

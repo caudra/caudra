@@ -24,11 +24,14 @@ export function groupEntries(status: GitStatus | null, key: GroupKey): GitEntry[
 /** A group's rows: its files, or a tree of them with single-child folders
  * folded into one row and the folders in `closed` shut. */
 export function changeRows(entries: readonly GitEntry[], tree: boolean, closed: ReadonlySet<string>): ChangeRow[] {
-  if (!tree) return entries.map(entry => fileRow(entry, entry.path.split("/").at(-1)!, 0))
+  if (!tree) return entries.map(entry => {
+    const slash = entry.path.lastIndexOf("/")
+    return fileRow(entry, entry.path.slice(slash + 1), slash < 0 ? "" : entry.path.slice(0, slash), 0)
+  })
   const rows: ChangeRow[] = []
   const visit = (nodes: ChangeNode<GitEntry>[], depth: number) => {
     for (const node of nodes) {
-      if (node.kind === "file") { rows.push(fileRow(node.change, node.name, depth)); continue }
+      if (node.kind === "file") { rows.push(fileRow(node.change, node.name, "", depth)); continue }
       const open = !closed.has(node.path)
       rows.push({ kind: "folder", path: node.path, name: node.name, depth, paths: filesUnder(node), open })
       if (open) visit(node.children, depth + 1)
@@ -38,9 +41,8 @@ export function changeRows(entries: readonly GitEntry[], tree: boolean, closed: 
   return rows
 }
 
-function fileRow(entry: GitEntry, name: string, depth: number): ChangeRow {
-  const slash = entry.path.lastIndexOf("/")
-  return { kind: "file", path: entry.path, name, directory: slash < 0 ? "" : entry.path.slice(0, slash), depth, status: entry.status }
+function fileRow(entry: GitEntry, name: string, directory: string, depth: number): ChangeRow {
+  return { kind: "file", path: entry.path, name, directory, depth, status: entry.status }
 }
 
 function filesUnder(node: ChangeNode<GitEntry>): string[] {

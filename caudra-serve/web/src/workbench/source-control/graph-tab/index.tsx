@@ -25,13 +25,12 @@ import { gitMoved, remoteActions, useGitRunner, useRefs } from "../use-git"
 import { commitActions } from "../graph/actions"
 import { ROW_HEIGHT, rowGraph } from "../graph/lanes"
 import { AUTO_SOURCE, SourceMenu, sourceLabel } from "../graph/source-menu"
-import { useGraph, type GraphItem } from "../graph/use-graph"
+import { OVERSCAN, useGraph, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useCommitDetail } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
 import { CommitTable } from "./table"
 
-const OVERSCAN = 10
 /** How many pages a search or a jump to a commit reads looking for it before it gives up. */
 const MAX_SEEK_PAGES = 20
 const ALL_SOURCE: GraphQuery = { source: "all" }

@@ -11,6 +11,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { workbenchClient } from "../client"
 import type { ActionDialog } from "../dialogs"
 import type { Stash, StashRequest } from "../schema"
+import { viewLabel } from "./file-view"
 import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"
 import { useStashes, type GitRunner, type RemoteActions } from "./use-git"
 
@@ -94,7 +95,7 @@ export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm, o
       </DropdownMenuSub>
       <DropdownMenuSeparator />
       <DropdownMenuItem onSelect={openGraph}>Open Graph</DropdownMenuItem>
-      <DropdownMenuItem onSelect={() => setTree(!tree)}>{tree ? "View as List" : "View as Tree"}</DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>
     </DropdownMenuContent>
   </DropdownMenu>
 }

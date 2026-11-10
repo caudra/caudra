@@ -8,7 +8,8 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { SHORT_HASH } from "../../model"
 import type { CommitDetail } from "../../schema"
-import { StatusLetter } from "../parts"
+import type { ChangeRow } from "../model"
+import { Chevron, StatusLetter } from "../parts"
 import { commitMessage, type CommitActions } from "./actions"
 import { badgeRefs, relativeTime, type Ref } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
@@ -16,6 +17,9 @@ import type { GraphItem } from "./use-graph"
 
 const HOVER_DELAY = 500
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
+const TREE_ROW = cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring")
+
+export type LaneLines = { width: number; paths: GraphPath[] }
 
 export function Lanes({ width, paths, cx, circles }: { width: number; paths: GraphPath[]; cx?: number; circles?: RowGraph["circles"] }) {
   return <svg aria-hidden width={width} height={ROW_HEIGHT} className="shrink-0">
@@ -72,7 +76,7 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, toggl
   const color = paint(row.color)
   const summary = commit?.summary ?? label
   const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
-    className={cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring", expanded && "bg-accent/60")}
+    className={cn(TREE_ROW, expanded && "bg-accent/60")}
     onClick={toggle} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -120,17 +124,27 @@ export function sum(detail: CommitDetail, key: "additions" | "deletions"): numbe
   return detail.files.reduce((total, file) => total + (file.stats?.[key] ?? 0), 0)
 }
 
-/** A file of an expanded commit, with the commit's lanes running past it. */
-export function CommitFileRow({ file, lanes, depth, open }: { file: CommitDetail["files"][number]; lanes: { width: number; paths: GraphPath[] }; depth: number; open: (pin: boolean) => void }) {
-  const slash = file.path.lastIndexOf("/")
-  return <div role="treeitem" aria-level={2} tabIndex={0} aria-label={`${file.path}, ${file.status}`} title={file.path}
-    className={cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring")}
+/** A file of an expanded commit, `indent` pixels past the commit's lanes, which run beside it. */
+export function CommitFileRow({ row, lanes, indent, open }: { row: Extract<ChangeRow, { kind: "file" }>; lanes: LaneLines; indent: number; open: (pin: boolean) => void }) {
+  return <div role="treeitem" aria-level={row.depth + 2} tabIndex={0} aria-label={`${row.path}, ${row.status}`} title={row.path} className={TREE_ROW}
     onClick={() => open(false)} onDoubleClick={() => open(true)} onKeyDown={event => { if (event.key === "Enter") open(true) }}>
     <Lanes {...lanes} />
-    <span style={{ width: depth }} className="shrink-0" />
-    <FileTypeIcon path={file.path} />
-    <span className={cn("shrink-0 truncate", file.status === "D" && "line-through")}>{file.path.slice(slash + 1)}</span>
-    <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{slash < 0 ? "" : file.path.slice(0, slash)}</span>
-    <StatusLetter status={file.status} />
+    <span style={{ width: indent }} className="shrink-0" />
+    <FileTypeIcon path={row.path} />
+    <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
+    <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{row.directory}</span>
+    <StatusLetter status={row.status} />
+  </div>
+}
+
+/** A folder of an expanded commit's files, which folds them away. */
+export function CommitFolderRow({ row, lanes, indent, toggle }: { row: Extract<ChangeRow, { kind: "folder" }>; lanes: LaneLines; indent: number; toggle: () => void }) {
+  return <div role="treeitem" aria-level={row.depth + 2} aria-expanded={row.open} tabIndex={0} aria-label={row.path} title={row.path} className={TREE_ROW}
+    onClick={toggle} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggle() } }}>
+    <Lanes {...lanes} />
+    <span style={{ width: indent }} className="shrink-0" />
+    <Chevron open={row.open} />
+    <FileTypeIcon path={row.path} folder open={row.open} />
+    <span className="min-w-0 flex-1 truncate">{row.name}</span>
   </div>
 }

@@ -24,8 +24,8 @@ export function sourceLabel(query: GraphQuery): string {
   return query.source === "ref" ? query.ref : query.source === ALL ? "All Branches" : "Auto"
 }
 
-/** Picks the history a graph shows: HEAD and its upstream, every branch, or one ref. */
-export function SourceMenu({ query, setQuery, refs, children }: { query: GraphQuery; setQuery: (query: GraphQuery) => void; refs: GitRefs | null; children: ReactNode }) {
+/** Picks the history a graph shows: HEAD and its upstream, every branch, or one ref. `extra` items follow. */
+export function SourceMenu({ query, setQuery, refs, extra, children }: { query: GraphQuery; setQuery: (query: GraphQuery) => void; refs: GitRefs | null; extra?: ReactNode; children: ReactNode }) {
   const value = sourceValue(query)
   const choose = (next: string) => setQuery(sourceQuery(next))
   return <DropdownMenu>
@@ -44,6 +44,7 @@ export function SourceMenu({ query, setQuery, refs, children }: { query: GraphQu
           </DropdownMenuSubContent>
         </DropdownMenuSub>
       </DropdownMenuRadioGroup>
+      {extra && <><DropdownMenuSeparator />{extra}</>}
     </DropdownMenuContent>
   </DropdownMenu>
 }

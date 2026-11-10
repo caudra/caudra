@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react"
 import { cn } from "cn"
-import { CopyIcon, ListIcon, ListTreeIcon, XIcon } from "lucide-react"
+import { CopyIcon, XIcon } from "lucide-react"
 
 import { FileTypeIcon } from "@/components/file-icon"
 import { Button } from "@/components/ui/button"
 import type { workbenchClient } from "../../client"
 import { errorMessage, SHORT_HASH } from "../../model"
 import type { CommitDetail } from "../../schema"
+import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
 import { changeRows } from "../model"
-import { Action, Chevron, StatusLetter } from "../parts"
+import { Action, Chevron, INDENT, StatusLetter } from "../parts"
 import { copy } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
@@ -16,8 +17,6 @@ import { Badge, sum } from "../graph/row"
 import type { GraphItem } from "../graph/use-graph"
 
 const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
-const INDENT = 8
-const VIEW_KEY = "caudra-graph-files-view"
 
 type Detail = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; detail: CommitDetail }
 
@@ -111,9 +110,8 @@ function FileStats({ stats }: { stats: CommitDetail["files"][number]["stats"] })
 }
 
 function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pin: boolean) => void }) {
-  const [tree, setTreeState] = useState(() => localStorage.getItem(VIEW_KEY) === "tree")
+  const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
-  const setTree = (next: boolean) => { localStorage.setItem(VIEW_KEY, next ? "tree" : "list"); setTreeState(next) }
   const stats = new Map(detail.files.map(file => [file.path, file.stats]))
   const count = detail.files.length
   const first = detail.files[0]
@@ -123,7 +121,7 @@ function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pi
       <span className="text-(--git-added)">+{sum(detail, "additions")}</span>
       <span className="text-destructive">−{sum(detail, "deletions")}</span>
       <span className="flex-1" />
-      <Action label={tree ? "View as List" : "View as Tree"} onClick={() => setTree(!tree)}>{tree ? <ListIcon /> : <ListTreeIcon />}</Action>
+      <FileViewAction tree={tree} setTree={setTree} />
     </div>
     <div role="list" aria-label="Changed files" className="-mx-3 my-1">
       {changeRows(detail.files, tree, closed).map(row => row.kind === "file"
@@ -131,7 +129,7 @@ function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pi
           className="flex h-[22px] w-full min-w-0 cursor-default items-center gap-1.5 pr-3 text-left hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" style={{ paddingLeft: 12 + row.depth * INDENT }}>
           <FileTypeIcon path={row.path} />
           <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
-          {row.directory && !tree && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
+          {row.directory && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
           <span className="flex-1" />
           <FileStats stats={stats.get(row.path) ?? null} />
           <StatusLetter status={row.status} />

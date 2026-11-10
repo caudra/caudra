@@ -15,6 +15,7 @@ import type { GitRefs } from "../schema"
 import { worktreeRefOf } from "../use-worktree"
 import { BranchPicker } from "./branch-picker"
 import { CommitBox, type CommitMode } from "./commit-box"
+import { CHANGES_VIEW, useFileView } from "./file-view"
 import { copy } from "./graph/actions"
 import { changeRows, commitBlocker, groupEntries, GROUPS, STATUS_NAMES, syncState, type ChangeRow, type GroupKey } from "./model"
 import { Action, Chevron, GitOutputPanel, INDENT, ON_HOVER, ROW, Section, StatusLetter } from "./parts"
@@ -22,7 +23,6 @@ import { MoreMenu, SyncButton } from "./toolbar"
 import { joined, remoteActions, type GitRunner } from "./use-git"
 
 const MAX_PATHS = 1000
-const VIEW_KEY = "caudra-scm-view"
 
 type Operation = "stage" | "unstage" | "discard"
 
@@ -36,7 +36,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   const [message, setMessage] = useState("")
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const [picking, setPicking] = useState(false)
-  const [tree, setTreeState] = useState(() => localStorage.getItem(VIEW_KEY) === "tree")
+  const [tree, setTree] = useFileView(CHANGES_VIEW)
   const [collapsed, setCollapsed] = useState<ReadonlySet<GroupKey>>(new Set())
   const [closed, setClosed] = useState<Partial<Record<GroupKey, ReadonlySet<string>>>>({})
   const sync = syncState(refs)
@@ -44,7 +44,6 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   const branch = refs?.current ?? status?.branch ?? null
   const blocked = commitBlocker(status, message, git.running)
   const amendBlocked = commitBlocker(status, message, git.running, true)
-  const setTree = (next: boolean) => { localStorage.setItem(VIEW_KEY, next ? "tree" : "list"); setTreeState(next) }
   const mutate = (label: string, operation: Operation, paths: string[]) => git.run(label, async () => {
     for (let offset = 0; offset < paths.length; offset += MAX_PATHS) await client[operation](paths.slice(offset, offset + MAX_PATHS))
   }, new Set(paths))
@@ -153,7 +152,7 @@ function ChangeItem({ row, group, busy, open, openFile, toggle, stage, discard }
           ? <button className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${row.path} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
             <FileTypeIcon path={row.path} />
             <span className={cn("shrink-0 truncate", missing && "line-through")}>{row.name}</span>
-            {row.directory && row.depth === 0 && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
+            {row.directory && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
           </button>
           : <button aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
             <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>

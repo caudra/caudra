@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { GitRefs, GitStatus } from "../schema"
+import { isTree } from "./file-view"
 import { changeRows, commitBlocker, groupEntries, syncState, type Sync } from "./model"
 
 const STATUS: GitStatus = {
@@ -28,11 +29,16 @@ test("a list shows each file by name beside its folder", () => {
   ])
 })
 
+test.each<[string | null, boolean]>([[null, true], ["tree", true], ["list", false]])("a stored view of %p shows a tree: %p", (stored, tree) => {
+  expect(isTree(stored)).toBe(tree)
+})
+
 test("a tree folds single folders, lists a folder's files, and hides a closed folder's", () => {
   const entries = [{ path: "src/app/main.ts", status: "M" as const }, { path: "src/app/view.ts", status: "A" as const }, { path: "README.md", status: "M" as const }]
   const rows = changeRows(entries, true, new Set())
   expect(rows.map(row => [row.kind, row.name, row.depth])).toEqual([["folder", "src/app", 0], ["file", "main.ts", 1], ["file", "view.ts", 1], ["file", "README.md", 0]])
   expect(rows[0]).toMatchObject({ path: "src/app", paths: ["src/app/main.ts", "src/app/view.ts"], open: true })
+  expect(rows[1]).toMatchObject({ directory: "" })
   expect(changeRows(entries, true, new Set(["src/app"])).map(row => row.name)).toEqual(["src/app", "README.md"])
 })
 

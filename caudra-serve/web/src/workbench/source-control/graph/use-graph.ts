@@ -6,6 +6,8 @@ import type { GitGraph, GraphQuery } from "../../schema"
 import type { GraphRow } from "./lanes"
 
 export const PAGE = 100
+/** Rows a virtualized graph renders past each edge of its viewport. */
+export const OVERSCAN = 10
 const MAX_PAGE = 200
 
 export type GraphCommit = GitGraph["commits"][number]

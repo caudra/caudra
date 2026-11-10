@@ -157,6 +157,20 @@ test("the details show the message, author, hash, parents and files, and a file 
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
 })
 
+test("the sidebar graph's View as List lists the open graph tab's files flat too", async () => {
+  const { client } = await mount()
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+  const folders = () => details()!.querySelectorAll('[aria-label="Changed files"] [aria-expanded]')
+  expect(folders()).toHaveLength(1)
+
+  await mountSourceControl({ refs: client.refs, graph: client.graph, stashes: async () => ({ stashes: [] }) }, CHANGED)
+  const sidebarToggle = [...document.querySelectorAll<HTMLButtonElement>('button[aria-label="View as List"]')].find(button => !details()!.contains(button))!
+  await act(async () => sidebarToggle.click())
+
+  expect(folders()).toHaveLength(0)
+  expect(details()!.querySelector('[aria-label="View as Tree"]')).not.toBeNull()
+})
+
 test("Enter on a selected commit opens its first file's diff", async () => {
   const { store } = await mount()
   await press("ArrowDown")

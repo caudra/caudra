@@ -2,6 +2,7 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 
 import type { GitRefs, GitStatus } from "../schema"
+import { CHANGES_VIEW } from "./file-view"
 import { mountSourceControl, unmountAll } from "./testing"
 
 const STATUS: GitStatus = {
@@ -16,7 +17,7 @@ const REFS: GitRefs = { branches: [{ name: "main", target: "c1" }], remotes: [],
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const MESSAGE = "fix: the thing"
 
-afterEach(unmountAll)
+afterEach(() => { unmountAll(); localStorage.clear() })
 
 async function mount(status: GitStatus) {
   const client = {
@@ -49,6 +50,18 @@ test("staged files, then changes with untracked files among them; an empty merge
   expect(changes.querySelector('[aria-label="Git status M src/app/main.ts"]')).not.toBeNull()
   expect(changes.querySelector('[aria-label="Git status U notes.txt"]')).not.toBeNull()
   expect(changes.querySelector('[aria-label="Discard notes.txt"]')).not.toBeNull()
+})
+
+test("changes show in folders unless the stored view is a list", async () => {
+  const folder = () => region("Changes")!.querySelector('button[aria-expanded][title="src/app"]')
+  await mount(STATUS)
+  expect(folder()).not.toBeNull()
+  unmountAll()
+
+  localStorage.setItem(CHANGES_VIEW, "list")
+  await mount(STATUS)
+  expect(folder()).toBeNull()
+  expect(region("Changes")!.querySelector('[aria-label="Git status M src/app/main.ts"]')!.textContent).toContain("src/app")
 })
 
 test("stage sends the file's path", async () => {

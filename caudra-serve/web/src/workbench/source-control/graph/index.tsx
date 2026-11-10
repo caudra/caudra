@@ -3,29 +3,30 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 import { ArrowDownIcon, ArrowUpIcon, CloudDownloadIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "../../model"
 import { useOpenInTab } from "../../open"
 import type { CommitDetail, GitRefs, GraphQuery } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
-import { syncState } from "../model"
-import { Action, Section } from "../parts"
+import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
+import { changeRows, syncState, type ChangeRow } from "../model"
+import { Action, INDENT, Section } from "../parts"
 import { gitMoved, remoteActions, type GitRunner } from "../use-git"
 import { commitActions } from "./actions"
-import { laneLines, LANE_WIDTH, ROW_HEIGHT, rowGraph, type GraphPath, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitRow, GRAPH_ROW, Lanes } from "./row"
+import { laneLines, LANE_WIDTH, ROW_HEIGHT, rowGraph, type RowGraph } from "./lanes"
+import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, Lanes, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
-import { useGraph, type GraphItem } from "./use-graph"
+import { OVERSCAN, useGraph, type GraphItem } from "./use-graph"
 
-const OVERSCAN = 10
 const FILE_INDENT = 12
 
 type Detail = CommitDetail | { error: string }
 type Line =
   | { kind: "commit"; key: string; item: GraphItem; graph: RowGraph }
-  | { kind: "file"; key: string; commit: string; file: CommitDetail["files"][number]; lanes: { width: number; paths: GraphPath[] } }
-  | { kind: "note"; key: string; text: string; lanes: { width: number; paths: GraphPath[] } }
+  | { kind: "change"; key: string; commit: string; row: ChangeRow; lanes: LaneLines }
+  | { kind: "note"; key: string; text: string; lanes: LaneLines }
   | { kind: "loading"; key: string }
 
 /** The commit graph: HEAD and its upstream, every branch, or one ref. A
@@ -40,6 +41,8 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const graph = useGraph(client, query, `${moved}:${git.generation}`)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [details, setDetails] = useState<Record<string, Detail>>({})
+  const [closed, setClosed] = useState<Record<string, ReadonlySet<string>>>({})
+  const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const requested = useRef(new Set<string>())
   const scroll = useRef<HTMLDivElement>(null)
@@ -70,14 +73,14 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
       if (!detail) result.push({ kind: "note", key: `${commit.id}:loading`, text: "Loading files…", lanes })
       else if ("error" in detail) result.push({ kind: "note", key: `${commit.id}:error`, text: detail.error, lanes })
       else {
-        for (const file of detail.files) result.push({ kind: "file", key: `${commit.id}:${file.path}`, commit: commit.id, file, lanes })
+        for (const change of changeRows(detail.files, tree, closed[commit.id] ?? new Set())) result.push({ kind: "change", key: `${commit.id}:${change.kind}:${change.path}`, commit: commit.id, row: change, lanes })
         if (detail.files.length === 0) result.push({ kind: "note", key: `${commit.id}:empty`, text: "No files changed", lanes })
         if (detail.truncated) result.push({ kind: "note", key: `${commit.id}:truncated`, text: "More files changed than shown", lanes })
       }
     }
     if (graph.loading && graph.items.length > 0) result.push({ kind: "loading", key: "loading" })
     return result
-  }, [graph.items, graph.loading, graphs, expanded, details])
+  }, [graph.items, graph.loading, graphs, expanded, details, tree, closed])
 
   const virtualizer = useVirtualizer({ count: lines.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: OVERSCAN, getItemKey: index => lines[index]!.key })
   const shown = virtualizer.getVirtualItems()
@@ -85,6 +88,11 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const { more } = graph
   useEffect(() => { if (open && last >= 0 && last >= lines.length - shown.length * 2) more() }, [open, last, lines.length, shown.length, more])
 
+  const toggleFolder = (commit: string, path: string) => setClosed(previous => {
+    const next = new Set(previous[commit])
+    if (!next.delete(path)) next.add(path)
+    return { ...previous, [commit]: next }
+  })
   const goToCurrent = () => {
     const index = lines.findIndex(line => line.kind === "commit" && line.item.commit?.id === graph.head)
     if (index < 0) return
@@ -95,12 +103,13 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
 
   return <Section title="Graph" open={open} toggle={toggle} className={className} actions={<>
     <Action label="Open Graph" onClick={() => openInTab.graph(worktreeRefOf(worktree))}><GitGraphIcon /></Action>
-    <SourceMenu query={query} setQuery={setQuery} refs={refs}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
+    <SourceMenu query={query} setQuery={setQuery} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
     <Action label="Go to Current History Item" disabled={!graph.head} onClick={goToCurrent}><LocateFixedIcon /></Action>
     <Action label="Fetch" disabled={busy} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
     <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
     <Action label="Push" disabled={busy} onClick={() => { void actions.push() }}><ArrowUpIcon /></Action>
     <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon /></Action>
+    <FileViewAction tree={tree} setTree={setTree} />
   </>}>
     <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain">
       {graph.error && <p role="alert" className="wb-error">{graph.error}</p>}
@@ -114,8 +123,10 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
               expanded={line.item.commit ? expanded.has(line.item.commit.id) : undefined} toggle={line.item.commit ? () => toggleCommit(line.item.commit!.id) : undefined}
               detail={line.item.commit ? detailOf(details[line.item.commit.id]) : undefined} loadDetail={() => { if (line.item.commit) loadDetail(line.item.commit.id) }}
               actions={line.item.commit ? commitActions(line.item.commit, client, git, setDialog, () => openInTab.graph(worktreeRefOf(worktree), line.item.commit!.id)) : undefined} />
-              : line.kind === "file" ? <CommitFileRow file={line.file} lanes={line.lanes} depth={FILE_INDENT}
-                open={pin => openInTab.diff(worktreeRefOf(worktree), line.file.path, "commit", { pin, revision: line.commit })} />
+              : line.kind === "change" ? line.row.kind === "file"
+                ? <CommitFileRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT}
+                  open={pin => openInTab.diff(worktreeRefOf(worktree), line.row.path, "commit", { pin, revision: line.commit })} />
+                : <CommitFolderRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} toggle={() => toggleFolder(line.commit, line.row.path)} />
               : line.kind === "note" ? <div className={`${GRAPH_ROW} h-[22px] text-xs text-muted-foreground`}><Lanes {...line.lanes} /><span style={{ width: FILE_INDENT }} />{line.text}</div>
               : <div role="status" className="flex h-[22px] items-center gap-2 px-3 text-xs text-muted-foreground"><span className="h-2 w-24 animate-pulse rounded bg-muted" />Loading more…</div>}
           </div>
