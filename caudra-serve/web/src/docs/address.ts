@@ -38,6 +38,13 @@ export function docsAddress(address: string): DocsPlace | null {
   }
 }
 
+/** `place` on the docs site, the address `docsAddress` reads back. */
+export function siteAddress(place: DocsPlace): string {
+  if (place.doc === null) return SITE_DOCS
+  const page = `${SITE_DOCS}${place.doc}/`
+  return place.section === null ? page : `${page}#${encodeURIComponent(place.section)}`
+}
+
 /** The heading `section` names, exactly or else ignoring case, as the TUI
  * finds it. A section the page lacks finds no heading, so the page opens at
  * its top. */

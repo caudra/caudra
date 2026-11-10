@@ -23,6 +23,9 @@ export interface DocsState {
   visitDocs: (place: DocsPlace) => void
   /** Moves one place back or forward, and says where, or null at either end. */
   stepDocs: (direction: "back" | "forward") => DocsPlace | null
+  /** Moves to `section` of the page shown, as reading scrolls there, so
+   * Back skips it. */
+  settleDocs: (section: string | null) => DocsPlace
   setDocsQuery: (query: string) => void
 }
 
@@ -76,6 +79,11 @@ export function createDocsSlice(
             : { ...moved, docsForward: from.slice(0, -1), docsBack: [...to, docsPlace] }
         )
         return place
+      },
+      settleDocs: (section) => {
+        const docsPlace = { doc: get().docsPlace.doc, section }
+        set({ docsPlace })
+        return docsPlace
       },
       setDocsQuery: (docsQuery) => set({ docsQuery }),
     }

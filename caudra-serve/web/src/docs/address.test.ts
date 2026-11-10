@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { docsAddress, placeSearch, sectionHeading } from "@/docs/address"
+import { docsAddress, placeSearch, sectionHeading, siteAddress } from "@/docs/address"
 import type { DocsHeading } from "@/docs/api"
 import { panelSearch } from "@/lib/layout"
 
@@ -33,6 +33,16 @@ test.each([
   "serve#%E0%A4%A",
 ])("%p points elsewhere", (address) => {
   expect(docsAddress(address)).toBeNull()
+})
+
+test.each([
+  [{ doc: "serve", section: "devices" }, "https://caudra.ai/docs/serve/#devices"],
+  [{ doc: "serve", section: null }, "https://caudra.ai/docs/serve/"],
+  [{ doc: null, section: null }, "https://caudra.ai/docs/"],
+  [{ doc: "serve", section: "café" }, "https://caudra.ai/docs/serve/#caf%C3%A9"],
+])("%p is %p on the site, and reads back", (place, address) => {
+  expect(siteAddress(place)).toBe(address)
+  expect(docsAddress(address)).toEqual(place)
 })
 
 test.each([

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type MouseEvent, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -172,6 +172,67 @@ test("the reader follows a docs link, then steps back and forward through the pl
   await click(button("Forward"))
   await settled(() => shown().includes("Ask, auto and plan."))
   expect(store.getState().docsForward).toEqual([])
+})
+
+/** Lays the open page out as a browser would, scrolled so that `reading`
+ * starts just below the reader's top and the sections before it above. */
+function scrollTo(reading: string) {
+  const reader = document.querySelector<HTMLElement>('[data-testid="docs-reader"]')!
+  for (const [name, value] of Object.entries({ scrollTop: 200, clientHeight: 300, scrollHeight: 2000 })) {
+    Object.defineProperty(reader, name, { configurable: true, value })
+  }
+  reader.getBoundingClientRect = () => new DOMRect(0, 0, 400, 300)
+  const sections = [...reader.querySelectorAll<HTMLElement>("[data-docs-anchor]")]
+  const at = sections.findIndex((section) => section.dataset.docsAnchor === reading)
+  sections.forEach((section, index) => {
+    section.getBoundingClientRect = () => new DOMRect(0, (index - at) * 200 + 8, 400, 200)
+  })
+  reader.dispatchEvent(new Event("scroll"))
+}
+
+test("scrolling to a section makes it the place, without a Back step or a scroll of its own", async () => {
+  const { store, router } = await mount(<DocsPanel />)
+  await settled(() => shown().includes("Caudra docs"))
+  await click(button("Web UI", 'nav[aria-label="Docs contents"]'))
+  await settled(() => shown().includes("Each signed-in browser."))
+  const back = store.getState().docsBack
+  const scrollIntoView = spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => undefined)
+  let scrolledIntoView: number
+  try {
+    scrollTo("devices")
+    await settled(() => store.getState().docsPlace.section === "devices")
+  } finally {
+    scrolledIntoView = scrollIntoView.mock.calls.length
+    scrollIntoView.mockRestore()
+  }
+
+  expect(store.getState().docsBack).toBe(back)
+  expect(scrolledIntoView).toBe(0)
+  expect(router.state.location.search).toMatchObject({ panel: "docs", doc: "serve", section: "devices" })
+  expect(document.querySelector('[data-testid="docs-place"]')!.textContent).toBe("Web UI › Devices")
+  expect(document.querySelector('nav[aria-label="Docs contents"] [aria-current="location"]')!.textContent).toBe("Devices")
+})
+
+test("a section's link button copies its address on the site", async () => {
+  const copied: string[] = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (text: string) => void copied.push(text) },
+  })
+  try {
+    await mount(<DocsPanel />)
+    await settled(() => shown().includes("Caudra docs"))
+    await click(button("Web UI", 'nav[aria-label="Docs contents"]'))
+    await settled(() => shown().includes("Each signed-in browser."))
+    await click(button("Copy link to Devices"))
+    await click(button("Copy link to Web UI"))
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+    else delete (navigator as { clipboard?: Clipboard }).clipboard
+  }
+
+  expect(copied).toEqual(["https://caudra.ai/docs/serve/#devices", "https://caudra.ai/docs/serve/"])
 })
 
 test("a search marks the words it found, says what it corrected, and opens the section chosen", async () => {

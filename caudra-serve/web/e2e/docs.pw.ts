@@ -6,8 +6,10 @@ import { promisify } from "node:util"
 const exec = promisify(execFile)
 const SECTION = "Web server › Devices"
 const LINKED = "https://caudra.ai/docs/configuration/#directory-layout"
+const READ_ON = "terminals"
+const READ_ON_TITLE = "Terminals"
 
-test("the palette finds a docs section, the reader follows a docs link, and Back returns", async ({ page }) => {
+test("the palette finds a docs section, the reader follows a docs link, Back returns, and the panel reopens where reading left off", async ({ page }) => {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -25,11 +27,20 @@ test("the palette finds a docs section, the reader follows a docs link, and Back
   await expect(reader.getByRole("heading", { name: "Devices", exact: true })).toBeInViewport()
   await expect.poll(place).toEqual(["docs", "serve", "devices"])
 
-  await reader.locator(`a[href="${LINKED}"]`).first().click()
+  await reader.locator(`[data-docs-anchor="devices"] a[href="${LINKED}"]`).click()
   await expect(reader.getByRole("heading", { name: "Directory layout", exact: true })).toBeInViewport()
   await expect.poll(place).toEqual(["docs", "configuration", "directory-layout"])
 
   await page.getByRole("button", { name: "Back", exact: true }).click()
   await expect(reader.getByRole("heading", { name: "Devices", exact: true })).toBeInViewport()
   await expect.poll(place).toEqual(["docs", "serve", "devices"])
+
+  await reader.locator(`[data-docs-anchor="${READ_ON}"]`).evaluate((section) => section.scrollIntoView({ block: "start" }))
+  await expect.poll(place).toEqual(["docs", "serve", READ_ON])
+  await expect(page.getByTestId("docs-place")).toHaveText(`Web server › ${READ_ON_TITLE}`)
+  await page.getByRole("button", { name: "Close panel", exact: true }).click()
+  await expect(reader).toHaveCount(0)
+  await page.keyboard.press("Control+/")
+  await expect(reader.getByRole("heading", { name: READ_ON_TITLE, exact: true })).toBeInViewport()
+  await expect.poll(place).toEqual(["docs", "serve", READ_ON])
 })

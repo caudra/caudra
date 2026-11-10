@@ -1,21 +1,28 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { ArrowLeftIcon, ArrowRightIcon, TableOfContentsIcon } from "lucide-react"
+import { ArrowLeftIcon, ArrowRightIcon, LinkIcon, TableOfContentsIcon } from "lucide-react"
+import { toast } from "sonner"
 
 import { LocalImages, MarkdownDocument } from "@/chat/markdown"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { DOCS_HOME, placeSearch, samePlace, sectionHeading, type DocsPlace } from "@/docs/address"
-import { docsApi, hitPlace, hitTitle, type DocsFound, type DocsPage } from "@/docs/api"
+import { DOCS_HOME, placeSearch, samePlace, sectionHeading, siteAddress, type DocsPlace } from "@/docs/address"
+import { docsApi, hitPlace, hitTitle, type DocsFound, type DocsHeading, type DocsPage } from "@/docs/api"
 import { DocsLinks, SEARCH_REQUESTED, takeSearchRequest } from "@/docs/links"
 import { useDocsNavigation } from "@/docs/navigation"
+import { copyText } from "@/lib/clipboard"
 import { cn } from "@/lib/utils"
 import { usePanel } from "@/router"
 import { Snippet } from "@/sessions/session-list"
 import { useApp } from "@/store"
 
 const SEARCH_DELAY = 180
+const PAGE_TITLE_LEVEL = 1
 const SECTION_LEVEL = 2
-const SITE_DOCS = "https://caudra.ai/docs/"
+/** How far below the reader's top a section may start and still be the one
+ * being read, past its scroll margin. */
+const IN_VIEW_OFFSET_PX = 24
+const LINK_COPIED = "Docs link copied"
+const COPY_FAILED = "Could not copy the link"
 export const SIGN_IN = "Sign in to read the docs."
 export const NO_SECTIONS = "No section holds every word. Try fewer words."
 const LOADING = "Loading the docs…"
@@ -127,6 +134,8 @@ function Contents({ place, open, className }: { place: DocsPlace; open: (place: 
   const contents = useContents()
   const page = usePage(place.doc)
   const sections = page?.headings.filter((heading) => heading.level === SECTION_LEVEL) ?? []
+  const reading = page ? sectionHeading(page.headings, place.section) : null
+  const current = reading && sections.findLast((heading) => heading.line <= reading.line)
   return (
     <nav aria-label="Docs contents" className={cn("min-h-0 w-56 shrink-0 flex-col overflow-auto border-r p-2 text-sm", className)}>
       <button type="button" className="rounded px-2 py-1 text-left font-medium hover:bg-accent" onClick={() => open(DOCS_HOME)}>
@@ -150,7 +159,7 @@ function Contents({ place, open, className }: { place: DocsPlace; open: (place: 
                   <button
                     type="button"
                     key={heading.anchor}
-                    aria-current={place.section === heading.anchor ? "location" : undefined}
+                    aria-current={current === heading ? "location" : undefined}
                     className="w-full rounded py-1 pr-2 pl-5 text-left text-xs text-muted-foreground hover:bg-accent aria-[current=location]:text-foreground"
                     onClick={() => open({ doc: listed.slug, section: heading.anchor })}
                   >
@@ -166,28 +175,78 @@ function Contents({ place, open, className }: { place: DocsPlace; open: (place: 
 }
 
 /** The page `place` names at its section, or every page with what it is
- * about when it names none. */
+ * about when it names none. Scrolling moves the place to the section at the
+ * top of the reader. */
 function Reader({ place, open }: { place: DocsPlace; open: (place: DocsPlace) => void }) {
   const contents = useContents()
   const page = usePage(place.doc)
   const error = useApp((state) => state.docsError)
+  const { settle } = useDocsNavigation()
   const scroller = useRef<HTMLDivElement>(null)
+  /** The section reading scrolled to, which needs no scroll to show. */
+  const scrolledTo = useRef<string | null | undefined>(undefined)
   const sections = useMemo(() => (page ? pageSections(page) : []), [page])
-  useLayoutEffect(() => {
-    const anchor = page ? sectionHeading(page.headings, place.section)?.anchor : undefined
-    const target = anchor === undefined
-      ? undefined
-      : [...(scroller.current?.querySelectorAll<HTMLElement>("[data-docs-anchor]") ?? [])].find(
-          (section) => section.dataset.docsAnchor === anchor
-        )
+  const reading = page ? sectionHeading(page.headings, place.section) : null
+  /** Scrolls the section being read to the top. */
+  const show = useRef(() => {})
+  show.current = () => {
+    const target = [...(scroller.current?.querySelectorAll<HTMLElement>("[data-docs-anchor]") ?? [])].find(
+      (section) => reading !== null && section.dataset.docsAnchor === reading.anchor
+    )
     if (target) target.scrollIntoView({ block: "start" })
     else scroller.current?.scrollTo({ top: 0 })
+  }
+  const follow = useRef(() => {})
+  follow.current = () => {
+    const view = scroller.current
+    // At the end, the last sections cannot reach the top, so the one opened
+    // there stays the place.
+    if (!view || view.scrollTop + view.clientHeight >= view.scrollHeight - 1) return
+    const top = view.getBoundingClientRect().top + IN_VIEW_OFFSET_PX
+    const above = [...view.querySelectorAll<HTMLElement>("[data-docs-anchor]")].filter(
+      (section) => section.getBoundingClientRect().top <= top
+    )
+    const anchor = above.at(-1)?.dataset.docsAnchor
+    const heading = sections.find((section) => section.heading.anchor === anchor)?.heading
+    const section = heading && heading.level !== PAGE_TITLE_LEVEL ? heading.anchor : null
+    if (section === (reading?.anchor ?? null)) return
+    scrolledTo.current = section
+    settle(section)
+  }
+  useEffect(() => {
+    const view = scroller.current
+    if (!view) return
+    let frame: number | null = null
+    const scrolled = () => {
+      frame ??= requestAnimationFrame(() => {
+        frame = null
+        follow.current()
+      })
+    }
+    // A resize reflows the page, which would scroll another section to the
+    // top, as when the panel opens and then widens.
+    const resized = new ResizeObserver(() => show.current())
+    view.addEventListener("scroll", scrolled, { passive: true })
+    resized.observe(view)
+    return () => {
+      view.removeEventListener("scroll", scrolled)
+      resized.disconnect()
+      if (frame !== null) cancelAnimationFrame(frame)
+    }
+  }, [page])
+  useLayoutEffect(() => {
+    if (scrolledTo.current === place.section) {
+      scrolledTo.current = undefined
+      return
+    }
+    scrolledTo.current = undefined
+    show.current()
   }, [page, place.section])
   if (error && (place.doc === null ? !contents : !page)) {
     return (
       <div className="p-6 text-sm" role="alert">
         <p className="text-destructive">{error}</p>
-        <a className="text-primary underline" href={`${SITE_DOCS}${place.doc ?? ""}`} target="_blank" rel="noopener noreferrer">
+        <a className="text-primary underline" href={siteAddress(place)} target="_blank" rel="noopener noreferrer">
           Read it on caudra.ai
         </a>
       </div>
@@ -219,23 +278,48 @@ function Reader({ place, open }: { place: DocsPlace; open: (place: DocsPlace) =>
   }
   if (!page) return <p className="p-6 text-sm text-muted-foreground">{LOADING}</p>
   return (
-    <div ref={scroller} className="h-full overflow-auto p-4 text-sm" data-testid="docs-reader">
-      <LocalImages.Provider value={false}>
-        {sections.map((section) => (
-          <section key={section.anchor} data-docs-anchor={section.anchor} className="scroll-mt-2">
-            <MarkdownDocument text={section.text} />
-          </section>
-        ))}
-      </LocalImages.Provider>
+    <div className="flex h-full min-h-0 flex-col">
+      <p className="shrink-0 truncate border-b px-4 py-1 text-xs text-muted-foreground" data-testid="docs-place">
+        {reading && reading.level !== PAGE_TITLE_LEVEL ? `${page.title} › ${reading.title}` : page.title}
+      </p>
+      <div ref={scroller} className="min-h-0 flex-1 overflow-auto p-4 text-sm" data-testid="docs-reader">
+        <LocalImages.Provider value={false}>
+          {sections.map(({ heading, text }) => (
+            <section
+              key={heading.anchor}
+              data-docs-anchor={heading.anchor}
+              className="group relative scroll-mt-2 [@media(hover:none)]:pr-11"
+            >
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="absolute top-0 right-0 min-h-11 min-w-11 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+                aria-label={`Copy link to ${heading.title}`}
+                onClick={() => copyLink({ doc: page.slug, section: heading.level === PAGE_TITLE_LEVEL ? null : heading.anchor })}
+              >
+                <LinkIcon />
+              </Button>
+              <MarkdownDocument text={text} />
+            </section>
+          ))}
+        </LocalImages.Provider>
+      </div>
     </div>
   )
 }
 
+function copyLink(place: DocsPlace) {
+  copyText(siteAddress(place)).then(
+    () => toast(LINK_COPIED),
+    (error: unknown) => toast.error(error instanceof Error ? error.message : COPY_FAILED)
+  )
+}
+
 /** The page cut at each heading, so the reader can scroll to one. */
-function pageSections(page: DocsPage): { anchor: string; text: string }[] {
+function pageSections(page: DocsPage): { heading: DocsHeading; text: string }[] {
   const lines = page.markdown.split("\n")
   return page.headings.map((heading, index) => ({
-    anchor: heading.anchor,
+    heading,
     text: lines.slice(heading.line, page.headings[index + 1]?.line ?? lines.length).join("\n"),
   }))
 }

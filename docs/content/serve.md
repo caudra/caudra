@@ -168,7 +168,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 
 ### Built-in docs
 
-The **Docs** tab reads the docs that shipped with the server, the same pages as `/docs` in the TUI, without leaving the page. With no page open it lists every page under its group. Choose a page in the contents to read it, and a section under it to jump there. In a wide panel the contents stay beside the page. In a narrow one, **Contents** shows them. **Back** and **Forward** step through the pages and sections you read. After you close the tab or switch sessions, it reopens where you left it. Every session shares that place.
+The **Docs** tab reads the docs that shipped with the server, the same pages as `/docs` in the TUI, without leaving the page. With no page open it lists every page under its group. Choose a page in the contents to read it, and a section under it to jump there. In a wide panel the contents stay beside the page. In a narrow one, **Contents** shows them. As you scroll, the contents and the line above the page name the section at the top. **Back** and **Forward** step through the pages and sections you opened. After you close the tab or switch sessions, it reopens at the section you were reading. Every session shares that place. The link button beside a section copies its address on caudra.ai.
 
 Type in **Search the docs** to search every section. The results list each section that holds every word, with the words marked, best first. Search corrects a misspelled word, and the results name the word it used. Choose a result to read its section. Escape clears the search.
 
