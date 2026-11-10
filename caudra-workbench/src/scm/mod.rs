@@ -23,13 +23,17 @@ use std::iter;
 use std::path::Path;
 
 use caudra_workspace::{
-    ScmChangeKind, ScmRepository, ScmRepositoryRevisions, ScmStatusEntry, WorkspacePath,
+    ScmChangeKind, ScmRefKind, ScmRepository, ScmRepositoryRevisions, ScmRevision, ScmStatusEntry,
+    WorkspacePath,
 };
 
 use crate::fs::tree::GitMark;
 use diff::DiffSides;
 use graph::History;
-use repo::{Change, Commit, CommitFiles, CommitPath, HistorySource, Ref, Repo, ScmError};
+use repo::{
+    Change, Commit, CommitFiles, CommitPath, HistoryCommit, HistorySource, Ref, RefKind, Repo,
+    ScmError, Upstream,
+};
 use tree::{Dir, Layout, Node, SEPARATOR};
 
 /// The body rows a section asks for before the frame has any say. Eight lists a
@@ -247,11 +251,19 @@ impl Scm {
         self.warnings = snapshot.warnings;
         self.error = None;
         self.changes = workspace_changes(&self.workspace_status);
-        self.history = History::laid_out(
-            snapshot
-                .commits
-                .into_iter()
-                .map(|commit| Commit {
+        let mut refs: HashMap<ScmRevision, Vec<Ref>> = HashMap::new();
+        for reference in snapshot.refs {
+            refs.entry(reference.target).or_default().push(Ref {
+                kind: ref_kind(reference.kind),
+                name: reference.name,
+            });
+        }
+        let entries = snapshot
+            .commits
+            .into_iter()
+            .map(|commit| HistoryCommit {
+                refs: refs.remove(&commit.id).unwrap_or_default(),
+                commit: Commit {
                     id: commit.id.as_str().to_owned(),
                     summary: commit.summary,
                     body: commit.body,
@@ -263,8 +275,19 @@ impl Scm {
                         .into_iter()
                         .map(|parent| parent.as_str().to_owned())
                         .collect(),
-                })
-                .collect(),
+                },
+            })
+            .collect();
+        self.history = History::laid_out(
+            entries,
+            snapshot.head.as_ref().map(ScmRevision::as_str),
+            snapshot.upstream.map(|upstream| Upstream {
+                name: upstream.name,
+                tip: upstream.tip.map(|tip| tip.as_str().to_owned()),
+                ahead: upstream.ahead as usize,
+                behind: upstream.behind as usize,
+                merge_base: upstream.merge_base.map(|base| base.as_str().to_owned()),
+            }),
         );
         self.forget_unlisted_commits();
         self.rebuild(previous);
@@ -1357,6 +1380,15 @@ fn read_history(repo: &Repo, count: usize) -> Result<History, ScmError> {
     Ok(history)
 }
 
+fn ref_kind(kind: ScmRefKind) -> RefKind {
+    match kind {
+        ScmRefKind::Head => RefKind::Head,
+        ScmRefKind::Branch => RefKind::Branch,
+        ScmRefKind::Remote => RefKind::Remote,
+        ScmRefKind::Tag => RefKind::Tag,
+    }
+}
+
 fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
     let mut changes = Vec::new();
     for entry in entries {
@@ -1453,7 +1485,7 @@ mod tests {
 
     use super::{
         CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GRAPH_PAGE,
-        GitMark, History, Row, Scm, Section,
+        GitMark, History, HistoryCommit, Row, Scm, Section,
     };
 
     /// More than a page of history, and less than two.
@@ -1484,6 +1516,20 @@ mod tests {
 
     fn scm_revision(value: &str) -> ScmRevision {
         ScmRevision::new(value).expect("valid revision")
+    }
+
+    /// `commits` laid out as a workspace log naming no refs, `HEAD` on the
+    /// first.
+    fn laid_out(commits: Vec<Commit>) -> History {
+        let head = commits.first().map(|commit| commit.id.clone());
+        let entries = commits
+            .into_iter()
+            .map(|commit| HistoryCommit {
+                commit,
+                refs: Vec::new(),
+            })
+            .collect();
+        History::laid_out(entries, head.as_deref(), None)
     }
 
     #[test]
@@ -2005,8 +2051,7 @@ mod tests {
                 })
                 .collect(),
         );
-        scm.history =
-            History::laid_out((0..SCROLL_ROWS).map(|n| commit(&format!("f{n}"))).collect());
+        scm.history = laid_out((0..SCROLL_ROWS).map(|n| commit(&format!("f{n}"))).collect());
         scm.rebuild(None);
         scm
     }
@@ -2214,7 +2259,7 @@ mod tests {
         let previous = scm.anchor();
         scm.changes
             .retain(|change| (0..rows).any(|n| change.relative == format!("f{n}.rs")));
-        scm.history = History::laid_out(scm.log()[..rows].to_vec());
+        scm.history = laid_out(scm.log()[..rows].to_vec());
         scm.rebuild(previous);
         for section in Section::ALL {
             scm.clamp_scroll(section, viewport);
@@ -2422,7 +2467,7 @@ mod tests {
     /// `opened` standing in for the reads a repository would have answered.
     fn graph(opened: &[(&str, CommitFiles)]) -> Scm {
         let mut scm = Scm {
-            history: History::laid_out(vec![commit(ONE), commit(TWO)]),
+            history: laid_out(vec![commit(ONE), commit(TWO)]),
             opened: opened
                 .iter()
                 .map(|(id, files)| {

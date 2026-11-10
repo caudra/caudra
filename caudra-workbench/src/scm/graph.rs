@@ -9,7 +9,7 @@
 
 use caudra_files::scm::graph::{GraphCommit, GraphContext, GraphRow, LaneColor, RowKind, layout};
 
-use crate::scm::repo::{Commit, GraphPage, Ref};
+use crate::scm::repo::{Commit, GraphPage, HistoryCommit, Ref, Upstream};
 
 /// The cells each lane takes: its line, and the gap to the next lane.
 pub const LANE_WIDTH: usize = 2;
@@ -58,9 +58,18 @@ pub struct History {
 }
 
 impl History {
-    /// Lays out a log that arrived without lanes, which is a workspace log: the
-    /// history of `HEAD` and nothing else, so its first commit is `HEAD`.
-    pub fn laid_out(commits: Vec<Commit>) -> Self {
+    /// Lays out a log that arrived without lanes, which is a workspace log:
+    /// the history of `HEAD` and its upstream, so it holds both sides of the
+    /// incoming and outgoing rows.
+    pub fn laid_out(
+        entries: Vec<HistoryCommit>,
+        head: Option<&str>,
+        upstream: Option<Upstream>,
+    ) -> Self {
+        let (commits, refs): (Vec<Commit>, Vec<Vec<Ref>>) = entries
+            .into_iter()
+            .map(|entry| (entry.commit, entry.refs))
+            .unzip();
         let graph: Vec<GraphCommit<'_>> = commits
             .iter()
             .map(|commit| GraphCommit {
@@ -69,13 +78,15 @@ impl History {
             })
             .collect();
         let context = GraphContext {
-            head: commits.first().map(|commit| commit.id.as_str()),
-            ..GraphContext::default()
+            head,
+            upstream: upstream.as_ref(),
+            changes: true,
         };
         let layout = layout(&graph, &context, 0..graph.len());
         let mut history = Self {
-            refs: vec![Vec::new(); commits.len()],
             commits,
+            refs,
+            upstream: upstream.map(|upstream| upstream.name),
             ..Self::default()
         };
         history.push_rows(layout.rows, layout.max_lanes);
@@ -246,7 +257,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{History, Stroke, strokes};
-    use crate::scm::repo::Commit;
+    use crate::scm::repo::{Commit, HistoryCommit};
 
     const WRONG_NODES: &str = "a commit is not paired with the row the layout gave it";
 
@@ -307,12 +318,21 @@ mod tests {
 
     #[test]
     fn every_commit_is_paired_with_its_own_row() {
-        let history = History::laid_out(vec![
-            commit("m", &["b", "s"]),
-            commit("s", &["a"]),
-            commit("b", &["a"]),
-            commit("a", &[]),
-        ]);
+        let history = History::laid_out(
+            [
+                commit("m", &["b", "s"]),
+                commit("s", &["a"]),
+                commit("b", &["a"]),
+                commit("a", &[]),
+            ]
+            .map(|commit| HistoryCommit {
+                commit,
+                refs: Vec::new(),
+            })
+            .into(),
+            Some("m"),
+            None,
+        );
 
         let ids: Vec<Option<&str>> = (0..history.len())
             .map(|index| history.node(index).and_then(|row| row.id.as_deref()))
