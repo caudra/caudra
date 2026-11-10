@@ -563,6 +563,15 @@ caudra serve nodes revoke <id>
 
 Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It serves the [web UI](/docs/serve/#web-ui). It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features), as does `caudra serve pair`. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/#another-device) reach the server. On an address beyond loopback, it also prints a sign-in link for another device at each address that device reaches. `caudra serve pair` prints a sign-in link for another device. `caudra serve pair --node` prints a command that pairs another Caudra process with the server, `caudra serve nodes list` lists the paired processes, and `caudra serve nodes revoke` closes a process's links and refuses it from then on, as [Linked processes](/docs/serve/#linked-processes-experimental) describes.
 
+### `caudra open`
+
+```bash
+caudra open src/lib.rs
+caudra open src/lib.rs:42 README.md:10:3
+```
+
+In a terminal of the [web UI](/docs/serve/#terminals), opens each file as a tab of the page, at the line and column after it when given. Paths are relative to the working directory. It exits with code 1 when a file does not exist or is not a file, and outside a terminal of the web UI. See [Open files from a terminal](/docs/serve/#open-files-from-a-terminal).
+
 ### `caudra link`
 
 ```bash
