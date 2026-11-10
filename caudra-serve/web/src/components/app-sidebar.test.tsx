@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { AppSidebar } from "@/components/app-sidebar"
 import { ShellContext, type Shell } from "@/components/shell"
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { ALL_PROJECTS } from "@/projects/project-tree"
@@ -34,6 +35,10 @@ const PROJECT: Project = {
   worktrees: [{ id: "app", root: APP, branch: MAIN, main: true, sessions: [] }],
 }
 const SESSION_ROW = '[data-testid="session-row"]'
+const SIDEBAR_BUTTONS = '[data-testid="sidebar-buttons"]'
+const SETTINGS_BUTTON = '[data-testid="settings"]'
+const SERVER_VERSION = '[data-testid="server-version"]'
+const SESSION_SEARCH = '[data-testid="session-search"]'
 /** A session the list has not held. */
 const NEW_SESSION = "fresh"
 const SHELL: Shell = {
@@ -56,6 +61,7 @@ afterEach(() => {
     act(() => root.unmount())
   }
   document.body.replaceChildren()
+  mock.clearAllMocks()
 })
 
 const listedIn = (prefix: string, index: number): ListedSession => ({
@@ -87,15 +93,17 @@ function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore
 /** Lets every answer on its way land, and the sidebar render what it says. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
-function sidebar(store: AppStore): ReactNode {
+function sidebar(store: AppStore, open = true): ReactNode {
   return (
     <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
       <StoreContext.Provider value={store}>
-        <SidebarProvider>
-          <ShellContext.Provider value={SHELL}>
-            <AppSidebar />
-          </ShellContext.Provider>
-        </SidebarProvider>
+        <TooltipProvider>
+          <SidebarProvider open={open}>
+            <ShellContext.Provider value={SHELL}>
+              <AppSidebar collapsible="none" />
+            </ShellContext.Provider>
+          </SidebarProvider>
+        </TooltipProvider>
       </StoreContext.Provider>
     </RouterContextProvider>
   )
@@ -103,12 +111,12 @@ function sidebar(store: AppStore): ReactNode {
 
 /** Mounts the sidebar, and lists the sessions as the event stream's
  * opening has it. */
-function mountSidebar(store: AppStore): HTMLElement {
+function mountSidebar(store: AppStore, open = true): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(sidebar(store)))
+  act(() => root.render(sidebar(store, open)))
   void store.getState().refreshSessions()
   return container
 }
@@ -180,6 +188,29 @@ test("the sidebar says there are no sessions only once an empty list arrives", (
     expect(sidebarWith(listed)).not.toContain(NO_SESSIONS)
   }
   expect(sidebarWith([LISTED])).toContain(LISTED.name)
+})
+
+const buttonNames = (container: HTMLElement, within: string) =>
+  [...container.querySelectorAll(`${within} button`)].map((button) => button.getAttribute("aria-label") ?? button.textContent)
+
+test.each([
+  ["open", true],
+  ["collapsed to its rail", false],
+])("the sidebar %s keeps the page's buttons and its settings in reach", async (_, open) => {
+  const railed = !open
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]) })
+  const container = mountSidebar(store, open)
+  await settle()
+
+  expect(buttonNames(container, SIDEBAR_BUTTONS)).toEqual(["Toggle Sidebar", "Search everything", "New session"])
+  expect(container.querySelector(SETTINGS_BUTTON)).not.toBeNull()
+  expect(container.querySelector(SERVER_VERSION) === null).toBe(railed)
+  expect(container.querySelector(SESSION_SEARCH)!.closest(".hidden") !== null).toBe(railed)
+  expect(container.querySelector(SESSION_ROW)!.closest(".invisible") !== null).toBe(railed)
+
+  click(container, `${SIDEBAR_BUTTONS} [aria-label="New session"]`)
+  expect(SHELL.newSession).toHaveBeenCalledTimes(1)
 })
 
 test("the scope names whose sessions list, shows the projects only when opened, and closes on a pick", async () => {

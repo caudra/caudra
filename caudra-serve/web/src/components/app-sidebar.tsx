@@ -1,11 +1,15 @@
 import { useEffect, type ComponentProps } from "react"
+import { cn } from "cn"
 
+import { Brand } from "@/components/brand"
 import { SettingsMenu } from "@/components/settings-menu"
+import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "@/components/shell"
 import {
   Sidebar,
   SidebarContent,
   SidebarFooter,
   SidebarHeader,
+  useSidebar,
 } from "@/components/ui/sidebar"
 import { ScopePicker } from "@/projects/scope-picker"
 import { SearchBox, SessionList } from "@/sessions/session-list"
@@ -39,19 +43,35 @@ function useListedSessions() {
   }, [activeSessionId])
 }
 
+/** The sessions, under the page's own buttons on a wide screen, where a phone has its top bar.
+ * Collapsed there, it is a rail of those buttons, which stay where they were. The list stays
+ * mounted behind the rail, so it comes back as it was. */
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
+  const { open, isMobile } = useSidebar()
+  const railed = !open && !isMobile
+  const tip = railed ? "right" : "bottom"
   useListedSessions()
   return (
     <Sidebar {...props}>
-      <SidebarHeader className="gap-2 px-3 py-3">
-        <SearchBox />
-        <ScopePicker />
+      <SidebarHeader className="gap-0 p-0">
+        {!isMobile && (
+          <div className={cn("flex items-center gap-1", railed ? "flex-col pt-1" : "h-9 px-2.5")} data-testid="sidebar-buttons">
+            <SidebarToggle tip={tip} />
+            <Brand className={railed ? "sr-only" : "mr-auto"} />
+            <SearchEverythingButton tip={tip} />
+            <NewSessionButton tip={tip} />
+          </div>
+        )}
+        <div className={cn("flex-col gap-2 px-3 pb-3", isMobile ? "pt-3" : "pt-1", railed ? "hidden" : "flex")}>
+          <SearchBox />
+          <ScopePicker />
+        </div>
       </SidebarHeader>
-      <SidebarContent>
+      <SidebarContent className={cn(railed && "invisible")}>
         <SessionList />
       </SidebarContent>
-      <SidebarFooter className="border-t p-0">
-        <SettingsMenu />
+      <SidebarFooter className={railed ? "items-center px-0 py-1" : "border-t p-0"}>
+        <SettingsMenu iconOnly={railed} />
       </SidebarFooter>
     </Sidebar>
   )

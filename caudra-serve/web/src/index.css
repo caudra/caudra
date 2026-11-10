@@ -181,6 +181,10 @@ button, [role="button"] { touch-action: manipulation; }
   outline-offset: -2px;
 }
 
+@media (min-width: 1024px) {
+  .app-shell { padding-top: env(safe-area-inset-top); }
+}
+
 @media (max-width: 1023px) {
   .app-shell {
     position: fixed;

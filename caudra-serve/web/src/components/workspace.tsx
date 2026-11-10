@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react"
-import { BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, MessageSquareIcon, PanelRightIcon, ViewIcon, XIcon } from "lucide-react"
-import type { GroupImperativeHandle } from "react-resizable-panels"
+import { BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, MessageSquareIcon, ViewIcon, XIcon } from "lucide-react"
+import { usePanelRef } from "react-resizable-panels"
 
 import { CenterArea } from "@/center/center-area"
 import { isWorktreeTab } from "@/center/model"
@@ -13,7 +13,7 @@ import { HelpButton, isHelpTopic } from "@/docs/help-button"
 import { DocsLinks } from "@/docs/links"
 import { useDocsNavigation } from "@/docs/navigation"
 import { isEdgeSwipe, type Point } from "@/lib/edge-swipe"
-import { PANEL_IDS, readLayout, saveLayout, type PanelSelection } from "@/lib/layout"
+import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "@/lib/layout"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
@@ -35,12 +35,6 @@ export const PANELS = {
 } as const
 const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "tasks"]
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
-
-export function PanelToggle() {
-  const { panel, setPanel } = usePanel()
-  return <Button variant="ghost" size="icon-sm" className="max-lg:hidden" aria-label={panel === "chat" ? "Open right panel" : "Close right panel"}
-    onClick={() => setPanel(panel === "chat" ? "files" : "chat")}><PanelRightIcon /></Button>
-}
 
 function PanelNavigation({ phone = false }: { phone?: boolean }) {
   const { panel, setPanel } = usePanel()
@@ -88,34 +82,35 @@ function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workb
   </section>
 }
 
+/** The sidebar collapses to a rail of its buttons, and the right panel to nothing. Dragging the
+ * sidebar's edge collapses and expands it too. */
 function DesktopWorkspace({ workbenchLoaded }: { workbenchLoaded: boolean }) {
   const { open, setOpen } = useSidebar()
   const { panel, setPanel, sessionId } = usePanel()
-  const group = useRef<GroupImperativeHandle>(null)
+  const sidebar = usePanelRef()
+  const right = usePanelRef()
   const rightOpen = panel !== "chat"
   useEffect(() => {
     const saved = readLayout(localStorage, sessionId)
-    const sidebar = open ? saved.sidebar : 0
-    const right = rightOpen ? saved.right : 0
-    group.current?.setLayout({ sidebar, chat: 100 - sidebar - right, right })
+    if (open) sidebar.current?.resize(`${saved.sidebar}%`)
+    else sidebar.current?.collapse()
+    if (rightOpen) right.current?.resize(`${saved.right}%`)
+    else right.current?.collapse()
   }, [sessionId, open, rightOpen])
-  return <ResizablePanelGroup groupRef={group} orientation="horizontal" onLayoutChanged={(layout, meta) => {
+  return <ResizablePanelGroup orientation="horizontal" onLayoutChanged={(layout, meta) => {
     if (!meta.isUserInteraction) return
-    const sizes = meta.requestedLayout ?? layout
-    saveLayout(localStorage, sessionId, {
-      ...(sizes.right > 0 ? { right: sizes.right } : {}),
-      ...(sizes.sidebar > 0 ? { sidebar: sizes.sidebar } : {}),
-    })
-    if (layout.sidebar === 0 && open) setOpen(false)
+    const railed = sidebar.current?.isCollapsed() ?? false
+    saveLayout(localStorage, sessionId, draggedWidths(meta.requestedLayout ?? layout, railed))
+    if (railed === open) setOpen(!railed)
     if (layout.right === 0 && rightOpen) setPanel("chat")
   }}>
-    <ResizablePanel id="sidebar" defaultSize="20%" minSize="180px" maxSize="35%" collapsible inert={!open}>
+    <ResizablePanel id="sidebar" panelRef={sidebar} defaultSize="20%" minSize="180px" maxSize="35%" collapsible collapsedSize={SIDEBAR_RAIL_PX}>
       <AppSidebar collapsible="none" className="w-full" />
     </ResizablePanel>
-    <ResizableHandle aria-label="Resize sidebar" disabled={!open} />
-    <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize="45%" className="flex min-h-0 flex-col"><CenterArea /></ResizablePanel>
+    <ResizableHandle aria-label="Resize sidebar" />
+    <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize="45%" className="flex min-h-0 flex-col"><main className="flex min-h-0 min-w-0 flex-1 flex-col"><CenterArea /></main></ResizablePanel>
     <ResizableHandle aria-label="Resize right panel" disabled={!rightOpen} />
-    <ResizablePanel id="right" defaultSize="35%" minSize="240px" maxSize="65%" collapsible inert={!rightOpen}><RightPanel workbenchLoaded={workbenchLoaded} /></ResizablePanel>
+    <ResizablePanel id="right" panelRef={right} defaultSize="35%" minSize="240px" maxSize="65%" collapsible inert={!rightOpen}><RightPanel workbenchLoaded={workbenchLoaded} /></ResizablePanel>
   </ResizablePanelGroup>
 }
 
@@ -187,7 +182,7 @@ export function Workspace() {
   return <DocsLinks.Provider value={open}>
     {isMobile ? <>
       <AppSidebar />
-      <div className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat /></div>
+      <main className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat /></main>
       <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone workbenchLoaded={workbenchVisited} /></div>
       <PanelNavigation phone />
     </> : <div className="min-h-0 flex-1"><DesktopWorkspace workbenchLoaded={workbenchVisited} /></div>}

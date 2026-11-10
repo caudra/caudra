@@ -41,6 +41,8 @@ export interface SessionLayout {
 }
 
 export const DEFAULT_LAYOUT: SessionLayout = { panel: "chat", right: 35, sidebar: 20 }
+/** How wide the collapsed sidebar is: its buttons in one column. */
+export const SIDEBAR_RAIL_PX = 48
 const LAYOUT_PREFIX = "caudra-layout:"
 const MAX_LINK_VALUE = 4096
 
@@ -100,6 +102,15 @@ export function readLayout(storage: Pick<TokenStorage, "getItem">, sessionId: st
 
 function validWidth(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 10 && value <= 70
+}
+
+/** The widths to remember from a layout the user dragged. A sidebar collapsed to its rail, and a
+ * right panel closed, keep the widths they had. */
+export function draggedWidths(sizes: Record<string, number>, railed: boolean): Partial<SessionLayout> {
+  return {
+    ...(sizes.right > 0 ? { right: sizes.right } : {}),
+    ...(railed ? {} : { sidebar: sizes.sidebar }),
+  }
 }
 
 export function saveLayout(storage: TokenStorage, sessionId: string | null, patch: Partial<SessionLayout>) {

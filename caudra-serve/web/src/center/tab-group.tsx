@@ -19,6 +19,7 @@ import { Favicon } from "@/browser/favicon"
 import { attachmentsWaiting } from "@/browser/target"
 import { useCloseTabs } from "@/center/close-tabs"
 import { useCenter } from "@/center/context"
+import { PanelToggle } from "@/center/panel-toggle"
 import { TabActionItems, usePreview } from "@/center/tab-menu"
 import { draggedTab, dropZone, endTabDrag, insertionIndex, startTabDrag, useDraggedTab, type DropZone } from "@/center/dnd"
 import {
@@ -29,6 +30,7 @@ import {
   isWorktreeTab,
   worktreeKey,
   isPinned,
+  topRightGroup,
   type CenterTab,
   type GroupId,
   type TabId,
@@ -402,6 +404,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   const ownGroup = useApp((state) => group ?? state.center.activeGroup)
   const panes = useApp(useShallow((state) => groupOrder(state.center.root)))
   const focused = useApp((state) => group !== null && state.center.activeGroup === group && Object.keys(state.center.groups).length > 1)
+  const cornered = useApp((state) => group !== null && topRightGroup(state.center.root) === group)
   const focusGroup = useApp((state) => state.focusCenterGroup)
   const moveTab = useApp((state) => state.moveCenterTab)
   const splitTab = useApp((state) => state.splitCenterTab)
@@ -504,6 +507,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
             </DropdownMenuContent>
           </DropdownMenu>
         )}
+        {cornered && <PanelToggle />}
       </div>
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <div ref={slot} className="flex min-h-0 min-w-0 flex-1 flex-col" />

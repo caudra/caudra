@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { DEFAULT_LAYOUT, panelSearch, readLayout, saveLayout, type PanelSearch } from "@/lib/layout"
+import { DEFAULT_LAYOUT, draggedWidths, panelSearch, readLayout, saveLayout, type PanelSearch } from "@/lib/layout"
 
 test("deep links accept only known panels and bounded string selections", () => {
   expect(panelSearch({ panel: "files", file: "src/main.ts", cwd: "/untrusted" })).toEqual({ panel: "files", file: "src/main.ts" })
@@ -53,4 +53,14 @@ test("storage refusal does not prevent reading or changing the layout", () => {
   const refused = () => { throw new Error("Storage is disabled") }
   expect(readLayout({ getItem: refused }, null)).toEqual(DEFAULT_LAYOUT)
   expect(() => saveLayout({ getItem: refused, setItem: refused, removeItem: refused }, null, { panel: "files" })).not.toThrow()
+})
+
+const RAIL_PERCENT = 3.3
+
+test.each([
+  ["a sidebar and right panel dragged wider", { sidebar: 24, chat: 36, right: 40 }, false, { sidebar: 24, right: 40 }],
+  ["a sidebar collapsed to its rail", { sidebar: RAIL_PERCENT, chat: 56.7, right: 40 }, true, { right: 40 }],
+  ["a right panel dragged shut", { sidebar: 24, chat: 76, right: 0 }, false, { sidebar: 24 }],
+])("%s saves only the widths that show", (_, sizes, railed, saved) => {
+  expect(draggedWidths(sizes, railed)).toEqual(saved)
 })

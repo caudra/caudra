@@ -117,6 +117,12 @@ export function groupOrder(node: LayoutNode): GroupId[] {
   return node.kind === "group" ? [node.id] : node.children.flatMap(groupOrder)
 }
 
+/** The group in the top right corner, which the right panel opens beside. */
+export function topRightGroup(node: LayoutNode): GroupId {
+  if (node.kind === "group") return node.id
+  return topRightGroup(node.orientation === "horizontal" ? node.children.at(-1)! : node.children[0]!)
+}
+
 export function groupOf(layout: CenterLayout, id: TabId): GroupId | undefined {
   return Object.keys(layout.groups).find((group) => layout.groups[group]!.tabs.includes(id))
 }

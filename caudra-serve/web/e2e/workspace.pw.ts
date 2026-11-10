@@ -4,6 +4,7 @@ import { promisify } from "node:util"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
+import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { chooseTheme, hideSidebarSheet, openSettings } from "./settings"
 
@@ -121,7 +122,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await terminalInput.press("Control+n")
   await expect(page).toHaveURL(deepLink)
   await expect(page.getByRole("dialog", { name: "Sidebar" })).not.toBeVisible()
-  if (!phone) expect((await page.locator('#sidebar[data-panel]').boundingBox())!.width).toBeGreaterThan(0)
+  if (!phone) expect((await page.locator('#sidebar[data-panel]').boundingBox())!.width).toBeGreaterThan(SIDEBAR_RAIL_PX)
   await page.getByTestId("close-terminal").click()
   await expect(page.getByTestId("terminal-screen")).not.toBeVisible()
   if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()

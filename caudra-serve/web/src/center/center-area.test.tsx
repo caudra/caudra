@@ -21,6 +21,7 @@ const SESSION = "s1"
 const PINNED = '[data-testid="pinned-tabs"]'
 const UNPIN = '[data-testid="unpin-tab"]'
 const MIDDLE = 1
+const PANEL_TOGGLE = '[aria-label="Open right panel"]'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -105,6 +106,28 @@ test("a split shows two panes and moves the content without remounting it", asyn
   expect(panes[1]!.getAttribute("aria-label")).toBe("Pane 2")
   expect(document.querySelector(SIGN_IN)).toBe(chat)
   expect(panes[1]!.contains(chat)).toBe(true)
+})
+
+test.each<["right" | "bottom" | "left" | "top", number]>([
+  ["right", 1],
+  ["bottom", 0],
+  ["left", 1],
+  ["top", 0],
+])("a split to the %s keeps the right panel's button in the top right pane only", async (edge, corner) => {
+  const store = signedOutStore()
+  await mount(store)
+  expect(document.querySelectorAll(PANEL_TOGGLE)).toHaveLength(1)
+
+  await act(async () => store.getState().splitCenterTab("chat", "main", edge))
+
+  const panes = [...document.querySelectorAll(PANE)]
+  expect(panes.map((pane) => pane.querySelector(PANEL_TOGGLE) !== null)).toEqual([corner === 0, corner === 1])
+})
+
+test("a narrow screen has no button for the right panel", async () => {
+  await mount(signedOutStore(), true)
+
+  expect(document.querySelector(PANEL_TOGGLE)).toBeNull()
 })
 
 test.each([

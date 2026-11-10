@@ -1,7 +1,9 @@
-import { createContext, useContext, type ComponentProps } from "react"
+import { createContext, useContext, type ComponentProps, type ReactNode } from "react"
 import { PlusIcon, SearchIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { SidebarTrigger } from "@/components/ui/sidebar"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useApp } from "@/store"
 
 /** What the page opens from anywhere: its key handler, its menus and its buttons. */
@@ -23,24 +25,47 @@ export function useShell(): Shell {
   return shell
 }
 
-type ShellButtonProps = Omit<ComponentProps<typeof Button>, "onClick" | "children">
+/** Where a button's tooltip shows. Without one, the button has no tooltip. */
+type TipSide = ComponentProps<typeof TooltipContent>["side"]
 
-export function SearchEverythingButton(props: ShellButtonProps) {
-  const { openPalette } = useShell()
-  const online = useApp((state) => state.connection === "online")
+export function Tipped({ tip, side, children }: { tip: string; side: TipSide; children: ReactNode }) {
+  if (side === undefined) return children
   return (
-    <Button variant="ghost" size="icon-sm" aria-label="Search everything" disabled={!online} {...props} onClick={openPalette}>
-      <SearchIcon />
-    </Button>
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent side={side}>{tip}</TooltipContent>
+    </Tooltip>
   )
 }
 
-export function NewSessionButton(props: ShellButtonProps) {
+export function SidebarToggle({ tip }: { tip?: TipSide }) {
+  return (
+    <Tipped tip="Toggle sidebar" side={tip}>
+      <SidebarTrigger />
+    </Tipped>
+  )
+}
+
+export function SearchEverythingButton({ tip }: { tip?: TipSide }) {
+  const { openPalette } = useShell()
+  const online = useApp((state) => state.connection === "online")
+  return (
+    <Tipped tip="Search everything" side={tip}>
+      <Button variant="ghost" size="icon-sm" aria-label="Search everything" disabled={!online} onClick={openPalette}>
+        <SearchIcon />
+      </Button>
+    </Tipped>
+  )
+}
+
+export function NewSessionButton({ tip }: { tip?: TipSide }) {
   const { newSession } = useShell()
   const online = useApp((state) => state.connection === "online")
   return (
-    <Button variant="ghost" size="icon-sm" aria-label="New session" disabled={!online} {...props} onClick={newSession}>
-      <PlusIcon />
-    </Button>
+    <Tipped tip="New session" side={tip}>
+      <Button variant="ghost" size="icon-sm" aria-label="New session" disabled={!online} onClick={newSession}>
+        <PlusIcon />
+      </Button>
+    </Tipped>
   )
 }
