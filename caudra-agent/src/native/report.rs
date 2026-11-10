@@ -15,6 +15,7 @@ use caudra_providers::{AutomationEventOrigin, WorkflowEventOrigin};
 use caudra_storage::sessions::{PendingConversationRevert, UnrecordedCall};
 use flume::Receiver;
 use serde::{Deserialize, Serialize};
+use strum::VariantNames;
 
 use super::payload::WireController;
 use super::project::Project;
@@ -123,8 +124,9 @@ impl Project for StopLatch {
 }
 
 /// One report the runtime made to the tab that shows the session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, VariantNames)]
 #[serde(tag = "report", content = "body", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum WireTabReport {
     Delivery(WireDeliveryReport),
     /// A person prompted the session, `None` for its own front end.
@@ -254,6 +256,7 @@ impl TabReports {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::time::Instant;
 
     use caudra_storage::id::CaudraId;
@@ -277,6 +280,7 @@ mod tests {
         "sections folded with the reports after them must match the host's after them";
     const SECTION_UNCHANGED: &str = "the reports after the snapshot must change every section";
     const STARTER_LOST: &str = "a run start must say who started the run";
+    const REPORT_UNSAMPLED: &str = "every tab report variant must have a round-trip sample";
 
     struct Runtime {
         reconcile: Sender<ReconcileReport>,
@@ -448,6 +452,7 @@ mod tests {
 
     #[test]
     fn every_tab_report_round_trips() {
+        let mut tags = BTreeSet::new();
         for report in every_report() {
             let frame = WireTabReportFrame {
                 sequence: 1,
@@ -457,6 +462,17 @@ mod tests {
             let decoded: WireTabReportFrame =
                 serde_json::from_value(sent.clone()).expect("a tab report decodes");
             assert_eq!(json(&decoded), sent);
+            tags.insert(
+                sent["report"]["report"]
+                    .as_str()
+                    .expect("every tab report is tagged")
+                    .to_owned(),
+            );
         }
+        let known: BTreeSet<String> = WireTabReport::VARIANTS
+            .iter()
+            .map(|variant| (*variant).to_owned())
+            .collect();
+        assert_eq!(tags, known, "{REPORT_UNSAMPLED}");
     }
 }
