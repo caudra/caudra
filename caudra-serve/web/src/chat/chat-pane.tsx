@@ -268,7 +268,7 @@ function Session({ session }: { session: ChatSession }) {
     <div className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
       <header className="chat-header border-b px-4 py-1">
         <div className="@container flex flex-wrap items-center gap-x-3 gap-y-1">
-          <div className="flex min-w-0 flex-1 basis-40 flex-wrap items-center gap-x-2">
+          <div className="flex min-w-0 flex-1 basis-40 items-center gap-2 @max-md:pointer-coarse:basis-full">
             <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
             <MachineChip node={session.node} sessionId={session.id} />
             <p className="min-w-0 flex-1 basis-24 truncate font-mono text-xs text-muted-foreground" title={session.cwd ?? undefined} data-testid="session-cwd">
