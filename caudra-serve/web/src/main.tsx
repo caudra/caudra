@@ -11,6 +11,10 @@ import { takeLoginCode } from "@/lib/login-link"
 import { randomId } from "@/lib/random-id"
 import { createAppStore, StoreContext } from "@/store"
 
+if (import.meta.env.DEV) {
+  void import("react-grab")
+}
+
 const styleNonce = document.querySelector<HTMLMetaElement>(
   'meta[property="csp-nonce"]'
 )?.nonce
