@@ -123,6 +123,15 @@ export function flatTabs(layout: CenterLayout): TabId[] {
   return groupOrder(layout.root).flatMap((group) => layout.groups[group]!.tabs)
 }
 
+/** Where a tab opened from tab `id` goes, so `id` stays in sight: the
+ * active group unless `id` is in it, else the first other group, else its
+ * own. */
+export function groupBeside(layout: CenterLayout, id: TabId): GroupId {
+  const own = groupOf(layout, id)
+  if (own !== layout.activeGroup) return layout.activeGroup
+  return groupOrder(layout.root).find((group) => group !== own) ?? own
+}
+
 export function activeTab(layout: CenterLayout): TabId {
   return layout.groups[layout.activeGroup]!.active
 }

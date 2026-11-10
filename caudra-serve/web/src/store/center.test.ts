@@ -1,14 +1,24 @@
 import { expect, test } from "bun:test"
 
-import { CENTER_LAYOUT_KEY, CHAT_TAB, DEFAULT_LAYOUT, groupOrder, tabId, type CenterTab } from "@/center/model"
+import { CENTER_LAYOUT_KEY, CHAT_TAB, DEFAULT_LAYOUT, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
+import type { OpenTarget } from "@/terminal/open"
 
 const TERMINAL = terminalTab(4, SELF_NODE)
 const PAGE: CenterTab = { kind: "browser", node: SELF_NODE, project: "app", page: "page-1" }
 const SESSION = "s1"
 const WORKTREE = { node: SELF_NODE, worktree: "main" }
 const FILE = "src/app.ts"
+const LOOSE = "loose-1"
+const OTHER_LOOSE = "loose-2"
+const ROOT = "/elsewhere"
+const LINE = 3
+const COLUMN = 5
+
+function target(worktree: string, loose: boolean): OpenTarget {
+  return { worktree, root: ROOT, branch: null, loose, path: FILE, line: LINE, column: COLUMN }
+}
 
 function memoryStorage(): TokenStorage & { items: Map<string, string> } {
   const items = new Map<string, string>()
@@ -73,6 +83,36 @@ test("opening a file at a line scrolls there again each time, and opening it pla
 
   center.getState().openFile(WORKTREE, FILE)
   expect(center.getState().reveal[id]).toEqual({ line: 12, nonce: 2 })
+})
+
+test("a file a terminal asks for opens kept and shown beside it, at its line and column", () => {
+  const center = store(memoryStorage())
+  center.getState().openCenterTab(TERMINAL, { focus: true })
+  center.getState().splitCenterTab(tabId(TERMINAL), "main", "right")
+  const id = tabId({ kind: "file", ...WORKTREE, path: FILE })
+
+  center.getState().openFromTerminal(tabId(TERMINAL), SELF_NODE, target(WORKTREE.worktree, false))
+
+  const { groups, activeGroup } = center.getState().center
+  expect(activeGroup).toBe("main")
+  expect(groups.main!.active).toBe(id)
+  expect(groups.main!.preview).toBeUndefined()
+  expect(center.getState().reveal[id]).toEqual({ line: LINE, column: COLUMN, nonce: 1 })
+  expect(center.getState().looseWorktrees).toEqual({})
+})
+
+test("a folder outside every project comes back in the next page, while a tab shows a file in it", () => {
+  const storage = memoryStorage()
+  const first = store(storage)
+  first.getState().openFromTerminal(tabId(TERMINAL), SELF_NODE, target(LOOSE, true))
+  const loose = { node: SELF_NODE, worktree: LOOSE }
+
+  const second = store(storage)
+  second.getState().dropCenterTab(tabId({ kind: "file", ...loose, path: FILE }))
+  second.getState().openFromTerminal(tabId(TERMINAL), SELF_NODE, target(OTHER_LOOSE, true))
+
+  expect(first.getState().looseWorktrees[worktreeKey(loose)]).toMatchObject({ id: LOOSE, root: ROOT, node: SELF_NODE })
+  expect(Object.keys(second.getState().looseWorktrees)).toEqual([worktreeKey({ node: SELF_NODE, worktree: OTHER_LOOSE })])
 })
 
 test("a preview comes back in the next page, and a kept file or diff is no preview", () => {

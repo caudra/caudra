@@ -1,4 +1,5 @@
 import type { StateCreator } from "zustand/vanilla"
+import { z } from "zod"
 
 import {
   bindTab,
@@ -7,6 +8,8 @@ import {
   DEFAULT_LAYOUT,
   focusGroup,
   focusTab,
+  groupBeside,
+  isWorktreeTab,
   moveTab,
   openTab,
   parseLayout,
@@ -28,20 +31,34 @@ import {
   type TabId,
   type WorktreeRef,
 } from "@/center/model"
+import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
+import type { Worktree } from "@/projects/api"
 import type { AppState } from "@/store"
+import { projectsOf } from "@/store/projects"
 import type { TokenStorage } from "@/store/shell"
+import type { OpenTarget } from "@/terminal/open"
+
+export const LOOSE_WORKTREES_KEY = "caudra-loose-worktrees"
+
+const looseSchema = z.record(
+  z.string(),
+  z.object({ id: z.string().min(1), root: z.string().min(1), branch: z.string().nullable(), node: nodeIdSchema })
+)
 
 /** Where a file tab's editor scrolls to: a new `nonce` scrolls again to the same line. */
 export interface Reveal {
   line: number
+  column?: number
   nonce: number
 }
 
 export interface OpenFileOptions {
   line?: number
+  column?: number
   /** Keeps the tab open rather than opening it as the preview. */
   pin?: boolean
+  group?: GroupId
 }
 
 export type DiffOptions = Pick<OpenFileOptions, "pin"> & { revision?: string; base?: string; from?: string }
@@ -68,6 +85,12 @@ export interface CenterState {
   revealPath: Record<string, PathReveal>
   /** The file tab whose unsaved edits wait on the user before it closes. */
   closingTab: TabId | null
+  /** Folders outside every listed worktree that terminals opened files in,
+   * keyed by `worktreeKey`, kept in this browser while a tab shows one. */
+  looseWorktrees: Record<string, Worktree>
+  /** Opens the file a program in terminal tab `terminal` on `node` asked
+   * for, pinned, beside the terminal. */
+  openFromTerminal: (terminal: TabId, node: NodeId, target: OpenTarget) => void
   openCenterTab: (tab: CenterTab, options?: OpenOptions) => void
   openFile: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => void
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
@@ -92,6 +115,12 @@ export interface CenterState {
   setBrowserTarget: (id: TabId, sessionId: string | null) => void
 }
 
+function parseLoose(text: string | null): Record<string, Worktree> {
+  if (text === null) return {}
+  const parsed = looseSchema.parse(JSON.parse(text))
+  return Object.fromEntries(Object.entries(parsed).map(([key, tree]) => [key, { ...tree, main: false, sessions: [] }]))
+}
+
 export function createCenterSlice(
   storage: TokenStorage,
   newId: () => string = randomId
@@ -102,6 +131,12 @@ export function createCenterSlice(
       center = parseLayout(storage.getItem(CENTER_LAYOUT_KEY))
     } catch {
       center = DEFAULT_LAYOUT
+    }
+    let looseWorktrees: Record<string, Worktree>
+    try {
+      looseWorktrees = parseLoose(storage.getItem(LOOSE_WORKTREES_KEY))
+    } catch {
+      looseWorktrees = {}
     }
 
     function update(change: (layout: CenterLayout) => CenterLayout) {
@@ -122,14 +157,37 @@ export function createCenterSlice(
       revealCommit: {},
       revealPath: {},
       closingTab: null,
+      looseWorktrees,
+      openFromTerminal: (terminal, node, target) => {
+        const listed = projectsOf(get(), node)?.flatMap((project) => project.worktrees ?? []).find((tree) => tree.id === target.worktree)
+        const ref = worktreeRef({ node, instance: listed?.instance, worktree: target.worktree })
+        if (target.loose) {
+          const key = worktreeKey(ref)
+          const shown = new Set(Object.values(get().center.tabs).filter(isWorktreeTab).map(worktreeKey))
+          const kept = Object.fromEntries(Object.entries(get().looseWorktrees).filter(([other]) => shown.has(other)))
+          const next = { ...kept, [key]: { id: target.worktree, root: target.root, branch: target.branch, main: false, sessions: [], node } }
+          set({ looseWorktrees: next })
+          try {
+            storage.setItem(LOOSE_WORKTREES_KEY, JSON.stringify(next))
+          } catch {
+            // Private browsing and full storage keep it for this page only.
+          }
+        }
+        get().openFile(ref, target.path, {
+          pin: true,
+          group: groupBeside(get().center, terminal),
+          line: target.line ?? undefined,
+          column: target.column ?? undefined,
+        })
+      },
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
-      openFile: (worktree, path, options = {}) => {
+      openFile: (worktree, path, { line, column, pin, group } = {}) => {
         const tab: CenterTab = { kind: "file", ...worktreeRef(worktree), path }
-        update((layout) => openTab(layout, tab, { focus: true, preview: !options.pin }))
-        if (options.line === undefined) return
+        update((layout) => openTab(layout, tab, { group, focus: true, preview: !pin }))
+        if (line === undefined) return
         const id = tabId(tab)
         const nonce = (get().reveal[id]?.nonce ?? 0) + 1
-        set({ reveal: { ...get().reveal, [id]: { line: options.line, nonce } } })
+        set({ reveal: { ...get().reveal, [id]: { line, column, nonce } } })
       },
       openDiff: (worktree, path, target, { pin, revision, base, from } = {}) =>
         update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}) }, { focus: true, preview: !pin })),

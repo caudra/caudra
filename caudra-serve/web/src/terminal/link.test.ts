@@ -31,6 +31,7 @@ import {
   type Screen,
   type SocketEvents,
 } from "@/terminal/link"
+import type { OpenRefused, OpenTarget } from "@/terminal/open"
 
 const TERMINAL = 3
 const TICKET = "ticket"
@@ -684,6 +685,22 @@ test("input returns its number, and an echo ack reaches the screen once the outp
   expect(numbers).toEqual([FIRST_INPUT, FIRST_INPUT + 1])
   expect(beforeDrawn).toEqual([])
   expect(echoed).toEqual([FIRST_INPUT])
+})
+
+test("a file a program asked to open, and one refused, reach the screen as the server told them", async () => {
+  const target: OpenTarget = { worktree: "w1", root: "/repo", branch: "main", loose: false, path: "src/a.ts", line: 3, column: null }
+  const refusal: OpenRefused = { path: "/gone.ts", reason: "No such file" }
+  const opens: OpenTarget[] = []
+  const refusals: OpenRefused[] = []
+  const { opened, settled } = rig(undefined, false, { write: (_, drawn) => drawn(), open: (next) => opens.push(next), refused: (next) => refusals.push(next) })
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+
+  opened[0]!.events.frame(notice({ open: target }))
+  opened[0]!.events.frame(notice({ openRefused: refusal }))
+
+  expect(opens).toEqual([target])
+  expect(refusals).toEqual([refusal])
 })
 
 test("input typed before the socket opens goes once it does, after the hello", async () => {

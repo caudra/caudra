@@ -10,6 +10,9 @@ const MAX_RECONNECT_DELAY = 15_000
 const WATCH_COALESCE = 100
 const MAX_COMPRESSED_DEPTH = 32
 const DRAFT_BACKUP_DELAY = 300
+/** The statuses of a worktree the server does not serve: unknown, or a
+ * folder a terminal opened once terminals were turned off. */
+const UNSERVED: ReadonlySet<number> = new Set([403, 404])
 
 /** What the watch last told: the paths that changed, whether the
  * repository's own state moved, and whether anything may have changed. */
@@ -29,6 +32,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   const [documents, setDocuments] = useState<Record<string, Document>>(() => readDrafts(key, sessionStorage))
   const [backupFailed, setBackupFailed] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [unserved, setUnserved] = useState(false)
   const [watch, setWatch] = useState("Connecting to file watcher…")
   const [batch, setBatch] = useState(FIRST_BATCH)
   const docs = useRef(documents)
@@ -190,7 +194,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
       try {
         const next = await client.connect("watch", event => {
           if (disposed) return
-          if (event.type === "ready") { ready.current = true; delay = RECONNECT_DELAY; sequence = undefined; setWatch(""); sync() }
+          if (event.type === "ready") { ready.current = true; delay = RECONNECT_DELAY; sequence = undefined; setWatch(""); setUnserved(false); sync() }
           if (event.type === "changes") sync(event)
           if (event.type === "git") setStatus(event.status)
           if (event.type === "error") setWatch(event.error)
@@ -199,7 +203,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
         socket = next
         next.addEventListener("close", reconnect)
       } catch (error) {
-        if (!disposed) { setError(errorMessage(error)); reconnect() }
+        if (disposed) return
+        setError(errorMessage(error))
+        setUnserved(error instanceof WorkbenchError && UNSERVED.has(error.status))
+        reconnect()
       }
     }
     void connect()
@@ -220,7 +227,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     return () => { window.removeEventListener("beforeunload", prevent); writeDrafts(key, docs.current, sessionStorage) }
   }, [key])
 
-  return { children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }
+  return { children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }
 }
 
 export type Workbench = ReturnType<typeof useWorkbench>

@@ -7,6 +7,7 @@ import { WebglAddon } from "@xterm/addon-webgl"
 import { Terminal as XTerm } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 import { useEffect, useRef, useState } from "react"
+import { toast } from "sonner"
 
 import { tabId } from "@/center/model"
 import type { NodeId } from "@/lib/node"
@@ -14,6 +15,7 @@ import { terminalTab, useApp } from "@/store"
 import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { webLinkHandler } from "@/terminal/links"
+import { refusedText } from "@/terminal/open"
 import { attachOsc, PromptMarks, type TerminalNotification } from "@/terminal/osc"
 import { PredictionOverlay } from "@/terminal/overlay"
 import { type Grid, type PredictEvent, shown as predicted, startPredictor, step } from "@/terminal/predict"
@@ -123,6 +125,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const updateStatus = useApp((state) => state.updateTerminalStatus)
   const focusTab = useApp((state) => state.focusCenterTab)
+  const openFromTerminal = useApp((state) => state.openFromTerminal)
   const predictSetting = useApp((state) => state.terminalPredict)
   const modeSetting = useApp((state) => state.terminalMode)
   const latestSetting = useRef(predictSetting)
@@ -217,6 +220,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       {
         write: (output, drawn) => xterm.write(output, drawn),
         echoed: (seq) => predict.current({ kind: "echoed", seq, grid }),
+        open: (target) => openFromTerminal(tabId(terminalTab(id, node)), node, target),
+        refused: (refused) => toast.error(refusedText(refused)),
       },
       node
     )
@@ -276,7 +281,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       link.dispose()
       xterm.dispose()
     }
-  }, [id, node, linkTerminal, resizeTerminal, updateStatus, focusTab])
+  }, [id, node, linkTerminal, resizeTerminal, updateStatus, focusTab, openFromTerminal])
   useEffect(() => {
     latestSetting.current = predictSetting
     predict.current({ kind: "setting", setting: predictSetting })

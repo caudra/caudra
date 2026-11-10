@@ -30,9 +30,22 @@ export function keyOf(tree: Worktree): string {
   return worktreeKey(worktreeRefOf(tree))
 }
 
-/** The listed worktree `ref` names, or null while its machine has not listed it. */
-export function findWorktree(state: AppState, ref: WorktreeRef): Worktree | null {
+function listedWorktree(state: AppState, ref: WorktreeRef): Worktree | null {
   return projectsOf(state, ref.node)?.filter(project => project.instance === ref.instance)
     .flatMap(project => project.worktrees ?? [])
     .find(tree => tree.id === ref.worktree) ?? null
+}
+
+/** The listed worktree `ref` names, else the folder outside them a terminal
+ * opened a file in, or null while its machine has not listed it. */
+export function findWorktree(state: AppState, ref: WorktreeRef): Worktree | null {
+  return listedWorktree(state, ref) ?? state.looseWorktrees[worktreeKey(ref)] ?? null
+}
+
+/** Whether `ref` names a folder outside every listed worktree, which a
+ * terminal opened a file in. */
+export function isLoose(state: AppState, ref: WorktreeRef): boolean {
+  const loose = state.looseWorktrees[worktreeKey(ref)]
+  return loose !== undefined && listedWorktree(state, ref) === null
+    && !projectsOf(state, ref.node)?.some(project => project.root === loose.root)
 }

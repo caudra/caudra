@@ -7,6 +7,7 @@ import {
   DEFAULT_LAYOUT,
   flatTabs,
   focusTab,
+  groupBeside,
   groupOf,
   groupOrder,
   MAX_GROUPS,
@@ -110,6 +111,19 @@ test("splitting stops at the most groups", () => {
   let layout = withTerminals(...Array.from({ length: MAX_GROUPS + 1 }, (_, index) => index + 1))
   for (let id = 1; id <= MAX_GROUPS + 1; id++) layout = splitWith(layout, tabId(terminal(id)), "main", "right", newId)
   expect(Object.keys(layout.groups)).toHaveLength(MAX_GROUPS)
+})
+
+test.each([
+  ["in the active group opens in the first other one", T1, T1, "main"],
+  ["in the first group, active, opens in the next one", T2, T2, "g1"],
+  ["out of the active group opens in the active one", T2, T1, "main"],
+])("a tab opened from a terminal %s", (_, focused, terminal, group) => {
+  const split = splitWith(withTerminals(1, 2), T1, "main", "right", ids())
+  expect(groupBeside(focusTab(split, focused), terminal)).toBe(group)
+})
+
+test("a tab opened from a terminal alone in one group opens in its own", () => {
+  expect(groupBeside(withTerminals(1), T1)).toBe("main")
 })
 
 test("moving the last tab out of a group removes the group and its split", () => {

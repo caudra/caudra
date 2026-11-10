@@ -14,7 +14,7 @@ import { stickyScroll } from "./sticky-scroll"
 const minimapSlot = new Compartment()
 
 /** `reveal` scrolls to `line` again whenever it changes. Without `onChange` the text is read-only. */
-type Props = { path: string; value: string; line: number; reveal: number; onChange?: (value: string) => void; save?: () => void }
+type Props = { path: string; value: string; line: number; column?: number; reveal: number; onChange?: (value: string) => void; save?: () => void }
 
 async function language(path: string) {
   const extension = path.split(".").at(-1)?.toLowerCase()
@@ -96,8 +96,9 @@ export default function CodeEditor(props: Props) {
   useEffect(() => {
     const editor = view.current
     if (!editor) return
-    const position = editor.state.doc.line(Math.min(props.line, editor.state.doc.lines)).from
+    const line = editor.state.doc.line(Math.min(props.line, editor.state.doc.lines))
+    const position = line.from + Math.min((props.column ?? 1) - 1, line.length)
     editor.dispatch({ selection: { anchor: position }, effects: EditorView.scrollIntoView(position, { y: "center" }) })
-  }, [props.line, props.reveal, props.path])
+  }, [props.line, props.column, props.reveal, props.path])
   return <div className="wb-editor min-h-0 flex-1" ref={host} data-cite={props.path} />
 }

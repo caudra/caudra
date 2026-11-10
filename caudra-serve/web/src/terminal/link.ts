@@ -1,5 +1,6 @@
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import { type Adapt, adapt, type AdaptEvent, DEFAULT_MODE, type ModeSetting, startAdapt } from "@/terminal/adapt"
+import { openRefusedSchema, openTargetSchema, type OpenRefused, type OpenTarget } from "@/terminal/open"
 import { type Closed, type Flow, type FlowEffect, type FlowEvent, LOW_WATERMARK, type Mode, startFlow, step } from "@/terminal/flow"
 import { InputQueue, type PendingInput } from "@/terminal/inputs"
 import type { TerminalMetrics } from "@/terminal/metrics"
@@ -47,6 +48,10 @@ export interface Screen {
   write: (output: Uint8Array, drawn: () => void) => void
   /** It drew all the output the shell sent for input up to `seq`. */
   echoed?: (seq: number) => void
+  /** A program in the terminal asked this page to open a file. */
+  open?: (target: OpenTarget) => void
+  /** A file a program in the terminal asked for did not open. */
+  refused?: (refused: OpenRefused) => void
 }
 
 export interface SocketEvents {
@@ -85,6 +90,8 @@ type Control =
   | { kind: "inputAck"; seq: number }
   | { kind: "echoAck"; seq: number }
   | { kind: "pong"; clock: number }
+  | { kind: "open"; target: OpenTarget }
+  | { kind: "openRefused"; refused: OpenRefused }
 
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
@@ -396,6 +403,12 @@ export class TerminalLink {
           this.retune({ kind: "rtt", srtt: this.roundTrip.srtt, now: this.heardAt })
         }
         break
+      case "open":
+        this.screen.open?.(control.target)
+        break
+      case "openRefused":
+        this.screen.refused?.(control.refused)
+        break
     }
   }
 
@@ -500,6 +513,14 @@ function controlOf(body: Uint8Array): Control | null {
       return isCount(value) ? { kind, seq: value } : null
     case "pong":
       return typeof value === "number" && Number.isFinite(value) ? { kind, clock: value } : null
+    case "open": {
+      const target = openTargetSchema.safeParse(value)
+      return target.success ? { kind, target: target.data } : null
+    }
+    case "openRefused": {
+      const refused = openRefusedSchema.safeParse(value)
+      return refused.success ? { kind, refused: refused.data } : null
+    }
   }
   return null
 }

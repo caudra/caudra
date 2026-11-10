@@ -5,12 +5,14 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CHAT_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "@/center/model"
 import { EVENTS_PATH } from "@/events/stream"
-import { SELF_NODE } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import type { Worktree } from "@/projects/api"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import DiffTab from "./diff-tab"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
 import FileTab from "./file-tab"
+import { ADD_AS_PROJECT, LOOSE_TEXT, LOOSE_UNSERVED } from "./hosted-tab"
 import type { Document } from "./model"
 import type { GitStatus } from "./schema"
 
@@ -26,6 +28,8 @@ const CLOSE_TITLE = "Close without saving?"
 const CLOSE_ACTION = "Close without saving"
 const PREVIOUS = '[aria-label="Previous changed file"]'
 const NEXT = '[aria-label="Next changed file"]'
+const LOOSE_BANNER = '[data-testid="loose-banner"]'
+const LOOSE: Worktree = { id: WORKTREE.worktree, root: "/elsewhere", branch: null, main: false, sessions: [], node: SELF_NODE }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -54,10 +58,10 @@ function onlineStore(): AppStore {
   return store
 }
 
-function host(draft: string) {
+function host(draft: string, unserved = false) {
   const document: Document = { path: PATH, snapshot: { kind: "text", contents: "# Saved", hash: "h1" }, draft, saving: false, issue: null, error: null }
   const close = mock((_path: string) => undefined)
-  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, close, save: async () => undefined, update: () => undefined, read: async () => undefined }
+  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, unserved, close, save: async () => undefined, update: () => undefined, read: async () => undefined }
   const client = { worktreeId: WORKTREE.worktree, diff: () => new Promise(() => undefined) }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
   return close
@@ -99,6 +103,30 @@ test("an unedited preview stays a preview", async () => {
   await mountFile(store)
 
   expect(store.getState().center.groups.main!.preview).toBe(FILE_ID)
+})
+
+test("a file outside every project says so, and adds its folder as a project", async () => {
+  const store = onlineStore()
+  const addProject = mock(async (_path: string, _node?: NodeId) => true)
+  store.setState({ addProject, looseWorktrees: { [KEY]: LOOSE } })
+  store.getState().openFile(WORKTREE, PATH)
+  host("# Saved")
+  await mountFile(store)
+
+  expect(document.querySelector(LOOSE_BANNER)?.textContent).toContain(LOOSE_TEXT)
+  await act(async () => [...document.querySelectorAll("button")].find((button) => button.textContent === ADD_AS_PROJECT)!.click())
+
+  expect(addProject).toHaveBeenCalledWith(LOOSE.root, SELF_NODE)
+})
+
+test("a file outside every project the server forgot says to open it again from a terminal", async () => {
+  const store = onlineStore()
+  store.setState({ looseWorktrees: { [KEY]: LOOSE } })
+  store.getState().openFile(WORKTREE, PATH)
+  host("# Saved", true)
+  await mountFile(store)
+
+  expect(document.querySelector(LOOSE_BANNER)?.textContent).toBe(LOOSE_UNSERVED)
 })
 
 test("closing an edited file asks first, then drops its edits and its tab", async () => {
