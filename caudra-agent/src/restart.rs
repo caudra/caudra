@@ -207,6 +207,11 @@ impl RestoredInterruption {
         self.restored().cut_off.take()
     }
 
+    /// Reads the work and the open calls nobody took yet, without taking them.
+    pub fn read<T>(&self, read: impl FnOnce(Option<&CutOff>) -> T) -> T {
+        read(self.restored().cut_off.as_ref())
+    }
+
     pub(crate) fn hold(&self, reminder: Option<HeldResume>) {
         let mut restored = self.restored();
         restored.resumes = reminder.as_ref().is_some_and(|held| held.starts);

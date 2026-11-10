@@ -71,6 +71,7 @@ mod buffer;
 mod card;
 mod event;
 mod frame;
+mod host;
 mod message;
 mod payload;
 pub mod project;
@@ -84,6 +85,12 @@ pub use card::{
 };
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version};
+pub use host::{
+    HostReads, TRANSCRIPT_CHUNK_ITEMS, WireDanglingCall, WireHostSections, WireInterruptedCodeRun,
+    WireInterruptedJob, WireModelRoute, WireOwedCodeReport, WirePeer, WirePeerDescriptor,
+    WireRestored, WireRestoredWork, WireRunDeadline, WireStopCause, WireTasks, WireTranscriptChunk,
+    WireTranscriptRef,
+};
 pub use message::{WireContentBlock, WireMessage};
 pub use payload::{
     WireActionName, WireActivityChild, WireAsideChange, WireAsideDelta, WireAsideEnd,
