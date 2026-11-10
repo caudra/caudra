@@ -1220,6 +1220,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "machete",
                 "workcell-native",
                 "build",
+                "web-e2e",
                 "macos",
                 "windows",
                 "ci-pass",
