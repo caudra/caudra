@@ -20,7 +20,8 @@ use flume::Receiver;
 use ignore::WalkBuilder;
 use notify::event::ModifyKind;
 use notify::{
-    ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Result as Watched, Watcher as _,
+    Config, ErrorKind, Event, EventHandler, EventKind, EventKindMask, RecommendedWatcher,
+    RecursiveMode, Result as Watched, Watcher as _,
 };
 use tracing::{info, warn};
 
@@ -387,8 +388,9 @@ impl Watch {
         let (sender, events) = flume::bounded(MAX_PENDING_EVENTS);
         let overflow = Arc::new(AtomicBool::new(false));
         let overrun = Arc::clone(&overflow);
-        let mut watcher = notify::recommended_watcher(move |event: Watched<Event>| {
-            if event.is_err() || sender.try_send(event).is_err() {
+        let mut watcher = watcher(move |event: Watched<Event>| {
+            let rescan = event.as_ref().is_ok_and(Event::need_rescan);
+            if rescan || event.is_err() || sender.try_send(event).is_err() {
                 overrun.store(true, Ordering::Release);
             }
         })
@@ -523,7 +525,7 @@ pub struct HostWatch {
 impl HostWatch {
     pub fn start() -> Option<Self> {
         let (sender, events) = flume::unbounded();
-        let watcher = notify::recommended_watcher(sender).ok()?;
+        let watcher = watcher(sender).ok()?;
         Some(Self {
             events,
             settle: Settle::default(),
@@ -579,6 +581,16 @@ impl HostWatch {
             .absorb(fold(events.into_iter(), None, None), now);
         self.settle.take(now)
     }
+}
+
+/// A watcher told only of entries that appeared, vanished or changed. Every
+/// read in a watched tree, the server's own git status among them, is an
+/// access event, and those would fill the queue with nothing to report.
+fn watcher(handler: impl EventHandler) -> Watched<RecommendedWatcher> {
+    RecommendedWatcher::new(
+        handler,
+        Config::default().with_event_kinds(EventKindMask::CORE),
+    )
 }
 
 /// Watches `dir` itself, never what sits under it.
@@ -658,7 +670,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{Changes, GitMetadata, HostWatch, Layout, SETTLE, Settle, Watch, fold, survey};
+    use super::{
+        Changes, GitMetadata, HostWatch, Layout, MAX_PENDING_EVENTS, SETTLE, Settle, Watch, fold,
+        survey,
+    };
 
     /// Bounds a failure rather than pacing a success: a working watch answers in
     /// tens of milliseconds and the test ends there, while a broken one is only
@@ -702,6 +717,7 @@ mod tests {
     const GIT_REFRESHED: &str = "a directory outside the project refreshed source control";
     const IGNORED_LEAKED: &str = "something the repository ignores reached the panes";
     const NOT_FOLLOWED: &str = "a directory that appeared was not watched";
+    const READS_OVERFLOWED: &str = "reading files in the tree was reported as a change";
     const WEB: &str = "web";
     const DIST: &str = "dist";
 
@@ -1245,6 +1261,35 @@ mod tests {
                 .all(|path| !path.starts_with(web.join(DIST))),
             "{IGNORED_LEAKED}"
         );
+    }
+
+    #[test]
+    fn reading_the_tree_never_overflows_the_watch() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let read = root.join(SOURCE_FILE);
+        fs::write(&read, SOURCE_CONTENT).unwrap();
+        let mut watch = Watch::start(root).unwrap();
+        let deadline = Instant::now() + DELIVERY_DEADLINE;
+        while !watch.is_live() {
+            assert!(Instant::now() < deadline, "{NEVER_LIVE}");
+            thread::yield_now();
+        }
+
+        for _ in 0..MAX_PENDING_EVENTS {
+            fs::read(&read).unwrap();
+        }
+        let sentinel = root.join(SENTINEL_FILE);
+        fs::write(&sentinel, SOURCE_CONTENT).unwrap();
+
+        let mut seen = Changes::default();
+        while !seen.overflow && !seen.files.contains(&sentinel) {
+            assert!(Instant::now() < deadline, "{NOT_DELIVERED}");
+            seen.merge(watch.drain());
+            thread::sleep(POLL);
+        }
+        assert!(!seen.overflow, "{READS_OVERFLOWED}");
+        assert!(!seen.files.contains(&read), "{READS_OVERFLOWED}");
     }
 
     #[test]
