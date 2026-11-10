@@ -8,7 +8,7 @@ import { DOCS_PATH, type DocsContents, type DocsFound, type DocsPage } from "@/d
 import { HelpButton } from "@/docs/help-button"
 import { followDocsLink } from "@/docs/links"
 import DocsPanel, { NO_SECTIONS, SIGN_IN } from "@/docs/panel"
-import { appRouter } from "@/router"
+import { appRouter, usePanel } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const SETTLE_TIMEOUT_MS = 2000
@@ -201,6 +201,10 @@ test("scrolling to a section makes it the place, without a Back step or a scroll
   try {
     scrollTo("devices")
     await settled(() => store.getState().docsPlace.section === "devices")
+    expect(document.querySelector('[data-testid="docs-place"]')!.textContent).toBe("Web UI › Devices")
+    expect(document.querySelector('nav[aria-label="Docs contents"] [aria-current="location"]')!.textContent).toBe("Devices")
+    expect(router.state.location.search.section).toBeUndefined()
+    await settled(() => router.state.location.search.section === "devices")
   } finally {
     scrolledIntoView = scrollIntoView.mock.calls.length
     scrollIntoView.mockRestore()
@@ -209,8 +213,39 @@ test("scrolling to a section makes it the place, without a Back step or a scroll
   expect(store.getState().docsBack).toBe(back)
   expect(scrolledIntoView).toBe(0)
   expect(router.state.location.search).toMatchObject({ panel: "docs", doc: "serve", section: "devices" })
-  expect(document.querySelector('[data-testid="docs-place"]')!.textContent).toBe("Web UI › Devices")
-  expect(document.querySelector('nav[aria-label="Docs contents"] [aria-current="location"]')!.textContent).toBe("Devices")
+})
+
+test("opening another page mid-scroll is not undone by the section scrolling reached", async () => {
+  const { store, router } = await mount(<DocsPanel />)
+  await settled(() => shown().includes("Caudra docs"))
+  await click(button("Web UI", 'nav[aria-label="Docs contents"]'))
+  await settled(() => shown().includes("Each signed-in browser."))
+  scrollTo("devices")
+  await settled(() => store.getState().docsPlace.section === "devices")
+  await click(button("Permissions", 'nav[aria-label="Docs contents"]'))
+  await settled(() => shown().includes("Rules first."))
+
+  expect(store.getState().docsPlace).toEqual({ doc: "permissions", section: null })
+  expect(router.state.location.search).toMatchObject({ doc: "permissions" })
+  expect(router.state.location.search.section).toBeUndefined()
+})
+
+/** The Docs panel while the link names it, as the workspace shows it. */
+function WhileOpen() {
+  const { panel } = usePanel()
+  return panel === "docs" ? <DocsPanel /> : null
+}
+
+test("closing the panel mid-scroll keeps the section in the link without reopening it", async () => {
+  const { store, router } = await mount(<WhileOpen />)
+  await act(async () => router.navigate({ to: "/", search: { panel: "docs", doc: "serve" } }))
+  await settled(() => shown().includes("Each signed-in browser."))
+  scrollTo("devices")
+  await settled(() => store.getState().docsPlace.section === "devices")
+  await act(async () => router.navigate({ to: "/", search: (previous) => ({ ...previous, panel: "chat" }), replace: true }))
+
+  expect(router.state.location.search).toMatchObject({ panel: "chat", doc: "serve", section: "devices" })
+  expect(document.querySelector('[data-testid="docs-panel"]')).toBeNull()
 })
 
 test("a section's link button copies its address on the site", async () => {

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowLeftIcon, ArrowRightIcon, LinkIcon, TableOfContentsIcon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -21,6 +21,9 @@ const SECTION_LEVEL = 2
 /** How far below the reader's top a section may start and still be the one
  * being read, past its scroll margin. */
 const IN_VIEW_OFFSET_PX = 24
+/** How long scrolling rests before the link names the section it reached,
+ * since rewriting the link re-renders the whole workspace. */
+const LINK_AFTER_SCROLL_MS = 200
 const LINK_COPIED = "Docs link copied"
 const COPY_FAILED = "Could not copy the link"
 export const SIGN_IN = "Sign in to read the docs."
@@ -181,8 +184,20 @@ function Reader({ place, open }: { place: DocsPlace; open: (place: DocsPlace) =>
   const contents = useContents()
   const page = usePage(place.doc)
   const error = useApp((state) => state.docsError)
-  const { settle } = useDocsNavigation()
+  const settle = useApp((state) => state.settleDocs)
+  const { link } = useDocsNavigation()
   const scroller = useRef<HTMLDivElement>(null)
+  /** The place scrolling settled on, which the link is yet to name. */
+  const unlinked = useRef<DocsPlace | null>(null)
+  const linkTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  /** Names the place scrolling settled on in the link, unless reading moved
+   * on to another place since. */
+  const flush = useRef(() => {})
+  flush.current = () => {
+    clearTimeout(linkTimer.current)
+    if (unlinked.current && samePlace(unlinked.current, place)) link(unlinked.current)
+    unlinked.current = null
+  }
   /** The section reading scrolled to, which needs no scroll to show. */
   const scrolledTo = useRef<string | null | undefined>(undefined)
   const sections = useMemo(() => (page ? pageSections(page) : []), [page])
@@ -211,7 +226,9 @@ function Reader({ place, open }: { place: DocsPlace; open: (place: DocsPlace) =>
     const section = heading && heading.level !== PAGE_TITLE_LEVEL ? heading.anchor : null
     if (section === (reading?.anchor ?? null)) return
     scrolledTo.current = section
-    settle(section)
+    unlinked.current = settle(section)
+    clearTimeout(linkTimer.current)
+    linkTimer.current = setTimeout(() => flush.current(), LINK_AFTER_SCROLL_MS)
   }
   useEffect(() => {
     const view = scroller.current
@@ -232,6 +249,7 @@ function Reader({ place, open }: { place: DocsPlace; open: (place: DocsPlace) =>
       view.removeEventListener("scroll", scrolled)
       resized.disconnect()
       if (frame !== null) cancelAnimationFrame(frame)
+      flush.current()
     }
   }, [page])
   useLayoutEffect(() => {
@@ -285,28 +303,32 @@ function Reader({ place, open }: { place: DocsPlace; open: (place: DocsPlace) =>
       <div ref={scroller} className="min-h-0 flex-1 overflow-auto p-4 text-sm" data-testid="docs-reader">
         <LocalImages.Provider value={false}>
           {sections.map(({ heading, text }) => (
-            <section
-              key={heading.anchor}
-              data-docs-anchor={heading.anchor}
-              className="group relative scroll-mt-2 [@media(hover:none)]:pr-11"
-            >
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="absolute top-0 right-0 min-h-11 min-w-11 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
-                aria-label={`Copy link to ${heading.title}`}
-                onClick={() => copyLink({ doc: page.slug, section: heading.level === PAGE_TITLE_LEVEL ? null : heading.anchor })}
-              >
-                <LinkIcon />
-              </Button>
-              <MarkdownDocument text={text} />
-            </section>
+            <DocsSection key={heading.anchor} slug={page.slug} heading={heading} text={text} />
           ))}
         </LocalImages.Provider>
       </div>
     </div>
   )
 }
+
+/** One section of a page, drawn once per page, since reading on through the
+ * sections moves the place on every one it passes. */
+const DocsSection = memo(function DocsSection({ slug, heading, text }: { slug: string; heading: DocsHeading; text: string }) {
+  return (
+    <section data-docs-anchor={heading.anchor} className="group relative scroll-mt-2 [@media(hover:none)]:pr-11">
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        className="absolute top-0 right-0 min-h-11 min-w-11 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+        aria-label={`Copy link to ${heading.title}`}
+        onClick={() => copyLink({ doc: slug, section: heading.level === PAGE_TITLE_LEVEL ? null : heading.anchor })}
+      >
+        <LinkIcon />
+      </Button>
+      <MarkdownDocument text={text} />
+    </section>
+  )
+})
 
 function copyLink(place: DocsPlace) {
   copyText(siteAddress(place)).then(
