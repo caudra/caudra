@@ -36,7 +36,7 @@ use caudra_agent::session::{
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentMode, AnswerBroker, CancelMap, EventSender, History, McpConfigErrors, McpHandle,
+    AgentMode, AnswerBroker, CancelMap, Envelope, EventSender, History, McpConfigErrors, McpHandle,
     McpSnapshotReader, SessionMailbox, SharedHistory,
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
@@ -119,6 +119,9 @@ pub(crate) struct AgentHandles {
     /// session.
     cut_at_ceiling: bool,
     pub(crate) agent_tx: EnvelopeSender,
+    /// The tab's own lane for what its chats render off the loop, which never reaches the
+    /// session's events and so stays with the tab wherever the session runs.
+    restore_lane: (flume::Sender<Envelope>, flume::Receiver<Envelope>),
     pub(crate) events: SessionEvents,
     pub(crate) answers: Arc<AnswerBroker>,
     pub(crate) history: SharedHistory,
@@ -366,6 +369,7 @@ impl Attaching {
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
             cut_at_ceiling: false,
+            restore_lane: flume::unbounded(),
             events,
             answers,
             history: Arc::clone(&shares.history),
@@ -748,8 +752,12 @@ impl AgentHandles {
         if !app.automation.serves(current.as_ref()) {
             app.automation = current.map_or_else(AutomationLink::default, AutomationLink::new);
         }
-        let restore_tx = EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
+        let restore_tx = EventSender::new(self.restore_lane.0.clone(), crate::app::RESTORE_RUN_ID);
         app.restore_event_tx = Some(restore_tx.clone());
+        app.session_event_tx = Some(EventSender::new(
+            self.agent_tx.clone(),
+            crate::app::RESTORE_RUN_ID,
+        ));
         for chat in &mut app.chats {
             chat.set_restore_channel(Some(restore_tx.clone()));
         }
@@ -882,6 +890,11 @@ impl AgentHandles {
         wrap: impl FnOnce(Arc<dyn SessionControl>) -> Arc<dyn SessionControl>,
     ) {
         self.control = wrap(Arc::clone(&self.control));
+    }
+
+    /// What the tab's chats rendered off the loop, for the tab alone.
+    pub(crate) fn restore_lane(&self) -> &flume::Receiver<Envelope> {
+        &self.restore_lane.1
     }
 
     pub(crate) fn delivery_reports(&self) -> &flume::Receiver<DeliveryReport> {

@@ -931,7 +931,11 @@ pub struct App {
     pub(super) keymap_reader: KeymapReader,
     pub(super) hint_reader: HintReader,
     hints: Watch<HintSnapshot>,
+    /// The tab's own lane, on which what its chats render off the loop comes back to it.
     pub(crate) restore_event_tx: Option<caudra_agent::EventSender>,
+    /// The session's events, which host-side work the tab starts and the queue items it
+    /// removes are published on.
+    pub(crate) session_event_tx: Option<caudra_agent::EventSender>,
     pub(super) restoring: Arc<AtomicBool>,
     subagent_steers: HashMap<String, SteeringQueue>,
     pending_subagent_steers: HashMap<String, VecDeque<PendingSteer>>,
@@ -1292,6 +1296,7 @@ impl App {
             keymap_reader,
             hint_reader,
             restore_event_tx: None,
+            session_event_tx: None,
             restoring: Arc::new(AtomicBool::new(false)),
             subagent_steers: HashMap::new(),
             pending_subagent_steers: HashMap::new(),

@@ -469,7 +469,7 @@ impl App {
         let removed = self.queue.remove_id(id);
         if let Some(removed) = &removed {
             self.finish_queue_removal(id);
-            if let Some(events) = &self.restore_event_tx {
+            if let Some(events) = &self.session_event_tx {
                 events.try_send(AgentEvent::QueueItemRemoved {
                     id,
                     message_id: removed.message_id,

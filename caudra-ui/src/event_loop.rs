@@ -3356,6 +3356,9 @@ impl<'t> EventLoop<'t> {
                 sel = step.select(sel, move |landed| Some(Wake::Stepped(i, Box::new(landed))));
                 continue;
             }
+            sel = sel.recv(rt.handles.restore_lane(), move |res| {
+                res.ok().map(|envelope| Wake::Agent(i, Box::new(envelope)))
+            });
             sel = sel.recv(rt.handles.delivery_reports(), move |res| {
                 res.ok()
                     .map(|report| Wake::DeliveryReport(i, Box::new(report)))
@@ -7059,7 +7062,7 @@ mod tests {
     use crate::app::tests::automation_runtime::LinkedAutomations;
     use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
     use crate::app::workflow::tests::run as workflow_run;
-    use crate::app::{Mode, PlanState};
+    use crate::app::{Mode, PlanState, RESTORE_RUN_ID};
     use crate::components::changelog_modal::fixture as changelog_fixture;
     use crate::components::docs_modal::fixture as docs_fixture;
     use crate::components::{key, test_model};
@@ -10489,6 +10492,37 @@ mod tests {
         let hold = answer.recv_timeout(OPEN_DEADLINE);
         assert!(matches!(hold, Ok(Some(_))), "{RESTORE_HOLD_UNANSWERED}");
         drop(hold);
+        close_tabs(event_loop);
+    }
+
+    const RENDERED: &str = "rendered off the loop";
+    const RENDER_PUBLISHED: &str = "what a tab's chat rendered reached the session's events";
+    const RENDER_UNHEARD: &str = "the tab never heard what its chat rendered";
+
+    /// What a tab's chats render off the loop comes back to the tab on its own lane, never on
+    /// the session's events that other controllers, and a host the session runs on, read.
+    #[test]
+    fn a_render_comes_back_on_the_tab_lane_never_on_the_session_events() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let rendered = event_loop.sessions[0].app.restore_event_tx.clone().unwrap();
+
+        rendered
+            .send(AgentEvent::TextDelta {
+                text: RENDERED.into(),
+            })
+            .unwrap();
+        let published = iter::from_fn(|| event_loop.sessions[0].handles.agent_rx.try_recv().ok())
+            .any(|envelope| envelope.run_id == RESTORE_RUN_ID);
+        let heard = iter::from_fn(|| event_loop.next_wake(Duration::ZERO)).any(
+            |wake| matches!(wake, Wake::Agent(0, envelope) if envelope.run_id == RESTORE_RUN_ID),
+        );
+
+        assert!(!published, "{RENDER_PUBLISHED}");
+        assert!(heard, "{RENDER_UNHEARD}");
         close_tabs(event_loop);
     }
 }
