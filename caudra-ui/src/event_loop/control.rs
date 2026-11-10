@@ -3583,6 +3583,7 @@ mod tests {
     fn land_tab_saves(event_loop: &mut EventLoop<'_>) {
         let deadline = Instant::now() + REPLY_DEADLINE;
         while event_loop.relocating.is_some()
+            || event_loop.relocation_reserving.is_some()
             || event_loop.tab_saves.is_some()
             || event_loop.cd_saves.is_some()
         {

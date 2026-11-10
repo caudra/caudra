@@ -158,7 +158,7 @@ use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
 };
-use crate::app::step::{Landed, Restore, Step};
+use crate::app::step::{Landed, RESERVATION_ABANDONED, Restore, Step};
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
     App, Msg, Notification, PreparedSessionReset, QueuedMessage, session_has_content, turn_response,
@@ -2343,6 +2343,8 @@ pub(crate) struct EventLoop<'t> {
     relocation: Option<PendingRelocation>,
     /// A relocation asked for, prepared once every tab is stored.
     relocating: Option<AskedRelocation>,
+    /// A relocation or worktree change waiting for every tab to be held still.
+    relocation_reserving: Option<RelocationReserving>,
     /// The saves a workspace change waits on, holding every tab's next turn meanwhile.
     tab_saves: Option<TabSaves>,
     cd_saves: Option<CdSaves>,
@@ -2505,6 +2507,14 @@ struct PendingRelocation {
     _workflows: Vec<SessionTransition>,
 }
 
+/// A relocation or worktree change whose tabs are held still off the loop. It goes ahead once
+/// they are, if it still may.
+struct RelocationReserving {
+    asker: CaudraId,
+    handoff: Handoff,
+    reserved: flume::Receiver<Result<Vec<SessionTransition>, String>>,
+}
+
 /// Empty sessions are deleted only after becoming idle, so both transitions
 /// participate in the persistence trigger.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2546,6 +2556,7 @@ enum Wake {
     Config(ConfigChange),
     Release(ReleaseRequest),
     RestoreHold(RestoreHoldRequest),
+    RelocationReserved(Result<Vec<SessionTransition>, String>),
     Vacate(VacateAsk),
 }
 
@@ -3019,6 +3030,7 @@ impl<'t> EventLoop<'t> {
             models_discovered,
             relocation: None,
             relocating: None,
+            relocation_reserving: None,
             tab_saves: None,
             cd_saves: None,
             sandbox: None,
@@ -3292,6 +3304,7 @@ impl<'t> EventLoop<'t> {
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
         let holding = !self.pending_opens.is_empty()
             || self.sandbox_reserving.is_some()
+            || self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::stepping)
             || self.sessions.iter().any(SessionRuntime::reserving);
         let mut sel = flume::Selector::new();
@@ -3321,6 +3334,13 @@ impl<'t> EventLoop<'t> {
         sel = sel.recv(&self.ctx.restore_holds.received, |res| {
             res.ok().map(Wake::RestoreHold)
         });
+        if let Some(reserving) = &self.relocation_reserving {
+            sel = sel.recv(&reserving.reserved, |res| {
+                Some(Wake::RelocationReserved(
+                    res.unwrap_or_else(|_| Err(RESERVATION_ABANDONED.into())),
+                ))
+            });
+        }
         if !holding {
             sel = sel.recv(self.config_reload.changes(), |res| {
                 res.ok().map(Wake::Config)
@@ -3422,6 +3442,7 @@ impl<'t> EventLoop<'t> {
                 let _ = reply.send(self.hold_for_runtime_restore(session));
             }
             Wake::RestoreHold(RestoreHoldRequest::Released) => {}
+            Wake::RelocationReserved(reserved) => self.land_relocation_reserved(reserved),
             Wake::Vacate(ask) => self.hear_vacate(ask),
         }
         Ok(())
@@ -5510,15 +5531,98 @@ impl<'t> EventLoop<'t> {
                 .saves_settled()
                 .and_then(|()| self.prepare_relocation(asked.request, asked.donor)),
         };
-        let idx = self.position(asked.asker).unwrap_or(self.focused);
-        match prepared {
-            Ok(relocation) => {
+        self.reserve_for_relocation(asked.asker, prepared.map(Handoff::Relocation));
+        Dirty::YES
+    }
+
+    /// Holds every tab still off the loop for `handoff`, which [`Self::land_relocation_reserved`]
+    /// goes ahead with; a refusal is flashed on the tab of `asker`.
+    fn reserve_for_relocation(&mut self, asker: CaudraId, handoff: Result<Handoff, String>) {
+        match handoff {
+            Ok(handoff) => {
+                self.relocation_reserving = Some(RelocationReserving {
+                    asker,
+                    handoff,
+                    reserved: SessionTransition::reserve_off_loop(&self.sessions),
+                });
+            }
+            Err(error) => {
+                let idx = self.position(asker).unwrap_or(self.focused);
+                self.sessions[idx].app.flash(error);
+            }
+        }
+    }
+
+    /// Goes ahead with the relocation or worktree change once every tab is held still, checked
+    /// again now that they are; a refusal is flashed.
+    fn land_relocation_reserved(&mut self, reserved: Result<Vec<SessionTransition>, String>) {
+        let Some(RelocationReserving {
+            asker, mut handoff, ..
+        }) = self.relocation_reserving.take()
+        else {
+            return;
+        };
+        let idx = self.position(asker).unwrap_or(self.focused);
+        match reserved.and_then(|workflows| {
+            self.confirm_handoff(&mut handoff)?;
+            Ok(workflows)
+        }) {
+            Ok(workflows) => {
                 self.focused = idx;
-                self.relocation = Some(relocation);
+                self.relocation = Some(PendingRelocation {
+                    handoff,
+                    _workflows: workflows,
+                });
             }
             Err(error) => self.sessions[idx].app.flash(error),
         }
-        Dirty::YES
+    }
+
+    /// Checks `handoff` again once every tab is held still, as nothing changes them then.
+    fn confirm_handoff(&self, handoff: &mut Handoff) -> Result<(), String> {
+        let SessionRelocationHandoff { request, donor, .. } = match handoff {
+            Handoff::Relocation(relocation) => relocation,
+            Handoff::Worktree(request) => return self.check_worktree(request),
+        };
+        self.workspace_change_free()?;
+        let database =
+            SessionDatabase::open_state(&self.ctx.storage).map_err(|error| error.to_string())?;
+        for expected in &request.sessions {
+            refuse_resumable_workflows(&database, expected.id)?;
+        }
+        let current = database
+            .local_session_locations()
+            .map_err(|error| error.to_string())?;
+        for expected in &mut request.sessions {
+            if let Some(index) = self.position(expected.id) {
+                reconcile_relocation_live_version(
+                    expected,
+                    &self.sessions[index].app.state.session,
+                    &current,
+                )?;
+            }
+        }
+        validate_relocation_selection(request, &current, donor.as_ref())
+    }
+
+    /// Refuses a workspace change while a tab works, holds a revert, or edits in the workbench.
+    fn workspace_change_free(&self) -> Result<(), String> {
+        if let Some(error) = cwd_change_blocker(self.sessions.iter().map(|runtime| {
+            (
+                runtime.quiescent(),
+                runtime.app.state.session.meta.pending_revert.is_some(),
+            )
+        })) {
+            return Err(error.into());
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|runtime| runtime.app.workbench_blocks_workspace_change())
+        {
+            return Err(RELOCATION_WORKBENCH_ERR.into());
+        }
+        Ok(())
     }
 
     /// Flashes a failed save of a tab a `/cd` moved, once every one of them answered.
@@ -5542,27 +5646,15 @@ impl<'t> EventLoop<'t> {
         Dirty::YES
     }
 
+    /// Checks the relocation and leases the sessions it moves that no tab runs, for the tabs to
+    /// be held still before it goes ahead.
     fn prepare_relocation(
         &mut self,
         mut request: SessionRelocation,
         donor: Option<(CaudraId, String)>,
-    ) -> Result<PendingRelocation, String> {
+    ) -> Result<SessionRelocationHandoff, String> {
         self.relocation_available()?;
-        if let Some(error) = cwd_change_blocker(self.sessions.iter().map(|runtime| {
-            (
-                runtime.quiescent(),
-                runtime.app.state.session.meta.pending_revert.is_some(),
-            )
-        })) {
-            return Err(error.into());
-        }
-        if self
-            .sessions
-            .iter()
-            .any(|runtime| runtime.app.workbench_blocks_workspace_change())
-        {
-            return Err(RELOCATION_WORKBENCH_ERR.into());
-        }
+        self.workspace_change_free()?;
         let destination = canonical_cwd(Path::new(&request.destination))?;
         if destination != Path::new(&request.destination) {
             return Err(RELOCATION_CHANGED_ERR.into());
@@ -5591,35 +5683,10 @@ impl<'t> EventLoop<'t> {
                 ));
             }
         }
-        let mut workflows = Vec::new();
-        for runtime in &self.sessions {
-            workflows.push(SessionTransition::reserve(&runtime.handles)?);
-        }
-        let database =
-            SessionDatabase::open_state(&self.ctx.storage).map_err(|error| error.to_string())?;
-        for expected in &request.sessions {
-            refuse_resumable_workflows(&database, expected.id)?;
-        }
-        let current = database
-            .local_session_locations()
-            .map_err(|error| error.to_string())?;
-        for expected in &mut request.sessions {
-            if let Some(index) = self.position(expected.id) {
-                reconcile_relocation_live_version(
-                    expected,
-                    &self.sessions[index].app.state.session,
-                    &current,
-                )?;
-            }
-        }
-        validate_relocation_selection(&request, &current, donor.as_ref())?;
-        Ok(PendingRelocation {
-            handoff: Handoff::Relocation(SessionRelocationHandoff {
-                request,
-                donor,
-                leases,
-            }),
-            _workflows: workflows,
+        Ok(SessionRelocationHandoff {
+            request,
+            donor,
+            leases,
         })
     }
 
@@ -5895,17 +5962,11 @@ impl<'t> EventLoop<'t> {
         match progress {
             RemovalProgress::Waiting(removal) => self.local_removal = Some(removal),
             RemovalProgress::Vacated { request, requester } => {
-                let idx = self.position(requester).unwrap_or(self.focused);
-                match self
+                let checked = self
                     .saves_settled()
-                    .and_then(|()| self.prepare_worktree(request))
-                {
-                    Ok(pending) => {
-                        self.focused = idx;
-                        self.relocation = Some(pending);
-                    }
-                    Err(error) => self.sessions[idx].app.flash(error),
-                }
+                    .and_then(|()| self.check_worktree(&request))
+                    .map(|()| Handoff::Worktree(request));
+                self.reserve_for_relocation(requester, checked);
             }
             RemovalProgress::Kept { requester, reason } => {
                 let idx = self.position(requester).unwrap_or(self.focused);
@@ -5914,41 +5975,13 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Checks the change as [`Self::check_worktree`] does, and reserves each
-    /// session's workflows until the UI restarts around it.
-    fn prepare_worktree(&self, request: WorktreeRequest) -> Result<PendingRelocation, String> {
-        self.check_worktree(&request)?;
-        let mut workflows = Vec::with_capacity(self.sessions.len());
-        for runtime in &self.sessions {
-            workflows.push(SessionTransition::reserve(&runtime.handles)?);
-        }
-        Ok(PendingRelocation {
-            handoff: Handoff::Worktree(request),
-            _workflows: workflows,
-        })
-    }
-
     /// Checks what `/cd` and relocation check, since the UI restarts around
     /// every worktree change. The sessions a change moves must be free to,
     /// which is asked before anything is created, merged or stashed, and no
     /// other process may have a session open in a worktree being removed.
     fn check_worktree(&self, request: &WorktreeRequest) -> Result<(), String> {
         self.relocation_available()?;
-        if let Some(error) = cwd_change_blocker(self.sessions.iter().map(|runtime| {
-            (
-                runtime.quiescent(),
-                runtime.app.state.session.meta.pending_revert.is_some(),
-            )
-        })) {
-            return Err(error.into());
-        }
-        if self
-            .sessions
-            .iter()
-            .any(|runtime| runtime.app.workbench_blocks_workspace_change())
-        {
-            return Err(RELOCATION_WORKBENCH_ERR.into());
-        }
+        self.workspace_change_free()?;
         let moving: Vec<_> = match request {
             WorktreeRequest::Create(create) => self
                 .sessions
@@ -8806,6 +8839,7 @@ mod tests {
             models_discovered: flume::bounded(1).1,
             relocation: None,
             relocating: None,
+            relocation_reserving: None,
             tab_saves: None,
             cd_saves: None,
             sandbox: None,
@@ -10282,6 +10316,105 @@ mod tests {
             event_loop.input.receiver().is_empty(),
             "{KEY_UNTAKEN_ONCE_RESERVED}"
         );
+        close_tabs(event_loop);
+    }
+
+    const RELOCATION_STALLED: &str =
+        "a workspace change must not wait on the loop for the tabs it holds";
+    const RELOCATION_UNLANDED: &str =
+        "the workspace change never went ahead once the tabs were held";
+    const CHANGE_POLL: Duration = Duration::from_millis(20);
+
+    /// Asks the loop to relocate its tab's session to `destination`, as the relocation modal does.
+    fn ask_relocation(event_loop: &mut EventLoop<'_>, destination: &Path) {
+        let request = SessionRelocation {
+            sessions: event_loop.relocation_inventory().unwrap(),
+            source_cwd: Some(event_loop.sessions[0].app.state.session.cwd.clone()),
+            destination: canonical_cwd(destination)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            include_project_usage: false,
+            keep_plan: false,
+        };
+        event_loop.handle_action(
+            0,
+            Action::RelocateSessions {
+                request,
+                donor: None,
+            },
+        );
+    }
+
+    /// Asks the loop to close the tab's worktree once the tabs left it, as a removal that
+    /// vacated it does.
+    fn ask_worktree_close(event_loop: &mut EventLoop<'_>, _: &Path) {
+        let root = PathBuf::from(&event_loop.sessions[0].app.state.session.cwd);
+        let requester = event_loop.sessions[0].id();
+        event_loop.settle_local_removal(RemovalProgress::Vacated {
+            request: WorktreeRequest::Close(CloseRequest {
+                main_root: root.clone(),
+                root,
+                branch: None,
+            }),
+            requester,
+        });
+    }
+
+    /// A relocation or worktree change holds every tab still off the loop: while the workflow
+    /// runtime is busy, the tab paints and holds the keys pressed, and the change goes ahead
+    /// once the tabs are held.
+    #[test_case(ask_relocation; "relocation")]
+    #[test_case(ask_worktree_close; "worktree")]
+    fn a_workspace_change_never_waits_on_the_loop_for_a_busy_workflow_runtime(
+        ask: fn(&mut EventLoop<'_>, &Path),
+    ) {
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let (entered, parked) = flume::bounded(1);
+        let (lift, release) = flume::bounded(1);
+        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let destination = tempfile::tempdir().unwrap();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
+        let (reserving, watchdog) = lift_when_told(lift);
+
+        ask(&mut event_loop, destination.path());
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        while event_loop.relocation_reserving.is_none()
+            && event_loop.relocation.is_none()
+            && Instant::now() < deadline
+        {
+            if let Some(wake) = event_loop.next_wake(CHANGE_POLL) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+            let _ = event_loop.tick();
+        }
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let held = event_loop.input.receiver().len();
+        let _ = reserving.send(());
+
+        assert!(!watchdog.join().unwrap(), "{RELOCATION_STALLED}");
+        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
+        assert_eq!(held, 1, "{KEY_TAKEN_WHILE_RESERVING}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.relocation_reserving.is_some()
+        });
+        assert!(
+            event_loop.relocation.is_some(),
+            "{RELOCATION_UNLANDED}: {:?}",
+            event_loop.sessions[0].app.status_bar.flash_text()
+        );
+        event_loop.relocation = None;
         close_tabs(event_loop);
     }
 }

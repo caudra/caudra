@@ -708,6 +708,7 @@ impl EventLoop<'_> {
             || self.sandbox_control.is_some()
             || !self.sandbox_workflows.is_empty()
             || self.sandbox_reserving.is_some()
+            || self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::reserving)
             || self.sessions.iter().any(SessionRuntime::restoring);
         let paused = self.peer_runs_paused();
@@ -726,6 +727,7 @@ impl EventLoop<'_> {
             || self.sandbox_control.is_some()
             || !self.sandbox_workflows.is_empty()
             || self.sandbox_reserving.is_some()
+            || self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::reserving)
             || self.sessions.iter().any(SessionRuntime::restoring)
             || crate::sandbox::transfer::active()
