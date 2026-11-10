@@ -66,7 +66,7 @@ pub use database::{
 pub use lease::hold_lease_catalog;
 pub use lease::{
     HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, OpenSession, ServeLock,
-    SessionLease, hold_instance, open_instances, own_sessions, private_sessions,
+    SessionLease, hold_instance, leased_here, open_instances, own_sessions, private_sessions,
     private_sessions_within, session_holder, session_holders, try_instance_lock, try_serve_lock,
 };
 pub use prompts::SessionPreview;

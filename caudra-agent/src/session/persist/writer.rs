@@ -34,7 +34,7 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::sessions::SESSIONS_DB_FILE;
 use caudra_storage::sessions::{
     SLOW_WRITE_THRESHOLD, SessionCursor, SessionDatabase, SessionError, SessionRecreation,
-    WAL_RETENTION_LIMIT_BYTES, eager_load_limit,
+    WAL_RETENTION_LIMIT_BYTES, eager_load_limit, leased_here,
 };
 use caudra_storage::state::{WorkspaceTabs, write_workspace_tabs};
 use caudra_storage::token_calibration::StoredCalibration;
@@ -105,7 +105,8 @@ static SHARED_WRITERS: Mutex<Vec<(StateDir, Weak<SessionWriter>)>> = Mutex::new(
 
 /// What each state directory's writers in this process may recreate. A recreation outlives the
 /// writer that deleted the session: a UI restart stops that writer while the session's tab,
-/// emptied and dropped, stays open, and the next writer is the one that saves it again.
+/// emptied and dropped, stays open, and the next writer is the one that saves it again. It
+/// lasts while the tab holds the session's lease: the next delete forgets the released ones.
 static RECREATIONS: Mutex<Vec<(StateDir, Recreations)>> = Mutex::new(Vec::new());
 
 type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
@@ -1177,10 +1178,7 @@ impl Writer {
                     if session_result.is_ok() {
                         self.forget(id);
                         if let Some(recreation) = recreation {
-                            self.deleted_sessions
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .insert(id, recreation);
+                            self.keep_recreation(id, recreation);
                         }
                         self.checkpoint(true);
                     } else {
@@ -1618,6 +1616,18 @@ impl Writer {
         Ok(())
     }
 
+    /// Keeps `id`'s recreation beside those of the deleted sessions this process still leases.
+    /// A session whose lease was let go is never saved again from here: its tab is gone.
+    fn keep_recreation(&self, id: CaudraId, recreation: SessionRecreation) {
+        let leased = leased_here(&self.dir);
+        let mut deleted = self
+            .deleted_sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        deleted.retain(|kept, _| leased.contains(kept));
+        deleted.insert(id, recreation);
+    }
+
     fn delete(&mut self, id: CaudraId) -> (Result<(), SessionError>, Option<SessionRecreation>) {
         if self.database.is_none() {
             match SessionDatabase::open(&self.dir) {
@@ -1816,7 +1826,7 @@ mod tests {
         PermissionRuleRecord, PermissionSubject, StructuredPermissionEffect,
         StructuredPermissionRule,
     };
-    use caudra_storage::sessions::{SessionRelocation, StoredTokenUsage};
+    use caudra_storage::sessions::{SessionLease, SessionRelocation, StoredTokenUsage};
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose, bucket_for};
     use jiff::civil::DateTime;
     use jiff::tz::TimeZone;
@@ -3826,5 +3836,31 @@ mod tests {
             [msg_text(0), RESUMED_MSG.to_string()]
         );
         assert!(warn_rx.is_empty());
+    }
+
+    /// A session deleted for good lets its lease go, and nothing saves it from this process
+    /// again, so its recreation must not stay for the process lifetime.
+    #[test]
+    fn a_released_deleted_session_leaves_no_recreation_behind() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let saved_and_deleted = |lease: &SessionLease| {
+            let mut session = StoredSession::new(MODEL, CWD);
+            session.id = lease.id();
+            push_history_message(&mut session, user_message(0));
+            writer.save_sync(Arc::new(session)).unwrap();
+            writer.delete_sync(lease.id()).unwrap();
+        };
+        let open = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
+        let closed = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
+        let last = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
+        saved_and_deleted(&open);
+        saved_and_deleted(&closed);
+        drop(closed);
+
+        saved_and_deleted(&last);
+
+        let kept: HashSet<CaudraId> = recreations(&dir).lock().unwrap().keys().copied().collect();
+        assert_eq!(kept, HashSet::from([open.id(), last.id()]));
     }
 }
