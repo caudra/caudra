@@ -453,7 +453,6 @@ mod tests {
             ahead: 2,
             behind: 1,
             merge_base: Some("base".to_owned()),
-            gone: false,
         }
     }
 

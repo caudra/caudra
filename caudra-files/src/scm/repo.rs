@@ -207,16 +207,14 @@ pub struct GraphPage {
 pub struct Upstream {
     /// Short form, such as `origin/main`.
     pub name: String,
-    /// The commit the tracking branch points at; `None` when it is gone.
+    /// The commit the tracking branch points at; `None` when it is gone, as
+    /// after the remote branch was deleted and pruned.
     pub tip: Option<String>,
     /// Commits on the branch the upstream does not have.
     pub ahead: usize,
     /// Commits on the upstream the branch does not have.
     pub behind: usize,
     pub merge_base: Option<String>,
-    /// The branch names an upstream whose tracking branch no longer exists,
-    /// as after the remote branch was deleted and pruned.
-    pub gone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -231,9 +229,9 @@ pub struct Refs {
     pub branches: Vec<RefTarget>,
     pub remotes: Vec<RefTarget>,
     pub tags: Vec<RefTarget>,
-    /// The checked-out branch, also before its first commit.
+    /// The checked-out branch, also before its first commit; `None` when
+    /// `HEAD` is detached.
     pub current: Option<String>,
-    pub detached: bool,
 }
 
 /// One commit of a walk, as much as ordering it needs.
@@ -412,7 +410,6 @@ impl Repo {
                 ahead: 0,
                 behind: 0,
                 merge_base: None,
-                gone: tip.is_none(),
             }));
         };
         Ok(Some(Upstream {
@@ -424,7 +421,6 @@ impl Repo {
                 .merge_base(head, tip)
                 .map_err(read_error)?
                 .map(|id| id.to_string()),
-            gone: false,
         }))
     }
 
@@ -432,8 +428,7 @@ impl Repo {
         let repo = self.open()?;
         let current = repo.head_name().map_err(read_error)?;
         let mut refs = Refs {
-            current: current.as_ref().map(|name| name.shorten().to_string()),
-            detached: current.is_none(),
+            current: current.map(|name| name.shorten().to_string()),
             ..Refs::default()
         };
         for (reference, id) in named_refs(&repo)? {
@@ -2015,7 +2010,6 @@ mod tests {
                 ahead: 2,
                 behind: 1,
                 merge_base: Some(base),
-                gone: false,
             }),
             "{WRONG_UPSTREAM}"
         );
@@ -2093,7 +2087,6 @@ mod tests {
                 ahead: 0,
                 behind: 0,
                 merge_base: None,
-                gone: true,
             }),
             "{WRONG_UPSTREAM}"
         );
@@ -2159,7 +2152,6 @@ mod tests {
         assert_eq!(refs.remotes, [at_head(ORIGIN_MAIN)], "{WRONG_REFS}");
         assert_eq!(refs.tags, [at_head("v1")], "{WRONG_REFS}");
         assert_eq!(refs.current.as_deref(), Some(MAIN), "{WRONG_REFS}");
-        assert!(!refs.detached, "{WRONG_REFS}");
     }
 
     #[test]
