@@ -75,6 +75,7 @@ mod host;
 mod message;
 mod payload;
 pub mod project;
+mod query;
 mod report;
 mod snapshot;
 
@@ -107,6 +108,14 @@ pub use payload::{
     WireSubagentProgress,
 };
 pub use project::Project;
+pub use query::{
+    WireBoundPrefix, WireContextBuiltinInventory, WireContextBuiltinState, WireContextBuiltinTool,
+    WireContextInventory, WireContextMcpInventory, WireContextMcpStatus, WireContextMcpTool,
+    WireContextMemoryFile, WireContextMemoryInventory, WireContextModel, WireContextProfile,
+    WireContextProfileInventory, WireContextProfileSource, WireContextReadiness,
+    WireContextReserve, WireContextSkill, WireContextSkillInventory, WireContextSnapshot,
+    WireContextUsage, WireContextWindow, WirePrefix, WireSubagentHistory, WireSubagentRecord,
+};
 pub use report::{
     TabReportSources, TabReports, WireDeliveryReport, WireReconcileReport, WireRecovered,
     WireRunStarted, WireScheduledRetry, WireStopLatch, WireTabReport, WireTabReportFrame,

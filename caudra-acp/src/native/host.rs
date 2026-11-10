@@ -6,6 +6,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use caudra_agent::agent::aside::AsideQuestion;
+use caudra_agent::context::ContextKey;
+use caudra_agent::native::WireSelectedMode;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientSpend, ControlError, ControlReply, Controller, ForkedSession, GoalRequest,
@@ -13,8 +15,9 @@ use caudra_agent::session::control::{
     SessionCommand, SessionControl, SessionModel, SessionSettings, TaskGuideReceipt,
     TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
 };
+use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::types::Answerer;
-use caudra_agent::{AgentInput, McpCommand, QueueDelivery, SettingsChange};
+use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsChange};
 use caudra_automation::request::SessionSignal;
 use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
@@ -26,8 +29,8 @@ use smol::future;
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
     WireClientSpend, WireControlError, WireMcpCommand, WireOperation, WireOperationStatus,
-    WireOutcome, WirePrompt, WireReply, WireRequest, WireRestored, WireResult, WireTaskGuideState,
-    WireTransition,
+    WireOutcome, WirePrompt, WireQuery, WireReply, WireRequest, WireRestored, WireResult,
+    WireTaskGuideState, WireTransition,
 };
 use crate::locked;
 
@@ -702,6 +705,53 @@ impl HostRpc {
                 },
                 flag,
             ),
+            WireOperation::Query { query } => {
+                let query = self.session_query(query).await?;
+                self.ask(
+                    |reply| SessionCommand::Query { query, reply },
+                    WireOutcome::from,
+                )
+            }
+        })
+    }
+
+    /// Resolves what `query` reads under: a preview's models and thinking from the host's config.
+    async fn session_query(&self, query: WireQuery) -> Result<SessionQuery, WireControlError> {
+        Ok(match query {
+            WireQuery::ToolsPreview {
+                profile,
+                model,
+                chat_model,
+                thinking,
+                mode,
+                session_plan,
+                cwd,
+            } => {
+                let chat_model =
+                    resolved(self.intents.selection(chat_model, thinking.clone(), false))
+                        .await?
+                        .model;
+                let SessionModel {
+                    model, thinking, ..
+                } = resolved(self.intents.selection(model, thinking, false)).await?;
+                SessionQuery::ToolsPreview(Box::new(ToolsPreviewSelection {
+                    profile,
+                    model,
+                    chat_model,
+                    thinking,
+                    mode: agent_mode(mode),
+                    session_plan,
+                    cwd,
+                }))
+            }
+            WireQuery::Context { task_id } => {
+                SessionQuery::Context(task_id.map_or(ContextKey::Main, ContextKey::task))
+            }
+            WireQuery::SubagentHistory => SessionQuery::SubagentHistory,
+            WireQuery::RequestPrefix { task_id } => {
+                SessionQuery::RequestPrefix(task_id.map(Arc::from))
+            }
+            WireQuery::PendingRequest { request_id } => SessionQuery::PendingRequest(request_id),
         })
     }
 
@@ -756,6 +806,15 @@ impl HostRpc {
             )
             .map_err(WireControlError::from)?;
         Ok(Box::pin(future::ready(Ok(WireOutcome::Done))))
+    }
+}
+
+fn agent_mode(mode: WireSelectedMode) -> AgentMode {
+    match mode {
+        WireSelectedMode::Build => AgentMode::Build,
+        WireSelectedMode::ReadOnly => AgentMode::ReadOnly,
+        WireSelectedMode::Plan { path } => AgentMode::Plan(path),
+        WireSelectedMode::RemotePlan { plan } => AgentMode::RemotePlan(plan),
     }
 }
 
@@ -839,6 +898,10 @@ impl From<WireAutomationSignal> for SessionSignal {
 mod tests {
     use std::sync::Arc;
 
+    use caudra_agent::context::{
+        ContextInventory, ContextModel, ContextReadiness, ContextReserve, ContextSnapshot,
+        ContextUsage, ContextWindow, RequestPrefix,
+    };
     use caudra_agent::session::changes::RestoreReport;
     use caudra_agent::session::control::{
         AsideAdmission, AutopilotReceipt, CancelOutcome, ControlCapabilities, ControlError,
@@ -847,12 +910,22 @@ mod tests {
         SessionRequest, TaskGuideReceipt, TaskGuideState, TaskSwitched, Transition,
         TransitionReceipt,
     };
-    use caudra_agent::{AgentConfig, AgentInput, AgentMode, PromptAdmission, QueueItemId};
+    use caudra_agent::session::query::{BoundPrefix, QueryAnswer, Revisioned};
+
+    use caudra_agent::tools::ToolAudience;
+    use caudra_agent::{
+        AgentConfig, AgentInput, PromptAdmission, QueueItemId, SubagentHistoryStore,
+    };
     use caudra_providers::model::Model;
-    use caudra_providers::{Billing, ThinkingConfig, TokenUsage};
+    use caudra_providers::provider::provider_for_slug;
+    use caudra_providers::{
+        Billing, Message, RequestOptions, ThinkingConfig, Timeouts, TokenUsage,
+    };
     use caudra_storage::autopilot::AutopilotStopper;
     use caudra_storage::sessions::StoredMode;
+    use serde_json::Value;
     use strum::IntoEnumIterator;
+    use test_case::test_case;
 
     use super::*;
     use crate::native::rpc::WireRestoreMode;
@@ -872,6 +945,8 @@ mod tests {
     const NO_FORK: &str = "this host adopts no fork";
     const NO_REBIND: &str = "this host rebinds nowhere";
     const RESTORE_NOTICE: &str = "Reverted 2 files";
+    const QUERY_REVISION: u64 = 7;
+    const PROVIDER: &str = "openai";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -988,7 +1063,9 @@ mod tests {
             Kind::AutomationSignal => Row::Remote(Op::AutomationSignal {
                 signal: WireAutomationSignal::Pause,
             }),
-            Kind::Query => Row::HostOnly("answered on the host until the native query lands"),
+            Kind::Query => Row::Remote(Op::Query {
+                query: WireQuery::SubagentHistory,
+            }),
             Kind::Vacate => Row::HostOnly("a local worktree removal (C3)"),
             Kind::SaveClientState => {
                 Row::HostOnly("only the controller that opened the slot saves its state (N4)")
@@ -1268,8 +1345,11 @@ mod tests {
                 }
                 SessionCommand::SendInput { .. }
                 | SessionCommand::Vacate { .. }
-                | SessionCommand::SaveClientState { .. }
-                | SessionCommand::Query { .. } => panic!("{HOST_ONLY_REACHED}"),
+                | SessionCommand::SaveClientState { .. } => panic!("{HOST_ONLY_REACHED}"),
+                SessionCommand::Query { query, reply } => reply.send(Ok(Revisioned {
+                    revision: QUERY_REVISION,
+                    value: query_answer(&query),
+                })),
             }
         }
 
@@ -1367,6 +1447,117 @@ mod tests {
                 );
                 assert_eq!(result.is_ok(), ok, "{kind:?} answered {result:?}");
             }
+        });
+    }
+
+    fn context_snapshot() -> ContextSnapshot {
+        ContextSnapshot {
+            readiness: ContextReadiness::CapturedCurrentRequest,
+            mode: AgentMode::ReadOnly,
+            audience: ToolAudience::MAIN,
+            model: ContextModel {
+                spec: OFFLINE_SPEC.into(),
+                provider_display_name: PROVIDER.into(),
+            },
+            window: ContextWindow {
+                tokens: 1_000,
+                reserve: ContextReserve::Enabled(100),
+            },
+            usage: ContextUsage {
+                messages: 10,
+                ..ContextUsage::default()
+            },
+            measured: Some(12),
+            inventory: ContextInventory::default(),
+        }
+    }
+
+    /// What a session answers `query` with, checking it reached the session as the controller
+    /// asked it.
+    fn query_answer(query: &SessionQuery) -> QueryAnswer {
+        match query {
+            SessionQuery::ToolsPreview(selection) => {
+                assert_eq!(
+                    (selection.profile.as_str(), selection.cwd.as_str()),
+                    (CONTROLLER_LABEL, PROMPT)
+                );
+                assert_eq!(selection.mode, AgentMode::ReadOnly);
+                assert_eq!(selection.model.spec(), OFFLINE_SPEC);
+                QueryAnswer::ToolsPreview(Some(Arc::new(context_snapshot())))
+            }
+            SessionQuery::Context(key) => {
+                assert_eq!(key, &ContextKey::task(TASK));
+                QueryAnswer::Context(Some(Arc::new(context_snapshot())))
+            }
+            SessionQuery::SubagentHistory => QueryAnswer::SubagentHistory(
+                SubagentHistoryStore::seeded(HashMap::from([(
+                    TASK.to_owned(),
+                    Arc::new(vec![Message::user(PROMPT.into())]),
+                )]))
+                .snapshot(),
+            ),
+            SessionQuery::RequestPrefix(task) => {
+                assert_eq!(task.as_deref(), Some(TASK));
+                QueryAnswer::RequestPrefix(BoundPrefix::Task(Arc::new(RequestPrefix {
+                    provider: Arc::from(
+                        provider_for_slug(PROVIDER, Timeouts::default())
+                            .expect("the provider builds"),
+                    ),
+                    model: Model::from_spec(OFFLINE_SPEC).expect("the offline model resolves"),
+                    system: PROMPT.into(),
+                    tools: Value::Array(Vec::new()),
+                    opts: RequestOptions::default(),
+                    cache_key: None,
+                    plan: None,
+                })))
+            }
+            SessionQuery::PendingRequest(request_id) => {
+                assert_eq!(request_id, TASK);
+                QueryAnswer::PendingRequest(None)
+            }
+        }
+    }
+
+    #[test_case(WireQuery::ToolsPreview {
+        profile: CONTROLLER_LABEL.into(),
+        model: OFFLINE_SPEC.into(),
+        chat_model: OFFLINE_SPEC.into(),
+        thinking: ThinkingConfig::Off.to_string(),
+        mode: WireSelectedMode::ReadOnly,
+        session_plan: false,
+        cwd: PROMPT.into(),
+    }, SessionQuery::ToolsPreview(Box::new(ToolsPreviewSelection {
+        profile: CONTROLLER_LABEL.into(),
+        model: session_model().model,
+        chat_model: session_model().model,
+        thinking: ThinkingConfig::Off,
+        mode: AgentMode::ReadOnly,
+        session_plan: false,
+        cwd: PROMPT.into(),
+    })) ; "tools_preview")]
+    #[test_case(WireQuery::Context { task_id: Some(TASK.into()) },
+        SessionQuery::Context(ContextKey::task(TASK)) ; "context")]
+    #[test_case(WireQuery::SubagentHistory, SessionQuery::SubagentHistory ; "subagent_history")]
+    #[test_case(WireQuery::RequestPrefix { task_id: Some(TASK.into()) },
+        SessionQuery::RequestPrefix(Some(TASK.into())) ; "request_prefix")]
+    #[test_case(WireQuery::PendingRequest { request_id: TASK.into() },
+        SessionQuery::PendingRequest(TASK.into()) ; "pending_request")]
+    fn a_query_reads_on_the_host_and_answers_with_the_revision_it_read(
+        query: WireQuery,
+        asked: SessionQuery,
+    ) {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let (reached, result) =
+                round_trip(&host, &link, &mut ledger, WireOperation::Query { query }).await;
+            assert_eq!(reached, SessionCommandKind::Query);
+            let expected = WireOutcome::from(Revisioned {
+                revision: QUERY_REVISION,
+                value: query_answer(&asked),
+            });
+            assert_eq!(result, Ok(expected));
         });
     }
 

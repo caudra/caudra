@@ -12,13 +12,17 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
-use caudra_agent::native::{Project, WireSelectedMode};
+use caudra_agent::native::{
+    Project, WireBoundPrefix, WireContextSnapshot, WireSelectedMode, WireSubagentHistory,
+};
+use caudra_agent::permissions::PermissionRequest;
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
 use caudra_agent::session::control::{
     AsideAdmission, AsideRefusal, CancelOutcome, ControlError, ForkDraft, GoalAdmission,
     ModeSelected, QueueDraft, QueueOutcome, QueueReceipt, QueueRefusal, QueueRemoval,
     QueueWithdrawal, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel, TaskSwitched,
 };
+use caudra_agent::session::query::{QueryAnswer, Revisioned};
 use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::{CommitRef, Mention, PromptAdmission, QueueItemId, TaskCard};
@@ -222,6 +226,10 @@ pub enum WireOperation {
         id: QueueItemId,
         expected_revision: Option<u64>,
     },
+    /// Reads what the session's runtime holds, answered with the revision it read.
+    Query {
+        query: WireQuery,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +381,86 @@ pub enum WireOutcome {
     QueueRemoved {
         removed: Option<WireQueueRemoval>,
     },
+    Query {
+        revision: u64,
+        answer: Box<WireQueryAnswer>,
+    },
+}
+
+/// A read a controller asks of the session's runtime. The host resolves a preview's models and
+/// thinking from its own config.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireQuery {
+    ToolsPreview {
+        profile: String,
+        model: String,
+        chat_model: String,
+        thinking: String,
+        mode: WireSelectedMode,
+        session_plan: bool,
+        cwd: String,
+    },
+    /// The context the main conversation's request captured, or a task's.
+    Context {
+        task_id: Option<String>,
+    },
+    SubagentHistory,
+    RequestPrefix {
+        task_id: Option<String>,
+    },
+    PendingRequest {
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireQueryAnswer {
+    ToolsPreview {
+        snapshot: Option<WireContextSnapshot>,
+    },
+    Context {
+        snapshot: Option<WireContextSnapshot>,
+    },
+    SubagentHistory {
+        history: WireSubagentHistory,
+    },
+    RequestPrefix {
+        prefix: WireBoundPrefix,
+    },
+    PendingRequest {
+        request: Option<Box<PermissionRequest>>,
+    },
+}
+
+impl From<QueryAnswer> for WireQueryAnswer {
+    fn from(answer: QueryAnswer) -> Self {
+        match answer {
+            QueryAnswer::ToolsPreview(snapshot) => Self::ToolsPreview {
+                snapshot: snapshot.project(),
+            },
+            QueryAnswer::Context(snapshot) => Self::Context {
+                snapshot: snapshot.project(),
+            },
+            QueryAnswer::SubagentHistory(history) => Self::SubagentHistory {
+                history: history.project(),
+            },
+            QueryAnswer::RequestPrefix(prefix) => Self::RequestPrefix {
+                prefix: prefix.project(),
+            },
+            QueryAnswer::PendingRequest(request) => Self::PendingRequest { request },
+        }
+    }
+}
+
+impl From<Revisioned<QueryAnswer>> for WireOutcome {
+    fn from(Revisioned { revision, value }: Revisioned<QueryAnswer>) -> Self {
+        Self::Query {
+            revision,
+            answer: Box::new(value.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

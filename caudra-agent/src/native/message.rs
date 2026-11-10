@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::project::Project;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WireContentBlock {
     Text {
         text: String,
@@ -96,7 +96,9 @@ impl Project for ContentBlock {
     }
 }
 
-wire_struct!(WireMessage from Message {
+wire_struct!(
+    #[derive(PartialEq)]
+    WireMessage from Message {
     role: Role,
     content: Vec<WireContentBlock>,
     display_text: Option<String>,
