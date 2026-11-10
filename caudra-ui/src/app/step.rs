@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use caudra_acp::NativeAttachment;
 use caudra_agent::session::changes::{RestoreStep, SessionChanges};
 use caudra_agent::session::control::{
     ControlError, ControlReply, RestoreOutcome, TransitionReceipt,
@@ -7,14 +8,15 @@ use caudra_agent::session::control::{
 use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{PendingConversationRevert, SessionError};
+use caudra_storage::sessions::{PendingConversationRevert, SessionError, SessionLease};
 use flume::{Receiver, RecvError, Selector};
 use tracing::warn;
 
 use super::shell::RemoteDirectoryChange;
 use super::{App, RestoreMode};
 use crate::AppSession;
-use crate::components::Action;
+use crate::agent::{REOPEN_ABANDONED, Reopening};
+use crate::components::{Action, PlanHandoff};
 
 pub(crate) const REMOTE_CD_UNSAVED: &str =
     "cd: session persistence failed; directory was not changed";
@@ -57,6 +59,17 @@ pub(crate) enum Step {
         /// The tab sharing the workspace that worked when the runtime asked to hold it, which
         /// the busy refusal names as a restore the tab runs names it.
         refused_by: Option<CaudraId>,
+    },
+    /// The tab opens the session it switched to once the one it retires has stopped, then
+    /// goes on with what it was asked meanwhile.
+    Reopening {
+        reopening: Reopening,
+        /// The leases of the sessions the tab let go of, released once it stopped.
+        departing: Vec<Arc<SessionLease>>,
+        /// What the tab was asked to do next, in order.
+        then: Vec<Action>,
+        /// A plan the session the tab opens implements, after `then`.
+        implement: Option<Box<PlanHandoff>>,
     },
 }
 
@@ -102,6 +115,7 @@ pub(crate) enum Landed {
     /// `None` when the restore stopped before it answered.
     Restored(Option<Box<Restored>>),
     RuntimeRestored(Result<RestoreOutcome, ControlError>),
+    Reopened(Box<Result<NativeAttachment, String>>),
 }
 
 impl Step {
@@ -124,6 +138,9 @@ impl Step {
             Self::RuntimeRestore { answered, .. } => selector.recv(answered, move |answer| {
                 wake(Landed::runtime_restored(answer))
             }),
+            Self::Reopening { reopening, .. } => selector.recv(&reopening.opened, move |answer| {
+                wake(Landed::reopened(answer))
+            }),
         }
     }
 
@@ -134,6 +151,7 @@ impl Step {
             Self::RemoteCdSaving { saved, .. } => Landed::saved(saved.recv()),
             Self::Restore { restored, .. } => Landed::Restored(restored.recv().ok()),
             Self::RuntimeRestore { answered, .. } => Landed::runtime_restored(answered.recv()),
+            Self::Reopening { reopening, .. } => Landed::reopened(reopening.opened.recv()),
         }
     }
 }
@@ -154,6 +172,12 @@ impl Finish {
 impl Landed {
     fn moved(answer: Result<Result<TransitionReceipt, ControlError>, RecvError>) -> Self {
         Self::Moved(answer.unwrap_or(Err(ControlError::Closed)))
+    }
+
+    fn reopened(answer: Result<Result<NativeAttachment, String>, RecvError>) -> Self {
+        Self::Reopened(Box::new(
+            answer.unwrap_or_else(|_| Err(REOPEN_ABANDONED.into())),
+        ))
     }
 
     fn runtime_restored(answer: Result<Result<RestoreOutcome, ControlError>, RecvError>) -> Self {

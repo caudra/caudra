@@ -3130,6 +3130,7 @@ mod tests {
                 panic!("{NOT_RESET}");
             };
             runtime.start_new_session(fresh, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             let resume = pause(&ctx.storage_writer);
             answer_once_stored(request, free, &ctx);
             assert!(answer.is_empty(), "{ANSWERED_BEFORE_STORED}");
@@ -3195,6 +3196,7 @@ mod tests {
                 panic!("{NOT_RESET}");
             };
             runtime.start_new_session(fresh, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             answer_once_stored(request, free, &ctx);
             let answered_while_locked = answer.recv_timeout(LOCK_HELD_FOR).is_ok();
             let _ = catalog.send(());
@@ -3298,6 +3300,7 @@ mod tests {
 
             let started = Instant::now();
             runtime.start_new_session(fresh, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             let started_within = started.elapsed();
             let _ = catalog.send(());
 
@@ -3319,6 +3322,7 @@ mod tests {
             };
             let catalog = hold_catalog(&storage);
             runtime.start_new_session(fresh, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             let _ = catalog.send(());
 
             ctx.releases.settle(replaced);

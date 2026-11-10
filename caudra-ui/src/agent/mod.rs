@@ -66,6 +66,7 @@ const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const HISTORY_RESTORE_FAILED: &str = "Failed to restore history";
 const BACKGROUND_TRANSITION_BUSY: &str =
     "Wait for background tasks to settle before changing the workspace";
+pub(crate) const REOPEN_ABANDONED: &str = "the session stopped opening before it was attached";
 
 /// Whether `selection` announces `pick`.
 fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
@@ -217,6 +218,43 @@ impl AgentHandles {
         mut tab: TabParams,
         mcp_config_errors: McpConfigErrors,
     ) -> Result<Self, String> {
+        let attaching = Attaching::new(&mut tab, mcp_config_errors);
+        attaching.attached(smol::block_on(opener(open, tab))?)
+    }
+}
+
+/// A session a tab opens in place of the one it retires, once that one has stopped: what the
+/// open answers, and what the tab takes it up with.
+pub(crate) struct Reopening {
+    pub(crate) opened: flume::Receiver<Result<NativeAttachment, String>>,
+    pub(crate) attach: Box<ReopenAttach>,
+}
+
+pub(crate) struct ReopenAttach {
+    attaching: Attaching,
+    boundary_run_id: u64,
+}
+
+/// What a tab hands the session it opens to hear it through, kept until the host attached it.
+struct Attaching {
+    mcp_handle: Option<McpHandle>,
+    mcp_config_errors: McpConfigErrors,
+    client_plan: Arc<ArcSwapOption<PlanTarget>>,
+    client_mode: Arc<ArcSwapOption<AgentMode>>,
+    client_implement: Arc<ArcSwapOption<ClientImplement>>,
+    client_automations: Arc<ClientAutomations>,
+    submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
+    run_starts: flume::Receiver<InteractiveRun>,
+    #[cfg(test)]
+    run_publisher: RunStarts,
+    restore_reports: flume::Receiver<RestoreReport>,
+    person_prompts: flume::Receiver<Option<Controller>>,
+    reconcile_reports: flume::Receiver<ReconcileReport>,
+    delivery_reports: flume::Receiver<DeliveryReport>,
+}
+
+impl Attaching {
+    fn new(tab: &mut TabParams, mcp_config_errors: McpConfigErrors) -> Self {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
         let client_plan = Arc::<ArcSwapOption<PlanTarget>>::default();
         tab.runtime.client_plan = Some(Arc::clone(&client_plan));
@@ -231,7 +269,6 @@ impl AgentHandles {
             let current = Arc::clone(&submission_refusal);
             Arc::new(move |submitting| current.lock().ok()?.as_ref()?(submitting))
         });
-        let cut_at_ceiling = false;
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
         #[cfg(test)]
@@ -244,12 +281,48 @@ impl AgentHandles {
         tab.runtime.reconcile_reports = Some(reconciled);
         let (reported, delivery_reports) = flume::unbounded();
         tab.runtime.delivery_reports = Some(reported);
+        Self {
+            mcp_handle,
+            mcp_config_errors,
+            client_plan,
+            client_mode,
+            client_implement,
+            client_automations,
+            submission_refusal,
+            run_starts,
+            #[cfg(test)]
+            run_publisher,
+            restore_reports,
+            person_prompts,
+            reconcile_reports,
+            delivery_reports,
+        }
+    }
+
+    /// The handles of the session the host attached.
+    fn attached(self, attachment: NativeAttachment) -> Result<AgentHandles, String> {
+        let Self {
+            mcp_handle,
+            mcp_config_errors,
+            client_plan,
+            client_mode,
+            client_implement,
+            client_automations,
+            submission_refusal,
+            run_starts,
+            #[cfg(test)]
+            run_publisher,
+            restore_reports,
+            person_prompts,
+            reconcile_reports,
+            delivery_reports,
+        } = self;
         let NativeAttachment {
             control,
             events: mut agent_rx,
             reads,
             session,
-        } = smol::block_on(opener(open, tab))?;
+        } = attachment;
         let NativeReads {
             events,
             queue,
@@ -276,14 +349,14 @@ impl AgentHandles {
         let turn_gate = CaudraId::generate();
         queue.allow_next_turn(turn_gate, true);
         let background_wake = resources.load().background.clone().map(BackgroundWake::new);
-        let handles = Self {
+        let handles = AgentHandles {
             control,
             session: Mutex::new(session),
             turn_gate,
             runtimes,
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
-            cut_at_ceiling,
+            cut_at_ceiling: false,
             events,
             answers,
             history: Arc::clone(&shares.history),
@@ -325,7 +398,9 @@ impl AgentHandles {
         handles.bound(&TAB_BACKLOG);
         Ok(handles)
     }
+}
 
+impl AgentHandles {
     /// Holds the tab's events to `limits`, and to no ceiling unless [`Self::cut_at_ceiling`].
     pub(crate) fn bound(&self, limits: &BacklogLimits) {
         self.agent_rx.bound(&BacklogLimits {
@@ -512,7 +587,7 @@ impl AgentHandles {
     }
 
     /// Stops the session, in the order headless closes one, and waits until it has.
-    /// Idempotent, so exit can call it ahead of the join.
+    #[cfg(test)]
     pub(crate) fn close(&mut self) {
         self.automation_events = None;
         if let Some(session) = self.take_session() {
@@ -823,6 +898,7 @@ impl AgentHandles {
 
     /// Runs the session the app now holds on a fresh runtime in this slot,
     /// which the tab attaches as `tab` asks once the session it retires has stopped.
+    #[cfg(test)]
     pub(crate) fn open_session(
         &mut self,
         opener: &TabOpener,
@@ -830,14 +906,63 @@ impl AgentHandles {
         tab: TabParams,
         app: &mut App,
     ) -> Result<TransitionReceipt, String> {
-        self.close();
+        let reopening = self.begin_open_session(opener, open, tab, app);
+        let opened = reopening
+            .opened
+            .recv()
+            .unwrap_or(Err(REOPEN_ABANDONED.into()));
+        self.finish_open_session(*reopening.attach, opened, app)
+    }
+
+    /// [`Self::open_session`] up to the open, which waits for the session it retires to stop
+    /// and then opens off the caller's thread. [`Self::finish_open_session`] takes up what the
+    /// returned receiver answers.
+    pub(crate) fn begin_open_session(
+        &mut self,
+        opener: &TabOpener,
+        open: Open,
+        mut tab: TabParams,
+        app: &mut App,
+    ) -> Reopening {
+        self.automation_events = None;
+        let retiring = self.take_session();
         app.automation = AutomationLink::default();
         self.cancels.issue(app.run_id);
         let boundary_run_id = self.cancels.open_boundary();
-        if let Err(error) = smol::block_on(self.model_slot.load().provider.reload_auth()) {
-            warn!(%error, "failed to reload auth, continuing with existing credentials");
+        let attaching = Attaching::new(&mut tab, self.mcp_config_errors.clone());
+        let provider = Arc::clone(&self.model_slot.load().provider);
+        let opener = Arc::clone(opener);
+        let (answer, opened) = flume::bounded(1);
+        smol::spawn(async move {
+            if let Some(session) = retiring {
+                session.close().await;
+            }
+            if let Err(error) = provider.reload_auth().await {
+                warn!(%error, "failed to reload auth, continuing with existing credentials");
+            }
+            let _ = answer.send(opener(open, tab).await);
+        })
+        .detach();
+        Reopening {
+            opened,
+            attach: Box::new(ReopenAttach {
+                attaching,
+                boundary_run_id,
+            }),
         }
-        *self = Self::attach(opener, open, tab, self.mcp_config_errors.clone())?;
+    }
+
+    /// Takes up the session [`Self::begin_open_session`] opened in this slot.
+    pub(crate) fn finish_open_session(
+        &mut self,
+        ReopenAttach {
+            attaching,
+            boundary_run_id,
+        }: ReopenAttach,
+        opened: Result<NativeAttachment, String>,
+        app: &mut App,
+    ) -> Result<TransitionReceipt, String> {
+        *self = attaching.attached(opened?)?;
         self.cancels.retire_below(boundary_run_id);
         let receipt = TransitionReceipt {
             boundary_run_id,

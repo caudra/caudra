@@ -843,10 +843,8 @@ impl SessionRuntime {
     /// retiring agent may have let go of its share already.
     fn start_new_session(&mut self, lease: Arc<SessionLease>, ctx: &SpawnCtx) {
         let departing = mem::replace(&mut self.lease, lease);
-        if let Err(error) = self.open_session(ctx) {
-            self.app.flash(error);
-        }
-        ctx.releases.let_go(departing);
+        self.start_open_session(ctx);
+        self.let_go_once_reopened(departing, ctx);
     }
 
     /// Puts another session in this tab, in the order a session retires:
@@ -3356,6 +3354,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn land_step(&mut self, index: usize, landed: Landed) {
+        if let Landed::Reopened(opened) = landed {
+            return self.land_reopen(index, *opened);
+        }
         let runtime = &mut self.sessions[index];
         match runtime.land_step(landed, &self.ctx) {
             Ok(Some(_)) => {
@@ -3364,6 +3365,30 @@ impl<'t> EventLoop<'t> {
             }
             Ok(None) => {}
             Err(error) => runtime.app.flash(error.to_string()),
+        }
+    }
+
+    /// The tab takes up the session it opened, then goes on with what it was asked meanwhile.
+    fn land_reopen(&mut self, index: usize, opened: Result<NativeAttachment, String>) {
+        let runtime = &mut self.sessions[index];
+        let Some(Step::Reopening {
+            reopening,
+            departing,
+            then,
+            implement,
+        }) = runtime.app.step.take()
+        else {
+            return;
+        };
+        if let Err(error) = runtime.finish_reopen(*reopening.attach, opened) {
+            runtime.app.flash(error);
+        }
+        for lease in departing {
+            self.ctx.releases.let_go(lease);
+        }
+        self.dispatch(index, then);
+        if let Some(handoff) = implement {
+            self.implement_plan(index, *handoff);
         }
     }
 
@@ -4741,7 +4766,7 @@ impl<'t> EventLoop<'t> {
             self.loading = loading;
             log_session_opened(id, reuses_tab, lease_ms, read_ms, lap(), started);
             self.dispatch(self.focused, vec![Action::LoadSession(Box::new(loaded))]);
-            self.ctx.releases.let_go(old_lease);
+            self.sessions[self.focused].let_go_once_reopened(old_lease, &self.ctx);
             return Ok(None);
         }
         Ok(Some(FocusOpen {
@@ -5167,6 +5192,11 @@ impl<'t> EventLoop<'t> {
             if self.relocation.is_some() {
                 break;
             }
+            if let Some(Step::Reopening { then, .. }) = &mut self.sessions[idx].app.step {
+                then.push(action);
+                then.extend(actions);
+                break;
+            }
             if let Action::ClearAndImplement(handoff) = action {
                 self.clear_and_implement(idx, *handoff);
                 continue;
@@ -5264,6 +5294,16 @@ impl<'t> EventLoop<'t> {
             }
             return;
         };
+        self.implement_plan(target, handoff);
+    }
+
+    /// The session in tab `target` takes over `handoff`'s plan and starts on it, once it is
+    /// the session the tab runs.
+    fn implement_plan(&mut self, target: usize, handoff: PlanHandoff) {
+        if let Some(Step::Reopening { implement, .. }) = &mut self.sessions[target].app.step {
+            *implement = Some(Box::new(handoff));
+            return;
+        }
         let app = &mut self.sessions[target].app;
         app.adopt_plan(&handoff);
         let actions = app.finish_plan_handoff(handoff);
@@ -5813,7 +5853,7 @@ impl<'t> EventLoop<'t> {
             }
             Action::NewSession(lease) => self.sessions[idx].start_new_session(lease, &self.ctx),
             Action::LoadSession(loaded) => {
-                if let Err(error) = self.sessions[idx].load_history(*loaded, &self.ctx) {
+                if let Err(error) = self.sessions[idx].take_up_history(*loaded, &self.ctx) {
                     self.sessions[idx].app.flash(error.to_string());
                 }
             }
@@ -9863,5 +9903,101 @@ mod tests {
         assert_eq!(stop_reached, Ok(()), "{STOP_NEVER_REACHED}");
         let error = handed.expect_err(HANDED_ON_MID_STOP).to_string();
         assert!(error.starts_with(RELOCATION_SHUTDOWN_ERR), "{error}");
+    }
+
+    const RETIRE_STALLED: &str = "a session switch must not wait for the retired session to stop";
+    const REOPEN_UNLANDED: &str = "the tab must run the session it switched to once it opened";
+    const KEY_UNHELD: &str = "a key pressed while the tab switches sessions waits for the switch";
+    const KEY_UNTAKEN: &str = "a key held while the tab switched sessions is taken once it did";
+
+    /// A runtime whose session's stop waits at a barrier until the returned sender drops, as
+    /// a stop slowed by a network link would, and the tab whose host runs it, which must
+    /// outlive the stop. The receiver hears the stop reach the barrier.
+    fn runtime_stopping_at_barrier(
+        in_slot: bool,
+    ) -> (
+        SessionRuntime,
+        SpawnCtx,
+        test_host::Tab,
+        flume::Receiver<()>,
+        flume::Sender<()>,
+    ) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (guards, reached, lift) = test_host::stop_barrier();
+        let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
+        if in_slot {
+            tab.opener =
+                test_host::slot_opener(ctx.storage.clone(), ctx.model_slot.load().model.clone());
+        }
+        tab.stop_guards = Some(guards);
+        runtime.handles.close();
+        runtime.handles = tab.attach(
+            test_host::app_session(&runtime.app),
+            Arc::clone(&runtime.lease),
+            &runtime.app,
+            ctx.config.clone(),
+        );
+        (runtime, ctx, tab, reached, lift)
+    }
+
+    /// Lifts `barrier` once the returned sender is heard from or the deadline passes. The
+    /// thread returns whether the deadline passed first.
+    fn lift_when_told(barrier: flume::Sender<()>) -> (flume::Sender<()>, JoinHandle<bool>) {
+        let (told, heard) = flume::bounded(1);
+        let watchdog = thread::spawn(move || {
+            let stalled = heard.recv_timeout(OPEN_DEADLINE).is_err();
+            drop(barrier);
+            stalled
+        });
+        (told, watchdog)
+    }
+
+    fn drive_while(event_loop: &mut EventLoop<'_>, busy: impl Fn(&EventLoop<'_>) -> bool) {
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        while busy(event_loop) && Instant::now() < deadline {
+            if let Some(wake) = event_loop.next_wake(OPEN_DEADLINE) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+        }
+    }
+
+    /// `/new` in an idle tab retires its session off the loop: the tab paints and holds the
+    /// keys pressed meanwhile, then runs the fresh session and takes them.
+    #[test_case(false; "handed")]
+    #[test_case(true; "slot")]
+    fn a_new_session_never_waits_for_the_retired_one_to_stop(in_slot: bool) {
+        let (runtime, ctx, _host, reached, lift) = runtime_stopping_at_barrier(in_slot);
+        let retired = runtime.id();
+        let cwd = PathBuf::from(&runtime.app.state.session.cwd);
+        let reload = config_reload::tests::tab_roots_only(&cwd);
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (stopped, watchdog) = lift_when_told(lift);
+
+        let actions = event_loop.sessions[0].app.reset_session();
+        event_loop.dispatch(0, actions);
+        let stop_reached = reached.recv_timeout(OPEN_DEADLINE);
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let held = event_loop.input.receiver().len();
+        let _ = stopped.send(());
+
+        assert!(!watchdog.join().unwrap(), "{RETIRE_STALLED}");
+        assert_eq!(stop_reached, Ok(()), "{STOP_NEVER_REACHED}");
+        assert_eq!(held, 1, "{KEY_UNHELD}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].stepping() || !event_loop.input.receiver().is_empty()
+        });
+        let fresh = event_loop.sessions[0].id();
+        assert_ne!(fresh, retired);
+        assert!(
+            event_loop.sessions[0].handles.runs_session(fresh),
+            "{REOPEN_UNLANDED}"
+        );
+        assert!(event_loop.input.receiver().is_empty(), "{KEY_UNTAKEN}");
+        close_tabs(event_loop);
     }
 }
