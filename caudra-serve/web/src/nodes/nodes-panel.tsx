@@ -1,5 +1,4 @@
-import { NetworkIcon } from "lucide-react"
-import { useState, type FormEvent } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 
 import {
   AlertDialog,
@@ -23,10 +22,9 @@ import {
   SheetFooter,
   SheetHeader,
   SheetTitle,
-  SheetTrigger,
 } from "@/components/ui/sheet"
 import { HelpButton } from "@/docs/help-button"
-import { formatTime } from "@/devices/devices-panel"
+import { formatTime, type PanelSheet } from "@/devices/devices-panel"
 import type { LinkedNode, NodeInstance, NodePolicy } from "@/nodes/api"
 import { PairDialog } from "@/nodes/pair-dialog"
 import type { ProcessKind } from "@/events/stream"
@@ -214,18 +212,15 @@ export function NodeList() {
   )
 }
 
-/** Opens the nodes linked to the server, read fresh each time it opens. */
-export function NodesPanel() {
+/** The nodes linked to the server, read fresh each time it opens. */
+export function NodesPanel({ open, onOpenChange, onCloseAutoFocus }: PanelSheet) {
   const refresh = useApp((state) => state.refreshNodes)
+  useEffect(() => {
+    if (open) void refresh()
+  }, [open, refresh])
   return (
-    <Sheet onOpenChange={(open) => open && void refresh()}>
-      <SheetTrigger asChild>
-        <Button variant="ghost" size="sm" className="justify-start" data-testid="open-nodes">
-          <NetworkIcon />
-          Nodes
-        </Button>
-      </SheetTrigger>
-      <SheetContent className="sm:max-w-lg">
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
         <SheetHeader>
           <div className="flex items-center gap-1">
             <SheetTitle>Nodes</SheetTitle>

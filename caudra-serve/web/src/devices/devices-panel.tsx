@@ -1,4 +1,4 @@
-import { MonitorSmartphoneIcon } from "lucide-react"
+import { useEffect } from "react"
 
 import {
   AlertDialog,
@@ -21,11 +21,17 @@ import {
   SheetFooter,
   SheetHeader,
   SheetTitle,
-  SheetTrigger,
 } from "@/components/ui/sheet"
 import { HelpButton } from "@/docs/help-button"
 import type { Device, NotSaved } from "@/devices/api"
 import { useApp } from "@/store"
+
+/** A sheet the shell opens, and where the keyboard goes when it closes. */
+export interface PanelSheet {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onCloseAutoFocus: (event: Event) => void
+}
 
 export const DEVICES_DETAIL =
   "Each browser stays signed in until it goes unused for 30 days, 90 days pass since it signed in, or it is signed out here. Sign in another with a link caudra serve pair prints."
@@ -146,18 +152,15 @@ export function DeviceList() {
   )
 }
 
-/** Opens the list of signed-in browsers, read fresh each time it opens. */
-export function DevicesPanel() {
+/** The list of signed-in browsers, read fresh each time it opens. */
+export function DevicesPanel({ open, onOpenChange, onCloseAutoFocus }: PanelSheet) {
   const refresh = useApp((state) => state.refreshDevices)
+  useEffect(() => {
+    if (open) void refresh()
+  }, [open, refresh])
   return (
-    <Sheet onOpenChange={(open) => open && void refresh()}>
-      <SheetTrigger asChild>
-        <Button variant="ghost" size="sm" className="justify-start" data-testid="open-devices">
-          <MonitorSmartphoneIcon />
-          Devices
-        </Button>
-      </SheetTrigger>
-      <SheetContent>
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent onCloseAutoFocus={onCloseAutoFocus}>
         <SheetHeader>
           <div className="flex items-center gap-1">
             <SheetTitle>Devices</SheetTitle>

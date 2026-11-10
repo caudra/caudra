@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { AppSidebar } from "@/components/app-sidebar"
+import { ShellContext, type Shell } from "@/components/shell"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { EVENTS_PATH } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
@@ -35,6 +36,13 @@ const PROJECT: Project = {
 const SESSION_ROW = '[data-testid="session-row"]'
 /** A session the list has not held. */
 const NEW_SESSION = "fresh"
+const SHELL: Shell = {
+  openPalette: mock(),
+  newSession: mock(),
+  openHelp: mock(),
+  openDevices: mock(),
+  openNodes: mock(),
+}
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -84,7 +92,9 @@ function sidebar(store: AppStore): ReactNode {
     <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
       <StoreContext.Provider value={store}>
         <SidebarProvider>
-          <AppSidebar />
+          <ShellContext.Provider value={SHELL}>
+            <AppSidebar />
+          </ShellContext.Provider>
         </SidebarProvider>
       </StoreContext.Provider>
     </RouterContextProvider>

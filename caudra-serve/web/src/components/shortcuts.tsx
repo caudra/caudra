@@ -1,11 +1,10 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react"
 import { useRouter } from "@tanstack/react-router"
-import { KeyboardIcon, PlusIcon, SearchIcon } from "lucide-react"
 
 import { useTabBindings } from "@/center/tab-menu"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
-import { Button } from "@/components/ui/button"
+import { ShellContext, type Shell } from "@/components/shell"
 import {
   Dialog,
   DialogContent,
@@ -14,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { useSidebar } from "@/components/ui/sidebar"
+import { DevicesPanel } from "@/devices/devices-panel"
 import { requestDocsSearch } from "@/docs/links"
 import { useDocsNavigation } from "@/docs/navigation"
 import { useFocusReturn } from "@/hooks/use-focus-return"
@@ -25,6 +25,7 @@ import {
   shellContext,
   type Keybinding,
 } from "@/lib/keybindings"
+import { NodesPanel } from "@/nodes/nodes-panel"
 import { usePanel } from "@/router"
 import type { ListedSession } from "@/sessions/api"
 import { useApp } from "@/store"
@@ -48,15 +49,28 @@ const ROW_KEYS = [
   ["Reorder focused pin", "alt+shift+↑ / ↓"],
 ]
 
-export function Shortcuts() {
+/** Owns the page's keys and the dialogs they open, and lets `children` open the same ones. */
+export function Shortcuts({ children }: { children: ReactNode }) {
   const router = useRouter()
   const [help, setHelp] = useState(false)
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [creating, setCreating] = useState(false)
   const [starting, setStarting] = useState(false)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | null>(null)
   const returnFromHelp = useFocusReturn(help)
   const returnFromCreating = useFocusReturn(creating)
+  const returnFromSheet = useFocusReturn(sheet !== null)
+  const shell = useMemo<Shell>(
+    () => ({
+      openPalette: () => setPalette(true),
+      newSession: () => setCreating(true),
+      openHelp: () => setHelp(true),
+      openDevices: () => setSheet("devices"),
+      openNodes: () => setSheet("nodes"),
+    }),
+    []
+  )
   const { panel, setPanel } = usePanel()
   const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
@@ -65,7 +79,6 @@ export function Shortcuts() {
   const open = useApp((state) => state.open)
   const seeSession = useApp((state) => state.seeSession)
   const addContext = useApp((state) => state.addContext)
-  const start = () => setCreating(true)
   const organized = useOrganized()
   const tabBindings = useTabBindings()
   useTitleCount(organized.needs.length)
@@ -86,7 +99,7 @@ export function Shortcuts() {
       keys: SHELL_KEYS.newSession,
       label: "New session",
       when: (context) => shellContext(context) && context.online,
-      run: start,
+      run: shell.newSession,
     },
     {
       id: "sidebar",
@@ -107,14 +120,14 @@ export function Shortcuts() {
       keys: SHELL_KEYS.help,
       label: "Keyboard shortcuts",
       when: shellContext,
-      run: () => setHelp(true),
+      run: shell.openHelp,
     },
     {
       id: "palette",
       keys: SHELL_KEYS.palette,
       label: "Command palette",
       when: (context) => context.online && !context.terminal && !context.dialog,
-      run: () => setPalette(true),
+      run: shell.openPalette,
     },
     {
       id: "docs",
@@ -192,8 +205,12 @@ export function Shortcuts() {
     window.addEventListener("keydown", handle)
     return () => window.removeEventListener("keydown", handle)
   }, [bindings, online])
+  useEffect(() => {
+    if (!online) setSheet(null)
+  }, [online])
   return (
-    <>
+    <ShellContext.Provider value={shell}>
+      {children}
       {picker && (
         <Suspense fallback={null}>
           <WorkbenchPicker kind={picker} close={() => setPicker(null)} />
@@ -209,33 +226,16 @@ export function Shortcuts() {
           />
         </Suspense>
       )}
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label="Search everything"
-        disabled={!online}
-        onClick={() => setPalette(true)}
-      >
-        <SearchIcon />
-      </Button>
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label="New session"
-        disabled={!online}
-        onClick={start}
-      >
-        <PlusIcon />
-      </Button>
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label="Keyboard shortcuts"
-        className="max-md:hidden"
-        onClick={() => setHelp(true)}
-      >
-        <KeyboardIcon />
-      </Button>
+      <DevicesPanel
+        open={sheet === "devices"}
+        onOpenChange={(open) => setSheet(open ? "devices" : null)}
+        onCloseAutoFocus={returnFromSheet}
+      />
+      <NodesPanel
+        open={sheet === "nodes"}
+        onOpenChange={(open) => setSheet(open ? "nodes" : null)}
+        onCloseAutoFocus={returnFromSheet}
+      />
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent
           className="max-h-[90dvh] overflow-auto sm:max-w-lg"
@@ -307,6 +307,6 @@ export function Shortcuts() {
           )}
         </DialogContent>
       </Dialog>
-    </>
+    </ShellContext.Provider>
   )
 }

@@ -1,14 +1,15 @@
 import { useEffect, type ComponentProps } from "react"
+import { MonitorSmartphoneIcon, NetworkIcon } from "lucide-react"
 
+import { useShell } from "@/components/shell"
+import { Button } from "@/components/ui/button"
 import {
   Sidebar,
   SidebarContent,
   SidebarFooter,
   SidebarHeader,
 } from "@/components/ui/sidebar"
-import { DevicesPanel } from "@/devices/devices-panel"
 import { serverVersion } from "@/lib/server-status"
-import { NodesPanel } from "@/nodes/nodes-panel"
 import { ScopePicker } from "@/projects/scope-picker"
 import { SearchBox, SessionList } from "@/sessions/session-list"
 import { useApp } from "@/store"
@@ -44,6 +45,7 @@ function useListedSessions() {
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   const version = useApp(serverVersion)
   const online = useApp((state) => state.connection === "online")
+  const { openDevices, openNodes } = useShell()
   useListedSessions()
   return (
     <Sidebar {...props}>
@@ -55,8 +57,18 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
         <SessionList />
       </SidebarContent>
       <SidebarFooter className="gap-1 px-2 py-3">
-        {online && <DevicesPanel />}
-        {online && <NodesPanel />}
+        {online && (
+          <Button variant="ghost" size="sm" className="justify-start" data-testid="open-devices" onClick={openDevices}>
+            <MonitorSmartphoneIcon />
+            Devices
+          </Button>
+        )}
+        {online && (
+          <Button variant="ghost" size="sm" className="justify-start" data-testid="open-nodes" onClick={openNodes}>
+            <NetworkIcon />
+            Nodes
+          </Button>
+        )}
         <span className="px-2 text-xs text-muted-foreground" data-testid="server-version">
           {version}
         </span>
