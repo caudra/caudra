@@ -217,7 +217,7 @@ impl Manager {
                 return;
             }
             let response = match request {
-                #[cfg(test)]
+                #[cfg(debug_assertions)]
                 RuntimeRequest::Park(entered, release) => {
                     let _ = entered.send(());
                     let _ = release.recv_async().await;

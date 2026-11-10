@@ -1141,6 +1141,7 @@ pub(super) mod tests {
             };
             assert!(lease.is_private());
             runtime.start_new_session(lease, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             assert_ne!(runtime.id(), previous);
             runtime.sync_link(Some(linked));
             assert!(served.host.sessions().await.is_empty());

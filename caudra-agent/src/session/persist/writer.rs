@@ -13,7 +13,7 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::sessions::SESSIONS_DB_FILE;
 use caudra_storage::sessions::{
     SLOW_WRITE_THRESHOLD, SessionCursor, SessionDatabase, SessionError, SessionRecreation,
-    WAL_RETENTION_LIMIT_BYTES, eager_load_limit,
+    WAL_RETENTION_LIMIT_BYTES, eager_load_limit, leased_here, take_sync_time,
 };
 use caudra_storage::state::{WorkspaceTabs, write_workspace_tabs};
 use caudra_storage::token_calibration::StoredCalibration;
@@ -76,6 +76,10 @@ const AUTOPILOT_LOG: &str = "autopilot";
 const GOAL_LOG: &str = "goal";
 /// How long a process that is exiting waits for the shared writer to settle.
 const EXIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A pass this long, or one that picks up a save queued this long ago, logs
+/// what the writer thread was doing, as a single slow write does.
+const SLOW_PASS_THRESHOLD: Duration = SLOW_WRITE_THRESHOLD;
+const SLOW_PASS: &str = "session writer pass was slow";
 
 type Pending = Arc<Mutex<HashMap<CaudraId, Entry>>>;
 /// Cursors handed to the writer outside the coalescing queue, which keeps one
@@ -93,6 +97,8 @@ type PendingWarming = Arc<Mutex<Vec<WarmingWrite>>>;
 type PendingPasses = Arc<Mutex<Vec<Pass>>>;
 /// Whoever shows the writer's notices: every front end sharing it.
 type Listeners = Arc<Mutex<Vec<flume::Sender<String>>>>;
+/// The sessions whose last save or delete failed, until one succeeds.
+type Failing = Arc<Mutex<HashSet<CaudraId>>>;
 /// The sessions a state directory's writers may recreate, by the version their delete left.
 type Recreations = Arc<Mutex<HashMap<CaudraId, SessionRecreation>>>;
 /// The pass the writer holds before, and what releases it.
@@ -105,7 +111,8 @@ static SHARED_WRITERS: Mutex<Vec<(StateDir, Weak<SessionWriter>)>> = Mutex::new(
 
 /// What each state directory's writers in this process may recreate. A recreation outlives the
 /// writer that deleted the session: a UI restart stops that writer while the session's tab,
-/// emptied and dropped, stays open, and the next writer is the one that saves it again.
+/// emptied and dropped, stays open, and the next writer is the one that saves it again. It
+/// lasts while the tab holds the session's lease: the next delete forgets the released ones.
 static RECREATIONS: Mutex<Vec<(StateDir, Recreations)>> = Mutex::new(Vec::new());
 
 type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
@@ -259,6 +266,7 @@ pub struct SessionWriter {
     done_rx: flume::Receiver<Result<(), SessionError>>,
     thread: JoinHandle<()>,
     generation: Arc<AtomicU64>,
+    failing: Failing,
     permission_mutations: flume::Sender<PermissionWrite>,
     #[cfg(debug_assertions)]
     failing_save_sync: Mutex<Option<SessionError>>,
@@ -318,6 +326,8 @@ impl SessionWriter {
         let (done_tx, done_rx) = flume::bounded(1);
         let generation: Arc<AtomicU64> = Arc::default();
         let writer_generation = Arc::clone(&generation);
+        let failing: Failing = Arc::default();
+        let writer_failing = Arc::clone(&failing);
         let (permission_mutations, permission_mutations_rx) =
             flume::bounded(PERMISSION_QUEUE_CAPACITY);
 
@@ -341,7 +351,7 @@ impl SessionWriter {
                     passes: writer_passes,
                     warm_ledger: None,
                     deleted_sessions: writer_recreations,
-                    failing: HashSet::new(),
+                    failing: writer_failing,
                     workspace_tabs_errors: HashMap::new(),
                     size_warning_level: 0,
                     session_size_warned: HashSet::new(),
@@ -379,6 +389,7 @@ impl SessionWriter {
             done_rx,
             thread,
             generation,
+            failing,
             permission_mutations,
             #[cfg(debug_assertions)]
             failing_save_sync: Mutex::default(),
@@ -466,6 +477,12 @@ impl SessionWriter {
     /// a disk query holds the value it read at and re-queries when it moves;
     /// nothing else tells it that a session it is showing has been retitled or
     /// erased, because those rows are not the ones the event loop publishes.
+    /// A session whose last save or delete failed, while one does. Stopping the writer then
+    /// fails, so whatever stops it refuses to start meanwhile.
+    pub fn failing_session(&self) -> Option<CaudraId> {
+        lock(&self.failing).iter().next().copied()
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -960,8 +977,8 @@ impl Barrier {
     }
 }
 
-fn lock(pending: &Pending) -> std::sync::MutexGuard<'_, HashMap<CaudraId, Entry>> {
-    pending.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn claim<R>(pending: &PendingRows<R>) -> Vec<QueuedRow<R>> {
@@ -1035,6 +1052,13 @@ fn resolve_entry(entry: Entry, result: Result<(), SessionError>) {
     }
 }
 
+/// What one pass took off the session queue: one entry per session, and how
+/// long the oldest save among them had waited.
+struct Claimed {
+    sessions: usize,
+    longest_wait: Duration,
+}
+
 /// Everything the writer thread owns. It never leaves that thread, so nothing
 /// here needs a lock.
 struct Writer {
@@ -1057,7 +1081,7 @@ struct Writer {
     deleted_sessions: Recreations,
     /// Sessions whose last write failed, so a sick disk warns once instead of
     /// once per frame.
-    failing: HashSet<CaudraId>,
+    failing: Failing,
     workspace_tabs_errors: HashMap<PathBuf, SessionError>,
     size_warning_level: u32,
     /// Sessions already warned about approaching the load ceiling, so one that
@@ -1122,7 +1146,7 @@ impl Writer {
 
     fn forget(&mut self, id: CaudraId) {
         self.cursors.remove(&id);
-        self.failing.remove(&id);
+        lock(&self.failing).remove(&id);
     }
 
     /// Publishes that a session row moved, before the operation reports back:
@@ -1137,10 +1161,14 @@ impl Writer {
     /// Queued spend commits with the pass's first snapshot that saves, so the
     /// pair costs one commit. What no save carried returns to the front of its
     /// queue for [`Writer::flush_usage`].
-    fn flush(&mut self, pending: &Pending, usage: &PendingUsage) {
+    fn flush(&mut self, pending: &Pending, usage: &PendingUsage) -> Claimed {
         // Bound first: a `for` head temporary lives for the whole loop, so
         // iterating the guard directly would deadlock the re-insert below.
         let batch = mem::take(&mut *lock(pending));
+        let mut claimed = Claimed {
+            sessions: batch.len(),
+            longest_wait: Duration::ZERO,
+        };
         let mut riding = if self.usage_shares_database() && !batch.is_empty() {
             mem::take(&mut *usage.lock().unwrap_or_else(|e| e.into_inner()))
         } else {
@@ -1150,6 +1178,7 @@ impl Writer {
             match entry {
                 Entry::Save(mut save) => {
                     let waited = save.queued.elapsed();
+                    claimed.longest_wait = claimed.longest_wait.max(waited);
                     if waited >= SLOW_WRITE_THRESHOLD {
                         warn!(
                             session_id = %id,
@@ -1177,14 +1206,11 @@ impl Writer {
                     if session_result.is_ok() {
                         self.forget(id);
                         if let Some(recreation) = recreation {
-                            self.deleted_sessions
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .insert(id, recreation);
+                            self.keep_recreation(id, recreation);
                         }
                         self.checkpoint(true);
                     } else {
-                        self.failing.insert(id);
+                        lock(&self.failing).insert(id);
                     }
                     self.mark_changed(&session_result);
                     done(session_result);
@@ -1196,6 +1222,7 @@ impl Writer {
             riding.append(&mut queued);
             *queued = riding;
         }
+        claimed
     }
 
     /// Whether spend lands in the session database: an ephemeral run keeps
@@ -1400,15 +1427,24 @@ impl Writer {
     /// that save is among the snapshots this pass writes before them.
     /// Autopilot's and the goal log's changes leave their queues only once
     /// written, for [`SessionWriter::unwritten_autopilot`] and
-    /// [`SessionWriter::unwritten_goal_log`].
+    /// [`SessionWriter::unwritten_goal_log`]. A pass that ran, or picked up a
+    /// save that had waited, past [`SLOW_PASS_THRESHOLD`] logs its batch (the
+    /// session operations plus log rows), its sessions, and how much of it
+    /// was commits and checkpoints waiting on fsync.
     fn drain(&mut self, pending: &Pending, tabs: &PendingWorkspaceTabs, usage: &PendingUsage) {
+        let started = Instant::now();
+        take_sync_time();
         let passes = mem::take(&mut *self.passes.lock().unwrap_or_else(|e| e.into_inner()));
         let request = tabs.lock().unwrap_or_else(|e| e.into_inner()).take();
         let autopilot_writes = snapshot(&self.autopilot_writes);
         let goal_writes = snapshot(&self.goal_writes);
         let engine_decisions = claim(&self.engine_decisions);
         let account_switches = claim(&self.account_switches);
-        self.flush(pending, usage);
+        let rows = autopilot_writes.len()
+            + goal_writes.len()
+            + engine_decisions.len()
+            + account_switches.len();
+        let claimed = self.flush(pending, usage);
         self.write_autopilot(&autopilot_writes);
         drain_written(&self.autopilot_writes, autopilot_writes.len());
         self.write_goal_log(&goal_writes);
@@ -1430,6 +1466,17 @@ impl Writer {
                     let _ = done.send(self.settle(usage));
                 }
             }
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_PASS_THRESHOLD || claimed.longest_wait >= SLOW_PASS_THRESHOLD {
+            warn!(
+                pass_ms = elapsed.as_millis(),
+                queue_ms = claimed.longest_wait.as_millis(),
+                fsync_ms = take_sync_time().as_millis(),
+                batch = claimed.sessions + rows,
+                sessions = claimed.sessions,
+                "{SLOW_PASS}"
+            );
         }
     }
 
@@ -1458,7 +1505,7 @@ impl Writer {
         if let Err(error) = &checkpoint {
             warn!(%error, "session database checkpoint failed while settling");
         }
-        if !self.failing.is_empty() {
+        if !lock(&self.failing).is_empty() {
             return Err(StorageError::Io(io::Error::other(WRITER_DRAIN_FAILED)).into());
         }
         if !usage.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -1618,6 +1665,18 @@ impl Writer {
         Ok(())
     }
 
+    /// Keeps `id`'s recreation beside those of the deleted sessions this process still leases.
+    /// A session whose lease was let go is never saved again from here: its tab is gone.
+    fn keep_recreation(&self, id: CaudraId, recreation: SessionRecreation) {
+        let leased = leased_here(&self.dir);
+        let mut deleted = self
+            .deleted_sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        deleted.retain(|kept, _| leased.contains(kept));
+        deleted.insert(id, recreation);
+    }
+
     fn delete(&mut self, id: CaudraId) -> (Result<(), SessionError>, Option<SessionRecreation>) {
         if self.database.is_none() {
             match SessionDatabase::open(&self.dir) {
@@ -1648,13 +1707,13 @@ impl Writer {
     fn report(&mut self, id: CaudraId, result: &Result<(), impl std::fmt::Display>) {
         match result {
             Ok(()) => {
-                if self.failing.remove(&id) {
+                if lock(&self.failing).remove(&id) {
                     self.notify(SAVE_RECOVERED.to_string());
                 }
             }
             Err(e) => {
                 warn!(error = %e, %id, "session write failed");
-                if self.failing.insert(id) {
+                if lock(&self.failing).insert(id) {
                     self.notify(format!("{SAVE_FAILED_PREFIX}: {e}"));
                 }
             }
@@ -1816,14 +1875,27 @@ mod tests {
         PermissionRuleRecord, PermissionSubject, StructuredPermissionEffect,
         StructuredPermissionRule,
     };
-    use caudra_storage::sessions::{SessionRelocation, StoredTokenUsage};
+    use caudra_storage::sessions::{SessionLease, SessionRelocation, StoredTokenUsage};
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose, bucket_for};
     use jiff::civil::DateTime;
     use jiff::tz::TimeZone;
+    use std::fmt::Debug;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
 
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+    const UNUSED_SPAN: u64 = 1;
+    const MESSAGE_FIELD: &str = "message";
+    const QUEUE_MS_FIELD: &str = "queue_ms";
+    const PASS_MS_FIELD: &str = "pass_ms";
+    const FSYNC_MS_FIELD: &str = "fsync_ms";
+    const BATCH_FIELD: &str = "batch";
+    const SESSIONS_FIELD: &str = "sessions";
+    const SLOW_PASS_UNREPORTED: &str =
+        "a pass that picks up a save queued past the threshold must say what it did";
     const MODEL: &str = "test-model";
     const CWD: &str = "/tmp/writer";
     const RELOCATION_DESTINATION: &str = "/tmp/writer-relocated";
@@ -2249,7 +2321,7 @@ mod tests {
             passes: Arc::default(),
             warm_ledger: None,
             deleted_sessions: Arc::default(),
-            failing: HashSet::new(),
+            failing: Arc::default(),
             workspace_tabs_errors: HashMap::new(),
             size_warning_level: 0,
             session_size_warned: HashSet::new(),
@@ -3159,6 +3231,99 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_that_picks_up_a_long_queued_save_says_what_it_did() {
+        let (_tmp, dir) = state_dir();
+        let (warn_tx, _warn_rx) = flume::unbounded();
+        let mut writer = bare_writer(&dir, warn_tx);
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
+        let queued = Instant::now().checked_sub(SLOW_PASS_THRESHOLD).unwrap();
+        let pending: Pending = Arc::default();
+        lock(&pending).insert(
+            session.id,
+            Entry::Save(QueuedSave {
+                session: Arc::clone(&session),
+                waiters: Vec::new(),
+                queued,
+            }),
+        );
+        let passes = SlowPasses::default();
+
+        passes.during(|| writer.drain(&pending, &Arc::default(), &Arc::default()));
+
+        let recorded = passes.recorded();
+        assert_eq!(recorded.len(), 1, "{SLOW_PASS_UNREPORTED}");
+        let fields = &recorded[0];
+        assert!(fields[QUEUE_MS_FIELD] >= SLOW_PASS_THRESHOLD.as_millis());
+        assert_eq!(fields[SESSIONS_FIELD], 1);
+        assert_eq!(fields[BATCH_FIELD], 1);
+        assert!(fields.contains_key(PASS_MS_FIELD));
+        assert!(fields.contains_key(FSYNC_MS_FIELD));
+    }
+
+    /// The numeric fields of every slow-pass warning logged on this thread
+    /// while it records.
+    #[derive(Clone, Default)]
+    struct SlowPasses(Arc<Mutex<Vec<HashMap<&'static str, u128>>>>);
+
+    impl SlowPasses {
+        fn during<T>(&self, run: impl FnOnce() -> T) -> T {
+            tracing::subscriber::with_default(self.clone(), run)
+        }
+
+        fn recorded(&self) -> Vec<HashMap<&'static str, u128>> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Subscriber for SlowPasses {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(UNUSED_SPAN)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = EventFields::default();
+            event.record(&mut fields);
+            if fields.message == SLOW_PASS {
+                self.0.lock().unwrap().push(fields.numbers);
+            }
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[derive(Default)]
+    struct EventFields {
+        message: String,
+        numbers: HashMap<&'static str, u128>,
+    }
+
+    impl Visit for EventFields {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.numbers.insert(field.name(), value.into());
+        }
+
+        fn record_u128(&mut self, field: &Field, value: u128) {
+            self.numbers.insert(field.name(), value);
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            if field.name() == MESSAGE_FIELD {
+                self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    #[test]
     fn spend_waits_for_its_own_write_when_the_save_fails() {
         let (_tmp, dir) = state_dir();
         block_session_database(&dir);
@@ -3826,5 +3991,31 @@ mod tests {
             [msg_text(0), RESUMED_MSG.to_string()]
         );
         assert!(warn_rx.is_empty());
+    }
+
+    /// A session deleted for good lets its lease go, and nothing saves it from this process
+    /// again, so its recreation must not stay for the process lifetime.
+    #[test]
+    fn a_released_deleted_session_leaves_no_recreation_behind() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let saved_and_deleted = |lease: &SessionLease| {
+            let mut session = StoredSession::new(MODEL, CWD);
+            session.id = lease.id();
+            push_history_message(&mut session, user_message(0));
+            writer.save_sync(Arc::new(session)).unwrap();
+            writer.delete_sync(lease.id()).unwrap();
+        };
+        let open = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
+        let closed = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
+        let last = SessionLease::acquire(&dir, CaudraId::generate()).unwrap();
+        saved_and_deleted(&open);
+        saved_and_deleted(&closed);
+        drop(closed);
+
+        saved_and_deleted(&last);
+
+        let kept: HashSet<CaudraId> = recreations(&dir).lock().unwrap().keys().copied().collect();
+        assert_eq!(kept, HashSet::from([open.id(), last.id()]));
     }
 }

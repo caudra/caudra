@@ -4,6 +4,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
+use caudra_acp::NativeAttachment;
 #[cfg(test)]
 use caudra_agent::session::SessionEvent;
 use caudra_agent::session::SessionSelection;
@@ -24,14 +25,12 @@ use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::normalize_title;
+use caudra_storage::sessions::{SessionLease, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
-#[cfg(test)]
-use flume::Receiver;
-use flume::Selector;
+use flume::{Receiver, Selector};
 
-use crate::agent::{AgentHandles, ModelSlot};
+use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
 use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome, UNTAGGED_RUN,
 };
@@ -279,21 +278,32 @@ impl EventLoop<'_> {
     }
 }
 
-/// Holds the sessions at `moving` still for a change of directory, refused
-/// while any of them works or holds a revert.
-pub(super) fn prepare_workspace_rebind(
+/// Refuses a change of directory while any of the sessions at `moving` works or holds a
+/// revert.
+pub(super) fn refuse_busy_rebind(
     sessions: &[SessionRuntime],
     moving: &[usize],
-) -> Result<Vec<SessionTransition>, ControlError> {
-    if let Some(error) = cwd_change_blocker(moving.iter().map(|&index| {
+) -> Result<(), ControlError> {
+    match cwd_change_blocker(moving.iter().map(|&index| {
         let runtime = &sessions[index];
         (
             runtime.quiescent(),
             runtime.app.state.session.meta.pending_revert.is_some(),
         )
     })) {
-        return Err(ControlError::Failed(error.into()));
+        Some(error) => Err(ControlError::Failed(error.into())),
+        None => Ok(()),
     }
+}
+
+/// Holds the sessions at `moving` still for a change of directory, as
+/// [`refuse_busy_rebind`] lets it.
+#[cfg(test)]
+pub(super) fn prepare_workspace_rebind(
+    sessions: &[SessionRuntime],
+    moving: &[usize],
+) -> Result<Vec<SessionTransition>, ControlError> {
+    refuse_busy_rebind(sessions, moving)?;
     moving
         .iter()
         .map(|&index| {
@@ -1155,7 +1165,29 @@ impl SessionRuntime {
         loaded: LoadedSession,
         ctx: &SpawnCtx,
     ) -> Result<TransitionReceipt, ControlError> {
-        let model = if loaded.model_spec != self.handles.model_slot.load().model.spec()
+        let model = self.loaded_model(&loaded, ctx);
+        let rewrite_generation = self.app.state.session.meta.rewrite_generation;
+        self.restore(loaded.messages, rewrite_generation, model, ctx)
+    }
+
+    /// [`Self::load_history`] for the tab's own action: a session the tab switched to opens
+    /// once the one it retires has stopped, without the tab waiting for it.
+    pub(super) fn take_up_history(
+        &mut self,
+        loaded: LoadedSession,
+        ctx: &SpawnCtx,
+    ) -> Result<(), ControlError> {
+        if self.handles.runs_session(self.app.state.session.id) {
+            return self.load_history(loaded, ctx).map(drop);
+        }
+        let model = self.loaded_model(&loaded, ctx);
+        self.adopt_reopened_model(model);
+        self.start_open_session(ctx);
+        Ok(())
+    }
+
+    fn loaded_model(&self, loaded: &LoadedSession, ctx: &SpawnCtx) -> Option<Arc<ModelSlot>> {
+        if loaded.model_spec != self.handles.model_slot.load().model.spec()
             && ctx.model_policy.allows(&loaded.model_spec)
             && let Ok(mut model) = Model::from_spec(&loaded.model_spec)
             && let Ok(provider) = from_model(&mut model, ctx.timeouts)
@@ -1167,9 +1199,7 @@ impl SessionRuntime {
             }))
         } else {
             None
-        };
-        let rewrite_generation = self.app.state.session.meta.rewrite_generation;
-        self.restore(loaded.messages, rewrite_generation, model, ctx)
+        }
     }
 
     pub(super) fn apply_prepared_command<T>(
@@ -1182,14 +1212,19 @@ impl SessionRuntime {
         response.try_recv().map_err(|_| ControlError::Closed)?
     }
 
-    /// Holds this tab's background tasks still for a move it makes alone, once it may move.
-    pub(super) fn reserve_own_rebind(&self) -> Result<SessionTransition, ControlError> {
+    /// Holds this tab's background tasks still off the loop for a move it makes alone, once
+    /// it may move.
+    pub(super) fn reserve_own_rebind(
+        &self,
+    ) -> Result<Receiver<Result<SessionTransition, String>>, ControlError> {
         self.refuse_busy_rebind()?;
-        SessionTransition::reserve_background(&self.handles).map_err(ControlError::Failed)
+        Ok(SessionTransition::reserve_background_off_loop(
+            &self.handles,
+        ))
     }
 
     /// Refuses a move to another directory while the session works or holds a revert.
-    fn refuse_busy_rebind(&self) -> Result<(), ControlError> {
+    pub(super) fn refuse_busy_rebind(&self) -> Result<(), ControlError> {
         match cwd_change_blocker([(
             self.quiescent(),
             self.app.state.session.meta.pending_revert.is_some(),
@@ -1278,19 +1313,26 @@ impl SessionRuntime {
         model: Option<Arc<ModelSlot>>,
         ctx: &SpawnCtx,
     ) -> Result<TransitionReceipt, ControlError> {
+        if !self.handles.runs_session(self.app.state.session.id) {
+            self.adopt_reopened_model(model);
+            return self.open_session(ctx).map_err(ControlError::Failed);
+        }
         self.app.release_revert_confirmation();
         if model.is_some() {
             self.app.usage_slot.store(None);
         }
-        if !self.handles.runs_session(self.app.state.session.id) {
-            if let Some(slot) = model {
-                self.handles.model_slot.store(slot);
-            }
-            return self.open_session(ctx).map_err(ControlError::Failed);
-        }
         self.open_transition(|handles, app| {
             handles.restore(history, rewrite_generation, model, app)
         })
+    }
+
+    /// What a restore does ahead of opening the session the app switched to on `model`.
+    fn adopt_reopened_model(&mut self, model: Option<Arc<ModelSlot>>) {
+        self.app.release_revert_confirmation();
+        if let Some(slot) = model {
+            self.app.usage_slot.store(None);
+            self.handles.model_slot.store(slot);
+        }
     }
 
     fn rebind(
@@ -1363,6 +1405,27 @@ impl SessionRuntime {
         landed: Landed,
         ctx: &SpawnCtx,
     ) -> Result<Option<TransitionReceipt>, ControlError> {
+        if let Landed::Reopened(opened) = landed {
+            let Some(Step::Reopening {
+                reopening,
+                departing,
+                ..
+            }) = self.app.step.take()
+            else {
+                return Ok(None);
+            };
+            let reopened = self.finish_reopen(*reopening.attach, *opened);
+            for lease in departing {
+                ctx.releases.let_go(lease);
+            }
+            return reopened.map(Some).map_err(ControlError::Failed);
+        }
+        // A `/cd` moves other tabs too, which only the loop lands, so a caller that blocks
+        // lets it go.
+        if let Landed::Reserved(_) = landed {
+            self.app.step = None;
+            return Ok(None);
+        }
         if let Landed::Restored(restored) = landed {
             if let Some(restoring) = self.app.restore_landed(restored) {
                 self.finish_restore(restoring, ctx);
@@ -1422,6 +1485,27 @@ impl SessionRuntime {
     /// Opens the session the app holds on the host in this tab's slot, once
     /// the one it retires has stopped, and re-adopts it under its own id.
     pub(super) fn open_session(&mut self, ctx: &SpawnCtx) -> Result<TransitionReceipt, String> {
+        let reopening = self.begin_reopen(ctx);
+        let opened = reopening
+            .opened
+            .recv()
+            .unwrap_or_else(|_| Err(REOPEN_ABANDONED.into()));
+        self.finish_reopen(*reopening.attach, opened)
+    }
+
+    /// [`Self::open_session`] as a step: the tab takes up the session once the one it retires
+    /// has stopped, and holds what it is asked meanwhile.
+    pub(super) fn start_open_session(&mut self, ctx: &SpawnCtx) {
+        let reopening = self.begin_reopen(ctx);
+        self.app.step = Some(Step::Reopening {
+            reopening,
+            departing: Vec::new(),
+            then: Vec::new(),
+            implement: None,
+        });
+    }
+
+    fn begin_reopen(&mut self, ctx: &SpawnCtx) -> Reopening {
         self.close_peer();
         self.reset_run_notifications();
         let open = ctx.attach_open(&self.app, &self.lease);
@@ -1433,12 +1517,29 @@ impl SessionRuntime {
             path_locks,
             Vec::new(),
         );
+        self.handles
+            .begin_open_session(&ctx.opener, open, tab, &mut self.app)
+    }
+
+    pub(super) fn finish_reopen(
+        &mut self,
+        attach: ReopenAttach,
+        opened: Result<NativeAttachment, String>,
+    ) -> Result<TransitionReceipt, String> {
         let receipt = self
             .handles
-            .open_session(&ctx.opener, open, tab, &mut self.app);
+            .finish_open_session(attach, opened, &mut self.app);
         self.install_peer();
         self.withdraw_link();
         receipt
+    }
+
+    /// Lets go of `lease` once the session the tab opens no longer waits on the one it retires.
+    pub(super) fn let_go_once_reopened(&mut self, lease: Arc<SessionLease>, ctx: &SpawnCtx) {
+        match &mut self.app.step {
+            Some(Step::Reopening { departing, .. }) => departing.push(lease),
+            _ => ctx.releases.let_go(lease),
+        }
     }
 }
 
@@ -1549,8 +1650,8 @@ mod tests {
         stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
-        CWD_BUSY_ERR, EventLoop, Handoff, PendingRelocation, SessionRuntime, SessionTransition,
-        SpawnCtx, Wake, canonical_cwd,
+        CWD_BUSY_ERR, EventLoop, Handoff, PendingRelocation, RemovalProgress, SessionRuntime,
+        SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
@@ -1595,6 +1696,9 @@ mod tests {
     const TURN_TAKEN_WHILE_STORING: &str =
         "a tab let its next turn go while a workspace change waited on its save";
     const TAB_SAVES_NEVER_LANDED: &str = "the saves a workspace change waits on never landed";
+    const SAVE_DID_NOT_FAIL: &str = "a save of a session deleted under the writer succeeded";
+    const FAILING_SAVE_RELOCATED: &str =
+        "a workspace change went on while a session save kept failing";
     const UNASKED_SAVES_KEPT: &str =
         "tab saves no workspace change waits on any more kept holding the tabs' turns";
     const SAVE_POLL: Duration = Duration::from_millis(20);
@@ -1752,6 +1856,7 @@ mod tests {
                 panic!("{NO_REPLACEMENT}");
             };
             runtime.start_new_session(lease, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             runtime.app.agent_first_run_id
         } else {
             runtime
@@ -3199,7 +3304,7 @@ mod tests {
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
 
         let id = event_loop.sessions[0].id();
-        let moved = event_loop.change_working_directory(0, cwd.clone());
+        let moved = event_loop.change_working_directory_now(0, cwd.clone());
         land_tab_saves(&mut event_loop);
         let recorded = SessionDatabase::open_state(&event_loop.ctx.storage)
             .unwrap()
@@ -3333,6 +3438,94 @@ mod tests {
         assert!(event_loop.relocation.is_some());
         event_loop.relocation = None;
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// Leaves the writer with a save that keeps failing, of a session no tab holds: its row was
+    /// deleted under the writer, which holds no recreation for it.
+    fn keep_a_save_failing(ctx: &SpawnCtx, cwd: &str) {
+        let mut session = AppSession::new(REASONING_MODEL, cwd);
+        crate::push_history_message(&mut session, Message::user(INPUT_TEXT.into()));
+        ctx.storage_writer
+            .save_sync(Arc::new(session.clone()))
+            .unwrap();
+        AppSession::delete_for_recreation(session.id, &ctx.storage, None).unwrap();
+        crate::push_history_message(&mut session, Message::user(SHELL_RESULT.into()));
+        assert!(
+            ctx.storage_writer.save_sync(Arc::new(session)).is_err(),
+            "{SAVE_DID_NOT_FAIL}"
+        );
+    }
+
+    /// A relocating exit stops the writer once every tab stopped, and a save still failing
+    /// fails that stop, which ended the TUI. The change is refused while the tabs still run.
+    #[test_case(true ; "relocation")]
+    #[test_case(false ; "worktree")]
+    fn a_workspace_change_is_refused_while_a_save_keeps_failing(relocation: bool) {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let cwd = runtime.app.state.session.cwd.clone();
+        keep_a_save_failing(&ctx, &cwd);
+        let mut terminal = undrawn_terminal();
+        let destination = tempfile::tempdir().unwrap();
+        let mut event_loop = if relocation {
+            relocating_loop(&mut terminal, runtime, ctx, destination.path())
+        } else {
+            let reload = tab_roots_only(Path::new(&cwd));
+            let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+            let requester = event_loop.sessions[0].id();
+            event_loop.settle_local_removal(RemovalProgress::Vacated {
+                request: WorktreeRequest::Remove(RemoveRequest {
+                    root: PathBuf::from(&cwd),
+                    main_root: PathBuf::from(&cwd),
+                    branch: None,
+                    changes: Changes::None,
+                }),
+                requester,
+            });
+            event_loop
+        };
+
+        land_tab_saves(&mut event_loop);
+
+        assert!(event_loop.relocation.is_none(), "{FAILING_SAVE_RELOCATED}");
+        assert!(
+            event_loop.sessions[0]
+                .app
+                .status_bar
+                .flash_text()
+                .is_some_and(|flash| flash.starts_with(WORKSPACE_UNSETTLED)),
+            "{:?}",
+            event_loop.sessions[0].app.status_bar.flash_text()
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// A draft wrote the tab's row, and the tab emptied it a moment before the exit, sooner
+    /// than any checkpoint offered the runtime the empty draft. The exit leaves no row behind.
+    #[test]
+    fn a_tab_emptied_just_before_exit_leaves_no_row() {
+        const EMPTIED_ROW_LEFT: &str = "a tab emptied just before exit left its row behind";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let id = runtime.id();
+        let storage = ctx.storage.clone();
+        runtime.app.input_box.set_input(GUARDED_DRAFT.into());
+        runtime.app.checkpoint_now();
+        runtime.app.offer_answered().recv().unwrap().unwrap();
+        assert!(
+            crate::load_app_session(id, &storage).is_ok(),
+            "{DRAFT_NOT_STORED}"
+        );
+        runtime.app.input_box.set_input(String::new());
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let exited = event_loop.shutdown(PaneState::Idle);
+
+        assert!(exited.is_ok(), "{:?}", exited.err());
+        assert!(
+            crate::load_app_session(id, &storage).is_err(),
+            "{EMPTIED_ROW_LEFT}"
+        );
     }
 
     #[test]
@@ -3950,6 +4143,8 @@ mod tests {
         advance_departures(&mut event_loop);
         let agreed = agreed.try_recv();
         let gone = order.go();
+        let _ = event_loop.advance_vacates();
+        event_loop.sessions[0].wait_held(REPLY_DEADLINE);
         let _ = event_loop.advance_vacates();
         let gone = within_deadline(gone);
 
@@ -6176,6 +6371,7 @@ mod tests {
                     panic!("{NO_REPLACEMENT}");
                 };
                 runtime.start_new_session(lease, &ctx);
+                runtime.finish_step(&ctx).unwrap();
                 assert_ne!(runtime.id(), retired.0);
                 assert!(runtime.app.run_id > retired.1);
                 let served = host_for(&mut runtime, &mut ctx);
@@ -6737,6 +6933,7 @@ mod tests {
                     panic!("{NO_REPLACEMENT}");
                 };
                 runtime.start_new_session(lease, &ctx);
+                runtime.finish_step(&ctx).unwrap();
                 drain_native(&mut runtime);
 
                 let side = LedgerPurpose::Btw.storage_name();

@@ -1795,9 +1795,27 @@ impl WriteTiming {
     }
 }
 
+thread_local! {
+    /// Time this thread spent in `COMMIT` and WAL checkpoints since
+    /// [`take_sync_time`] last read it.
+    static SYNC_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Takes the time this thread has spent in session database commits and WAL
+/// checkpoints since the last call. Under `synchronous=FULL` both wait on
+/// fsync, so a writer reads it to tell how much of a slow pass was the disk.
+pub fn take_sync_time() -> Duration {
+    SYNC_TIME.replace(Duration::ZERO)
+}
+
+fn add_sync_time(elapsed: Duration) {
+    SYNC_TIME.set(SYNC_TIME.get() + elapsed);
+}
+
 impl Drop for WriteTiming {
     fn drop(&mut self) {
         let phases = self.phases(Instant::now());
+        add_sync_time(phases.commit);
         if phases.slowest() < SLOW_WRITE_THRESHOLD {
             return;
         }
@@ -6459,13 +6477,16 @@ fn checkpoint_on(
     // because long readers, not the size setting, determine active WAL size.
     let mode = if truncate { "TRUNCATE" } else { "PASSIVE" };
     let sql = format!("PRAGMA wal_checkpoint({mode})");
-    let (busy, logged, checkpointed) = connection.query_row(&sql, [], |row| {
+    let started = Instant::now();
+    let checkpoint = connection.query_row(&sql, [], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, i64>(1)?,
             row.get::<_, i64>(2)?,
         ))
-    })?;
+    });
+    add_sync_time(started.elapsed());
+    let (busy, logged, checkpointed) = checkpoint?;
     let frames = if (logged, checkpointed) == (UNKNOWN_WAL_FRAMES, UNKNOWN_WAL_FRAMES) {
         None
     } else {
@@ -8619,6 +8640,19 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             phases.prepare + phases.wait + phases.hold(),
             Duration::from_millis(FINISHED_MS)
         );
+    }
+
+    #[test]
+    fn sync_time_counts_each_commit_once() {
+        const COMMIT: Duration = Duration::from_millis(20);
+        take_sync_time();
+        let committing = Instant::now().checked_sub(COMMIT).unwrap();
+        let mut timing = WriteTiming::start(SAVE_DELTA_OPERATION, None);
+        timing.acquired = Some(committing);
+        timing.committing = Some(committing);
+        drop(timing);
+        assert!(take_sync_time() >= COMMIT);
+        assert_eq!(take_sync_time(), Duration::ZERO);
     }
 
     #[test_case(ffi::SQLITE_BUSY; "busy")]

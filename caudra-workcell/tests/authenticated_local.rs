@@ -3602,7 +3602,6 @@ fn authenticated_local() {
             .await
             .unwrap();
         assert_eq!(resolved_root.cursor.scope(), cursor.scope());
-        assert_eq!(client.canonical_catalog().len(), 17);
         assert!(
             client
                 .workspace_handle()
@@ -3610,7 +3609,13 @@ fn authenticated_local() {
                 .capabilities()
                 .supports(WorkspaceCapability::ReviewedTransfer)
         );
-        for name in [
+        let mut catalog: Vec<&str> = client
+            .canonical_catalog()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        catalog.sort_unstable();
+        let mut expected = [
             "file_read",
             "file_glob",
             "file_grep",
@@ -3625,12 +3630,9 @@ fn authenticated_local() {
             "webfetch",
             "code",
             "execution_environment",
-        ] {
-            assert!(
-                client.canonical_catalog().contains_key(name),
-                "missing {name}"
-            );
-        }
+        ];
+        expected.sort_unstable();
+        assert_eq!(catalog, expected);
         eprintln!("PASS authenticated handshake, full catalog, validated workspace capabilities");
         remote_sessions_compute_through_code(&client).await;
         Box::pin(concurrent_registry_regressions(

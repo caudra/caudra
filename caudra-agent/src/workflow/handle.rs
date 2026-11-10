@@ -28,7 +28,7 @@ pub(crate) enum RuntimeRequest {
     BindBackground(BackgroundTasks),
     ReceivedCompletion(WorkflowEventOrigin),
     Workflow(WorkflowRequest, Option<u64>, Progress),
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     Park(flume::Sender<()>, flume::Receiver<()>),
     Suspend(Arc<()>),
     Rebind(Arc<()>, WorkspaceRebind),
@@ -147,8 +147,10 @@ impl WorkflowHandle {
             .await
     }
 
-    #[cfg(test)]
-    pub(super) async fn park(
+    /// Holds the runtime on `release` once it took this request, telling `entered` it did, so
+    /// a test can keep every request behind it waiting.
+    #[cfg(debug_assertions)]
+    pub async fn park(
         &self,
         entered: flume::Sender<()>,
         release: flume::Receiver<()>,
@@ -195,6 +197,11 @@ impl WorkflowHandle {
             .recv_async()
             .await
             .map_err(|_| WorkflowError::Unavailable)?
+    }
+
+    /// Whether the runtime shut down, which interrupted every run it still had.
+    pub fn closed(&self) -> bool {
+        **self.health.load() == RuntimeHealth::Closed
     }
 
     pub fn state(&self) -> Arc<WorkflowState> {

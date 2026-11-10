@@ -443,6 +443,19 @@ pub fn own_sessions(state_dir: &StateDir) -> Vec<CaudraId> {
     own
 }
 
+/// The sessions whose lease this process holds in `state_dir`, keyed as
+/// [`SessionLease::acquire`] keys them, from memory alone.
+pub fn leased_here(state_dir: &StateDir) -> HashSet<CaudraId> {
+    let Ok(path) = fs::canonicalize(state_dir.path()) else {
+        return HashSet::new();
+    };
+    process_leases()
+        .iter()
+        .filter(|(leased, _)| *leased == path)
+        .map(|&(_, id)| id)
+        .collect()
+}
+
 /// A session whose lease is held, and the process that holds it when its
 /// lease file says so.
 #[derive(Debug, PartialEq, Eq)]

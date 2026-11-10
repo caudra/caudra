@@ -202,6 +202,10 @@ jobs:
       - run: python3 scripts/test-build-js-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
       - run: make test-all ARGS=--locked
+      - name: Run the authenticated Workcell adapter suite
+        run: |
+          make workcell-build ARGS=--locked
+          WORKCELL_TEST_BINARY="$PWD/target/debug/workcell-mcp" python3 scripts/test-workcell-local.py
       # Lives here to reuse the warm target dir instead of building the graph twice.
       - name: Run make gen-docs-check
         run: cargo run --locked -p caudra-docgen -- --check
@@ -265,8 +269,91 @@ jobs:
       - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/web-ui
       - run: make check build workcell-build ARGS=--locked
+      - name: Keep the debug binary for the browser specs
+        run: strip -o "$RUNNER_TEMP/caudra" target/debug/caudra
+      - uses: actions/upload-artifact@v7
+        with:
+          name: caudra-debug-linux-x64
+          path: ${{ runner.temp }}/caudra
+          if-no-files-found: error
+          retention-days: 3
       - name: Check every non-test target with test hooks compiled out
         run: cargo check --locked --release --workspace --lib --bins --examples --bench '*' --features caudra-serve/web-ui
+
+  web-e2e:
+    name: Web e2e (Chromium)
+    needs: [changes, web-assets, build]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    # Every spec takes 13 to 15 min locally. A hosted runner is slower.
+    timeout-minutes: 45
+    env:
+      BUN_VERSION: "1.4.3"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install bun
+        run: |
+          .github/scripts/retry.sh curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o bun.zip \
+            "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip"
+          unzip -o -j bun.zip bun-linux-x64/bun -d "$RUNNER_TEMP/bun"
+          rm bun.zip
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          name: caudra-web-ui
+          path: caudra-serve/web/dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: caudra-debug-linux-x64
+          path: ${{ runner.temp }}/bin
+      - run: chmod +x "$RUNNER_TEMP/bin/caudra"
+      - run: bun install --frozen-lockfile
+        working-directory: caudra-serve/web
+      - id: playwright
+        run: echo "version=$(jq -r '.devDependencies["@playwright/test"] // .dependencies["@playwright/test"]' caudra-serve/web/package.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6.1.0
+        id: chromium
+        with:
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+          path: ~/.cache/ms-playwright
+      - if: steps.chromium.outputs.cache-hit != 'true'
+        run: bun x --no-install playwright install --with-deps chromium
+        working-directory: caudra-serve/web
+      - if: steps.chromium.outputs.cache-hit == 'true'
+        run: bun x --no-install playwright install-deps chromium
+        working-directory: caudra-serve/web
+      - name: Run the browser specs
+        working-directory: caudra-serve/web
+        env:
+          CAUDRA_BIN: ${{ runner.temp }}/bin/caudra
+          TMPDIR: ${{ runner.temp }}/e2e
+        run: |
+          mkdir -p "$TMPDIR"
+          failed=()
+          for path in e2e/*.pw.ts; do
+            spec=$(basename "$path")
+            echo "::group::$spec"
+            bun e2e/run.ts "$spec" || failed+=("$spec")
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "::error::Failed browser specs: ${failed[*]}"
+            exit 1
+          fi
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-e2e-artifacts
+          path: |
+            ${{ runner.temp }}/e2e/*/playwright
+            ${{ runner.temp }}/e2e/*/server.log
+            ${{ runner.temp }}/e2e/*/model.jsonl
+            ${{ runner.temp }}/e2e/*/logs
+          if-no-files-found: ignore
+          retention-days: 7
 
   macos:
     name: Check + Test + Build (macOS)
@@ -351,7 +438,7 @@ jobs:
   ci-pass:
     name: CI
     if: always()
-    needs: [changes, web-assets, fmt, fmt-lua, lint, test, machete, workcell-native, build, macos, windows]
+    needs: [changes, web-assets, fmt, fmt-lua, lint, test, machete, workcell-native, build, web-e2e, macos, windows]
     runs-on: ubuntu-24.04
     steps:
       - if: >-

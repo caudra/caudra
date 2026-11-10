@@ -60,13 +60,13 @@ pub use database::{
     SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation,
     SessionStorageStats, StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
     WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
-    eager_load_limit, persistent_session_titles, set_eager_load_limit,
+    eager_load_limit, persistent_session_titles, set_eager_load_limit, take_sync_time,
 };
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
 pub use lease::{
     HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, OpenSession, ServeLock,
-    SessionLease, hold_instance, open_instances, own_sessions, private_sessions,
+    SessionLease, hold_instance, leased_here, open_instances, own_sessions, private_sessions,
     private_sessions_within, session_holder, session_holders, try_instance_lock, try_serve_lock,
 };
 pub use prompts::SessionPreview;

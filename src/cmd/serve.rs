@@ -10,7 +10,7 @@ use caudra_acp::{
     AcpHost, Activity, ActivityChange, ActivitySink, ConnectionPolicy, IdleClose as HostClose,
     NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
 };
-use caudra_agent::peers::{self, ReleaseFailure, ReleaseWhen};
+use caudra_agent::peers::{self, PeerInfo, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
@@ -286,23 +286,7 @@ pub(super) struct PeerTerminals;
 
 impl TerminalSessions for PeerTerminals {
     fn listed(&self) -> Vec<ListedSession> {
-        match smol::block_on(peers::list_sessions()) {
-            Ok(listed) => listed
-                .into_iter()
-                .map(|peer| ListedSession {
-                    id: peer.session_id,
-                    activity: peer.status.map(|status| {
-                        let mut activity = StatusActivity::new(status.state, status.subagents);
-                        activity.more = activity.more.saturating_add(status.more);
-                        activity
-                    }),
-                })
-                .collect(),
-            Err(error) => {
-                tracing::debug!(%error, "no terminal lists its sessions");
-                Vec::new()
-            }
-        }
+        listed_sessions(smol::block_on(peers::list_sessions()))
     }
 
     fn release(
@@ -313,6 +297,27 @@ impl TerminalSessions for PeerTerminals {
         within: Duration,
     ) -> Result<Option<i64>, ReleaseFailure> {
         smol::block_on(peers::release_session(session, holder, when, within))
+    }
+}
+
+/// The sessions a peer listing found, as the status stream shows them.
+pub(super) fn listed_sessions(listing: Result<Vec<PeerInfo>, String>) -> Vec<ListedSession> {
+    match listing {
+        Ok(listed) => listed
+            .into_iter()
+            .map(|peer| ListedSession {
+                id: peer.session_id,
+                activity: peer.status.map(|status| {
+                    let mut activity = StatusActivity::new(status.state, status.subagents);
+                    activity.more = activity.more.saturating_add(status.more);
+                    activity
+                }),
+            })
+            .collect(),
+        Err(error) => {
+            tracing::debug!(%error, "no terminal lists its sessions");
+            Vec::new()
+        }
     }
 }
 

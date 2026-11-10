@@ -334,6 +334,13 @@ impl SessionRuntimes {
         stop_workflow(runtime).await;
     }
 
+    /// Drops the workflow runtime unclosed, as [`Self::retire_workflow`] abandons one whose
+    /// shutdown outlives its timeout: its runs were never interrupted.
+    #[cfg(debug_assertions)]
+    pub fn abandon_workflow(&self) {
+        drop(self.owned().workflow.take());
+    }
+
     /// Stops the automation runtime, then its events task once it took what was queued. The
     /// subscribers stay for the runtime that starts next; the handles keep the final mirror.
     pub async fn stop_automations(&self) {
@@ -680,27 +687,40 @@ pub(crate) async fn drain_work(
     if let Some(background) = background {
         background.stop().await?;
     }
-    if let Some(workflow) = workflow {
-        let response = workflow
-            .request(WorkflowRequest::Status { run_id: None })
-            .await
-            .map_err(|error| error.to_string())?;
-        let WorkflowResponse::Runs(runs) = response else {
-            return Err(WORKFLOW_STATUS_UNAVAILABLE.into());
-        };
-        for run in runs {
-            if matches!(
-                run.status,
-                RunStatus::Active | RunStatus::Paused | RunStatus::BudgetLimited
-            ) {
-                workflow
-                    .request(WorkflowRequest::Stop { run_id: run.run_id })
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
+    let Some(workflow) = workflow else {
+        return Ok(());
+    };
+    let Some(response) = ask(workflow, WorkflowRequest::Status { run_id: None }).await? else {
+        return Ok(());
+    };
+    let WorkflowResponse::Runs(runs) = response else {
+        return Err(WORKFLOW_STATUS_UNAVAILABLE.into());
+    };
+    for run in runs {
+        if matches!(
+            run.status,
+            RunStatus::Active | RunStatus::Paused | RunStatus::BudgetLimited
+        ) && ask(workflow, WorkflowRequest::Stop { run_id: run.run_id })
+            .await?
+            .is_none()
+        {
+            return Ok(());
         }
     }
     Ok(())
+}
+
+/// What the workflow runtime answers `request`, `None` once it closed: shutting down
+/// interrupted every run it still had, so nothing is left to stop.
+async fn ask(
+    workflow: &WorkflowHandle,
+    request: WorkflowRequest,
+) -> Result<Option<WorkflowResponse>, String> {
+    match workflow.request(request).await {
+        Ok(response) => Ok(Some(response)),
+        Err(WorkflowError::Unavailable) if workflow.closed() => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[cfg(test)]

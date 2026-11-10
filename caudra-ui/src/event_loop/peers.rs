@@ -32,10 +32,11 @@ use smol::Task;
 use tracing::{debug, warn};
 
 use super::{
-    EventLoop, SessionRuntime, SessionStatus, SpawnCtx, VacateAsk, cwd_change_blocker,
-    let_go_off_loop, remove_tab,
+    EventLoop, SessionRuntime, SessionStatus, SessionTransition, SpawnCtx, VacateAsk,
+    cwd_change_blocker, let_go_off_loop, remove_tab,
 };
 use crate::AppSession;
+use crate::app::step::RESERVATION_ABANDONED;
 use crate::app::{App, ResetReservation};
 use crate::components::automation_inspector::REREAD_EVERY;
 use crate::components::command::SourceValue;
@@ -706,6 +707,8 @@ impl EventLoop<'_> {
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
             || !self.sandbox_workflows.is_empty()
+            || self.sandbox_reserving.is_some()
+            || self.sessions.iter().any(SessionRuntime::reserving)
             || self.sessions.iter().any(SessionRuntime::restoring);
         let paused = self.peer_runs_paused();
         let mut dirty = Dirty::NO;
@@ -722,6 +725,8 @@ impl EventLoop<'_> {
             || self.sandbox.is_some()
             || self.sandbox_control.is_some()
             || !self.sandbox_workflows.is_empty()
+            || self.sandbox_reserving.is_some()
+            || self.sessions.iter().any(SessionRuntime::reserving)
             || self.sessions.iter().any(SessionRuntime::restoring)
             || crate::sandbox::transfer::active()
     }
@@ -1313,6 +1318,15 @@ enum VacateStage {
     Going(ControlReply<Departed>),
 }
 
+/// A tab leaving `root` for its removal, which moves in place to `cwd` once `reserved`
+/// holds its background tasks still.
+pub(super) struct MovingOut {
+    root: PathBuf,
+    cwd: PathBuf,
+    gone: ControlReply<Departed>,
+    reserved: Receiver<Result<SessionTransition, String>>,
+}
+
 /// A session whose tab may leave `root` now for its removal, to move to
 /// `destination`, else to close.
 struct Departing {
@@ -1858,15 +1872,45 @@ impl SessionRuntime {
             .then(|| counterpart(Path::new(&self.app.state.session.cwd), root, destination))
     }
 
-    /// Moves this tab in place to `cwd`, its process and other tabs staying
-    /// where they are, takes prompts again, and saves where it moved to.
+    /// Waits until the tab moving out is held still, which the next pass of [`vacate_tabs`]
+    /// takes up.
+    #[cfg(test)]
+    pub(super) fn wait_held(&mut self, within: Duration) {
+        if let Some(moving) = &mut self.moving_out {
+            let (answer, held) = flume::bounded(1);
+            if let Ok(reserved) = moving.reserved.recv_timeout(within) {
+                let _ = answer.send(reserved);
+            }
+            moving.reserved = held;
+        }
+    }
+
+    /// [`Self::move_out_reserved`], holding the tab still first.
+    #[cfg(test)]
     fn move_out(
         &mut self,
         cwd: PathBuf,
         ctx: &SpawnCtx,
     ) -> Result<SaveAcknowledgment, ControlError> {
+        let reserved = self
+            .reserve_own_rebind()?
+            .recv()
+            .unwrap_or_else(|_| Err(RESERVATION_ABANDONED.into()));
+        self.move_out_reserved(cwd, reserved, ctx)
+    }
+
+    /// Moves this tab in place to `cwd` once `reserved` holds it still and it may still move,
+    /// its process and other tabs staying where they are, takes prompts again, and saves
+    /// where it moved to.
+    fn move_out_reserved(
+        &mut self,
+        cwd: PathBuf,
+        reserved: Result<SessionTransition, String>,
+        ctx: &SpawnCtx,
+    ) -> Result<SaveAcknowledgment, ControlError> {
+        let reserved = reserved.map_err(ControlError::Failed)?;
+        self.refuse_busy_rebind()?;
         let permissions = ctx.permissions_in(&cwd);
-        let reserved = self.reserve_own_rebind()?;
         self.apply_prepared_workspace_rebind(
             WorkspaceRebindTarget::Local {
                 cwd: cwd.clone(),
@@ -2109,25 +2153,60 @@ pub(super) fn vacate_tabs(
 ) -> Dirty {
     let mut dirty = Dirty::NO;
     for index in (0..sessions.len()).rev() {
-        if sessions[index].vacating.is_none() || sessions[index].stepping() {
+        if sessions[index].stepping() {
             continue;
         }
-        let alone = !sessions
-            .iter()
-            .enumerate()
-            .any(|(other, runtime)| other != index && runtime.vacating.is_none());
-        let departing = sessions[index].settled_vacate(alone, Instant::now());
-        dirty |= Dirty::from(sessions[index].vacating.is_none());
-        let Some(Departing {
-            root,
-            destination,
-            gone,
-        }) = departing
-        else {
-            continue;
+        let (root, gone, moved) = if let Some(moving) = sessions[index].moving_out.take() {
+            let reserved = match moving.reserved.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    sessions[index].moving_out = Some(moving);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => Err(RESERVATION_ABANDONED.to_owned()),
+                Ok(reserved) => reserved,
+            };
+            dirty = Dirty::YES;
+            let MovingOut {
+                root, cwd, gone, ..
+            } = moving;
+            let moved = sessions[index].move_out_reserved(cwd.clone(), reserved, ctx);
+            (root, gone, Some((cwd, moved)))
+        } else {
+            if sessions[index].vacating.is_none() {
+                continue;
+            }
+            let alone = !sessions
+                .iter()
+                .enumerate()
+                .any(|(other, runtime)| other != index && runtime.vacating.is_none());
+            let departing = sessions[index].settled_vacate(alone, Instant::now());
+            dirty |= Dirty::from(sessions[index].vacating.is_none());
+            let Some(Departing {
+                root,
+                destination,
+                gone,
+            }) = departing
+            else {
+                continue;
+            };
+            match sessions[index].moving_to(&root, destination.as_deref()) {
+                Some(cwd) => match sessions[index].reserve_own_rebind() {
+                    Ok(reserved) => {
+                        sessions[index].moving_out = Some(MovingOut {
+                            root,
+                            cwd,
+                            gone,
+                            reserved,
+                        });
+                        continue;
+                    }
+                    Err(error) => (root, gone, Some((cwd, Err(error)))),
+                },
+                None => (root, gone, None),
+            }
         };
-        if let Some(cwd) = sessions[index].moving_to(&root, destination.as_deref()) {
-            match sessions[index].move_out(cwd.clone(), ctx) {
+        if let Some((cwd, moved)) = moved {
+            match moved {
                 Ok(saved) => {
                     answer_moved_once_stored(sessions[index].id(), cwd, saved, gone);
                     continue;
@@ -3130,6 +3209,7 @@ mod tests {
                 panic!("{NOT_RESET}");
             };
             runtime.start_new_session(fresh, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             let resume = pause(&ctx.storage_writer);
             answer_once_stored(request, free, &ctx);
             assert!(answer.is_empty(), "{ANSWERED_BEFORE_STORED}");
@@ -3195,6 +3275,7 @@ mod tests {
                 panic!("{NOT_RESET}");
             };
             runtime.start_new_session(fresh, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             answer_once_stored(request, free, &ctx);
             let answered_while_locked = answer.recv_timeout(LOCK_HELD_FOR).is_ok();
             let _ = catalog.send(());
@@ -3298,6 +3379,7 @@ mod tests {
 
             let started = Instant::now();
             runtime.start_new_session(fresh, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             let started_within = started.elapsed();
             let _ = catalog.send(());
 
@@ -3319,6 +3401,7 @@ mod tests {
             };
             let catalog = hold_catalog(&storage);
             runtime.start_new_session(fresh, &ctx);
+            runtime.finish_step(&ctx).unwrap();
             let _ = catalog.send(());
 
             ctx.releases.settle(replaced);
@@ -3439,6 +3522,7 @@ mod tests {
 
     mod vacate {
         use std::iter;
+        use std::mem;
         use std::path::PathBuf;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
@@ -3451,13 +3535,15 @@ mod tests {
         };
         use caudra_agent::worktree::CLOSING_WITHIN;
         use caudra_storage::sessions::{SessionDatabase, SessionLease};
+        use crossterm::event::Event;
         use flume::{Receiver, Sender, TryRecvError};
         use futures_lite::future;
         use smol::Timer;
 
+        use super::super::super::config_reload::tests::tab_roots_only;
         use super::super::super::tests::{
-            NO_BACKGROUND, TRANSITION_NOT_HELD, idle_runtime_with_background,
-            idle_runtime_with_context,
+            NO_BACKGROUND, TRANSITION_NOT_HELD, drive_while, idle_runtime_with_background,
+            idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
         };
         use super::super::super::{SessionRuntime, SpawnCtx};
         use super::super::{
@@ -3477,6 +3563,11 @@ mod tests {
         const NOT_CLOSED: &str = "a tab told to go must close";
         const NOT_FREED: &str = "a closed tab's lease must be free once the removal hears it left";
         const NOT_KEPT: &str = "a tab that moved keeps its session's lease";
+        const NOT_ADMITTED: &str = "a workflow never got into the tab's background tasks";
+        const MOVE_OUT_STALLED: &str =
+            "a tab moving out must not wait on the loop for its background tasks";
+        const KEY_TAKEN_WHILE_MOVING_OUT: &str = "a key pressed while a tab moves out waits";
+        const KEY_UNTAKEN_ONCE_MOVED: &str = "a key held while a tab moved out is taken";
         const NO_BOUNDARY: &str = "a tab that moved never opened its boundary";
         const AGREED_EARLY: &str = "a tab leaving its worktree agreed before its save landed";
         const RUNTIME_STARTS_NOT_HELD: &str = "a tab's runtime must hold the runs it starts on its own while the tab may leave, and let them go once it stays";
@@ -3534,6 +3625,19 @@ mod tests {
             for runtime in sessions {
                 runtime.handles.cancel();
             }
+        }
+
+        /// Runs [`vacate_tabs`] again once each tab moving out is held still, which it is off
+        /// the loop.
+        fn vacate_once_held(
+            sessions: &mut Vec<SessionRuntime>,
+            focused: &mut usize,
+            ctx: &SpawnCtx,
+        ) {
+            for runtime in sessions.iter_mut() {
+                runtime.wait_held(WAIT);
+            }
+            let _ = vacate_tabs(sessions, focused, ctx);
         }
 
         /// A tab asked at `asked_at` to leave `ROOT` by the deadline a
@@ -3734,6 +3838,7 @@ mod tests {
             let agreed = agreed.try_recv();
             let gone = order.go();
             let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            vacate_once_held(&mut sessions, &mut focused, &ctx);
             let gone = smol::block_on(gone);
 
             assert!(matches!(agreed, Ok(Ok(()))), "{NOT_AGREED}");
@@ -3907,6 +4012,7 @@ mod tests {
             let agreed = agreed.try_recv();
             let gone = order.go();
             let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            vacate_once_held(&mut sessions, &mut focused, &ctx);
             let gone = smol::block_on(gone);
 
             assert!(matches!(agreed, Ok(Ok(()))), "{NOT_AGREED}");
@@ -3938,6 +4044,71 @@ mod tests {
             stop(sessions);
         }
 
+        /// A tab told to go holds its background tasks still off the loop: while a workflow
+        /// admission holds them, the loop paints and holds the keys pressed, then the tab
+        /// moves and the loop takes them.
+        #[test]
+        fn a_tab_moving_out_never_waits_on_the_loop_for_its_background_tasks() {
+            let (runtime, ctx) = idle_runtime_with_background();
+            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let main = tempfile::tempdir().unwrap();
+            let destination = main.path().to_path_buf();
+            let tab = PathBuf::from(&runtime.app.state.session.cwd);
+            let mut sessions = vec![runtime];
+            let (order, leave) = Leave::pair();
+            let (reply, _agreed) = ControlReply::channel();
+            let deadline = Instant::now() + CLOSING_WITHIN;
+            sessions[0].vacate(
+                PathBuf::from(ROOT),
+                Some(destination.clone()),
+                deadline,
+                leave,
+                reply,
+            );
+            vacate_landed(&mut sessions[0]);
+            let mut focused = 0;
+            let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            let gone = order.go();
+            let admitted = smol::block_on(background.workflow_admission()).expect(NOT_ADMITTED);
+            let mut terminal = undrawn_terminal();
+            let mut event_loop =
+                quiet_event_loop(&mut terminal, sessions, ctx, tab_roots_only(&tab));
+
+            let _ = event_loop.advance_vacates();
+            let waiting = event_loop.sessions[0]
+                .moving_out
+                .as_ref()
+                .is_some_and(|moving| moving.reserved.is_empty());
+            event_loop.paint().unwrap();
+            event_loop.input.feed(Event::FocusGained);
+            while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+            let held = event_loop.input.receiver().len();
+            drop(admitted);
+
+            assert!(waiting, "{MOVE_OUT_STALLED}");
+            assert_eq!(held, 1, "{KEY_TAKEN_WHILE_MOVING_OUT}");
+            vacate_once_held(
+                &mut event_loop.sessions,
+                &mut event_loop.focused,
+                &event_loop.ctx,
+            );
+            let gone = smol::block_on(gone);
+            assert!(
+                matches!(&gone, Ok(Departed::Moved(cwd)) if *cwd == destination),
+                "{gone:?}"
+            );
+            drive_while(&mut event_loop, |event_loop| {
+                !event_loop.input.receiver().is_empty()
+            });
+            assert!(
+                event_loop.input.receiver().is_empty(),
+                "{KEY_UNTAKEN_ONCE_MOVED}"
+            );
+            stop(mem::take(&mut event_loop.sessions));
+        }
+
         /// A tab's move opens one boundary, which names where it moved, so
         /// a host showing the tab tells its clients once.
         #[test]
@@ -3951,6 +4122,7 @@ mod tests {
             let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
             let gone = order.go();
             let _ = vacate_tabs(&mut sessions, &mut focused, &ctx);
+            vacate_once_held(&mut sessions, &mut focused, &ctx);
             let gone = smol::block_on(gone);
             let boundary = smol::block_on(future::or(
                 async {

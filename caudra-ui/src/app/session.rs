@@ -113,6 +113,20 @@ impl ClientStateSink {
         self.send(state, ControlReply::ignored());
     }
 
+    /// [`Self::offer`] at once, answered as [`Self::save`] is: `None` when the runtime holds
+    /// `state` already.
+    fn offer_answered(&mut self, mut state: ClientState) -> Option<SaveAcknowledgment> {
+        self.keep_once_kept(&mut state);
+        if self
+            .offered
+            .as_ref()
+            .is_some_and(|(offered, _)| *offered == state)
+        {
+            return None;
+        }
+        Some(self.save(state))
+    }
+
     /// Hands the runtime `state` at once, answered once a save holding it, and every save the
     /// runtime queued before it, is stored.
     fn save(&mut self, mut state: ClientState) -> SaveAcknowledgment {
@@ -784,6 +798,17 @@ impl App {
     #[cfg(test)]
     pub(crate) fn offer_answered(&mut self) -> SaveAcknowledgment {
         self.store_answered(Arc::clone(&self.state.session), false)
+    }
+
+    /// The client state a checkpoint offers, handed to a runtime that writes the record at
+    /// once and answered once stored: `None` when the runtime holds it already, or writes no
+    /// record. An exit waits on it, since the runtime's last save takes the state offered last.
+    pub(crate) fn offer_final_state(&mut self) -> Option<SaveAcknowledgment> {
+        if !self.update_record() {
+            return None;
+        }
+        let state = self.client_state();
+        self.client_state_sink.as_mut()?.offer_answered(state)
     }
 
     fn store_answered(
