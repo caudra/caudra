@@ -34,6 +34,7 @@ export const PANELS = {
   docs: { label: "Docs", icon: BookOpenIcon },
 } as const
 const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "tasks"]
+const PANEL_BUTTON = "min-h-9 min-w-9 rounded-none pointer-coarse:min-h-11 pointer-coarse:min-w-11"
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
 
 function PanelNavigation({ phone = false }: { phone?: boolean }) {
@@ -51,7 +52,7 @@ function PanelTab({ id, phone, current, select }: { id: PanelSelection; phone: b
   const text = useRef<HTMLSpanElement>(null)
   const [tip, setTip] = useState(false)
   const tab = <button aria-label={phone ? undefined : label} aria-current={current ? "page" : undefined} onClick={select}
-    className={`flex min-h-11 min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "flex-1 flex-col py-2" : "shrink-0 border-b-2"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
+    className={`flex min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "min-h-11 flex-1 flex-col py-2" : "min-h-9 shrink-0 border-b-2 pointer-coarse:min-h-11"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
     <Icon className={phone ? "size-4" : "size-4 @min-[25rem]:@max-[33rem]:hidden"} /><span ref={text} className={phone ? undefined : "@max-[25rem]:hidden"}>{label}</span>
   </button>
   if (phone) return tab
@@ -70,8 +71,8 @@ function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workb
   return <section aria-label="Workspace panel" className="flex h-full min-h-0 min-w-0 flex-col">
     <div className="@container flex shrink-0 border-b">
       {phone ? <h2 className="flex min-w-0 flex-1 items-center px-3 text-sm font-medium">{PANELS[panel].label}</h2> : <PanelNavigation />}
-      {isHelpTopic(panel) && <HelpButton topic={panel} label={PANELS[panel].label} className="min-h-11 min-w-11 rounded-none" />}
-      <Button className="min-h-11 min-w-11 rounded-none" variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
+      {isHelpTopic(panel) && <HelpButton topic={panel} label={PANELS[panel].label} className={PANEL_BUTTON} />}
+      <Button className={PANEL_BUTTON} variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
     </div>
     {workbenchLoaded && <div className={isWorkbenchPanel(panel) ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
       <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>

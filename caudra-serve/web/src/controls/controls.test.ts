@@ -59,7 +59,7 @@ function rendered(store: AppStore, element: ReactElement): string {
 test("a headless session offers no session controls", async () => {
   const [store] = await opened(listing(HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES))
 
-  expect(rendered(store, createElement(SessionControls, { sessionId: SESSION }))).toBe("")
+  expect(rendered(store, createElement(SessionControls, { sessionId: SESSION, open: () => undefined }))).toBe("")
   const panel = rendered(store, createElement(ControlsPanel, { sessionId: SESSION, close: () => undefined }))
   for (const section of ADOPTED_SECTIONS) expect(panel).not.toContain(section)
 })

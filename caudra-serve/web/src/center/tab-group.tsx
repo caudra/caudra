@@ -81,7 +81,7 @@ const ZONE_CLASS: Record<DropZone, string> = {
 const COARSE_POINTER = "(pointer: coarse)"
 const MIDDLE_BUTTON = 1
 const TAB_ACTION =
-  "flex min-h-9 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"
+  "flex min-h-8.5 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"
 const FOCUS_STEP: Record<string, (index: number, count: number) => number> = {
   ArrowLeft: (index, count) => (index - 1 + count) % count,
   ArrowRight: (index, count) => (index + 1) % count,
@@ -343,7 +343,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
               event.preventDefault()
               close([id])
             }}
-            className="flex min-h-9 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
+            className="flex min-h-8.5 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
             aria-label={waiting ? `${face.label}, ${attachmentsWaiting(waiting)}` : undefined}
             title={face.title}
             data-preview={preview || undefined}

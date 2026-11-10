@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -9,12 +9,20 @@ import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
 
 const exec = promisify(execFile)
 const WIDTH_SLACK_PX = 1
+const BANNER_LINE_PX = 34
+const CHAT_HEADER_ROW_PX = 40
 
-test("a wide screen has no top bar: the sidebar holds the page's buttons and collapses to a rail of them", async ({ page }, info) => {
+/** Signs in, returning the project the server runs in. */
+async function signIn(page: Page): Promise<string> {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  return runtime.project
+}
+
+test("a wide screen has no top bar: the sidebar holds the page's buttons and collapses to a rail of them", async ({ page }, info) => {
+  await signIn(page)
   const brand = page.getByRole("heading", { name: "Caudra", exact: true })
   await expect(brand.locator("img")).toBeVisible()
   if (page.viewportSize()!.width < PHONE_LAYOUT_PX) {
@@ -69,4 +77,34 @@ test("a wide screen has no top bar: the sidebar holds the page's buttons and col
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-layout.png`), animations: "disabled" })
   await tabs.getByRole("button", { name: "Close right panel", exact: true }).click()
   await expect(page.getByRole("navigation", { name: "Right panel", exact: true })).toBeHidden()
+})
+
+test("an unreachable server says so above the workspace, on one line where the screen is wide", async ({ page }, info) => {
+  await signIn(page)
+  await page.route("**/api/**", (route) => route.abort())
+  await page.reload()
+  const banner = page.getByRole("alert").filter({ hasText: "The Caudra server is unreachable" })
+  await expect(banner).toContainText("This page reconnects once the server runs again.")
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-unreachable.png`), animations: "disabled" })
+  const box = (await banner.boundingBox())!
+  expect(box.width).toBe(page.viewportSize()!.width)
+  if (box.width >= PHONE_LAYOUT_PX) expect(box.height).toBeLessThanOrEqual(BANNER_LINE_PX)
+})
+
+test("a session's header is one row, and the tab rows beside it are level", async ({ page }) => {
+  test.skip(page.viewportSize()!.width < PHONE_LAYOUT_PX, "a phone wraps the header and has no right panel")
+  const project = await signIn(page)
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(project)
+  await page.getByTestId("new-session").click()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+  const height = async (locator: Locator) => (await locator.boundingBox())!.height
+  const header = page.locator(".chat-header")
+  expect(await height(header)).toBeLessThanOrEqual(CHAT_HEADER_ROW_PX)
+
+  await page.getByRole("button", { name: "Open right panel", exact: true }).click()
+  const panelTabs = page.getByRole("navigation", { name: "Right panel", exact: true })
+  await expect(panelTabs).toBeVisible()
+  expect(await height(header)).toBeLessThanOrEqual(CHAT_HEADER_ROW_PX)
+  expect(await height(panelTabs)).toBe(await height(page.getByTestId("main-tabs")))
 })

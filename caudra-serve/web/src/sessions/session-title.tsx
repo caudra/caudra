@@ -17,12 +17,14 @@ export function SessionTitle({
   const [editing, setEditing] = useState(false)
   const name = title || "New session"
   return editing ? (
-    <Suspense fallback={<p className="text-sm">{name}</p>}>
-      <RenameSession
-        session={{ id, cwd: cwd ?? "", title, name }}
-        close={() => setEditing(false)}
-      />
-    </Suspense>
+    <div className="min-w-0 flex-1 basis-60">
+      <Suspense fallback={<p className="text-sm">{name}</p>}>
+        <RenameSession
+          session={{ id, cwd: cwd ?? "", title, name }}
+          close={() => setEditing(false)}
+        />
+      </Suspense>
+    </div>
   ) : (
     <div className="flex min-w-0 items-center gap-1">
       <p className="truncate text-sm font-medium" data-testid="session-title">
