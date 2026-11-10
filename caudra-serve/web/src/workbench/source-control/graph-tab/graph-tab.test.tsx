@@ -86,7 +86,7 @@ async function mount(commit?: string) {
     graph: mock(async () => GRAPH),
     commitDetail: mock(async (id: string) => detailOf(id)),
   }
-  const workbench = { status: null, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
@@ -169,6 +169,19 @@ test("the sidebar graph's View as List lists the open graph tab's files flat too
 
   expect(folders()).toHaveLength(0)
   expect(details()!.querySelector('[aria-label="View as Tree"]')).not.toBeNull()
+})
+
+test("a commit's file in the details opens as it is now, unless the working tree lacks it", async () => {
+  const { store } = await mount()
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+  const openFile = (path: string) => details()!.querySelector<HTMLButtonElement>(`button[aria-label="Open File ${path}"]`)!
+
+  expect(openFile("src/b.ts").disabled).toBe(true)
+  await act(async () => openFile("a.ts").click())
+
+  const tab = { kind: "file" as const, ...WORKTREE, path: "a.ts" }
+  expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
+  expect(store.getState().revealPath[KEY]?.path).toBe("a.ts")
 })
 
 test("Enter on a selected commit opens its first file's diff", async () => {

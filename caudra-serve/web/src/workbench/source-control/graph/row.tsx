@@ -1,6 +1,6 @@
 import type { ReactNode } from "react"
 import { cn } from "cn"
-import { CloudIcon, CopyIcon, GitBranchIcon, TagIcon } from "lucide-react"
+import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, TagIcon } from "lucide-react"
 
 import { FileTypeIcon } from "@/components/file-icon"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
@@ -8,9 +8,10 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { SHORT_HASH } from "../../model"
 import type { CommitDetail } from "../../schema"
-import type { ChangeRow } from "../model"
-import { Chevron, StatusLetter } from "../parts"
-import { commitMessage, type CommitActions } from "./actions"
+import type { ChangeRow, Status } from "../model"
+import { Action, Chevron, ON_HOVER, StatusLetter } from "../parts"
+import { NOT_IN_WORKTREE } from "../working-tree"
+import { commitMessage, copy, type CommitActions, type FileCommands } from "./actions"
 import { badgeRefs, relativeTime, type Ref } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphItem } from "./use-graph"
@@ -124,17 +125,42 @@ export function sum(detail: CommitDetail, key: "additions" | "deletions"): numbe
   return detail.files.reduce((total, file) => total + (file.stats?.[key] ?? 0), 0)
 }
 
+/** Opens a commit's file as it is now, shown on hover, unless the working tree lacks it. */
+export function OpenFileAction({ path, commands }: { path: string; commands: FileCommands }) {
+  return <span className={ON_HOVER} onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
+    <Action label={`Open File ${path}`} reason={commands.present(path) ? null : NOT_IN_WORKTREE} onClick={() => commands.openFile(path)}><FileIcon /></Action>
+  </span>
+}
+
+/** A commit's file, whose change opens on click and whose commands open on right-click. */
+export function CommitFileMenu({ file, commands, children }: { file: { path: string; status: Status }; commands: FileCommands; children: ReactNode }) {
+  return <ContextMenu>
+    <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+    <ContextMenuContent className="w-52">
+      <ContextMenuItem onSelect={() => commands.openChanges(file.path, true)}>Open Changes</ContextMenuItem>
+      <ContextMenuItem disabled={!commands.present(file.path)} onSelect={() => commands.openFile(file.path)}>Open File</ContextMenuItem>
+      <ContextMenuItem disabled={file.status === "D"} onSelect={() => commands.openAt(file.path)}>Open File at {commands.revision.slice(0, SHORT_HASH)}</ContextMenuItem>
+      <ContextMenuSeparator />
+      <ContextMenuItem onSelect={() => copy(file.path, "Path")}>Copy Path</ContextMenuItem>
+    </ContextMenuContent>
+  </ContextMenu>
+}
+
 /** A file of an expanded commit, `indent` pixels past the commit's lanes, which run beside it. */
-export function CommitFileRow({ row, lanes, indent, open }: { row: Extract<ChangeRow, { kind: "file" }>; lanes: LaneLines; indent: number; open: (pin: boolean) => void }) {
-  return <div role="treeitem" aria-level={row.depth + 2} tabIndex={0} aria-label={`${row.path}, ${row.status}`} title={row.path} className={TREE_ROW}
-    onClick={() => open(false)} onDoubleClick={() => open(true)} onKeyDown={event => { if (event.key === "Enter") open(true) }}>
-    <Lanes {...lanes} />
-    <span style={{ width: indent }} className="shrink-0" />
-    <FileTypeIcon path={row.path} />
-    <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
-    <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{row.directory}</span>
-    <StatusLetter status={row.status} />
-  </div>
+export function CommitFileRow({ row, lanes, indent, commands }: { row: Extract<ChangeRow, { kind: "file" }>; lanes: LaneLines; indent: number; commands: FileCommands }) {
+  const open = (pin: boolean) => commands.openChanges(row.path, pin)
+  return <CommitFileMenu file={row} commands={commands}>
+    <div role="treeitem" aria-level={row.depth + 2} tabIndex={0} aria-label={`${row.path}, ${row.status}`} title={row.path} className={cn(TREE_ROW, "group/row")}
+      onClick={() => open(false)} onDoubleClick={() => open(true)} onKeyDown={event => { if (event.key === "Enter") open(true) }}>
+      <Lanes {...lanes} />
+      <span style={{ width: indent }} className="shrink-0" />
+      <FileTypeIcon path={row.path} />
+      <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
+      <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{row.directory}</span>
+      <OpenFileAction path={row.path} commands={commands} />
+      <StatusLetter status={row.status} />
+    </div>
+  </CommitFileMenu>
 }
 
 /** A folder of an expanded commit's files, which folds them away. */

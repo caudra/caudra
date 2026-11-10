@@ -1,6 +1,8 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 
+import { tabId, worktreeKey } from "@/center/model"
+import { SELF_NODE } from "@/lib/node"
 import type { GitRefs, GitStatus } from "../schema"
 import { CHANGES_VIEW } from "./file-view"
 import { mountSourceControl, unmountAll } from "./testing"
@@ -16,6 +18,7 @@ const STATUS: GitStatus = {
 const REFS: GitRefs = { branches: [{ name: "main", target: "c1" }], remotes: [], tags: [], current: "main", upstream: null, remote_names: ["origin"] }
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const MESSAGE = "fix: the thing"
+const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 
 afterEach(() => { unmountAll(); localStorage.clear() })
 
@@ -27,8 +30,7 @@ async function mount(status: GitStatus) {
     stage: mock(async (_paths: string[]) => undefined),
     commit: mock(async (_message: string, _amend?: boolean) => COMMAND),
   }
-  await mountSourceControl(client, status)
-  return client
+  return { client, ...await mountSourceControl(client, status) }
 }
 
 const region = (name: string) => document.querySelector<HTMLElement>(`section[aria-label="${name}"]`)
@@ -64,8 +66,25 @@ test("changes show in folders unless the stored view is a list", async () => {
   expect(region("Changes")!.querySelector('[aria-label="Git status M src/app/main.ts"]')!.textContent).toContain("src/app")
 })
 
+test.each([["Staged Changes", "a.ts"], ["Changes", "src/app/main.ts"]])("Open File in %s opens %s and selects it in Files", async (group, path) => {
+  const { store, router } = await mount(STATUS)
+
+  await act(async () => region(group)!.querySelector<HTMLButtonElement>(`button[aria-label="Open File ${path}"]`)!.click())
+
+  const tab = { kind: "file" as const, ...WORKTREE, path }
+  expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
+  expect(store.getState().revealPath[worktreeKey(WORKTREE)]?.path).toBe(path)
+  expect(router.state.location.search).toMatchObject({ panel: "files" })
+})
+
+test("Open File is off for a deleted file", async () => {
+  await mount({ ...STATUS, unstaged: [{ path: "gone.ts", status: "D" }] })
+
+  expect(button("Open File gone.ts")!.disabled).toBe(true)
+})
+
 test("stage sends the file's path", async () => {
-  const client = await mount(STATUS)
+  const { client } = await mount(STATUS)
 
   await act(async () => button("Stage src/app/main.ts")!.click())
 
@@ -73,7 +92,7 @@ test("stage sends the file's path", async () => {
 })
 
 test("commit waits for a message and then commits it", async () => {
-  const client = await mount(STATUS)
+  const { client } = await mount(STATUS)
   expect(commitButton().disabled).toBe(true)
 
   await act(async () => type(MESSAGE))

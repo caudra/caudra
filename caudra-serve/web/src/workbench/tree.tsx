@@ -25,8 +25,9 @@ const ROW_HEIGHT = 24
 const TOUCH_ROW_HEIGHT = 44
 const TREE_MOVES = new Map<string, number | "first" | "last">([["ArrowDown", 1], ["ArrowUp", -1], ["Home", "first"], ["End", "last"]])
 
-/** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds. */
-export function FileTree({ hosted: { worktree, client, workbench }, current }: { hosted: HostedWorkbench; current: string | null }) {
+/** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds.
+ * A reveal request expands the folders above its file, then selects and scrolls to it once the tree is `shown`. */
+export function FileTree({ hosted: { worktree, client, workbench }, current, shown }: { hosted: HostedWorkbench; current: string | null; shown: boolean }) {
   const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored } = workbench
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
@@ -56,6 +57,25 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
   const activeIndex = Math.max(0, rows.findIndex(row => row.path === active))
   const virtualItems = virtualizer.getVirtualItems()
   const activeShown = virtualItems.some(item => item.index === activeIndex)
+  const request = useApp(state => state.revealPath[keyOf(worktree)])
+  const [revealed, setRevealed] = useState(0)
+  const [revealing, setRevealing] = useState<string | null>(null)
+  if (request && request.nonce !== revealed) { setRevealed(request.nonce); setRevealing(request.path) }
+  useEffect(() => {
+    if (revealing === null) return
+    const folders = ancestors(revealing)
+    setExpanded(previous => new Set([...previous, ...folders]))
+    for (const folder of folders) if (!Object.hasOwn(children, folder)) void loadChildren(folder)
+  }, [revealing])
+  useEffect(() => {
+    if (revealing === null || !shown) return
+    const index = rows.findIndex(row => row.path === revealing)
+    if (index >= 0) {
+      setActive(revealing)
+      virtualizer.scrollToIndex(index, { align: "center" })
+      setRevealing(null)
+    } else if (["", ...ancestors(revealing)].every(folder => Object.hasOwn(children, folder) && (!folder || expanded.has(folder)))) setRevealing(null)
+  })
   const focusRow = (index: number) => {
     const target = Math.max(0, Math.min(rows.length - 1, index))
     if (!rows[target]) return
@@ -152,4 +172,10 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
     </div>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </div>
+}
+
+/** The folders above `path`, outermost first. */
+function ancestors(path: string): string[] {
+  const parts = path.split("/").slice(0, -1)
+  return parts.map((_, index) => parts.slice(0, index + 1).join("/"))
 }

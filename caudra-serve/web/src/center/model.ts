@@ -24,7 +24,8 @@ export interface WorktreeRef {
   worktree: string
 }
 
-export type DiffTarget = "working" | "staged" | "commit"
+/** What a diff tab compares, or, for `revision`, the file as a commit left it, read-only. */
+export type DiffTarget = "working" | "staged" | "commit" | "revision"
 
 export type CenterTab =
   | { kind: "chat" }
@@ -32,7 +33,7 @@ export type CenterTab =
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
   | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string }
   | ({ kind: "file"; path: string } & WorktreeRef)
-  /** A commit diff names the commit as its `revision`. */
+  /** A commit diff, or a file at a commit, names the commit as its `revision`. */
   | ({ kind: "diff"; path: string; target: DiffTarget; revision?: string } & WorktreeRef)
   | ({ kind: "graph" } & WorktreeRef)
 
@@ -376,7 +377,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("file"), ...worktreeFields }),
-  z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit"]), revision: z.string().regex(/^[0-9a-f]+$/).optional() }),
+  z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit", "revision"]), revision: z.string().regex(/^[0-9a-f]+$/).optional() }),
   z.strictObject({ kind: z.literal("graph"), ...worktreeRefFields }),
 ])
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>

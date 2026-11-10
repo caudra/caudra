@@ -22,7 +22,8 @@ import { worktreeRefOf } from "../../use-worktree"
 import { syncState } from "../model"
 import { Action, GitOutputPanel } from "../parts"
 import { gitMoved, remoteActions, useGitRunner, useRefs } from "../use-git"
-import { commitActions } from "../graph/actions"
+import { useInWorktree } from "../working-tree"
+import { commitActions, fileCommands } from "../graph/actions"
 import { ROW_HEIGHT, rowGraph } from "../graph/lanes"
 import { AUTO_SOURCE, SourceMenu, sourceLabel } from "../graph/source-menu"
 import { OVERSCAN, useGraph, type GraphItem } from "../graph/use-graph"
@@ -78,6 +79,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const selected = found < 0 ? null : found
   const item = selected === null ? null : graph.items[selected]!
   const detail = useCommitDetail(client, item?.commit?.id ?? null)
+  const present = useInWorktree(workbench, detail?.kind === "ready" ? detail.detail.files.map(file => file.path) : [])
   const [search, setSearch] = useState<Search>({ query: "", caseSensitive: false })
   const [jump, setJump] = useState(false)
   const matches = useMemo(() => searchMatches(graph.items, search), [graph.items, search])
@@ -122,12 +124,11 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     if (target !== null) select(target, "center")
   }
   const toggleDetails = () => { if (details.current?.isCollapsed()) details.current.expand(); else details.current?.collapse() }
-  const openFile = (commit: string, path: string, pin: boolean) => openInTab.diff(worktreeRefOf(worktree), path, "commit", { pin, revision: commit })
   const activate = (index: number) => {
     select(index)
     const commit = graph.items[index]?.commit
     const first = index === selected && detail?.kind === "ready" ? detail.detail.files[0] : undefined
-    if (commit && first) openFile(commit.id, first.path, true)
+    if (commit && first) openInTab.diff(worktreeRefOf(worktree), first.path, "commit", { pin: true, revision: commit.id })
     else if (details.current?.isCollapsed()) details.current.expand()
   }
   const markerLabel = (marker: GraphItem) => marker.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
@@ -180,7 +181,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizableHandle aria-label="Resize commit details" />
       <ResizablePanel id="details" panelRef={details} defaultSize="35%" minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">
         <DetailPane item={item} detail={detail} upstream={graph.upstream?.name ?? null} close={() => select(null)}
-          select={commit => setPending(commit)} open={(path, pin) => { if (item?.commit) openFile(item.commit.id, path, pin) }} />
+          select={commit => setPending(commit)} commands={item?.commit ? fileCommands(openInTab, worktreeRefOf(worktree), item.commit.id, present) : null} />
       </ResizablePanel>
     </ResizablePanelGroup>
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}

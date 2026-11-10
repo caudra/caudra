@@ -11,12 +11,14 @@ import { changedFiles, errorMessage, SHORT_HASH } from "./model"
 import { useOpenInTab } from "./open"
 import type { FileDiff } from "./schema"
 
+const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
 type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; value: FileDiff }
 type DiffTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "diff" }> }
 
 /** A changed file's diff in a tab, against the index when staged. A commit's
- * diff steps through that commit's files. */
+ * diff steps through that commit's files, and so does a file at a commit,
+ * which shows read-only as the commit left it. */
 export default function DiffTab(props: DiffTabProps) {
   return <HostedTab id={props.id} tab={props.tab}>{hosted => <Diff {...props} hosted={hosted} />}</HostedTab>
 }
@@ -24,7 +26,8 @@ export default function DiffTab(props: DiffTabProps) {
 function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hosted: HostedWorkbench }) {
   const { path, target, revision } = tab
   const staged = target === "staged"
-  const commit = target === "commit"
+  const atRevision = target === "revision"
+  const commit = target === "commit" || atRevision
   const smallScreen = useSmallScreen()
   const replace = useApp(state => state.replaceCenterTab)
   const open = useOpenInTab()
@@ -49,7 +52,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   useEffect(() => {
     let disposed = false
     setDiff({ kind: "loading" })
-    void client.diff(commit ? { path, target, revision: revision ?? "" } : { path, target }).then(value => { if (!disposed) setDiff({ kind: "ready", value }) }).catch(error => { if (!disposed) setDiff({ kind: "error", error: errorMessage(error) }) })
+    void client.diff(commit ? { path, target: "commit", revision: revision ?? "" } : { path, target }).then(value => { if (!disposed) setDiff({ kind: "ready", value }) }).catch(error => { if (!disposed) setDiff({ kind: "error", error: errorMessage(error) }) })
     return () => { disposed = true }
   }, [client, path, target, revision, moved, entry])
   const stage = async () => {
@@ -63,17 +66,18 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   }
   return <>
     <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
-      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={path}><span className="font-mono">{path}</span> · {commit ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : "Working tree"}</span>
+      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={path}><span className="font-mono">{path}</span> · {atRevision ? `At ${revision?.slice(0, SHORT_HASH)}, read-only` : commit ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : "Working tree"}</span>
       {!commit && <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>}
       <button className="wb-action" onClick={() => open.file(tab, path)}>Open file</button>
-      {!smallScreen && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>{split ? "Unified" : "Split"}</button>}
+      {!smallScreen && !atRevision && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>{split ? "Unified" : "Split"}</button>}
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous changed file" disabled={index <= 0} onClick={() => show(files[index - 1]!)}><ChevronLeftIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next changed file" disabled={index < 0 || index >= files.length - 1} onClick={() => show(files[index + 1]!)}><ChevronRightIcon /></Button>
     </div>
     {error && <p role="alert" className="wb-error">{error}</p>}
     {diff.kind === "loading" ? <p className="wb-empty">Loading diff…</p>
       : diff.kind === "error" ? <p role="alert" className="wb-error">{diff.error}</p>
-      : diff.value.binary ? <p className="wb-empty">Binary file changed. A text diff is not available.</p>
+      : diff.value.binary ? <p className="wb-empty">{atRevision ? "Binary file. A text view is not available." : "Binary file changed. A text diff is not available."}</p>
+      : atRevision ? <Suspense fallback={<p className="wb-empty">Loading file…</p>}><CodeEditor path={path} value={diff.value.new} line={1} reveal={0} /></Suspense>
       : diff.value.old === diff.value.new ? <p className="wb-empty">No changes in this file.</p>
       : <Suspense fallback={<p className="wb-empty">Loading diff…</p>}><DiffView path={path} old={diff.value.old} next={diff.value.new} split={!smallScreen && split} /></Suspense>}
   </>

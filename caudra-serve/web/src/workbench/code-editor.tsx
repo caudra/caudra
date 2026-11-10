@@ -8,8 +8,8 @@ import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
 
-/** `reveal` scrolls to `line` again whenever it changes. */
-type Props = { path: string; value: string; line: number; reveal: number; onChange: (value: string) => void; save: () => void }
+/** `reveal` scrolls to `line` again whenever it changes. Without `onChange` the text is read-only. */
+type Props = { path: string; value: string; line: number; reveal: number; onChange?: (value: string) => void; save?: () => void }
 
 async function language(path: string) {
   const extension = path.split(".").at(-1)?.toLowerCase()
@@ -39,19 +39,19 @@ export default function CodeEditor(props: Props) {
     const editor = new EditorView({ parent: host.current, state: EditorState.create({
       doc: current.current.value,
       extensions: [
-        EditorView.cspNonce.of(getNonce() ?? ""), lineNumbers(), history(), drawSelection(), highlightActiveLine(),
+        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), history(), drawSelection(), highlightActiveLine(),
         indentOnInput(), bracketMatching(), highlight.of(highlighting()), EditorView.lineWrapping,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
-        keymap.of([{ key: "Mod-s", run: () => { current.current.save(); return true } }, ...defaultKeymap, ...historyKeymap, indentWithTab]),
+        keymap.of([{ key: "Mod-s", run: () => { current.current.save?.(); return true } }, ...defaultKeymap, ...historyKeymap, indentWithTab]),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
         EditorView.domEventHandlers({ beforeinput(event, view) {
-          if (!event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.main.empty) return false
+          if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.main.empty) return false
           // Native selection replacement copies syntax colors into inline styles blocked by CSP.
           event.preventDefault()
           view.dispatch(view.state.replaceSelection(event.data), { userEvent: "input.type", scrollIntoView: true })
           return true
         } }),
-        EditorView.updateListener.of(update => { if (update.docChanged) current.current.onChange(update.state.sliceDoc()) }),
+        EditorView.updateListener.of(update => { if (update.docChanged) current.current.onChange?.(update.state.sliceDoc()) }),
         EditorView.theme({
           "&": { height: "100%", backgroundColor: "var(--background)", color: "var(--foreground)" },
           ".cm-scroller": { overflow: "auto", overscrollBehavior: "contain", fontFamily: "var(--font-mono)", lineHeight: "1.6" },

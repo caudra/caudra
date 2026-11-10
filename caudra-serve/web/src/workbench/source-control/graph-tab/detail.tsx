@@ -10,10 +10,10 @@ import type { CommitDetail } from "../../schema"
 import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
 import { changeRows } from "../model"
 import { Action, Chevron, INDENT, StatusLetter } from "../parts"
-import { copy } from "../graph/actions"
+import { copy, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
-import { Badge, sum } from "../graph/row"
+import { Badge, CommitFileMenu, OpenFileAction, sum } from "../graph/row"
 import type { GraphItem } from "../graph/use-graph"
 
 const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
@@ -53,11 +53,12 @@ type DetailPaneProps = {
   upstream: string | null
   close: () => void
   select: (id: string) => void
-  open: (path: string, pin: boolean) => void
+  /** What the selected commit's files do, once it is a commit. */
+  commands: FileCommands | null
 }
 
 /** The selected commit: its message, author, date, hash, parents, refs and files. */
-export function DetailPane({ item, detail, upstream, close, select, open }: DetailPaneProps) {
+export function DetailPane({ item, detail, upstream, close, select, commands }: DetailPaneProps) {
   if (!item) return <p className="wb-empty">Select a commit to see its details.</p>
   const { commit, row } = item
   const header = (title: string) => <div className="flex h-8 shrink-0 items-center gap-1 border-b pr-1 pl-3">
@@ -99,7 +100,7 @@ export function DetailPane({ item, detail, upstream, close, select, open }: Deta
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
       {detail?.kind === "error" ? <p role="alert" className="text-xs text-destructive">{detail.error}</p>
-        : detail?.kind === "ready" ? <Files detail={detail.detail} open={open} />
+        : detail?.kind === "ready" && commands ? <Files detail={detail.detail} commands={commands} />
         : <p role="status" className="text-xs text-muted-foreground">Loading files…</p>}
     </div>
   </section>
@@ -109,7 +110,7 @@ function FileStats({ stats }: { stats: CommitDetail["files"][number]["stats"] })
   return stats && <span className="shrink-0 text-xs tabular-nums"><span className="text-(--git-added)">+{stats.additions}</span> <span className="text-destructive">−{stats.deletions}</span></span>
 }
 
-function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pin: boolean) => void }) {
+function Files({ detail, commands }: { detail: CommitDetail; commands: FileCommands }) {
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const stats = new Map(detail.files.map(file => [file.path, file.stats]))
@@ -125,15 +126,19 @@ function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pi
     </div>
     <div role="list" aria-label="Changed files" className="-mx-3 my-1">
       {changeRows(detail.files, tree, closed).map(row => row.kind === "file"
-        ? <button key={row.path} role="listitem" title={row.path} aria-label={`${row.path}, ${row.status}`} onClick={() => open(row.path, false)} onDoubleClick={() => open(row.path, true)}
-          className="flex h-[22px] w-full min-w-0 cursor-default items-center gap-1.5 pr-3 text-left hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" style={{ paddingLeft: 12 + row.depth * INDENT }}>
-          <FileTypeIcon path={row.path} />
-          <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
-          {row.directory && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
-          <span className="flex-1" />
-          <FileStats stats={stats.get(row.path) ?? null} />
-          <StatusLetter status={row.status} />
-        </button>
+        ? <CommitFileMenu key={row.path} file={row} commands={commands}>
+          <div role="listitem" tabIndex={0} title={row.path} aria-label={`${row.path}, ${row.status}`} onClick={() => commands.openChanges(row.path, false)} onDoubleClick={() => commands.openChanges(row.path, true)}
+            onKeyDown={event => { if (event.key === "Enter") commands.openChanges(row.path, true) }}
+            className="group/row flex h-[22px] w-full min-w-0 cursor-default items-center gap-1.5 pr-3 text-left outline-none hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" style={{ paddingLeft: 12 + row.depth * INDENT }}>
+            <FileTypeIcon path={row.path} />
+            <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
+            {row.directory && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
+            <span className="flex-1" />
+            <OpenFileAction path={row.path} commands={commands} />
+            <FileStats stats={stats.get(row.path) ?? null} />
+            <StatusLetter status={row.status} />
+          </div>
+        </CommitFileMenu>
         : <button key={row.path} role="listitem" aria-expanded={row.open} title={row.path} onClick={() => setClosed(previous => { const next = new Set(previous); if (!next.delete(row.path)) next.add(row.path); return next })}
           className="flex h-[22px] w-full min-w-0 cursor-default items-center gap-1 pr-3 text-left hover:bg-accent" style={{ paddingLeft: 12 + row.depth * INDENT }}>
           <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
@@ -141,6 +146,6 @@ function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pi
     </div>
     {count === 0 && <p className="text-xs text-muted-foreground">No files changed.</p>}
     {detail.truncated && <p className="text-xs text-muted-foreground">More files changed than shown.</p>}
-    {first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => open(first.path, true)}>Open All Changes</Button>}
+    {first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first.path, true)}>Open All Changes</Button>}
   </div>
 }

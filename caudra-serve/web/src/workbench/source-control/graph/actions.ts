@@ -1,9 +1,11 @@
 import { toast } from "sonner"
 
+import type { WorktreeRef } from "@/center/model"
 import { copyText } from "@/lib/clipboard"
 import type { workbenchClient } from "../../client"
 import type { ActionDialog } from "../../dialogs"
 import { SHORT_HASH } from "../../model"
+import type { useOpenInTab } from "../../open"
 import type { GitRunner } from "../use-git"
 import type { GraphCommit } from "./use-graph"
 
@@ -16,6 +18,26 @@ export type CommitActions = {
   cherryPick: () => void
   /** Opens the graph tab at the commit, from where the graph tab is not. */
   showInGraph?: () => void
+}
+
+/** What a commit's file offers: its change in the commit `revision`, the
+ * file as it is now when `present` there, or the file as the commit left it. */
+export type FileCommands = {
+  revision: string
+  openChanges: (path: string, pin: boolean) => void
+  openFile: (path: string) => void
+  openAt: (path: string) => void
+  present: (path: string) => boolean
+}
+
+export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktree: WorktreeRef, revision: string, present: (path: string) => boolean): FileCommands {
+  return {
+    revision,
+    openChanges: (path, pin) => openInTab.diff(worktree, path, "commit", { pin, revision }),
+    openFile: path => openInTab.reveal(worktree, path),
+    openAt: path => openInTab.diff(worktree, path, "revision", { pin: true, revision }),
+    present,
+  }
 }
 
 export function copy(text: string, what: string) {

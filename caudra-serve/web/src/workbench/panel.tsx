@@ -53,7 +53,7 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
     {workbench.watch && <p role="status" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">{workbench.watch}</p>}
     {workbench.backupFailed && <p role="alert" className="wb-error">Browser draft backup is unavailable. Save your edits before reloading or changing the window layout.</p>}
     {workbench.error && <div className="flex shrink-0 items-center border-b"><p role="alert" className="wb-error min-w-0 flex-1">{workbench.error}</p><button className="wb-action" onClick={() => { void workbench.refresh() }}>Retry</button></div>}
-    <div className={panel === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="workbench-files"><FileTree hosted={hosted} current={shownFile} /></div>
+    <div className={panel === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="workbench-files"><FileTree hosted={hosted} current={shownFile} shown={panel === "files"} /></div>
     <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} /></div>
     {picker && <Suspense fallback={null}><Picker kind={picker.kind} link={picker.link} close={() => setPicker(null)} /></Suspense>}
   </>

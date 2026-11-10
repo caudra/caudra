@@ -11,9 +11,12 @@ export function useOpenInTab() {
   const openFile = useApp(state => state.openFile)
   const openDiff = useApp(state => state.openDiff)
   const openGraph = useApp(state => state.openGraph)
+  const revealInFiles = useApp(state => state.revealInFiles)
   const show = () => { if (phone) setPanel("chat") }
   return {
     file: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => { openFile(worktree, path, options); show() },
+    /** Opens the file and selects it in the Files tree, which a desktop shows at once. */
+    reveal: (worktree: WorktreeRef, path: string) => { openFile(worktree, path); revealInFiles(worktree, path); setPanel(phone ? "chat" : "files") },
     diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { openDiff(worktree, path, target, options); show() },
     graph: (worktree: WorktreeRef, commit?: string) => { openGraph(worktree, commit); show() },
   }

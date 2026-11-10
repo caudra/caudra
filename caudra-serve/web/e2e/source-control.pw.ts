@@ -8,6 +8,8 @@ const GIT_TIMEOUT = 20_000
 const MERGE = "Merge branch 'feature/login'"
 const COMMITTED = "Add c"
 const PICKED = "Topic change"
+const NESTED = "src/app/main.ts"
+const NESTED_COMMIT = "Add main"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -23,6 +25,8 @@ async function fixture(name: string) {
   await git("config", "commit.gpgsign", "false")
   await commit("README.md", "# Demo\n", "Initial commit")
   await commit("a.ts", "export const a = 1\n", "Add a")
+  await mkdir(join(root, "src", "app"), { recursive: true })
+  await commit(NESTED, "export const main = 1\n", NESTED_COMMIT)
   await git("switch", "-q", "-c", "feature/login")
   await commit("login.ts", "export const login = 1\n", "Add login form")
   await commit("login.ts", "export const login = 2\n", "Validate login input")
@@ -143,5 +147,16 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   await expect(row("Add a")).toHaveAttribute("aria-selected", "true")
   await page.getByTestId("graph-tab").locator("..").getByTestId("close-tab").click()
   await expect(page.getByTestId("graph-tab")).toHaveCount(0)
+
+  await page.goto(`${session}?panel=changes`)
+  await sidebarGraph.getByRole("treeitem", { name: NESTED_COMMIT, exact: true }).click()
+  const nested = sidebarGraph.getByRole("treeitem", { name: `${NESTED}, A`, exact: true })
+  await expect(sidebarGraph.getByRole("treeitem", { name: "src/app", exact: true })).toHaveAttribute("aria-expanded", "true")
+  await nested.hover()
+  await nested.getByRole("button", { name: `Open File ${NESTED}`, exact: true }).click()
+  if (info.project.name === "phone") await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Files", exact: true }).click()
+  const files = page.getByRole("tree", { name: "Worktree files", exact: true })
+  await expect(files.getByRole("treeitem", { name: "main.ts", exact: true })).toHaveAttribute("aria-current", "true")
+  await expect(files.getByRole("treeitem", { name: "src/app", exact: true })).toHaveAttribute("aria-expanded", "true")
   expect(errors).toEqual([])
 })

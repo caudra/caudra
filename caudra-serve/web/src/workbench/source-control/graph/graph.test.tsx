@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test"
 import { act } from "react"
 
-import { tabId } from "@/center/model"
+import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
-import type { CommitDetail, GitGraph, GitStatus } from "../../schema"
+import type { CommitDetail, GitGraph, GitStatus, Tree } from "../../schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
 
@@ -30,6 +30,9 @@ const GRAPH: GitGraph = {
   upstream: UPSTREAM,
 }
 const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }], truncated: false }
+const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
+const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [entry("src/a.ts", "file")], truncated: false } }
+const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 
 const VIEWPORT_PX = 600
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
@@ -38,14 +41,13 @@ beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", {
 afterEach(() => { unmountAll(); localStorage.clear() })
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
-async function mount() {
+async function mount(children = WORKTREE_FILES) {
   const client = {
     refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }),
     graph: mock(async () => GRAPH),
     commitDetail: mock(async (_id: string) => DETAIL),
   }
-  const store = await mountSourceControl(client, STATUS)
-  return { client, store }
+  return { client, ...await mountSourceControl(client, STATUS, children) }
 }
 
 const rows = () => [...document.querySelectorAll<HTMLElement>('[role="tree"][aria-label="Commit graph"] [role="treeitem"]')]
@@ -88,4 +90,36 @@ test("an expanded commit lists its files in folders that fold, until View as Lis
   expect(row("src")).toBeUndefined()
   expect(row("src/a.ts, M").textContent).toContain("src")
   expect(localStorage.getItem(GRAPH_VIEW)).toBe("list")
+})
+
+test("Open File on a commit's file opens it as it is now and selects it in Files", async () => {
+  const { store, router } = await mount()
+  await act(async () => row(MERGE).click())
+
+  await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Open File src/a.ts"]')!.click())
+
+  const tab = { kind: "file" as const, ...WORKTREE, path: "src/a.ts" }
+  expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
+  expect(store.getState().center.tabs[tabId({ kind: "diff", ...WORKTREE, path: "src/a.ts", target: "commit", revision: "c2" })]).toBeUndefined()
+  expect(store.getState().revealPath[worktreeKey(WORKTREE)]?.path).toBe("src/a.ts")
+  expect(router.state.location.search).toMatchObject({ panel: "files" })
+})
+
+test("Open File is off for a commit's file that the working tree no longer has", async () => {
+  await mount({ "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [], truncated: false } })
+  await act(async () => row(MERGE).click())
+
+  expect(document.querySelector<HTMLButtonElement>('button[aria-label="Open File src/a.ts"]')!.disabled).toBe(true)
+})
+
+test("a commit file's menu opens the file as that commit left it", async () => {
+  const { store } = await mount()
+  await act(async () => row(MERGE).click())
+  await act(async () => { row("src/a.ts, M").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === "Open File at c2")!
+  await act(async () => item.click())
+
+  const tab = { kind: "diff" as const, ...WORKTREE, path: "src/a.ts", target: "revision" as const, revision: "c2" }
+  expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
 })

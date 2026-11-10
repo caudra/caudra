@@ -1,5 +1,5 @@
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
-import { act } from "react"
+import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -8,7 +8,7 @@ import { randomId } from "@/lib/random-id"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext } from "@/store"
 import type { HostedWorkbench } from "../editors"
-import type { GitStatus } from "../schema"
+import type { GitStatus, Tree } from "../schema"
 import { SourceControl } from "."
 
 declare global {
@@ -26,10 +26,16 @@ export function unmountAll() {
   document.body.replaceChildren()
 }
 
-/** Renders the Source Control panel over `client`, a fake that answers what the test needs. */
-export async function mountSourceControl(client: object, status: GitStatus) {
-  const workbench = { status, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined, refresh: async () => undefined }
+/** Renders the Source Control panel over `client`, a fake that answers what
+ * the test needs, with the worktree's folders listed as `children` says. */
+export async function mountSourceControl(client: object, status: GitStatus, children: Record<string, Tree> = { "": { entries: [], truncated: false } }) {
+  const workbench = { status, children, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined, refresh: async () => undefined }
   const hosted = { worktree: { id: "w1", root: "/repo" }, client: { worktreeId: "w1", ...client }, workbench } as unknown as HostedWorkbench
+  return mountInApp(<SourceControl hosted={hosted} />)
+}
+
+/** Renders `node` with a store and a router at the page root, as the app does. */
+export async function mountInApp(node: ReactNode) {
   const store = createAppStore({
     fetch: async (path) => (path === EVENTS_PATH ? new Promise<Response>(() => undefined) : Response.json([])),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -47,8 +53,8 @@ export async function mountSourceControl(client: object, status: GitStatus) {
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><TooltipProvider><SourceControl hosted={hosted} /></TooltipProvider></StoreContext.Provider>
+      <StoreContext.Provider value={store}><TooltipProvider>{node}</TooltipProvider></StoreContext.Provider>
     </RouterContextProvider>
   ))
-  return store
+  return { store, router }
 }

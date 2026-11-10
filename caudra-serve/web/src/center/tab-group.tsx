@@ -218,7 +218,7 @@ function useTabFace(tab: CenterTab): TabFace {
       const name = baseName(tab.path)
       return {
         icon: <FileTypeIcon path={tab.path} className="size-3.5 shrink-0" />,
-        label: tab.kind === "file" ? name : `${name} (${tab.target === "commit" ? tab.revision?.slice(0, SHORT_HASH) : tab.target === "staged" ? "staged" : "diff"})`,
+        label: tab.kind === "file" ? name : tab.target === "revision" ? `${name} @ ${tab.revision?.slice(0, SHORT_HASH)}` : `${name} (${tab.target === "commit" ? tab.revision?.slice(0, SHORT_HASH) : tab.target === "staged" ? "staged" : "diff"})`,
         title: tab.path,
         extra: (
           <>

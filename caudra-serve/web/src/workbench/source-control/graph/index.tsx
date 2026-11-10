@@ -14,7 +14,8 @@ import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view
 import { changeRows, syncState, type ChangeRow } from "../model"
 import { Action, INDENT, Section } from "../parts"
 import { gitMoved, remoteActions, type GitRunner } from "../use-git"
-import { commitActions } from "./actions"
+import { useInWorktree } from "../working-tree"
+import { commitActions, fileCommands } from "./actions"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, rowGraph, type RowGraph } from "./lanes"
 import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, Lanes, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
@@ -82,6 +83,8 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
     return result
   }, [graph.items, graph.loading, graphs, expanded, details, tree, closed])
 
+  const present = useInWorktree(workbench, useMemo(() => lines.flatMap(line => line.kind === "change" && line.row.kind === "file" ? [line.row.path] : []), [lines]))
+
   const virtualizer = useVirtualizer({ count: lines.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: OVERSCAN, getItemKey: index => lines[index]!.key })
   const shown = virtualizer.getVirtualItems()
   const last = shown.at(-1)?.index ?? -1
@@ -124,8 +127,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
               detail={line.item.commit ? detailOf(details[line.item.commit.id]) : undefined} loadDetail={() => { if (line.item.commit) loadDetail(line.item.commit.id) }}
               actions={line.item.commit ? commitActions(line.item.commit, client, git, setDialog, () => openInTab.graph(worktreeRefOf(worktree), line.item.commit!.id)) : undefined} />
               : line.kind === "change" ? line.row.kind === "file"
-                ? <CommitFileRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT}
-                  open={pin => openInTab.diff(worktreeRefOf(worktree), line.row.path, "commit", { pin, revision: line.commit })} />
+                ? <CommitFileRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.commit, present)} />
                 : <CommitFolderRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} toggle={() => toggleFolder(line.commit, line.row.path)} />
               : line.kind === "note" ? <div className={`${GRAPH_ROW} h-[22px] text-xs text-muted-foreground`}><Lanes {...line.lanes} /><span style={{ width: FILE_INDENT }} />{line.text}</div>
               : <div role="status" className="flex h-[22px] items-center gap-2 px-3 text-xs text-muted-foreground"><span className="h-2 w-24 animate-pulse rounded bg-muted" />Loading more…</div>}

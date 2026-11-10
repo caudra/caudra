@@ -115,7 +115,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
           </div>
           {shown && changeRows(entries, tree, closed[key] ?? new Set()).map(row => <ChangeItem key={`${row.kind}:${row.path}`} row={row} group={key} busy={!!git.running}
             open={(pin = false) => openInTab.diff(worktreeRefOf(worktree), row.path, key === "staged" ? "staged" : "working", { pin })}
-            openFile={() => openInTab.file(worktreeRefOf(worktree), row.path)}
+            openFile={() => openInTab.reveal(worktreeRefOf(worktree), row.path)}
             toggle={() => toggleFolder(row.path)}
             stage={() => { void mutate(key === "staged" ? "Unstage" : "Stage", key === "staged" ? "unstage" : "stage", row.kind === "file" ? [row.path] : row.paths) }}
             discard={() => discard(row.kind === "file" ? [row.path] : row.paths)} />)}

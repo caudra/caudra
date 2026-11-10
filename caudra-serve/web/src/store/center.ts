@@ -17,6 +17,7 @@ import {
   splitWith,
   tabId,
   targetTab,
+  worktreeKey,
   worktreeRef,
   type CenterLayout,
   type CenterTab,
@@ -51,12 +52,20 @@ export interface CommitReveal {
   nonce: number
 }
 
+/** The file the worktree's Files tree expands to, selects and scrolls to: a new `nonce` does it again. */
+export interface PathReveal {
+  path: string
+  nonce: number
+}
+
 /** The tabs beside the chat, in groups the page splits and sizes, kept in
  * this browser for every session. */
 export interface CenterState {
   center: CenterLayout
   reveal: Record<TabId, Reveal>
   revealCommit: Record<TabId, CommitReveal>
+  /** Keyed by `worktreeKey`. */
+  revealPath: Record<string, PathReveal>
   /** The file tab whose unsaved edits wait on the user before it closes. */
   closingTab: TabId | null
   openCenterTab: (tab: CenterTab, options?: OpenOptions) => void
@@ -64,6 +73,8 @@ export interface CenterState {
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
   /** Opens the worktree's commit graph, or shows the one open, at `commit` when given. */
   openGraph: (worktree: WorktreeRef, commit?: string) => void
+  /** Asks the worktree's Files tree to show `path`. */
+  revealInFiles: (worktree: WorktreeRef, path: string) => void
   pinCenterTab: (id: TabId) => void
   replaceCenterTab: (from: TabId, tab: CenterTab) => void
   setClosingTab: (id: TabId | null) => void
@@ -108,6 +119,7 @@ export function createCenterSlice(
       center,
       reveal: {},
       revealCommit: {},
+      revealPath: {},
       closingTab: null,
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
       openFile: (worktree, path, options = {}) => {
@@ -127,6 +139,11 @@ export function createCenterSlice(
         const id = tabId(tab)
         const nonce = (get().revealCommit[id]?.nonce ?? 0) + 1
         set({ revealCommit: { ...get().revealCommit, [id]: { commit, nonce } } })
+      },
+      revealInFiles: (worktree, path) => {
+        const key = worktreeKey(worktree)
+        const nonce = (get().revealPath[key]?.nonce ?? 0) + 1
+        set({ revealPath: { ...get().revealPath, [key]: { path, nonce } } })
       },
       pinCenterTab: (id) => update((layout) => pinTab(layout, id)),
       replaceCenterTab: (from, tab) => update((layout) => replaceTab(layout, from, tab)),
