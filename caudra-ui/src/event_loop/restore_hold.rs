@@ -63,21 +63,28 @@ pub(super) struct RuntimeRestoreHold {
 }
 
 impl RuntimeRestoreHold {
-    /// The hold over `transitions`, and what tells the restoring tab it is still held.
-    pub(super) fn new(
-        transitions: Vec<SessionTransition>,
-        released: Sender<RestoreHoldRequest>,
-    ) -> (Self, Weak<()>) {
+    /// The hold, whose tabs are held once [`Self::over`] has them, and what tells the restoring
+    /// tab it is still held.
+    pub(super) fn new(released: Sender<RestoreHoldRequest>) -> (Self, Weak<()>) {
         let held = Arc::new(());
         let holding = Arc::downgrade(&held);
         (
             Self {
-                transitions,
+                transitions: Vec::new(),
                 held: Some(held),
                 released,
             },
             holding,
         )
+    }
+
+    /// The hold over `transitions`, or none once they could not be held, which lets the tabs go.
+    pub(super) fn over<E>(
+        mut self,
+        transitions: Result<Vec<SessionTransition>, E>,
+    ) -> Option<Self> {
+        self.transitions = transitions.ok()?;
+        Some(self)
     }
 }
 

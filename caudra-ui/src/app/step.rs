@@ -82,6 +82,13 @@ pub(crate) enum Step {
         moving: Vec<CaudraId>,
         reserved: Receiver<Result<Vec<SessionTransition>, String>>,
     },
+    /// The tabs sharing the session's workspace are held still off the loop for a revert,
+    /// unrevert or rewind the tab runs, which starts once they are.
+    RestoreReserving {
+        restore: Restore,
+        finish: Finish,
+        reserved: Receiver<Result<Vec<SessionTransition>, ControlError>>,
+    },
 }
 
 /// Where a revert, unrevert or rewind goes.
@@ -128,6 +135,7 @@ pub(crate) enum Landed {
     RuntimeRestored(Result<RestoreOutcome, ControlError>),
     Reopened(Box<Result<NativeAttachment, String>>),
     Reserved(Result<Vec<SessionTransition>, String>),
+    RestoreReserved(Result<Vec<SessionTransition>, ControlError>),
 }
 
 impl Step {
@@ -156,6 +164,9 @@ impl Step {
             Self::Reserving { reserved, .. } => {
                 selector.recv(reserved, move |answer| wake(Landed::reserved(answer)))
             }
+            Self::RestoreReserving { reserved, .. } => selector.recv(reserved, move |answer| {
+                wake(Landed::restore_reserved(answer))
+            }),
         }
     }
 
@@ -168,6 +179,7 @@ impl Step {
             Self::RuntimeRestore { answered, .. } => Landed::runtime_restored(answered.recv()),
             Self::Reopening { reopening, .. } => Landed::reopened(reopening.opened.recv()),
             Self::Reserving { reserved, .. } => Landed::reserved(reserved.recv()),
+            Self::RestoreReserving { reserved, .. } => Landed::restore_reserved(reserved.recv()),
         }
     }
 }
@@ -198,6 +210,14 @@ impl Landed {
 
     fn reserved(answer: Result<Result<Vec<SessionTransition>, String>, RecvError>) -> Self {
         Self::Reserved(answer.unwrap_or_else(|_| Err(RESERVATION_ABANDONED.into())))
+    }
+
+    fn restore_reserved(
+        answer: Result<Result<Vec<SessionTransition>, ControlError>, RecvError>,
+    ) -> Self {
+        Self::RestoreReserved(
+            answer.unwrap_or_else(|_| Err(ControlError::Failed(RESERVATION_ABANDONED.into()))),
+        )
     }
 
     fn runtime_restored(answer: Result<Result<RestoreOutcome, ControlError>, RecvError>) -> Self {

@@ -840,7 +840,9 @@ impl SessionRuntime {
     fn restore_pending(&self) -> bool {
         matches!(
             self.app.step,
-            Some(Step::Restore { .. } | Step::RuntimeRestore { .. })
+            Some(
+                Step::Restore { .. } | Step::RuntimeRestore { .. } | Step::RestoreReserving { .. }
+            )
         )
     }
 
@@ -2383,13 +2385,6 @@ impl SessionTransition {
         true
     }
 
-    fn reserve(handles: &AgentHandles) -> Result<Self, String> {
-        smol::block_on(Self::reserve_held(
-            handles.background(),
-            handles.workflow_handle(),
-        ))
-    }
-
     /// Holds a session's background tasks still, then its workflow runtime, which answers
     /// once the request it runs is done.
     async fn reserve_held(
@@ -2415,7 +2410,7 @@ impl SessionTransition {
         })
     }
 
-    /// [`Self::reserve`] for every tab in order, as a future that waits on no tab's loop.
+    /// [`Self::reserve_held`] for every tab in order, as a future that waits on no tab's loop.
     fn reserve_all<'a>(
         sessions: impl IntoIterator<Item = &'a SessionRuntime>,
     ) -> impl Future<Output = Result<Vec<Self>, String>> + Send + 'static {
@@ -3439,7 +3434,7 @@ impl<'t> EventLoop<'t> {
             Wake::Config(change) => self.apply_config_change(change),
             Wake::Release(request) => self.hear_release(request),
             Wake::RestoreHold(RestoreHoldRequest::Hold { session, reply }) => {
-                let _ = reply.send(self.hold_for_runtime_restore(session));
+                self.hold_for_runtime_restore(session, reply);
             }
             Wake::RestoreHold(RestoreHoldRequest::Released) => {}
             Wake::RelocationReserved(reserved) => self.land_relocation_reserved(reserved),
@@ -3475,6 +3470,9 @@ impl<'t> EventLoop<'t> {
         if let Landed::Reserved(reserved) = landed {
             self.land_cd(index, reserved);
             return;
+        }
+        if let Landed::RestoreReserved(reserved) = landed {
+            return self.land_restore_reserved(index, reserved);
         }
         let runtime = &mut self.sessions[index];
         match runtime.land_step(landed, &self.ctx) {
@@ -9295,7 +9293,11 @@ mod tests {
     fn a_restore_lets_go_of_its_transitions_once_stored() {
         let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.input_box.set_input(RESTORED_DRAFT.into());
-        let reserved = SessionTransition::reserve(&runtime.handles).unwrap();
+        let reserved = smol::block_on(SessionTransition::reserve_held(
+            runtime.handles.background(),
+            runtime.handles.workflow_handle(),
+        ))
+        .unwrap();
         runtime.restore_transitions.push(reserved);
         let storage = ctx.storage.clone();
         let reload =
@@ -10415,6 +10417,59 @@ mod tests {
             event_loop.sessions[0].app.status_bar.flash_text()
         );
         event_loop.relocation = None;
+        close_tabs(event_loop);
+    }
+
+    const RESTORE_HOLD_STALLED: &str =
+        "a restore its runtime runs must not wait on the loop for the tabs it holds";
+    const RESTORE_HOLD_UNANSWERED: &str = "the runtime never heard its hold once the tabs were held";
+    const KEY_UNTAKEN_WHILE_HOLDING: &str =
+        "a key pressed while a runtime's restore holds the tabs is taken";
+
+    /// A restore the tab's runtime runs has the loop hold its workspace's tabs off the loop:
+    /// while the workflow runtime is busy, the tab paints and takes keys, and the runtime hears
+    /// its hold once the tabs are held.
+    #[test]
+    fn a_runtime_restore_hold_never_waits_on_the_loop_for_a_busy_workflow_runtime() {
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let (entered, parked) = flume::bounded(1);
+        let (lift, release) = flume::bounded(1);
+        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
+        let (reserving, watchdog) = lift_when_told(lift);
+        let (reply, answer) = flume::bounded(1);
+        let session = event_loop.sessions[0].id();
+
+        event_loop
+            .ctx
+            .restore_holds
+            .requests
+            .send(RestoreHoldRequest::Hold { session, reply })
+            .unwrap();
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let taken = event_loop.input.receiver().is_empty();
+        let _ = reserving.send(());
+
+        assert!(!watchdog.join().unwrap(), "{RESTORE_HOLD_STALLED}");
+        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
+        assert!(taken, "{KEY_UNTAKEN_WHILE_HOLDING}");
+        let hold = answer.recv_timeout(OPEN_DEADLINE);
+        assert!(matches!(hold, Ok(Some(_))), "{RESTORE_HOLD_UNANSWERED}");
+        drop(hold);
         close_tabs(event_loop);
     }
 }

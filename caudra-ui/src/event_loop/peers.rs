@@ -36,7 +36,7 @@ use super::{
     cwd_change_blocker, let_go_off_loop, remove_tab,
 };
 use crate::AppSession;
-use crate::app::step::RESERVATION_ABANDONED;
+use crate::app::step::{RESERVATION_ABANDONED, Step};
 use crate::app::{App, ResetReservation};
 use crate::components::automation_inspector::REREAD_EVERY;
 use crate::components::command::SourceValue;
@@ -522,7 +522,9 @@ impl SessionRuntime {
 
     /// Whether a restore holds the session's workspace, run by the tab or by its runtime.
     pub(super) fn restoring(&self) -> bool {
-        !self.restore_transitions.is_empty() || self.runtime_restore.strong_count() > 0
+        !self.restore_transitions.is_empty()
+            || self.runtime_restore.strong_count() > 0
+            || matches!(self.app.step, Some(Step::RestoreReserving { .. }))
     }
 
     fn peer_blocked(&self) -> bool {
