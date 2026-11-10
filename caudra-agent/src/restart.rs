@@ -176,6 +176,8 @@ pub struct RestoredInterruption(Arc<Mutex<Restored>>);
 struct Restored {
     cut_off: Option<CutOff>,
     reminder: Option<HeldResume>,
+    /// Whether the session starts the run that resumes what was cut off on its own.
+    resumes: bool,
 }
 
 /// The main chat's reminder after a restart, held for its next run.
@@ -192,6 +194,7 @@ impl RestoredInterruption {
         Self(Arc::new(Mutex::new(Restored {
             cut_off: Some((work, dangling)),
             reminder: None,
+            resumes: false,
         })))
     }
 
@@ -205,7 +208,15 @@ impl RestoredInterruption {
     }
 
     pub(crate) fn hold(&self, reminder: Option<HeldResume>) {
-        self.restored().reminder = reminder;
+        let mut restored = self.restored();
+        restored.resumes = reminder.as_ref().is_some_and(|held| held.starts);
+        restored.reminder = reminder;
+    }
+
+    /// Whether the session resumes what was cut off on its own, as it decided on reopening, also
+    /// once the run that resumes it took the reminder.
+    pub fn session_resumes(&self) -> bool {
+        self.restored().resumes
     }
 
     /// Whether the session owes a run of its own that resumes what was cut off.

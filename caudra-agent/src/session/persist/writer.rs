@@ -93,6 +93,8 @@ type PendingWarming = Arc<Mutex<Vec<WarmingWrite>>>;
 type PendingPasses = Arc<Mutex<Vec<Pass>>>;
 /// Whoever shows the writer's notices: every front end sharing it.
 type Listeners = Arc<Mutex<Vec<flume::Sender<String>>>>;
+/// The sessions a state directory's writers may recreate, by the version their delete left.
+type Recreations = Arc<Mutex<HashMap<CaudraId, SessionRecreation>>>;
 /// The pass the writer holds before, and what releases it.
 #[cfg(debug_assertions)]
 type Gate = Arc<Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>>;
@@ -100,6 +102,11 @@ type Gate = Arc<Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>>;
 /// Every state directory's writer this process shares, so one thread and one
 /// connection serve all of its sessions there.
 static SHARED_WRITERS: Mutex<Vec<(StateDir, Weak<SessionWriter>)>> = Mutex::new(Vec::new());
+
+/// What each state directory's writers in this process may recreate. A recreation outlives the
+/// writer that deleted the session: a UI restart stops that writer while the session's tab,
+/// emptied and dropped, stays open, and the next writer is the one that saves it again.
+static RECREATIONS: Mutex<Vec<(StateDir, Recreations)>> = Mutex::new(Vec::new());
 
 type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
 type SaveCallback = flume::Sender<Result<(), SessionError>>;
@@ -315,6 +322,7 @@ impl SessionWriter {
             flume::bounded(PERMISSION_QUEUE_CAPACITY);
 
         let writer_dir = dir.clone();
+        let writer_recreations = recreations(&dir);
         let thread = std::thread::Builder::new()
             .name("storage-writer".into())
             .spawn(move || {
@@ -332,7 +340,7 @@ impl SessionWriter {
                     warming: writer_warming,
                     passes: writer_passes,
                     warm_ledger: None,
-                    deleted_sessions: HashMap::new(),
+                    deleted_sessions: writer_recreations,
                     failing: HashSet::new(),
                     workspace_tabs_errors: HashMap::new(),
                     size_warning_level: 0,
@@ -773,6 +781,26 @@ impl SessionWriter {
     }
 }
 
+/// The recreations of `dir`, kept while a writer holds them or one is left.
+fn recreations(dir: &StateDir) -> Recreations {
+    let mut all = RECREATIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    all.retain(|(_, recreations)| {
+        Arc::strong_count(recreations) > 1
+            || !recreations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+    });
+    if let Some((_, recreations)) = all.iter().find(|(kept, _)| kept == dir) {
+        return Arc::clone(recreations);
+    }
+    let recreations = Recreations::default();
+    all.push((dir.clone(), Arc::clone(&recreations)));
+    recreations
+}
+
 /// The shared writer of `dir`, while any session holds it.
 fn live(writers: &[(StateDir, Weak<SessionWriter>)], dir: &StateDir) -> Option<Arc<SessionWriter>> {
     writers
@@ -1023,9 +1051,10 @@ struct Writer {
     warming: PendingWarming,
     passes: PendingPasses,
     warm_ledger: Option<CacheWarmLedger>,
-    /// Explicit recreation capability retained only by the writer that
-    /// completed an ordered delete; ordinary stale saves cannot cross tombstones.
-    deleted_sessions: HashMap<CaudraId, SessionRecreation>,
+    /// What the deleting writer and every later writer of this state
+    /// directory in this process may recreate; ordinary stale saves cannot
+    /// cross tombstones.
+    deleted_sessions: Recreations,
     /// Sessions whose last write failed, so a sick disk warns once instead of
     /// once per frame.
     failing: HashSet<CaudraId>,
@@ -1148,7 +1177,10 @@ impl Writer {
                     if session_result.is_ok() {
                         self.forget(id);
                         if let Some(recreation) = recreation {
-                            self.deleted_sessions.insert(id, recreation);
+                            self.deleted_sessions
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(id, recreation);
                         }
                         self.checkpoint(true);
                     } else {
@@ -1545,8 +1577,18 @@ impl Writer {
             // that commit before the repository checks its frozen base.
             session.adopt_persisted_write_version(cursor.write_version());
         }
-        let saved = if let Some(recreation) = self.deleted_sessions.get(&session.id) {
-            database.recreate(session, recreation)?
+        let recreation = self
+            .deleted_sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&session.id);
+        let saved = if let Some(recreation) = recreation {
+            database.recreate(session, &recreation).inspect_err(|_| {
+                self.deleted_sessions
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(session.id, recreation);
+            })?
         } else {
             let entries: Vec<_> = usage
                 .iter()
@@ -1568,7 +1610,6 @@ impl Writer {
         {
             peer.checkpoint(session.messages());
         }
-        self.deleted_sessions.remove(&session.id);
         self.report_session_growth(session.id, saved.logical_bytes());
         self.cursors.insert(session.id, saved);
         self.commits_since_checkpoint = self.commits_since_checkpoint.saturating_add(1);
@@ -2207,7 +2248,7 @@ mod tests {
             warming: Arc::default(),
             passes: Arc::default(),
             warm_ledger: None,
-            deleted_sessions: HashMap::new(),
+            deleted_sessions: Arc::default(),
             failing: HashSet::new(),
             workspace_tabs_errors: HashMap::new(),
             size_warning_level: 0,
@@ -3724,9 +3765,9 @@ mod tests {
         assert!(warn_rx.try_recv().is_ok(), "{SIZE_LATCH_STUCK}");
     }
 
-    /// A delete invalidates the ordinary cursor and creates a tombstone. The
-    /// deleting writer alone retains the explicit version needed to recreate
-    /// the session from a later snapshot.
+    /// A delete invalidates the ordinary cursor and creates a tombstone. Only
+    /// this process's writers of the state directory retain the explicit
+    /// version needed to recreate the session from a later snapshot.
     #[test]
     fn session_recreated_after_delete_is_written_in_full() {
         let (_tmp, dir) = state_dir();
@@ -3749,6 +3790,35 @@ mod tests {
         );
         writer.send(Arc::new(session));
         writer.shutdown(DRAIN_TIMEOUT);
+
+        let loaded = StoredSession::load(id, &dir).unwrap();
+        assert_eq!(
+            message_texts(&loaded),
+            [msg_text(0), RESUMED_MSG.to_string()]
+        );
+        assert!(warn_rx.is_empty());
+    }
+
+    /// A UI restart stops the writer that dropped an emptied tab's record, and
+    /// the tab, still open, saves its next prompt through the writer after it.
+    #[test]
+    fn a_session_deleted_before_a_writer_restart_saves_again() {
+        let (_tmp, dir) = state_dir();
+        let (deleting, _) = writer(&dir);
+        let mut session = StoredSession::new(MODEL, CWD);
+        let id = session.id;
+        push_history_message(&mut session, user_message(0));
+        deleting.save_sync(Arc::new(session.clone())).unwrap();
+        deleting.delete_sync(id).unwrap();
+        deleting.shutdown_checked(DRAIN_TIMEOUT).unwrap();
+
+        let (next, warn_rx) = writer(&dir);
+        push_history_message(
+            &mut session,
+            caudra_providers::Message::user(RESUMED_MSG.into()),
+        );
+        next.save_sync(Arc::new(session)).unwrap();
+        next.shutdown_checked(DRAIN_TIMEOUT).unwrap();
 
         let loaded = StoredSession::load(id, &dir).unwrap();
         assert_eq!(

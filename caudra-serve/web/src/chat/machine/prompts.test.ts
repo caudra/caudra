@@ -36,6 +36,7 @@ const BUSY = "busy starting other sessions"
 const QUEUED = "queued"
 const QUEUED_ID = "m-queued"
 const END_TURN = "end_turn"
+const REPLY = "The build passes."
 const CANCELLING = { sessionControls: { [SESSION]: { ...NO_CONTROLS, features: [CANCEL_FEATURE], runId: OLD_RUN } } }
 
 function content(text: string): ContentBlock[] {
@@ -294,6 +295,27 @@ test("a prompt queued as the turn ends shows the session busy while its own turn
     message({ type: "FlushDue" }),
     turnOf(null),
     effects.ignore("ScheduleFlush")
+  )
+})
+
+test.each([
+  ["after its prompt is answered starts a turn of its own", true],
+  ["while only its reply has streamed steers the turn", false],
+])("a prompt sent %s", (_, answered) => {
+  const answer = message({ type: "PromptAnswered", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", steer: false, queued: false, stopReason: END_TURN })
+  chatStory(
+    given(),
+    ...selfReady(),
+    sent("p1", FIRST),
+    effects.expect("Send", { promptId: "p1", steer: false }),
+    says(SESSION, chunk("agent_message_chunk", REPLY)),
+    message({ type: "FlushDue" }),
+    effects.ignore("ScheduleFlush"),
+    model((current) => expect(transcript(current)).toContainEqual(["agent", REPLY])),
+    turnOf("p1"),
+    ...(answered ? [answer, effects.ignore("ScheduleFlush"), message({ type: "FlushDue" }), turnOf(null)] : []),
+    sent("p2", SECOND),
+    effects.expect("Send", { promptId: "p2", steer: !answered })
   )
 })
 

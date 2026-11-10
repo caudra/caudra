@@ -9783,11 +9783,16 @@ mod tests {
     /// The UI restarts around a worktree move, so a tab whose stop outlasts the UI's deadline
     /// ends the move with the relocation error instead of reaching a new host beside the
     /// runtime still stopping it.
-    #[test]
-    fn a_worktree_move_never_reopens_a_tab_beside_its_stopping_runtime() {
+    #[test_case(false; "handed")]
+    #[test_case(true; "slot")]
+    fn a_worktree_move_never_reopens_a_tab_beside_its_stopping_runtime(in_slot: bool) {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (guards, reached, lift) = test_host::stop_barrier();
         let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
+        if in_slot {
+            tab.opener =
+                test_host::slot_opener(ctx.storage.clone(), ctx.model_slot.load().model.clone());
+        }
         tab.stop_guards = Some(guards);
         runtime.handles.close();
         runtime.handles = tab.attach(

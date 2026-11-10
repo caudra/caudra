@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,6 +37,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use super::{Hub, Socket, private_dir};
 use crate::cli::Cli;
+use crate::cmd::worktree::MOVE_FAILED;
 use crate::cmd::{self, HeldToExit};
 use crate::startup::Startup;
 
@@ -72,6 +74,13 @@ const TURN_END: &str = "TurnEnd";
 const PROMPTS: usize = 2;
 const FIRED_ONCE_PER_PROMPT: &str =
     "a project init.lua autocmd fires once per prompt, for the tab's own session";
+const DRAFT: &str = "an unsent draft";
+const ENTER: &str = "\r";
+const FIRST_BRANCH: &str = "first";
+const SECOND_BRANCH: &str = "second";
+const NEW_WORKTREE: &str = "New worktree";
+const MOVED: &str = "This session moved into worktree";
+const WORKTREE_KEEPS_THE_TUI: &str = "a worktree change never ends the TUI";
 
 fn mkdir(path: &Path) {
     DirBuilder::new()
@@ -154,8 +163,12 @@ impl Tui {
     }
 
     fn input(&mut self, command: &str) {
+        self.send(&format!("\x01\x7f\x1b[200~{command}\x1b[201~\r"));
+    }
+
+    fn send(&mut self, keys: &str) {
         let mut input = self.input.lock().unwrap();
-        write!(input, "\x01\x7f\x1b[200~{command}\x1b[201~\r").unwrap();
+        input.write_all(keys.as_bytes()).unwrap();
         input.flush().unwrap();
     }
 
@@ -883,6 +896,145 @@ fn a_prompt_submit_autocmd_fires_once_in_the_tabs_session() {
         expected,
         "{FIRED_ONCE_PER_PROMPT}"
     );
+}
+
+fn session_ids(state: &StateDir) -> Option<Vec<String>> {
+    Some(
+        SessionDatabase::open_read_only(state)
+            .ok()?
+            .local_session_locations()
+            .ok()?
+            .into_iter()
+            .map(|location| location.id.to_string())
+            .collect(),
+    )
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// Asks for a new worktree on `branch`, confirms it once `settled`, and waits until the UI is
+/// back, saying whether the session moved. The TUI must outlive the change.
+fn new_worktree(
+    tui: &mut Tui,
+    check: &Check,
+    branch: &str,
+    settled: impl FnMut() -> Option<()>,
+) -> bool {
+    tui.command(&format!("/worktree new {branch}"));
+    check.wait("the new worktree form", || {
+        tui.output().contains(NEW_WORKTREE).then_some(())
+    });
+    check.wait("the form settled", settled);
+    tui.screen.lock().unwrap().clear();
+    tui.send(ENTER);
+    check.wait("the UI back after the worktree change", || {
+        assert!(
+            tui.child.try_wait().unwrap().is_none(),
+            "{WORKTREE_KEEPS_THE_TUI}"
+        );
+        let screen = tui.output();
+        if screen.contains(MOVED) {
+            Some(true)
+        } else {
+            screen.contains(MOVE_FAILED).then_some(false)
+        }
+    })
+}
+
+/// A fresh tab whose draft wrote its record, which emptying it dropped again, goes through
+/// a worktree change, saves its first prompt, and goes through another, all in one TUI.
+#[test]
+fn a_fresh_tab_saves_and_moves_after_a_worktree_change() {
+    if env::var(ROLE).as_deref() == Ok("tui") {
+        let cli = Cli::try_parse_from(["caudra", "--model", MODEL, "--no-commands"]).unwrap();
+        cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
+        return;
+    }
+    let Ok(pair) = native_pty_system().openpty(PtySize {
+        rows: 40,
+        cols: 140,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) else {
+        eprintln!("{NO_PTY}");
+        return;
+    };
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = private_dir();
+    for directory in ["home", "state", "data", "cache", "tmp"] {
+        mkdir(&home.path().join(directory));
+    }
+    let provider = fake_provider(&runtime);
+    let (config, cwd) = configure(
+        home.path(),
+        "worktree",
+        &home.path().join("browser"),
+        &provider,
+        false,
+        Some(&turn_recorder()),
+    );
+    git(&cwd, &["init", "--quiet", "--initial-branch=main"]);
+    git(
+        &cwd,
+        &[
+            "-c",
+            "user.email=caudra@example.com",
+            "-c",
+            "user.name=Caudra",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--message",
+            "initial",
+        ],
+    );
+    let (wake, changed) = flume::bounded(1);
+    let check = Check {
+        until: Instant::now() + TEST_BUDGET,
+        wake: changed,
+    };
+    let mut tui = Tui::spawn(pair, home.path(), &config, &cwd, wake);
+    let state = StateDir::from_path(home.path().join("state").join(NAMESPACE));
+    check.wait("the composer", || {
+        tui.output().contains(MODEL).then_some(())
+    });
+    tui.send(&format!("\x1b[200~{DRAFT}\x1b[201~"));
+    let session = check.wait("the draft's record", || {
+        session_ids(&state)?.into_iter().next()
+    });
+
+    new_worktree(&mut tui, &check, FIRST_BRANCH, || {
+        session_ids(&state)?.is_empty().then_some(())
+    });
+    tui.command(PROMPT);
+    let log = cwd.join(TURN_LOG);
+    check.wait("the prompt's turn ended", || {
+        fs::read_to_string(&log)
+            .ok()?
+            .lines()
+            .any(|line| line.starts_with(TURN_END))
+            .then_some(())
+    });
+    check.wait("the tab's record after its prompt", || {
+        session_ids(&state)?.contains(&session).then_some(())
+    });
+
+    assert!(new_worktree(&mut tui, &check, SECOND_BRANCH, || Some(())));
 }
 
 #[test_case(&[b"\x1b[c"], 1 ; "whole_request")]

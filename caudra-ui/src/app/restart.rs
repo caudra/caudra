@@ -9,7 +9,9 @@ use std::sync::Arc;
 use caudra_agent::CancelToken;
 use caudra_agent::automation::clock::{Clock, SystemClock};
 use caudra_agent::code::resume::{self, CodeResume};
-use caudra_agent::restart::{DanglingCall, InterruptedJob, Interruption, MainState, RestoredWork};
+use caudra_agent::restart::{
+    DanglingCall, InterruptedJob, Interruption, MainState, RestoredInterruption, RestoredWork,
+};
 use caudra_automation::event::StartedBy;
 use caudra_config::ResumeInterrupted;
 use caudra_providers::{Message, RequestOptions};
@@ -70,12 +72,21 @@ impl App {
             self.state.session_mut().set_open_run(None);
             return;
         };
-        let choice = interruption.choice(
-            configured,
-            max_age_hours,
-            now_epoch(),
-            self.automatic_wakes_suppressed,
-        );
+        // The session's runtime owns the resume. One it started already opened a run of its own,
+        // which this record now holds in place of the one the shutdown cut off.
+        let session_resumes = self
+            .session_reminder
+            .as_ref()
+            .is_some_and(RestoredInterruption::session_resumes);
+        let choice = match session_resumes {
+            true => ResumeInterrupted::Auto,
+            false => interruption.choice(
+                configured,
+                max_age_hours,
+                now_epoch(),
+                self.automatic_wakes_suppressed,
+            ),
+        };
         info!(
             session_id = %self.state.session.id,
             main = ?interruption.main,
@@ -85,6 +96,7 @@ impl App {
             attempts = interruption.attempts,
             ?configured,
             ?choice,
+            session_resumes,
             "session reopened with interrupted work"
         );
         let wakes_main = interruption.main == MainState::AwaitingBackground;

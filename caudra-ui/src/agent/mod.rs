@@ -571,9 +571,10 @@ impl AgentHandles {
 
     /// [`Self::apply_to_app`] for handles just attached. A runtime that holds autopilot checks
     /// the engagement it resumes, so the app owes that one no check of its own. The session
-    /// numbers its runs on after the app's, as the app numbers the runs it starts.
+    /// numbers its runs on after the app's, as the app numbers the runs it starts, except for a
+    /// run it already started on its own, such as the resume of a turn a shutdown cut off.
     pub(crate) fn attach_app(&self, app: &mut App) {
-        self.cancels.retire_below(app.run_id + 1);
+        self.cancels.retire_unstarted_below(app.run_id + 1);
         self.apply_to_app(app);
         if self.autopilot.is_some() {
             app.leave_resumed_check_to_runtime();
@@ -988,7 +989,7 @@ mod tests {
     use crate::app::tests::test_app;
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
-    use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
+    use crate::test_host::{Tab, app_session, attaching, lease, slot_opener, stop_barrier};
     use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -2908,14 +2909,24 @@ mod tests {
         assert!(start.elapsed() >= SHORT_TIMEOUT);
     }
 
+    /// A tab showing `app` whose sessions run in host slots, as the TUI's embedded host runs
+    /// them, when `in_slot`.
+    fn tab_for(app: &App, in_slot: bool) -> Tab {
+        let mut tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
+        if in_slot {
+            tab.opener = slot_opener(app.storage.clone(), tab.model_slot.load().model.clone());
+        }
+        tab
+    }
+
     /// `app`'s session, saved, as exit hands it to the restart pass once its stop outlasted the
     /// UI's deadline, its host gone. The stop waits at a barrier until the returned sender drops.
-    fn handed_mid_stop(app: &mut App) -> (SessionTab, flume::Sender<()>) {
+    fn handed_mid_stop(app: &mut App, in_slot: bool) -> (SessionTab, flume::Sender<()>) {
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
             .unwrap();
         let (guards, reached, lift) = stop_barrier();
-        let mut tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
+        let mut tab = tab_for(app, in_slot);
         tab.stop_guards = Some(guards);
         let lease = lease(app);
         let handles = tab.attach(
@@ -2940,8 +2951,8 @@ mod tests {
     }
 
     /// Opens what the restart pass kept on a host of its own, as the next UI does.
-    fn reopen(app: &App, tabs: Vec<SessionTab>) -> Vec<AgentHandles> {
-        let tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
+    fn reopen(app: &App, tabs: Vec<SessionTab>, in_slot: bool) -> Vec<AgentHandles> {
+        let tab = tab_for(app, in_slot);
         tabs.into_iter()
             .map(|kept| {
                 tab.attach(
@@ -2954,14 +2965,15 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_restart_never_runs_a_second_runtime_beside_one_still_stopping() {
+    #[test_case(false; "handed")]
+    #[test_case(true; "slot")]
+    fn a_restart_never_runs_a_second_runtime_beside_one_still_stopping(in_slot: bool) {
         let mut app = test_app();
-        let (handed, lift) = handed_mid_stop(&mut app);
+        let (handed, lift) = handed_mid_stop(&mut app, in_slot);
         let mut tabs = vec![handed];
 
         await_stops(&mut tabs, &mut 0, Instant::now());
-        let reopened = reopen(&app, tabs);
+        let reopened = reopen(&app, tabs, in_slot);
         let second_runtimes = reopened.len();
         drop(lift);
         reopened.into_iter().for_each(|mut handles| handles.close());
@@ -2969,16 +2981,17 @@ mod tests {
         assert_eq!(second_runtimes, 0, "{SECOND_RUNTIME}");
     }
 
-    #[test]
-    fn a_tab_whose_runtime_stops_in_time_reopens_without_a_warning() {
+    #[test_case(false; "handed")]
+    #[test_case(true; "slot")]
+    fn a_tab_whose_runtime_stops_in_time_reopens_without_a_warning(in_slot: bool) {
         let mut app = test_app();
-        let (handed, lift) = handed_mid_stop(&mut app);
+        let (handed, lift) = handed_mid_stop(&mut app, in_slot);
         let id = handed.session.id;
         let mut tabs = vec![handed];
 
         drop(lift);
         let warnings = await_stops(&mut tabs, &mut 0, Instant::now() + LONG_TIMEOUT);
-        let reopened = reopen(&app, tabs);
+        let reopened = reopen(&app, tabs, in_slot);
         let ids: Vec<_> = reopened.iter().map(|handles| handles.session_id).collect();
         reopened.into_iter().for_each(|mut handles| handles.close());
 
@@ -2986,10 +2999,11 @@ mod tests {
         assert_eq!(ids, [id]);
     }
 
-    #[test]
-    fn a_tab_still_stopping_at_the_deadline_is_left_out_and_stays_saved() {
+    #[test_case(false; "handed")]
+    #[test_case(true; "slot")]
+    fn a_tab_still_stopping_at_the_deadline_is_left_out_and_stays_saved(in_slot: bool) {
         let mut app = test_app();
-        let (handed, lift) = handed_mid_stop(&mut app);
+        let (handed, lift) = handed_mid_stop(&mut app, in_slot);
         let id = handed.session.id;
         let mut tabs = vec![handed];
 

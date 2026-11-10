@@ -26,7 +26,7 @@ use caudra_ui::{SessionRelocationHandoff, SessionTab};
 
 const CREATE_FAILED: &str = "Could not create the worktree";
 const CARRY_FAILED: &str = "Uncommitted changes did not carry over";
-const MOVE_FAILED: &str = "The session stayed where it was";
+pub(super) const MOVE_FAILED: &str = "The session stayed where it was";
 const REMOVE_FAILED: &str = "Could not remove worktree";
 const CLOSE_FAILED: &str = "Could not close worktree";
 const CHANGES_KEPT: &str = "Uncommitted changes stayed in worktree";
