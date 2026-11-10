@@ -77,7 +77,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
       <DropdownMenuContent
         side={iconOnly ? "right" : "top"}
         align={iconOnly ? "end" : "start"}
-        className="min-w-56"
+        className="w-(--radix-dropdown-menu-trigger-width) min-w-56"
         onCloseAutoFocus={(event) => {
           // The dialog an item opened has the keyboard, and returns it to the trigger when it closes.
           if (opening.current) event.preventDefault()
