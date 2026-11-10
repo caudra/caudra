@@ -8,7 +8,7 @@ import { errorMessage, SHORT_HASH } from "../../model"
 import type { RangeFiles } from "../../schema"
 import { OpenOnHostButton } from "../commit-detail"
 import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
-import { changeRows, changeTitle } from "../model"
+import { changeRows, changeTitle, toggled } from "../model"
 import { Action, Chevron, FileName, INDENT, StatusLetter } from "../parts"
 import { changesetFiles, copy, type Changeset, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
@@ -163,7 +163,7 @@ function Files({ detail, commands, view }: { detail: RangeFiles; commands: FileC
             <StatusLetter status={row.status} />
           </div>
         </CommitFileMenu>
-        : <button key={row.path} role="listitem" aria-expanded={row.open} title={row.path} onClick={() => setClosed(previous => { const next = new Set(previous); if (!next.delete(row.path)) next.add(row.path); return next })}
+        : <button key={row.path} role="listitem" aria-expanded={row.open} title={row.path} onClick={() => setClosed(previous => toggled(previous, row.path))}
           className="flex h-[22px] w-full min-w-0 cursor-default items-center gap-1 pr-3 text-left hover:bg-accent" style={{ paddingLeft: 12 + row.depth * INDENT }}>
           <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
         </button>)}

@@ -84,6 +84,13 @@ export function parentLine(lines: readonly ChangeLine[], index: number): number 
   return -1
 }
 
+/** `set` with `value` added, or removed when it was there. */
+export function toggled<T>(set: ReadonlySet<T>, value: T): ReadonlySet<T> {
+  const next = new Set(set)
+  if (!next.delete(value)) next.add(value)
+  return next
+}
+
 function lineDepth(line: ChangeLine): number {
   return line.kind === "group" ? 0 : line.row.depth + 1
 }

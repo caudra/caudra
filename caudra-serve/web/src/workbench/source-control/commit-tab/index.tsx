@@ -12,7 +12,7 @@ import { useOpenInTab } from "../../open"
 import type { CommitDetail } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { OpenOnHostButton, useCommitDetail, type Client } from "../commit-detail"
-import { changeTitle, STATUS_NAMES } from "../model"
+import { changeTitle, STATUS_NAMES, toggled } from "../model"
 import { Action, Chevron, StatusLetter } from "../parts"
 import { NOT_IN_WORKTREE, useInWorktree } from "../working-tree"
 import { copy, fileCommands, type FileCommands } from "../graph/actions"
@@ -46,7 +46,7 @@ function CommitView({ commit, hosted }: { commit: string; hosted: HostedWorkbenc
   const worktreeRef = worktreeRefOf(worktree)
   if (detail?.kind !== "ready") return detail?.kind === "error" ? <p role="alert" className="wb-error">{detail.error}</p> : <p className="wb-empty">Loading commit…</p>
   const commands = fileCommands(openInTab, worktreeRef, { key: commit, revision: detail.value.id }, present)
-  const toggle = (path: string) => setClosed(previous => { const next = new Set(previous); if (!next.delete(path)) next.add(path); return next })
+  const toggle = (path: string) => setClosed(previous => toggled(previous, path))
   return <div ref={setScroller} className="min-h-0 flex-1 overflow-auto overscroll-contain">
     <CommitHeader detail={detail.value} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)} />
     <NearRoot.Provider value={scroller}>

@@ -11,7 +11,7 @@ import { useOpenInTab } from "../../open"
 import type { GitRefs, GraphQuery, RangeFiles } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
-import { changeRows, syncState, type ChangeRow } from "../model"
+import { changeRows, syncState, toggled, type ChangeRow } from "../model"
 import { Action, INDENT, Section } from "../parts"
 import { gitMoved, remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
@@ -62,7 +62,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   }
   const toggleChangeset = (changeset: Changeset) => {
     loadDetail(changeset)
-    setExpanded(previous => { const next = new Set(previous); if (!next.delete(changeset.key)) next.add(changeset.key); return next })
+    setExpanded(previous => toggled(previous, changeset.key))
   }
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const lines = useMemo(() => {
@@ -95,11 +95,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const { more } = graph
   useEffect(() => { if (open && last >= 0 && last >= lines.length - shown.length * 2) more() }, [open, last, lines.length, shown.length, more])
 
-  const toggleFolder = (changeset: string, path: string) => setClosed(previous => {
-    const next = new Set(previous[changeset])
-    if (!next.delete(path)) next.add(path)
-    return { ...previous, [changeset]: next }
-  })
+  const toggleFolder = (changeset: string, path: string) => setClosed(previous => ({ ...previous, [changeset]: toggled(previous[changeset] ?? new Set(), path) }))
   useEffect(() => {
     const close = () => setCard(null)
     window.addEventListener("blur", close)

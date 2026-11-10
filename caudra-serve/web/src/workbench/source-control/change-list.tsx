@@ -10,7 +10,7 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator,
 import { useOpenInTab } from "../open"
 import type { GitStatus } from "../schema"
 import { copy } from "./graph/actions"
-import { changeLines, changeTitle, GROUPS, linePaths, parentLine, STATUS_NAMES, type ChangeLine, type GroupKey } from "./model"
+import { changeLines, changeTitle, GROUPS, linePaths, parentLine, STATUS_NAMES, toggled, type ChangeLine, type GroupKey } from "./model"
 import { Action, Chevron, FileName, INDENT, ON_HOVER, ROW, StatusLetter, treeMove, useRowHeight } from "./parts"
 
 const OVERSCAN = 8
@@ -135,12 +135,6 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
       })}
     </div>
   </div>
-}
-
-function toggled<T>(set: ReadonlySet<T>, value: T): ReadonlySet<T> {
-  const next = new Set(set)
-  if (!next.delete(value)) next.add(value)
-  return next
 }
 
 type RowProps = {

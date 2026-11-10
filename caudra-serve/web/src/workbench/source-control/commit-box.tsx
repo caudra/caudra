@@ -40,7 +40,7 @@ export function CommitBox({ message, setMessage, branch, primary, blocker, undoB
             <Button type="submit" size="sm" className="min-w-0 flex-1 rounded-sm rounded-r-none" disabled={!!blocked}><CheckIcon />{commitLabel(primary)}</Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent>{blocked ?? (primary.all ? `Commit every tracked change${on}; untracked files stay out` : `Commit the staged changes${on}`)}</TooltipContent>
+        <TooltipContent>{blocked ?? (primary.all ? `Commit every tracked change${on}, leaving untracked files out` : `Commit the staged changes${on}`)}</TooltipContent>
       </Tooltip>
       <DropdownMenu>
         <DropdownMenuTrigger asChild><Button type="button" size="icon-sm" className="rounded-sm rounded-l-none border-l border-l-primary-foreground/20" aria-label="More commit actions"><ChevronDownIcon /></Button></DropdownMenuTrigger>

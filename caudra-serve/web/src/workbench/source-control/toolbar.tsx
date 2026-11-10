@@ -26,7 +26,7 @@ function RemoteItems({ git, sync, actions, confirm }: RemoteProps) {
     <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull(true) }}>Pull (Rebase)</DropdownMenuItem>
     <DropdownMenuItem disabled={!idle || !(remote || sync.kind === "publish")} onSelect={() => { void actions.push() }}>{sync.kind === "publish" ? "Publish Branch" : "Push"}</DropdownMenuItem>
     <DropdownMenuItem disabled={!idle || !remote} variant="destructive" onSelect={() => confirm({
-      title: "Force push?", description: "The remote branch is replaced with yours, unless someone pushed to it since you last fetched. Commits only the remote has are lost.", action: "Force Push", destructive: true,
+      title: "Force push?", description: "Your branch replaces the remote one, unless someone pushed to it since you last fetched. Commits only the remote has are lost.", action: "Force Push", destructive: true,
       run: async () => { await actions.push(true) },
     })}>Force Push…</DropdownMenuItem>
     <DropdownMenuItem disabled={!idle || sync.kind === "no-remote" || sync.kind === "loading"} onSelect={() => { void actions.fetch() }}>Fetch</DropdownMenuItem>
