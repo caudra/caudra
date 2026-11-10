@@ -14,11 +14,13 @@ use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize};
 
 use super::event::{WireEnvelope, WireEvent};
+use super::host::WireHostSections;
 use super::payload::{
     WireAsideChange, WireAsideEvent, WireAutopilotEvent, WireController, WireSessionGoal,
     WireSessionSelection, WireSessionStateChange,
 };
 use super::project::Project;
+use super::report::WireTabSections;
 use crate::QueueDelivery;
 use crate::editable_queue::QueueItemId;
 use crate::session::control::{QueueEntrySnapshot, QueueLane, QueueListing};
@@ -145,6 +147,39 @@ impl WireSessionSnapshot {
     }
 }
 
+/// Everything a front end installs to show the session: what the event hub held at
+/// `session.sequence`, what the host read beside it, and what the tab reports left at
+/// `tab.reports`. The two sequences are independent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireSnapshot {
+    pub session: WireSessionSnapshot,
+    pub host: WireHostSections,
+    pub tab: WireTabSections,
+}
+
+impl WireSnapshot {
+    pub fn new(session: &SessionSnapshot, host: WireHostSections, tab: WireTabSections) -> Self {
+        Self {
+            session: session.project(),
+            host,
+            tab,
+        }
+    }
+
+    /// Takes the boundary's snapshot in place of this one: the session changed what it shows
+    /// in a way no event folds in.
+    pub fn install(&mut self, boundary: WireBoundaryFrame) {
+        *self = boundary.snapshot;
+    }
+}
+
+/// A boundary the session opened: another conversation, a rewrite or a move. It carries the
+/// whole snapshot as of the boundary, read once the session's new resources were installed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireBoundaryFrame {
+    pub snapshot: WireSnapshot,
+}
+
 fn marks_run_boundary(event: &WireEvent) -> bool {
     matches!(
         event,
@@ -256,8 +291,13 @@ mod tests {
 
     use super::*;
     use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent};
+    use crate::native::{
+        WireModelRoute, WirePeer, WireRestored, WireSelectedMode, WireStopLatch, WireTranscriptRef,
+    };
     use crate::session::control::Controller;
-    use crate::session::{SessionEvents, SessionGoal, SessionSelection, SessionStateChange};
+    use crate::session::{
+        SessionEvent, SessionEvents, SessionGoal, SessionSelection, SessionStateChange,
+    };
     use crate::tools::native::plan::PlanTarget;
     use crate::types::{AgentEvent, AutopilotEvent, DoneReason, QuestionEvent};
 
@@ -284,6 +324,10 @@ mod tests {
     const FOLD_DIVERGED: &str =
         "a snapshot folded with the events after it must match the snapshot taken after them";
     const SECTION_UNCHANGED: &str = "the events after the snapshot must change every section";
+    const BOUNDARY_LOST: &str = "a front end must hold what the boundary it installed carried";
+    const BOUNDARY_RUN: u64 = 20;
+    const FIRST_CWD: &str = "/projects/main";
+    const MOVED_TO: &str = "/projects/moved";
 
     fn published(run_id: u64, event: AgentEvent) -> Envelope {
         Envelope {
@@ -500,6 +544,111 @@ mod tests {
             folded.pointer(section),
             taken.pointer(section),
             "{FOLD_DIVERGED}"
+        );
+    }
+
+    fn host_sections() -> WireHostSections {
+        WireHostSections {
+            queue_generation: 0,
+            task_epoch: 0,
+            effective_model: WireModelRoute {
+                model: MODEL.to_owned(),
+                home: None,
+            },
+            execution_mode: WireSelectedMode::Build,
+            btw_ready: false,
+            peer: WirePeer {
+                registration: None,
+                controls: None,
+            },
+            restored: WireRestored {
+                work: None,
+                dangling: Vec::new(),
+                resumes: false,
+            },
+            tasks: None,
+            workflows: None,
+            transcript: WireTranscriptRef {
+                epoch: 0,
+                rewrite_generation: 0,
+                length: 0,
+            },
+        }
+    }
+
+    fn tab_sections() -> WireTabSections {
+        WireTabSections {
+            reports: 0,
+            stop_latch: WireStopLatch { failed: false },
+            reconcile: None,
+            run_started: None,
+        }
+    }
+
+    fn boundary_frame(snapshot: &SessionSnapshot) -> WireBoundaryFrame {
+        let sent = serde_json::to_value(WireBoundaryFrame {
+            snapshot: WireSnapshot::new(snapshot, host_sections(), tab_sections()),
+        })
+        .expect("a boundary frame serializes");
+        serde_json::from_value(sent).expect("a boundary frame decodes")
+    }
+
+    #[test_case("/session_id" ; "session_id")]
+    #[test_case("/first_run_id" ; "first_run_id")]
+    #[test_case("/history_revision" ; "history_revision")]
+    #[test_case("/cwd" ; "cwd")]
+    #[test_case("/sequence" ; "sequence")]
+    #[test_case("/run_boundary" ; "run_boundary")]
+    fn a_boundary_frame_carries_the_snapshot_a_front_end_installs(section: &str) {
+        let hub = SessionEvents::new(SessionSnapshot {
+            session_id: Some(CaudraId::generate()),
+            first_run_id: FIRST_RUN,
+            run_id: FIRST_RUN,
+            cwd: Some(PathBuf::from(FIRST_CWD)),
+            ..SessionSnapshot::default()
+        });
+        for envelope in before_attach() {
+            hub.publish(envelope).expect("the hub is open");
+        }
+        let tab = hub.subscribe();
+        let mut mirror = WireSnapshot::new(&tab.snapshot, host_sections(), tab_sections());
+        let at_attach = json(&mirror.session);
+        hub.reset_with(
+            Some(CaudraId::generate()),
+            BOUNDARY_RUN,
+            REWRITE_GENERATION,
+            Some(PathBuf::from(MOVED_TO)),
+            || {},
+        );
+        hub.publish(published(
+            BOUNDARY_RUN,
+            AgentEvent::Error {
+                message: CONDITION.to_owned(),
+            },
+        ))
+        .expect("the hub is open");
+
+        while let Ok(event) = tab.try_recv_event() {
+            match event {
+                SessionEvent::Envelope(event) => {
+                    mirror
+                        .session
+                        .observe(event.sequence, &event.envelope.project());
+                }
+                SessionEvent::Boundary(snapshot) => mirror.install(boundary_frame(&snapshot)),
+            }
+        }
+
+        let taken = json(&hub.snapshot().project());
+        assert_ne!(
+            at_attach.pointer(section),
+            taken.pointer(section),
+            "{SECTION_UNCHANGED}"
+        );
+        assert_eq!(
+            json(&mirror.session).pointer(section),
+            taken.pointer(section),
+            "{BOUNDARY_LOST}"
         );
     }
 

@@ -113,8 +113,9 @@ pub use report::{
     WireTabSections,
 };
 pub use snapshot::{
-    WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry, WireQueueLane,
-    WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,
+    WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,
+    WireQueueLane, WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,
+    WireSnapshot,
 };
 
 #[cfg(test)]
