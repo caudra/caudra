@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -16,6 +17,7 @@ import {
   type Worktree,
 } from "@/projects/api"
 import { NO_PROJECTS, ProjectTree, removalQuestion } from "@/projects/project-tree"
+import { appRouter, type AppRouter } from "@/router"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 
 const PROJECTS_PATH = projectsPath()
@@ -36,6 +38,10 @@ const BAD_REQUEST = 400
 const PROJECT_ROW = '[data-testid="project"]'
 const WORKTREE_ROW = '[data-testid="worktree"]'
 const REFUSAL = '[data-testid="refusal"]'
+const ALL_PROJECTS_ROW = '[data-testid="all-projects"]'
+const HOME = "/"
+const OPEN_SESSION = "s1"
+const PANEL = "changes"
 const MACHINE_GROUP = '[data-testid="machine-projects"]'
 const MACHINE_LABEL = "build box"
 const NODE = nodeIdSchema.parse("r".repeat(43))
@@ -155,18 +161,22 @@ function listing(projects: Project[], change: Answer = () => new Response(null, 
 
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
-function mount(store: AppStore): HTMLElement {
+const routerAt = (path: string) => appRouter(createMemoryHistory({ initialEntries: [path] }))
+
+function mount(store: AppStore, router: AppRouter = routerAt(HOME)): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
   act(() =>
     root.render(
-      <StoreContext.Provider value={store}>
-        <SidebarProvider>
-          <ProjectTree />
-        </SidebarProvider>
-      </StoreContext.Provider>
+      <RouterContextProvider router={router}>
+        <StoreContext.Provider value={store}>
+          <SidebarProvider>
+            <ProjectTree />
+          </SidebarProvider>
+        </StoreContext.Provider>
+      </RouterContextProvider>
     )
   )
   return container
@@ -188,10 +198,10 @@ function type(container: HTMLElement, form: string, value: string) {
   act(() => (container.querySelector(form) as HTMLFormElement).requestSubmit())
 }
 
-async function shown(projects: Project[], change?: Answer) {
+async function shown(projects: Project[], change?: Answer, router?: AppRouter) {
   const store = projectsStore(listing(projects, change))
   await store.store.getState().refreshProjects()
-  const container = mount(store.store)
+  const container = mount(store.store, router)
   return { ...store, container }
 }
 
@@ -228,6 +238,36 @@ test("picking a worktree lists the sessions in its directory, and its new chat o
 
   expect(store.getState().group).toEqual(APP_GROUP)
   expect(newSession.mock.calls).toEqual([[MAIN, undefined, SELF_NODE]])
+})
+
+test.each([
+  ["a project", PROJECT_ROW, APP_GROUP],
+  ["a worktree", `${WORKTREE_ROW} button[title="${LINKED}"]`, LINKED_GROUP],
+  ["every project", ALL_PROJECTS_ROW, null],
+])("picking %s leaves the open session, in the panel it showed", async (_, row, group) => {
+  const router = routerAt(`/sessions/${OPEN_SESSION}?panel=${PANEL}`)
+  const { store, container } = await shown([APP], undefined, router)
+  if (group === null) act(() => store.getState().pickProject(APP_GROUP))
+
+  click(container, row)
+  await settle()
+
+  expect(store.getState().group).toEqual(group)
+  expect(router.state.location.pathname).toBe(HOME)
+  expect(router.state.location.search).toEqual({ panel: PANEL })
+  expect(router.history.length).toBe(2)
+})
+
+test("picking a project with no session open stays where the page is", async () => {
+  const router = routerAt(`${HOME}?panel=${PANEL}`)
+  const { store, container } = await shown([APP], undefined, router)
+
+  click(container, PROJECT_ROW)
+  await settle()
+
+  expect(store.getState().group).toEqual(APP_GROUP)
+  expect(router.state.location.href).toBe(`${HOME}?panel=${PANEL}`)
+  expect(router.history.length).toBe(1)
 })
 
 test("a project added by path is picked, and listed once the event stream tells it", async () => {

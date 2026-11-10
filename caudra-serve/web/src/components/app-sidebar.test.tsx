@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test"
-import { act } from "react"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
@@ -8,6 +9,7 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import { EVENTS_PATH } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { NO_PROJECTS } from "@/projects/project-tree"
+import { appRouter } from "@/router"
 import { NO_SESSIONS } from "@/sessions/session-list"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
@@ -66,6 +68,18 @@ function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore
 /** Lets every answer on its way land, and the sidebar render what it says. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
+function sidebar(store: AppStore): ReactNode {
+  return (
+    <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
+      <StoreContext.Provider value={store}>
+        <SidebarProvider>
+          <AppSidebar />
+        </SidebarProvider>
+      </StoreContext.Provider>
+    </RouterContextProvider>
+  )
+}
+
 /** Mounts the sidebar, and lists the sessions as the event stream's
  * opening has it. */
 function mountSidebar(store: AppStore): HTMLElement {
@@ -73,15 +87,7 @@ function mountSidebar(store: AppStore): HTMLElement {
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() =>
-    root.render(
-      <StoreContext.Provider value={store}>
-        <SidebarProvider>
-          <AppSidebar />
-        </SidebarProvider>
-      </StoreContext.Provider>
-    )
-  )
+  act(() => root.render(sidebar(store)))
   void store.getState().refreshSessions()
   return container
 }
@@ -144,13 +150,7 @@ function sidebarWith(listed: ListedSession[] | null): string {
   store.setState({ listed, projectTree })
   // A server render reads the store's initial state; this one renders now.
   store.getInitialState = store.getState
-  return renderToStaticMarkup(
-    <StoreContext.Provider value={store}>
-      <SidebarProvider>
-        <AppSidebar />
-      </SidebarProvider>
-    </StoreContext.Provider>
-  )
+  return renderToStaticMarkup(sidebar(store))
 }
 
 test("the sidebar says there are no projects or sessions only once an empty list arrives", () => {

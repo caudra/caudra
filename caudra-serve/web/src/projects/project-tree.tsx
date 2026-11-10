@@ -22,7 +22,8 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
-import { projectGroup, worktreeGroup, type Project, type Worktree } from "@/projects/api"
+import { projectGroup, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { useLeaveSession } from "@/router"
 import { Note } from "@/sessions/session-list"
 import {
   ADDING,
@@ -60,6 +61,16 @@ export function removalQuestion(worktree: Worktree): string {
 /** Whether `row` is the project or worktree picked now. */
 function usePicked(row: { root: string; node?: NodeId; instance?: string }): boolean {
   return useApp((state) => state.group?.root === row.root && nodeOf(state.group) === nodeOf(row) && state.group?.instance === row.instance)
+}
+
+/** Picks a group to list, and leaves any open session so the page shows the group. */
+function usePick(): (group: SessionGroup | null) => void {
+  const pickProject = useApp((state) => state.pickProject)
+  const leaveSession = useLeaveSession()
+  return (group) => {
+    pickProject(group)
+    leaveSession()
+  }
 }
 
 /** What a node refused for `row`, until dismissed. */
@@ -135,7 +146,7 @@ function InlineForm({
 
 function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: boolean }) {
   const picked = usePicked(worktree)
-  const pickProject = useApp((state) => state.pickProject)
+  const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
   const removeWorktree = useApp((state) => state.removeWorktree)
   const [confirming, setConfirming] = useState(false)
@@ -147,7 +158,7 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
     <SidebarMenuSubItem data-testid="worktree" data-worktree-id={worktree.id}>
       <div className="flex items-center">
         <SidebarMenuSubButton asChild isActive={picked} className="min-w-0 flex-1">
-          <button type="button" onClick={() => pickProject(worktreeGroup(worktree))} title={worktree.root}>
+          <button type="button" onClick={() => pick(worktreeGroup(worktree))} title={worktree.root}>
             <GitBranchIcon />
             <span>{worktreeName(worktree)}</span>
           </button>
@@ -234,14 +245,14 @@ function Worktrees({ project, worktrees, reachable }: { project: Project; worktr
 
 function ProjectRow({ project, reachable }: { project: Project; reachable: boolean }) {
   const picked = usePicked(project)
-  const pickProject = useApp((state) => state.pickProject)
+  const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
   return (
     <SidebarMenuItem data-testid="project-item">
       <SidebarMenuButton
         size="sm"
         isActive={picked}
-        onClick={() => pickProject(projectGroup(project))}
+        onClick={() => pick(projectGroup(project))}
         title={project.root}
         data-testid="project"
         data-project-id={project.id}
@@ -281,7 +292,7 @@ function MachineProjects({ node, alone }: { node: NodeId; alone: boolean }) {
   const projectsError = useApp((state) => (node === SELF_NODE ? state.projectsError : null))
   const reachable = useApp((state) => machineReachable(state, node))
   const allPicked = useApp((state) => state.group === null)
-  const pickProject = useApp((state) => state.pickProject)
+  const pick = usePick()
   const addProject = useApp((state) => state.addProject)
   const [adding, setAdding] = useState(false)
   const own = node === SELF_NODE
@@ -317,7 +328,7 @@ function MachineProjects({ node, alone }: { node: NodeId; alone: boolean }) {
           <SidebarMenu data-testid="projects">
             {own && (
               <SidebarMenuItem>
-                <SidebarMenuButton size="sm" isActive={allPicked} onClick={() => pickProject(null)} data-testid="all-projects">
+                <SidebarMenuButton size="sm" isActive={allPicked} onClick={() => pick(null)} data-testid="all-projects">
                   <span>{ALL_PROJECTS}</span>
                 </SidebarMenuButton>
               </SidebarMenuItem>

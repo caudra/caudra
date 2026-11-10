@@ -53,6 +53,15 @@ export function useOpenSession(): (sessionId: string) => void {
   return (sessionId) => routerSessionRoute(router, localStorage).write(sessionId)
 }
 
+/** Shows the home route in the panel the page shows now, leaving any open session. */
+export function useLeaveSession(): () => void {
+  const router = useRouter()
+  const { panel } = usePanel()
+  return () => {
+    if (routedSession(router) !== null) void router.navigate({ to: "/", search: { panel } })
+  }
+}
+
 export function usePanel() {
   const router = useRouter()
   const search = useRouterState({ select: (state) => panelSearch(state.location.search) })

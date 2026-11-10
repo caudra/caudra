@@ -181,7 +181,7 @@ export function Workspace() {
   const tabbed = useApp((state) => Object.values(state.center.tabs).some(isWorktreeTab))
   useFileLinks(isMobile)
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
-  useEffect(() => { setOpenMobile(false) }, [sessionId, setOpenMobile])
+  useEffect(() => { if (sessionId !== null) setOpenMobile(false) }, [sessionId, setOpenMobile])
   useSwipeBack(isMobile, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))
   const { open } = useDocsNavigation()
   return <DocsLinks.Provider value={open}>
