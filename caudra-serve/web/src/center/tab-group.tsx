@@ -2,8 +2,6 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState, type Keyboard
 import { cn } from "cn"
 import {
   EllipsisIcon,
-  FileDiffIcon,
-  FileIcon,
   GitGraphIcon,
   GlobeIcon,
   LoaderCircleIcon,
@@ -33,6 +31,7 @@ import {
   type GroupId,
   type TabId,
 } from "@/center/model"
+import { FileTypeIcon } from "@/components/file-icon"
 import { Button } from "@/components/ui/button"
 import {
   ContextMenu,
@@ -218,7 +217,7 @@ function useTabFace(tab: CenterTab): TabFace {
       const elsewhere = hosted && current && keyOf(current) !== worktreeKey(tab) ? baseName(hosted.worktree.root) : null
       const name = baseName(tab.path)
       return {
-        icon: tab.kind === "file" ? <FileIcon aria-hidden /> : <FileDiffIcon aria-hidden />,
+        icon: <FileTypeIcon path={tab.path} className="size-3.5 shrink-0" />,
         label: tab.kind === "file" ? name : `${name} (${tab.target === "commit" ? tab.revision?.slice(0, SHORT_HASH) : tab.target === "staged" ? "staged" : "diff"})`,
         title: tab.path,
         extra: (

@@ -1,7 +1,8 @@
 import type { ReactNode } from "react"
 import { cn } from "cn"
-import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, TagIcon } from "lucide-react"
+import { CloudIcon, CopyIcon, GitBranchIcon, TagIcon } from "lucide-react"
 
+import { FileTypeIcon } from "@/components/file-icon"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -127,7 +128,7 @@ export function CommitFileRow({ file, lanes, depth, open }: { file: CommitDetail
     onClick={() => open(false)} onDoubleClick={() => open(true)} onKeyDown={event => { if (event.key === "Enter") open(true) }}>
     <Lanes {...lanes} />
     <span style={{ width: depth }} className="shrink-0" />
-    <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+    <FileTypeIcon path={file.path} />
     <span className={cn("shrink-0 truncate", file.status === "D" && "line-through")}>{file.path.slice(slash + 1)}</span>
     <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{slash < 0 ? "" : file.path.slice(0, slash)}</span>
     <StatusLetter status={file.status} />

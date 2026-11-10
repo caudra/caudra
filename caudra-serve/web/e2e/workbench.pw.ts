@@ -11,6 +11,8 @@ const COMMIT_MESSAGE = "test: save from the browser"
 const HOOK_REFUSAL = "Fixture hook rejected this commit"
 const DRAFT_AFTER_RESIZE = "export const draft = true"
 const DISK_TIMEOUT = 20_000
+const TREE_ROW_HEIGHT = 24
+const TOUCH_ROW_HEIGHT = 44
 const exec = promisify(execFile)
 
 test("edit, watch, resolve a conflict, search, stage, commit with hooks, and review diffs", async ({ page }, info) => {
@@ -172,7 +174,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await page.getByRole("button", { name: "Open chat", exact: true }).click()
   await expect(page.getByTestId("attachment-chip")).toContainText("notes.txt")
   await showFiles()
-  for (const row of await tree.getByRole("treeitem").all()) expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  for (const row of await tree.getByRole("treeitem").all()) expect((await row.boundingBox())!.height).toBe(phone ? TOUCH_ROW_HEIGHT : TREE_ROW_HEIGHT)
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-workbench-tree.png`), animations: "disabled" })
   await page.getByRole("button", { name: "Actions for notes.txt", exact: true }).click()
   await page.getByRole("button", { name: "Delete", exact: true }).click()

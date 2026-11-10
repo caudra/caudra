@@ -528,8 +528,9 @@
   },
   "web_ui": {
     "root": "caudra-serve/web",
-    "reason": "With --features web-ui the binary embeds caudra-serve/web/dist. Its notices cover the closure of the dependencies in caudra-serve/web/package.json, which the bundle imports, and each build tool below, whose own code or CSS the bundle carries.",
+    "reason": "With --features web-ui the binary embeds caudra-serve/web/dist. Its notices cover the closure of the dependencies in caudra-serve/web/package.json, which the bundle imports, and each build tool below, whose own code, CSS, or icons the bundle carries, without its dependencies.",
     "bundled_tools": {
+      "material-icon-theme": "src/lib/file-icons.ts inlines its dist/material-icons.json mapping, and the build copies its icons/*.svg into dist/assets. Its JavaScript and its chroma-js dependency never reach the bundle.",
       "rolldown": "Vite's bundler writes its module runtime helpers into the script.",
       "shadcn": "src/index.css imports shadcn/tailwind.css into the stylesheet.",
       "tailwindcss": "Its preflight and theme are compiled into the stylesheet.",

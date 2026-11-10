@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react"
 import { cn } from "cn"
-import { CopyIcon, FileIcon, FolderIcon, ListIcon, ListTreeIcon, XIcon } from "lucide-react"
+import { CopyIcon, ListIcon, ListTreeIcon, XIcon } from "lucide-react"
 
+import { FileTypeIcon } from "@/components/file-icon"
 import { Button } from "@/components/ui/button"
 import type { workbenchClient } from "../../client"
 import { errorMessage, SHORT_HASH } from "../../model"
@@ -128,7 +129,7 @@ function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pi
       {changeRows(detail.files, tree, closed).map(row => row.kind === "file"
         ? <button key={row.path} role="listitem" title={row.path} aria-label={`${row.path}, ${row.status}`} onClick={() => open(row.path, false)} onDoubleClick={() => open(row.path, true)}
           className="flex h-[22px] w-full min-w-0 items-center gap-1.5 pr-3 text-left hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" style={{ paddingLeft: 12 + row.depth * INDENT }}>
-          <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+          <FileTypeIcon path={row.path} />
           <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
           {row.directory && !tree && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
           <span className="flex-1" />
@@ -137,7 +138,7 @@ function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pi
         </button>
         : <button key={row.path} role="listitem" aria-expanded={row.open} title={row.path} onClick={() => setClosed(previous => { const next = new Set(previous); if (!next.delete(row.path)) next.add(row.path); return next })}
           className="flex h-[22px] w-full min-w-0 items-center gap-1 pr-3 text-left hover:bg-accent" style={{ paddingLeft: 12 + row.depth * INDENT }}>
-          <Chevron open={row.open} /><FolderIcon className="size-4 shrink-0 text-muted-foreground" /><span className="truncate">{row.name}</span>
+          <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
         </button>)}
     </div>
     {count === 0 && <p className="text-xs text-muted-foreground">No files changed.</p>}

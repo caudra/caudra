@@ -1,12 +1,13 @@
-import { useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ChevronDownIcon, ChevronRightIcon, FileIcon, FolderIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react"
+import { cn } from "cn"
+import { MoreHorizontalIcon, PlusIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { CHAT_TAB, worktreeKey } from "@/center/model"
 import { worktreeFileMention, type Attachment } from "@/composer/draft"
-import { Button } from "@/components/ui/button"
-import { usePhoneLayout } from "@/hooks/use-mobile"
+import { FileTypeIcon } from "@/components/file-icon"
+import { usePhoneLayout, useTouchTargets } from "@/hooks/use-mobile"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
@@ -14,11 +15,14 @@ import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { dirty, projectTree, statusDecorations, type TreeRow } from "./model"
 import { useOpenInTab } from "./open"
+import { Action, Chevron, INDENT, ON_HOVER, ROW, StatusLetter } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
 import { copyText } from "@/lib/clipboard"
 
-const ROW_HEIGHT = 44
-const INDENT = 14
+/** The height of a Changes row, which its 24px action buttons set. */
+const ROW_HEIGHT = 24
+/** Rows where `index.css` makes every button at least 44px tall. */
+const TOUCH_ROW_HEIGHT = 44
 const TREE_MOVES = new Map<string, number | "first" | "last">([["ArrowDown", 1], ["ArrowUp", -1], ["Home", "first"], ["End", "last"]])
 
 /** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds. */
@@ -27,6 +31,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
   const phone = usePhoneLayout()
+  const rowHeight = useTouchTargets() ? TOUCH_ROW_HEIGHT : ROW_HEIGHT
   const { sessionId, setPanel } = usePanel()
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd : undefined)
   const addAttachments = useApp(state => state.addAttachments)
@@ -45,7 +50,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
   const scroll = useRef<HTMLDivElement>(null)
   const [menu, setMenu] = useState<TreeRow | "root" | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
-  const virtualizer = useVirtualizer({ count: rows.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: 8, getItemKey: index => rows[index].path })
+  const virtualizer = useVirtualizer({ count: rows.length, getScrollElement: () => scroll.current, estimateSize: () => rowHeight, overscan: 8, getItemKey: index => rows[index].path })
+  useEffect(() => virtualizer.measure(), [rowHeight])
   const [active, setActive] = useState<string | null>(null)
   const activeIndex = Math.max(0, rows.findIndex(row => row.path === active))
   const virtualItems = virtualizer.getVirtualItems()
@@ -78,9 +84,9 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
     setMenu(null)
   }
   return <div className="flex min-h-0 flex-1 flex-col">
-    <div className="flex shrink-0 items-center justify-between border-b px-3">
-      <label className="flex min-h-11 items-center gap-2 text-xs"><input type="checkbox" checked={includeIgnored} onChange={event => setIncludeIgnored(event.target.checked)} />Show ignored</label>
-      <Button variant="ghost" className="min-h-11 min-w-11" size="icon-sm" aria-label="New file or folder" onClick={() => setMenu("root")}><PlusIcon /></Button>
+    <div className="flex min-h-7 shrink-0 items-center justify-between border-b px-2">
+      <label className="flex items-center gap-1.5 text-xs"><input type="checkbox" checked={includeIgnored} onChange={event => setIncludeIgnored(event.target.checked)} />Show ignored</label>
+      <Action label="New file or folder" onClick={() => setMenu("root")}><PlusIcon /></Action>
     </div>
     <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" aria-label="File tree">
       {!children[""] && <p className="wb-empty">Loading files…</p>}
@@ -91,11 +97,11 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
           const row = rows[item.index]
           const status = decoration.get(row.path)
           return <div key={row.path} role="none"
-            className="absolute left-0 flex w-full items-center hover:bg-accent" style={{ top: item.start, height: ROW_HEIGHT, paddingLeft: row.depth * INDENT }}
+            className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50")} style={{ top: item.start, height: rowHeight, paddingLeft: INDENT + row.depth * INDENT }}
             onContextMenu={event => { event.preventDefault(); setMenu(row) }}>
             <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
               tabIndex={item.index === activeIndex ? 0 : -1} aria-current={row.path === current ? "true" : undefined}
-              className="flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring aria-[current]:font-medium" title={row.path}
+              className="flex h-full min-w-0 flex-1 items-center gap-1 text-left text-[13px] focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" title={row.path}
               onClick={() => { setActive(row.path); if (row.kind === "directory") toggle(row); else open(row.path) }}
               onDoubleClick={() => { if (row.kind !== "directory") open(row.path, true) }}
               onKeyDown={event => {
@@ -105,12 +111,12 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
                 else if (event.key === "ArrowLeft" && row.expanded) { event.preventDefault(); toggle(row) }
                 else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenu(row) }
               }} data-row={item.index}>
-              {row.kind === "directory" ? row.expanded ? <ChevronDownIcon className="size-3 shrink-0" /> : <ChevronRightIcon className="size-3 shrink-0" /> : <span className="w-3 shrink-0" />}
-              {row.kind === "directory" ? <FolderIcon className="size-4 shrink-0 text-muted-foreground" /> : <FileIcon className="size-4 shrink-0 text-muted-foreground" />}
+              {row.kind === "directory" && <Chevron open={row.expanded} />}
+              <FileTypeIcon path={row.path} folder={row.kind === "directory"} open={row.expanded} />
               <span className="truncate">{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
-              {status && <span className="ml-auto font-mono text-xs" aria-label={`Git status ${status}`}>{status}</span>}
+              {status && <span className="ml-auto flex" aria-label={`Git status ${status}`}><StatusLetter status={status} /></span>}
             </button>
-            <Button variant="ghost" size="icon-sm" tabIndex={-1} className="min-h-11 min-w-11 shrink-0" aria-label={`Actions for ${row.path}`} onClick={() => setMenu(row)}><MoreHorizontalIcon /></Button>
+            <span className={ON_HOVER}><Action label={`Actions for ${row.path}`} tabIndex={-1} onClick={() => setMenu(row)}><MoreHorizontalIcon /></Action></span>
           </div>
         })}
       </div>

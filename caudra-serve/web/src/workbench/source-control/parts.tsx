@@ -10,6 +10,10 @@ import type { GitRunner } from "./use-git"
 /** Shows its children only while the row or header around it is hovered or
  * focused, and always on a screen without hover. */
 export const ON_HOVER = "flex shrink-0 items-center [@media(hover:hover)]:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+/** A row of a file tree, whose `ON_HOVER` children show while it is hovered or focused. */
+export const ROW = "group/row flex min-h-[22px] items-center pr-1 hover:bg-accent focus-within:bg-accent"
+/** How far each level of a file tree indents its rows, in pixels. */
+export const INDENT = 8
 
 const STATUS_TONE: Record<Status, string> = {
   M: "text-(--git-modified)",
