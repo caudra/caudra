@@ -4,7 +4,7 @@ use std::sync::Arc;
 use caudra_acp::NativeAttachment;
 use caudra_agent::session::changes::{RestoreStep, SessionChanges};
 use caudra_agent::session::control::{
-    ControlError, ControlReply, RestoreOutcome, TransitionReceipt,
+    ControlError, ControlReply, RestoreOutcome, Restored as RuntimeRestored, TransitionReceipt,
 };
 use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session_fork::BeforePrompt;
@@ -58,7 +58,7 @@ pub(crate) enum Step {
         previous_head: Option<CaudraId>,
         unrevert: bool,
         finish: Finish,
-        answered: Receiver<Result<RestoreOutcome, ControlError>>,
+        answered: Receiver<Result<RuntimeRestored, ControlError>>,
         /// The tab sharing the workspace that worked when the runtime asked to hold it, which
         /// the busy refusal names as a restore the tab runs names it.
         refused_by: Option<CaudraId>,
@@ -108,7 +108,7 @@ pub(crate) enum Finish {
     /// The tab's own action, which shows an error on the tab.
     Native,
     /// A controller's command.
-    Controller(ControlReply<RestoreOutcome>),
+    Controller(ControlReply<RuntimeRestored>),
 }
 
 /// A restore as the change service left it, run on a detached copy of the session's changes
@@ -132,7 +132,7 @@ pub(crate) enum Landed {
     Saved(bool),
     /// `None` when the restore stopped before it answered.
     Restored(Option<Box<Restored>>),
-    RuntimeRestored(Result<RestoreOutcome, ControlError>),
+    RuntimeRestored(Box<Result<RuntimeRestored, ControlError>>),
     Reopened(Box<Result<NativeAttachment, String>>),
     Reserved(Result<Vec<SessionTransition>, String>),
     RestoreReserved(Result<Vec<SessionTransition>, ControlError>),
@@ -192,7 +192,7 @@ impl Finish {
                     app.flash(error.to_string());
                 }
             }
-            Self::Controller(reply) => reply.send(ended),
+            Self::Controller(reply) => reply.send(ended.map(RuntimeRestored::unreported)),
         }
     }
 }
@@ -220,8 +220,8 @@ impl Landed {
         )
     }
 
-    fn runtime_restored(answer: Result<Result<RestoreOutcome, ControlError>, RecvError>) -> Self {
-        Self::RuntimeRestored(answer.unwrap_or(Err(ControlError::Closed)))
+    fn runtime_restored(answer: Result<Result<RuntimeRestored, ControlError>, RecvError>) -> Self {
+        Self::RuntimeRestored(Box::new(answer.unwrap_or(Err(ControlError::Closed))))
     }
 
     fn saved(answer: Result<Result<(), SessionError>, RecvError>) -> Self {

@@ -34,6 +34,7 @@ use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
+use crate::session::changes::RestoreReport;
 use crate::session::turn::ModelSlot;
 use crate::session_fork::BeforePrompt;
 use crate::types::Answerer;
@@ -728,6 +729,23 @@ pub enum RestoreOutcome {
     Refused(RestoreRefusal),
 }
 
+/// How a revert, unrevert or rewind ended, with what the runtime that ran it left for the tab
+/// that asked to follow: `None` when it refused before it restored anything.
+pub struct Restored {
+    pub outcome: RestoreOutcome,
+    pub report: Option<RestoreReport>,
+}
+
+impl Restored {
+    /// A restore that left nothing to follow.
+    pub fn unreported(outcome: RestoreOutcome) -> Self {
+        Self {
+            outcome,
+            report: None,
+        }
+    }
+}
+
 /// Why a revert or unrevert left the session as it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreRefusal {
@@ -817,15 +835,15 @@ pub enum SessionCommand {
     },
     Rewind {
         message: Option<CaudraId>,
-        reply: ControlReply<RestoreOutcome>,
+        reply: ControlReply<Restored>,
     },
     Revert {
         item_id: CaudraId,
         mode: RestoreMode,
-        reply: ControlReply<RestoreOutcome>,
+        reply: ControlReply<Restored>,
     },
     Unrevert {
-        reply: ControlReply<RestoreOutcome>,
+        reply: ControlReply<Restored>,
     },
     Fork {
         item_id: Option<CaudraId>,

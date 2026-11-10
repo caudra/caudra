@@ -42,7 +42,7 @@ use super::{
     count_autopilot_continuation, goal_kickoff_input, implement_message, lock_selected,
     messaging_eligible, owe_save, peer_name, prepare_background_transition,
     publish_stored_permissions, record_aside_spend, record_keeper, record_subagent_autopilot_spend,
-    record_subagent_goal_usage, report_restore, resting_continuation, restored_cost, routed_mode,
+    record_subagent_goal_usage, resting_continuation, restored_cost, routed_mode,
     serve_host_events, session_permissions, session_save, session_title, session_vars,
     settle_saved_delivery, start_background, start_interrupted, store_run, stored_selection,
     until_due,
@@ -70,7 +70,7 @@ use crate::permissions::PermissionManager;
 use crate::prompt::profile::BUILTIN_PROFILE_NAME;
 use crate::restart::{self, HeldNotice, Interruption, RestoredInterruption, RestoredWork};
 use crate::secrets::SecretVaults;
-use crate::session::changes::{ChangeStores, RestoreReport, SessionChanges};
+use crate::session::changes::{ChangeStores, SessionChanges};
 use crate::session::control::{
     CancelTarget, ControlError, QueueRemoval, RemoteDirectoryChange, Transition,
     UnsupportedControl, WorkspaceRebindTarget,
@@ -1041,7 +1041,6 @@ pub(super) async fn spawn_prepared_session(
                         changes: params.tab.changes,
                         model: params.tab.model,
                         peer_checkpoint: params.tab.peer_checkpoint,
-                        restore_reports: params.tab.restore_reports,
                         shares_mcp: params.tab.shares_mcp,
                     },
                 },
@@ -1179,7 +1178,6 @@ struct LoopTab {
     changes: Option<RecorderSlot>,
     model: Option<Arc<ArcSwap<ModelSlot>>>,
     peer_checkpoint: bool,
-    restore_reports: Option<Sender<RestoreReport>>,
     shares_mcp: bool,
 }
 
@@ -2665,8 +2663,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                             model: None,
                         })
                         .await;
-                        report_restore(params.tab.restore_reports.as_ref(), report);
-                        Ok(before)
+                        Ok((before, report))
                     }
                     Err(error) => Err(error),
                 };
@@ -2703,8 +2700,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                             })
                             .await;
                         }
-                        report_restore(params.tab.restore_reports.as_ref(), report);
-                        Ok(outcome)
+                        Ok((outcome, report))
                     }
                     Err(error) => Err(error),
                 };
@@ -8043,7 +8039,9 @@ mod tests {
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
-            for outcome in [rewound, reverted, unreverted] {
+            for outcome in [rewound, reverted, unreverted]
+                .map(|restored| restored.map(|restored| restored.outcome))
+            {
                 assert!(
                     matches!(outcome, Ok(RestoreOutcome::Refused(RestoreRefusal::Busy))),
                     "{RESTORE_BUSY}: {outcome:?}"
@@ -8092,6 +8090,7 @@ mod tests {
             }),
         )
         .await
+        .map(|restored| restored.outcome)
     }
 
     /// The host of a session whose workspace sibling works.

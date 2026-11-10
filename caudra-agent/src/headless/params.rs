@@ -20,7 +20,7 @@ use crate::decisions::Decisions;
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::PromptProfileCatalog;
-use crate::session::changes::{ChangeStores, ReconcileReport, RestoreReport};
+use crate::session::changes::{ChangeStores, ReconcileReport};
 use crate::session::control::{Controller, VacateHook};
 use crate::session::peer_steward::PeerHold;
 use crate::session::restore_guard::RestoreGuard;
@@ -129,9 +129,6 @@ pub struct TabRuntime {
     /// permissions were published against the row or its automations asked for it. `None`
     /// keeps every record, as headless and ACP sessions do.
     pub drops_empty: Option<StoredMode>,
-    /// Where each rewind, revert or unrevert the runtime stored reports what it left, before
-    /// it answers: a tab follows the conversation there and shows the notice.
-    pub restore_reports: Option<Sender<RestoreReport>>,
     /// Where a runtime that writes the tab's record reports what reconciling it at start
     /// left, since such a tab reconciles nothing itself.
     pub reconcile_reports: Option<Sender<ReconcileReport>>,

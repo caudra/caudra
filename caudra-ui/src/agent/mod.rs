@@ -15,7 +15,7 @@ use caudra_agent::headless::{
     ClientImplement, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
 };
 use caudra_agent::restart::RestoredInterruption;
-use caudra_agent::session::changes::{ReconcileReport, RestoreReport};
+use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, QueueControl,
@@ -158,8 +158,6 @@ pub(crate) struct AgentHandles {
     /// The close [`Self::begin_close`] started, which exit joins, and what stands until the
     /// session's runtime has stopped.
     closing: Option<(smol::Task<()>, StopFence)>,
-    /// What each restore the session's runtime stored left, for the tab to follow.
-    restore_reports: flume::Receiver<RestoreReport>,
     /// Wakes the tab when another controller queued a person's prompt, naming that controller.
     pub(crate) person_prompts: flume::Receiver<Option<Controller>>,
     /// What the session's runtime left reconciling the record at start, for the tab to take up.
@@ -256,7 +254,6 @@ struct Attaching {
     run_starts: flume::Receiver<InteractiveRun>,
     #[cfg(test)]
     run_publisher: RunStarts,
-    restore_reports: flume::Receiver<RestoreReport>,
     person_prompts: flume::Receiver<Option<Controller>>,
     reconcile_reports: flume::Receiver<ReconcileReport>,
     delivery_reports: flume::Receiver<DeliveryReport>,
@@ -282,8 +279,6 @@ impl Attaching {
         let run_starts = tab.runtime.run_starts.subscribe();
         #[cfg(test)]
         let run_publisher = tab.runtime.run_starts.clone();
-        let (reports, restore_reports) = flume::unbounded();
-        tab.runtime.restore_reports = Some(reports);
         let (prompted, person_prompts) = flume::unbounded();
         tab.runtime.person_prompts = Some(prompted);
         let (reconciled, reconcile_reports) = flume::bounded(1);
@@ -301,7 +296,6 @@ impl Attaching {
             run_starts,
             #[cfg(test)]
             run_publisher,
-            restore_reports,
             person_prompts,
             reconcile_reports,
             delivery_reports,
@@ -321,7 +315,6 @@ impl Attaching {
             run_starts,
             #[cfg(test)]
             run_publisher,
-            restore_reports,
             person_prompts,
             reconcile_reports,
             delivery_reports,
@@ -398,7 +391,6 @@ impl Attaching {
             session_id,
             background_wake,
             closing: None,
-            restore_reports,
             person_prompts,
             reconcile_reports,
             delivery_reports,
@@ -877,11 +869,6 @@ impl AgentHandles {
         wrap: impl FnOnce(Arc<dyn SessionControl>) -> Arc<dyn SessionControl>,
     ) {
         self.control = wrap(Arc::clone(&self.control));
-    }
-
-    /// What the last restore the session's runtime stored left, once it answered.
-    pub(crate) fn take_restore_report(&self) -> Option<RestoreReport> {
-        self.restore_reports.try_iter().last()
     }
 
     pub(crate) fn delivery_reports(&self) -> &flume::Receiver<DeliveryReport> {

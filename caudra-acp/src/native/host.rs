@@ -9,7 +9,7 @@ use caudra_agent::agent::aside::AsideQuestion;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientSpend, ControlError, ControlReply, Controller, ForkedSession, GoalRequest,
-    LiveCommand, QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, RestoreOutcome,
+    LiveCommand, QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored,
     SessionCommand, SessionControl, SessionModel, SessionSettings, TaskGuideReceipt,
     TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
 };
@@ -773,12 +773,10 @@ fn flag(value: bool) -> WireOutcome {
     WireOutcome::Flag { value }
 }
 
-fn restored(outcome: RestoreOutcome) -> WireOutcome {
+fn restored(Restored { outcome, report }: Restored) -> WireOutcome {
     WireOutcome::Restored(Box::new(WireRestored {
         outcome: outcome.into(),
-        // RT6-3b-RESTORE: the in-process reply carries no report yet; the tab still takes it
-        // from `TabRuntime.restore_reports`.
-        report: None,
+        report: report.map(Into::into),
     }))
 }
 
@@ -841,11 +839,13 @@ impl From<WireAutomationSignal> for SessionSignal {
 mod tests {
     use std::sync::Arc;
 
+    use caudra_agent::session::changes::RestoreReport;
     use caudra_agent::session::control::{
         AsideAdmission, AutopilotReceipt, CancelOutcome, ControlCapabilities, ControlError,
         GoalAdmission, ModeSelected, QueueAdmission, QueueOutcome, QueueRefusal, QueueRequestKind,
-        QueueWithdrawal, RestoreOutcome, SessionCommandKind, SessionController, SessionRequest,
-        TaskGuideReceipt, TaskGuideState, TaskSwitched, Transition, TransitionReceipt,
+        QueueWithdrawal, RestoreOutcome, Restored, SessionCommandKind, SessionController,
+        SessionRequest, TaskGuideReceipt, TaskGuideState, TaskSwitched, Transition,
+        TransitionReceipt,
     };
     use caudra_agent::{AgentConfig, AgentInput, AgentMode, PromptAdmission, QueueItemId};
     use caudra_providers::model::Model;
@@ -871,6 +871,7 @@ mod tests {
     const REUSED_REACHED: &str = "a reused operation id reached the session";
     const NO_FORK: &str = "this host adopts no fork";
     const NO_REBIND: &str = "this host rebinds nowhere";
+    const RESTORE_NOTICE: &str = "Reverted 2 files";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1205,7 +1206,9 @@ mod tests {
                 SessionCommand::SetThinking { reply, .. } => reply.send(Ok(ThinkingConfig::Off)),
                 SessionCommand::Rewind { reply, .. }
                 | SessionCommand::Revert { reply, .. }
-                | SessionCommand::Unrevert { reply } => reply.send(Ok(RestoreOutcome::Applied)),
+                | SessionCommand::Unrevert { reply } => {
+                    reply.send(Ok(Restored::unreported(RestoreOutcome::Applied)));
+                }
                 SessionCommand::Fork { into, reply, .. } => {
                     assert!(into.is_none(), "a remote fork named its own lease");
                     reply.send(Err(ControlError::Failed(FORK_FAILED.into())));
@@ -1452,6 +1455,41 @@ mod tests {
             assert_eq!(
                 ledger.settle(reply),
                 Some(Settled::Unknown { op: never_sent })
+            );
+        });
+    }
+
+    /// A remote restore's reply carries what the runtime that ran it left for the tab to follow.
+    #[test]
+    fn a_restore_reply_carries_the_report_its_runtime_left() {
+        let head = CaudraId::generate();
+        let report = || RestoreReport {
+            notice: Some(RESTORE_NOTICE.into()),
+            files_moved: true,
+            history_head: Some(head),
+            pending_revert: None,
+            conversation: None,
+        };
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let request = ledger.begin(WireOperation::Unrevert);
+            link.requests.send(request).expect("the host listens");
+            let SessionCommand::Unrevert { reply } = host.command().await else {
+                panic!("an unrevert reached the session as another command");
+            };
+            reply.send(Ok(Restored {
+                outcome: RestoreOutcome::Applied,
+                report: Some(report()),
+            }));
+            let reply = link.replies.recv_async().await.expect("the host replies");
+            assert_eq!(
+                reply.result,
+                Ok(WireOutcome::Restored(Box::new(WireRestored {
+                    outcome: RestoreOutcome::Applied.into(),
+                    report: Some(report().into()),
+                })))
             );
         });
     }

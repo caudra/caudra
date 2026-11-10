@@ -15,7 +15,7 @@ use caudra_agent::session::control::{
     CancelTarget, ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
     ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome,
     QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal, RemoteDirectoryChange,
-    RestoreOutcome, RunControl, SessionCommand, SessionModel, TaskSwitched, Transition,
+    RestoreOutcome, Restored, RunControl, SessionCommand, SessionModel, TaskSwitched, Transition,
     TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
@@ -128,7 +128,10 @@ impl SessionControls<'_> {
         };
         *finish = Finish::Controller(reply);
         self.finish_step(index)?;
-        answer.try_recv().unwrap_or(Err(ControlError::Closed))
+        answer
+            .try_recv()
+            .unwrap_or(Err(ControlError::Closed))
+            .map(|restored| restored.outcome)
     }
 
     /// Applies `command`. A revert, unrevert or rewind starts a step that lands later.
@@ -1204,12 +1207,7 @@ impl SessionRuntime {
     }
 
     /// [`Self::start_restore`], answering `reply` before it returns.
-    fn restore_now(
-        &mut self,
-        restore: Restore,
-        reply: ControlReply<RestoreOutcome>,
-        ctx: &SpawnCtx,
-    ) {
+    fn restore_now(&mut self, restore: Restore, reply: ControlReply<Restored>, ctx: &SpawnCtx) {
         self.start_restore(restore, Finish::Controller(reply), ctx);
         let mut controls = SessionControls {
             sessions: slice::from_mut(self),
@@ -1522,11 +1520,14 @@ impl SessionRuntime {
             return Ok(None);
         }
         if let Landed::RuntimeRestored(answered) = landed {
-            let report = self.handles.take_restore_report();
-            let moved = report
-                .as_ref()
-                .is_some_and(|report| report.conversation.is_some());
-            if let Some(restoring) = self.app.runtime_restore_landed(answered, report) {
+            let answered = *answered;
+            let moved = answered.as_ref().is_ok_and(|restored| {
+                restored
+                    .report
+                    .as_ref()
+                    .is_some_and(|report| report.conversation.is_some())
+            });
+            if let Some(restoring) = self.app.runtime_restore_landed(answered) {
                 if moved {
                     self.reset_run_notifications();
                     let receipt = self.handles.runtime_boundary();
@@ -1662,7 +1663,7 @@ mod tests {
         ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
         LiveCommand, ModeSelected, QueueAdmission, QueueControl, QueueItem, QueueLane,
         QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
-        RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand,
+        RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored, RunControl, SessionCommand,
         SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
         TaskOperation, TaskTarget, Transition, WorkflowControl, WorkflowFuture,
         WorkspaceRebindTarget,
@@ -2862,7 +2863,8 @@ mod tests {
                     }
                 }
             })
-            .unwrap();
+            .unwrap()
+            .outcome;
         if revert {
             assert_eq!(outcome, RestoreOutcome::Applied);
         } else {
@@ -2881,7 +2883,9 @@ mod tests {
         );
         assert_eq!(controls.sessions[0].app.run_id, before + 1);
         assert!(matches!(
-            controls.apply_own(0, |reply| SessionCommand::Unrevert { reply }),
+            controls
+                .apply_own(0, |reply| SessionCommand::Unrevert { reply })
+                .map(|restored| restored.outcome),
             Ok(RestoreOutcome::Applied)
         ));
         assert_eq!(
@@ -3804,7 +3808,7 @@ mod tests {
             }
         }
 
-        fn request(self, turns: &Turns, reply: ControlReply<RestoreOutcome>) -> SessionCommand {
+        fn request(self, turns: &Turns, reply: ControlReply<Restored>) -> SessionCommand {
             match self {
                 Self::Revert => SessionCommand::Revert {
                     item_id: turns.second_prompt,
@@ -3850,7 +3854,7 @@ mod tests {
         assert!(held, "{RESTORE_STALLED}");
         assert!(early.is_err(), "{RESTORE_UNANSWERED}");
         land_step(&mut event_loop);
-        assert!(asked.answered(&answer.try_recv().unwrap().unwrap()));
+        assert!(asked.answered(&answer.try_recv().unwrap().unwrap().outcome));
         assert!(!event_loop.sessions[0].restore_pending());
         event_loop.sessions.remove(0).handles.cancel();
     }
@@ -4059,13 +4063,15 @@ mod tests {
     fn a_controller_rewind_waited_out_holds_the_workspace_its_runtime_asks_for() {
         let (mut runtime, ctx, _, _) = scripted_tab();
 
-        let rewound = runtime.control(
-            |reply| SessionCommand::Rewind {
-                message: None,
-                reply,
-            },
-            &ctx,
-        );
+        let rewound = runtime
+            .control(
+                |reply| SessionCommand::Rewind {
+                    message: None,
+                    reply,
+                },
+                &ctx,
+            )
+            .map(|restored| restored.outcome);
 
         assert!(
             matches!(rewound, Ok(RestoreOutcome::Rewound(_))),
@@ -4306,7 +4312,7 @@ mod tests {
         assert!(stayed, "{LEFT_MID_STEP}");
         land_step(&mut event_loop);
         assert_eq!(
-            restored.try_recv().unwrap().unwrap(),
+            restored.try_recv().unwrap().unwrap().outcome,
             RestoreOutcome::Preview
         );
         advance_departures(&mut event_loop);

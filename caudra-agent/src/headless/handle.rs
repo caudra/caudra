@@ -49,6 +49,7 @@ use crate::permissions::PermissionManager;
 use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
+use crate::session::changes::RestoreReport;
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
@@ -329,13 +330,11 @@ impl InteractiveHandle {
         let capability = command.capability();
         match command {
             SessionCommand::Rewind { message, reply } => {
-                let future = self.rewind(message);
+                let future = self.rewind_reported(message);
                 smol::spawn(async move {
-                    reply.send(restored(
-                        future
-                            .await
-                            .map(|prompt| RestoreOutcome::Rewound(Box::new(prompt))),
-                    ));
+                    reply.send(restored(future.await.map(|(prompt, report)| {
+                        (RestoreOutcome::Rewound(Box::new(prompt)), report)
+                    })));
                 })
                 .detach();
             }
@@ -2015,6 +2014,16 @@ impl InteractiveHandle {
         &self,
         message: Option<CaudraId>,
     ) -> impl Future<Output = Result<BeforePrompt, RewindError>> + Send + 'static + use<> {
+        let rewinding = self.rewind_reported(message);
+        async move { rewinding.await.map(|(before, _)| before) }
+    }
+
+    /// [`Self::rewind`], with what it left for the tab that asked to follow.
+    fn rewind_reported(
+        &self,
+        message: Option<CaudraId>,
+    ) -> impl Future<Output = Result<(BeforePrompt, RestoreReport), RewindError>> + Send + 'static + use<>
+    {
         let transitions = self.transition_tx.clone();
         let busy = self.cancels.current().is_some();
         let guard = self.restore_guard.clone();
@@ -2040,7 +2049,10 @@ impl InteractiveHandle {
     fn restore(
         &self,
         action: RevertAction,
-    ) -> impl Future<Output = Result<RestoreOutcome, RewindError>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Result<(RestoreOutcome, RestoreReport), RewindError>>
+    + Send
+    + 'static
+    + use<> {
         let transitions = self.transition_tx.clone();
         let busy = self.cancels.current().is_some();
         let guard = self.restore_guard.clone();
@@ -4737,7 +4749,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let RestoreOutcome::Rewound(before) = result else {
+            let RestoreOutcome::Rewound(before) = result.outcome else {
                 panic!("expected rewound prompt");
             };
             assert_eq!(before.message, message);

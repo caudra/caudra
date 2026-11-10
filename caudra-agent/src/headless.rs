@@ -96,8 +96,8 @@ use crate::session::changes::{
 use crate::session::choice::{ModelChoice, Reasoning};
 use crate::session::control::{
     CancelOutcome, CancelTarget, ClientState, ControlError, ControlReply, ForkDraft, ForkInto,
-    ForkedSession, QueuedMessage, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel,
-    SessionSettings, TaskGuideReceipt, TaskSwitched, Transition, TransitionReceipt,
+    ForkedSession, QueuedMessage, RestoreMode, RestoreOutcome, RestoreRefusal, Restored,
+    SessionModel, SessionSettings, TaskGuideReceipt, TaskSwitched, Transition, TransitionReceipt,
 };
 use crate::session::goal as goal_admission;
 use crate::session::peer_steward::PeerSlot;
@@ -4024,11 +4024,11 @@ pub enum RewindError {
 enum TransitionRequest {
     Rewind {
         message: Option<CaudraId>,
-        response: flume::Sender<Result<BeforePrompt, RewindError>>,
+        response: flume::Sender<Result<(BeforePrompt, RestoreReport), RewindError>>,
     },
     Revert {
         action: RevertAction,
-        response: flume::Sender<Result<RestoreOutcome, RewindError>>,
+        response: flume::Sender<Result<(RestoreOutcome, RestoreReport), RewindError>>,
     },
     Apply {
         transition: Transition,
@@ -4050,7 +4050,7 @@ impl HeldRewinds {
         &self,
     ) -> (
         Option<CaudraId>,
-        flume::Sender<Result<BeforePrompt, RewindError>>,
+        flume::Sender<Result<(BeforePrompt, RestoreReport), RewindError>>,
     ) {
         match self.0.recv_async().await {
             Ok(TransitionRequest::Rewind { message, response }) => (message, response),
@@ -4255,19 +4255,20 @@ async fn kept<T>(
     }
 }
 
-/// Hands the tab that asked for a restore what it left, before the restore answers.
-fn report_restore(reports: Option<&Sender<RestoreReport>>, report: RestoreReport) {
-    if let Some(reports) = reports {
-        let _ = reports.send(report);
-    }
-}
-
 /// A revert, unrevert or rewind as a control answers it: refused as busy, as the TUI refuses one
 /// while a run goes.
-fn restored(result: Result<RestoreOutcome, RewindError>) -> Result<RestoreOutcome, ControlError> {
+fn restored(
+    result: Result<(RestoreOutcome, RestoreReport), RewindError>,
+) -> Result<Restored, ControlError> {
     match result {
-        Err(RewindError::Busy) => Ok(RestoreOutcome::Refused(RestoreRefusal::Busy)),
-        result => result.map_err(ControlError::Rewind),
+        Ok((outcome, report)) => Ok(Restored {
+            outcome,
+            report: Some(report),
+        }),
+        Err(RewindError::Busy) => Ok(Restored::unreported(RestoreOutcome::Refused(
+            RestoreRefusal::Busy,
+        ))),
+        Err(error) => Err(ControlError::Rewind(error)),
     }
 }
 

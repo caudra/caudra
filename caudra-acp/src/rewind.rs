@@ -296,6 +296,7 @@ mod tests {
 
     use agent_client_protocol_schema::v1::{ErrorCode, ForkSessionRequest};
     use caudra_agent::mentions::Mention;
+    use caudra_agent::session::changes::RestoreReport;
 
     use caudra_agent::{History, ImageMediaType, ImageSource, StoredSession};
     use caudra_providers::{DocumentSource, Message};
@@ -339,6 +340,16 @@ mod tests {
         }
     }
 
+    fn no_report() -> RestoreReport {
+        RestoreReport {
+            notice: None,
+            files_moved: false,
+            history_head: None,
+            pending_revert: None,
+            conversation: None,
+        }
+    }
+
     #[test]
     fn a_retry_cancelled_while_rewinding_never_submits_a_replacement() {
         let (mut test, rewinds) = TestServer::with_held_rewinds();
@@ -350,7 +361,7 @@ mod tests {
         assert_eq!(test.awaited_message()["result"]["stopReason"], CANCELLED);
         assert!(!test.session().busy());
 
-        reply.send(Ok(before_prompt())).unwrap();
+        reply.send(Ok((before_prompt(), no_report()))).unwrap();
 
         while test.awaited_message()["method"] != SESSION_REWOUND {}
         assert!(!test.session().busy());

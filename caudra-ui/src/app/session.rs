@@ -34,13 +34,11 @@ use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
 use caudra_agent::session::SessionSnapshot;
-use caudra_agent::session::changes::{
-    RestoreReport, RestoreStep, files_pending, resolve_revert_target,
-};
+use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
 use caudra_agent::session::control::{
     BEING_REMOVED, ClientState, ControlError, ControlReply, FORK_WHILE_CANCELLING, ForkInto,
-    RecoveredQueue, RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl,
-    TransitionReceipt,
+    RecoveredQueue, RestoreOutcome, RestoreRefusal, Restored as RuntimeRestored, SessionCommand,
+    SessionControl, TransitionReceipt,
 };
 pub(crate) use caudra_agent::session::persist::session_has_content;
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionRecord};
@@ -1771,8 +1769,7 @@ impl App {
     /// its `report` says the runtime left it. `None` while no such restore waits.
     pub(crate) fn runtime_restore_landed(
         &mut self,
-        answered: Result<RestoreOutcome, ControlError>,
-        report: Option<RestoreReport>,
+        answered: Result<RuntimeRestored, ControlError>,
     ) -> Option<Restoring> {
         let Some(Step::RuntimeRestore {
             previous_head,
@@ -1786,15 +1783,20 @@ impl App {
         else {
             return None;
         };
-        if let (Ok(RestoreOutcome::Refused(RestoreRefusal::Busy)), None, Some(session_id)) =
-            (&answered, &report, refused_by)
+        if let (
+            Ok(RuntimeRestored {
+                outcome: RestoreOutcome::Refused(RestoreRefusal::Busy),
+                report: None,
+            }),
+            Some(session_id),
+        ) = (&answered, refused_by)
         {
             return Some(Restoring {
                 finish,
                 ended: Err(ControlError::Busy { session_id }),
             });
         }
-        let ended = answered.map(|outcome| match report {
+        let ended = answered.map(|RuntimeRestored { outcome, report }| match report {
             Some(report) => {
                 self.state
                     .session_mut()
