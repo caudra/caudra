@@ -202,6 +202,10 @@ jobs:
       - run: python3 scripts/test-build-js-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
       - run: make test-all ARGS=--locked
+      - name: Run the authenticated Workcell adapter suite
+        run: |
+          make workcell-build ARGS=--locked
+          WORKCELL_TEST_BINARY="$PWD/target/debug/workcell-mcp" python3 scripts/test-workcell-local.py
       # Lives here to reuse the warm target dir instead of building the graph twice.
       - name: Run make gen-docs-check
         run: cargo run --locked -p caudra-docgen -- --check
