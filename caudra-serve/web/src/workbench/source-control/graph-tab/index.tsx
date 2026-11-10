@@ -19,6 +19,7 @@ import { HostedTab } from "../../hosted-tab"
 import { useOpenInTab } from "../../open"
 import type { GraphQuery } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
+import { useCommitDetail } from "../commit-detail"
 import { syncState } from "../model"
 import { Action, GitOutputPanel } from "../parts"
 import { gitMoved, remoteActions, useGitRunner, useRefs } from "../use-git"
@@ -63,6 +64,7 @@ function useSeek(seeking: string | null, graph: ReturnType<typeof useGraph>) {
 function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const { client, workbench, worktree } = hosted
   const openInTab = useOpenInTab()
+  const worktreeRef = worktreeRefOf(worktree)
   const smallScreen = useSmallScreen()
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
@@ -81,8 +83,9 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const item = selected === null ? null : graph.items[selected]!
   const changeset = useMemo(() => item && changesetOf(item, { head: graph.head, upstream: graph.upstream }), [item, graph.head, graph.upstream])
   const detail = useChangesetFiles(client, changeset)
+  const selectedCommit = useCommitDetail(client, item?.commit?.id ?? null)
   const present = useInWorktree(workbench, detail?.kind === "ready" ? detail.detail.files.map(file => file.path) : [])
-  const commands = changeset && fileCommands(openInTab, worktreeRefOf(worktree), changeset, present)
+  const commands = changeset && fileCommands(openInTab, worktreeRef, changeset, present)
   const [search, setSearch] = useState<Search>({ query: "", caseSensitive: false })
   const [jump, setJump] = useState(false)
   const matches = useMemo(() => searchMatches(graph.items, search), [graph.items, search])
@@ -127,8 +130,11 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     if (target !== null) select(target, "center")
   }
   const toggleDetails = () => { if (details.current?.isCollapsed()) details.current.expand(); else details.current?.collapse() }
+  const view = (commit: string) => openInTab.commit(worktreeRef, commit)
   const activate = (index: number) => {
     select(index)
+    const commit = graph.items[index]?.commit
+    if (commit) { view(commit.id); return }
     const first = index === selected && detail?.kind === "ready" ? detail.detail.files[0] : undefined
     if (commands && first) commands.openChanges(first, true)
     else if (details.current?.isCollapsed()) details.current.expand()
@@ -177,14 +183,15 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog)} scroll={scroll} virtualizer={virtualizer}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: () => view(commit.id) })} scroll={scroll} virtualizer={virtualizer}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>
       <ResizableHandle aria-label="Resize commit details" />
       <ResizablePanel id="details" panelRef={details} defaultSize="35%" minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">
         <DetailPane item={item} detail={detail} upstream={graph.upstream?.name ?? null} close={() => select(null)}
-          select={commit => setPending(commit)} commands={commands} />
+          select={commit => setPending(commit)} commands={commands} view={view}
+          webUrl={selectedCommit?.kind === "ready" ? selectedCommit.value.web_url : null} />
       </ResizablePanel>
     </ResizablePanelGroup>
     {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}

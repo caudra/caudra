@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, mock, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -22,6 +22,7 @@ const COMMIT = { body: null, email: "ada@example.invalid", committed: 1_700_000_
 const C3 = "c3c3c3c3"
 const C2 = "c2c2c2c2"
 const C1 = "c1c1c1c1"
+const COMMITS_PAGE = "https://example.com/team/repo/commit/"
 const BODY = "Explains the change.\nSee https://example.invalid/issue/1"
 const GRAPH: GitGraph = {
   commits: [
@@ -42,7 +43,7 @@ const detailOf = (id: string): CommitDetail => ({
   ...GRAPH.commits.find(commit => commit.id === id)!,
   files: [{ path: "src/b.ts", status: "M", stats: { additions: 3, deletions: 1 } }, { path: "a.ts", status: "A", stats: { additions: 1, deletions: 0 } }],
   truncated: false,
-  web_url: null,
+  web_url: `${COMMITS_PAGE}${id}`,
 })
 const TIP = "e1e1e1e1"
 const INCOMING: GitGraph = {
@@ -229,13 +230,29 @@ test("Mod+C copies the selected commit's full hash, and Mod+Shift+C its message"
   expect(copied).toEqual([C2, `Add logout\n\n${BODY}`])
 })
 
-test("Enter on a selected commit opens its first file's diff", async () => {
+test("Enter on a selected commit opens its tab", async () => {
   const { store } = await mount()
   await press("ArrowDown")
   await press("Enter")
 
-  const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "commit" as const, revision: C3 }
-  expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+  const commit = { kind: "commit" as const, ...WORKTREE, id: C3 }
+  expect(store.getState().center.tabs[tabId(commit)]).toEqual(commit)
+  expect(store.getState().center.groups.main!.active).toBe(tabId(commit))
+})
+
+test("View Commit opens the commit's tab, and Open on the code host opens its page in a new window", async () => {
+  const opened = spyOn(window, "open").mockImplementation(() => null)
+  try {
+    const { store } = await mount()
+    await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+    const button = (label: string) => [...details()!.querySelectorAll("button")].find(button => button.textContent === label)!
+
+    await act(async () => button("Open on example.com").click())
+    expect(opened).toHaveBeenCalledWith(`${COMMITS_PAGE}${C2}`, "_blank", "noopener")
+    await act(async () => button("View Commit").click())
+    const commit = { kind: "commit" as const, ...WORKTREE, id: C2 }
+    expect(store.getState().center.tabs[tabId(commit)]).toEqual(commit)
+  } finally { opened.mockRestore() }
 })
 
 test("the incoming changes list their files, and Open All Changes opens the first across the range", async () => {

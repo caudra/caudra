@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import type { workbenchClient } from "../../client"
 import { errorMessage, SHORT_HASH } from "../../model"
 import type { RangeFiles } from "../../schema"
+import { OpenOnHostButton } from "../commit-detail"
 import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
 import { changeRows, changeTitle } from "../model"
 import { Action, Chevron, FileName, INDENT, StatusLetter } from "../parts"
@@ -41,7 +42,7 @@ export function useChangesetFiles(client: ReturnType<typeof workbenchClient>, ch
 }
 
 /** `text` with its web addresses as links. */
-function Linked({ text }: { text: string }) {
+export function Linked({ text }: { text: string }) {
   return text.split(URL_PATTERN).map((part, index) => index % 2 === 1
     ? <a key={index} href={part} target="_blank" rel="noreferrer" className="text-primary underline-offset-2 hover:underline">{part}</a>
     : part)
@@ -55,10 +56,14 @@ type DetailPaneProps = {
   select: (id: string) => void
   /** What the selected row's files do, when it has files. */
   commands: FileCommands | null
+  /** Opens a commit in a tab of its own. */
+  view: (id: string) => void
+  /** The selected commit's page on the code host, when it has one. */
+  webUrl: string | null
 }
 
 /** The selected commit: its message, author, date, hash, parents, refs and files. */
-export function DetailPane({ item, detail, upstream, close, select, commands }: DetailPaneProps) {
+export function DetailPane({ item, detail, upstream, close, select, commands, view, webUrl }: DetailPaneProps) {
   if (!item) return <p className="wb-empty">Select a commit to see its details.</p>
   const { commit, row } = item
   const header = (title: string) => <div className="flex h-8 shrink-0 items-center gap-1 border-b pr-1 pl-3">
@@ -66,7 +71,7 @@ export function DetailPane({ item, detail, upstream, close, select, commands }: 
     <Action label="Close Details" onClick={close}><XIcon /></Action>
   </div>
   const files = detail?.kind === "error" ? <p role="alert" className="text-xs text-destructive">{detail.error}</p>
-    : detail?.kind === "ready" && commands ? <Files detail={detail.detail} commands={commands} />
+    : detail?.kind === "ready" && commands ? <Files detail={detail.detail} commands={commands} view={commit ? () => view(commit.id) : undefined} />
     : detail && <p role="status" className="text-xs text-muted-foreground">Loading files…</p>
   if (!commit) {
     const incoming = row.kind === "incoming"
@@ -108,16 +113,19 @@ export function DetailPane({ item, detail, upstream, close, select, commands }: 
         </>}
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
+      {webUrl && <OpenOnHostButton url={webUrl} />}
       {files}
     </div>
   </section>
 }
 
-function FileStats({ stats }: { stats: RangeFiles["files"][number]["stats"] }) {
+export function FileStats({ stats }: { stats: RangeFiles["files"][number]["stats"] }) {
   return stats && <span className="shrink-0 text-xs tabular-nums"><span className="text-(--git-added)">+{stats.additions}</span> <span className="text-destructive">−{stats.deletions}</span></span>
 }
 
-function Files({ detail, commands }: { detail: RangeFiles; commands: FileCommands }) {
+/** The changeset's files, and a button that opens them: the commit's own
+ * tab with `view`, else the first file's change. */
+function Files({ detail, commands, view }: { detail: RangeFiles; commands: FileCommands; view?: () => void }) {
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const stats = new Map(detail.files.map(file => [file.path, file.stats]))
@@ -152,6 +160,7 @@ function Files({ detail, commands }: { detail: RangeFiles; commands: FileCommand
     </div>
     {count === 0 && <p className="text-xs text-muted-foreground">No files changed.</p>}
     {detail.truncated && <p className="text-xs text-muted-foreground">More files changed than shown.</p>}
-    {first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first, true)}>Open All Changes</Button>}
+    {view ? <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={view}>View Commit</Button>
+      : first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first, true)}>Open All Changes</Button>}
   </div>
 }

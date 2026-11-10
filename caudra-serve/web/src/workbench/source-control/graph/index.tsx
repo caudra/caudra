@@ -19,7 +19,7 @@ import { changesetFiles, changesetOf, commitActions, fileCommands, type Changese
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
 import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
-import { itemGraph, OVERSCAN, useGraph, type GraphItem } from "./use-graph"
+import { itemGraph, OVERSCAN, useGraph, type GraphCommit, type GraphItem } from "./use-graph"
 
 const FILE_INDENT = 12
 
@@ -112,6 +112,10 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
     virtualizer.scrollToIndex(index, { align: "center" })
     requestAnimationFrame(() => scroll.current?.querySelector<HTMLElement>(`[data-commit="${graph.head}"]`)?.focus())
   }
+  const lineActions = (commit: GraphCommit) => commitActions(commit, client, git, setDialog, {
+    view: () => openInTab.commit(worktreeRefOf(worktree), commit.id),
+    showInGraph: () => openInTab.graph(worktreeRefOf(worktree), commit.id),
+  })
   const markerLabel = (item: GraphItem) => item.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
 
   return <Section title="Graph" open={open} toggle={toggle} className={className} actions={<>
@@ -138,7 +142,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
               expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
               card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cardFor(line.item.commit.id) : undefined}
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
-              actions={line.item.commit ? commitActions(line.item.commit, client, git, setDialog, () => openInTab.graph(worktreeRefOf(worktree), line.item.commit!.id)) : undefined} />
+              actions={line.item.commit ? lineActions(line.item.commit) : undefined} />
               : line.kind === "change" ? line.row.kind === "file"
                 ? <CommitFileRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.changeset, present)} />
                 : <CommitFolderRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} toggle={() => toggleFolder(line.changeset.key, line.row.path)} />

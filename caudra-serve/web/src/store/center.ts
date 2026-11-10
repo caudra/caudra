@@ -73,6 +73,7 @@ export interface CenterState {
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
   /** Opens the worktree's commit graph, or shows the one open, at `commit` when given. */
   openGraph: (worktree: WorktreeRef, commit?: string) => void
+  openCommit: (worktree: WorktreeRef, id: string) => void
   /** Asks the worktree's Files tree to show `path`. */
   revealInFiles: (worktree: WorktreeRef, path: string) => void
   pinCenterTab: (id: TabId) => void
@@ -140,6 +141,7 @@ export function createCenterSlice(
         const nonce = (get().revealCommit[id]?.nonce ?? 0) + 1
         set({ revealCommit: { ...get().revealCommit, [id]: { commit, nonce } } })
       },
+      openCommit: (worktree, id) => update((layout) => openTab(layout, { kind: "commit", ...worktreeRef(worktree), id }, { focus: true })),
       revealInFiles: (worktree, path) => {
         const key = worktreeKey(worktree)
         const nonce = (get().revealPath[key]?.nonce ?? 0) + 1

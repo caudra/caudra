@@ -2,6 +2,7 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState, type Keyboard
 import { cn } from "cn"
 import {
   EllipsisIcon,
+  GitCommitHorizontalIcon,
   GitGraphIcon,
   GlobeIcon,
   LoaderCircleIcon,
@@ -69,6 +70,7 @@ import type { Progress } from "@/terminal/osc"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
 import { dirty, SHORT_HASH } from "@/workbench/model"
+import { useCommitDetail } from "@/workbench/source-control/commit-detail"
 import { keyOf, useWorktree } from "@/workbench/use-worktree"
 
 export const EXITED = "Exited"
@@ -180,6 +182,7 @@ function useTabFace(tab: CenterTab): TabFace {
   )
   const hosted = useHostedWorkbench(isWorktreeTab(tab) ? worktreeKey(tab) : null)
   const current = useWorktree()
+  const commit = useCommitDetail(tab.kind === "commit" ? (hosted?.client ?? null) : null, tab.kind === "commit" ? tab.id : null)
   switch (tab.kind) {
     case "chat":
       return { icon: <MessageSquareIcon aria-hidden />, label: "Chat" }
@@ -244,6 +247,16 @@ function useTabFace(tab: CenterTab): TabFace {
       const name = hosted ? baseName(hosted.worktree.root) : "Graph"
       return { icon: <GitGraphIcon aria-hidden />, label: name, title: `Graph of ${name}`, data: { "data-testid": "graph-tab" } }
     }
+    case "commit": {
+      const short = tab.id.slice(0, SHORT_HASH)
+      const summary = commit?.kind === "ready" ? commit.value.summary : null
+      return {
+        icon: <GitCommitHorizontalIcon aria-hidden />,
+        label: summary === null ? short : `${short} ${summary}`,
+        title: summary === null ? `Commit ${tab.id}` : `${summary}\n${tab.id}`,
+        data: { "data-testid": "commit-tab" },
+      }
+    }
   }
 }
 
@@ -271,6 +284,7 @@ function useCloseTab(): (id: TabId, tab: CenterTab) => void {
       case "browser-new":
       case "diff":
       case "graph":
+      case "commit":
         drop(id)
     }
   }

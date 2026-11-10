@@ -2,20 +2,23 @@ import { toast } from "sonner"
 
 import type { WorktreeRef } from "@/center/model"
 import { copyText } from "@/lib/clipboard"
-import { WorkbenchError, type workbenchClient } from "../../client"
+import { WorkbenchError } from "../../client"
 import type { ActionDialog } from "../../dialogs"
 import { SHORT_HASH } from "../../model"
 import type { useOpenInTab } from "../../open"
 import type { RangeFiles } from "../../schema"
+import { commitDetail, type Client } from "../commit-detail"
 import type { GitRunner } from "../use-git"
 import type { Ref } from "./format"
 import type { GraphCommit, GraphItem, GraphState } from "./use-graph"
 
 const CONFLICT = 409
 
-type Client = ReturnType<typeof workbenchClient>
-
 export type CommitActions = {
+  /** Reads where the commit's page on the code host is. */
+  client: Client
+  /** Opens the commit in a tab of its own. */
+  view: () => void
   copyId: () => void
   copyMessage: () => void
   checkout: () => void
@@ -54,8 +57,8 @@ export function changesetOf({ commit, row }: GraphItem, { head, upstream }: Pick
   return base && revision ? { key: `${base}..${revision}`, revision, base } : null
 }
 
-export function changesetFiles(client: ReturnType<typeof workbenchClient>, { revision, base }: Changeset): Promise<RangeFiles> {
-  return base ? client.range(base, revision) : client.commitDetail(revision)
+export function changesetFiles(client: Client, { revision, base }: Changeset): Promise<RangeFiles> {
+  return base ? client.range(base, revision) : commitDetail(client, revision)
 }
 
 /** What a changeset's file offers: its change there, the file as it is now
@@ -87,7 +90,7 @@ export function commitMessage(commit: Pick<GraphCommit, "summary" | "body">): st
 }
 
 /** What the commit menu does to `commit`, asking through `confirm` first where it changes the repository. */
-export function commitActions(commit: GraphCommit, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void, showInGraph?: () => void): CommitActions {
+export function commitActions(commit: GraphCommit, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void, open: Pick<CommitActions, "view" | "showInGraph">): CommitActions {
   const short = commit.id.slice(0, SHORT_HASH)
   const checkout = () => confirm({
     title: `Check out ${short}?`, description: "HEAD moves to this commit, detached from any branch. Commits made there belong to no branch until you create one.", action: "Checkout",
@@ -98,6 +101,8 @@ export function commitActions(commit: GraphCommit, client: Client, git: GitRunne
     run: async name => { await git.run(`Create branch ${name}`, () => client.createBranch(name, from)) },
   })
   return {
+    ...open,
+    client,
     copyId: () => copy(commit.id, "Commit ID"),
     copyMessage: () => copy(commitMessage(commit), "Message"),
     checkout,
@@ -117,7 +122,6 @@ export function commitActions(commit: GraphCommit, client: Client, git: GitRunne
       title: `Cherry-pick ${short}?`, description: `${commit.summary} is applied on top of the checked-out branch as a new commit.`, action: "Cherry Pick",
       run: async () => { await git.run(`Cherry-pick ${short}`, () => client.cherryPick(commit.id)) },
     }),
-    ...showInGraph ? { showInGraph } : {},
   }
 }
 

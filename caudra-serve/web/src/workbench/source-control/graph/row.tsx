@@ -16,6 +16,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { SHORT_HASH } from "../../model"
 import type { RangeFiles } from "../../schema"
+import { OpenOnHostItem } from "../commit-detail"
 import { changeTitle, type ChangeRow, type Status } from "../model"
 import { Action, Chevron, FileName, ON_HOVER, StatusLetter } from "../parts"
 import type { RemoteActions } from "../use-git"
@@ -176,7 +177,10 @@ export function ShallowNotice({ actions, busy }: { actions: RemoteActions; busy:
 export function CommitMenuItems({ id, actions }: { id: string; actions: CommitActions }) {
   return <>
     <ContextMenuLabel className="font-mono text-xs text-muted-foreground">{id.slice(0, SHORT_HASH)}</ContextMenuLabel>
+    <ContextMenuItem onSelect={actions.view}>Open Changes</ContextMenuItem>
     {actions.showInGraph && <ContextMenuItem onSelect={actions.showInGraph}>Show in Graph</ContextMenuItem>}
+    <OpenOnHostItem client={actions.client} id={id} />
+    <ContextMenuSeparator />
     <ContextMenuItem onSelect={actions.copyId}>Copy Commit ID</ContextMenuItem>
     <ContextMenuItem onSelect={actions.copyMessage}>Copy Message</ContextMenuItem>
     {actions.tags.length > 1

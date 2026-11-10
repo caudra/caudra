@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, expect, jest, mock, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, jest, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
@@ -42,6 +42,8 @@ const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "dir
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 
 const HOVER_DELAY_MS = 500
+const COMMITS_PAGE = "https://example.com/team/repo/commit/"
+const OPEN_ON_HOST = "Open on example.com"
 const VIEWPORT_PX = 600
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 
@@ -52,12 +54,12 @@ afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", cl
 const SHALLOW: GitGraph = { ...GRAPH, shallow: true, commits: [GRAPH.commits[0]!, { ...GRAPH.commits[1]!, boundary: true }] }
 const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 
-async function mount(children = WORKTREE_FILES, graph = GRAPH) {
+async function mount(children = WORKTREE_FILES, graph = GRAPH, detail: CommitDetail = DETAIL) {
   const client = {
     refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }),
     graph: mock(async () => graph),
     fetchRemote: mock(async (_request?: FetchRequest) => COMMAND),
-    commitDetail: mock(async (_id: string) => DETAIL),
+    commitDetail: mock(async (_id: string) => detail),
     range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false })),
     deleteTag: mock(async (_name: string) => COMMAND),
     deleteBranch: mock(async (_name: string, force?: boolean) => {
@@ -236,6 +238,25 @@ test("Copy Tag offers each of a commit's tags", async () => {
   }
 
   expect(copied).toEqual(["v2.1"])
+})
+
+test("a commit's menu opens its tab, and its page on the code host once the commit says where that is", async () => {
+  const opened = spyOn(window, "open").mockImplementation(() => null)
+  try {
+    const { store } = await mount()
+    const menu = () => act(async () => { row(MERGE).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+    await menu()
+    expect(menuItem(OPEN_ON_HOST)).toBeUndefined()
+    await act(async () => menuItem("Open Changes").click())
+    const commit = { kind: "commit" as const, ...WORKTREE, id: "c2" }
+    expect(store.getState().center.tabs[tabId(commit)]).toEqual(commit)
+
+    unmountAll()
+    await mount(WORKTREE_FILES, GRAPH, { ...DETAIL, web_url: `${COMMITS_PAGE}c2` })
+    await menu()
+    await act(async () => menuItem(OPEN_ON_HOST).click())
+    expect(opened).toHaveBeenCalledWith(`${COMMITS_PAGE}c2`, "_blank", "noopener")
+  } finally { opened.mockRestore() }
 })
 
 test("one commit's hover card shows at a time, and leaving the graph or the window closes it", async () => {

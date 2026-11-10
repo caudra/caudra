@@ -38,8 +38,10 @@ export type CenterTab =
    * its old side at `from`. */
   | ({ kind: "diff"; path: string; target: DiffTarget; revision?: string; base?: string; from?: string } & WorktreeRef)
   | ({ kind: "graph" } & WorktreeRef)
+  /** One commit: its message and every file's change. */
+  | ({ kind: "commit"; id: string } & WorktreeRef)
 
-export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" }>
+export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" | "commit" }>
 
 export interface TabGroup {
   tabs: TabId[]
@@ -79,7 +81,7 @@ export function worktreeKey({ node, instance, worktree }: WorktreeRef): string {
 }
 
 export function isWorktreeTab(tab: CenterTab): tab is WorktreeTab {
-  return tab.kind === "file" || tab.kind === "diff" || tab.kind === "graph"
+  return tab.kind === "file" || tab.kind === "diff" || tab.kind === "graph" || tab.kind === "commit"
 }
 
 export function worktreeRef({ node, instance, worktree }: WorktreeRef): WorktreeRef {
@@ -102,6 +104,8 @@ export function tabId(tab: CenterTab): TabId {
       return `diff:${worktreeKey(tab)}/${tab.target}${tab.revision ? `@${tab.base ? `${tab.base}..` : ""}${tab.revision}` : ""}/${tab.path}`
     case "graph":
       return `graph:${worktreeKey(tab)}`
+    case "commit":
+      return `commit:${worktreeKey(tab)}/${tab.id}`
   }
 }
 
@@ -382,6 +386,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("file"), ...worktreeFields }),
   z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit", "range", "revision"]), revision: commitId.optional(), base: commitId.optional(), from: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("graph"), ...worktreeRefFields }),
+  z.strictObject({ kind: z.literal("commit"), ...worktreeRefFields, id: commitId }),
 ])
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>
   z.union([
