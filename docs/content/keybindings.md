@@ -242,7 +242,7 @@ See [Managed Sandboxes](/docs/sandboxes/#tui-manager) for instance actions and [
 | `Ctrl+P` | Open a file by name |
 | `F5` | Reread the tree and the repository |
 | `Ctrl+X Enter` | Send the file or selection to the composer |
-| `Ctrl+X .` | Open the context menu for the row or tab under the cursor |
+| `Ctrl+X .` | Open the context menu for the row, tab or pane under the cursor |
 
 ## Context-Specific
 
@@ -385,8 +385,16 @@ Some pickers add extra bindings on top of the defaults:
 | Workbench Editor | `Ctrl+X v` | Show a Markdown file rendered, or its source again |
 | Workbench Source Control | `Space` | Stage or unstage the file, folder, or whole section |
 | Workbench Source Control | `D` | Open the diff, or the commit under the cursor |
+| Workbench Source Control | `O` | Open the file and reveal it in the explorer |
 | Workbench Source Control | `X` | Discard changes (press twice) |
 | Workbench Source Control | `T` | Switch the change sections between tree and flat |
+| Workbench Source Control | `/` | Search the graph's commits by message, author or hash |
+| Workbench Source Control | `N` / `Shift+N` | Next / previous graph match, reading more history as needed |
+| Workbench Source Control | `B` | Choose the history the graph shows: auto, all, or one branch |
+| Workbench Source Control | `F` | Fetch from the remote |
+| Workbench Source Control | `Shift+F` | Fetch older history a shallow clone is missing |
+| Workbench Source Control | `P` | Pull the upstream, fast-forward only |
+| Workbench Source Control | `Shift+P` | Push, publishing a branch that has no upstream |
 | Workbench Source Control | `Ctrl+X ↑` / `Ctrl+X ↓` | Shrink / grow the section the cursor is in |
 | Workbench Search | `Enter` | Run the search, then open the file at the match |
 | Workbench Search | `Ctrl+X i` | Move between the query and the file globs |
