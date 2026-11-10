@@ -27,7 +27,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const { path } = tab
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
   const reveal = useApp(state => state.reveal[id]) ?? NO_REVEAL
-  const pin = useApp(state => state.pinCenterTab)
+  const keep = useApp(state => state.keepCenterTab)
   const drop = useApp(state => state.dropCenterTab)
   const closing = useApp(state => state.closingTab === id)
   const setClosing = useApp(state => state.setClosingTab)
@@ -40,8 +40,8 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const [action, setAction] = useState<ActionDialog | null>(null)
   const [error, setError] = useState<string | null>(null)
   const edited = document !== null && dirty(document)
-  const save = (overwrite = false) => { pin(id); return workbench.save(path, overwrite) }
-  useEffect(() => { if (edited) pin(id) }, [edited, id, pin])
+  const save = (overwrite = false) => { keep(id); return workbench.save(path, overwrite) }
+  useEffect(() => { if (edited) keep(id) }, [edited, id, keep])
   useEffect(() => {
     if (!focused) return
     const handle = (event: KeyboardEvent) => dispatchKey(event, [{ id: "save", keys: "mod+s", label: "Save file", when: context => !context.dialog && !context.terminal, run: () => { void save() } }], keyContext(event.target, true), /Mac|iPhone|iPad/.test(navigator.platform))

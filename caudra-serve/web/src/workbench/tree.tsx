@@ -35,7 +35,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     if (sessionId && addAttachments(sessionId, [attachment])) toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(CHAT_TAB); if (phone) setPanel("chat") } } })
     setMenu(null)
   }
-  const open = (path: string, pin = false) => openInTab.file(worktreeRefOf(worktree), path, { pin })
+  const open = (path: string, keep = false) => openInTab.file(worktreeRefOf(worktree), path, { keep })
   const closeTabs = (from: string) => {
     const key = keyOf(worktree)
     reconcile(tab => tab.kind === "file" && worktreeKey(tab) === key && (tab.path === from || tab.path.startsWith(`${from}/`)), [])

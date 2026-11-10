@@ -224,7 +224,7 @@ export function CommitFileMenu({ file, commands, children }: { file: { path: str
 
 /** A file of an expanded commit, `indent` pixels past the commit's lanes, which run beside it. */
 export function CommitFileRow({ row, lanes, indent, commands }: { row: Extract<ChangeRow, { kind: "file" }>; lanes: LaneLines; indent: number; commands: FileCommands }) {
-  const open = (pin: boolean) => commands.openChanges(row, pin)
+  const open = (keep: boolean) => commands.openChanges(row, keep)
   return <CommitFileMenu file={row} commands={commands}>
     <div role="treeitem" aria-level={row.depth + 2} tabIndex={0} aria-label={`${row.path}, ${row.status}`} title={changeTitle(row)} className={cn(TREE_ROW, "group/row")}
       onClick={() => open(false)} onDoubleClick={() => open(true)} onKeyDown={event => { if (event.key === "Enter") open(true) }}>

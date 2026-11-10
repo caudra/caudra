@@ -119,7 +119,7 @@ test("a preview comes back in the next page, and a kept file or diff is no previ
   const storage = memoryStorage()
   const first = store(storage)
   first.getState().openFile(WORKTREE, FILE)
-  first.getState().openDiff(WORKTREE, FILE, "staged", { pin: true })
+  first.getState().openDiff(WORKTREE, FILE, "staged", { keep: true })
 
   const second = store(storage).getState().center
 

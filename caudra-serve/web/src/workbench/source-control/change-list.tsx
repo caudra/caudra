@@ -78,8 +78,8 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
     if (line.kind === "group") setCollapsed(previous => toggled(previous, line.group))
     else setClosed(previous => ({ ...previous, [line.group]: toggled(previous[line.group] ?? new Set(), line.row.path) }))
   }
-  const openDiff = (line: ChangeItemLine, pin = false) => {
-    if (line.row.kind === "file") openInTab.diff(worktree, line.row.path, line.group === "staged" ? "staged" : "working", { pin, from: line.row.from })
+  const openDiff = (line: ChangeItemLine, keep = false) => {
+    if (line.row.kind === "file") openInTab.diff(worktree, line.row.path, line.group === "staged" ? "staged" : "working", { keep, from: line.row.from })
   }
   const reveal = (line: ChangeItemLine) => openInTab.reveal(worktree, line.row.path)
   const stageLine = (line: ChangeLine) => stage(line.group, linePaths(line))
@@ -129,7 +129,7 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
             }
             return line.kind === "group"
               ? <GroupHeader key={line.key} line={line} {...row} />
-              : <ChangeItem key={line.key} line={line} {...row} open={(pin?: boolean) => openDiff(line, pin)} openFile={() => reveal(line)} />
+              : <ChangeItem key={line.key} line={line} {...row} open={(keep?: boolean) => openDiff(line, keep)} openFile={() => reveal(line)} />
           })}
         </section>
       })}
@@ -166,7 +166,7 @@ function GroupHeader({ line, index, style, tabbable, busy, onKeyDown, onFocus, t
   </div>
 }
 
-function ChangeItem({ line, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard, open, openFile }: RowProps & { line: ChangeItemLine; open: (pin?: boolean) => void; openFile: () => void }) {
+function ChangeItem({ line, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard, open, openFile }: RowProps & { line: ChangeItemLine; open: (keep?: boolean) => void; openFile: () => void }) {
   const { row, group } = line
   const staged = group === "staged"
   const discardable = group === "unstaged"

@@ -50,6 +50,9 @@ export interface TabGroup {
   recent: TabId[]
   /** The tab the next file opened here replaces, until it is kept. */
   preview?: TabId
+  /** How many of the first tabs are pinned. Bulk closing skips them, and
+   * other tabs open after them. */
+  pinned?: number
 }
 
 export type LayoutNode =
@@ -169,7 +172,7 @@ export interface OpenOptions {
 export function openTab(layout: CenterLayout, tab: CenterTab, options: OpenOptions = {}): CenterLayout {
   const id = tabId(tab)
   if (layout.tabs[id] !== undefined) {
-    const kept = options.preview ? layout : pinTab(layout, id)
+    const kept = options.preview ? layout : keepTab(layout, id)
     return options.focus ? focusTab(kept, id) : kept
   }
   const group = options.group !== undefined && layout.groups[options.group] ? options.group : layout.activeGroup
@@ -178,30 +181,81 @@ export function openTab(layout: CenterLayout, tab: CenterTab, options: OpenOptio
     const replaced = renameTab(layout, current.preview, id, tab)
     return options.focus ? focusTab(replaced, id) : replaced
   }
-  const index = current.tabs.indexOf(current.active) + 1
+  const index = Math.max(current.tabs.indexOf(current.active) + 1, pinnedCount(current))
   const tabs = [...current.tabs.slice(0, index), id, ...current.tabs.slice(index)]
   const opened = withGroup({ ...layout, tabs: { ...layout.tabs, [id]: tab } }, group, options.preview ? { ...current, tabs, preview: id } : { ...current, tabs })
   return options.focus ? focusTab(opened, id) : opened
 }
 
 /** Keeps `id` open when the next preview opens. */
-export function pinTab(layout: CenterLayout, id: TabId): CenterLayout {
+export function keepTab(layout: CenterLayout, id: TabId): CenterLayout {
   const group = groupOf(layout, id)
   if (group === undefined || layout.groups[group]!.preview !== id) return layout
-  return withGroup(layout, group, unpinned(layout.groups[group]!))
+  return withGroup(layout, group, withoutPreview(layout.groups[group]!))
 }
 
-function unpinned({ preview: _preview, ...group }: TabGroup): TabGroup {
+function withoutPreview({ preview: _preview, ...group }: TabGroup): TabGroup {
   return group
 }
 
-/** Gives `from` the identity of `tab` where it stands: its place, focus and
- * whether it is the preview. */
+function pinnedCount(group: TabGroup): number {
+  return group.pinned ?? 0
+}
+
+function withPinned({ pinned: _pinned, ...group }: TabGroup, pinned: number): TabGroup {
+  return pinned > 0 ? { ...group, pinned } : group
+}
+
+export function isPinned(layout: CenterLayout, id: TabId): boolean {
+  const group = groupOf(layout, id)
+  return group !== undefined && layout.groups[group]!.tabs.indexOf(id) < pinnedCount(layout.groups[group]!)
+}
+
+/** Pins `id`: it moves after the group's other pinned tabs and is kept. */
+export function pinTab(layout: CenterLayout, id: TabId): CenterLayout {
+  const group = groupOf(layout, id)
+  if (group === undefined || isPinned(layout, id)) return layout
+  const current = keepTab(layout, id).groups[group]!
+  const pinned = pinnedCount(current)
+  const without = current.tabs.filter((other) => other !== id)
+  return withGroup(layout, group, withPinned({ ...current, tabs: [...without.slice(0, pinned), id, ...without.slice(pinned)] }, pinned + 1))
+}
+
+/** Unpins `id`: it moves to the first place after the pinned tabs. */
+export function unpinTab(layout: CenterLayout, id: TabId): CenterLayout {
+  const group = groupOf(layout, id)
+  if (group === undefined || !isPinned(layout, id)) return layout
+  const current = layout.groups[group]!
+  const pinned = pinnedCount(current) - 1
+  const without = current.tabs.filter((other) => other !== id)
+  return withGroup(layout, group, withPinned({ ...current, tabs: [...without.slice(0, pinned), id, ...without.slice(pinned)] }, pinned))
+}
+
+export type CloseScope = "others" | "right" | "saved" | "all"
+
+/** The tabs of `id`'s group that a bulk close closes: never a pinned tab or
+ * the chat, and for `saved`, none that `unsaved` names. */
+export function closeTargets(layout: CenterLayout, id: TabId, scope: CloseScope, unsaved: (id: TabId) => boolean = () => false): TabId[] {
+  const group = groupOf(layout, id)
+  if (group === undefined) return []
+  const current = layout.groups[group]!
+  const index = current.tabs.indexOf(id)
+  const chosen: Record<CloseScope, (other: TabId, position: number) => boolean> = {
+    others: (other) => other !== id,
+    right: (_, position) => position > index,
+    saved: (other) => !unsaved(other),
+    all: () => true,
+  }
+  return current.tabs.filter((other, position) => position >= pinnedCount(current) && other !== CHAT_TAB && chosen[scope](other, position))
+}
+
+/** Gives `from` the identity of `tab` where it stands: its place, focus,
+ * pin and whether it is the preview. */
 function renameTab(layout: CenterLayout, from: TabId, id: TabId, tab: CenterTab): CenterLayout {
   const rename = (other: TabId) => (other === from ? id : other)
   const groups = Object.fromEntries(
     Object.entries(layout.groups).map(([group, current]) => {
-      const renamed: TabGroup = { tabs: current.tabs.map(rename), active: rename(current.active), recent: current.recent.map(rename) }
+      const renamed: TabGroup = { ...current, tabs: current.tabs.map(rename), active: rename(current.active), recent: current.recent.map(rename) }
       return [group, current.preview === undefined ? renamed : { ...renamed, preview: rename(current.preview) }]
     })
   )
@@ -233,7 +287,7 @@ function detach(layout: CenterLayout, id: TabId): CenterLayout {
   const recent = current.recent.filter((other) => other !== id && tabs.includes(other))
   const index = current.tabs.indexOf(id)
   const active = current.active !== id ? current.active : (recent[0] ?? tabs[Math.min(index, tabs.length - 1)]!)
-  const kept: TabGroup = { tabs, active, recent: remember(recent, active) }
+  const kept = withPinned({ tabs, active, recent: remember(recent, active) }, pinnedCount(current) - (index < pinnedCount(current) ? 1 : 0))
   return withGroup(layout, group, current.preview === undefined || current.preview === id ? kept : { ...kept, preview: current.preview })
 }
 
@@ -255,22 +309,29 @@ function removeGroup(layout: CenterLayout, group: GroupId): CenterLayout {
   return { ...layout, root, groups, activeGroup }
 }
 
-/** Moves `id` into `group` at `index`, or reorders it there, and keeps it. */
+/** Moves `id` into `group` at `index`, or reorders it there, and keeps it.
+ * Within its group it ends up pinned when it lands among the pinned tabs.
+ * Into another group a pinned tab stays pinned, and another one pins only
+ * when dropped among that group's pinned tabs. */
 export function moveTab(layout: CenterLayout, id: TabId, group: GroupId, index: number): CenterLayout {
   const source = groupOf(layout, id)
   if (source === undefined || !layout.groups[group]) return layout
+  const wasPinned = isPinned(layout, id)
   if (source === group) {
-    const current = pinTab(layout, id).groups[group]!
+    const current = keepTab(layout, id).groups[group]!
+    const pinned = pinnedCount(current)
     const without = current.tabs.filter((other) => other !== id)
     const at = clampIndex(index > current.tabs.indexOf(id) ? index - 1 : index, without.length)
     const tabs = [...without.slice(0, at), id, ...without.slice(at)]
-    return focusTab(withGroup(layout, group, { ...current, tabs }), id)
+    const nowPinned = at < pinned
+    return focusTab(withGroup(layout, group, withPinned({ ...current, tabs }, pinned + Number(nowPinned) - Number(wasPinned))), id)
   }
   const detached = detach(layout, id)
   const target = detached.groups[group]!
-  const at = clampIndex(index, target.tabs.length)
+  const pinned = pinnedCount(target)
+  const at = wasPinned ? Math.min(clampIndex(index, target.tabs.length), pinned) : clampIndex(index, target.tabs.length)
   const tabs = [...target.tabs.slice(0, at), id, ...target.tabs.slice(at)]
-  return focusTab(withGroup(detached, group, { ...target, tabs }), id)
+  return focusTab(withGroup(detached, group, withPinned({ ...target, tabs }, at < pinned || wasPinned ? pinned + 1 : pinned)), id)
 }
 
 /** Splits `target` on `edge`, putting `id` in the new group beside it. A
@@ -288,7 +349,7 @@ export function splitWith(layout: CenterLayout, id: TabId, target: GroupId, edge
   const before = edge === "left" || edge === "top"
   const leaf: LayoutNode = { kind: "group", id: group }
   const root = insertBeside(detached.root, target, leaf, orientation, before, newId)
-  const groups = { ...detached.groups, [group]: { tabs: [id], active: id, recent: [id] } }
+  const groups = { ...detached.groups, [group]: withPinned({ tabs: [id], active: id, recent: [id] }, Number(isPinned(layout, id))) }
   return { ...detached, root, groups, activeGroup: group }
 }
 
@@ -414,7 +475,7 @@ const layoutSchema = z.strictObject({
   root: nodeSchema,
   groups: z.record(
     z.string(),
-    z.strictObject({ tabs: z.array(z.string()), active: z.string(), recent: z.array(z.string()), preview: z.string().optional() })
+    z.strictObject({ tabs: z.array(z.string()), active: z.string(), recent: z.array(z.string()), preview: z.string().optional(), pinned: z.number().int().positive().optional() })
   ),
   tabs: z.record(z.string(), tabSchema),
   activeGroup: z.string(),
@@ -447,8 +508,9 @@ export function parseLayout(text: string | null): CenterLayout {
     if (kept.length === 0) continue
     const recent = stored.recent.filter((id) => kept.includes(id))
     const active = kept.includes(stored.active) ? stored.active : (recent[0] ?? kept[0]!)
-    const repaired: TabGroup = { tabs: kept, active, recent: remember(recent, active) }
-    groups[group] = stored.preview !== undefined && kept.includes(stored.preview) ? { ...repaired, preview: stored.preview } : repaired
+    const pinned = kept.filter((id) => stored.tabs.indexOf(id) < (stored.pinned ?? 0)).length
+    const repaired = withPinned({ tabs: kept, active, recent: remember(recent, active) }, pinned)
+    groups[group] = stored.preview !== undefined && kept.indexOf(stored.preview) >= pinned ? { ...repaired, preview: stored.preview } : repaired
   }
   const placed = new Set<GroupId>()
   const placeOnce = (group: GroupId) => {
@@ -462,7 +524,8 @@ export function parseLayout(text: string | null): CenterLayout {
   if (tabs[CHAT_TAB] === undefined) {
     const first = groups[order[0]!]!
     tabs[CHAT_TAB] = { kind: "chat" }
-    groups[order[0]!] = { ...first, tabs: [CHAT_TAB, ...first.tabs] }
+    const pinned = pinnedCount(first)
+    groups[order[0]!] = { ...first, tabs: [...first.tabs.slice(0, pinned), CHAT_TAB, ...first.tabs.slice(pinned)] }
   }
   const activeGroup = groups[parsed.activeGroup] ? parsed.activeGroup : order[0]!
   return { version: LAYOUT_VERSION, root, groups, tabs, activeGroup }

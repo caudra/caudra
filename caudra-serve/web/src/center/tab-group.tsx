@@ -304,13 +304,13 @@ function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: 
   const split = useApp((state) => state.splitCenterTab)
   const move = useApp((state) => state.moveCenterTab)
   const preview = usePreview(id)
-  const pin = useApp((state) => state.pinCenterTab)
+  const keep = useApp((state) => state.keepCenterTab)
   const close = useCloseTab()
   if (tab === undefined) return null
   const full = others.length >= MAX_GROUPS
   return (
     <>
-      {preview && <Item onSelect={() => pin(id)}>{KEEP_OPEN}</Item>}
+      {preview && <Item onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
       {!flat &&
         SPLITS.map(({ edge, label }) => (
           <Item key={edge} disabled={lone || full} onSelect={() => split(id, group, edge)}>
@@ -486,7 +486,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
   const waiting = useWaiting(tab.kind === "chat" && !shown)
   const focus = useApp((state) => state.focusCenterTab)
   const preview = usePreview(id)
-  const pin = useApp((state) => state.pinCenterTab)
+  const keep = useApp((state) => state.keepCenterTab)
   const close = useCloseTab()
   const [coarse] = useState(() => matchMedia(COARSE_POINTER).matches)
   return (
@@ -509,7 +509,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
             onDragStart={(event) => startTabDrag(event.dataTransfer, id)}
             onDragEnd={endTabDrag}
             onClick={() => focus(id)}
-            onDoubleClick={() => pin(id)}
+            onDoubleClick={() => keep(id)}
             className="flex min-h-9 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
             aria-label={waiting ? `${face.label}, ${attachmentsWaiting(waiting)}` : undefined}
             title={face.title}

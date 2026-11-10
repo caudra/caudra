@@ -13,7 +13,7 @@ import {
   moveTab,
   openTab,
   parseLayout,
-  pinTab,
+  keepTab,
   reconcileTabs,
   replaceTab,
   resize,
@@ -57,11 +57,11 @@ export interface OpenFileOptions {
   line?: number
   column?: number
   /** Keeps the tab open rather than opening it as the preview. */
-  pin?: boolean
+  keep?: boolean
   group?: GroupId
 }
 
-export type DiffOptions = Pick<OpenFileOptions, "pin"> & { revision?: string; base?: string; from?: string }
+export type DiffOptions = Pick<OpenFileOptions, "keep"> & { revision?: string; base?: string; from?: string }
 
 /** The commit a graph tab selects and scrolls to: a new `nonce` does it again. */
 export interface CommitReveal {
@@ -99,7 +99,7 @@ export interface CenterState {
   openCommit: (worktree: WorktreeRef, id: string) => void
   /** Asks the worktree's Files tree to show `path`. */
   revealInFiles: (worktree: WorktreeRef, path: string) => void
-  pinCenterTab: (id: TabId) => void
+  keepCenterTab: (id: TabId) => void
   replaceCenterTab: (from: TabId, tab: CenterTab) => void
   setClosingTab: (id: TabId | null) => void
   focusCenterTab: (id: TabId) => void
@@ -174,23 +174,23 @@ export function createCenterSlice(
           }
         }
         get().openFile(ref, target.path, {
-          pin: true,
+          keep: true,
           group: groupBeside(get().center, terminal),
           line: target.line ?? undefined,
           column: target.column ?? undefined,
         })
       },
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
-      openFile: (worktree, path, { line, column, pin, group } = {}) => {
+      openFile: (worktree, path, { line, column, keep, group } = {}) => {
         const tab: CenterTab = { kind: "file", ...worktreeRef(worktree), path }
-        update((layout) => openTab(layout, tab, { group, focus: true, preview: !pin }))
+        update((layout) => openTab(layout, tab, { group, focus: true, preview: !keep }))
         if (line === undefined) return
         const id = tabId(tab)
         const nonce = (get().reveal[id]?.nonce ?? 0) + 1
         set({ reveal: { ...get().reveal, [id]: { line, column, nonce } } })
       },
-      openDiff: (worktree, path, target, { pin, revision, base, from } = {}) =>
-        update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}) }, { focus: true, preview: !pin })),
+      openDiff: (worktree, path, target, { keep, revision, base, from } = {}) =>
+        update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}) }, { focus: true, preview: !keep })),
       openGraph: (worktree, commit) => {
         const tab: CenterTab = { kind: "graph", ...worktreeRef(worktree) }
         update((layout) => openTab(layout, tab, { focus: true }))
@@ -205,7 +205,7 @@ export function createCenterSlice(
         const nonce = (get().revealPath[key]?.nonce ?? 0) + 1
         set({ revealPath: { ...get().revealPath, [key]: { path, nonce } } })
       },
-      pinCenterTab: (id) => update((layout) => pinTab(layout, id)),
+      keepCenterTab: (id) => update((layout) => keepTab(layout, id)),
       replaceCenterTab: (from, tab) => update((layout) => replaceTab(layout, from, tab)),
       setClosingTab: (id) => set({ closingTab: id }),
       focusCenterTab: (id) => update((layout) => focusTab(layout, id)),

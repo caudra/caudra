@@ -14,7 +14,11 @@ import {
   moveTab,
   openTab,
   parseLayout,
+  keepTab,
   pinTab,
+  unpinTab,
+  isPinned,
+  closeTargets,
   reconcileTabs,
   replaceTab,
   resize,
@@ -23,7 +27,9 @@ import {
   targetTab,
   type CenterLayout,
   type CenterTab,
+  type CloseScope,
   type Edge,
+  type TabId,
 } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 
@@ -40,6 +46,7 @@ const A = tabId(file("a.ts"))
 const B = tabId(file("b.ts"))
 const C = tabId(file("c.ts"))
 const PREVIEW = { preview: true, focus: true }
+const AT_END_INDEX = Infinity
 
 function ids(prefix = "g") {
   let next = 0
@@ -204,7 +211,7 @@ test("a preview takes the place, focus and history of the preview before it", ()
 })
 
 test("a kept tab is not replaced: the next preview opens beside it", () => {
-  const kept = pinTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), A)
+  const kept = keepTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), A)
   expect(kept.groups.main!.preview).toBeUndefined()
   const next = openTab(kept, file("b.ts"), PREVIEW)
   expect(next.groups.main!.tabs).toEqual([CHAT_TAB, A, B])
@@ -266,6 +273,92 @@ test("a stored preview round trips, and one no longer in its group is dropped", 
   const layout = openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW)
   expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
   const stale = { ...layout, groups: { main: { ...layout.groups.main!, preview: B } } }
+  expect(parseLayout(JSON.stringify(stale)).groups.main!.preview).toBeUndefined()
+})
+
+test("pinning moves a tab after the pinned ones, and unpinning moves it just after them", () => {
+  const layout = pinTab(pinTab(withTerminals(3, 2, 1), T2), T3)
+  expect(layout.groups.main).toMatchObject({ tabs: [T2, T3, CHAT_TAB, T1], pinned: 2 })
+  expect(pinTab(layout, T2)).toBe(layout)
+  expect([T2, T3, CHAT_TAB].map((id) => isPinned(layout, id))).toEqual([true, true, false])
+  const unpinned = unpinTab(layout, T2)
+  expect(unpinned.groups.main).toMatchObject({ tabs: [T3, T2, CHAT_TAB, T1], pinned: 1 })
+  expect(unpinTab(unpinned, T2)).toBe(unpinned)
+  expect(unpinTab(unpinned, T3).groups.main!.pinned).toBeUndefined()
+})
+
+test("pinning a preview keeps it, and a later preview opens after the pinned tabs", () => {
+  const layout = pinTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), A)
+  expect(layout.groups.main).toEqual({ tabs: [A, CHAT_TAB], active: A, recent: [A, CHAT_TAB], pinned: 1 })
+  const previewed = openTab(layout, file("b.ts"), PREVIEW)
+  expect(previewed.groups.main).toMatchObject({ tabs: [A, B, CHAT_TAB], preview: B, pinned: 1 })
+  expect(openTab(previewed, file("c.ts"), PREVIEW).groups.main).toMatchObject({ tabs: [A, C, CHAT_TAB], preview: C, pinned: 1 })
+})
+
+test("closing a pinned tab leaves one fewer pinned, closing another leaves them", () => {
+  const layout = pinTab(pinTab(withTerminals(1, 2), T1), T2)
+  expect(closeTab(layout, T1).groups.main).toMatchObject({ tabs: [T2, CHAT_TAB], pinned: 1 })
+  expect(closeTab(openTab(layout, terminal(3)), T3).groups.main!.pinned).toBe(2)
+})
+
+test.each([
+  ["a pinned tab dropped after the pinned ones unpins", T1, 3, [T2, CHAT_TAB, T1], 1],
+  ["a pinned tab reordered among them stays pinned", T2, 0, [T2, T1, CHAT_TAB], 2],
+  ["a pinned tab dropped just after the others stays pinned", T1, 2, [T2, T1, CHAT_TAB], 2],
+  ["a tab dropped among the pinned ones pins", CHAT_TAB, 1, [T1, CHAT_TAB, T2], 3],
+  ["a tab dropped just after the pinned ones stays unpinned", CHAT_TAB, 2, [T1, T2, CHAT_TAB], 2],
+])("within a group, %s", (_, id, index, tabs, pinned) => {
+  const layout = pinTab(pinTab(withTerminals(1, 2), T1), T2)
+  expect(moveTab(layout, id, "main", index).groups.main).toMatchObject({ tabs, pinned })
+})
+
+test.each([
+  ["a pinned tab stays pinned, at the end of the pinned ones", T1, AT_END_INDEX, [T3, T1, T2], 2],
+  ["a pinned tab dropped first stays pinned there", T1, 0, [T1, T3, T2], 2],
+  ["a tab dropped among the pinned ones pins", CHAT_TAB, 0, [CHAT_TAB, T3, T2], 2],
+  ["a tab moved to the end stays unpinned", CHAT_TAB, AT_END_INDEX, [T3, T2, CHAT_TAB], 1],
+])("into another group, %s", (_, id, index, tabs, pinned) => {
+  const split = moveTab(splitWith(withTerminals(1, 2, 3), T3, "main", "right", ids()), T2, "g1", 1)
+  const layout = pinTab(pinTab(split, T3), T1)
+  const moved = moveTab(layout, id, "g1", index)
+  expect(moved.groups.g1).toMatchObject({ tabs, pinned })
+  expect(isPinned(moved, T1)).toBe(true)
+})
+
+test("a pinned tab split into a new group stays pinned there", () => {
+  const layout = pinTab(withTerminals(1, 2), T1)
+  const split = splitWith(layout, T1, "main", "right", ids())
+  expect(split.groups.g1).toEqual({ tabs: [T1], active: T1, recent: [T1], pinned: 1 })
+  expect(split.groups.main!.pinned).toBeUndefined()
+})
+
+test("replacing a pinned tab keeps it pinned", () => {
+  const layout = pinTab(openTab(DEFAULT_LAYOUT, diff("a.ts"), { focus: true }), tabId(diff("a.ts")))
+  expect(isPinned(replaceTab(layout, tabId(diff("a.ts")), diff("b.ts")), tabId(diff("b.ts")))).toBe(true)
+})
+
+test.each<[CloseScope, TabId[]]>([
+  ["others", [T3, T1]],
+  ["right", [T1]],
+  ["saved", [T2, T1]],
+  ["all", [T3, T2, T1]],
+])("closing %s skips the pinned tabs and the chat", (scope, closed) => {
+  const layout = pinTab(withTerminals(1, 2, 3, 4), tabId(terminal(4)))
+  expect(closeTargets(layout, T2, scope, (id) => id === T3)).toEqual(closed)
+})
+
+test("a stored pin round trips, and counts only the pinned tabs still there", () => {
+  const layout = pinTab(pinTab(openTab(withTerminals(1, 2), file("a.ts"), PREVIEW), T1), T2)
+  expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+  const text = JSON.stringify({ ...layout, groups: { main: { ...layout.groups.main!, tabs: [T1, "ghost", T2, CHAT_TAB, A], pinned: 3 } } })
+  expect(parseLayout(text).groups.main).toMatchObject({ tabs: [T1, T2, CHAT_TAB, A], pinned: 2, preview: A })
+  const withoutChat = { ...layout, groups: { main: { ...layout.groups.main!, tabs: [T1, T2, A] } }, tabs: { [T1]: terminal(1), [T2]: terminal(2), [A]: file("a.ts") } }
+  expect(parseLayout(JSON.stringify(withoutChat)).groups.main!.tabs).toEqual([T1, T2, CHAT_TAB, A])
+})
+
+test("a stored preview among the pinned tabs is dropped", () => {
+  const layout = pinTab(withTerminals(1), T1)
+  const stale = { ...layout, groups: { main: { ...layout.groups.main!, preview: T1 } } }
   expect(parseLayout(JSON.stringify(stale)).groups.main!.preview).toBeUndefined()
 })
 

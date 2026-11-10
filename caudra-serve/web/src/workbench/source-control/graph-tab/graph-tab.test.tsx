@@ -123,7 +123,7 @@ const details = () => document.querySelector<HTMLElement>('[aria-label="Commit d
 test("opening the graph again shows the tab already open", () => {
   const store = onlineStore()
   store.getState().openGraph(WORKTREE)
-  store.getState().openFile(WORKTREE, "a.ts", { pin: true })
+  store.getState().openFile(WORKTREE, "a.ts", { keep: true })
   const opened = Object.keys(store.getState().center.tabs).length
   store.getState().openGraph(WORKTREE, C2)
 

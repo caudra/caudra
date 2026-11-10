@@ -65,7 +65,7 @@ export function changesetFiles(client: Client, { revision, base }: Changeset): P
  * when `present` there, or the file as `revision` left it. */
 export type FileCommands = {
   revision: string
-  openChanges: (file: { path: string; from?: string }, pin: boolean) => void
+  openChanges: (file: { path: string; from?: string }, keep: boolean) => void
   openFile: (path: string) => void
   openAt: (path: string) => void
   present: (path: string) => boolean
@@ -74,9 +74,9 @@ export type FileCommands = {
 export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktree: WorktreeRef, { revision, base }: Changeset, present: (path: string) => boolean): FileCommands {
   return {
     revision,
-    openChanges: ({ path, from }, pin) => openInTab.diff(worktree, path, base ? "range" : "commit", { pin, revision, base, from }),
+    openChanges: ({ path, from }, keep) => openInTab.diff(worktree, path, base ? "range" : "commit", { keep, revision, base, from }),
     openFile: path => openInTab.reveal(worktree, path),
-    openAt: path => openInTab.diff(worktree, path, "revision", { pin: true, revision }),
+    openAt: path => openInTab.diff(worktree, path, "revision", { keep: true, revision }),
     present,
   }
 }
