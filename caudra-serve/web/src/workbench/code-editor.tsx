@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react"
 import { Compartment, EditorState } from "@codemirror/state"
 import { EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view"
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands"
+import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
 import { bracketMatching, defaultHighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language"
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
@@ -9,6 +9,7 @@ import { getNonce } from "get-nonce"
 import { watchEditorSelection } from "@/chat/cite-source"
 import { minimap, minimapHighlight } from "./minimap"
 import { useMinimap } from "./minimap-setting"
+import { editorKeymap, multiCursor } from "./multi-cursor"
 import { stickyScroll } from "./sticky-scroll"
 
 const minimapSlot = new Compartment()
@@ -49,12 +50,12 @@ export default function CodeEditor(props: Props) {
       doc: current.current.value,
       extensions: [
         EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), history(), drawSelection(), highlightActiveLine(),
-        indentOnInput(), bracketMatching(), highlight.of(highlighting()), EditorView.lineWrapping,
+        indentOnInput(), bracketMatching(), highlight.of(highlighting()), EditorView.lineWrapping, multiCursor,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
-        keymap.of([{ key: "Mod-s", run: () => { current.current.save?.(); return true } }, ...defaultKeymap, ...historyKeymap, indentWithTab]),
+        keymap.of([{ key: "Mod-s", run: () => { current.current.save?.(); return true } }, ...editorKeymap, ...historyKeymap, indentWithTab]),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
         EditorView.domEventHandlers({ beforeinput(event, view) {
-          if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.main.empty) return false
+          if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.ranges.every(range => range.empty)) return false
           // Native selection replacement copies syntax colors into inline styles blocked by CSP.
           event.preventDefault()
           view.dispatch(view.state.replaceSelection(event.data), { userEvent: "input.type", scrollIntoView: true })
@@ -68,7 +69,8 @@ export default function CodeEditor(props: Props) {
           ".cm-gutters": { backgroundColor: "var(--muted)", color: "var(--muted-foreground)", border: "none" },
           ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--accent) 50%, transparent)" },
           ".cm-activeLineGutter": { backgroundColor: "var(--accent)" },
-          ".cm-cursor": { borderLeftColor: "var(--foreground)" },
+          ".cm-cursor, .cm-cursor-secondary": { borderLeftColor: "var(--foreground)" },
+          ".cm-selectionMatch": { backgroundColor: "color-mix(in srgb, var(--primary) 12%, transparent)" },
           "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
           "&.cm-focused": { outline: "none" },
         }), syntax.of([]), minimapSlot.of([]), stickyScroll,
