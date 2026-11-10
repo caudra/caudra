@@ -1,0 +1,98 @@
+import { useState } from "react"
+import { cn } from "cn"
+import { ArrowDownIcon, ArrowUpIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
+
+import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent,
+  DropdownMenuSubTrigger, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import type { workbenchClient } from "../client"
+import type { ActionDialog } from "../dialogs"
+import type { Stash, StashRequest } from "../schema"
+import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"
+import { useStashes, type GitRunner, type RemoteActions } from "./use-git"
+
+/** The branch's one remote action: publish, synchronize, or fetch. */
+export function SyncButton({ sync, running, actions }: { sync: Sync; running: string | null; actions: RemoteActions }) {
+  const blocked = SYNC_BLOCKED[sync.kind]
+  const label = syncLabel(sync)
+  return <Tooltip>
+    <TooltipTrigger asChild>
+      <span className="inline-flex" tabIndex={blocked ? 0 : undefined}>
+        <Button variant="ghost" size="xs" className="rounded-sm" aria-label={label} disabled={!!blocked || !!running} onClick={() => { void actions.sync() }}>
+          {sync.kind === "publish" ? <CloudUploadIcon /> : <RefreshCwIcon className={cn(running && "animate-spin")} />}
+          {sync.kind === "sync" && <span className="flex items-center tabular-nums">{sync.behind}<ArrowDownIcon className="size-3" />{sync.ahead}<ArrowUpIcon className="size-3" /></span>}
+        </Button>
+      </span>
+    </TooltipTrigger>
+    <TooltipContent>{running ? `${running}…` : blocked ?? label}</TooltipContent>
+  </Tooltip>
+}
+
+type MoreMenuProps = {
+  client: ReturnType<typeof workbenchClient>
+  git: GitRunner
+  sync: Sync
+  actions: RemoteActions
+  tree: boolean
+  setTree: (tree: boolean) => void
+  confirm: (dialog: ActionDialog) => void
+}
+
+/** Pull, push, fetch and stash commands, and how the changes show. */
+export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm }: MoreMenuProps) {
+  const [open, setOpen] = useState(false)
+  const stashes = useStashes(client, open, git.generation)
+  const remote = sync.kind === "sync" || sync.kind === "fetch"
+  const idle = !git.running
+  const stash = (label: string, request: StashRequest) => confirm({
+    title: label, description: "Type a message for the stash, or leave it empty for Git's own.", action: "Stash", note: "Stash message",
+    run: async (_, message) => { await git.run(label, () => client.stash({ ...request, ...message.trim() ? { message: message.trim() } : {} })) },
+  })
+  const name = (entry: Stash) => `stash@{${entry.index}}`
+  const apply = (entry: Stash) => git.run(`Apply ${name(entry)}`, () => client.stashApply(entry))
+  const pop = (entry: Stash) => git.run(`Pop ${name(entry)}`, () => client.stashPop(entry))
+  const drop = (entry: Stash) => confirm({
+    title: `Drop ${name(entry)}?`, description: `${entry.message} will be deleted. This cannot be undone.`, action: "Drop", destructive: true,
+    run: async () => { await git.run(`Drop ${name(entry)}`, () => client.stashDrop(entry)) },
+  })
+  const pick = (label: string, act: (entry: Stash) => unknown) => <DropdownMenuSub>
+    <DropdownMenuSubTrigger disabled={!idle || !stashes?.length}>{label}</DropdownMenuSubTrigger>
+    <DropdownMenuSubContent className="max-w-80">
+      {stashes?.map(entry => <DropdownMenuItem key={entry.id} onSelect={() => { void act(entry) }}><span className="truncate">#{entry.index}: {entry.message}</span></DropdownMenuItem>)}
+    </DropdownMenuSubContent>
+  </DropdownMenuSub>
+  const latest = stashes?.[0]
+  return <DropdownMenu open={open} onOpenChange={setOpen}>
+    <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="More Actions…"><MoreHorizontalIcon /></Button></DropdownMenuTrigger>
+    <DropdownMenuContent align="end" className="w-56">
+      <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull() }}>Pull</DropdownMenuItem>
+      <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull(true) }}>Pull (Rebase)</DropdownMenuItem>
+      <DropdownMenuItem disabled={!idle || !(remote || sync.kind === "publish")} onSelect={() => { void actions.push() }}>{sync.kind === "publish" ? "Publish Branch" : "Push"}</DropdownMenuItem>
+      <DropdownMenuItem disabled={!idle || !remote} variant="destructive" onSelect={() => confirm({
+        title: "Force push?", description: "The remote branch is replaced with yours. Commits only the remote has are lost.", action: "Force Push", destructive: true,
+        run: async () => { await actions.push(true) },
+      })}>Force Push…</DropdownMenuItem>
+      <DropdownMenuItem disabled={!idle || sync.kind === "no-remote" || sync.kind === "loading"} onSelect={() => { void actions.fetch() }}>Fetch</DropdownMenuItem>
+      <DropdownMenuSeparator />
+      <DropdownMenuSub>
+        <DropdownMenuSubTrigger disabled={!idle}>Stash</DropdownMenuSubTrigger>
+        <DropdownMenuSubContent className="w-56">
+          <DropdownMenuItem onSelect={() => stash("Stash", {})}>Stash</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => stash("Stash (Include Untracked)", { include_untracked: true })}>Stash (Include Untracked)</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => stash("Stash Staged", { staged_only: true })}>Stash Staged</DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem disabled={!latest} onSelect={() => { if (latest) void apply(latest) }}>Apply Latest Stash</DropdownMenuItem>
+          {pick("Apply Stash", apply)}
+          <DropdownMenuItem disabled={!latest} onSelect={() => { if (latest) void pop(latest) }}>Pop Latest Stash</DropdownMenuItem>
+          {pick("Pop Stash", pop)}
+          {pick("Drop Stash…", drop)}
+        </DropdownMenuSubContent>
+      </DropdownMenuSub>
+      <DropdownMenuSeparator />
+      <DropdownMenuItem onSelect={() => setTree(!tree)}>{tree ? "View as List" : "View as Tree"}</DropdownMenuItem>
+    </DropdownMenuContent>
+  </DropdownMenu>
+}

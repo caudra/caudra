@@ -7,7 +7,7 @@ import { useSmallScreen } from "@/hooks/use-mobile"
 import { useApp } from "@/store"
 import type { HostedWorkbench } from "./editors"
 import { HostedTab } from "./hosted-tab"
-import { changedFiles, errorMessage } from "./model"
+import { changedFiles, errorMessage, SHORT_HASH } from "./model"
 import { useOpenInTab } from "./open"
 import type { FileDiff } from "./schema"
 
@@ -21,8 +21,9 @@ export default function DiffTab(props: DiffTabProps) {
 }
 
 function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hosted: HostedWorkbench }) {
-  const { path, target } = tab
+  const { path, target, revision } = tab
   const staged = target === "staged"
+  const commit = target === "commit"
   const smallScreen = useSmallScreen()
   const replace = useApp(state => state.replaceCenterTab)
   const open = useOpenInTab()
@@ -36,13 +37,13 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const entry = (staged ? status?.staged : [...status?.conflicts ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []])?.find(file => file.path === path)?.status
   const [moved, setMoved] = useState(batch.sequence)
   if (moved !== batch.sequence && (batch.all || batch.git || batch.paths.has(path))) setMoved(batch.sequence)
-  const show = (file: { path: string; target: typeof target }) => replace(id, { ...tab, ...file })
+  const show = (file: { path: string; target: "working" | "staged" }) => replace(id, { ...tab, ...file })
   useEffect(() => {
     let disposed = false
     setDiff({ kind: "loading" })
-    void client.diff({ path, target }).then(value => { if (!disposed) setDiff({ kind: "ready", value }) }).catch(error => { if (!disposed) setDiff({ kind: "error", error: errorMessage(error) }) })
+    void client.diff(commit ? { path, target, revision: revision ?? "" } : { path, target }).then(value => { if (!disposed) setDiff({ kind: "ready", value }) }).catch(error => { if (!disposed) setDiff({ kind: "error", error: errorMessage(error) }) })
     return () => { disposed = true }
-  }, [client, path, target, moved, entry])
+  }, [client, path, target, revision, moved, entry])
   const stage = async () => {
     setBusy(true)
     setError(null)
@@ -54,12 +55,14 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   }
   return <>
     <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
-      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={path}><span className="font-mono">{path}</span> · {staged ? "Staged" : "Working tree"}</span>
-      <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>
+      <span className="min-w-0 flex-1 truncate px-2 text-xs" title={path}><span className="font-mono">{path}</span> · {commit ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : "Working tree"}</span>
+      {!commit && <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>}
       <button className="wb-action" onClick={() => open.file(tab, path)}>Open file</button>
       {!smallScreen && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>{split ? "Unified" : "Split"}</button>}
+      {!commit && <>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous changed file" disabled={index <= 0} onClick={() => show(files[index - 1]!)}><ChevronLeftIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next changed file" disabled={index < 0 || index >= files.length - 1} onClick={() => show(files[index + 1]!)}><ChevronRightIcon /></Button>
+      </>}
     </div>
     {error && <p role="alert" className="wb-error">{error}</p>}
     {diff.kind === "loading" ? <p className="wb-empty">Loading diff…</p>

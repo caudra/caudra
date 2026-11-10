@@ -1,0 +1,54 @@
+import type { ComponentProps, ReactNode } from "react"
+import { cn } from "cn"
+import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
+
+import { Button } from "@/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import type { Status } from "./model"
+
+/** Shows its children only while the row or header around it is hovered or
+ * focused, and always on a screen without hover. */
+export const ON_HOVER = "flex shrink-0 items-center [@media(hover:hover)]:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+
+const STATUS_TONE: Record<Status, string> = {
+  M: "text-(--git-modified)",
+  A: "text-(--git-added)",
+  U: "text-(--git-added)",
+  D: "text-destructive",
+  "!": "text-destructive",
+}
+
+/** An icon button named `label`, whose tooltip says why when `reason` disables it. */
+export function Action({ label, reason, children, className, disabled, ...props }: { label: string; reason?: string | null } & ComponentProps<"button">) {
+  return <Tooltip>
+    <TooltipTrigger asChild>
+      <span className="inline-flex" tabIndex={reason ? 0 : undefined}>
+        <Button variant="ghost" size="icon-xs" aria-label={label} disabled={disabled || !!reason} className={cn("rounded-sm", className)} {...props}>{children}</Button>
+      </span>
+    </TooltipTrigger>
+    <TooltipContent>{reason ?? label}</TooltipContent>
+  </Tooltip>
+}
+
+export function StatusLetter({ status }: { status: Status }) {
+  return <span aria-hidden className={cn("w-4 shrink-0 text-center font-mono text-xs font-semibold", STATUS_TONE[status])}>{status}</span>
+}
+
+export function Chevron({ open }: { open: boolean }) {
+  return open ? <ChevronDownIcon className="size-4 shrink-0" /> : <ChevronRightIcon className="size-4 shrink-0" />
+}
+
+/** A collapsible part of the panel, VS Code style: a chevron and title, with
+ * `actions` shown on hover. */
+export function Section({ title, open, toggle, actions, children, className }: { title: string; open: boolean; toggle: () => void; actions?: ReactNode; children: ReactNode; className?: string }) {
+  return <div className={cn("flex min-h-0 flex-col", className)}>
+    <div className="group/row flex min-h-[22px] shrink-0 items-center pr-1">
+      <button aria-expanded={open} onClick={toggle} className="flex h-full min-w-0 flex-1 items-center gap-0.5 text-left text-[11px] font-bold tracking-wide uppercase">
+        <Chevron open={open} />
+        <span className="truncate">{title}</span>
+      </button>
+      {open && <div className={ON_HOVER}>{actions}</div>}
+    </div>
+    {open && children}
+  </div>
+}

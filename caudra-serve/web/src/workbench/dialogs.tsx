@@ -5,10 +5,22 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { errorMessage } from "./model"
 
-export type ActionDialog = { title: string; description: string; action: string; initial?: string; destructive?: boolean; run: (value: string) => Promise<void> }
+export type ActionDialog = {
+  title: string
+  description: string
+  action: string
+  initial?: string
+  /** The name of the field `initial` fills, a worktree path when unset. */
+  label?: string
+  /** The name of a second, optional field, whose text `run` gets after the first's. */
+  note?: string
+  destructive?: boolean
+  run: (value: string, note: string) => Promise<void>
+}
 
 export function WorkbenchDialog({ action, close }: { action: ActionDialog; close: () => void }) {
   const [value, setValue] = useState(action.initial ?? "")
+  const [note, setNote] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
@@ -17,10 +29,11 @@ export function WorkbenchDialog({ action, close }: { action: ActionDialog; close
         event.preventDefault()
         if (busy) return
         setBusy(true)
-        void action.run(value).then(close).catch(error => setError(errorMessage(error))).finally(() => setBusy(false))
+        void action.run(value, note).then(close).catch(error => setError(errorMessage(error))).finally(() => setBusy(false))
       }} className="space-y-4">
         <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription className="break-words">{action.description}</DialogDescription></DialogHeader>
-        {action.initial !== undefined && <Input autoFocus aria-label="Path relative to worktree" value={value} onChange={event => setValue(event.target.value)} required disabled={busy} autoCapitalize="none" autoCorrect="off" spellCheck={false} />}
+        {action.initial !== undefined && <Input autoFocus aria-label={action.label ?? "Path relative to worktree"} value={value} onChange={event => setValue(event.target.value)} required disabled={busy} autoCapitalize="none" autoCorrect="off" spellCheck={false} />}
+        {action.note !== undefined && <Input aria-label={action.note} placeholder={action.note} value={note} onChange={event => setNote(event.target.value)} disabled={busy} />}
         {error && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p>}
         <DialogFooter>
           <Button className="min-h-11" variant="outline" type="button" disabled={busy} onClick={close}>Cancel</Button>

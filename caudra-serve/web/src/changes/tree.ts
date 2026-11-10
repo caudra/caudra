@@ -1,19 +1,19 @@
 import type { FileChange } from "@/acp/changes"
 
-export type ChangeNode =
-  | { kind: "directory"; name: string; path: string; children: ChangeNode[] }
-  | { kind: "file"; name: string; path: string; change: FileChange }
+export type ChangeNode<T extends { path: string } = FileChange> =
+  | { kind: "directory"; name: string; path: string; children: ChangeNode<T>[] }
+  | { kind: "file"; name: string; path: string; change: T }
 
 export const MAY_MISS_EDITS = "Edits made by commands may be missing."
 
-type Directory = Extract<ChangeNode, { kind: "directory" }>
+type Directory<T extends { path: string }> = Extract<ChangeNode<T>, { kind: "directory" }>
 
-function order(a: ChangeNode, b: ChangeNode): number {
+function order<T extends { path: string }>(a: ChangeNode<T>, b: ChangeNode<T>): number {
   return a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "directory" ? -1 : 1
 }
 
 /** A directory holding only one directory shows as one row, `a/b`. */
-function folded(node: ChangeNode): ChangeNode {
+function folded<T extends { path: string }>(node: ChangeNode<T>): ChangeNode<T> {
   if (node.kind === "file") return node
   const children = node.children.map(folded).toSorted(order)
   const [only] = children
@@ -22,16 +22,16 @@ function folded(node: ChangeNode): ChangeNode {
     : { ...node, children }
 }
 
-/** The turn's files as a tree, directories first. */
-export function changeTree(files: readonly FileChange[]): ChangeNode[] {
-  const root: Directory = { kind: "directory", name: "", path: "", children: [] }
+/** The changed files as a tree, directories first. */
+export function changeTree<T extends { path: string }>(files: readonly T[]): ChangeNode<T>[] {
+  const root: Directory<T> = { kind: "directory", name: "", path: "", children: [] }
   for (const change of files) {
     const parts = change.path.split("/").filter(Boolean)
     let directory = root
     for (const [index, name] of parts.slice(0, -1).entries()) {
       const path = parts.slice(0, index + 1).join("/")
       let next = directory.children.find(
-        (child): child is Directory => child.kind === "directory" && child.name === name
+        (child): child is Directory<T> => child.kind === "directory" && child.name === name
       )
       if (!next) {
         next = { kind: "directory", name, path, children: [] }

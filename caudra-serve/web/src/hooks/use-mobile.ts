@@ -15,3 +15,6 @@ function mediaQueryHook(query: string) {
 export const usePhoneLayout = mediaQueryHook(maxWidthQuery(PHONE_LAYOUT_PX))
 
 export const useSmallScreen = mediaQueryHook(maxWidthQuery(SMALL_SCREEN_PX))
+
+/** Whether buttons take at least 44px, as `index.css` makes them on phones and touch screens. */
+export const useTouchTargets = mediaQueryHook("(max-width: 767px), (pointer: coarse)")

@@ -1,0 +1,90 @@
+import { changeTree, type ChangeNode } from "@/changes/tree"
+import type { GitEntry, GitRefs, GitStatus } from "../schema"
+
+export type GroupKey = "conflicts" | "staged" | "unstaged"
+export type Status = GitEntry["status"]
+
+export const GROUPS: { key: GroupKey; label: string }[] = [
+  { key: "conflicts", label: "Merge Changes" },
+  { key: "staged", label: "Staged Changes" },
+  { key: "unstaged", label: "Changes" },
+]
+
+export const STATUS_NAMES: Record<Status, string> = { M: "Modified", A: "Added", D: "Deleted", U: "Untracked", "!": "Conflict" }
+
+export type ChangeRow =
+  | { kind: "folder"; path: string; name: string; depth: number; paths: string[]; open: boolean }
+  | { kind: "file"; path: string; name: string; directory: string; depth: number; status: Status }
+
+/** A group's files. Untracked files sit among the changes, as their own group would only split one list in two. */
+export function groupEntries(status: GitStatus | null, key: GroupKey): GitEntry[] {
+  return key === "unstaged" ? [...status?.unstaged ?? [], ...status?.untracked ?? []] : status?.[key] ?? []
+}
+
+/** A group's rows: its files, or a tree of them with single-child folders
+ * folded into one row and the folders in `closed` shut. */
+export function changeRows(entries: readonly GitEntry[], tree: boolean, closed: ReadonlySet<string>): ChangeRow[] {
+  if (!tree) return entries.map(entry => fileRow(entry, entry.path.split("/").at(-1)!, 0))
+  const rows: ChangeRow[] = []
+  const visit = (nodes: ChangeNode<GitEntry>[], depth: number) => {
+    for (const node of nodes) {
+      if (node.kind === "file") { rows.push(fileRow(node.change, node.name, depth)); continue }
+      const open = !closed.has(node.path)
+      rows.push({ kind: "folder", path: node.path, name: node.name, depth, paths: filesUnder(node), open })
+      if (open) visit(node.children, depth + 1)
+    }
+  }
+  visit(changeTree(entries), 0)
+  return rows
+}
+
+function fileRow(entry: GitEntry, name: string, depth: number): ChangeRow {
+  const slash = entry.path.lastIndexOf("/")
+  return { kind: "file", path: entry.path, name, directory: slash < 0 ? "" : entry.path.slice(0, slash), depth, status: entry.status }
+}
+
+function filesUnder(node: ChangeNode<GitEntry>): string[] {
+  return node.kind === "file" ? [node.path] : node.children.flatMap(filesUnder)
+}
+
+/** Why Commit can't run now, the first reason that applies, or null when it can. */
+export function commitBlocker(status: GitStatus | null, message: string, running: string | null, amend = false): string | null {
+  if (status?.conflicts.length) return "Resolve the merge conflicts and stage the files first"
+  if (running) return `Wait for ${running} to finish`
+  if (!amend && !status?.staged.length) return "Stage changes to commit"
+  if (!amend && !message.trim()) return "Type a commit message"
+  return null
+}
+
+export type Sync =
+  | { kind: "loading" }
+  | { kind: "detached" }
+  | { kind: "no-remote" }
+  | { kind: "publish" }
+  | { kind: "sync"; ahead: number; behind: number }
+  | { kind: "fetch" }
+
+/** What the sync button does for the checked-out branch: publish it when it
+ * tracks nothing that exists, pull and push when it and its upstream differ,
+ * or fetch when they match. */
+export function syncState(refs: GitRefs | null): Sync {
+  if (!refs) return { kind: "loading" }
+  if (refs.current === null) return { kind: "detached" }
+  if (!refs.upstream?.tip) return refs.remote_names.length ? { kind: "publish" } : { kind: "no-remote" }
+  const { ahead, behind } = refs.upstream
+  return ahead || behind ? { kind: "sync", ahead, behind } : { kind: "fetch" }
+}
+
+export const SYNC_BLOCKED: Partial<Record<Sync["kind"], string>> = {
+  loading: "Loading branches…",
+  detached: "HEAD is detached. Switch to a branch to sync it",
+  "no-remote": "This repository has no remote to publish to",
+}
+
+export function syncLabel(sync: Sync): string {
+  switch (sync.kind) {
+    case "publish": return "Publish Branch"
+    case "sync": return `Synchronize Changes ${sync.behind}↓ ${sync.ahead}↑`
+    default: return "Fetch"
+  }
+}

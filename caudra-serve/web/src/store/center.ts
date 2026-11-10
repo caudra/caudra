@@ -43,6 +43,8 @@ export interface OpenFileOptions {
   pin?: boolean
 }
 
+export type DiffOptions = Pick<OpenFileOptions, "pin"> & { revision?: string }
+
 /** The tabs beside the chat, in groups the page splits and sizes, kept in
  * this browser for every session. */
 export interface CenterState {
@@ -52,7 +54,7 @@ export interface CenterState {
   closingTab: TabId | null
   openCenterTab: (tab: CenterTab, options?: OpenOptions) => void
   openFile: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => void
-  openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: Pick<OpenFileOptions, "pin">) => void
+  openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
   pinCenterTab: (id: TabId) => void
   replaceCenterTab: (from: TabId, tab: CenterTab) => void
   setClosingTab: (id: TabId | null) => void
@@ -106,8 +108,8 @@ export function createCenterSlice(
         const nonce = (get().reveal[id]?.nonce ?? 0) + 1
         set({ reveal: { ...get().reveal, [id]: { line: options.line, nonce } } })
       },
-      openDiff: (worktree, path, target, options = {}) =>
-        update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target }, { focus: true, preview: !options.pin })),
+      openDiff: (worktree, path, target, { pin, revision } = {}) =>
+        update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}) }, { focus: true, preview: !pin })),
       pinCenterTab: (id) => update((layout) => pinTab(layout, id)),
       replaceCenterTab: (from, tab) => update((layout) => replaceTab(layout, from, tab)),
       setClosingTab: (id) => set({ closingTab: id }),

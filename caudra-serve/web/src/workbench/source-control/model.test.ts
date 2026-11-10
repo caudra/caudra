@@ -1,0 +1,60 @@
+import { expect, test } from "bun:test"
+
+import type { GitRefs, GitStatus } from "../schema"
+import { changeRows, commitBlocker, groupEntries, syncState, type Sync } from "./model"
+
+const STATUS: GitStatus = {
+  branch: "main",
+  conflicts: [],
+  staged: [{ path: "a.ts", status: "M" }],
+  unstaged: [{ path: "src/app/main.ts", status: "M" }, { path: "src/lib/util.ts", status: "D" }],
+  untracked: [{ path: "notes.txt", status: "U" }],
+  truncated: false,
+}
+const UPSTREAM = { name: "origin/main", tip: "b", ahead: 0, behind: 0, merge_base: "b" }
+const REFS: GitRefs = { branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }
+const MESSAGE = "fix: things"
+
+test("untracked files list among the changes", () => {
+  expect(groupEntries(STATUS, "unstaged").map(entry => entry.path)).toEqual(["src/app/main.ts", "src/lib/util.ts", "notes.txt"])
+  expect(groupEntries(null, "staged")).toEqual([])
+})
+
+test("a list shows each file by name beside its folder", () => {
+  expect(changeRows(groupEntries(STATUS, "unstaged"), false, new Set())).toEqual([
+    { kind: "file", path: "src/app/main.ts", name: "main.ts", directory: "src/app", depth: 0, status: "M" },
+    { kind: "file", path: "src/lib/util.ts", name: "util.ts", directory: "src/lib", depth: 0, status: "D" },
+    { kind: "file", path: "notes.txt", name: "notes.txt", directory: "", depth: 0, status: "U" },
+  ])
+})
+
+test("a tree folds single folders, lists a folder's files, and hides a closed folder's", () => {
+  const entries = [{ path: "src/app/main.ts", status: "M" as const }, { path: "src/app/view.ts", status: "A" as const }, { path: "README.md", status: "M" as const }]
+  const rows = changeRows(entries, true, new Set())
+  expect(rows.map(row => [row.kind, row.name, row.depth])).toEqual([["folder", "src/app", 0], ["file", "main.ts", 1], ["file", "view.ts", 1], ["file", "README.md", 0]])
+  expect(rows[0]).toMatchObject({ path: "src/app", paths: ["src/app/main.ts", "src/app/view.ts"], open: true })
+  expect(changeRows(entries, true, new Set(["src/app"])).map(row => row.name)).toEqual(["src/app", "README.md"])
+})
+
+test.each<[string, Partial<GitStatus>, string, string | null, boolean, string | null]>([
+  ["conflicts come first", { conflicts: [{ path: "a.ts", status: "!" }] }, "", "Push", false, "Resolve the merge conflicts and stage the files first"],
+  ["a running operation", {}, MESSAGE, "Push", false, "Wait for Push to finish"],
+  ["nothing staged", { staged: [] }, MESSAGE, null, false, "Stage changes to commit"],
+  ["an empty message", {}, "  \n", null, false, "Type a commit message"],
+  ["amend needs neither staged files nor a message", { staged: [] }, "", null, true, null],
+  ["ready", {}, MESSAGE, null, false, null],
+])("commit blocker: %s", (_, change, message, running, amend, expected) => {
+  expect(commitBlocker({ ...STATUS, ...change }, message, running, amend)).toBe(expected)
+})
+
+test.each<[string, GitRefs | null, Sync]>([
+  ["loading", null, { kind: "loading" }],
+  ["detached", { ...REFS, current: null }, { kind: "detached" }],
+  ["no upstream", { ...REFS, upstream: null }, { kind: "publish" }],
+  ["an upstream that is gone", { ...REFS, upstream: { ...UPSTREAM, tip: null } }, { kind: "publish" }],
+  ["no remote", { ...REFS, upstream: null, remote_names: [] }, { kind: "no-remote" }],
+  ["ahead and behind", { ...REFS, upstream: { ...UPSTREAM, ahead: 2, behind: 1 } }, { kind: "sync", ahead: 2, behind: 1 }],
+  ["up to date", REFS, { kind: "fetch" }],
+])("sync state: %s", (_, refs, expected) => {
+  expect(syncState(refs)).toEqual(expected)
+})

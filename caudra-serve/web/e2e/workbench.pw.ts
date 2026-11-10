@@ -120,7 +120,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   const changes = page.getByRole("region", { name: "Changes", exact: true })
   await expect(changes.getByRole("button", { name: "Stage src/app/main.ts", exact: true })).toBeVisible()
   await changes.getByRole("button", { name: "Stage src/app/main.ts", exact: true }).click()
-  const staged = page.getByRole("region", { name: "Staged", exact: true })
+  const staged = page.getByRole("region", { name: "Staged Changes", exact: true })
   await expect(staged.getByRole("button", { name: "Unstage src/app/main.ts", exact: true })).toBeVisible()
   expect(await git("diff", "--cached", "--name-only")).toBe("src/app/main.ts")
   await page.getByRole("textbox", { name: "Commit message", exact: true }).fill(COMMIT_MESSAGE)

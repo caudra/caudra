@@ -6,9 +6,9 @@ import { nodeOf } from "@/lib/node"
 import { MachineName } from "@/nodes/machine"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
-import { Changes } from "./changes"
 import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import type { PickerKind } from "./picker"
+import { SourceControl } from "./source-control"
 import { FileTree } from "./tree"
 import { keyOf, useWorktree } from "./use-worktree"
 import "./workbench.css"
@@ -54,7 +54,7 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
     {workbench.backupFailed && <p role="alert" className="wb-error">Browser draft backup is unavailable. Save your edits before reloading or changing the window layout.</p>}
     {workbench.error && <div className="flex shrink-0 items-center border-b"><p role="alert" className="wb-error min-w-0 flex-1">{workbench.error}</p><button className="wb-action" onClick={() => { void workbench.refresh() }}>Retry</button></div>}
     <div className={panel === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="workbench-files"><FileTree hosted={hosted} current={shownFile} /></div>
-    <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><Changes hosted={hosted} /></div>
+    <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} /></div>
     {picker && <Suspense fallback={null}><Picker kind={picker.kind} link={picker.link} close={() => setPicker(null)} /></Suspense>}
   </>
 }

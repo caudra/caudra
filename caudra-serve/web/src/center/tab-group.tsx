@@ -68,7 +68,7 @@ import type { TerminalInfo } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
-import { dirty } from "@/workbench/model"
+import { dirty, SHORT_HASH } from "@/workbench/model"
 import { keyOf, useWorktree } from "@/workbench/use-worktree"
 
 export const EXITED = "Exited"
@@ -218,7 +218,7 @@ function useTabFace(tab: CenterTab): TabFace {
       const name = baseName(tab.path)
       return {
         icon: tab.kind === "file" ? <FileIcon aria-hidden /> : <FileDiffIcon aria-hidden />,
-        label: tab.kind === "file" ? name : `${name} (${tab.target === "staged" ? "staged" : "diff"})`,
+        label: tab.kind === "file" ? name : `${name} (${tab.target === "commit" ? tab.revision?.slice(0, SHORT_HASH) : tab.target === "staged" ? "staged" : "diff"})`,
         title: tab.path,
         extra: (
           <>

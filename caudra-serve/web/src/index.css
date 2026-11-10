@@ -81,6 +81,8 @@
     --sidebar-accent-foreground: oklch(0.205 0 0);
     --sidebar-border: oklch(0.922 0 0);
     --sidebar-ring: oklch(0.556 0 0);
+    --git-added: oklch(0.52 0.14 145);
+    --git-modified: oklch(0.58 0.13 75);
 }
 
 .dark {
@@ -115,6 +117,8 @@
     --sidebar-accent-foreground: oklch(0.985 0 0);
     --sidebar-border: oklch(1 0 0 / 10%);
     --sidebar-ring: oklch(0.65 0 0);
+    --git-added: oklch(0.76 0.14 145);
+    --git-modified: oklch(0.83 0.13 85);
 }
 
 @layer base {

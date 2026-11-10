@@ -3,6 +3,8 @@ import type { Project, Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
 
+export const SHORT_HASH = 7
+
 export type TreeRow = TreeEntry & { label: string; depth: number; parents: string[]; expanded: boolean }
 export type TextSnapshot = { kind: "text"; contents: string; hash: string }
 export type Snapshot = TextSnapshot | { kind: "binary"; bytes: number; contentType: string; hash: string }
@@ -29,7 +31,7 @@ export function fileLocation(value: string): { path: string; line: number } {
 }
 
 /** Every changed file with the diff it opens, in the order the Changes panel lists them. */
-export function changedFiles(status: GitStatus | null): { path: string; target: DiffTarget }[] {
+export function changedFiles(status: GitStatus | null): { path: string; target: Exclude<DiffTarget, "commit"> }[] {
   return [
     ...(status?.staged ?? []).map(entry => ({ path: entry.path, target: "staged" as const })),
     ...[...status?.conflicts ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []].map(entry => ({ path: entry.path, target: "working" as const })),
