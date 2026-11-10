@@ -1,5 +1,5 @@
 import { XIcon } from "lucide-react"
-import { useCallback, useEffect, useId, useState } from "react"
+import { useCallback, useEffect, useId, useRef, useState } from "react"
 
 import {
   AUTOMATION_FEATURE,
@@ -22,6 +22,7 @@ import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE, useContro
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { useClickOutside } from "@/hooks/use-click-outside"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
@@ -285,14 +286,17 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
   const retrying = useApp((state) => controlsOf(state, sessionId).runtime.retry !== null)
   const phone = usePhoneLayout()
   const titleId = useId()
+  const panel = useRef<HTMLElement>(null)
+  useClickOutside(panel, close)
   const has = (feature: string) => features.includes(feature)
   return (
     <aside
+      ref={panel}
       role="dialog"
       aria-modal="false"
       aria-labelledby={titleId}
       data-testid="controls-panel"
-      className={`fixed z-40 flex flex-col overflow-y-auto bg-popover text-sm text-popover-foreground shadow-lg duration-200 animate-in fade-in-0 ${
+      className={`fixed z-40 flex flex-col bg-popover text-sm text-popover-foreground shadow-lg duration-200 animate-in fade-in-0 ${
         phone
           ? "inset-x-0 bottom-0 max-h-[85dvh] rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
           : "inset-y-0 right-0 w-full max-w-lg border-l slide-in-from-right-10"
@@ -304,7 +308,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
         }
       }}
     >
-      <header className="flex items-start gap-2 p-4">
+      <header className="flex shrink-0 items-start gap-2 p-4">
         <div className="min-w-0 flex-1">
           <h2 id={titleId} className="font-medium">
             Session controls
@@ -315,22 +319,24 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
           <XIcon />
         </Button>
       </header>
-      {(has(GOAL_FEATURE) || has(AUTOPILOT_FEATURE)) && (
-        <GoalControls sessionId={sessionId} ready={ready} goal={has(GOAL_FEATURE)} autopilot={has(AUTOPILOT_FEATURE)} />
-      )}
-      {has(WORKFLOW_FEATURE) && <WorkflowControls sessionId={sessionId} ready={ready} />}
-      {has(AUTOMATION_FEATURE) && <AutomationControls sessionId={sessionId} ready={ready} />}
-      {has(LIVE_SWITCH_FEATURE) && (
-        <ControlSection title="Model and effort">
-          <LiveSwitch sessionId={sessionId} ready={ready} />
-        </ControlSection>
-      )}
-      {has(RETRY_NOW_FEATURE) && retrying && (
-        <ControlSection title="Retry">
-          <RetryNow sessionId={sessionId} ready={ready} />
-        </ControlSection>
-      )}
-      {has(UNREVERT_FEATURE) && <Unrevert sessionId={sessionId} ready={ready} />}
+      <div className="min-h-0 flex-1 overflow-y-auto" data-testid="controls-body">
+        {(has(GOAL_FEATURE) || has(AUTOPILOT_FEATURE)) && (
+          <GoalControls sessionId={sessionId} ready={ready} goal={has(GOAL_FEATURE)} autopilot={has(AUTOPILOT_FEATURE)} />
+        )}
+        {has(WORKFLOW_FEATURE) && <WorkflowControls sessionId={sessionId} ready={ready} />}
+        {has(AUTOMATION_FEATURE) && <AutomationControls sessionId={sessionId} ready={ready} />}
+        {has(LIVE_SWITCH_FEATURE) && (
+          <ControlSection title="Model and effort">
+            <LiveSwitch sessionId={sessionId} ready={ready} />
+          </ControlSection>
+        )}
+        {has(RETRY_NOW_FEATURE) && retrying && (
+          <ControlSection title="Retry">
+            <RetryNow sessionId={sessionId} ready={ready} />
+          </ControlSection>
+        )}
+        {has(UNREVERT_FEATURE) && <Unrevert sessionId={sessionId} ready={ready} />}
+      </div>
     </aside>
   )
 }

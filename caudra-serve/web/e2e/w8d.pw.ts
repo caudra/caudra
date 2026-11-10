@@ -70,6 +70,10 @@ test("side questions answer beside the conversation in every tab and never join 
   await expect(exchanges).toHaveCount(0)
   await side.press("Escape")
   await expect(panel).toHaveCount(0)
+  await page.getByTestId("open-btw").click()
+  await expect(side).toBeFocused()
+  await page.getByTestId("session-cwd").click()
+  await expect(panel).toHaveCount(0)
 
   await prompt(page, W8D_SHELL_PROMPT, W8D_SHELL_REPLY)
   const other = phone ? null : await context.newPage()

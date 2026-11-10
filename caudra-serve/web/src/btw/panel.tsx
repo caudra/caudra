@@ -17,6 +17,7 @@ import { Thinking } from "@/chat/thinking"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
+import { useClickOutside } from "@/hooks/use-click-outside"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 
@@ -92,7 +93,8 @@ function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: b
 }
 
 /** A drawer beside the conversation, a sheet over the bottom on a phone. It
- * leaves the conversation usable, so a turn can be watched while it answers. */
+ * leaves the conversation readable, so a turn can be watched while it answers,
+ * and a click outside closes it. The thread stays in the store. */
 export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const open = useApp((state) => state.btwOpen === sessionId)
   const setBtwOpen = useApp((state) => state.setBtwOpen)
@@ -110,6 +112,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const phone = usePhoneLayout()
   const titleId = useId()
   const [question, setQuestion] = useState("")
+  const panel = useRef<HTMLElement>(null)
   const log = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const opener = useRef<HTMLElement | null>(null)
@@ -126,6 +129,8 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     if (following.current && log.current) log.current.scrollTop = log.current.scrollHeight
   }, [thread, open])
+
+  useClickOutside(panel, () => setBtwOpen(null))
 
   if (!open) return null
 
@@ -144,6 +149,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
 
   return (
     <aside
+      ref={panel}
       role="dialog"
       aria-modal="false"
       aria-labelledby={titleId}
@@ -160,7 +166,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
         }
       }}
     >
-      <header className="flex items-start gap-2 p-4">
+      <header className="flex shrink-0 items-start gap-2 p-4">
         <div className="min-w-0 flex-1">
           <h2 id={titleId} className="font-medium">
             Side question
