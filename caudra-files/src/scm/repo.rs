@@ -6,7 +6,7 @@
 //! so the next reader rebuilds it rather than trusting a stale one.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,7 @@ use tracing::{debug, warn};
 
 use crate::fs::confined::MAX_FILE_BYTES;
 use crate::fs::tree::GitMark;
+use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
 
 const LOG_LIMIT: usize = 200;
 const ID_LENGTH: usize = 7;
@@ -191,6 +192,16 @@ pub struct HistoryPage {
     pub head: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GraphPage {
+    #[serde(flatten)]
+    pub history: HistoryPage,
+    /// One row per commit of the page, and the incoming and outgoing rows
+    /// among them.
+    pub layout: GraphLayout,
+    pub upstream: Option<Upstream>,
+}
+
 /// The branch the checked-out branch tracks, and how the two have moved apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Upstream {
@@ -348,29 +359,38 @@ impl Repo {
         limit: usize,
     ) -> Result<HistoryPage, ScmError> {
         let repo = self.open()?;
-        let Topology {
-            nodes,
-            mut refs,
-            head,
-        } = topology(&repo, source)?;
-        let end = offset
-            .saturating_add(limit.min(HISTORY_PAGE_LIMIT))
-            .min(nodes.len());
-        let commits = nodes
-            .get(offset..end)
-            .unwrap_or_default()
+        page_of(&repo, &mut topology(&repo, source)?, offset, limit)
+    }
+
+    /// A page of [`Repo::history`] with its graph laid out. The layout runs
+    /// from the first commit whatever the page, so lanes and colours agree
+    /// from one page to the next.
+    pub fn graph(
+        &self,
+        source: &HistorySource,
+        offset: usize,
+        limit: usize,
+    ) -> Result<GraphPage, ScmError> {
+        let repo = self.open()?;
+        let mut topology = topology(&repo, source)?;
+        let history = page_of(&repo, &mut topology, offset, limit)?;
+        let upstream = self.upstream()?;
+        let window = offset..offset + history.commits.len();
+        let lineage = lineage(&repo, &topology.nodes, window.end);
+        let commits: Vec<GraphCommit<'_>> = lineage
             .iter()
-            .map(|node| {
-                Ok(HistoryCommit {
-                    commit: commit_of(&repo, node.id)?,
-                    refs: refs.remove(&node.id).unwrap_or_default(),
-                })
-            })
-            .collect::<Result<_, ScmError>>()?;
-        Ok(HistoryPage {
-            commits,
-            next: (end < nodes.len()).then_some(end),
-            head: head.map(|id| id.to_string()),
+            .map(|(id, parents)| GraphCommit { id, parents })
+            .collect();
+        let context = GraphContext {
+            head: history.head.as_deref(),
+            upstream: upstream.as_ref(),
+            changes: *source == HistorySource::Auto,
+        };
+        let layout = graph::layout(&commits, &context, window);
+        Ok(GraphPage {
+            history,
+            layout,
+            upstream,
         })
     }
 
@@ -907,6 +927,54 @@ fn commit_of(repo: &Repository, id: ObjectId) -> Result<Commit, ScmError> {
     })
 }
 
+fn page_of(
+    repo: &Repository,
+    topology: &mut Topology,
+    offset: usize,
+    limit: usize,
+) -> Result<HistoryPage, ScmError> {
+    let nodes = &topology.nodes;
+    let end = offset
+        .saturating_add(limit.min(HISTORY_PAGE_LIMIT))
+        .min(nodes.len());
+    let commits = nodes
+        .get(offset..end)
+        .unwrap_or_default()
+        .iter()
+        .map(|node| {
+            Ok(HistoryCommit {
+                commit: commit_of(repo, node.id)?,
+                refs: topology.refs.remove(&node.id).unwrap_or_default(),
+            })
+        })
+        .collect::<Result<_, ScmError>>()?;
+    Ok(HistoryPage {
+        commits,
+        next: (end < nodes.len()).then_some(end),
+        head: topology.head.map(|id| id.to_string()),
+    })
+}
+
+/// The first `end` commits of a walk as the graph lays them out. A parent
+/// missing from the repository, as past a shallow clone's edge, is left out,
+/// so its lane ends there rather than running on to the bottom.
+fn lineage(repo: &Repository, nodes: &[Node], end: usize) -> Vec<(String, Vec<String>)> {
+    let walked: HashSet<ObjectId> = nodes.iter().map(|node| node.id).collect();
+    nodes
+        .iter()
+        .take(end)
+        .map(|node| {
+            let parents = node
+                .parents
+                .iter()
+                .filter(|parent| walked.contains(*parent) || repo.has_object(*parent))
+                .map(ObjectId::to_string)
+                .collect();
+            (node.id.to_string(), parents)
+        })
+        .collect()
+}
+
 /// Walks `source` and orders what it found, and gathers the refs that name
 /// commits, the checked-out branch marked as `HEAD`'s.
 fn topology(repo: &Repository, source: &HistorySource) -> Result<Topology, ScmError> {
@@ -1228,6 +1296,7 @@ mod tests {
         ConflictSides, GitMark, HistorySource, ID_LENGTH, LineStats, Ref, RefKind, RefTarget, Repo,
         ScmError, Upstream,
     };
+    use crate::scm::graph::RowKind;
     use gix::bstr::BString;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1961,6 +2030,54 @@ mod tests {
             expected,
             "{OUT_OF_ORDER}"
         );
+    }
+
+    #[test_case(HistorySource::Auto, &[
+        RowKind::Outgoing,
+        RowKind::Head,
+        RowKind::Node,
+        RowKind::Node,
+        RowKind::Incoming,
+        RowKind::Node,
+        RowKind::Node,
+    ] ; "auto shows the divergence")]
+    #[test_case(HistorySource::All, &[
+        RowKind::Head,
+        RowKind::Node,
+        RowKind::Node,
+        RowKind::Node,
+        RowKind::Node,
+    ] ; "all leaves it out")]
+    fn the_graph_marks_where_the_branch_and_its_upstream_diverged(
+        source: HistorySource,
+        expected: &[RowKind],
+    ) {
+        let (_tmp, clone, _, _) = diverged();
+
+        let page = Repo::discover(&clone)
+            .unwrap()
+            .graph(&source, 0, PAGE)
+            .unwrap();
+
+        let kinds: Vec<RowKind> = page.layout.rows.iter().map(|row| row.kind).collect();
+        assert_eq!(kinds, expected, "{OUT_OF_ORDER}");
+    }
+
+    #[test]
+    fn the_graph_ends_its_lanes_at_a_shallow_edge() {
+        let tmp = TempDir::new().unwrap();
+        let origin = git_repo(tmp.path(), ORIGIN);
+        commit_all(&origin, &["one", "two", "three"]);
+        let url = format!("file://{}", origin.display());
+        git(tmp.path(), &["clone", "-q", "--depth", "1", &url, CLONE]);
+
+        let page = Repo::discover(&tmp.path().join(CLONE))
+            .unwrap()
+            .graph(&HistorySource::All, 0, PAGE)
+            .unwrap();
+
+        assert_eq!(page.history.commits.len(), 1, "{OUT_OF_ORDER}");
+        assert!(page.layout.rows[0].output.is_empty(), "{OUT_OF_ORDER}");
     }
 
     #[test]
