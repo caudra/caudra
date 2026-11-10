@@ -84,9 +84,14 @@ impl SessionControls<'_> {
         answer.try_recv().unwrap_or(Err(ControlError::Closed))
     }
 
-    /// Applies `command`, landing the step it starts before it returns.
+    /// Applies `command`, landing the step it starts before it returns. A step the tab took
+    /// before lands on the loop's wake instead.
     fn apply(&mut self, index: usize, command: SessionCommand) {
+        let stepping = self.sessions[index].stepping();
         self.start(index, command);
+        if stepping {
+            return;
+        }
         if let Err(error) = self.finish_step(index) {
             self.sessions[index].app.flash(error.to_string());
         }
@@ -1725,7 +1730,7 @@ mod tests {
     };
     use caudra_automation::request::{AutomationRequest, SessionSignal};
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-    use caudra_config::{FeatureFlags, ModelPolicy, PermissionsConfig};
+    use caudra_config::{Feature, FeatureFlags, ModelPolicy, PermissionsConfig};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, DocumentSource, HistoryItem, Message, Model, ModelInfo,
@@ -3398,6 +3403,55 @@ mod tests {
 
         assert!(!watchdog.join().unwrap(), "{TITLE_STALLED}");
         assert!(taken, "{KEY_UNTAKEN_WHILE_NAMING}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].app.state.session.title != LOCAL_TITLE
+        });
+        assert_eq!(
+            event_loop.sessions[0].app.state.session.title, LOCAL_TITLE,
+            "{TITLE_UNLANDED}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const TITLE_WAITED_OUT_REWIND: &str =
+        "a title landing during a rewind must not wait on the loop for the rewind";
+    const PARK_NEVER_ENTERED: &str = "the workflow runtime never took the parking request";
+    const REWIND_UNSTARTED: &str = "the tab never started its rewind";
+
+    /// A generated title lands while the tab's runtime rewinds it and waits on a busy workflow
+    /// runtime for its workspace's tabs: the loop names the tab and paints without waiting the
+    /// rewind out, and the rewind lands once the workflow runtime is free.
+    #[test]
+    fn a_title_landing_during_a_rewind_never_waits_the_rewind_out() {
+        let (runtime, ctx, _turns, _changes) = runtime_scripted_tab(|_, _, ctx| {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        let id = runtime.id();
+        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let (entered, parked) = flume::bounded(1);
+        let (lift, release) = flume::bounded::<()>(1);
+        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let park_entered = parked.recv_timeout(REPLY_DEADLINE);
+        let (named, watchdog) = release_after(lift);
+
+        event_loop.start_restore(0, Restore::Rewind { message: None });
+        let rewinding = event_loop.sessions[0].stepping();
+        event_loop
+            .handle_wake(Wake::Title(GeneratedTitle {
+                id,
+                result: Ok(LOCAL_TITLE.into()),
+            }))
+            .unwrap();
+        event_loop.paint().unwrap();
+        let _ = named.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TITLE_WAITED_OUT_REWIND}");
+        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
+        assert!(rewinding, "{REWIND_UNSTARTED}");
+        land_step(&mut event_loop);
         drive_while(&mut event_loop, |event_loop| {
             event_loop.sessions[0].app.state.session.title != LOCAL_TITLE
         });
