@@ -157,3 +157,90 @@ test("files and diffs open as preview tabs that edits keep, split beside the cha
   await expect(editor).toContainText(DRAFT)
   expect(errors).toEqual([])
 })
+
+test("pinned tabs lead the bar, survive bulk closing and a reload, and answer the tab keys", async ({ page }, info) => {
+  const phone = info.project.name !== "desktop"
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const root = await repository(`center-pins-${info.project.name}`, ["a.ts", "b.ts", "c.ts", "d.ts"])
+  await signIn(page, root)
+  const session = new URL(page.url()).pathname
+  const tree = page.getByRole("tree", { name: "Worktree files" })
+  const pinned = page.getByTestId("pinned-tabs")
+  const fileTab = (path: string) => page.locator(`[data-testid="file-tab"][data-path="${path}"]`)
+  const paths = () => page.locator('[data-testid="file-tab"]').evaluateAll((tabs) => tabs.map((tab) => tab.getAttribute("data-path")))
+  const showFiles = () => page.goto(`${session}?panel=files`)
+  const open = async (path: string) => {
+    await showFiles()
+    await tree.getByRole("treeitem", { name: path, exact: true }).click()
+    await expect(fileTab(path)).toHaveAttribute("aria-selected", "true")
+  }
+  const choose = async (path: string, item: string) => {
+    if (phone) {
+      await fileTab(path).click()
+      await page.getByRole("button", { name: "Tab actions", exact: true }).click()
+    } else await fileTab(path).click({ button: "right" })
+    await page.getByRole("menuitem", { name: item }).click()
+  }
+
+  for (const path of ["a.ts", "b.ts"]) {
+    await open(path)
+    await choose(path, "Pin tab")
+  }
+  await expect(pinned.getByTestId("unpin-tab")).toHaveCount(2)
+  await open("c.ts")
+  await expect(fileTab("c.ts")).toHaveAttribute("data-preview", "true")
+  expect(await paths()).toEqual(["a.ts", "b.ts", "c.ts"])
+  await expect(pinned.locator('[data-path="c.ts"]')).toHaveCount(0)
+  const editor = page.getByRole("textbox", { name: "Editor for c.ts", exact: true })
+  await editor.press("Control+End")
+  await page.keyboard.type(DRAFT)
+  await expect(fileTab("c.ts").getByLabel("Unsaved changes", { exact: true })).toBeVisible()
+  await open("d.ts")
+
+  await choose("d.ts", "Close all")
+  const dialog = page.getByRole("dialog")
+  await expect(dialog).toContainText(/Close \d+ tabs\?/)
+  await expect(dialog).toContainText("Unsaved edits to c.ts will be lost.")
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  expect(await paths()).toEqual(["a.ts", "b.ts", "c.ts", "d.ts"])
+  await choose("c.ts", "Close others")
+  await expect.poll(async () => (await dialog.isVisible()) || (await fileTab("d.ts").count()) === 0).toBe(true)
+  if (await dialog.isVisible()) await dialog.getByRole("button", { name: "Close tabs", exact: true }).click()
+  await expect(fileTab("d.ts")).toHaveCount(0)
+  expect(await paths()).toEqual(["a.ts", "b.ts", "c.ts"])
+  await expect(page.getByRole("tab", { name: /^Chat/ })).toHaveCount(1)
+
+  if (!phone) {
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+    await choose("a.ts", "Copy relative path")
+    await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Relative path copied" })).toBeVisible()
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("a.ts")
+  }
+  await choose("b.ts", "Reveal in Files")
+  await expect(tree.getByRole("treeitem", { name: "b.ts", exact: true })).toHaveAttribute("tabindex", "0")
+  if (phone) await page.getByRole("button", { name: "Chat", exact: true }).click()
+
+  if (!phone) {
+    const box = (await fileTab("c.ts").boundingBox())!
+    await fileTab("b.ts").hover()
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width - EDGE_INSET, box.y + box.height / 2, { steps: DRAG_STEPS })
+    await page.mouse.up()
+    await expect(pinned.getByTestId("unpin-tab")).toHaveCount(1)
+    expect(await paths()).toEqual(["a.ts", "c.ts", "b.ts"])
+  }
+  const kept = phone ? ["a.ts", "b.ts"] : ["a.ts"]
+  await page.reload()
+  await expect(pinned.locator('[data-testid="file-tab"]')).toHaveCount(kept.length)
+  for (const path of kept) await expect(pinned.locator(`[data-path="${path}"]`)).toHaveCount(1)
+
+  await fileTab("c.ts").click()
+  await fileTab("c.ts").focus()
+  await page.keyboard.press("Alt+Shift+P")
+  await expect(pinned.locator('[data-path="c.ts"]')).toHaveCount(1)
+  await page.keyboard.press("Alt+W")
+  await expect(fileTab("c.ts")).toHaveAttribute("aria-selected", "false")
+  await expect(fileTab("c.ts")).toHaveCount(1)
+  expect(errors).toEqual([])
+})
