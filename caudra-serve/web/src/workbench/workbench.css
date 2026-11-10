@@ -19,6 +19,7 @@
 .workbench.wb-picker [data-slot="dialog-close"] { min-height: 44px; min-width: 44px; }
 @media (max-width: 639px) {
   .workbench.wb-picker { width: 100%; max-width: 100%; height: 100dvh; max-height: 100dvh; animation: none; border-radius: 0; padding: max(1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom)); gap: 0.75rem; }
+  .workbench .wb-minimap-toggle { display: none; }
 }
 @media (hover: hover) { .workbench .wb-action:not(:disabled):hover { background: var(--accent); } }
 @media (pointer: coarse) { .workbench input, .workbench textarea, .workbench .wb-editor { font-size: 16px; } }

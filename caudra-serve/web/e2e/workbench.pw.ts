@@ -13,6 +13,7 @@ const DRAFT_AFTER_RESIZE = "export const draft = true"
 const DISK_TIMEOUT = 20_000
 const TREE_ROW_HEIGHT = 24
 const TOUCH_ROW_HEIGHT = 44
+const LONG_FILE_LINES = 400
 const exec = promisify(execFile)
 
 test("edit, watch, resolve a conflict, search, stage, commit with hooks, and review diffs", async ({ page }, info) => {
@@ -26,7 +27,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await writeFile(join(root, ".gitignore"), "ignored.txt\n")
   await writeFile(join(root, "ignored.txt"), "hidden by default\n")
   await writeFile(join(root, "image.bin"), new Uint8Array([0, 1, 2, 3]))
-  await writeFile(join(root, "long.ts"), Array.from({ length: 80 }, (_, index) => `export const line${index + 1} = ${index + 1}`).join("\n"))
+  await writeFile(join(root, "long.ts"), Array.from({ length: LONG_FILE_LINES }, (_, index) => `export const line${index + 1} = ${index + 1}`).join("\n"))
   await git("init", "-b", "workbench-test")
   await git("config", "user.name", "Workbench test")
   await git("config", "user.email", "workbench@example.invalid")
@@ -156,7 +157,45 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await expect.poll(() => readFile(join(root, "src", "app", "main.ts"), "utf8"), { timeout: DISK_TIMEOUT }).toBe(EDITED)
   await expect(page.getByRole("dialog")).not.toBeVisible()
   await page.goto(`${session}?panel=files&file=long.ts:50`)
-  await expect(page.getByRole("textbox", { name: "Editor for long.ts", exact: true }).locator(".cm-activeLine")).toContainText("line50")
+  const longEditor = page.getByRole("textbox", { name: "Editor for long.ts", exact: true })
+  await expect(longEditor.locator(".cm-activeLine")).toContainText("line50")
+  const longView = page.locator(".cm-editor", { has: longEditor })
+  const minimap = longView.locator(".cm-minimap")
+  if (phone) await expect(minimap).not.toBeVisible()
+  else {
+    const scroller = longView.locator(".cm-scroller")
+    const scrollTop = () => scroller.evaluate(element => element.scrollTop)
+    const centerLine = () => scroller.evaluate(element => {
+      const bounds = element.getBoundingClientRect()
+      return document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)?.closest(".cm-line")?.textContent ?? ""
+    })
+    await expect(minimap).toBeVisible()
+    const map = (await minimap.boundingBox())!
+    await minimap.click({ position: { x: map.width / 2, y: map.height - 4 } })
+    await expect.poll(centerLine).toMatch(/^export const line3\d\d = /)
+    const slider = (await minimap.locator(".cm-minimap-slider").boundingBox())!
+    await page.mouse.move(slider.x + slider.width / 2, slider.y + slider.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(slider.x + slider.width / 2, map.y - slider.height, { steps: 5 })
+    await page.mouse.up()
+    await expect.poll(scrollTop).toBe(0)
+    await expect(longEditor.locator(".cm-activeLine")).toContainText("line50")
+    await page.mouse.move(map.x + map.width / 2, map.y + map.height / 2)
+    await page.mouse.wheel(0, map.height)
+    await expect.poll(scrollTop).toBeGreaterThan(0)
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-workbench-minimap.png`), animations: "disabled" })
+    const toggle = page.getByRole("button", { name: "Minimap", exact: true }).filter({ visible: true })
+    await expect(toggle).toHaveAttribute("aria-pressed", "true")
+    await toggle.click()
+    await expect(toggle).toHaveAttribute("aria-pressed", "false")
+    await expect(minimap).toHaveCount(0)
+    await page.reload()
+    await expect(longEditor).toBeVisible()
+    await expect(toggle).toHaveAttribute("aria-pressed", "false")
+    await expect(minimap).toHaveCount(0)
+    await toggle.click()
+    await expect(minimap).toBeVisible()
+  }
   await showFiles()
   await tree.getByRole("treeitem", { name: "image.bin", exact: true }).click()
   await expect(page.getByRole("heading", { name: "Binary or non-UTF-8 file", exact: true })).toBeVisible()

@@ -7,6 +7,10 @@ import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
+import { minimap, minimapHighlight } from "./minimap"
+import { useMinimap } from "./minimap-setting"
+
+const minimapSlot = new Compartment()
 
 /** `reveal` scrolls to `line` again whenever it changes. Without `onChange` the text is read-only. */
 type Props = { path: string; value: string; line: number; reveal: number; onChange?: (value: string) => void; save?: () => void }
@@ -31,11 +35,15 @@ export default function CodeEditor(props: Props) {
   const view = useRef<EditorView | null>(null)
   const current = useRef(props)
   current.current = props
+  const [showMinimap] = useMinimap()
   useEffect(() => {
     if (!host.current) return
     const syntax = new Compartment()
     const highlight = new Compartment()
-    const highlighting = () => syntaxHighlighting(document.documentElement.classList.contains("dark") ? oneDarkHighlightStyle : defaultHighlightStyle)
+    const highlighting = () => {
+      const style = document.documentElement.classList.contains("dark") ? oneDarkHighlightStyle : defaultHighlightStyle
+      return [syntaxHighlighting(style), minimapHighlight.of(style)]
+    }
     const editor = new EditorView({ parent: host.current, state: EditorState.create({
       doc: current.current.value,
       extensions: [
@@ -61,7 +69,7 @@ export default function CodeEditor(props: Props) {
           ".cm-cursor": { borderLeftColor: "var(--foreground)" },
           "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
           "&.cm-focused": { outline: "none" },
-        }), syntax.of([]),
+        }), syntax.of([]), minimapSlot.of([]),
       ],
     }) })
     view.current = editor
@@ -76,6 +84,9 @@ export default function CodeEditor(props: Props) {
     void language(props.path).then(extension => { if (!disposed) editor.dispatch({ effects: syntax.reconfigure(extension) }) })
     return () => { disposed = true; unwatch(); theme.disconnect(); view.current = null; editor.destroy() }
   }, [props.path])
+  useEffect(() => {
+    view.current?.dispatch({ effects: minimapSlot.reconfigure(showMinimap ? minimap : []) })
+  }, [showMinimap, props.path])
   useEffect(() => {
     const editor = view.current
     if (editor && editor.state.sliceDoc() !== props.value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: props.value } })
