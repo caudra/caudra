@@ -21,6 +21,7 @@ import {
 import { terminalPath, terminalsPath, type TerminalInfo } from "@/terminal/api"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { DEFAULT_MODE } from "@/terminal/adapt"
+import { refusedText, type OpenNotice } from "@/terminal/open"
 import { DEFAULT_PREDICT } from "@/terminal/predict"
 
 const TERMINALS_PATH = terminalsPath()
@@ -35,6 +36,9 @@ const COLS = 120
 const ROWS = 40
 const NOT_FOUND = 404
 const NO_CONTENT = 204
+const OPEN_SUFFIX = "/open"
+const CLICKED = { path: "src/a.ts", line: 3 }
+const CLICKED_TARGET = { worktree: "w1", root: DIR, branch: null, loose: false, path: CLICKED.path, line: CLICKED.line, column: null }
 
 const terminal = (id: number, exited = false): TerminalInfo => ({ id, cwd: DIR, command: null, exited })
 const NODE = nodeIdSchema.parse("r".repeat(43))
@@ -72,7 +76,7 @@ function memoryStorage(): TokenStorage {
 const tabOf = (id: number, node: NodeId = SELF_NODE) => tabId(terminalTab(id, node))
 
 /** A store over a server that runs `running`, recording every request. */
-function rig(running: TerminalInfo[], storage = memoryStorage()) {
+function rig(running: TerminalInfo[], storage = memoryStorage(), opened: OpenNotice | null = null) {
   const requests: { method: string; path: string; body: unknown }[] = []
   const store: AppStore = createAppStore({
     fetch: (async (path: string, init?: RequestInit) => {
@@ -80,6 +84,9 @@ function rig(running: TerminalInfo[], storage = memoryStorage()) {
       requests.push({ method, path, body: init?.body === undefined ? null : JSON.parse(String(init.body)) })
       if (path === TERMINALS_PATH) {
         return Response.json(running)
+      }
+      if (opened !== null && path.endsWith(OPEN_SUFFIX)) {
+        return Response.json(opened)
       }
       const known = running.some((info) => path.startsWith(terminalPath(info.id)))
       return new Response(null, { status: known ? NO_CONTENT : NOT_FOUND })
@@ -137,6 +144,29 @@ test("a terminal a node that did not answer listed keeps its tab", async () => {
   hear()
 
   expect(store.getState().center.tabs[tabOf(1, NODE)]).toEqual(terminalTab(1, NODE))
+})
+
+test("a file clicked in a terminal's output opens beside it, found from where the terminal said it is", async () => {
+  const { store, requests, hear } = rig([terminal(SHOWN)], memoryStorage(), { open: CLICKED_TARGET })
+  hear()
+  store.getState().updateTerminalStatus(SHOWN, SELF_NODE, { cwd: DIR })
+
+  const refusal = await store.getState().openClickedFile(SHOWN, SELF_NODE, CLICKED)
+
+  expect(refusal).toBeNull()
+  expect(requests.at(-1)).toEqual({ method: "POST", path: `${terminalPath(SHOWN)}${OPEN_SUFFIX}`, body: { ...CLICKED, cwd: DIR } })
+  expect(activeTab(store.getState().center)).toBe(tabId({ kind: "file", node: SELF_NODE, worktree: CLICKED_TARGET.worktree, path: CLICKED.path }))
+})
+
+test("a file clicked in a terminal's output that does not open says why", async () => {
+  const refused = { path: CLICKED.path, reason: "No such file" }
+  const { store, hear } = rig([terminal(SHOWN)], memoryStorage(), { openRefused: refused })
+  hear()
+
+  const refusal = await store.getState().openClickedFile(SHOWN, SELF_NODE, CLICKED)
+
+  expect(refusal).toBe(refusedText(refused))
+  expect(Object.values(store.getState().center.tabs).some((tab) => tab.kind === "file")).toBe(false)
 })
 
 test("closing a terminal the server already let go of still drops its tab", async () => {

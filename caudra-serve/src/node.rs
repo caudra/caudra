@@ -36,7 +36,8 @@ use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORK
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
 use crate::terminal::{
-    self, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
+    self, TERMINAL_CONNECT_PATH, TERMINAL_OPEN_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH,
+    TERMINALS_PATH, Terminals,
 };
 use crate::{browser, media, workbench};
 
@@ -286,7 +287,8 @@ fn services(state: Arc<NodeState>) -> Router {
     let terminals = Router::new()
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
         .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
-        .route(TERMINAL_TICKET_PATH, post(terminal::ticket));
+        .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
+        .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
     let credentialed = Router::new()
         .merge(serving(LinkService::Workbench, workbench::routes()))
         .merge(serving(LinkService::Browser, browser::routes()))

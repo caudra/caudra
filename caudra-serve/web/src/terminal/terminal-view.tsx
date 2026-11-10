@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit"
 import { ImageAddon } from "@xterm/addon-image"
 import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
-import { Terminal as XTerm } from "@xterm/xterm"
+import { Terminal as XTerm, type ILink } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
@@ -14,7 +14,8 @@ import type { NodeId } from "@/lib/node"
 import { terminalTab, useApp } from "@/store"
 import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
-import { webLinkHandler } from "@/terminal/links"
+import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
+import { linkHandler } from "@/terminal/links"
 import { refusedText } from "@/terminal/open"
 import { attachOsc, PromptMarks, type TerminalNotification } from "@/terminal/osc"
 import { PredictionOverlay } from "@/terminal/overlay"
@@ -102,6 +103,12 @@ function drawWithWebgl(xterm: XTerm) {
   }
 }
 
+/** A file named in the output opens on a click with Ctrl, or Cmd on a Mac,
+ * held, so a plain click still selects text. */
+function opensFiles(event: MouseEvent): boolean {
+  return event.ctrlKey || event.metaKey
+}
+
 /** Whether the person can see `shown`'s terminal now. */
 function seen(shown: boolean): boolean {
   return shown && document.visibilityState === VISIBLE
@@ -126,6 +133,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const updateStatus = useApp((state) => state.updateTerminalStatus)
   const focusTab = useApp((state) => state.focusCenterTab)
   const openFromTerminal = useApp((state) => state.openFromTerminal)
+  const openClickedFile = useApp((state) => state.openClickedFile)
   const predictSetting = useApp((state) => state.terminalPredict)
   const modeSetting = useApp((state) => state.terminalMode)
   const latestSetting = useRef(predictSetting)
@@ -134,13 +142,39 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     if (element === null) {
       return
     }
+    const openFile = (file: FileRef) =>
+      void openClickedFile(id, node, file).then((refusal) => {
+        if (refusal !== null) toast.error(refusal)
+      })
     const xterm = new XTerm({
       cursorBlink: !matchMedia(REDUCED_MOTION).matches,
       fontFamily: FONT_FAMILY,
       fontSize: FONT_SIZE,
       scrollback: SCROLLBACK_LINES,
       allowProposedApi: true,
-      linkHandler: webLinkHandler((url, target, features) => window.open(url, target, features)),
+      linkHandler: linkHandler((url, target, features) => window.open(url, target, features), openFile),
+    })
+    const files = xterm.registerLinkProvider({
+      provideLinks: (y, provide) => {
+        const line = xterm.buffer.active.getLine(y - 1)
+        if (line === undefined) return provide(undefined)
+        const { text, cells } = lineText(line, xterm.cols)
+        const links = fileLinks(text).map((found): ILink => {
+          const decorations = { pointerCursor: false, underline: false }
+          return {
+            range: { start: { x: cells[found.start]! + 1, y }, end: { x: cells[found.end - 1]! + 1, y } },
+            text: text.slice(found.start, found.end),
+            decorations,
+            hover: (event) => {
+              decorations.pointerCursor = decorations.underline = opensFiles(event)
+            },
+            activate: (event) => {
+              if (opensFiles(event)) openFile(found)
+            },
+          }
+        })
+        provide(links.length > 0 ? links : undefined)
+      },
     })
     xterm.loadAddon(new Unicode11Addon())
     xterm.unicode.activeVersion = UNICODE_VERSION
@@ -272,6 +306,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       predict.current = () => undefined
       observer.disconnect()
       window.clearInterval(ticking)
+      files.dispose()
       typed.dispose()
       binary.dispose()
       switched.dispose()
@@ -281,7 +316,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       link.dispose()
       xterm.dispose()
     }
-  }, [id, node, linkTerminal, resizeTerminal, updateStatus, focusTab, openFromTerminal])
+  }, [id, node, linkTerminal, resizeTerminal, updateStatus, focusTab, openFromTerminal, openClickedFile])
   useEffect(() => {
     latestSetting.current = predictSetting
     predict.current({ kind: "setting", setting: predictSetting })

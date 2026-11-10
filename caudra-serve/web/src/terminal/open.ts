@@ -23,6 +23,12 @@ export const openRefusedSchema = z.object({ path: z.string(), reason: z.string()
 
 export type OpenRefused = z.infer<typeof openRefusedSchema>
 
+/** What the server answers for a file clicked in a terminal's output, as
+ * the notice a terminal's socket sends. */
+export const openNoticeSchema = z.union([z.object({ open: openTargetSchema }), z.object({ openRefused: openRefusedSchema })])
+
+export type OpenNotice = z.infer<typeof openNoticeSchema>
+
 export function refusedText({ path, reason }: OpenRefused): string {
   return `${path} did not open: ${reason}`
 }

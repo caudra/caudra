@@ -8,15 +8,20 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use axum::Json;
+use axum::extract::{Path as AxumPath, State};
+use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
 use caudra_storage::checkout;
 use caudra_terminal_host::open_file::{OpenFile, PREFIX};
+use http::StatusCode;
 use memchr::memmem;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinError;
 
 use super::acks::Notice;
-use super::{Terminal, Terminals, lock};
+use super::{Terminal, TerminalId, Terminals, lock};
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::{Projects, path_id};
@@ -272,27 +277,68 @@ pub(super) async fn serve(
         let Some(terminal) = terminal.upgrade() else {
             return;
         };
-        let resolving = Arc::clone(&state);
-        let resolved = spawn_blocking(move || {
-            resolve(
-                &resolving.projects,
-                &resolving.terminals,
-                resolving.serves(LinkService::Terminal),
-                Path::new(&ask.path),
-                ask.line,
-                ask.column,
-            )
-        })
-        .await;
-        let notice = match resolved {
-            Ok(Ok(target)) => Notice::Open(target),
-            Ok(Err(refused)) => Notice::OpenRefused(refused),
-            Err(error) => {
-                tracing::warn!(%error, "a request to open a file failed");
-                continue;
-            }
-        };
-        terminal.opens.send(notice);
+        match resolve_on(&state, PathBuf::from(ask.path), ask.line, ask.column).await {
+            Ok(notice) => terminal.opens.send(notice),
+            Err(error) => tracing::warn!(%error, "a request to open a file failed"),
+        }
+    }
+}
+
+/// The notice that opens `file` or says why it does not, from [`resolve`]
+/// on the node's projects and terminals, off the async runtime.
+async fn resolve_on(
+    state: &Arc<NodeState>,
+    file: PathBuf,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Result<Notice, JoinError> {
+    let state = Arc::clone(state);
+    spawn_blocking(move || {
+        match resolve(
+            &state.projects,
+            &state.terminals,
+            state.serves(LinkService::Terminal),
+            &file,
+            line,
+            column,
+        ) {
+            Ok(target) => Notice::Open(target),
+            Err(refused) => Notice::OpenRefused(refused),
+        }
+    })
+    .await
+}
+
+/// A file path a page found in a terminal's output, and the directory the
+/// terminal last said it was in.
+#[derive(Deserialize)]
+pub(crate) struct ClickedFile {
+    path: String,
+    line: Option<u32>,
+    column: Option<u32>,
+    cwd: Option<PathBuf>,
+}
+
+/// The notice that opens the file a page clicked in terminal `id`'s output,
+/// or says why it does not open: its path against the directory the page
+/// says the terminal is in, else the one it started in.
+pub(crate) async fn open_clicked(
+    State(state): State<Arc<NodeState>>,
+    AxumPath(id): AxumPath<TerminalId>,
+    Json(clicked): Json<ClickedFile>,
+) -> Response {
+    let terminal = match state.terminals.get(id) {
+        Ok(terminal) => terminal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let directory = clicked
+        .cwd
+        .filter(|cwd| cwd.is_absolute())
+        .unwrap_or_else(|| terminal.cwd.clone());
+    let file = directory.join(clicked.path);
+    match resolve_on(&state, file, clicked.line, clicked.column).await {
+        Ok(notice) => Json(notice).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
 }
 

@@ -7,6 +7,8 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { isRevoked, linkedMachines, machineReachable, remoteMachines, servesTerminals, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { terminalsApi, type TerminalInfo } from "@/terminal/api"
+import type { FileRef } from "@/terminal/file-links"
+import { refusedText, type OpenNotice } from "@/terminal/open"
 import {
   openTerminalSocket,
   SYNC_MODE,
@@ -74,6 +76,9 @@ export interface TerminalsState {
    * in the mode [`terminalMode`] starts it in. */
   linkTerminal: (id: number, screen: Screen, node?: NodeId) => TerminalLink
   resizeTerminal: (id: number, cols: number, rows: number, node?: NodeId) => void
+  /** Opens `file`, which `node`'s terminal `id` printed, beside the
+   * terminal, or answers why it does not open. */
+  openClickedFile: (id: number, node: NodeId, file: FileRef) => Promise<string | null>
   /** Keyed by [`terminalKey`]; a terminal nothing was said of has none. */
   terminalStatus: Record<string, TerminalStatus>
   updateTerminalStatus: (id: number, node: NodeId, change: Partial<TerminalStatus>) => void
@@ -297,6 +302,17 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
             console.debug("Caudra did not resize the terminal", error)
           }
         })
+      },
+      openClickedFile: async (id, node, file) => {
+        let notice: OpenNotice
+        try {
+          notice = await api(node).resolveFile(id, file, get().terminalStatus[terminalKey(id, node)]?.cwd ?? null)
+        } catch (error) {
+          return message(error)
+        }
+        if ("openRefused" in notice) return refusedText(notice.openRefused)
+        get().openFromTerminal(tabId(terminalTab(id, node)), node, notice.open)
+        return null
       },
       terminalStatus: {},
       updateTerminalStatus: (id, node, change) => {

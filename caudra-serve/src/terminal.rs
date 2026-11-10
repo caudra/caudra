@@ -77,14 +77,15 @@ use acks::{
     Hello, InputSource, InputSources, MAX_CLIENT_ID, Mode, PageControl, PageLink, QUEUED_PONGS,
 };
 use boundary::Boundaries;
-pub(crate) use open::TERMINALS_OFF;
 use open::{Opens, QUEUED_ASKS, Scanner};
+pub(crate) use open::{TERMINALS_OFF, open_clicked};
 use screen::{Poll, Screen, Syncing};
 
 pub(crate) const TERMINALS_PATH: &str = "/terminals";
 pub(crate) const TERMINAL_PATH: &str = "/terminals/{id}";
 pub(crate) const TERMINAL_TICKET_PATH: &str = "/terminals/{id}/ticket";
 pub(crate) const TERMINAL_CONNECT_PATH: &str = "/terminals/{id}/connect";
+pub(crate) const TERMINAL_OPEN_PATH: &str = "/terminals/{id}/open";
 pub(crate) const TERMINAL_PROTOCOL: &str = "caudra.terminal";
 const NO_TERMINAL_PROTOCOL: &str = "Ask for the caudra.terminal subprotocol\n";
 const TERMINAL_TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/n/<node>/terminals/<id>/ticket for this terminal, offered as a caudra.ticket.<ticket> subprotocol\n";
@@ -3354,7 +3355,10 @@ mod tests {
     const PING_CLOCK: f64 = 12.5;
     const OPENED_FILE: &str = "opened.ts";
     const OPEN_FIELD: &str = "open";
+    const OPEN_REFUSED_FIELD: &str = "openRefused";
     const UNKNOWN_WORKTREE: &str = "unknown";
+    const NESTED_DIRECTORY: &str = "nested";
+    const NESTED_FILE: &str = "inside.ts";
     /// The field only the control frame that says where live output starts has.
     const RESUMED_FIELD: &str = "cursor";
     const UNKNOWN_MODE: &str = "fast";
@@ -4343,6 +4347,34 @@ mod tests {
             rig.api(Method::GET, &self_path(&unknown), None).status,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[test_case(None, OPENED_FILE, OPEN_FIELD, "path", OPENED_FILE ; "where_the_terminal_started")]
+    #[test_case(Some(NESTED_DIRECTORY), NESTED_FILE, OPEN_FIELD, "path", NESTED_FILE ; "where_the_page_says_it_is")]
+    #[test_case(None, NESTED_FILE, OPEN_REFUSED_FIELD, "reason", open::NO_FILE ; "missing")]
+    fn a_path_clicked_in_a_terminal_resolves_from_its_directory(
+        cwd: Option<&str>,
+        clicked: &str,
+        notice: &str,
+        field: &str,
+        expected: &str,
+    ) {
+        let rig = Rig::start();
+        fs::write(rig.dir.path().join(OPENED_FILE), "").unwrap();
+        fs::create_dir(rig.dir.path().join(NESTED_DIRECTORY)).unwrap();
+        fs::write(rig.dir.path().join(NESTED_DIRECTORY).join(NESTED_FILE), "").unwrap();
+        let id = rig.open(Some(WAITS_FOR_INPUT));
+        let cwd = cwd.map(|cwd| rig.dir.path().join(cwd));
+
+        let reply = rig.api(
+            Method::POST,
+            &at(TERMINAL_OPEN_PATH, id),
+            Some(json!({ "path": clicked, "line": 2, "cwd": cwd })),
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body[notice][field], expected);
     }
 
     #[test]

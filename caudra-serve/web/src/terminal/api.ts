@@ -1,6 +1,8 @@
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 import { TerminalGone } from "@/terminal/link"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import type { FileRef } from "@/terminal/file-links"
+import { openNoticeSchema, type OpenNotice } from "@/terminal/open"
 
 const NOT_FOUND = 404
 
@@ -23,6 +25,9 @@ export interface TerminalsApi {
   close: (id: number) => Promise<void>
   /** Throws [`TerminalGone`] once the server no longer runs `id`. */
   ticket: (id: number) => Promise<string>
+  /** Where `file`, named in the output of terminal `id` while it was in
+   * `cwd`, opens, or why it does not. */
+  resolveFile: (id: number, file: FileRef, cwd: string | null) => Promise<OpenNotice>
 }
 
 export function terminalsPath(node?: NodeId): string {
@@ -67,5 +72,7 @@ export function terminalsApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
     },
     ticket: async (id) =>
       ((await (await call(`${terminalPath(id, node)}/ticket`, "POST")).json()) as { ticket: string }).ticket,
+    resolveFile: async (id, file, cwd) =>
+      openNoticeSchema.parse(await (await call(`${terminalPath(id, node)}/open`, "POST", { ...file, cwd })).json()),
   }
 }
