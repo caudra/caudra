@@ -34,7 +34,7 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::sessions::SESSIONS_DB_FILE;
 use caudra_storage::sessions::{
     SLOW_WRITE_THRESHOLD, SessionCursor, SessionDatabase, SessionError, SessionRecreation,
-    WAL_RETENTION_LIMIT_BYTES, eager_load_limit, leased_here,
+    WAL_RETENTION_LIMIT_BYTES, eager_load_limit, leased_here, take_sync_time,
 };
 use caudra_storage::state::{WorkspaceTabs, write_workspace_tabs};
 use caudra_storage::token_calibration::StoredCalibration;
@@ -76,6 +76,10 @@ const AUTOPILOT_LOG: &str = "autopilot";
 const GOAL_LOG: &str = "goal";
 /// How long a process that is exiting waits for the shared writer to settle.
 const EXIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A pass this long, or one that picks up a save queued this long ago, logs
+/// what the writer thread was doing, as a single slow write does.
+const SLOW_PASS_THRESHOLD: Duration = SLOW_WRITE_THRESHOLD;
+const SLOW_PASS: &str = "session writer pass was slow";
 
 type Pending = Arc<Mutex<HashMap<CaudraId, Entry>>>;
 /// Cursors handed to the writer outside the coalescing queue, which keeps one
@@ -1048,6 +1052,13 @@ fn resolve_entry(entry: Entry, result: Result<(), SessionError>) {
     }
 }
 
+/// What one pass took off the session queue: one entry per session, and how
+/// long the oldest save among them had waited.
+struct Claimed {
+    sessions: usize,
+    longest_wait: Duration,
+}
+
 /// Everything the writer thread owns. It never leaves that thread, so nothing
 /// here needs a lock.
 struct Writer {
@@ -1150,10 +1161,14 @@ impl Writer {
     /// Queued spend commits with the pass's first snapshot that saves, so the
     /// pair costs one commit. What no save carried returns to the front of its
     /// queue for [`Writer::flush_usage`].
-    fn flush(&mut self, pending: &Pending, usage: &PendingUsage) {
+    fn flush(&mut self, pending: &Pending, usage: &PendingUsage) -> Claimed {
         // Bound first: a `for` head temporary lives for the whole loop, so
         // iterating the guard directly would deadlock the re-insert below.
         let batch = mem::take(&mut *lock(pending));
+        let mut claimed = Claimed {
+            sessions: batch.len(),
+            longest_wait: Duration::ZERO,
+        };
         let mut riding = if self.usage_shares_database() && !batch.is_empty() {
             mem::take(&mut *usage.lock().unwrap_or_else(|e| e.into_inner()))
         } else {
@@ -1163,6 +1178,7 @@ impl Writer {
             match entry {
                 Entry::Save(mut save) => {
                     let waited = save.queued.elapsed();
+                    claimed.longest_wait = claimed.longest_wait.max(waited);
                     if waited >= SLOW_WRITE_THRESHOLD {
                         warn!(
                             session_id = %id,
@@ -1206,6 +1222,7 @@ impl Writer {
             riding.append(&mut queued);
             *queued = riding;
         }
+        claimed
     }
 
     /// Whether spend lands in the session database: an ephemeral run keeps
@@ -1410,15 +1427,24 @@ impl Writer {
     /// that save is among the snapshots this pass writes before them.
     /// Autopilot's and the goal log's changes leave their queues only once
     /// written, for [`SessionWriter::unwritten_autopilot`] and
-    /// [`SessionWriter::unwritten_goal_log`].
+    /// [`SessionWriter::unwritten_goal_log`]. A pass that ran, or picked up a
+    /// save that had waited, past [`SLOW_PASS_THRESHOLD`] logs its batch (the
+    /// session operations plus log rows), its sessions, and how much of it
+    /// was commits and checkpoints waiting on fsync.
     fn drain(&mut self, pending: &Pending, tabs: &PendingWorkspaceTabs, usage: &PendingUsage) {
+        let started = Instant::now();
+        take_sync_time();
         let passes = mem::take(&mut *self.passes.lock().unwrap_or_else(|e| e.into_inner()));
         let request = tabs.lock().unwrap_or_else(|e| e.into_inner()).take();
         let autopilot_writes = snapshot(&self.autopilot_writes);
         let goal_writes = snapshot(&self.goal_writes);
         let engine_decisions = claim(&self.engine_decisions);
         let account_switches = claim(&self.account_switches);
-        self.flush(pending, usage);
+        let rows = autopilot_writes.len()
+            + goal_writes.len()
+            + engine_decisions.len()
+            + account_switches.len();
+        let claimed = self.flush(pending, usage);
         self.write_autopilot(&autopilot_writes);
         drain_written(&self.autopilot_writes, autopilot_writes.len());
         self.write_goal_log(&goal_writes);
@@ -1440,6 +1466,17 @@ impl Writer {
                     let _ = done.send(self.settle(usage));
                 }
             }
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_PASS_THRESHOLD || claimed.longest_wait >= SLOW_PASS_THRESHOLD {
+            warn!(
+                pass_ms = elapsed.as_millis(),
+                queue_ms = claimed.longest_wait.as_millis(),
+                fsync_ms = take_sync_time().as_millis(),
+                batch = claimed.sessions + rows,
+                sessions = claimed.sessions,
+                "{SLOW_PASS}"
+            );
         }
     }
 
@@ -1842,10 +1879,23 @@ mod tests {
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose, bucket_for};
     use jiff::civil::DateTime;
     use jiff::tz::TimeZone;
+    use std::fmt::Debug;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
 
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+    const UNUSED_SPAN: u64 = 1;
+    const MESSAGE_FIELD: &str = "message";
+    const QUEUE_MS_FIELD: &str = "queue_ms";
+    const PASS_MS_FIELD: &str = "pass_ms";
+    const FSYNC_MS_FIELD: &str = "fsync_ms";
+    const BATCH_FIELD: &str = "batch";
+    const SESSIONS_FIELD: &str = "sessions";
+    const SLOW_PASS_UNREPORTED: &str =
+        "a pass that picks up a save queued past the threshold must say what it did";
     const MODEL: &str = "test-model";
     const CWD: &str = "/tmp/writer";
     const RELOCATION_DESTINATION: &str = "/tmp/writer-relocated";
@@ -3177,6 +3227,99 @@ mod tests {
             let total = UsageLedger::open(&dir).unwrap().lifetime().unwrap();
             assert_eq!(total.cost, 3.0);
             assert_eq!(total.priced_turns, 2);
+        }
+    }
+
+    #[test]
+    fn a_pass_that_picks_up_a_long_queued_save_says_what_it_did() {
+        let (_tmp, dir) = state_dir();
+        let (warn_tx, _warn_rx) = flume::unbounded();
+        let mut writer = bare_writer(&dir, warn_tx);
+        let session = Arc::new(StoredSession::new(MODEL, CWD));
+        let queued = Instant::now().checked_sub(SLOW_PASS_THRESHOLD).unwrap();
+        let pending: Pending = Arc::default();
+        lock(&pending).insert(
+            session.id,
+            Entry::Save(QueuedSave {
+                session: Arc::clone(&session),
+                waiters: Vec::new(),
+                queued,
+            }),
+        );
+        let passes = SlowPasses::default();
+
+        passes.during(|| writer.drain(&pending, &Arc::default(), &Arc::default()));
+
+        let recorded = passes.recorded();
+        assert_eq!(recorded.len(), 1, "{SLOW_PASS_UNREPORTED}");
+        let fields = &recorded[0];
+        assert!(fields[QUEUE_MS_FIELD] >= SLOW_PASS_THRESHOLD.as_millis());
+        assert_eq!(fields[SESSIONS_FIELD], 1);
+        assert_eq!(fields[BATCH_FIELD], 1);
+        assert!(fields.contains_key(PASS_MS_FIELD));
+        assert!(fields.contains_key(FSYNC_MS_FIELD));
+    }
+
+    /// The numeric fields of every slow-pass warning logged on this thread
+    /// while it records.
+    #[derive(Clone, Default)]
+    struct SlowPasses(Arc<Mutex<Vec<HashMap<&'static str, u128>>>>);
+
+    impl SlowPasses {
+        fn during<T>(&self, run: impl FnOnce() -> T) -> T {
+            tracing::subscriber::with_default(self.clone(), run)
+        }
+
+        fn recorded(&self) -> Vec<HashMap<&'static str, u128>> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Subscriber for SlowPasses {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(UNUSED_SPAN)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = EventFields::default();
+            event.record(&mut fields);
+            if fields.message == SLOW_PASS {
+                self.0.lock().unwrap().push(fields.numbers);
+            }
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[derive(Default)]
+    struct EventFields {
+        message: String,
+        numbers: HashMap<&'static str, u128>,
+    }
+
+    impl Visit for EventFields {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.numbers.insert(field.name(), value.into());
+        }
+
+        fn record_u128(&mut self, field: &Field, value: u128) {
+            self.numbers.insert(field.name(), value);
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            if field.name() == MESSAGE_FIELD {
+                self.message = format!("{value:?}");
+            }
         }
     }
 
