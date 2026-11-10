@@ -69,7 +69,7 @@ export default function CodeEditor(props: Props) {
           ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--accent) 50%, transparent)" },
           ".cm-activeLineGutter": { backgroundColor: "var(--accent)" },
           ".cm-cursor": { borderLeftColor: "var(--foreground)" },
-          "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
+          "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
           "&.cm-focused": { outline: "none" },
         }), syntax.of([]), minimapSlot.of([]), stickyScroll,
       ],
