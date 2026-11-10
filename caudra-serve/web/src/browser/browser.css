@@ -325,7 +325,6 @@
 .browser-downloads summary {
   min-height: 44px;
   align-content: center;
-  cursor: pointer;
 }
 .browser-downloads ul {
   max-height: 8rem;

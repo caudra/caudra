@@ -152,7 +152,7 @@ export function WorkflowDetails({
       </ol>
       {workflow.phase_history.length > 0 && (
         <details className="text-xs">
-          <summary className="min-h-11 cursor-pointer py-3">Phase history</summary>
+          <summary className="min-h-11 py-3">Phase history</summary>
           <ol className="flex flex-col gap-2 border-l pl-3" aria-label="Phase history">
             {workflow.phase_history.slice(-PAGE_ENTRIES).map((phase, index) => (
               <li key={`${phase.started_at}:${index}`}>
@@ -320,7 +320,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                   {agent?.activity && <p className="text-sm">{agent.activity}</p>}
                   {selected.reports?.length ? (
                     <details className="text-sm">
-                      <summary className="min-h-11 cursor-pointer py-3">
+                      <summary className="min-h-11 py-3">
                         Reports · {selected.reports.length}
                       </summary>
                       <BoundedText className={TEXT_STYLE} text={selected.reports.join("\n\n")} />

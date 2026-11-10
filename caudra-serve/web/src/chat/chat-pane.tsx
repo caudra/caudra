@@ -271,7 +271,7 @@ function Session({ session }: { session: ChatSession }) {
         <SideQuestion sessionId={session.id} />
         <SessionControls sessionId={session.id} />
         <OpenInTerminal session={session} />
-        {totals.turns > 0 && <details className="relative text-xs"><summary className="cursor-pointer py-2">Usage</summary><div className="absolute right-0 z-20 mt-1 w-56 rounded-lg border bg-popover p-3 shadow-md"><p>{totals.turns} reported turns</p><p>{totals.tokens.toLocaleString()} tokens{totals.priced > 0 && ` · $${totals.cost.toFixed(4)}`}</p>{totals.priced < totals.turns && <p>Some turns have no reported price.</p>}{session.usage && <p>Context · {session.usage.used.toLocaleString()} / {session.usage.size.toLocaleString()}</p>}</div></details>}
+        {totals.turns > 0 && <details className="relative text-xs"><summary className="py-2">Usage</summary><div className="absolute right-0 z-20 mt-1 w-56 rounded-lg border bg-popover p-3 shadow-md"><p>{totals.turns} reported turns</p><p>{totals.tokens.toLocaleString()} tokens{totals.priced > 0 && ` · $${totals.cost.toFixed(4)}`}</p>{totals.priced < totals.turns && <p>Some turns have no reported price.</p>}{session.usage && <p>Context · {session.usage.used.toLocaleString()} / {session.usage.size.toLocaleString()}</p>}</div></details>}
       </header>
       <CardContext value={context}><MessageList key={session.id} items={session.items} sessionId={session.id} running={running} turnFooter={turnFooter} /></CardContext>
       <div className="flex flex-col gap-2 px-4 empty:hidden">

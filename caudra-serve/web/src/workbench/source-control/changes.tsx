@@ -150,12 +150,12 @@ function ChangeItem({ row, group, busy, open, openFile, toggle, stage, discard }
     <ContextMenuTrigger asChild>
       <div className={ROW} style={{ paddingLeft: INDENT + row.depth * INDENT }}>
         {file
-          ? <button className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${row.path} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+          ? <button className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${row.path} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
             <FileTypeIcon path={row.path} />
             <span className={cn("shrink-0 truncate", missing && "line-through")}>{row.name}</span>
             {row.directory && row.depth === 0 && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
           </button>
-          : <button aria-expanded={row.open} className="flex h-full min-w-0 flex-1 items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
+          : <button aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
             <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
           </button>}
         <span className={ON_HOVER}>

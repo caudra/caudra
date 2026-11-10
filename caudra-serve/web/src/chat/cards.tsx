@@ -104,7 +104,7 @@ function Details({
       onToggle={(event) => setExpanded(event.currentTarget.open)}
       className="min-w-0 rounded-md border p-2"
     >
-      <summary className="cursor-pointer text-xs">{title}</summary>
+      <summary className="text-xs">{title}</summary>
       {expanded && <div className="mt-2 flex min-w-0 flex-col gap-2">{children}</div>}
     </details>
   )

@@ -94,7 +94,7 @@ export default function Diagram({ text }: { text: string }) {
         </>
       ) : (
         <details>
-          <summary className="cursor-pointer py-2 text-xs text-muted-foreground">Diagram source</summary>
+          <summary className="py-2 text-xs text-muted-foreground">Diagram source</summary>
           <CodeBlock text={text} language="mermaid" />
         </details>
       )}

@@ -45,7 +45,7 @@ function RawInput({ input, open }: { input: unknown; open: boolean }) {
   }
   return (
     <details open={open} className="text-xs" data-testid="raw-input">
-      <summary className="cursor-pointer text-muted-foreground select-none">{INPUT_LABEL}</summary>
+      <summary className="text-muted-foreground select-none">{INPUT_LABEL}</summary>
       <BoundedText
         text={text}
         className="mt-1 max-h-64 overflow-auto rounded-md bg-muted p-2 font-mono whitespace-pre-wrap"

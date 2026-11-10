@@ -128,7 +128,7 @@ function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pi
     <div role="list" aria-label="Changed files" className="-mx-3 my-1">
       {changeRows(detail.files, tree, closed).map(row => row.kind === "file"
         ? <button key={row.path} role="listitem" title={row.path} aria-label={`${row.path}, ${row.status}`} onClick={() => open(row.path, false)} onDoubleClick={() => open(row.path, true)}
-          className="flex h-[22px] w-full min-w-0 items-center gap-1.5 pr-3 text-left hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" style={{ paddingLeft: 12 + row.depth * INDENT }}>
+          className="flex h-[22px] w-full min-w-0 cursor-default items-center gap-1.5 pr-3 text-left hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" style={{ paddingLeft: 12 + row.depth * INDENT }}>
           <FileTypeIcon path={row.path} />
           <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
           {row.directory && !tree && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
@@ -137,7 +137,7 @@ function Files({ detail, open }: { detail: CommitDetail; open: (path: string, pi
           <StatusLetter status={row.status} />
         </button>
         : <button key={row.path} role="listitem" aria-expanded={row.open} title={row.path} onClick={() => setClosed(previous => { const next = new Set(previous); if (!next.delete(row.path)) next.add(row.path); return next })}
-          className="flex h-[22px] w-full min-w-0 items-center gap-1 pr-3 text-left hover:bg-accent" style={{ paddingLeft: 12 + row.depth * INDENT }}>
+          className="flex h-[22px] w-full min-w-0 cursor-default items-center gap-1 pr-3 text-left hover:bg-accent" style={{ paddingLeft: 12 + row.depth * INDENT }}>
           <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
         </button>)}
     </div>

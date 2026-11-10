@@ -84,7 +84,7 @@ function FootnoteLink({ href, id, children }: { href: string; id: string | undef
       type="button"
       id={id}
       onClick={() => document.getElementById(href.slice(1))?.scrollIntoView({ block: "center" })}
-      className={cn(LINK_STYLE, "cursor-pointer leading-none")}
+      className={cn(LINK_STYLE, "leading-none")}
     >
       {children}
     </button>

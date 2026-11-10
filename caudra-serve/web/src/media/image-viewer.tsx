@@ -136,6 +136,7 @@ export default function ImageViewer({
       <div
         className="media-image-stage"
         data-testid="image-stage"
+        data-zoomed={transform.zoom > 1 || undefined}
         onWheel={(event) => zoom(event.deltaY < 0 ? 1.1 : 1 / 1.1)}
         onPointerDown={(event) => {
           event.currentTarget.setPointerCapture(event.pointerId)

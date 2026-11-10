@@ -5,8 +5,11 @@ export const OSC_CWD = 7
 export const OSC_NOTIFY = 9
 export const OSC_CLIPBOARD = 52
 export const OSC_KITTY_NOTIFY = 99
+export const OSC_POINTER = 22
 export const OSC_PROMPT = 133
 export const OSC_RXVT = 777
+/** The final byte of RIS, `ESC c`, which also resets the pointer shape. */
+const RESET_FINAL = "c"
 /** `OSC 9 ; 4 ; state ; percent`, ConEmu's progress, which shares OSC 9. */
 const PROGRESS_PREFIX = "4;"
 const RXVT_NOTIFY = "notify"
@@ -23,6 +26,18 @@ export const MAX_PROMPT_MARKS = 512
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g
 const KITTY_PAYLOAD_KEY = "p"
 const KITTY_TEXT_PAYLOADS = new Set(["title", "body"])
+const POINTER_SET = "="
+const POINTER_STACK_OR_QUERY = /^[<>?]/
+const POINTER_NAME_SEPARATOR = ","
+/** The CSS custom property the page's stylesheet reads a set pointer shape from. */
+const POINTER_PROPERTY = "--terminal-pointer"
+/** The CSS cursor names `OSC 22` may set, as kitty lists them. */
+const POINTER_SHAPES: ReadonlySet<string> = new Set([
+  "alias", "cell", "copy", "crosshair", "default", "e-resize", "ew-resize", "grab", "grabbing", "help",
+  "move", "n-resize", "ne-resize", "nesw-resize", "no-drop", "not-allowed", "ns-resize", "nw-resize",
+  "nwse-resize", "pointer", "progress", "s-resize", "se-resize", "sw-resize", "text", "vertical-text",
+  "w-resize", "wait", "zoom-in", "zoom-out",
+])
 
 /** ConEmu's progress states: none, normal, error, indeterminate, paused. */
 export type ProgressState = 1 | 2 | 3 | 4
@@ -150,6 +165,29 @@ export function parsePromptMark(data: string): PromptState | null | undefined {
   return undefined
 }
 
+/** The shape `OSC 22 ; [=] name[,name…]` sets, the first of its names in
+ * [`POINTER_SHAPES`]; `null` when empty, to reset it; or `undefined` for a
+ * push, a pop, a query, or no known name, which leave it as it is. */
+export function parsePointer(data: string): string | null | undefined {
+  if (POINTER_STACK_OR_QUERY.test(data)) return undefined
+  const names = data.startsWith(POINTER_SET) ? data.slice(POINTER_SET.length) : data
+  if (names === "") return null
+  return names.split(POINTER_NAME_SEPARATOR).find((name) => POINTER_SHAPES.has(name))
+}
+
+/** Shows `shape` over `xterm`'s screen, or xterm's own pointer for `null`. */
+function showPointer(xterm: Terminal, shape: string | null) {
+  const element = xterm.element
+  if (element === undefined) return
+  if (shape === null) {
+    delete element.dataset.pointer
+    element.style.removeProperty(POINTER_PROPERTY)
+  } else {
+    element.dataset.pointer = shape
+    element.style.setProperty(POINTER_PROPERTY, shape)
+  }
+}
+
 /** The prompts a terminal marked, for jumping between them. */
 export class PromptMarks {
   private readonly marks: IMarker[] = []
@@ -221,10 +259,20 @@ export function attachOsc(xterm: Terminal, signals: TerminalSignals, marks: Prom
       signals.prompt(state)
       return true
     }),
+    xterm.parser.registerOscHandler(OSC_POINTER, (data) => {
+      const shape = parsePointer(data)
+      if (shape !== undefined) showPointer(xterm, shape)
+      return true
+    }),
+    xterm.parser.registerEscHandler({ final: RESET_FINAL }, () => {
+      showPointer(xterm, null)
+      return false
+    }),
   ]
   return {
     dispose: () => {
       for (const handler of handlers) handler.dispose()
+      showPointer(xterm, null)
       marks.dispose()
     },
   }

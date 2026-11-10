@@ -101,7 +101,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current }: {
             onContextMenu={event => { event.preventDefault(); setMenu(row) }}>
             <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
               tabIndex={item.index === activeIndex ? 0 : -1} aria-current={row.path === current ? "true" : undefined}
-              className="flex h-full min-w-0 flex-1 items-center gap-1 text-left text-[13px] focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" title={row.path}
+              className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px] focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" title={row.path}
               onClick={() => { setActive(row.path); if (row.kind === "directory") toggle(row); else open(row.path) }}
               onDoubleClick={() => { if (row.kind !== "directory") open(row.path, true) }}
               onKeyDown={event => {

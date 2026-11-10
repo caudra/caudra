@@ -147,6 +147,14 @@
   html {
     @apply font-sans;
     }
+  :where(button:not(:disabled), [role="button"], summary, select:not(:disabled),
+    input:is([type="checkbox"], [type="radio"], [type="file"]):not(:disabled),
+    label:has(> input:is([type="checkbox"], [type="radio"]):not(:disabled))) {
+    cursor: pointer;
+  }
+  :where(:is(button, select, input, textarea):disabled, [aria-disabled="true"]) {
+    cursor: not-allowed;
+  }
 }
 
 html, body, #root { height: 100%; overscroll-behavior: none; }
@@ -166,6 +174,8 @@ button, [role="button"] { touch-action: manipulation; }
   pointer-events: none;
 }
 .terminal-prediction-underlined { text-decoration: underline; }
+.xterm[data-pointer] .xterm-screen,
+.xterm[data-pointer] .xterm-screen * { cursor: var(--terminal-pointer) !important; }
 :where(a, button, summary, [role="button"], [role="tab"], [role="treeitem"], [role="option"], [role="combobox"], [role="separator"], [tabindex]):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;

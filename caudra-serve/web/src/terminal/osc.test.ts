@@ -11,6 +11,7 @@ import {
   parseCwd,
   parseNotification,
   parseProgress,
+  parsePointer,
   parsePromptMark,
   PromptMarks,
 } from "@/terminal/osc"
@@ -75,6 +76,22 @@ test.each([
   ["P;k=i", undefined],
 ])("OSC 133 %p leaves the shell at %p", (data, state) => {
   expect(parsePromptMark(data)).toBe(state as ReturnType<typeof parsePromptMark>)
+})
+
+test.each([
+  ["pointer", "pointer"],
+  ["=wait", "wait"],
+  ["=hand2,zoom-in,text", "zoom-in"],
+  ["", null],
+  ["=", null],
+  [">pointer", undefined],
+  ["<", undefined],
+  ["?pointer", undefined],
+  ["hand2", undefined],
+  ["url(evil.png)", undefined],
+  ["pointer;", undefined],
+])("OSC 22 %p sets the pointer to %p", (data, shape) => {
+  expect(parsePointer(data)).toBe(shape as ReturnType<typeof parsePointer>)
 })
 
 test("a title loses its control characters and its excess", () => {

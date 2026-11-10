@@ -284,7 +284,7 @@ export default function NewSession({
           </select>
         </label>
         <details open={advanced} onToggle={(event) => setAdvanced(event.currentTarget.open)}>
-          <summary className="cursor-pointer py-2 text-sm">Advanced directory</summary>
+          <summary className="py-2 text-sm">Advanced directory</summary>
           <label className="grid gap-1.5 text-xs text-muted-foreground">
             {machine === undefined
               ? "An absolute directory on the server"

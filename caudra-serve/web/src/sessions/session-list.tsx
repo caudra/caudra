@@ -234,7 +234,7 @@ function OrganizedSessions({
             ? recentGroups(buckets.recent, projects ?? []).map((group) => (
                 <details key={group.root} open className="group" data-testid="session-group">
                   <summary
-                    className="min-h-9 cursor-pointer truncate px-2 py-2 text-xs text-muted-foreground"
+                    className="min-h-9 truncate px-2 py-2 text-xs text-muted-foreground"
                     title={group.root}
                   >
                     {group.label} <span className="tabular-nums">{group.rows.length}</span>
@@ -253,7 +253,7 @@ function ArchivedSessions() {
   const [expanded, setExpanded] = useState(false)
   return (
     <details className="mt-3" onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary className="min-h-11 cursor-pointer px-2 py-3 text-xs font-medium text-muted-foreground">
+      <summary className="min-h-11 px-2 py-3 text-xs font-medium text-muted-foreground">
         Archived
       </summary>
       {expanded && (

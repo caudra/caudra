@@ -132,7 +132,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
     case "deferred-event":
       return "deferred" in item.notification.event ? (
         <details>
-          <summary className="cursor-pointer text-xs">Additional event details</summary>
+          <summary className="text-xs">Additional event details</summary>
           {expanded && (
             <DeferredBody id={item.notification.eventId ?? ""} deferred={item.notification.event} />
           )}
