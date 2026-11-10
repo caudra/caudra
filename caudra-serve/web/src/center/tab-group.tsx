@@ -7,15 +7,17 @@ import {
   GlobeIcon,
   LoaderCircleIcon,
   MessageSquareIcon,
+  PinIcon,
   PlusIcon,
   SquareTerminalIcon,
   XIcon,
 } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
-import { closeBrowserPage, sessionBrowserProject, useSessionBrowserProject } from "@/browser/discovery"
+import { sessionBrowserProject, useSessionBrowserProject } from "@/browser/discovery"
 import { Favicon } from "@/browser/favicon"
 import { attachmentsWaiting } from "@/browser/target"
+import { useCloseTabs } from "@/center/close-tabs"
 import { useCenter } from "@/center/context"
 import { draggedTab, dropZone, endTabDrag, insertionIndex, startTabDrag, useDraggedTab, type DropZone } from "@/center/dnd"
 import {
@@ -27,6 +29,7 @@ import {
   isWorktreeTab,
   MAX_GROUPS,
   worktreeKey,
+  isPinned,
   type CenterTab,
   type Edge,
   type GroupId,
@@ -68,7 +71,7 @@ import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import type { TerminalInfo } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
-import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
+import { useHostedWorkbench } from "@/workbench/editors"
 import { dirty, SHORT_HASH } from "@/workbench/model"
 import { useCommitDetail } from "@/workbench/source-control/commit-detail"
 import { keyOf, useWorktree } from "@/workbench/use-worktree"
@@ -112,6 +115,9 @@ const ZONE_CLASS: Record<DropZone, string> = {
   center: "inset-0",
 }
 const COARSE_POINTER = "(pointer: coarse)"
+const MIDDLE_BUTTON = 1
+const TAB_ACTION =
+  "flex min-h-9 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"
 const AT_END = Infinity
 const FOCUS_STEP: Record<string, (index: number, count: number) => number> = {
   ArrowLeft: (index, count) => (index - 1 + count) % count,
@@ -260,36 +266,6 @@ function useTabFace(tab: CenterTab): TabFace {
   }
 }
 
-function useCloseTab(): (id: TabId, tab: CenterTab) => void {
-  const closeTerminal = useApp((state) => state.closeTerminal)
-  const drop = useApp((state) => state.dropCenterTab)
-  const confirm = useApp((state) => state.setClosingTab)
-  return (id, tab) => {
-    switch (tab.kind) {
-      case "chat":
-        return
-      case "terminal":
-        void closeTerminal(tab.id, tab.node)
-        return
-      case "browser":
-        closeBrowserPage(tab.project, tab.node, tab.page)
-        drop(id)
-        return
-      case "file": {
-        const documents = hostedWorkbench(worktreeKey(tab))?.workbench.documents
-        if (documents && Object.hasOwn(documents, tab.path) && dirty(documents[tab.path]!)) confirm(id)
-        else drop(id)
-        return
-      }
-      case "browser-new":
-      case "diff":
-      case "graph":
-      case "commit":
-        drop(id)
-    }
-  }
-}
-
 type MenuKind = "context" | "dropdown"
 
 /** Split, move and close, for the tab menu and the pane's actions menu:
@@ -305,7 +281,7 @@ function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: 
   const move = useApp((state) => state.moveCenterTab)
   const preview = usePreview(id)
   const keep = useApp((state) => state.keepCenterTab)
-  const close = useCloseTab()
+  const close = useCloseTabs()
   if (tab === undefined) return null
   const full = others.length >= MAX_GROUPS
   return (
@@ -330,7 +306,7 @@ function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: 
       {tab.kind !== "chat" && (
         <>
           {!flat && <Separator />}
-          <Item onSelect={() => close(id, tab)}>Close tab</Item>
+          <Item onSelect={() => close([id])}>Close tab</Item>
         </>
       )}
     </>
@@ -487,7 +463,9 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
   const focus = useApp((state) => state.focusCenterTab)
   const preview = usePreview(id)
   const keep = useApp((state) => state.keepCenterTab)
-  const close = useCloseTab()
+  const pinned = useApp((state) => isPinned(state.center, id))
+  const unpin = useApp((state) => state.unpinCenterTab)
+  const close = useCloseTabs()
   const [coarse] = useState(() => matchMedia(COARSE_POINTER).matches)
   return (
     <ContextMenu>
@@ -510,10 +488,19 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
             onDragEnd={endTabDrag}
             onClick={() => focus(id)}
             onDoubleClick={() => keep(id)}
+            onMouseDown={(event) => {
+              if (event.button === MIDDLE_BUTTON) event.preventDefault()
+            }}
+            onAuxClick={(event) => {
+              if (event.button !== MIDDLE_BUTTON || pinned) return
+              event.preventDefault()
+              close([id])
+            }}
             className="flex min-h-9 min-w-0 items-center gap-1.5 px-2 text-xs pointer-coarse:min-h-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
             aria-label={waiting ? `${face.label}, ${attachmentsWaiting(waiting)}` : undefined}
             title={face.title}
             data-preview={preview || undefined}
+            data-pinned={pinned || undefined}
             {...face.data}
           >
             {face.icon}
@@ -525,18 +512,31 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
               </span>
             )}
           </button>
-          {tab.kind !== "chat" && (
+          {pinned ? (
             <button
               type="button"
-              aria-label={`Close ${face.label}`}
-              title={`Close ${face.label}`}
-              disabled={face.busy}
-              onClick={() => close(id, tab)}
-              data-testid={tab.kind === "terminal" ? "close-terminal" : "close-tab"}
-              className="flex min-h-9 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"
+              aria-label={`Unpin ${face.label}`}
+              title={`Unpin ${face.label}`}
+              onClick={() => unpin(id)}
+              data-testid="unpin-tab"
+              className={TAB_ACTION}
             >
-              <XIcon />
+              <PinIcon />
             </button>
+          ) : (
+            tab.kind !== "chat" && (
+              <button
+                type="button"
+                aria-label={`Close ${face.label}`}
+                title={`Close ${face.label}`}
+                disabled={face.busy}
+                onClick={() => close([id])}
+                data-testid={tab.kind === "terminal" ? "close-terminal" : "close-tab"}
+                className={TAB_ACTION}
+              >
+                <XIcon />
+              </button>
+            )
           )}
         </div>
       </ContextMenuTrigger>
@@ -552,6 +552,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
 export function TabGroupView({ group }: { group: GroupId | null }) {
   const { host } = useCenter()
   const tabs = useApp(useShallow((state) => (group === null ? flatTabs(state.center) : (state.center.groups[group]?.tabs ?? []))))
+  const pinnedCount = useApp((state) => (group === null ? 0 : (state.center.groups[group]?.pinned ?? 0)))
   const shown = useApp((state) => (group === null ? activeTab(state.center) : state.center.groups[group]?.active))
   const ownGroup = useApp((state) => group ?? state.center.activeGroup)
   const panes = useApp(useShallow((state) => groupOrder(state.center.root)))
@@ -562,6 +563,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   const dragging = useDraggedTab()
   const section = useRef<HTMLElement>(null)
   const slot = useRef<HTMLDivElement>(null)
+  const pinnedList = useRef<HTMLDivElement>(null)
   const list = useRef<HTMLDivElement>(null)
   const [insertAt, setInsertAt] = useState<number | null>(null)
   const [zone, setZone] = useState<DropZone | null>(null)
@@ -595,7 +597,14 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
     }
   }, [dragging])
 
-  const tabBoxes = () => [...(list.current?.querySelectorAll<HTMLElement>("[data-tab-id]") ?? [])].map((element) => element.getBoundingClientRect())
+  const boxes = (container: HTMLElement | null) => [...(container?.querySelectorAll<HTMLElement>("[data-tab-id]") ?? [])].map((element) => element.getBoundingClientRect())
+  const dropIndex = (x: number) => {
+    const pinnedBox = pinnedList.current?.getBoundingClientRect()
+    return pinnedBox !== undefined && x < pinnedBox.right ? insertionIndex(boxes(pinnedList.current), x) : pinnedCount + insertionIndex(boxes(list.current), x)
+  }
+  const tabButton = (id: TabId, position: number) => (
+    <TabButton key={id} id={id} group={ownGroup} shown={id === shown} insertBefore={insertAt === position} />
+  )
   const index = panes.indexOf(ownGroup)
   return (
     <section
@@ -610,7 +619,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
           if (draggedTab(event.dataTransfer) === null) return
           event.preventDefault()
           event.dataTransfer.dropEffect = "move"
-          setInsertAt(insertionIndex(tabBoxes(), event.clientX))
+          setInsertAt(dropIndex(event.clientX))
         }}
         onDragLeave={(event) => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setInsertAt(null)
@@ -619,21 +628,23 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
           const id = draggedTab(event.dataTransfer)
           if (id === null || group === null) return
           event.preventDefault()
-          moveTab(id, group, insertionIndex(tabBoxes(), event.clientX))
+          moveTab(id, group, dropIndex(event.clientX))
           endTabDrag()
         }}
       >
-        <div
-          ref={list}
-          role="tablist"
-          aria-label="Open tabs"
-          onKeyDown={moveTabFocus}
-          className={cn("flex min-w-0 flex-1 overflow-x-auto", insertAt === tabs.length && "shadow-[inset_-2px_0_0_0_var(--primary)]")}
-          data-testid="main-tabs"
-        >
-          {tabs.map((id, position) => (
-            <TabButton key={id} id={id} group={ownGroup} shown={id === shown} insertBefore={insertAt === position} />
-          ))}
+        <div role="tablist" aria-label="Open tabs" onKeyDown={moveTabFocus} className="flex min-w-0 flex-1" data-testid="main-tabs">
+          {pinnedCount > 0 && (
+            <div
+              ref={pinnedList}
+              className={cn("flex max-w-1/2 shrink-0 overflow-x-auto", pinnedCount < tabs.length && "border-r-2")}
+              data-testid="pinned-tabs"
+            >
+              {tabs.slice(0, pinnedCount).map(tabButton)}
+            </div>
+          )}
+          <div ref={list} className={cn("flex min-w-0 flex-1 overflow-x-auto", insertAt === tabs.length && "shadow-[inset_-2px_0_0_0_var(--primary)]")}>
+            {tabs.slice(pinnedCount).map((id, position) => tabButton(id, pinnedCount + position))}
+          </div>
         </div>
         <NewTabMenu group={ownGroup} />
         {shown !== undefined && (

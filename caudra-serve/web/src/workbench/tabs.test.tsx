@@ -24,8 +24,6 @@ const FILE_ID = tabId(FILE)
 const STAGED: Extract<WorktreeTab, { kind: "diff" }> = { kind: "diff", ...WORKTREE, path: "a.ts", target: "staged" }
 const WORKING: CenterTab = { ...STAGED, path: "b.ts", target: "working" }
 const STATUS = { staged: [{ path: "a.ts", status: "M" }], unstaged: [{ path: "b.ts", status: "M" }], untracked: [] } as unknown as GitStatus
-const CLOSE_TITLE = "Close without saving?"
-const CLOSE_ACTION = "Close without saving"
 const PREVIOUS = '[aria-label="Previous changed file"]'
 const NEXT = '[aria-label="Next changed file"]'
 const LOOSE_BANNER = '[data-testid="loose-banner"]'
@@ -60,11 +58,9 @@ function onlineStore(): AppStore {
 
 function host(draft: string, unserved = false) {
   const document: Document = { path: PATH, snapshot: { kind: "text", contents: "# Saved", hash: "h1" }, draft, saving: false, issue: null, error: null }
-  const close = mock((_path: string) => undefined)
-  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, unserved, close, save: async () => undefined, update: () => undefined, read: async () => undefined }
+  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, unserved, save: async () => undefined, update: () => undefined, read: async () => undefined }
   const client = { worktreeId: WORKTREE.worktree, diff: () => new Promise(() => undefined) }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
-  return close
 }
 
 async function mount(store: AppStore, tab: ReactNode) {
@@ -127,21 +123,6 @@ test("a file outside every project the server forgot says to open it again from 
   await mountFile(store)
 
   expect(document.querySelector(LOOSE_BANNER)?.textContent).toBe(LOOSE_UNSERVED)
-})
-
-test("closing an edited file asks first, then drops its edits and its tab", async () => {
-  const store = onlineStore()
-  store.getState().openFile(WORKTREE, PATH)
-  const close = host("# Edited")
-  await mountFile(store)
-
-  await act(async () => store.getState().setClosingTab(FILE_ID))
-  expect(document.body.textContent).toContain(CLOSE_TITLE)
-  const confirm = [...document.querySelectorAll("button")].find((button) => button.textContent === CLOSE_ACTION)!
-  await act(async () => confirm.click())
-
-  expect(close).toHaveBeenCalledWith(PATH)
-  expect(store.getState().center.tabs[FILE_ID]).toBeUndefined()
 })
 
 test("a renamed file's diff reads its old side at the path it left, and unstaging moves both paths", async () => {

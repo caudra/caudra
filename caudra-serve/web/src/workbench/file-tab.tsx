@@ -28,9 +28,6 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
   const reveal = useApp(state => state.reveal[id]) ?? NO_REVEAL
   const keep = useApp(state => state.keepCenterTab)
-  const drop = useApp(state => state.dropCenterTab)
-  const closing = useApp(state => state.closingTab === id)
-  const setClosing = useApp(state => state.setClosingTab)
   const [sourceOpen, setSourceOpen] = useState(false)
   const media = document?.snapshot ? fileMedia(path, { contentType: document.snapshot.kind === "binary" ? document.snapshot.contentType : undefined, worktreeId: client.worktreeId, includeIgnored: workbench.includeIgnored }) : null
   const textPreview = media !== null && TEXT_PREVIEWS.has(media.kind)
@@ -93,9 +90,5 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
         : <CodeEditor path={path} line={reveal.line} column={reveal.column} reveal={reveal.nonce} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} />}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
-    {closing && <WorkbenchDialog
-      action={{ title: "Close without saving?", description: `Unsaved edits to ${path} will be lost.`, action: "Close without saving", destructive: true, run: async () => { workbench.close(path); drop(id) } }}
-      close={() => setClosing(null)}
-    />}
   </>
 }

@@ -52,6 +52,18 @@ function store(storage: TokenStorage) {
   })
 }
 
+test("a pinned tab comes back pinned in the next page, and unpins there", () => {
+  const storage = memoryStorage()
+  const first = store(storage)
+  first.getState().openCenterTab(TERMINAL)
+  first.getState().pinCenterTab(tabId(TERMINAL))
+
+  const second = store(storage)
+  expect(second.getState().center.groups.main).toMatchObject({ tabs: [tabId(TERMINAL), CHAT_TAB], pinned: 1 })
+  second.getState().unpinCenterTab(tabId(TERMINAL))
+  expect(store(storage).getState().center.groups.main!.pinned).toBeUndefined()
+})
+
 test("a split layout comes back in the next page this browser opens", () => {
   const storage = memoryStorage()
   const first = store(storage)

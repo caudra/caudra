@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { useBrowserDiscovery } from "@/browser/discovery"
 import type { BrowserTab } from "@/browser/page"
+import { CloseTabsDialog } from "@/center/close-tabs"
 import { CenterContext, useCenter } from "@/center/context"
 import { activeTab, groupOf, type CenterTab, type LayoutNode, type TabId } from "@/center/model"
 import { TabGroupView } from "@/center/tab-group"
@@ -178,6 +179,7 @@ export function CenterArea({ flat = false }: { flat?: boolean }) {
         {flat ? <TabGroupView group={null} /> : <LayoutView node={root} />}
       </div>
       {ids.map((id) => createPortal(<TabContent id={id} />, host(id), id))}
+      <CloseTabsDialog />
     </CenterContext.Provider>
   )
 }

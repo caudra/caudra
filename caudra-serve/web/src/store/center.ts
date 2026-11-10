@@ -14,12 +14,14 @@ import {
   openTab,
   parseLayout,
   keepTab,
+  pinTab,
   reconcileTabs,
   replaceTab,
   resize,
   splitWith,
   tabId,
   targetTab,
+  unpinTab,
   worktreeKey,
   worktreeRef,
   type CenterLayout,
@@ -83,8 +85,9 @@ export interface CenterState {
   revealCommit: Record<TabId, CommitReveal>
   /** Keyed by `worktreeKey`. */
   revealPath: Record<string, PathReveal>
-  /** The file tab whose unsaved edits wait on the user before it closes. */
-  closingTab: TabId | null
+  /** The tabs waiting on the user before they close, because closing them
+   * loses unsaved edits or ends terminals. */
+  closingTabs: TabId[] | null
   /** Folders outside every listed worktree that terminals opened files in,
    * keyed by `worktreeKey`, kept in this browser while a tab shows one. */
   looseWorktrees: Record<string, Worktree>
@@ -100,8 +103,10 @@ export interface CenterState {
   /** Asks the worktree's Files tree to show `path`. */
   revealInFiles: (worktree: WorktreeRef, path: string) => void
   keepCenterTab: (id: TabId) => void
+  pinCenterTab: (id: TabId) => void
+  unpinCenterTab: (id: TabId) => void
   replaceCenterTab: (from: TabId, tab: CenterTab) => void
-  setClosingTab: (id: TabId | null) => void
+  setClosingTabs: (ids: TabId[] | null) => void
   focusCenterTab: (id: TabId) => void
   focusCenterGroup: (group: GroupId) => void
   /** Takes the tab out of the layout. What it shows stays open. */
@@ -156,7 +161,7 @@ export function createCenterSlice(
       reveal: {},
       revealCommit: {},
       revealPath: {},
-      closingTab: null,
+      closingTabs: null,
       looseWorktrees,
       openFromTerminal: (terminal, node, target) => {
         const listed = projectsOf(get(), node)?.flatMap((project) => project.worktrees ?? []).find((tree) => tree.id === target.worktree)
@@ -206,8 +211,10 @@ export function createCenterSlice(
         set({ revealPath: { ...get().revealPath, [key]: { path, nonce } } })
       },
       keepCenterTab: (id) => update((layout) => keepTab(layout, id)),
+      pinCenterTab: (id) => update((layout) => pinTab(layout, id)),
+      unpinCenterTab: (id) => update((layout) => unpinTab(layout, id)),
       replaceCenterTab: (from, tab) => update((layout) => replaceTab(layout, from, tab)),
-      setClosingTab: (id) => set({ closingTab: id }),
+      setClosingTabs: (ids) => set({ closingTabs: ids }),
       focusCenterTab: (id) => update((layout) => focusTab(layout, id)),
       focusCenterGroup: (group) => update((layout) => focusGroup(layout, group)),
       dropCenterTab: (id) => update((layout) => closeTab(layout, id)),

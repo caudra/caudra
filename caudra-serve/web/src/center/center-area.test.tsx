@@ -1,11 +1,11 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { attachmentsWaiting } from "@/browser/target"
 import { CenterArea } from "@/center/center-area"
-import { tabId } from "@/center/model"
+import { CHAT_TAB, tabId } from "@/center/model"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { contextAttachment } from "@/composer/draft"
 import { SELF_NODE } from "@/lib/node"
@@ -18,6 +18,9 @@ const PANE = '[data-testid="center-pane"]'
 const TAB = '[role="tab"]'
 const SIGN_IN = '[data-testid="sign-in"]'
 const SESSION = "s1"
+const PINNED = '[data-testid="pinned-tabs"]'
+const UNPIN = '[data-testid="unpin-tab"]'
+const MIDDLE = 1
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -134,6 +137,39 @@ test("the chat tab counts the attachments waiting in the open chat while another
 
   await act(async () => chat().click())
   expect(chat().getAttribute("aria-label")).toBeNull()
+})
+
+test("pinned tabs lead the bar, and their pin button unpins them", async () => {
+  const store = signedOutStore()
+  store.getState().pinCenterTab(tabId(SECOND))
+  await mount(store)
+
+  const pinned = document.querySelector(PINNED)!
+  expect(tabNames(pinned)).toEqual(["Terminal"])
+  expect(pinned.querySelector(TAB)!.getAttribute("data-pinned")).toBe("true")
+  expect(document.querySelectorAll('[data-testid="close-terminal"]')).toHaveLength(1)
+
+  await act(async () => document.querySelector<HTMLElement>(UNPIN)!.click())
+
+  expect(document.querySelector(PINNED)).toBeNull()
+  expect(store.getState().center.groups.main).toMatchObject({ tabs: [tabId(SECOND), CHAT_TAB, tabId(FIRST)] })
+  expect(store.getState().center.groups.main!.pinned).toBeUndefined()
+})
+
+test.each([
+  ["closes an unpinned tab", false, 1],
+  ["leaves a pinned tab open", true, 0],
+])("a middle click %s", async (_, pin, closed) => {
+  const store = signedOutStore()
+  const closeTerminal = mock(async () => undefined)
+  store.setState({ closeTerminal })
+  if (pin) store.getState().pinCenterTab(tabId(SECOND))
+  await mount(store)
+  const tab = document.querySelector<HTMLElement>(`[data-tab-id="${tabId(SECOND)}"] ${TAB}`)!
+
+  await act(async () => tab.dispatchEvent(new MouseEvent("auxclick", { button: MIDDLE, bubbles: true })))
+
+  expect(closeTerminal).toHaveBeenCalledTimes(closed)
 })
 
 test("a narrow screen shows every pane's tabs in one", async () => {
