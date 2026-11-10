@@ -75,6 +75,7 @@ mod host;
 mod message;
 mod payload;
 pub mod project;
+mod report;
 mod snapshot;
 
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
@@ -106,6 +107,11 @@ pub use payload::{
     WireSubagentProgress,
 };
 pub use project::Project;
+pub use report::{
+    TabReportSources, TabReports, WireDeliveryReport, WireReconcileReport, WireRecovered,
+    WireRunStarted, WireScheduledRetry, WireStopLatch, WireTabReport, WireTabReportFrame,
+    WireTabSections,
+};
 pub use snapshot::{
     WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry, WireQueueLane,
     WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,

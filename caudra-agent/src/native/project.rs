@@ -23,7 +23,8 @@ use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
-    PermissionMode, StoredPeerControls, StoredSubagentTaskSpec, StoredTokenUsage, UnrecordedCall,
+    PendingConversationRevert, PermissionMode, StoredPeerControls, StoredSubagentTaskSpec,
+    StoredTokenUsage, UnrecordedCall,
 };
 use caudra_storage::shell_history::ShellExecutionRecord;
 use caudra_storage::tool_ledger::ToolOutcome;
@@ -204,6 +205,7 @@ carried!(
     StoredPeerControls,
     InboundPolicy,
     WorkflowState,
+    PendingConversationRevert,
 );
 
 // A document rides as its stored reference: `data`, the inline bytes its
