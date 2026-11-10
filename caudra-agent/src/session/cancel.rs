@@ -242,7 +242,19 @@ impl RunCancels {
     /// No run below `run_id` starts any more, so a cancel naming one is
     /// stale, and one left waiting for one is dropped.
     pub fn retire_below(&self, run_id: u64) {
-        let mut state = self.lock();
+        self.retire(self.lock(), run_id);
+    }
+
+    /// [`Self::retire_below`] for a client taking the session up, which never retires a run the
+    /// session already picked or started on its own, so a cancel naming that run still stops it.
+    pub fn retire_unstarted_below(&self, run_id: u64) {
+        let state = self.lock();
+        let started = state.current.or(state.reserved);
+        let run_id = started.map_or(run_id, |started| started.min(run_id));
+        self.retire(state, run_id);
+    }
+
+    fn retire(&self, mut state: MutexGuard<'_, RunState>, run_id: u64) {
         state.min_run_id = state.min_run_id.max(run_id);
         let min_run_id = state.min_run_id;
         self.runs.forget_pending(|pending| *pending < min_run_id);

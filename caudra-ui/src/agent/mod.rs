@@ -571,9 +571,10 @@ impl AgentHandles {
 
     /// [`Self::apply_to_app`] for handles just attached. A runtime that holds autopilot checks
     /// the engagement it resumes, so the app owes that one no check of its own. The session
-    /// numbers its runs on after the app's, as the app numbers the runs it starts.
+    /// numbers its runs on after the app's, as the app numbers the runs it starts, except for a
+    /// run it already started on its own, such as the resume of a turn a shutdown cut off.
     pub(crate) fn attach_app(&self, app: &mut App) {
-        self.cancels.retire_below(app.run_id + 1);
+        self.cancels.retire_unstarted_below(app.run_id + 1);
         self.apply_to_app(app);
         if self.autopilot.is_some() {
             app.leave_resumed_check_to_runtime();

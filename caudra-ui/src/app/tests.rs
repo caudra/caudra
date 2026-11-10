@@ -3602,6 +3602,94 @@ mod background_runtime {
         }));
     }
 
+    /// A tab reopened on a turn Caudra shutting down cut off, under `auto`, as the tab's loop
+    /// reopens it: the session picks the turn's resume before the tab attaches, and the tab reads
+    /// that run's start before it takes what was cut off. Returns the resumed run's request and
+    /// id.
+    async fn reopened_resuming() -> (Box<App>, AgentHandles, Request, u64, Tab) {
+        let config = AgentConfig {
+            resume_interrupted: ResumeInterrupted::Auto,
+            ..live_config()
+        };
+        let (mut app, handles, _history, requests, tab) = live_app_configured(
+            false,
+            config,
+            |tab| tab.without_background = true,
+            |app| {
+                let session = app.state.session_mut();
+                session.updated_at = now_epoch();
+                session.meta.open_run = Some(StoredOpenRun {
+                    started_at: 0,
+                    resume_attempts: 0,
+                    shut_down_at: Some(0),
+                });
+                app.restore_resumed_session();
+                app.storage_writer
+                    .save_sync(Arc::clone(&app.state.session))
+                    .unwrap();
+            },
+        );
+        let request = requests.recv_async().await.unwrap();
+        request
+            .events
+            .send(ProviderEvent::TextDelta { text: WOKEN.into() })
+            .unwrap();
+        let resumed = read_until(&mut app, &handles, |envelope| {
+            at_top_level(envelope) && matches!(envelope.event, AgentEvent::TextDelta { .. })
+        })
+        .await;
+        let (work, dangling) = handles.restored.take().unwrap();
+        app.restore_interruption(
+            work,
+            dangling,
+            ResumeInterrupted::Auto,
+            RESUME_MAX_AGE_HOURS,
+        );
+        (app, handles, request, resumed, tab)
+    }
+
+    const RESUMED_TURN_UNSTOPPED: &str = "Esc stops a turn the session resumed on its own";
+
+    #[test]
+    fn esc_stops_a_turn_the_session_resumed() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _request, resumed, _tab) = reopened_resuming().await;
+
+            for action in app.handle_cancel() {
+                let Action::CancelAgent { run_id } = action else {
+                    panic!("{RESUMED_TURN_UNSTOPPED}");
+                };
+                assert_eq!(run_id, resumed, "{RESUMED_TURN_UNSTOPPED}");
+                handles
+                    .run_command(AgentCommand::Cancel { run_id })
+                    .unwrap();
+            }
+
+            assert!(handles.cancels.draining(), "{RESUMED_TURN_UNSTOPPED}");
+            read_until_ended(&mut app, &handles, resumed).await;
+        }));
+    }
+
+    /// The next `/reload` after Esc stopped a turn the session resumed on its own: the tab
+    /// closes its session as exit does, and the session stops rather than outlasting the stop.
+    #[test]
+    fn a_reload_after_esc_on_a_resumed_turn_stops_the_session() {
+        smol::block_on(bounded(async {
+            let (mut app, handles, _request, _resumed, _tab) = reopened_resuming().await;
+            for action in app.handle_cancel() {
+                if let Action::CancelAgent { run_id } = action {
+                    handles
+                        .run_command(AgentCommand::Cancel { run_id })
+                        .unwrap();
+                }
+            }
+
+            app.prepare_shutdown();
+            let (closing, _fence, _events) = handles.into_task_and_events();
+            closing.await;
+        }));
+    }
+
     #[test]
     fn held_prompts_leave_the_resume_to_the_session() {
         smol::block_on(bounded(async {
