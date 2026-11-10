@@ -35,7 +35,7 @@ pub use fs::backend::{
 pub use fs::read::LocalSourceError;
 pub use fs::tree::HostMount;
 pub use image_viewport::{ImageGeometry, ImageSampling, ImageViewport};
-pub use pointer::Clicks;
+pub use pointer::{Clicks, PointerShape};
 pub use style::WorkbenchStyles;
 use unicode_width::UnicodeWidthStr;
 

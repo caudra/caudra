@@ -29,6 +29,7 @@ pub(crate) mod mode;
 mod model_list;
 mod mouse;
 pub(crate) mod permission_editor;
+mod pointer_shape;
 pub(crate) mod prefs;
 pub(crate) mod questions;
 pub(crate) mod queue;
@@ -185,6 +186,7 @@ use crate::config_problems::ConfigProblems;
 use crate::image;
 use crate::inline_image::{self, ImageRef};
 use crate::input_document::{InputDraft, PasteId};
+use crate::pointer::PointerMap;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::sandbox::{SandboxWorkers, StoreReply};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
@@ -597,6 +599,10 @@ pub struct App {
     pub(super) help_modal: HelpModal,
     pub(super) which_key: WhichKey,
     pub(super) tooltip: Tooltip,
+    /// Where the mouse last reported itself, for the pointer shape.
+    last_pointer: Option<Position>,
+    /// The pointer shapes the last frame marked.
+    pointer_map: PointerMap,
     pub(super) usage_modal: UsageModal,
     pub(super) context_modal: ContextModal,
     pub(super) logs_modal: LogsModal,
@@ -1066,6 +1072,8 @@ impl App {
             help_modal: HelpModal::new(),
             which_key: WhichKey::new(ui_config.which_key_delay()),
             tooltip: Tooltip::new(ui_config.tooltips),
+            last_pointer: None,
+            pointer_map: PointerMap::default(),
             usage_modal: UsageModal::new(),
             context_modal: ContextModal::new(),
             logs_modal: LogsModal::new(max_log_files),
@@ -2108,6 +2116,13 @@ impl App {
         if matches!(&msg, Msg::Key(key) | Msg::KeyWithText { key, .. } if matches!(key.code, KeyCode::Modifier(_)))
         {
             return vec![];
+        }
+        match &msg {
+            Msg::Mouse(event) => self.last_pointer = Some(Position::new(event.column, event.row)),
+            Msg::Scroll { column, row, .. } => {
+                self.last_pointer = Some(Position::new(*column, *row))
+            }
+            _ => {}
         }
         self.sync_execution_mode();
         if crate::sandbox::transfer::active() && !matches!(msg, Msg::Agent(_)) {

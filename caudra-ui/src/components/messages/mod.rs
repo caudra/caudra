@@ -3923,6 +3923,23 @@ impl MessagesPanel {
         }
     }
 
+    /// Whether a click on what the pointer is over does something. A diagram
+    /// only answers to the wheel, so it reads as the text it is drawn in.
+    pub(crate) fn hover_is_clickable(&self) -> bool {
+        match self.hover {
+            Some(
+                HoverTarget::Link(_)
+                | HoverTarget::Mention(_)
+                | HoverTarget::Commit(_)
+                | HoverTarget::MessageAction(_)
+                | HoverTarget::CachedThinking(_)
+                | HoverTarget::StreamingThinking
+                | HoverTarget::Tool { .. },
+            ) => true,
+            Some(HoverTarget::Diagram(_)) | None => false,
+        }
+    }
+
     /// The floating tooltip for an icon under the pointer. Links, mentions and
     /// commits answer on the status line instead, through [`Self::hovered_hint`].
     pub(crate) fn hover_tip(&self) -> Option<Tip> {

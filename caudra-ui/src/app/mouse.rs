@@ -1744,7 +1744,7 @@ impl App {
 
     /// A drag that has covered ground, so the release belongs to the selection
     /// rather than to whatever control it happened to end over.
-    fn dragging_selection(&self) -> bool {
+    pub(super) fn dragging_selection(&self) -> bool {
         matches!(
             &self.selection_state,
             Some(SelectionState::Dragging { sel, .. }) if !sel.is_empty()

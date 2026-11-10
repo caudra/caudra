@@ -150,6 +150,13 @@ version = 6
 # Type: bool.
 # tooltips = true
 
+# Change the mouse pointer over the TUI: a hand over clickable controls, a text
+# cursor over selectable text, resize arrows over workbench dividers. Needs a
+# terminal that supports OSC 22 pointer shapes, such as kitty, Ghostty or foot.
+# Not sent inside tmux, screen or Zellij.
+# Type: bool.
+# pointer_shapes = true
+
 # Typewriter effect speed (ms/char).
 # Type: u64.
 # typewriter_ms_per_char = 4

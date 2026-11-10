@@ -188,7 +188,7 @@ use crate::{
 use crate::{load_app_session, open_app_session_with_cursor_reporting};
 
 use crate::pane_signals::PaneSignals;
-use crate::terminal;
+use crate::terminal::{self, PointerOutput};
 use caudra_terminal_host::orca::HostRequest;
 use caudra_terminal_host::reporter::ReporterHandle;
 use caudra_terminal_host::resume::{resume_argv, resume_command_line};
@@ -2347,6 +2347,7 @@ pub(crate) struct EventLoop<'t> {
     release_rx: Option<flume::Receiver<ReleaseRequest>>,
     releases: Vec<Release>,
     local_removal: Option<LocalRemoval>,
+    pointer: PointerOutput,
 }
 
 struct SessionTransition {
@@ -2937,6 +2938,7 @@ impl<'t> EventLoop<'t> {
             release_rx,
             releases: Vec::new(),
             local_removal: None,
+            pointer: PointerOutput::detect(),
         };
         event_loop.check_config_files(&cwd);
         event_loop.sync_linked_tabs();
@@ -3041,6 +3043,7 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = terminal::write_image_paints(&image_paints) {
             tracing::warn!(%error, "image paint failed");
         }
+        self.pointer.show(app.pointer_shape());
         if let Some(started) = started {
             info!(
                 %session_id,
@@ -4997,8 +5000,15 @@ impl<'t> EventLoop<'t> {
             .then_some(runtime.id());
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {
+                // A bare move may not repaint, and the pointer must not wait
+                // for the frame cap to change shape.
+                let pointing = matches!(msg, Msg::Mouse(_) | Msg::Scroll { .. });
                 let actions = self.sessions[self.focused].handle_native_input(msg);
                 self.dispatch(self.focused, actions);
+                if pointing {
+                    let shape = self.focused_app().pointer_shape();
+                    self.pointer.show(shape);
+                }
             }
             let runtime = &mut self.sessions[self.focused];
             if acknowledge == Some(runtime.id()) {
@@ -8548,6 +8558,7 @@ mod tests {
             release_rx: None,
             releases: Vec::new(),
             local_removal: None,
+            pointer: PointerOutput::new(false),
         }
     }
 

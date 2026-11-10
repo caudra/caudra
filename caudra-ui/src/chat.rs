@@ -860,6 +860,10 @@ impl Chat {
         self.messages_panel.hover_tip()
     }
 
+    pub(crate) fn hover_is_clickable(&self) -> bool {
+        self.messages_panel.hover_is_clickable()
+    }
+
     pub(crate) fn terminal_links(&self) -> &[crate::markdown::TerminalLink] {
         self.messages_panel.terminal_links()
     }

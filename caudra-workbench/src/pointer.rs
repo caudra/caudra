@@ -1,4 +1,4 @@
-//! Telling one click from two.
+//! Telling one click from two, and what the pointer looks like over a cell.
 //!
 //! A terminal reports every press the same way, so a double click is only ever
 //! two presses that landed on the same cell close enough together. The clock is
@@ -12,6 +12,34 @@ const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 /// The longest run this reports. Nothing in the workbench acts on a fourth
 /// click, so a run that reaches it starts over rather than counting up forever.
 const LONGEST_RUN: u8 = 3;
+
+/// The mouse pointer a terminal draws over a cell, by the CSS cursor name the
+/// OSC 22 pointer-shape protocol carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerShape {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    EwResize,
+    NsResize,
+    Grab,
+    Grabbing,
+}
+
+impl PointerShape {
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Pointer => "pointer",
+            Self::Text => "text",
+            Self::EwResize => "ew-resize",
+            Self::NsResize => "ns-resize",
+            Self::Grab => "grab",
+            Self::Grabbing => "grabbing",
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Clicks {

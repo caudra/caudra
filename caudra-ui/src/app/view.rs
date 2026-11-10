@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::iter;
 use std::sync::atomic::Ordering;
 
 use crate::components::docs_link::{self, DocsTopic};
@@ -15,12 +16,14 @@ use crate::components::status_bar::{
 use crate::components::tools_modal::ToolsModalContext;
 use crate::components::usage_modal::UsageModalContext;
 use crate::components::{Overlay, Status, hover_style};
+use crate::pointer;
 use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
 use crate::theme;
 use crate::update;
 use caudra_grab::grab_scope;
 use caudra_lua::Split;
 use caudra_providers::RequestOptions;
+use caudra_workbench::PointerShape;
 #[cfg(test)]
 use caudra_workbench::{Focus, SidebarView};
 use ratatui::Frame;
@@ -68,11 +71,13 @@ impl App {
     /// `caudra_grab::end_frame` is invisible to the grab hit test. The grab
     /// interface paints there, which is how it stays out of its own results.
     pub fn view(&mut self, frame: &mut Frame) {
+        pointer::begin_frame();
         caudra_grab::begin_frame();
         self.view_body(frame);
         caudra_grab::end_frame();
         #[cfg(debug_assertions)]
         self.render_grab(frame);
+        self.pointer_map = pointer::finish_frame();
     }
 
     fn view_body(&mut self, frame: &mut Frame) {
@@ -93,6 +98,10 @@ impl App {
 
         self.render_background(frame);
         self.render_messages(frame, &layout, render_chat);
+        pointer::mark_all(
+            iter::once(layout.msg_area).chain(self.composer_text_area(&layout)),
+            PointerShape::Text,
+        );
         self.render_update_banner(frame, layout.banner_area);
         self.render_bottom_panel(frame, &layout);
         self.render_splits(frame, &layout);
@@ -558,11 +567,23 @@ impl App {
     /// its own composer.
     fn view_composer_dropdowns(&mut self, frame: &mut Frame, input_area: Rect) {
         if !self.command_modal.is_open() {
-            self.command_palette.view(frame, input_area);
+            pointer::overlay(|| {
+                self.command_palette
+                    .view(frame, input_area)
+                    .unwrap_or_default()
+            });
         }
         if !self.btw.text_input_active() {
-            self.mention_popup.view(frame, input_area);
-            self.commit_popup.view(frame, input_area);
+            pointer::overlay(|| {
+                self.mention_popup
+                    .view(frame, input_area)
+                    .unwrap_or_default()
+            });
+            pointer::overlay(|| {
+                self.commit_popup
+                    .view(frame, input_area)
+                    .unwrap_or_default()
+            });
         }
     }
 
@@ -589,28 +610,29 @@ impl App {
                 true => full,
                 false => msg_area,
             };
-            overlay_rect = self.search_modal.view(frame, area);
+            overlay_rect = pointer::overlay(|| self.search_modal.view(frame, area));
             topic = self.search_modal.docs_topic();
         }
 
         if self.file_picker.is_open() {
-            overlay_rect = self.file_picker.view(frame, full);
+            overlay_rect = pointer::overlay(|| self.file_picker.view(frame, full));
             topic = self.file_picker.docs_topic();
         }
 
         macro_rules! render_if_open {
             ($overlay:expr) => {
                 if $overlay.is_open() {
-                    overlay_rect = $overlay.view(frame, full);
+                    overlay_rect = pointer::overlay(|| $overlay.view(frame, full));
                     topic = $overlay.docs_topic();
                 }
             };
         }
 
         if self.command_modal.is_open() {
-            overlay_rect = self
-                .command_modal
-                .view(frame, full, &mut self.command_palette);
+            overlay_rect = pointer::overlay(|| {
+                self.command_modal
+                    .view(frame, full, &mut self.command_palette)
+            });
             topic = self.command_modal.docs_topic();
         }
         render_if_open!(self.rewind_picker);
@@ -624,7 +646,7 @@ impl App {
         // it claims no `overlay_rect` because it answers to nothing and must not
         // suppress a selection under it.
         if self.thinking_picker.is_visible() {
-            self.thinking_picker.view(frame, full);
+            pointer::overlay(|| self.thinking_picker.view(frame, full));
         }
         render_if_open!(self.login_picker);
         render_if_open!(self.mcp_picker);
@@ -638,9 +660,10 @@ impl App {
         render_if_open!(self.workflow_inspector);
         render_if_open!(self.workflow_catalog_picker);
         if self.automation_inspector.is_open() {
-            overlay_rect = self
-                .automation_inspector
-                .view(frame, full, self.workflow.runs());
+            overlay_rect = pointer::overlay(|| {
+                self.automation_inspector
+                    .view(frame, full, self.workflow.runs())
+            });
             topic = self.automation_inspector.docs_topic();
         }
         render_if_open!(self.session_picker);
@@ -674,7 +697,7 @@ impl App {
             if !self.btw.is_open() {
                 return below;
             }
-            let rect = self.view_btw(frame, frame.area());
+            let rect = pointer::overlay(|| self.view_btw(frame, frame.area()));
             if self.prompt_over_btw() {
                 self.render_prompt_over(frame, prompt);
             }
@@ -687,7 +710,7 @@ impl App {
         let full = frame.area();
         macro_rules! claim {
             ($rect:expr, topic: $topic:expr) => {{
-                let r = $rect;
+                let r = pointer::overlay(|| $rect);
                 if r.width > 0 {
                     overlay_rect = r;
                     topic = $topic;
@@ -804,7 +827,7 @@ impl App {
         }
         claim!(self.float_mgr.view(frame, full), self.float_mgr);
         if self.peer_manager.is_open() {
-            overlay_rect = self.peer_manager.view(frame, full);
+            overlay_rect = pointer::overlay(|| self.peer_manager.view(frame, full));
             topic = self.peer_manager.docs_topic();
         }
         claim!(self.paste_editor.view(frame, full), self.paste_editor);
@@ -960,6 +983,12 @@ impl App {
         self.status_hits = self.status_bar.view(frame, status_area, &ctx);
     }
 
+    /// The composer's text, while it takes input.
+    fn composer_text_area(&self, layout: &ViewLayout) -> Option<Rect> {
+        (layout.input_area.height > 0 && !layout.bottom_takeover && self.composer_is_interactive())
+            .then(|| input::content_area(layout.input_area))
+    }
+
     fn register_zones(&mut self, layout: &ViewLayout, overlay_rect: Rect) {
         // Push order = z-order. zone_at() walks in reverse, so later entries win.
         self.zones = ZoneRegistry::new();
@@ -969,11 +998,9 @@ impl App {
             zone: SelectionZone::Messages,
         });
 
-        if layout.input_area.height > 0 && !layout.bottom_takeover && self.composer_is_interactive()
-        {
-            let input_inner = input::content_area(layout.input_area);
+        if let Some(area) = self.composer_text_area(layout) {
             self.zones.push(SelectableZone {
-                area: input_inner,
+                area,
                 zone: SelectionZone::Input,
             });
         }

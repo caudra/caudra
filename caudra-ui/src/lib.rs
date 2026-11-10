@@ -26,6 +26,7 @@ mod loading_screen;
 mod markdown;
 mod off_loop;
 mod pane_signals;
+mod pointer;
 mod provenance;
 mod render_worker;
 pub mod repaint;

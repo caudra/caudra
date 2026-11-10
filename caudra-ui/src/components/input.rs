@@ -995,6 +995,12 @@ impl InputBox {
         self.hover = None;
     }
 
+    /// Every hit opens something: a paste its editor, a picture its viewer, a
+    /// mention the file it names.
+    pub(crate) fn hover_is_clickable(&self) -> bool {
+        self.hover.is_some()
+    }
+
     /// The opening lines of a summarized paste under the pointer, so the
     /// reader can tell two pastes apart without opening the editor.
     pub(crate) fn hover_tip(&self) -> Option<Tip> {

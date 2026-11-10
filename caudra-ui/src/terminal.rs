@@ -2,10 +2,12 @@ use shell_words::split;
 use std::io::{self, Write, stdout};
 use std::num::NonZeroU16;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use caudra_terminal_host::alert::visible_text;
 use caudra_terminal_host::mux::TerminalMux;
+use caudra_workbench::PointerShape;
 use color_eyre::Result;
 use crossterm::Command;
 use crossterm::ExecutableCommand;
@@ -29,6 +31,7 @@ const PUSH_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[22;2t";
 const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
 const OSC8_OPEN: &str = "\u{1b}]8;;";
 const OSC8_CLOSE: &str = "\u{1b}]8;;\u{1b}\\";
+const OSC22_OPEN: &str = "\u{1b}]22;";
 const STRING_TERMINATOR: &str = "\u{1b}\\";
 const KEYBOARD_ENHANCEMENTS: KeyboardEnhancementFlags =
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -45,7 +48,71 @@ const TERMUX_VERSION: &str = "TERMUX_VERSION";
 const PREFIX: &str = "PREFIX";
 const TERMUX_PACKAGE: &str = "/com.termux/";
 
+/// Whether the terminal shows a pointer shape this process set. Handing the
+/// terminal back resets the shape and clears this, which is how a
+/// [`PointerOutput`] learns its last shape is gone and sends it again.
+static POINTER_SHAPED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) struct TerminalGuard;
+
+/// Sends the OSC 22 pointer shape when it changes. Multiplexers have no
+/// passthrough that keeps the shape tied to their own panes, so a session
+/// inside one never sends it.
+pub(crate) struct PointerOutput {
+    enabled: bool,
+    sent: Option<PointerShape>,
+}
+
+impl PointerOutput {
+    pub(crate) fn detect() -> Self {
+        Self::new(TerminalMux::detect() == TerminalMux::None)
+    }
+
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            sent: None,
+        }
+    }
+
+    pub(crate) fn show(&mut self, shape: PointerShape) {
+        let Some(sequence) = self.next(shape, POINTER_SHAPED.load(Ordering::Relaxed)) else {
+            return;
+        };
+        POINTER_SHAPED.store(self.sent.is_some(), Ordering::Relaxed);
+        if let Err(error) = write_sequence(&sequence) {
+            tracing::warn!(%error, ?shape, "failed to set the pointer shape");
+        }
+    }
+
+    /// The sequence that takes the terminal to `shape`, when it is not there
+    /// already. `shown` says whether the terminal still shows what was sent.
+    /// The default shape is sent as a reset, so a terminal never left alone
+    /// is never told anything.
+    fn next(&mut self, shape: PointerShape, shown: bool) -> Option<String> {
+        if !shown {
+            self.sent = None;
+        }
+        let wanted = (shape != PointerShape::Default).then_some(shape);
+        if !self.enabled || wanted == self.sent {
+            return None;
+        }
+        self.sent = wanted;
+        Some(pointer_sequence(wanted))
+    }
+}
+
+/// OSC 22 with an empty name resets the pointer to the terminal's own.
+fn pointer_sequence(shape: Option<PointerShape>) -> String {
+    let name = shape.map_or("", PointerShape::css_name);
+    format!("{OSC22_OPEN}{name}{STRING_TERMINATOR}")
+}
+
+fn reset_pointer_shape() {
+    if POINTER_SHAPED.swap(false, Ordering::Relaxed) {
+        let _ = write_sequence(&pointer_sequence(None));
+    }
+}
 
 /// Whether the pointer is a finger. Termux is the only terminal that both runs
 /// Caudra and reports touch, and it identifies itself in the environment, so
@@ -170,6 +237,7 @@ fn teardown() {
 }
 
 fn pop_terminal_modes() {
+    reset_pointer_shape();
     set_appearance_reporting(false);
     write_mux_sequence(POP_WINDOW_TITLE_SEQUENCE);
     stdout().execute(crossterm::cursor::Show).ok();
@@ -311,6 +379,73 @@ mod tests {
     const EXPECTED_KEYBOARD_ENHANCEMENTS: &str = "\u{1b}[>27u";
     const APPEARANCE_SUBSCRIBE: &[u8] = b"\x1b[?2031h\x1b[?996n";
     const APPEARANCE_UNSUBSCRIBE: &[u8] = b"\x1b[?2031l";
+    const POINTER_HAND: &str = "\u{1b}]22;pointer\u{1b}\\";
+    const POINTER_TEXT: &str = "\u{1b}]22;text\u{1b}\\";
+    const POINTER_RESET: &str = "\u{1b}]22;\u{1b}\\";
+    const WRONG_POINTER_OUTPUT: &str =
+        "the pointer shape was sent when it should not have been, or not sent when it should";
+
+    /// What each shape in turn sends, with the terminal keeping every shape.
+    fn sent_for(output: &mut PointerOutput, shapes: &[PointerShape]) -> Vec<Option<String>> {
+        shapes
+            .iter()
+            .map(|&shape| output.next(shape, true))
+            .collect()
+    }
+
+    #[test]
+    fn a_pointer_shape_is_sent_once_per_change() {
+        let mut output = PointerOutput::new(true);
+        let sent = sent_for(
+            &mut output,
+            &[
+                PointerShape::Default,
+                PointerShape::Pointer,
+                PointerShape::Pointer,
+                PointerShape::Text,
+                PointerShape::Default,
+                PointerShape::Default,
+            ],
+        );
+
+        assert_eq!(
+            sent,
+            [
+                None,
+                Some(POINTER_HAND.to_owned()),
+                None,
+                Some(POINTER_TEXT.to_owned()),
+                Some(POINTER_RESET.to_owned()),
+                None,
+            ],
+            "{WRONG_POINTER_OUTPUT}"
+        );
+    }
+
+    #[test]
+    fn a_disabled_pointer_output_never_sends() {
+        let mut output = PointerOutput::new(false);
+        let sent = sent_for(&mut output, &[PointerShape::Pointer, PointerShape::Text]);
+
+        assert_eq!(sent, [None, None], "{WRONG_POINTER_OUTPUT}");
+    }
+
+    #[test]
+    fn a_pointer_shape_the_terminal_lost_is_sent_again() {
+        let mut output = PointerOutput::new(true);
+        output.next(PointerShape::Pointer, true);
+
+        assert_eq!(
+            output.next(PointerShape::Pointer, false),
+            Some(POINTER_HAND.to_owned()),
+            "{WRONG_POINTER_OUTPUT}"
+        );
+        assert_eq!(
+            output.next(PointerShape::Default, false),
+            None,
+            "{WRONG_POINTER_OUTPUT}"
+        );
+    }
 
     #[test_case(true, APPEARANCE_SUBSCRIBE; "subscribe_then_query")]
     #[test_case(false, APPEARANCE_UNSUBSCRIBE; "unsubscribe")]
