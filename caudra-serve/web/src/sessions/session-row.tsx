@@ -199,7 +199,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
       data-session-id={session.id}
       data-held={held}
       data-selected={selection?.selected.has(session.id) || undefined}
-      className="h-auto min-w-0 flex-1 py-1.5 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring"
+      className="h-auto min-w-0 flex-1 scroll-mt-8 py-1.5 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring"
     >
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">

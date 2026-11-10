@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -198,6 +198,23 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(row(first)).toBeVisible()
   await action(first, "Unarchive")
   await expect(pins.filter({ hasText: title })).toBeVisible()
+  const list = page.locator('[data-sidebar="content"]').filter({ visible: true })
+  const heading = page.locator('[data-section="pinned"] h3')
+  const box = async (locator: Locator) => (await locator.boundingBox())!
+  await list.evaluate((element) => {
+    element.style.flex = "none"
+    element.style.height = "80px"
+    element.scrollTop = 20
+  })
+  expect((await box(heading)).y).toBeCloseTo((await box(list)).y, 0)
+  await list.evaluate((element) => (element.scrollTop = element.scrollHeight))
+  await pins.first().focus()
+  const stuck = await box(heading)
+  expect((await box(pins.first())).y).toBeGreaterThanOrEqual(stuck.y + stuck.height - 0.5)
+  await list.evaluate((element) => {
+    element.style.flex = ""
+    element.style.height = ""
+  })
   if (!phone) {
     await row(first).focus()
     await page.keyboard.press("F2")
