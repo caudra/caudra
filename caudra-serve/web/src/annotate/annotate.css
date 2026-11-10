@@ -66,6 +66,9 @@
   cursor: crosshair;
   touch-action: none;
 }
+.annotate-canvas[data-tool="select"] {
+  cursor: default;
+}
 .annotate-label {
   position: absolute;
   min-width: 12rem;

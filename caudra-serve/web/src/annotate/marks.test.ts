@@ -7,10 +7,15 @@ import {
   arrowHead,
   beginMark,
   describeMarks,
+  dragMark,
   drawn,
   extendMark,
+  grabAt,
   markSize,
   nextMarker,
+  removeMark,
+  type Grab,
+  type Handle,
   type Mark,
   type Point,
   type ShotElement
@@ -68,6 +73,52 @@ describe("drags", () => {
   ] as const)("%s", (_, tool, to, kept) => {
     const from = { x: 10, y: 10 }
     expect(drawn(extendMark(beginMark(tool, "red", from), from, to))).toBe(kept)
+  })
+})
+
+describe("select", () => {
+  const SIZE = { width: IMAGE.width, height: IMAGE.height }
+  const REACH = 8
+  const measure = (text: string, font: number) => (text.length * font) / 2
+  const box: Mark = { kind: "rect", color: "red", x: 100, y: 100, width: 200, height: 100 }
+  const label: Mark = { kind: "text", color: "red", at: { x: 400, y: 400 }, text: "hello" }
+  const pen: Mark = { kind: "pen", color: "red", points: [{ x: 500, y: 500 }, { x: 600, y: 500 }] }
+  const arrow: Mark = { kind: "arrow", color: "red", from: { x: 0, y: 0 }, to: { x: 100, y: 100 } }
+
+  test.each<[string, Mark[], Point, Grab | null]>([
+    ["a box is held by its edge", [box], { x: 104, y: 150 }, { index: 0, handle: "move" }],
+    ["a press inside a box reaches the marker under it", [marker(150), box], { x: 150, y: 150 }, { index: 0, handle: "move" }],
+    ["the topmost of two overlapping marks wins", [marker(50), marker(50)], { x: 50, y: 50 }, { index: 1, handle: "move" }],
+    ["a label is held anywhere on its background", [label], { x: 430, y: 410 }, { index: 0, handle: "move" }],
+    ["a pen stroke is held near its path", [pen], { x: 550, y: 506 }, { index: 0, handle: "move" }],
+    ["a press far from every mark holds none", [box, label, pen], { x: 900, y: 100 }, null]
+  ])("%s", (_, list, point, grab) => {
+    expect(grabAt(list, null, point, REACH, SIZE, measure)).toEqual(grab)
+  })
+
+  test("the selected box's corner is a handle, and the unselected box's corner moves it", () => {
+    expect(grabAt([box], 0, { x: 302, y: 198 }, REACH, SIZE, measure)).toEqual({ index: 0, handle: "se" })
+    expect(grabAt([box], null, { x: 302, y: 198 }, REACH, SIZE, measure)).toEqual({ index: 0, handle: "move" })
+  })
+
+  test.each<[string, Mark, Handle, Point, Mark]>([
+    ["moving a box shifts it", box, "move", { x: 50, y: 20 }, { ...box, x: 150, y: 120 }],
+    ["a mark moved past the edge stops at it", box, "move", { x: -500, y: 0 }, { ...box, x: 0 }],
+    ["moving a pen stroke shifts every point", pen, "move", { x: 10, y: 10 }, { ...pen, points: [{ x: 510, y: 510 }, { x: 610, y: 510 }] }],
+    ["a corner resizes the box", box, "se", { x: 50, y: 60 }, { ...box, width: 250, height: 160 }],
+    ["a corner dragged past the opposite one flips the box", box, "nw", { x: 300, y: 200 }, { ...box, x: 300, y: 200, width: 100, height: 100 }],
+    ["an arrow's tip moves alone", arrow, "to", { x: 50, y: 20 }, { ...arrow, to: { x: 150, y: 120 } }],
+    ["an arrow's tail stops at the image edge", arrow, "from", { x: -50, y: 0 }, arrow]
+  ])("%s", (_, mark, handle, by, moved) => {
+    const from = { x: 640, y: 400 }
+    expect(dragMark(mark, handle, from, { x: from.x + by.x, y: from.y + by.y }, SIZE)).toEqual(moved)
+  })
+
+  test.each([
+    ["markers after a deleted one count down", [marker(1), marker(2), marker(3)], 1, [marker(1), { ...marker(3), n: 2 }]],
+    ["deleting another mark keeps the numbers", [marker(1), box, marker(2)], 1, [marker(1), marker(2)]]
+  ])("%s", (_, list: Mark[], index, left: Mark[]) => {
+    expect(removeMark(list, index)).toEqual(left)
   })
 })
 

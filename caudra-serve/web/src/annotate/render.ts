@@ -1,5 +1,16 @@
 import { MAX_IMAGE_BYTES, type ImageAttachment } from "@/composer/draft"
-import { MARK_COLORS, arrowHead, markSize, type Mark } from "./marks"
+import {
+  LABEL_PADDING_FONTS,
+  MARK_COLORS,
+  arrowHead,
+  handles,
+  labelBox,
+  markSize,
+  outline,
+  type Mark,
+  type Measure,
+  type Size
+} from "./marks"
 
 export const MARKS_FAILED = "Could not draw the marks on the image. Try again."
 export const MARKED_IMAGE_TOO_LARGE =
@@ -8,17 +19,52 @@ const PNG = "image/png"
 const JPEG = "image/jpeg"
 const JPEG_QUALITY = 0.8
 const HALO = "rgba(0, 0, 0, 0.45)"
-const LABEL_PADDING_FONTS = 0.3
 /** A marker's digits, in units of its radius. */
 const MARKER_DIGIT_RADII = 1.2
 const FONT_FAMILY = "system-ui, sans-serif"
+const SELECTION_COLOR = "#ffffff"
+const SELECTION_EDGE = "#111111"
+/** The selection outline's width and dash, in units of a handle's radius. */
+const SELECTION_LINE_RADII = 0.3
+const SELECTION_DASH_RADII = 1
 
 /** An image as the composer holds it: base64 data and its type. */
 export type Picture = { mimeType: string; data: string }
-type Size = { width: number; height: number }
 
 export function pictureBlob({ mimeType, data }: Picture): Blob {
   return new Blob([Uint8Array.from(atob(data), (char) => char.charCodeAt(0))], { type: mimeType })
+}
+
+const labelFont = (font: number) => `600 ${font}px ${FONT_FAMILY}`
+
+export function measureWith(context: CanvasRenderingContext2D): Measure {
+  return (text, font) => {
+    context.font = labelFont(font)
+    return context.measureText(text).width
+  }
+}
+
+/** Outlines the selected mark and draws its handles, each `handle` image pixels in radius. */
+export function drawSelection(context: CanvasRenderingContext2D, mark: Mark, size: Size, handle: number) {
+  const box = outline(mark, size, measureWith(context))
+  const pad = markSize(size.width, size.height).stroke
+  context.save()
+  context.lineWidth = handle * SELECTION_LINE_RADII
+  context.strokeStyle = SELECTION_COLOR
+  context.shadowColor = HALO
+  context.shadowBlur = handle
+  context.setLineDash([handle * SELECTION_DASH_RADII, handle * SELECTION_DASH_RADII])
+  context.strokeRect(box.x - pad, box.y - pad, box.width + pad * 2, box.height + pad * 2)
+  context.setLineDash([])
+  context.fillStyle = SELECTION_COLOR
+  context.strokeStyle = SELECTION_EDGE
+  for (const { at } of handles(mark)) {
+    context.beginPath()
+    context.arc(at.x, at.y, handle, 0, Math.PI * 2)
+    context.fill()
+    context.stroke()
+  }
+  context.restore()
 }
 
 /** Draws `list` over an image of `size`, in its pixels. The editor and the exported image share it. */
@@ -62,10 +108,9 @@ export function drawMarks(context: CanvasRenderingContext2D, list: Mark[], size:
       }
       case "text": {
         const padding = font * LABEL_PADDING_FONTS
-        context.font = `600 ${font}px ${FONT_FAMILY}`
+        const box = labelBox(mark.at, mark.text, font, measureWith(context))
         context.textBaseline = "top"
-        const width = context.measureText(mark.text).width
-        context.fillRect(mark.at.x, mark.at.y, width + padding * 2, font + padding * 2)
+        context.fillRect(box.x, box.y, box.width, box.height)
         context.shadowColor = "transparent"
         context.fillStyle = ink
         context.fillText(mark.text, mark.at.x + padding, mark.at.y + padding)

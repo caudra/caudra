@@ -136,6 +136,41 @@ test("undo takes back the last mark, and clear takes them all", async () => {
   expect(view.confirmed()).toEqual([])
 })
 
+test("select moves a box and resizes it at a corner, and undo steps back through each edit", async () => {
+  const box: Mark = { kind: "rect", color: "red", x: 100, y: 100, width: 200, height: 100 }
+  const view = await mount([box])
+  view.click(view.button("Select"))
+  view.drag([70, 95], [95, 105])
+  view.drag([195, 130], [220, 150])
+  expect(view.confirmed()).toEqual([{ ...box, x: 150, y: 120, width: 250, height: 140 }])
+  view.click(view.button("Undo"))
+  expect(view.confirmed()).toEqual([{ ...box, x: 150, y: 120 }])
+  view.key(view.canvas, { key: "z", ctrlKey: true })
+  expect(view.confirmed()).toEqual([box])
+})
+
+test("a selected mark takes a new color and is deleted with its key, and Escape only deselects", async () => {
+  const marker = (n: number, color: Mark["color"] = "red", place = n): Mark => ({
+    kind: "marker",
+    color,
+    at: { x: place * 100, y: place * 100 },
+    n
+  })
+  const view = await mount([marker(1), marker(2), marker(3)])
+  view.click(view.button("Select"))
+  view.drag([120, 120], [120, 120])
+  view.click(view.button("Blue"))
+  expect(view.confirmed()).toEqual([marker(1), marker(2, "blue"), marker(3)])
+  view.key(view.canvas, { key: "Delete" })
+  expect(view.confirmed()).toEqual([marker(1), marker(2, "red", 3)])
+  expect(view.button("Delete mark").disabled).toBe(true)
+  view.drag([70, 70], [70, 70])
+  expect(view.button("Delete mark").disabled).toBe(false)
+  view.key(view.canvas, { key: "Escape" })
+  expect(view.cancel).not.toHaveBeenCalled()
+  expect(view.button("Delete mark").disabled).toBe(true)
+})
+
 test("cancel leaves without confirming", async () => {
   const view = await mount()
   view.click([...document.querySelectorAll("button")].find((element) => element.textContent === "Cancel")!)

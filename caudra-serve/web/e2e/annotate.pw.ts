@@ -134,7 +134,7 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
   }
 })
 
-test("an image in the composer takes marks, and undoing them all restores it", async ({ page }, info) => {
+test("an image in the composer takes marks, and deleting them all restores it", async ({ page }, info) => {
   test.setTimeout(120_000)
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
@@ -166,7 +166,10 @@ test("an image in the composer takes marks, and undoing them all restores it", a
 
   await annotate.click()
   await expect(page.getByTestId("annotate-canvas")).toHaveAttribute("width", "200")
-  await editor.getByRole("button", { name: "Undo", exact: true }).click()
+  await editor.getByRole("button", { name: "Select", exact: true }).click()
+  await drawOnImage(page, { x: 85, y: 45 }, { x: 85, y: 45 })
+  await shot(page, `${info.project.name}-annotate-select`)
+  await editor.getByRole("button", { name: "Delete mark", exact: true }).click()
   await editor.getByRole("button", { name: "Save", exact: true }).click()
   await expect(editor).toHaveCount(0)
   await expect(chip).not.toContainText("with marks")
