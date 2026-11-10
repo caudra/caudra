@@ -11,8 +11,8 @@ use caudra_files::fs::confined::EntryKind;
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
     BRANCH_EXISTS, DETACHED, GitOutput, INVALID_BRANCH, INVALID_ID, INVALID_TAG, MESSAGE_REQUIRED,
-    NO_REMOTE, NO_SUCH_STASH, NOTHING_STAGED, ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE,
-    UNRESOLVED, Undone,
+    NO_REMOTE, NO_SUCH_STASH, NOTHING_STAGED, NOTHING_TRACKED, ROOT_COMMIT, STASH_CHANGED,
+    STASH_EXCLUSIVE, UNRESOLVED, Undone,
 };
 use caudra_files::scm::repo::{
     Commit, GraphPage, HistoryCommit, HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash,
@@ -83,6 +83,9 @@ const ORIGIN: &str = "origin";
 const ORIGIN_MAIN: &str = "origin/main";
 const FEATURE: &str = "feature";
 const FROM_INITIAL: &str = "from-initial";
+const FROM_TAG: &str = "from-tag";
+const FROM_BRANCH: &str = "from-branch";
+const OPTION: &str = "--orphan";
 const INITIAL: &str = "initial";
 const SECOND: &str = "second";
 const AMENDED: &str = "reworded";
@@ -909,6 +912,49 @@ fn commits_amend_and_undo(_: ()) {
     assert_eq!(fixture.json("git/status")["staged"][0]["path"], FILE);
 }
 
+#[test_case((); "tracked_amend_force")]
+fn commit_tracked_amends_and_force_pushes(_: ()) {
+    let fixture = Fixture::new();
+    let _remote = fixture.with_origin();
+    fixture.ok("git/push", json!({"set_upstream": true}));
+    fs::write(fixture.root.path().join(UNTRACKED), ORIGINAL).unwrap();
+    fixture.refused(
+        "git/commit",
+        json!({"message": SECOND, "all": true}),
+        StatusCode::CONFLICT,
+        NOTHING_TRACKED,
+    );
+
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    fixture.ok("git/commit", json!({"message": SECOND, "all": true}));
+    fixture.ok("git/push", json!({}));
+    fs::write(fixture.root.path().join(FILE), TWO_LINES).unwrap();
+    fixture.ok(
+        "git/commit",
+        json!({"message": AMENDED, "amend": true, "all": true}),
+    );
+
+    assert_eq!(
+        summaries(&fixture.json(&format!("git/graph?source=ref&ref={MAIN}"))),
+        [AMENDED, INITIAL]
+    );
+    assert_eq!(
+        git(fixture.root.path(), &["show", &format!("HEAD:{FILE}")]),
+        TWO_LINES
+    );
+    assert_eq!(
+        fixture.json("git/status")["untracked"][0]["path"],
+        UNTRACKED
+    );
+    fixture.upstream_is(1, 1);
+    assert_eq!(
+        fixture.post("git/push", json!({})).status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    fixture.ok("git/push", json!({"force": true}));
+    fixture.upstream_is(0, 0);
+}
+
 #[test_case((); "merge_conflict")]
 fn conflicts_are_listed_apart_and_block_commits(_: ()) {
     let fixture = Fixture::new();
@@ -1043,6 +1089,17 @@ fn branches_tags_detached_heads_and_picks(_: ()) {
     );
     fixture.ok("git/branch", json!({"name": FROM_INITIAL, "from": initial}));
     assert_eq!(fixture.head(), initial);
+    fixture.ok("git/branch", json!({"name": FROM_TAG, "from": TAG}));
+    assert_eq!(fixture.head(), initial);
+    fixture.ok("git/switch", json!({"branch": MAIN}));
+    fixture.ok("git/branch", json!({"name": FROM_BRANCH, "from": FEATURE}));
+    assert_eq!(fixture.head(), picked);
+    fixture.refused(
+        "git/branch",
+        json!({"name": AMENDED, "from": OPTION}),
+        StatusCode::NOT_FOUND,
+        OPTION,
+    );
 
     fixture.ok("git/checkout-detached", json!({"id": &picked[..SHORT_ID]}));
     assert_eq!(fixture.json("git/refs")["current"], Value::Null);
@@ -1117,7 +1174,6 @@ fn stash_pushes_lists_applies_pops_and_drops(_: ()) {
 
 #[test_case("git/branch", json!({"name": "-D"}), INVALID_BRANCH; "branch_option")]
 #[test_case("git/branch", json!({"name": "a..b"}), INVALID_BRANCH; "branch_range")]
-#[test_case("git/branch", json!({"name": "ok", "from": "--orphan"}), INVALID_ID; "branch_from_option")]
 #[test_case("git/tag", json!({"name": "-f", "id": "abcd"}), INVALID_TAG; "tag_option")]
 #[test_case("git/tag", json!({"name": "v1", "id": "HEAD"}), INVALID_ID; "tag_symbolic_id")]
 #[test_case("git/checkout-detached", json!({"id": "abc"}), INVALID_ID; "short_id")]

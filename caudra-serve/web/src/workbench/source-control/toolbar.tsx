@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { cn } from "cn"
-import { ArrowDownIcon, ArrowUpIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -15,21 +15,47 @@ import { viewLabel } from "./file-view"
 import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"
 import { useStashes, type GitRunner, type RemoteActions } from "./use-git"
 
-/** The branch's one remote action: publish, synchronize, or fetch. */
-export function SyncButton({ sync, running, actions }: { sync: Sync; running: string | null; actions: RemoteActions }) {
+type RemoteProps = { git: GitRunner; sync: Sync; actions: RemoteActions; confirm: (dialog: ActionDialog) => void }
+
+/** Pull, push, force push and fetch, each off when the branch's state rules it out. */
+function RemoteItems({ git, sync, actions, confirm }: RemoteProps) {
+  const remote = sync.kind === "sync" || sync.kind === "fetch"
+  const idle = !git.running
+  return <>
+    <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull() }}>Pull</DropdownMenuItem>
+    <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull(true) }}>Pull (Rebase)</DropdownMenuItem>
+    <DropdownMenuItem disabled={!idle || !(remote || sync.kind === "publish")} onSelect={() => { void actions.push() }}>{sync.kind === "publish" ? "Publish Branch" : "Push"}</DropdownMenuItem>
+    <DropdownMenuItem disabled={!idle || !remote} variant="destructive" onSelect={() => confirm({
+      title: "Force push?", description: "The remote branch is replaced with yours, unless someone pushed to it since you last fetched. Commits only the remote has are lost.", action: "Force Push", destructive: true,
+      run: async () => { await actions.push(true) },
+    })}>Force Push…</DropdownMenuItem>
+    <DropdownMenuItem disabled={!idle || sync.kind === "no-remote" || sync.kind === "loading"} onSelect={() => { void actions.fetch() }}>Fetch</DropdownMenuItem>
+  </>
+}
+
+/** The branch's one remote action: publish, synchronize, or fetch, beside a
+ * menu of the others. */
+export function SyncButton(props: RemoteProps) {
+  const { sync, git: { running }, actions } = props
   const blocked = SYNC_BLOCKED[sync.kind]
   const label = syncLabel(sync)
-  return <Tooltip>
-    <TooltipTrigger asChild>
-      <span className="inline-flex" tabIndex={blocked ? 0 : undefined}>
-        <Button variant="ghost" size="xs" className="rounded-sm" aria-label={label} disabled={!!blocked || !!running} onClick={() => { void actions.sync() }}>
-          {sync.kind === "publish" ? <CloudUploadIcon /> : <RefreshCwIcon className={cn(running && "animate-spin")} />}
-          {sync.kind === "sync" && <span className="flex items-center tabular-nums">{sync.behind}<ArrowDownIcon className="size-3" />{sync.ahead}<ArrowUpIcon className="size-3" /></span>}
-        </Button>
-      </span>
-    </TooltipTrigger>
-    <TooltipContent>{running ? `${running}…` : blocked ?? label}</TooltipContent>
-  </Tooltip>
+  return <span className="inline-flex">
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="inline-flex" tabIndex={blocked ? 0 : undefined}>
+          <Button variant="ghost" size="xs" className="rounded-sm rounded-r-none" aria-label={label} disabled={!!blocked || !!running} onClick={() => { void actions.sync() }}>
+            {sync.kind === "publish" ? <CloudUploadIcon /> : <RefreshCwIcon className={cn(running && "animate-spin")} />}
+            {sync.kind === "sync" && <span className="flex items-center tabular-nums">{sync.behind}<ArrowDownIcon className="size-3" />{sync.ahead}<ArrowUpIcon className="size-3" /></span>}
+          </Button>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{running ? `${running}…` : blocked ?? label}</TooltipContent>
+    </Tooltip>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" className="w-4 rounded-sm rounded-l-none" aria-label="More Sync Actions"><ChevronDownIcon /></Button></DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-48"><RemoteItems {...props} /></DropdownMenuContent>
+    </DropdownMenu>
+  </span>
 }
 
 type MoreMenuProps = {
@@ -47,7 +73,6 @@ type MoreMenuProps = {
 export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm, openGraph }: MoreMenuProps) {
   const [open, setOpen] = useState(false)
   const stashes = useStashes(client, open, git.generation)
-  const remote = sync.kind === "sync" || sync.kind === "fetch"
   const idle = !git.running
   const stash = (label: string, request: StashRequest) => confirm({
     title: label, description: "Type a message for the stash, or leave it empty for Git's own.", action: "Stash", note: "Stash message",
@@ -70,14 +95,7 @@ export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm, o
   return <DropdownMenu open={open} onOpenChange={setOpen}>
     <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="More Actions…"><MoreHorizontalIcon /></Button></DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-56">
-      <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull() }}>Pull</DropdownMenuItem>
-      <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull(true) }}>Pull (Rebase)</DropdownMenuItem>
-      <DropdownMenuItem disabled={!idle || !(remote || sync.kind === "publish")} onSelect={() => { void actions.push() }}>{sync.kind === "publish" ? "Publish Branch" : "Push"}</DropdownMenuItem>
-      <DropdownMenuItem disabled={!idle || !remote} variant="destructive" onSelect={() => confirm({
-        title: "Force push?", description: "The remote branch is replaced with yours. Commits only the remote has are lost.", action: "Force Push", destructive: true,
-        run: async () => { await actions.push(true) },
-      })}>Force Push…</DropdownMenuItem>
-      <DropdownMenuItem disabled={!idle || sync.kind === "no-remote" || sync.kind === "loading"} onSelect={() => { void actions.fetch() }}>Fetch</DropdownMenuItem>
+      <RemoteItems git={git} sync={sync} actions={actions} confirm={confirm} />
       <DropdownMenuSeparator />
       <DropdownMenuSub>
         <DropdownMenuSubTrigger disabled={!idle}>Stash</DropdownMenuSubTrigger>

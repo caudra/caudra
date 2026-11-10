@@ -11,7 +11,9 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::fs::tree::GitMark;
-use crate::scm::repo::{Commit, RefTarget, Repo, ScmError, valid_branch_name, valid_tag_name};
+use crate::scm::repo::{
+    Commit, RefTarget, Refs, Repo, ScmError, valid_branch_name, valid_tag_name,
+};
 
 /// How long one git command may run.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -34,6 +36,7 @@ pub const INVALID_BRANCH: &str = "That is not a valid branch name";
 pub const INVALID_TAG: &str = "That is not a valid tag name";
 pub const NOTHING_STAGED: &str =
     "Nothing staged to commit; stage changes first, or amend the last commit";
+pub const NOTHING_TRACKED: &str = "No tracked file has changes to commit";
 pub const UNRESOLVED: &str = "Resolve every conflict and stage the result before committing";
 pub const NOTHING_TO_AMEND: &str = "There is no commit to amend yet";
 pub const NOTHING_TO_UNDO: &str = "There is no commit to undo yet";
@@ -78,6 +81,8 @@ pub enum OpsError {
     NothingToAmend,
     #[error("{NOTHING_STAGED}")]
     NothingStaged,
+    #[error("{NOTHING_TRACKED}")]
+    NothingTracked,
     #[error("{NOTHING_TO_UNDO}")]
     NothingToUndo,
     #[error("{ROOT_COMMIT}")]
@@ -133,12 +138,14 @@ impl OpsError {
             | Self::InvalidBranch
             | Self::InvalidTag
             | Self::StashExclusive => Refusal::Invalid,
-            Self::NoSuchRemote(_) | Self::NoSuchBranch(_) | Self::NoSuchStash(_) => {
-                Refusal::Missing
-            }
+            Self::NoSuchRemote(_)
+            | Self::NoSuchBranch(_)
+            | Self::NoSuchStash(_)
+            | Self::Scm(ScmError::UnknownRef(_) | ScmError::UnknownCommit(_)) => Refusal::Missing,
             Self::Unresolved
             | Self::NothingToAmend
             | Self::NothingStaged
+            | Self::NothingTracked
             | Self::NothingToUndo
             | Self::RootCommit
             | Self::Detached
@@ -194,6 +201,10 @@ pub struct CommitRequest {
     /// Replaces the last commit. An empty message keeps its message.
     #[serde(default)]
     pub amend: bool,
+    /// Stages every tracked file's changes first, as `git commit -a` does.
+    /// Untracked files stay out.
+    #[serde(default)]
+    pub all: bool,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +239,7 @@ pub struct SwitchRequest {
 #[derive(Deserialize)]
 pub struct BranchRequest {
     pub name: String,
+    /// A branch, remote branch or tag by short name, or a commit id.
     pub from: Option<String>,
 }
 
@@ -357,8 +369,9 @@ fn remote_for(repo: &Repo, asked: Option<&str>) -> Result<String, OpsError> {
     }
 }
 
-/// Commits what is staged, or amends the last commit. A merge commits with
-/// nothing staged, but never over an unresolved conflict.
+/// Commits what is staged, with every tracked change too when the request
+/// asks for all, or amends the last commit. A merge commits with nothing
+/// staged, but never over an unresolved conflict.
 pub fn commit(
     repo: &Repo,
     runner: &dyn Runner,
@@ -380,10 +393,21 @@ pub fn commit(
         if repo.head_commit()?.is_none() {
             return Err(OpsError::NothingToAmend);
         }
-    } else if !changes.iter().any(|change| change.staged) && !repo.merging()? {
-        return Err(OpsError::NothingStaged);
+    } else if !changes
+        .iter()
+        .any(|change| change.staged || (request.all && change.mark != GitMark::Untracked))
+        && !repo.merging()?
+    {
+        return Err(if request.all {
+            OpsError::NothingTracked
+        } else {
+            OpsError::NothingStaged
+        });
     }
     let mut command = args(&["commit"]);
+    if request.all {
+        command.push("-a".to_owned());
+    }
     if request.amend {
         command.push("--amend".to_owned());
     }
@@ -476,7 +500,8 @@ pub fn switch(
     git(repo, runner, &command)
 }
 
-/// Creates a branch at `from`, or at `HEAD`, and switches to it.
+/// Creates a branch at `from`, or at `HEAD`, and switches to it. It starts at
+/// the commit `from` names and tracks nothing, whatever kind of ref that is.
 pub fn branch(
     repo: &Repo,
     runner: &dyn Runner,
@@ -485,11 +510,8 @@ pub fn branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    if let Some(from) = &request.from {
-        checked_id(from)?;
-    }
-    if repo
-        .refs()?
+    let refs = repo.refs()?;
+    if refs
         .branches
         .iter()
         .any(|branch| branch.name == request.name)
@@ -498,9 +520,25 @@ pub fn branch(
     }
     let mut command = args(&["switch", "-c", &request.name]);
     if let Some(from) = request.from {
-        command.push(repo.commit(&from)?.id);
+        command.push(start_point(repo, &refs, from)?);
     }
     git(repo, runner, &command)
+}
+
+/// The commit a branch, remote branch or tag named `from` points at, or the
+/// commit `from` is the id of.
+fn start_point(repo: &Repo, refs: &Refs, from: String) -> Result<String, OpsError> {
+    let named = [&refs.branches, &refs.remotes, &refs.tags]
+        .into_iter()
+        .flatten()
+        .find(|target| target.name == from);
+    if let Some(target) = named {
+        return Ok(target.target.clone());
+    }
+    if checked_id(&from).is_err() {
+        return Err(ScmError::UnknownRef(from).into());
+    }
+    Ok(repo.commit(&from)?.id)
 }
 
 pub fn checkout_detached(
@@ -610,6 +648,10 @@ mod tests {
     const FORK: &str = "fork";
     const REMOTE_URL: &str = "https://example.invalid/repo.git";
     const RAN_GIT: &str = "the operation must not run git";
+    const UNTRACKED: &str = "untracked.txt";
+    const BRANCH: &str = "topic";
+    const TAG: &str = "v1";
+    const REMOTE_BRANCH: &str = "origin/topic";
 
     /// Runs git as asked, without bounds, and keeps what it was asked to run.
     #[derive(Default)]
@@ -681,6 +723,21 @@ mod tests {
         CommitRequest {
             message: text.to_owned(),
             amend: false,
+            all: false,
+        }
+    }
+
+    fn tracked(text: &str) -> CommitRequest {
+        CommitRequest {
+            all: true,
+            ..message(text)
+        }
+    }
+
+    fn branch_from(from: &str) -> BranchRequest {
+        BranchRequest {
+            name: BRANCH.to_owned(),
+            from: Some(from.to_owned()),
         }
     }
 
@@ -718,7 +775,9 @@ mod tests {
     #[test_case(|repo, git| commit(repo, git, message(SECOND)), Refusal::Conflict ; "nothing_staged")]
     #[test_case(|repo, git| branch(repo, git, BranchRequest { name: "-D".to_owned(), from: None }), Refusal::Invalid ; "branch_option")]
     #[test_case(|repo, git| branch(repo, git, BranchRequest { name: "main".to_owned(), from: None }), Refusal::Conflict ; "branch_exists")]
-    #[test_case(|repo, git| branch(repo, git, BranchRequest { name: "ok".to_owned(), from: Some("--orphan".to_owned()) }), Refusal::Invalid ; "branch_from_option")]
+    #[test_case(|repo, git| branch(repo, git, branch_from("--orphan")), Refusal::Missing ; "branch_from_option")]
+    #[test_case(|repo, git| branch(repo, git, branch_from(&"f".repeat(MAX_ID))), Refusal::Missing ; "branch_from_unknown_id")]
+    #[test_case(|repo, git| commit(repo, git, tracked(SECOND)), Refusal::Conflict ; "nothing_tracked")]
     #[test_case(|repo, git| tag(repo, git, TagRequest { name: "v1".to_owned(), id: "HEAD".to_owned(), message: None }), Refusal::Invalid ; "tag_symbolic_id")]
     #[test_case(|repo, git| cherry_pick(repo, git, RevisionRequest { id: "-n".to_owned() }), Refusal::Invalid ; "id_option")]
     #[test_case(|repo, git| switch(repo, git, SwitchRequest { branch: "gone".to_owned() }), Refusal::Missing ; "unknown_branch")]
@@ -758,6 +817,47 @@ mod tests {
         let chosen = remote_for(&repo, asked);
 
         assert_eq!(chosen.as_deref().map_err(OpsError::refusal), expected,);
+    }
+
+    #[test]
+    fn committing_tracked_changes_leaves_untracked_files_out() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(FILE), SECOND).unwrap();
+        fs::write(tmp.path().join(UNTRACKED), SECOND).unwrap();
+        let runner = Recording::default();
+
+        commit(&repo, &runner, tracked(SECOND)).unwrap();
+
+        assert_eq!(runner.ran.borrow()[0].args, ["commit", "-a", "-m", SECOND]);
+        assert_eq!(run_git(tmp.path(), &["log", "-1", "--format=%s"]), SECOND);
+        assert_eq!(
+            run_git(tmp.path(), &["status", "--porcelain"]),
+            format!("?? {UNTRACKED}")
+        );
+    }
+
+    #[test_case(TAG ; "tag")]
+    #[test_case(REMOTE_BRANCH ; "remote_branch")]
+    fn a_branch_starts_at_the_commit_a_ref_names_and_tracks_nothing(from: &str) {
+        let (tmp, repo) = repository();
+        let first = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+        run_git(tmp.path(), &["tag", TAG]);
+        run_git(
+            tmp.path(),
+            &[
+                "update-ref",
+                &format!("refs/remotes/{REMOTE_BRANCH}"),
+                &first,
+            ],
+        );
+        fs::write(tmp.path().join(FILE), SECOND).unwrap();
+        run_git(tmp.path(), &["commit", "-qam", SECOND]);
+
+        branch(&repo, &Recording::default(), branch_from(from)).unwrap();
+
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some(BRANCH));
+        assert_eq!(run_git(tmp.path(), &["rev-parse", "HEAD"]), first);
+        assert_eq!(repo.upstream().unwrap(), None);
     }
 
     #[test]

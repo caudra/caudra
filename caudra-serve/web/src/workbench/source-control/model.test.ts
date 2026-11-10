@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import type { GitRefs, GitStatus } from "../schema"
 import { isTree } from "./file-view"
-import { changePaths, changeRows, changeTitle, commitBlocker, groupEntries, syncState, type Sync } from "./model"
+import { changePaths, changeRows, changeTitle, commitBlocker, commitLabel, groupEntries, primaryCommit, syncState, type CommitMode, type Sync } from "./model"
 
 const STATUS: GitStatus = {
   branch: "main",
@@ -50,15 +50,32 @@ test("a rename sits under its new path, and its folder stages the path it left t
   expect(changeTitle(rename)).toBe("src/old.ts → lib/new.ts")
 })
 
-test.each<[string, Partial<GitStatus>, string, string | null, boolean, string | null]>([
-  ["conflicts come first", { conflicts: [{ path: "a.ts", status: "!" }] }, "", "Push", false, "Resolve the merge conflicts and stage the files first"],
-  ["a running operation", {}, MESSAGE, "Push", false, "Wait for Push to finish"],
-  ["nothing staged", { staged: [] }, MESSAGE, null, false, "Stage changes to commit"],
-  ["an empty message", {}, "  \n", null, false, "Type a commit message"],
-  ["amend needs neither staged files nor a message", { staged: [] }, "", null, true, null],
-  ["ready", {}, MESSAGE, null, false, null],
-])("commit blocker: %s", (_, change, message, running, amend, expected) => {
-  expect(commitBlocker({ ...STATUS, ...change }, message, running, amend)).toBe(expected)
+test.each<[string, Partial<GitStatus>, string, string | null, CommitMode, string | null]>([
+  ["conflicts come first", { conflicts: [{ path: "a.ts", status: "!" }] }, "", "Push", {}, "Resolve the merge conflicts and stage the files first"],
+  ["a running operation", {}, MESSAGE, "Push", {}, "Wait for Push to finish"],
+  ["nothing staged", { staged: [] }, MESSAGE, null, {}, "Stage changes to commit"],
+  ["tracked changes with nothing staged", { staged: [] }, MESSAGE, null, { all: true }, null],
+  ["only untracked files", { staged: [], unstaged: [] }, MESSAGE, null, { all: true }, "No tracked file has changes to commit"],
+  ["an empty message", {}, "  \n", null, {}, "Type a commit message"],
+  ["amend needs neither staged files nor a message", { staged: [] }, "", null, { amend: true }, null],
+  ["amend tracked needs no tracked change", { staged: [], unstaged: [] }, "", null, { amend: true, all: true }, null],
+  ["ready", {}, MESSAGE, null, {}, null],
+])("commit blocker: %s", (_, change, message, running, mode, expected) => {
+  expect(commitBlocker({ ...STATUS, ...change }, message, running, mode)).toBe(expected)
+})
+
+test.each<[string, Partial<GitStatus>, CommitMode, string]>([
+  ["staged changes commit as they are", {}, {}, "Commit"],
+  ["tracked changes commit when nothing is staged", { staged: [] }, { all: true }, "Commit Tracked"],
+  ["only untracked files leave a plain commit", { staged: [], unstaged: [] }, {}, "Commit"],
+])("primary commit: %s", (_, change, mode, label) => {
+  expect(primaryCommit({ ...STATUS, ...change })).toEqual(mode)
+  expect(commitLabel(mode)).toBe(label)
+})
+
+test("labels name every commit option", () => {
+  expect(commitLabel({ amend: true, all: true })).toBe("Commit Tracked (Amend)")
+  expect(commitLabel({ push: true })).toBe("Commit & Push")
 })
 
 test.each<[string, GitRefs | null, Sync]>([

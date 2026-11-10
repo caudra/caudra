@@ -3,7 +3,7 @@ import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
-import type { GitRefs, GitStatus } from "../schema"
+import type { CommitRequest, GitRefs, GitStatus } from "../schema"
 import { CHANGES_VIEW } from "./file-view"
 import { mountSourceControl, unmountAll } from "./testing"
 
@@ -15,7 +15,9 @@ const STATUS: GitStatus = {
   untracked: [{ path: "notes.txt", status: "U" }],
   truncated: false,
 }
-const REFS: GitRefs = { branches: [{ name: "main", target: "c1" }], remotes: [], tags: [], current: "main", upstream: null, remote_names: ["origin"] }
+const TAG = "v1.0"
+const BRANCH = "hotfix"
+const REFS: GitRefs = { branches: [{ name: "main", target: "c1" }], remotes: [], tags: [{ name: TAG, target: "c0" }], current: "main", upstream: null, remote_names: ["origin"] }
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const MESSAGE = "fix: the thing"
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -29,14 +31,16 @@ async function mount(status: GitStatus) {
     graph: () => new Promise(() => undefined),
     stashes: async () => ({ stashes: [] }),
     stage: mock(async (_paths: string[]) => undefined),
-    commit: mock(async (_message: string, _amend?: boolean) => COMMAND),
+    commit: mock(async (_request: CommitRequest) => COMMAND),
+    createBranch: mock(async (_name: string, _from?: string) => COMMAND),
   }
   return { client, ...await mountSourceControl(client, status) }
 }
 
 const region = (name: string) => document.querySelector<HTMLElement>(`section[aria-label="${name}"]`)
 const button = (name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)
-const commitButton = () => [...document.querySelectorAll<HTMLButtonElement>("button[type=submit]")].find(element => element.textContent === "Commit")!
+const commitButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("button[type=submit]")].find(element => element.textContent === label)!
+const option = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(element => element.textContent?.startsWith(label))!
 
 function type(text: string) {
   const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Commit message"]')!
@@ -107,20 +111,59 @@ test("a rename is one row reading new ← old, which stages both paths and opens
 
 test("commit waits for a message and then commits it", async () => {
   const { client } = await mount(STATUS)
-  expect(commitButton().disabled).toBe(true)
+  expect(commitButton("Commit").disabled).toBe(true)
 
   await act(async () => type(MESSAGE))
-  expect(commitButton().disabled).toBe(false)
-  await act(async () => commitButton().click())
+  expect(commitButton("Commit").disabled).toBe(false)
+  await act(async () => commitButton("Commit").click())
 
-  expect(client.commit).toHaveBeenCalledWith(MESSAGE, false)
+  expect(client.commit).toHaveBeenCalledWith({ message: MESSAGE, amend: false, all: false })
 })
 
-test("nothing staged keeps commit disabled whatever the message", async () => {
-  await mount({ ...STATUS, staged: [] })
+test("with nothing staged, Commit Tracked commits every tracked change", async () => {
+  const { client } = await mount({ ...STATUS, staged: [] })
+
+  await act(async () => type(MESSAGE))
+  await act(async () => commitButton("Commit Tracked").click())
+
+  expect(region("Staged Changes")).toBeNull()
+  expect(client.commit).toHaveBeenCalledWith({ message: MESSAGE, amend: false, all: true })
+})
+
+test("only untracked files keep commit disabled whatever the message", async () => {
+  await mount({ ...STATUS, staged: [], unstaged: [] })
 
   await act(async () => type(MESSAGE))
 
-  expect(region("Staged Changes")).toBeNull()
-  expect(commitButton().disabled).toBe(true)
+  expect(commitButton("Commit").disabled).toBe(true)
+})
+
+test("the commit menu offers tracked and amend commits, each off for its own reason", async () => {
+  const { client } = await mount(STATUS)
+
+  await act(async () => button("More commit actions")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
+  const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+  expect(Object.fromEntries(items.map(item => [item.textContent, item.hasAttribute("data-disabled")]))).toMatchObject({
+    "Commit": true, "Commit Tracked": true, "Commit (Amend)": false, "Commit Tracked (Amend)": false, "Commit & Push": true,
+  })
+  await act(async () => items.find(item => item.textContent === "Commit Tracked (Amend)")!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })))
+
+  expect(client.commit).toHaveBeenCalledWith({ message: "", amend: true, all: true })
+})
+
+test("Create new branch from… picks a tag, then names the branch", async () => {
+  const { client } = await mount(STATUS)
+  await act(async () => button("Branch main, switch branch")!.click())
+  await act(async () => option("Create new branch from…").click())
+  expect(document.querySelector('[role="listbox"]')!.getAttribute("aria-label")).toBe("Start points")
+
+  await act(async () => option(TAG).click())
+  const name = document.querySelector<HTMLInputElement>('input[aria-label="Branch name"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, BRANCH)
+    name.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await act(async () => name.form!.requestSubmit())
+
+  expect(client.createBranch).toHaveBeenCalledWith(BRANCH, TAG)
 })

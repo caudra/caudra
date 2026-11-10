@@ -60,11 +60,25 @@ function filesUnder(node: ChangeNode<GitEntry>): string[] {
   return node.kind === "file" ? changePaths(node.change) : node.children.flatMap(filesUnder)
 }
 
-/** Why Commit can't run now, the first reason that applies, or null when it can. */
-export function commitBlocker(status: GitStatus | null, message: string, running: string | null, amend = false): string | null {
+/** How to commit: `all` takes every tracked change along, as `git commit -a`
+ * does, and `push` pushes once committed. */
+export type CommitMode = { amend?: boolean; all?: boolean; push?: boolean }
+
+export function commitLabel({ amend, all, push }: CommitMode): string {
+  return `Commit${all ? " Tracked" : ""}${amend ? " (Amend)" : ""}${push ? " & Push" : ""}`
+}
+
+/** What the Commit button does: commit the staged changes, or every tracked
+ * change when nothing is staged. */
+export function primaryCommit(status: GitStatus | null): CommitMode {
+  return !status?.staged.length && status?.unstaged.length ? { all: true } : {}
+}
+
+/** Why committing as `mode` can't run now, the first reason that applies, or null when it can. */
+export function commitBlocker(status: GitStatus | null, message: string, running: string | null, { amend, all }: CommitMode = {}): string | null {
   if (status?.conflicts.length) return "Resolve the merge conflicts and stage the files first"
   if (running) return `Wait for ${running} to finish`
-  if (!amend && !status?.staged.length) return "Stage changes to commit"
+  if (!amend && !status?.staged.length && !(all && status?.unstaged.length)) return all ? "No tracked file has changes to commit" : "Stage changes to commit"
   if (!amend && !message.trim()) return "Type a commit message"
   return null
 }

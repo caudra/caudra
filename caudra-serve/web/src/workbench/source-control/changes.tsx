@@ -12,11 +12,14 @@ import { dirty } from "../model"
 import { useOpenInTab } from "../open"
 import type { GitRefs } from "../schema"
 import { worktreeRefOf } from "../use-worktree"
-import { BranchPicker } from "./branch-picker"
-import { CommitBox, type CommitMode } from "./commit-box"
+import { BranchPicker, type BranchChoice } from "./branch-picker"
+import { CommitBox } from "./commit-box"
 import { CHANGES_VIEW, useFileView } from "./file-view"
 import { copy } from "./graph/actions"
-import { changePaths, changeRows, changeTitle, commitBlocker, groupEntries, GROUPS, STATUS_NAMES, syncState, type ChangeRow, type GroupKey } from "./model"
+import {
+  changePaths, changeRows, changeTitle, commitBlocker, commitLabel, groupEntries, GROUPS, primaryCommit, STATUS_NAMES, syncState,
+  type ChangeRow, type CommitMode, type GroupKey,
+} from "./model"
 import { Action, Chevron, FileName, GitOutputPanel, INDENT, ON_HOVER, ROW, Section, StatusLetter } from "./parts"
 import { MoreMenu, SyncButton } from "./toolbar"
 import { joined, remoteActions, type GitRunner } from "./use-git"
@@ -41,8 +44,8 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   const sync = syncState(refs)
   const actions = remoteActions(client, git.run, sync)
   const branch = refs?.current ?? status?.branch ?? null
-  const blocked = commitBlocker(status, message, git.running)
-  const amendBlocked = commitBlocker(status, message, git.running, true)
+  const primary = primaryCommit(status)
+  const blocker = (mode: CommitMode) => commitBlocker(status, message, git.running, mode)
   const mutate = (label: string, operation: Operation, paths: string[]) => git.run(label, async () => {
     for (let offset = 0; offset < paths.length; offset += MAX_PATHS) await client[operation](paths.slice(offset, offset + MAX_PATHS))
   }, new Set(paths))
@@ -51,9 +54,9 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
     run: async () => { await mutate("Discard", "discard", paths) },
   })
   const commit = async (mode: CommitMode) => {
-    const committed = await git.run(mode === "amend" ? "Commit (Amend)" : mode === "push" ? "Commit & Push" : "Commit", async () => {
-      const result = await client.commit(message, mode === "amend")
-      return mode === "push" ? joined(result, await client.push(sync.kind === "publish" ? { set_upstream: true } : {})) : result
+    const committed = await git.run(commitLabel(mode), async () => {
+      const result = await client.commit({ message, amend: !!mode.amend, all: !!mode.all })
+      return mode.push ? joined(result, await client.push(sync.kind === "publish" ? { set_upstream: true } : {})) : result
     })
     if (committed) setMessage("")
   }
@@ -68,15 +71,15 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
       })
     },
   })
-  const choose = (choice: { kind: "create" | "switch"; name: string }) => {
+  const choose = (choice: BranchChoice) => {
     if (choice.kind === "switch") { void git.run(`Switch to ${choice.name}`, () => client.switchBranch(choice.name)); return }
-    const create = (name: string) => git.run(`Create branch ${name}`, () => client.createBranch(name)).then(() => undefined)
+    const create = (name: string) => git.run(`Create branch ${name}`, () => client.createBranch(name, choice.from)).then(() => undefined)
     if (choice.name) void create(choice.name)
-    else setDialog({ title: "Create branch", description: "The new branch starts at the current commit and becomes the checked-out branch.", action: "Create Branch", initial: "", label: "Branch name", run: create })
+    else setDialog({ title: "Create branch", description: `The new branch starts at ${choice.from ?? "the current commit"} and becomes the checked-out branch.`, action: "Create Branch", initial: "", label: "Branch name", run: create })
   }
   const drafts = Object.values(workbench.documents).some(dirty)
   return <Section title="Changes" open={open} toggle={toggle} className={className} actions={<>
-    <Action label="Commit" reason={blocked} onClick={() => { void commit("commit") }}><CheckIcon /></Action>
+    <Action label={commitLabel(primary)} reason={blocker(primary)} onClick={() => { void commit(primary) }}><CheckIcon /></Action>
     <Action label="Refresh" disabled={!!git.running} onClick={() => { void git.run("Refresh", async () => { await workbench.refresh() }) }}><RefreshCwIcon /></Action>
     <MoreMenu client={client} git={git} sync={sync} actions={actions} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} />
   </>}>
@@ -87,9 +90,9 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
         </Button>
         <span className="flex-1" />
         {git.running && <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>}
-        <SyncButton sync={sync} running={git.running} actions={actions} />
+        <SyncButton sync={sync} git={git} actions={actions} confirm={setDialog} />
       </div>
-      <CommitBox message={message} setMessage={setMessage} branch={branch} blocked={blocked} amendBlocked={amendBlocked} commit={mode => { void commit(mode) }}
+      <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
         undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
       {drafts && <p className="px-2 pb-2 text-xs text-muted-foreground">Unsaved editor drafts are not included. Stage reads files from disk.</p>}
       {status?.truncated && <p className="wb-empty">Status is truncated. Group actions affect only the files shown.</p>}

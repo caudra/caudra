@@ -11,6 +11,7 @@ const PICKED = "Topic change"
 const NESTED = "src/app/main.ts"
 const NESTED_COMMIT = "Add main"
 const RENAMED = "renamed.ts"
+const TRACKED = "Edit the readme"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -143,6 +144,11 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   expect(await git("branch", "--show-current")).toBe("main")
 
   await page.goto(`${session}?panel=changes`)
+  await writeFile(join(root, "README.md"), "# Demo, edited\n")
+  await message.fill(TRACKED)
+  await message.locator("xpath=ancestor::form").getByRole("button", { name: "Commit Tracked", exact: true }).click()
+  await expect.poll(() => git("log", "-1", "--format=%s"), { timeout: GIT_TIMEOUT }).toBe(TRACKED)
+  expect(await git("status", "--porcelain")).toBe("")
   await sidebarGraph.getByRole("treeitem", { name: "Add a", exact: true }).click({ button: "right" })
   await page.getByRole("menuitem", { name: "Show in Graph", exact: true }).click()
   await expect(row("Add a")).toHaveAttribute("aria-selected", "true")
