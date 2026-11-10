@@ -1,15 +1,16 @@
-import { useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { cn } from "cn"
+import { GitGraphIcon } from "lucide-react"
 
 import { ContextMenu, ContextMenuCheckboxItem, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { SHORT_HASH } from "../../model"
 import type { CommitActions } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint, ROW_HEIGHT, type RowGraph } from "../graph/lanes"
-import { CommitMenuItems, Lanes, RefBadges } from "../graph/row"
+import { CommitMenuItems, Lanes, RefBadges, Summary } from "../graph/row"
 import type { GraphCommit, GraphItem } from "../graph/use-graph"
-import { COLUMN_IDS, COLUMN_LABELS, columnWidth, gridTemplate, handleSide, resizeColumn, toggleColumn, visibleColumns, type ColumnId, type ColumnSettings } from "./columns"
+import { COLUMN_IDS, COLUMN_LABELS, fittedColumns, gridTemplate, handleSide, resizeColumn, toggleColumn, visibleColumns, type ColumnId, type ColumnSettings } from "./columns"
 import { highlight, type Search } from "./search"
 
 const ROW = "absolute left-0 grid w-full cursor-default items-center text-[13px] bg-(--row-bg) [--graph-halo:var(--row-bg)] [--row-bg:var(--background)]"
@@ -42,8 +43,16 @@ type CommitTableProps = {
 export function CommitTable(props: CommitTableProps) {
   const { label, items, graphs, graphWidth, columns, setColumns, selected, select, activate, scroll, virtualizer, rowId, status } = props
   const [focused, setFocused] = useState(false)
-  const template = gridTemplate(columns, graphWidth)
-  const visible = visibleColumns(columns)
+  const [tableWidth, setTableWidth] = useState(0)
+  const table = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setTableWidth(Math.round(entry!.contentRect.width)))
+    observer.observe(table.current!)
+    return () => observer.disconnect()
+  }, [])
+  const chosen = visibleColumns(columns)
+  const visible = fittedColumns(columns, graphWidth, tableWidth)
+  const template = gridTemplate(columns, visible, graphWidth)
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) return
     const last = items.length - 1
@@ -61,18 +70,18 @@ export function CommitTable(props: CommitTableProps) {
     if (event.key === "Enter" && selected !== null) { event.preventDefault(); activate(selected) }
     else if (event.key === "Escape" && selected !== null) { event.preventDefault(); select(null) }
   }
-  return <div role="grid" aria-label={label} aria-rowcount={items.length + 1} tabIndex={0} aria-activedescendant={selected === null ? undefined : rowId(selected)}
+  return <div ref={table} role="grid" aria-label={label} aria-rowcount={items.length + 1} tabIndex={0} aria-activedescendant={selected === null ? undefined : rowId(selected)}
     className="flex min-h-0 min-w-0 flex-1 flex-col outline-none" onKeyDown={onKeyDown} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}>
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div role="row" aria-rowindex={1} className="grid h-6 shrink-0 items-center overflow-hidden border-b text-xs text-muted-foreground [scrollbar-gutter:stable]" style={{ gridTemplateColumns: template }}>
-          {visible.map(id => <HeaderCell key={id} id={id} side={handleSide(visible, id)} width={columnWidth(columns, id, graphWidth)} resize={width => setColumns(resizeColumn(columns, id, width))} />)}
+          {visible.map(id => <HeaderCell key={id} id={id} side={handleSide(visible, id)} resize={width => setColumns(resizeColumn(columns, id, width))} />)}
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent className="w-44">
         {COLUMN_IDS.map(id => {
-          const shown = visible.includes(id)
-          return <ContextMenuCheckboxItem key={id} checked={shown} disabled={shown && visible.length === 1} onSelect={event => event.preventDefault()} onCheckedChange={() => setColumns(toggleColumn(columns, id))}>{COLUMN_LABELS[id]}</ContextMenuCheckboxItem>
+          const shown = chosen.includes(id)
+          return <ContextMenuCheckboxItem key={id} checked={shown} disabled={shown && chosen.length === 1} onSelect={event => event.preventDefault()} onCheckedChange={() => setColumns(toggleColumn(columns, id))}>{COLUMN_LABELS[id]}</ContextMenuCheckboxItem>
         })}
       </ContextMenuContent>
     </ContextMenu>
@@ -89,11 +98,12 @@ export function CommitTable(props: CommitTableProps) {
   </div>
 }
 
-function HeaderCell({ id, side, width, resize }: { id: ColumnId; side: "left" | "right" | null; width: number; resize: (width: number) => void }) {
+function HeaderCell({ id, side, resize }: { id: ColumnId; side: "left" | "right" | null; resize: (width: number) => void }) {
   const start = (event: PointerEvent<HTMLDivElement>) => {
     event.preventDefault()
     const handle = event.currentTarget
     const origin = event.clientX
+    const width = handle.parentElement!.getBoundingClientRect().width
     const sign = side === "right" ? 1 : -1
     handle.setPointerCapture(event.pointerId)
     const move = (moved: globalThis.PointerEvent) => resize(width + sign * (moved.clientX - origin))
@@ -102,8 +112,8 @@ function HeaderCell({ id, side, width, resize }: { id: ColumnId; side: "left" | 
     handle.addEventListener("pointerup", end)
     handle.addEventListener("pointercancel", end)
   }
-  return <div role="columnheader" className="relative flex h-full min-w-0 items-center px-2">
-    <span className="truncate">{COLUMN_LABELS[id]}</span>
+  return <div role="columnheader" className={cn("relative flex h-full min-w-0 items-center", id === "graph" ? "justify-center" : "px-2")}>
+    {id === "graph" ? <GitGraphIcon role="img" aria-label={COLUMN_LABELS[id]} className="size-3.5 shrink-0" /> : <span className="truncate">{COLUMN_LABELS[id]}</span>}
     {side && <div role="separator" aria-orientation="vertical" aria-label={`Resize ${COLUMN_LABELS[id]} column`} onPointerDown={start}
       className={cn("absolute inset-y-0 z-10 w-1.5 cursor-col-resize touch-none after:absolute after:inset-y-1 after:left-1/2 after:w-px after:bg-border hover:after:bg-ring", side === "right" ? "-right-0.75" : "-left-0.75")} />}
   </div>
@@ -120,7 +130,7 @@ function CommitTableRow({ index, item, graph, top, template, visible, focused, s
     switch (id) {
       case "graph": return <div key={id} role="gridcell" className="h-full min-w-0 overflow-hidden"><Lanes {...graph} /></div>
       case "message": return <div key={id} role="gridcell" className="flex min-w-0 items-center gap-1.5 px-2">
-        {commit ? <><RefBadges refs={commit.refs} color={paint(row.color)} /><span className="min-w-0 truncate">{text(commit.summary)}</span></>
+        {commit ? <><RefBadges refs={commit.refs} color={paint(row.color)} /><Summary refs={commit.refs}>{text(commit.summary)}</Summary></>
           : <span className="truncate text-muted-foreground italic">{markerLabel(item)}</span>}
       </div>
       case "author": return <div key={id} role="gridcell" className={cn(CELL, !current && "text-muted-foreground")}>{commit && text(commit.author)}</div>

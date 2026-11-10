@@ -1,3 +1,4 @@
+import type { ReactNode } from "react"
 import { cn } from "cn"
 import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, TagIcon } from "lucide-react"
 
@@ -25,20 +26,27 @@ export function Lanes({ width, paths, cx, circles }: { width: number; paths: Gra
 
 const REF_ICON = { head: GitBranchIcon, branch: GitBranchIcon, remote: CloudIcon, tag: TagIcon }
 
-export function Badge({ reference, color }: { reference: Ref; color: string }) {
+export function Badge({ reference, color, className }: { reference: Ref; color: string; className?: string }) {
   const Icon = REF_ICON[reference.kind]
   const head = reference.kind === "head"
-  return <span className={cn("flex h-4 min-w-0 shrink items-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none", head && "font-semibold")}
+  return <span className={cn("flex h-4 min-w-0 shrink items-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none", head && "font-semibold", className)}
     style={head ? { backgroundColor: color, borderColor: color, color: "var(--background)" } : { borderColor: color }} title={reference.name}>
     <Icon className="size-3 shrink-0" style={head ? undefined : { color }} /><span className="truncate">{reference.name}</span>
   </span>
 }
 
+/** A commit's message, which leaves its ref badges only the room they need at their narrowest. */
+export function Summary({ refs, className, children }: { refs: readonly Ref[]; className?: string; children: ReactNode }) {
+  const { shown, hidden } = badgeRefs(refs)
+  return <span className={cn("min-w-0 shrink-0 truncate", !shown ? "max-w-full" : hidden.length > 0 ? "max-w-[calc(100%-4.5rem)]" : "max-w-[calc(100%-2.75rem)]", className)}>{children}</span>
+}
+
+/** The first ref and a count of the rest, which narrow before the `Summary` beside them does. */
 export function RefBadges({ refs, color }: { refs: readonly Ref[]; color: string }) {
   const { shown, hidden } = badgeRefs(refs)
   if (!shown) return null
-  return <span className="flex max-w-[45%] min-w-0 shrink-0 items-center gap-1">
-    <Badge reference={shown} color={color} />
+  return <span className={cn("flex shrink items-center gap-1", hidden.length > 0 ? "min-w-16" : "min-w-9")}>
+    <Badge reference={shown} color={color} className="max-w-40" />
     {hidden.length > 0 && <Tooltip>
       <TooltipTrigger asChild><span className="h-4 shrink-0 rounded-full border px-1.5 text-[11px] leading-[14px]" style={{ borderColor: color }}>+{hidden.length}</span></TooltipTrigger>
       <TooltipContent className="flex-col items-start">{hidden.map(ref => <span key={`${ref.kind}:${ref.name}`}>{ref.name}</span>)}</TooltipContent>
@@ -66,9 +74,11 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, toggl
     className={cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring", expanded && "bg-accent/60")}
     onClick={toggle} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
-    <span className={cn("min-w-0 shrink truncate", !commit && "italic text-muted-foreground")}>{summary}</span>
-    {commit && <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>}
-    {commit ? <RefBadges refs={commit.refs} color={color} /> : <span className="flex-1" />}
+    {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
+      <Summary refs={commit.refs}>{summary}</Summary>
+      <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>
+      <RefBadges refs={commit.refs} color={color} />
+    </span> : <span className="min-w-0 flex-1 truncate text-muted-foreground italic">{summary}</span>}
   </div>
   if (!commit || !actions) return line
   return <ContextMenu>

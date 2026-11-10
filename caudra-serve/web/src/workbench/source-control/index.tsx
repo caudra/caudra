@@ -16,7 +16,7 @@ const MIN_ROWS = 4
  * collapsible to its header, with a handle to resize them. */
 export function SourceControl({ hosted }: { hosted: HostedWorkbench }) {
   const { workbench, client } = hosted
-  const git = useGitRunner(workbench.settle)
+  const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
   const header = useTouchTargets() ? TOUCH_PX : ROW_PX
   const changes = usePanelRef()

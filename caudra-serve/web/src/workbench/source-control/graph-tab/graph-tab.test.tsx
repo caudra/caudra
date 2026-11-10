@@ -10,7 +10,8 @@ import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
-import type { CommitDetail, GitGraph } from "../../schema"
+import type { CommitDetail, GitGraph, GitStatus } from "../../schema"
+import { mountSourceControl, unmountAll } from "../testing"
 import GraphTab from "."
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -41,6 +42,8 @@ const detailOf = (id: string): CommitDetail => ({
   files: [{ path: "src/b.ts", status: "M", stats: { additions: 3, deletions: 1 } }, { path: "a.ts", status: "A", stats: { additions: 1, deletions: 0 } }],
   truncated: false,
 })
+const COMMAND_OUTPUT = { stdout: "", stderr: "", truncated: false }
+const CHANGED: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [{ path: "a.ts", status: "M" }], untracked: [], truncated: false }
 const VIEWPORT_PX = 600
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 const mounted: Root[] = []
@@ -53,6 +56,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => VIEWPORT_PX }) })
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
+  unmountAll()
   retractWorkbench(KEY)
   document.body.replaceChildren()
   localStorage.clear()
@@ -191,4 +195,21 @@ test("opening the graph at a commit selects it", async () => {
   await mount(C1)
 
   expect(selectedRow()).toBe("Fix typo")
+})
+
+test("a Git operation the tab starts holds the Source Control panel of the same worktree until it ends", async () => {
+  const { client } = await mount()
+  const fetched = Promise.withResolvers<typeof COMMAND_OUTPUT>()
+  Object.assign(client, { fetchRemote: () => fetched.promise })
+  await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Fetch"]')!.click())
+  const panelClient = { refs: client.refs, graph: () => new Promise(() => undefined), stashes: async () => ({ stashes: [] }), stage: mock(async () => undefined) }
+  await mountSourceControl(panelClient, CHANGED)
+  const running = () => [...document.querySelectorAll('[role="status"]')].filter(status => status.textContent === "Fetch…")
+  const stage = () => document.querySelector<HTMLButtonElement>('button[aria-label="Stage a.ts"]')!
+
+  expect(running()).toHaveLength(2)
+  expect(stage().disabled).toBe(true)
+  await act(async () => fetched.resolve(COMMAND_OUTPUT))
+  expect(running()).toHaveLength(0)
+  expect(stage().disabled).toBe(false)
 })

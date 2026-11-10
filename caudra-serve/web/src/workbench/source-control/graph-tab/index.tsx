@@ -63,7 +63,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const { client, workbench, worktree } = hosted
   const openInTab = useOpenInTab()
   const smallScreen = useSmallScreen()
-  const git = useGitRunner(workbench.settle)
+  const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
   const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
   const [moved, setMoved] = useState(workbench.batch.sequence)

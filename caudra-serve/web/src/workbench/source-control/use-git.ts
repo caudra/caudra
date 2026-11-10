@@ -1,30 +1,69 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 
 import type { workbenchClient } from "../client"
+import type { HostedWorkbench } from "../editors"
 import { errorMessage } from "../model"
 import type { GitRefs, Stash } from "../schema"
-import type { Batch, Workbench } from "../use-workbench"
+import type { Batch } from "../use-workbench"
+import { keyOf } from "../use-worktree"
 import type { Sync } from "./model"
 
 type Client = ReturnType<typeof workbenchClient>
 type CommandOutput = { stdout: string; stderr: string; truncated: boolean }
 export type GitOutput = { title: string; text: string; failed: boolean }
 
-/** Runs one Git operation at a time for the panel. `running` names the one
- * running. A failure shows in `output`, a success as a toast that can open
- * the command's output. Each run then catches the panel up and moves
- * `generation`, which tells the views that read Git to read again. */
-export function useGitRunner(settle: Workbench["settle"]) {
-  const [running, setRunning] = useState<string | null>(null)
-  const [output, setOutput] = useState<GitOutput | null>(null)
-  const [generation, setGeneration] = useState(0)
-  const lock = useRef(false)
+type GitState = { running: string | null; output: GitOutput | null; generation: number }
+
+/** A worktree's Git operations, which every view of the worktree shares, so
+ * the Source Control panel and the graph tab never run two at once. */
+class GitQueue {
+  state: GitState = { running: null, output: null, generation: 0 }
+  private readonly listeners = new Set<() => void>()
+  private readonly key: string
+
+  constructor(key: string) {
+    this.key = key
+  }
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener)
+    if (!queues.has(this.key)) queues.set(this.key, this)
+    return () => { this.listeners.delete(listener); this.release() }
+  }
+
+  snapshot = () => this.state
+
+  set(change: Partial<GitState>) {
+    this.state = { ...this.state, ...change }
+    for (const listener of this.listeners) listener()
+  }
+
+  release() {
+    if (this.listeners.size === 0 && this.state.running === null && queues.get(this.key) === this) queues.delete(this.key)
+  }
+}
+
+const queues = new Map<string, GitQueue>()
+
+function queueOf(key: string) {
+  let queue = queues.get(key)
+  if (!queue) queues.set(key, queue = new GitQueue(key))
+  return queue
+}
+
+/** Runs one Git operation at a time in the worktree, whichever view starts
+ * it. `running` names the one running. A failure shows in `output`, a
+ * success as a toast that can open the command's output. Each run then
+ * catches the view up and moves `generation`, which tells the views that
+ * read Git to read again. */
+export function useGitRunner({ worktree, workbench: { settle } }: HostedWorkbench) {
+  const queue = queueOf(keyOf(worktree))
+  const { running, output, generation } = useSyncExternalStore(queue.subscribe, queue.snapshot)
+  const setOutput = useCallback((next: GitOutput | null) => queue.set({ output: next }), [queue])
   const run = useCallback(async (label: string, task: () => Promise<CommandOutput | void>, changed?: ReadonlySet<string>) => {
-    if (lock.current) return false
-    lock.current = true
-    setRunning(label)
-    setOutput(null)
+    if (queue.state.running !== null) return false
+    queue.set({ running: label, output: null })
     try {
       const result = await task()
       if (result) {
@@ -37,11 +76,10 @@ export function useGitRunner(settle: Workbench["settle"]) {
       return false
     } finally {
       await settle(changed)
-      setGeneration(previous => previous + 1)
-      setRunning(null)
-      lock.current = false
+      queue.set({ running: null, generation: queue.state.generation + 1 })
+      queue.release()
     }
-  }, [settle])
+  }, [queue, settle, setOutput])
   return { running, output, setOutput, generation, run }
 }
 

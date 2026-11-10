@@ -6,7 +6,6 @@ import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
-import { copyText } from "@/lib/clipboard"
 import { WorkbenchDialog, type ActionDialog } from "../dialogs"
 import type { HostedWorkbench } from "../editors"
 import { dirty } from "../model"
@@ -15,6 +14,7 @@ import type { GitRefs } from "../schema"
 import { worktreeRefOf } from "../use-worktree"
 import { BranchPicker } from "./branch-picker"
 import { CommitBox, type CommitMode } from "./commit-box"
+import { copy } from "./graph/actions"
 import { changeRows, commitBlocker, groupEntries, GROUPS, STATUS_NAMES, syncState, type ChangeRow, type GroupKey } from "./model"
 import { Action, Chevron, GitOutputPanel, ON_HOVER, Section, StatusLetter } from "./parts"
 import { MoreMenu, SyncButton } from "./toolbar"
@@ -61,7 +61,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
     if (committed) setMessage("")
   }
   const undo = () => setDialog({
-    title: "Undo last commit?", description: "The last commit is taken back and its changes return to Staged Changes. Its message returns to the commit box.", action: "Undo Commit",
+    title: "Undo last commit?", description: "Git removes the last commit and returns its changes to Staged Changes. Its message returns to the commit box.", action: "Undo Commit",
     run: async () => {
       await git.run("Undo Last Commit", async () => {
         const result = await client.undoCommit()
@@ -75,7 +75,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
     if (choice.kind === "switch") { void git.run(`Switch to ${choice.name}`, () => client.switchBranch(choice.name)); return }
     const create = (name: string) => git.run(`Create branch ${name}`, () => client.createBranch(name)).then(() => undefined)
     if (choice.name) void create(choice.name)
-    else setDialog({ title: "Create branch", description: "The new branch starts at the current commit, and becomes the checked-out branch.", action: "Create Branch", initial: "", label: "Branch name", run: create })
+    else setDialog({ title: "Create branch", description: "The new branch starts at the current commit and becomes the checked-out branch.", action: "Create Branch", initial: "", label: "Branch name", run: create })
   }
   const drafts = Object.values(workbench.documents).some(dirty)
   return <Section title="Changes" open={open} toggle={toggle} className={className} actions={<>
@@ -147,7 +147,6 @@ function ChangeItem({ row, group, busy, open, openFile, toggle, stage, discard }
   const discardable = group === "unstaged"
   const file = row.kind === "file"
   const missing = file && row.status === "D"
-  const copy = () => { void copyText(row.path).then(() => toast("Path copied")).catch(() => toast.error("Could not copy the path")) }
   return <ContextMenu>
     <ContextMenuTrigger asChild>
       <div className={ROW} style={{ paddingLeft: INDENT + row.depth * INDENT }}>
@@ -175,7 +174,7 @@ function ChangeItem({ row, group, busy, open, openFile, toggle, stage, discard }
       <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : group === "conflicts" ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>
       {discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
       <ContextMenuSeparator />
-      <ContextMenuItem onSelect={copy}>Copy Path</ContextMenuItem>
+      <ContextMenuItem onSelect={() => copy(row.path, "Path")}>Copy Path</ContextMenuItem>
     </ContextMenuContent>
   </ContextMenu>
 }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { COLUMNS_KEY, DEFAULT_COLUMNS, gridTemplate, handleSide, MIN_WIDTH, readColumns, resizeColumn, toggleColumn, visibleColumns, writeColumns, type ColumnSettings } from "./columns"
+import { COLUMNS_KEY, DEFAULT_COLUMNS, fittedColumns, gridTemplate, handleSide, MIN_WIDTH, readColumns, resizeColumn, toggleColumn, visibleColumns, writeColumns, type ColumnId, type ColumnSettings } from "./columns"
 
 const GRAPH_WIDTH = 55
 
@@ -35,12 +35,32 @@ test("a column never narrows past the minimum", () => {
 })
 
 test("the message takes the room left, and handles face it", () => {
-  expect(gridTemplate(DEFAULT_COLUMNS, GRAPH_WIDTH)).toBe(`minmax(32px, ${GRAPH_WIDTH}px) minmax(120px, 1fr) minmax(32px, 120px) minmax(32px, 110px) minmax(32px, 72px)`)
   const visible = visibleColumns(DEFAULT_COLUMNS)
+  expect(gridTemplate(DEFAULT_COLUMNS, visible, GRAPH_WIDTH)).toBe(`${GRAPH_WIDTH}px minmax(120px, 1fr) minmax(32px, 120px) minmax(32px, 110px) minmax(32px, 72px)`)
   expect(visible.map(id => handleSide(visible, id))).toEqual(["right", null, "left", "left", "left"])
 })
 
 test("without the message, the last column shown takes the room left", () => {
   const settings = toggleColumn(resizeColumn(DEFAULT_COLUMNS, "graph", 80), "message")
-  expect(gridTemplate(settings, GRAPH_WIDTH)).toBe("minmax(32px, 80px) minmax(32px, 120px) minmax(32px, 110px) minmax(120px, 1fr)")
+  expect(gridTemplate(settings, visibleColumns(settings), GRAPH_WIDTH)).toBe("80px minmax(32px, 120px) minmax(32px, 110px) minmax(120px, 1fr)")
+})
+
+test("the graph column is never narrower than its lanes", () => {
+  const settings = resizeColumn(DEFAULT_COLUMNS, "graph", MIN_WIDTH)
+  expect(gridTemplate(settings, visibleColumns(settings), GRAPH_WIDTH)).toStartWith(`${GRAPH_WIDTH}px `)
+})
+
+test.each([
+  [0, ["graph", "message", "author", "date", "commit"]],
+  [800, ["graph", "message", "author", "date", "commit"]],
+  [420, ["graph", "message", "author"]],
+  [380, ["graph", "message", "commit"]],
+  [300, ["graph", "message"]],
+])("a table %p wide shows %p", (width, shown) => {
+  expect(fittedColumns(DEFAULT_COLUMNS, GRAPH_WIDTH, width)).toEqual(shown as ColumnId[])
+})
+
+test("without the message, a narrow table still shows every column chosen", () => {
+  const settings = toggleColumn(DEFAULT_COLUMNS, "message")
+  expect(fittedColumns(settings, GRAPH_WIDTH, 100)).toEqual(visibleColumns(settings))
 })
