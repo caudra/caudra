@@ -8668,15 +8668,12 @@ mod tests {
         assert_eq!(armed, expected);
     }
 
-    /// A fresh session whose agent loop waits for its first prompt.
-    pub(super) fn idle_runtime() -> SessionRuntime {
-        idle_runtime_with_writer().0
-    }
-
-    /// [`idle_runtime`] and the storage writer that saves it.
-    pub(super) fn idle_runtime_with_writer() -> (SessionRuntime, Arc<SessionWriter>) {
+    /// A fresh session whose agent loop waits for its first prompt, after the context it was
+    /// spawned in, which holds the host the session runs in a slot of. The context comes first,
+    /// so it drops after the runtime, as the TUI's host stops only after its tabs.
+    pub(super) fn idle_runtime() -> (SpawnCtx, SessionRuntime) {
         let (runtime, ctx) = idle_runtime_with_context();
-        (runtime, Arc::clone(&ctx.storage_writer))
+        (ctx, runtime)
     }
 
     /// [`idle_runtime`] and the context it was spawned in. The tokenizer is
@@ -8827,7 +8824,7 @@ mod tests {
     #[test_case(true; "retired_agent")]
     fn a_compaction_barrier_survives_cancel_but_not_agent_replacement(retired: bool) {
         const COMPACTED: u64 = 1;
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
         let (tx, rx) = flume::unbounded();
         let sender = caudra_agent::EventSender::new(tx.clone(), runtime.app.run_id);
         sender
@@ -8860,7 +8857,7 @@ mod tests {
     #[test_case(AgentEvent::Compacting, PaneState::Error; "compaction")]
     #[test_case(AgentEvent::TextDelta { text: String::new() }, PaneState::Idle; "turn")]
     fn a_cancelled_compaction_ends_as_a_failure(first: AgentEvent, expected: PaneState) {
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
         let (tx, rx) = flume::unbounded();
         let sender = caudra_agent::EventSender::new(tx, runtime.app.run_id);
         let cancelled = AgentEvent::Done {
@@ -8896,7 +8893,7 @@ mod tests {
         change: fn(&mut SessionRuntime),
         complete: bool,
     ) {
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
         change(&mut runtime);
         runtime.settle_shutdown_activity();
         assert_eq!(
@@ -8921,7 +8918,7 @@ mod tests {
         change: fn(&mut SessionRuntime),
         expected: PaneState,
     ) {
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
         runtime.notifications = due_completion();
         change(&mut runtime);
         assert_eq!(runtime.pane_status().state, expected);
@@ -8934,7 +8931,7 @@ mod tests {
         agent_stopped: bool,
         expected: PaneState,
     ) {
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
         assert!(!runtime.app.exit_on_done);
         runtime.notifications.on_done(&AgentEvent::Error {
             message: STATUS_ERROR.into(),
@@ -8983,7 +8980,7 @@ mod tests {
         hold: fn(&mut SessionRuntime),
         expected: &[SettleBlocker],
     ) {
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
 
         hold(&mut runtime);
 
@@ -8999,7 +8996,7 @@ mod tests {
         hold: fn(&mut SessionRuntime),
         delivers: bool,
     ) {
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
         let linked = LinkedAutomations::courier(&mut runtime.app);
         hold(&mut runtime);
 
@@ -9033,7 +9030,7 @@ mod tests {
         hold: fn(&mut SessionRuntime),
         handed_over: bool,
     ) {
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
         let selected = toggle_selected_mode(&mut runtime);
         hold(&mut runtime);
 
@@ -9046,7 +9043,7 @@ mod tests {
 
     #[test]
     fn an_adopted_switch_reaches_the_app_within_a_tick() {
-        let mut runtime = idle_runtime();
+        let (_ctx, mut runtime) = idle_runtime();
         toggle_selected_mode(&mut runtime);
 
         runtime.request_settled_adoption();
@@ -10044,16 +10041,11 @@ mod tests {
     /// The UI restarts around a worktree move, so a tab whose stop outlasts the UI's deadline
     /// ends the move with the relocation error instead of reaching a new host beside the
     /// runtime still stopping it.
-    #[test_case(false; "handed")]
-    #[test_case(true; "slot")]
-    fn a_worktree_move_never_reopens_a_tab_beside_its_stopping_runtime(in_slot: bool) {
+    #[test]
+    fn a_worktree_move_never_reopens_a_tab_beside_its_stopping_runtime() {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (guards, reached, lift) = test_host::stop_barrier();
         let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
-        if in_slot {
-            tab.opener =
-                test_host::slot_opener(ctx.storage.clone(), ctx.model_slot.load().model.clone());
-        }
         tab.stop_guards = Some(guards);
         runtime.handles.close();
         runtime.handles = tab.attach(
@@ -10094,9 +10086,7 @@ mod tests {
     /// A runtime whose session's stop waits at a barrier until the returned sender drops, as
     /// a stop slowed by a network link would, and the tab whose host runs it, which must
     /// outlive the stop. The receiver hears the stop reach the barrier.
-    fn runtime_stopping_at_barrier(
-        in_slot: bool,
-    ) -> (
+    fn runtime_stopping_at_barrier() -> (
         SessionRuntime,
         SpawnCtx,
         test_host::Tab,
@@ -10106,10 +10096,6 @@ mod tests {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (guards, reached, lift) = test_host::stop_barrier();
         let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
-        if in_slot {
-            tab.opener =
-                test_host::slot_opener(ctx.storage.clone(), ctx.model_slot.load().model.clone());
-        }
         tab.stop_guards = Some(guards);
         runtime.handles.close();
         runtime.handles = tab.attach(
@@ -10147,10 +10133,9 @@ mod tests {
 
     /// `/new` in an idle tab retires its session off the loop: the tab paints and holds the
     /// keys pressed meanwhile, then runs the fresh session and takes them.
-    #[test_case(false; "handed")]
-    #[test_case(true; "slot")]
-    fn a_new_session_never_waits_for_the_retired_one_to_stop(in_slot: bool) {
-        let (runtime, ctx, _host, reached, lift) = runtime_stopping_at_barrier(in_slot);
+    #[test]
+    fn a_new_session_never_waits_for_the_retired_one_to_stop() {
+        let (runtime, ctx, _host, reached, lift) = runtime_stopping_at_barrier();
         let retired = runtime.id();
         let cwd = PathBuf::from(&runtime.app.state.session.cwd);
         let reload = config_reload::tests::tab_roots_only(&cwd);

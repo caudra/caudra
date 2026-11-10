@@ -2862,7 +2862,7 @@ mod tests {
             change: fn(&mut SessionRuntime),
             expected: ReleaseStep,
         ) {
-            let mut runtime = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
             change(&mut runtime);
             let take_over = take_over(&runtime, when);
 
@@ -2908,7 +2908,7 @@ mod tests {
         #[test]
         fn a_take_over_given_up_during_the_save_leaves_the_session_here() {
             let (mut runtime, ctx) = idle_runtime_with_context();
-            let mut other = idle_runtime();
+            let (_other_ctx, mut other) = idle_runtime();
             let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
             let (release, answer) = asked(&runtime, ReleaseWhen::Now);
             let resume = pause(&ctx.storage_writer);
@@ -3029,7 +3029,7 @@ mod tests {
         #[test_case(ReleaseWhen::Now ; "now_is_refused")]
         fn unsaved_workbench_edits_keep_the_session_here(when: ReleaseWhen) {
             let directory = tempfile::tempdir().unwrap();
-            let mut runtime = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
             unsaved_edit(&mut runtime, &directory);
             let id = runtime.id();
             let (release, answer) = asked(&runtime, when);
@@ -3062,7 +3062,7 @@ mod tests {
         #[test_case(ReleaseWhen::Idle, false ; "idle_waits_on_a_workspace_change")]
         #[test_case(ReleaseWhen::Now, false ; "now_is_refused_during_a_workspace_change")]
         fn a_change_under_way_keeps_the_session_here(when: ReleaseWhen, transferring: bool) {
-            let mut runtime = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
             start_a_run(&mut runtime);
             let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
             let _transfer = transferring.then(transfer::hold_active);
@@ -3101,7 +3101,7 @@ mod tests {
             editing: bool,
         ) {
             let directory = tempfile::tempdir().unwrap();
-            let mut runtime = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
             runtime.app.update(Msg::Paste(SAID.into()));
             let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
             let (release, answer) = asked(&runtime, when);
@@ -3140,7 +3140,7 @@ mod tests {
         /// the take-over hears so, is saved too before the session goes.
         #[test]
         fn a_draft_typed_after_the_save_landed_is_saved_before_the_session_goes() {
-            let mut runtime = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
             let storage = runtime.app.storage.clone();
             runtime
                 .app
@@ -3166,7 +3166,7 @@ mod tests {
         /// The only tab gives way to a fresh session reserved off the loop.
         #[test]
         fn the_only_tab_gives_way_to_a_session_reserved_for_it() {
-            let mut runtime = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
             let (release, _answer) = asked(&runtime, ReleaseWhen::Idle);
 
             let (mut release, _) = pending(runtime.advance_release(release, None, true));
@@ -3297,8 +3297,8 @@ mod tests {
         #[test_case(false ; "given_up_while_reserving")]
         #[test_case(true ; "given_up_once_reserved")]
         fn the_only_tab_waits_for_its_replacement_off_the_loop(landed_first: bool) {
-            let mut runtime = idle_runtime();
-            let mut other = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
+            let (_other_ctx, mut other) = idle_runtime();
             let storage = runtime.app.storage.clone();
             let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
             let (release, answer) = asked(&runtime, ReleaseWhen::Now);
@@ -3338,7 +3338,7 @@ mod tests {
         /// no thread behind waiting on it.
         #[test]
         fn reserving_the_fresh_session_gives_up_in_time() {
-            let mut runtime = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
             let storage = runtime.app.storage.clone();
             let (release, _answer) = asked(&runtime, ReleaseWhen::Now);
             let (mut release, _) = pending(runtime.advance_release(release, None, true));
@@ -3493,7 +3493,7 @@ mod tests {
         #[test_case(Unread::Discarded ; "discarded_for_a_session_that_moved")]
         #[test_case(Unread::LoopExited ; "left_as_the_loop_exits")]
         fn an_unread_fresh_lease_is_let_go_of_off_the_loop(unread: Unread) {
-            let mut runtime = idle_runtime();
+            let (_ctx, mut runtime) = idle_runtime();
             let storage = runtime.app.storage.clone();
             let (release, _answer) = asked(&runtime, ReleaseWhen::Now);
             let (mut release, _) = pending(runtime.advance_release(release, None, true));

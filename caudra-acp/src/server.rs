@@ -81,6 +81,7 @@ const CUT_OFF: &str = "cut off an ACP connection that fell behind reading";
 const HANG_UP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const ALREADY_OPEN: &str = "the host already runs this session";
 pub(crate) const FOREIGN_LEASE: &str = "the lease handed over is another session's";
+pub(crate) const NO_TABS: &str = "the host serves no tabs to attach a session to";
 
 type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
@@ -379,9 +380,9 @@ pub enum Open {
     /// The tab's own `session`, stored or not yet, working in `cwd` under the `lease` the tab
     /// holds. The session starts from what the tab holds, prepared for its runtime with its
     /// workspace resumed, never from what storage holds; a tab with a sandbox hands over the
-    /// workspace it resumed it in. The host hands the session over and never runs it, so the
-    /// tab alone keeps it running and registers it for ACP clients itself. The session plans in
-    /// the tab's `plan`, and the host never looks for a stored one.
+    /// workspace it resumed it in. The host runs it in a slot its clients see only while the
+    /// tab publishes it, and a host that serves no tabs refuses it. The session plans in the
+    /// tab's `plan`, and the host never looks for a stored one.
     Attach {
         session: Box<StoredSession>,
         lease: Arc<SessionLease>,
@@ -1265,6 +1266,7 @@ impl Server {
             } => self
                 .native_fork(source, item_id, cwd)
                 .map(|request| (SessionRef::generate(), request)),
+            Open::Attach { .. } if !self.serves_tabs() => Err(invalid_request(NO_TABS)),
             Open::Attach {
                 session,
                 lease,

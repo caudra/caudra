@@ -1129,7 +1129,7 @@ mod tests {
     use crate::app::tests::test_app;
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
-    use crate::test_host::{Tab, app_session, attaching, lease, slot_opener, stop_barrier};
+    use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
     use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -2939,12 +2939,14 @@ mod tests {
 
     /// Opens the app's session with `script` armed from the command line, its `body` run as it
     /// is armed, on `provider`, linked to the app as a tab links it, once the app saw it settle
-    /// with the script's item waiting. The fixture holds the script.
+    /// with the script's item waiting. The fixture holds the script, and the tab the host the
+    /// session runs in, which comes first so it drops last, as the TUI's host stops after its
+    /// tabs.
     fn deliver_from(
         script: &str,
         body: &str,
         provider: Arc<dyn Provider>,
-    ) -> (AgentHandles, AutomationFixture) {
+    ) -> (Tab, AgentHandles, AutomationFixture) {
         let (mut app, mut tab) = tab_on(provider);
         app.features = FeatureFlags::all();
         Arc::make_mut(&mut app.state.session)
@@ -2957,13 +2959,13 @@ mod tests {
         handles.attach_app(&mut app);
         automations_until(&handles, |state| !state.outbox.is_empty());
         app.observe_automations(false, None, Vec::new());
-        (handles, fixture)
+        (tab, handles, fixture)
     }
 
     #[test]
     fn a_delivery_takes_its_turn_once_the_tab_lets_it() {
         let (sent, requests) = flume::unbounded();
-        let (mut handles, _fixture) = deliver_from(
+        let (_tab, mut handles, _fixture) = deliver_from(
             COURIER,
             &format!(r#"await message("{COURIER_MESSAGE}");"#),
             Arc::new(PrefixRecorder(sent)),
@@ -2993,7 +2995,7 @@ mod tests {
 
     #[test]
     fn a_goal_delivery_the_active_goal_refuses_reaches_the_tab_as_a_notice() {
-        let (mut handles, _fixture) = deliver_from(
+        let (_tab, mut handles, _fixture) = deliver_from(
             GOALS,
             &format!(r#"await set_goal("{GOAL}", {{ replace: false }});"#),
             Arc::new(StubProvider(None)),
@@ -3049,24 +3051,14 @@ mod tests {
         assert!(start.elapsed() >= SHORT_TIMEOUT);
     }
 
-    /// A tab showing `app` whose sessions run in host slots, as the TUI's embedded host runs
-    /// them, when `in_slot`.
-    fn tab_for(app: &App, in_slot: bool) -> Tab {
-        let mut tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
-        if in_slot {
-            tab.opener = slot_opener(app.storage.clone(), tab.model_slot.load().model.clone());
-        }
-        tab
-    }
-
     /// `app`'s session, saved, as exit hands it to the restart pass once its stop outlasted the
     /// UI's deadline, its host gone. The stop waits at a barrier until the returned sender drops.
-    fn handed_mid_stop(app: &mut App, in_slot: bool) -> (SessionTab, flume::Sender<()>) {
+    fn handed_mid_stop(app: &mut App) -> (SessionTab, flume::Sender<()>) {
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
             .unwrap();
         let (guards, reached, lift) = stop_barrier();
-        let mut tab = tab_for(app, in_slot);
+        let mut tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
         tab.stop_guards = Some(guards);
         let lease = lease(app);
         let handles = tab.attach(
@@ -3091,8 +3083,8 @@ mod tests {
     }
 
     /// Opens what the restart pass kept on a host of its own, as the next UI does.
-    fn reopen(app: &App, tabs: Vec<SessionTab>, in_slot: bool) -> Vec<AgentHandles> {
-        let tab = tab_for(app, in_slot);
+    fn reopen(app: &App, tabs: Vec<SessionTab>) -> Vec<AgentHandles> {
+        let tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
         tabs.into_iter()
             .map(|kept| {
                 tab.attach(
@@ -3105,15 +3097,14 @@ mod tests {
             .collect()
     }
 
-    #[test_case(false; "handed")]
-    #[test_case(true; "slot")]
-    fn a_restart_never_runs_a_second_runtime_beside_one_still_stopping(in_slot: bool) {
+    #[test]
+    fn a_restart_never_runs_a_second_runtime_beside_one_still_stopping() {
         let mut app = test_app();
-        let (handed, lift) = handed_mid_stop(&mut app, in_slot);
+        let (handed, lift) = handed_mid_stop(&mut app);
         let mut tabs = vec![handed];
 
         await_stops(&mut tabs, &mut 0, Instant::now());
-        let reopened = reopen(&app, tabs, in_slot);
+        let reopened = reopen(&app, tabs);
         let second_runtimes = reopened.len();
         drop(lift);
         reopened.into_iter().for_each(|mut handles| handles.close());
@@ -3121,17 +3112,16 @@ mod tests {
         assert_eq!(second_runtimes, 0, "{SECOND_RUNTIME}");
     }
 
-    #[test_case(false; "handed")]
-    #[test_case(true; "slot")]
-    fn a_tab_whose_runtime_stops_in_time_reopens_without_a_warning(in_slot: bool) {
+    #[test]
+    fn a_tab_whose_runtime_stops_in_time_reopens_without_a_warning() {
         let mut app = test_app();
-        let (handed, lift) = handed_mid_stop(&mut app, in_slot);
+        let (handed, lift) = handed_mid_stop(&mut app);
         let id = handed.session.id;
         let mut tabs = vec![handed];
 
         drop(lift);
         let warnings = await_stops(&mut tabs, &mut 0, Instant::now() + LONG_TIMEOUT);
-        let reopened = reopen(&app, tabs, in_slot);
+        let reopened = reopen(&app, tabs);
         let ids: Vec<_> = reopened.iter().map(|handles| handles.session_id).collect();
         reopened.into_iter().for_each(|mut handles| handles.close());
 
@@ -3139,11 +3129,10 @@ mod tests {
         assert_eq!(ids, [id]);
     }
 
-    #[test_case(false; "handed")]
-    #[test_case(true; "slot")]
-    fn a_tab_still_stopping_at_the_deadline_is_left_out_and_stays_saved(in_slot: bool) {
+    #[test]
+    fn a_tab_still_stopping_at_the_deadline_is_left_out_and_stays_saved() {
         let mut app = test_app();
-        let (handed, lift) = handed_mid_stop(&mut app, in_slot);
+        let (handed, lift) = handed_mid_stop(&mut app);
         let id = handed.session.id;
         let mut tabs = vec![handed];
 

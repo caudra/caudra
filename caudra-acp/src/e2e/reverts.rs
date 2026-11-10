@@ -291,9 +291,12 @@ fn a_revert_cut_off_before_the_conversation_is_reconciled_on_reopen() {
 fn a_revert_cut_off_before_the_conversation_is_adopted_however_the_session_opens(attached: bool) {
     isolated(|| {
         let stores = Stores::default();
-        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-            recording(stores.clone(), models)
-        });
+        let recorded = |models: &Models| recording(stores.clone(), models);
+        let host = if attached {
+            Host::tabs_on(recorded)
+        } else {
+            Host::start_with(CONNECTION_BUDGET_BYTES, recorded)
+        };
         let changed = Changed::new(&host, &stores);
         changed.revert_in_the_store();
         let cwd = changed.cwd.clone();

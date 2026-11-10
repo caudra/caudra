@@ -41,8 +41,8 @@ use crate::asks::NATIVE_PERMISSION_RESOLVED;
 use crate::locked;
 use crate::owner::NativeAttachment;
 use crate::server::{
-    ALREADY_OPEN, CONNECTION_BUDGET_BYTES, FOREIGN_LEASE, Open, SharedMcp, SharedMcpStart, TabMcp,
-    TabParams,
+    ALREADY_OPEN, CONNECTION_BUDGET_BYTES, FOREIGN_LEASE, NO_TABS, Open, SharedMcp, SharedMcpStart,
+    TabMcp, TabParams,
 };
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, history_items};
 
@@ -57,7 +57,7 @@ const SECOND_SLOT: &str = "Name every variable in camel case.";
 const TAB_DECISION_TIMEOUT_MS: u64 = 4321;
 const MCP_SERVER: &str = "shared";
 const PEER_NAME: &str = "elsewhere";
-const NOT_HOSTED: &str = "the host hands an attached session over and never lists it as its own";
+const NOT_HOSTED: &str = "the host lists a tab's session only while the tab publishes it";
 const HELD_PROMPT: &str = "the tab still holds this";
 const HELD_REPLY: &str = "Held.";
 const STORED_PROMPT: &str = "storage holds only this";
@@ -170,25 +170,52 @@ fn a_native_client_loads_a_stored_session_the_host_does_not_run() {
     });
 }
 
+/// A host that serves no tabs refuses a tab attaching its session, and never runs it.
+#[test]
+fn a_host_without_tabs_refuses_a_tab_attaching_its_session() {
+    super::isolated(|| {
+        let host = Host::start();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let storage = StateDir::resolve().unwrap();
+        let session = Box::new(StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy()));
+        let id = session.id;
+        let lease = Arc::new(SessionLease::acquire(&storage, id).unwrap());
+
+        let refused = smol::block_on(host.host.open_native(
+            Open::Attach {
+                session,
+                lease,
+                cwd: cwd.clone(),
+                plan: None,
+            },
+            TabParams::default(),
+        ))
+        .err()
+        .map(|error| error.message);
+        let listed_refused = listed(&host, id);
+        host.shutdown();
+
+        assert_eq!(refused.as_deref(), Some(NO_TABS));
+        assert!(!listed_refused, "{NOT_HOSTED}");
+    });
+}
+
 /// A tab attaches its own session, stored or not yet, under the lease it holds: the host opens
-/// it under that id without leasing it again, hands it over unlisted, so no client of the host
+/// it under that id without leasing it again, runs it unpublished, so no client of the host
 /// lists or loads it, and refuses to open it once more while it runs.
 #[test_case(true; "stored")]
 #[test_case(false; "never_stored")]
 fn a_tab_attaches_its_own_session_under_the_lease_it_holds(stored: bool) {
     super::isolated(|| {
-        let host = Host::start();
+        let host = Host::for_tabs(None, None);
         let mut client = host.connect();
         let (cwd, script) = client.project(PROJECT);
         let storage = StateDir::resolve().unwrap();
-        let held = if stored {
-            let (sid, _) = client.open(&cwd);
-            let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
-            client.response(close);
-            StoredSession::load(sid.as_str().unwrap().parse().unwrap(), &storage).unwrap()
-        } else {
-            StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy())
-        };
+        let mut held = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
+        if stored {
+            held.save(&storage).unwrap();
+        }
         let id = held.id;
         let lease = Arc::new(SessionLease::acquire(&storage, id).unwrap());
         let attach = || {
@@ -228,7 +255,7 @@ fn a_tab_attaches_its_own_session_under_the_lease_it_holds(stored: bool) {
 #[test]
 fn a_tab_cannot_attach_a_session_under_another_sessions_lease() {
     super::isolated(|| {
-        let host = Host::start();
+        let host = Host::for_tabs(None, None);
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let storage = StateDir::resolve().unwrap();
@@ -259,7 +286,7 @@ fn a_tab_cannot_attach_a_session_under_another_sessions_lease() {
 #[test_case(false; "never_stored")]
 fn a_tab_attaches_the_conversation_it_holds(stored: bool) {
     super::isolated(|| {
-        let host = Host::start();
+        let host = Host::for_tabs(None, None);
         let client = host.connect();
         let (cwd, script) = client.project(PROJECT);
         let storage = StateDir::resolve().unwrap();
