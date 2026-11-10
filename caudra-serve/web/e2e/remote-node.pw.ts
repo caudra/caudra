@@ -6,6 +6,7 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
+import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link '([^']+)'$/
@@ -128,8 +129,8 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     await signIn(page, runtime)
 
     await test.step("1. pair, link, and see the node online in Nodes", async () => {
-      await showSidebar()
-      await page.getByTestId("open-nodes").filter({ visible: true }).click()
+      await openSettings(page)
+      await page.getByTestId("open-nodes").click()
       await expect(sheet).toBeVisible()
       await sheet.getByTestId("pair-node").click()
       const pair = page.getByRole("dialog", { name: "Pair a node", exact: true })
@@ -226,8 +227,8 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     })
 
     await test.step("5. revoke it in Nodes, and every surface shows it revoked", async () => {
-      await showSidebar()
-      await page.getByTestId("open-nodes").filter({ visible: true }).click()
+      await openSettings(page)
+      await page.getByTestId("open-nodes").click()
       const ours = sheet.locator(`[data-testid="node-card"][data-node-id="${id}"]`)
       const told = printed(node!, TOLD_REVOKED)
       await ours.getByTestId("revoke-node").click()

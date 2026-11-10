@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { chooseTheme } from "./settings"
 
 const exec = promisify(execFile)
 const ORIGINAL = "hello item-12\n"
@@ -95,8 +96,7 @@ test("preview and replace saved files without losing drafts or stale edits", asy
   await showFiles()
   await page.getByRole("tree", { name: "Worktree files" }).getByRole("treeitem", { name: /^a\.txt/ }).click()
   await expect(clean).toContainText(LITERAL.trim())
-  await page.getByRole("combobox", { name: "Theme", exact: true }).click()
-  await page.getByRole("option", { name: "Dark", exact: true }).click()
+  await chooseTheme(page, "Dark")
   await page.keyboard.press("Control+Shift+f")
   await search.getByRole("button", { name: "Show replace", exact: true }).click()
   await search.getByRole("textbox", { name: "Search query", exact: true }).fill("item-(?<number>\\d+)")

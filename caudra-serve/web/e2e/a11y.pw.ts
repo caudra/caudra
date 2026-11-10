@@ -10,8 +10,8 @@ import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 const exec = promisify(execFile)
 const TAB_LIMIT = 400
 const REDUCED_MOTION_MS = 1
-const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Keyboard shortcuts", "Theme", "Open right panel", "Search sessions", "Resize sidebar", "Chat", "New tab", "Tab actions", "Rename session", "Message", "Attach images"]
-const PHONE_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Theme", "Rename session", "Message", "Attach images", "Chat", "New tab", "Tab actions", "Files", "Changes", "Tasks"]
+const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "Chat", "New tab", "Tab actions", "Rename session", "Message", "Attach images"]
+const PHONE_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Rename session", "Message", "Attach images", "Chat", "New tab", "Tab actions", "Files", "Changes", "Tasks"]
 
 type CspWindow = Window & { violations: string[] }
 
@@ -73,8 +73,8 @@ test("keyboard reaches every region with a visible focus, focus returns, motion 
   await expect(page.getByRole("dialog", { name: "Go to anything" })).toBeVisible()
   await page.keyboard.press("Escape")
   await expect(prompt).toBeFocused()
-  const trigger = page.getByRole("button", { name: phone ? "Toggle Sidebar" : "Keyboard shortcuts", exact: true })
-  const sheet = page.getByRole("dialog", { name: phone ? "Sidebar" : "Keyboard shortcuts" })
+  const trigger = page.getByRole("button", { name: phone ? "Toggle Sidebar" : "New session", exact: true })
+  const sheet = page.getByRole("dialog", { name: phone ? "Sidebar" : "New session" })
   await page.emulateMedia({ reducedMotion: "reduce" })
   await trigger.focus()
   await page.keyboard.press("Enter")

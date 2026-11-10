@@ -1,0 +1,157 @@
+import { afterEach, expect, mock, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { SettingsMenu, settingsActions, SETTINGS } from "@/components/settings-menu"
+import type { Shell } from "@/components/shell"
+import { Shortcuts } from "@/components/shortcuts"
+import { setTheme, THEME_KEY, useAppliedTheme } from "@/components/theme"
+import { SidebarProvider } from "@/components/ui/sidebar"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { appRouter } from "@/router"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+
+const DEVICES = "Devices"
+const NODES = "Nodes"
+const DARK = "Dark"
+const CLOSE = "Close"
+const DARK_CLASS = "dark"
+const TRIGGER = `[aria-label="${SETTINGS}"]`
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) {
+    act(() => root.unmount())
+  }
+  document.body.replaceChildren()
+  act(() => setTheme("system"))
+  localStorage.removeItem(THEME_KEY)
+  document.documentElement.classList.remove(DARK_CLASS)
+})
+
+function Page() {
+  useAppliedTheme()
+  return (
+    <Shortcuts>
+      <SettingsMenu />
+    </Shortcuts>
+  )
+}
+
+async function mount(connection: "online" | "unreachable") {
+  const store: AppStore = createAppStore({
+    fetch: () => new Promise<Response>(() => undefined),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  store.setState({ connection })
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  await router.load()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <StoreContext.Provider value={store}>
+          <TooltipProvider>
+            <SidebarProvider>
+              <Page />
+            </SidebarProvider>
+          </TooltipProvider>
+        </StoreContext.Provider>
+      </RouterContextProvider>
+    )
+  )
+}
+
+const trigger = () => document.querySelector<HTMLElement>(TRIGGER)!
+
+async function openMenu() {
+  await act(async () => {
+    trigger().focus()
+    trigger().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }))
+  })
+}
+
+const menuItem = (name: string) =>
+  [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitem"]')].find((item) =>
+    item.textContent!.startsWith(name)
+  )!
+
+async function select(item: HTMLElement) {
+  await act(async () => {
+    item.focus()
+    item.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }))
+  })
+}
+
+const sheet = (title: string) =>
+  [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find(
+    (dialog) => dialog.querySelector("h2")?.textContent === title
+  )
+
+/** Lets a closed dialog hand the keyboard back, which Radix does on a timer. */
+const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+
+test("picking a theme saves it and shows the page in it", async () => {
+  await mount("online")
+  await openMenu()
+  expect(menuItem("System").getAttribute("aria-checked")).toBe("true")
+
+  await select(menuItem(DARK))
+
+  expect(localStorage.getItem(THEME_KEY)).toBe("dark")
+  expect(document.documentElement.classList.contains(DARK_CLASS)).toBe(true)
+  await openMenu()
+  expect(menuItem(DARK).getAttribute("aria-checked")).toBe("true")
+})
+
+test.each([DEVICES, NODES])("%s opens its sheet, which returns the keyboard to the settings button", async (title) => {
+  await mount("online")
+  await openMenu()
+
+  await select(menuItem(title))
+  await settle()
+
+  const opened = sheet(title)
+  expect(opened?.textContent).toContain(title)
+  expect(document.querySelector('[role="menu"]')).toBeNull()
+  await act(async () => [...opened!.querySelectorAll("button")].find((button) => button.textContent === CLOSE)!.click())
+  await settle()
+  expect(sheet(title)?.textContent).toBeUndefined()
+  expect(document.activeElement).toBe(trigger())
+})
+
+test("a server out of reach greys out Devices and Nodes, in the menu and the palette", async () => {
+  await mount("unreachable")
+  await openMenu()
+
+  expect([DEVICES, NODES].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true])
+  expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
+})
+
+test("the palette opens Devices and Nodes only while the server answers, and sets the theme", () => {
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock() }
+  const labels = (online: boolean) => settingsActions(shell, online).map((action) => action.label)
+  const themes = ["Theme: Light", "Theme: Dark", "Theme: System"]
+
+  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", ...themes])
+  expect(labels(false)).toEqual(themes)
+  settingsActions(shell, true).find((action) => action.label === "Open Nodes")!.run()
+  expect(shell.openNodes).toHaveBeenCalledTimes(1)
+  settingsActions(shell, false).find((action) => action.label === "Theme: Dark")!.run()
+  expect(localStorage.getItem(THEME_KEY)).toBe("dark")
+})

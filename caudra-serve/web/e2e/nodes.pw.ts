@@ -3,6 +3,8 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
+import { openSettings } from "./settings"
+
 const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link 'wss?:\/\/[^']+\/api\/link#v=1&[^']+'$/
 const EXPIRY = /^Expires in \d+:\d\d$/
@@ -13,9 +15,8 @@ test("the Nodes sheet lists what is linked and the Pair dialog mints a link comm
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
   const phone = info.project.name.startsWith("phone")
-  if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
-
-  await page.getByTestId("open-nodes").filter({ visible: true }).click()
+  await openSettings(page)
+  await page.getByTestId("open-nodes").click()
   const sheet = page.getByRole("dialog", { name: "Nodes", exact: true })
   await expect(sheet).toBeVisible()
   await expect(sheet.getByTestId("nodes-unavailable")).toHaveCount(0)

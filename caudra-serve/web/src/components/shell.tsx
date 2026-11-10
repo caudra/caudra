@@ -1,5 +1,5 @@
 import { createContext, useContext, type ComponentProps } from "react"
-import { KeyboardIcon, PlusIcon, SearchIcon } from "lucide-react"
+import { PlusIcon, SearchIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { useApp } from "@/store"
@@ -41,15 +41,6 @@ export function NewSessionButton(props: ShellButtonProps) {
   return (
     <Button variant="ghost" size="icon-sm" aria-label="New session" disabled={!online} {...props} onClick={newSession}>
       <PlusIcon />
-    </Button>
-  )
-}
-
-export function KeyboardShortcutsButton(props: ShellButtonProps) {
-  const { openHelp } = useShell()
-  return (
-    <Button variant="ghost" size="icon-sm" aria-label="Keyboard shortcuts" {...props} onClick={openHelp}>
-      <KeyboardIcon />
     </Button>
   )
 }

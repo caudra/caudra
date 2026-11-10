@@ -1,5 +1,11 @@
 import { useLayoutEffect, useRef } from "react"
 
+/** The button that opened the menu `element` is an item of. The item goes when its menu closes. */
+function menuTrigger(element: HTMLElement): HTMLElement | null {
+  const id = element.closest('[role="menu"]')?.getAttribute("aria-labelledby")
+  return id ? document.getElementById(id) : null
+}
+
 // Radix returns focus only to its own Trigger, so a dialog opened from state records its opener.
 // The layout effect reads it before the dialog moves focus inside. If focus already moved elsewhere,
 // such as to the composer a dialog action focused, it stays there.
@@ -7,7 +13,7 @@ export function useFocusReturn(open: boolean) {
   const opener = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
     if (open && document.activeElement instanceof HTMLElement)
-      opener.current = document.activeElement
+      opener.current = menuTrigger(document.activeElement) ?? document.activeElement
   }, [open])
   return (event: Event) => {
     const target = opener.current

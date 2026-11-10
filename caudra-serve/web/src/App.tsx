@@ -1,7 +1,7 @@
 import { ConnectionBanner } from "@/components/connection-banner"
-import { KeyboardShortcutsButton, NewSessionButton, SearchEverythingButton } from "@/components/shell"
+import { NewSessionButton, SearchEverythingButton } from "@/components/shell"
 import { Shortcuts } from "@/components/shortcuts"
-import { ThemePicker, useAppliedTheme } from "@/components/theme"
+import { useAppliedTheme } from "@/components/theme"
 import { PanelToggle, Workspace } from "@/components/workspace"
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -24,8 +24,6 @@ export function App() {
             <h1 className="mr-auto text-sm font-medium">Caudra</h1>
             <SearchEverythingButton />
             <NewSessionButton />
-            <KeyboardShortcutsButton className="max-md:hidden" />
-            <ThemePicker />
             <PanelToggle />
           </header>
           <ConnectionBanner />

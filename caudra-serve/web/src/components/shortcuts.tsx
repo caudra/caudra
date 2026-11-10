@@ -4,6 +4,7 @@ import { useRouter } from "@tanstack/react-router"
 import { useTabBindings } from "@/center/tab-menu"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
+import { settingsActions } from "@/components/settings-menu"
 import { ShellContext, type Shell } from "@/components/shell"
 import {
   Dialog,
@@ -220,9 +221,12 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         <Suspense fallback={null}>
           <Palette
             close={() => setPalette(false)}
-            actions={bindings
-              .filter((binding) => binding.run && binding.id !== "palette")
-              .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! }))}
+            actions={[
+              ...bindings
+                .filter((binding) => binding.run && binding.id !== "palette")
+                .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
+              ...settingsActions(shell, online),
+            ]}
           />
         </Suspense>
       )}

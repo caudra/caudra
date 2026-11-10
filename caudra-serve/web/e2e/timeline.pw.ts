@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { TIMELINE_PROMPT } from "./model"
+import { chooseTheme } from "./settings"
 
 const DIAGRAM_WAIT_MS = 15000
 const DONE_FILL = "rgb(46, 125, 50)"
@@ -106,8 +107,7 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   await expect(
     page.getByTestId("mermaid").getByRole("img", { name: "Diagram", exact: true })
   ).toBeVisible({ timeout: DIAGRAM_WAIT_MS })
-  await page.getByRole("combobox", { name: "Theme", exact: true }).click()
-  await page.getByRole("option", { name: "Dark", exact: true }).click()
+  await chooseTheme(page, "Dark")
   await expect(page.locator("html")).toHaveClass("dark")
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
   await expect(

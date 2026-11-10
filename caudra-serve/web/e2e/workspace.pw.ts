@@ -5,6 +5,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+import { chooseTheme, hideSidebarSheet, openSettings } from "./settings"
 
 const AA_TEXT = 4.5
 const AA_NON_TEXT = 3
@@ -125,8 +126,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await expect(page.getByTestId("terminal-screen")).not.toBeVisible()
   if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
-  await page.getByRole("combobox", { name: "Theme", exact: true }).click()
-  await page.getByRole("option", { name: "Dark", exact: true }).click()
+  await chooseTheme(page, "Dark")
   await expect(page.locator("html")).toHaveClass("dark")
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}.png`), animations: "disabled" })
   await page.getByTestId("prompt").focus()
@@ -134,12 +134,12 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.keyboard.press("Control+n")
   await expect(page.getByTestId("prompt")).toHaveValue("?")
   await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).not.toBeVisible()
-  if (phone) await expect(page.getByRole("button", { name: "Keyboard shortcuts", exact: true })).toBeHidden()
-  else {
-    await page.getByRole("button", { name: "Keyboard shortcuts", exact: true }).click()
-    await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
-    await page.keyboard.press("Escape")
-  }
+  await openSettings(page)
+  await page.getByRole("menuitem", { name: /^Keyboard shortcuts/ }).click()
+  await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeFocused()
+  await hideSidebarSheet(page)
   await page.getByTestId("prompt").fill("")
   await page.getByRole("heading", { name: "Caudra", exact: true }).click()
   await page.keyboard.press("?")

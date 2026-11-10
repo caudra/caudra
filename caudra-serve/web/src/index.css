@@ -198,7 +198,7 @@ button, [role="button"] { touch-action: manipulation; }
   button, [role="button"] { min-width: 44px; }
   input, textarea, select { font-size: 16px; }
   [data-slot="sidebar-group-label"] { height: 44px; }
-  [data-slot="select-item"], [data-slot="dropdown-menu-item"],
+  [data-slot="select-item"], [data-slot="dropdown-menu-item"], [data-slot="dropdown-menu-radio-item"],
   [data-slot="sidebar-menu-sub-button"] { min-height: 44px; }
   summary { min-height: 44px; padding-block: 10px; }
   [data-slot="sidebar-group-action"] { top: 8px; right: 8px; }

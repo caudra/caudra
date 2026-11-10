@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { chooseTheme } from "./settings"
 
 const ORIGINAL = "export const greeting = 'Hello workbench'\n"
 const EDITED = "export const greeting = 'Edited in the browser'\n"
@@ -152,8 +153,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await expect(diff.locator("diffs-container")).toContainText("Changed by the agent")
   if (info.project.name === "desktop") { await page.getByRole("button", { name: "Split", exact: true }).click(); await expect(page.getByRole("button", { name: "Unified", exact: true })).toBeVisible() }
   else await expect(page.getByRole("button", { name: "Split", exact: true })).not.toBeVisible()
-  await page.getByRole("combobox", { name: "Theme", exact: true }).click()
-  await page.getByRole("option", { name: "Dark", exact: true }).click()
+  await chooseTheme(page, "Dark")
   await expect(diff.locator("diffs-container [data-diff-type]")).toBeVisible()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-workbench-diff.png`), animations: "disabled" })
   await page.goto(`${session}?panel=changes`)

@@ -1,0 +1,117 @@
+import { useRef } from "react"
+import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, SettingsIcon } from "lucide-react"
+
+import { useShell, type Shell } from "@/components/shell"
+import { setTheme, THEMES, useTheme, type Theme } from "@/components/theme"
+import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { SHELL_KEYS } from "@/lib/keybindings"
+import { serverVersion } from "@/lib/server-status"
+import type { PaletteAction } from "@/palette/palette"
+import { useApp } from "@/store"
+
+export const SETTINGS = "Settings"
+
+/** What the settings menu does, for the palette. A server out of reach lists no devices or nodes. */
+export function settingsActions(shell: Shell, online: boolean): PaletteAction[] {
+  return [
+    ...(online
+      ? [
+          { id: "devices", label: "Open Devices", run: shell.openDevices },
+          { id: "nodes", label: "Open Nodes", run: shell.openNodes },
+        ]
+      : []),
+    ...THEMES.map(([theme, label]) => ({ id: `theme-${theme}`, label: `Theme: ${label}`, run: () => setTheme(theme) })),
+  ]
+}
+
+/** The page's settings and the server's administration, behind one button. `iconOnly` is the
+ * button of the collapsed sidebar. */
+export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
+  const { openHelp, openDevices, openNodes } = useShell()
+  const online = useApp((state) => state.connection === "online")
+  const version = useApp(serverVersion)
+  const theme = useTheme()
+  const opening = useRef(false)
+  const opens = (dialog: () => void) => () => {
+    opening.current = true
+    dialog()
+  }
+  return (
+    <DropdownMenu>
+      {iconOnly ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" aria-label={SETTINGS} data-testid="settings">
+                <SettingsIcon />
+              </Button>
+            </DropdownMenuTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="right">{SETTINGS}</TooltipContent>
+        </Tooltip>
+      ) : (
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            aria-label={SETTINGS}
+            className="h-10 w-full justify-start rounded-none px-3 font-normal"
+            data-testid="settings"
+          >
+            <SettingsIcon />
+            {SETTINGS}
+            <span className="ml-auto truncate text-xs text-muted-foreground" data-testid="server-version">
+              {version}
+            </span>
+          </Button>
+        </DropdownMenuTrigger>
+      )}
+      <DropdownMenuContent
+        side={iconOnly ? "right" : "top"}
+        align={iconOnly ? "end" : "start"}
+        className="min-w-56"
+        onCloseAutoFocus={(event) => {
+          // The dialog an item opened has the keyboard, and returns it to the trigger when it closes.
+          if (opening.current) event.preventDefault()
+          opening.current = false
+        }}
+      >
+        <DropdownMenuLabel>Theme</DropdownMenuLabel>
+        <DropdownMenuRadioGroup aria-label="Theme" value={theme} onValueChange={(value) => setTheme(value as Theme)}>
+          {THEMES.map(([value, label]) => (
+            <DropdownMenuRadioItem key={value} value={value}>
+              {label}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={opens(openHelp)}>
+          <KeyboardIcon />
+          Keyboard shortcuts
+          <DropdownMenuShortcut>{SHELL_KEYS.help}</DropdownMenuShortcut>
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(openDevices)} data-testid="open-devices">
+          <MonitorSmartphoneIcon />
+          Devices…
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
+          <NetworkIcon />
+          Nodes…
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel className="font-normal">{version}</DropdownMenuLabel>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
