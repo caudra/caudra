@@ -931,6 +931,7 @@ dependencies = [
  "serde_json",
  "similar",
  "smol",
+ "strum",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

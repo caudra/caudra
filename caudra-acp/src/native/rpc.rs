@@ -1,0 +1,896 @@
+//! The control RPC's wire types: what a native client asks of a session, and what the host
+//! answers.
+//!
+//! A request carries intent only: ids, names, paths, expected revisions and the text a person
+//! wrote. It never carries a provider, a model, an MCP handle, a lease, an `Instant` or a
+//! channel; the host resolves those from its own config. Who asks is never on the wire either:
+//! the host stamps the attachment's controller on every request that names one.
+//!
+//! Every request has an [`OperationId`] its client picked, which the reply repeats. Ids only
+//! grow, so the host refuses one it has seen and never runs an operation twice.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use caudra_agent::native::{Project, WireSelectedMode};
+use caudra_agent::session::changes::{ConversationMove, RestoreReport};
+use caudra_agent::session::control::{
+    AsideAdmission, AsideRefusal, CancelOutcome, ControlError, ForkDraft, GoalAdmission,
+    ModeSelected, QueueDraft, QueueOutcome, QueueReceipt, QueueRefusal, QueueRemoval,
+    QueueWithdrawal, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel, TaskSwitched,
+};
+use caudra_agent::session::snapshot::SelectedMode;
+use caudra_agent::session_fork::BeforePrompt;
+use caudra_agent::{CommitRef, Mention, PromptAdmission, QueueItemId, TaskCard};
+use caudra_config::CacheWarmingMode;
+use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
+use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
+use serde::{Deserialize, Serialize};
+
+/// The id a client gives a request, unique and growing over every link it opens to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OperationId(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireRequest {
+    pub op: OperationId,
+    pub operation: WireOperation,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireReply {
+    pub op: OperationId,
+    pub result: WireResult,
+}
+
+pub type WireResult = Result<WireOutcome, WireControlError>;
+
+/// What a controller composed, which the host resolves against its own workspace.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WirePrompt {
+    pub text: String,
+    pub message_id: Option<CaudraId>,
+    pub images: Vec<ImageSource>,
+    pub mentions: Vec<Mention>,
+    pub commits: Vec<CommitRef>,
+    pub paste_ranges: Vec<Range<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireOperation {
+    /// How an operation a dropped link left unanswered ended, answered once it has.
+    Status {
+        of: OperationId,
+    },
+    SetModel {
+        spec: String,
+    },
+    SetMode {
+        mode: StoredMode,
+    },
+    SetThinking {
+        thinking: String,
+    },
+    SetFast {
+        fast: bool,
+    },
+    Rewind {
+        message: Option<CaudraId>,
+    },
+    Revert {
+        item_id: CaudraId,
+        mode: WireRestoreMode,
+    },
+    Unrevert,
+    /// Forks the session into one the host runs.
+    Fork {
+        item_id: Option<CaudraId>,
+    },
+    Transition {
+        transition: WireTransition,
+    },
+    AsideStart {
+        task_id: Option<String>,
+        kind: WireAsideKind,
+        header: String,
+        prompt: WirePrompt,
+    },
+    AsideStop {
+        run_id: u64,
+    },
+    AsideForget {
+        task_id: Option<String>,
+        clarifying: bool,
+    },
+    GoalSet {
+        condition: String,
+    },
+    GoalClear,
+    GoalLimit {
+        limit: u32,
+    },
+    Autopilot {
+        request: WireAutopilotRequest,
+    },
+    GuideTask {
+        task_id: String,
+        prompt: WirePrompt,
+        interrupt: bool,
+    },
+    RunLearner,
+    RetryNow {
+        task_id: Option<String>,
+    },
+    SwitchConversation {
+        task_id: Option<String>,
+        model: Option<String>,
+        thinking: Option<String>,
+    },
+    SwitchTask {
+        task_id: String,
+        model: Option<String>,
+        thinking: Option<String>,
+    },
+    Compact,
+    Run {
+        command: WireAgentCommand,
+    },
+    CancelRun {
+        run_id: Option<u64>,
+    },
+    SetTitle {
+        title: String,
+    },
+    Answer {
+        request_id: String,
+        payload: String,
+    },
+    /// Has the session take up the host's settings as they stand.
+    ReloadSettings,
+    CommitSelection {
+        spec: String,
+        thinking: String,
+        fast: bool,
+    },
+    Mcp {
+        command: WireMcpCommand,
+    },
+    AutomationSignal {
+        signal: WireAutomationSignal,
+    },
+    ClientSpend {
+        spend: WireClientSpend,
+    },
+    /// Runs the action a live tool buffer offers, on the host.
+    BufferAction {
+        buffer_id: u64,
+        action: String,
+        row: usize,
+    },
+    QueueWithdraw,
+    QueueSubmit {
+        prompt: WirePrompt,
+        admission: PromptAdmission,
+    },
+    QueueCompact {
+        message_id: CaudraId,
+    },
+    QueueEdit {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+        prompt: WirePrompt,
+    },
+    QueueBeginEdit {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+    },
+    QueueFinishEdit {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+        prompt: WirePrompt,
+    },
+    QueueCancelEdit {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+    },
+    QueueMove {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+        up: bool,
+    },
+    QueueRemove {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+    },
+    QueueSetAdmission {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+        admission: PromptAdmission,
+    },
+    QueuePause {
+        paused: bool,
+    },
+    QueueSetDelivery {
+        together: bool,
+        expected_revision: Option<u64>,
+    },
+    QueueHold {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireRestoreMode {
+    Conversation,
+    Files,
+    Both,
+}
+
+impl From<WireRestoreMode> for RestoreMode {
+    fn from(mode: WireRestoreMode) -> Self {
+        match mode {
+            WireRestoreMode::Conversation => Self::Conversation,
+            WireRestoreMode::Files => Self::Files,
+            WireRestoreMode::Both => Self::Both,
+        }
+    }
+}
+
+/// A move in place, by what the host resolves it from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireTransition {
+    Profile { name: String },
+    Rebind { cwd: PathBuf },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireAsideKind {
+    Question,
+    NewThread,
+    CatchUp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireAutopilotRequest {
+    Engage { goal: Option<String> },
+    EngageOwningGoal,
+    Stop { by: AutopilotStopper },
+    Settle { seq: u32, outcome: DecisionOutcome },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireAgentCommand {
+    Cancel { run_id: u64 },
+    CancelAll,
+    CancelSubagent { tool_use_id: String },
+    RetryNow,
+    CacheWarming { mode: CacheWarmingMode },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireMcpCommand {
+    Toggle { server: String, enabled: bool },
+    Reconnect { server: String },
+    TrustOnce { server: String },
+    TrustProject { server: String },
+    Reject { server: String },
+}
+
+/// What a person at a controller tells the session's automations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireAutomationSignal {
+    HumanInput,
+    Pause,
+}
+
+/// What a controller spent for the session outside its runs, as `/extract` does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireClientSpend {
+    pub provider: String,
+    pub account: Option<String>,
+    pub model: String,
+    pub usage: TokenUsage,
+    pub cost: Option<f64>,
+    pub billing: Billing,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireOutcome {
+    Done,
+    Flag {
+        value: bool,
+    },
+    Status {
+        status: WireOperationStatus,
+    },
+    Model {
+        model: WireSessionModel,
+    },
+    ModeSelected {
+        mode: WireSelectedMode,
+        model: WireSessionModel,
+    },
+    Thinking {
+        thinking: String,
+    },
+    Restored(Box<WireRestored>),
+    Forked {
+        session: CaudraId,
+        draft: Option<WireDraft>,
+        warning: Option<String>,
+    },
+    Transitioned {
+        boundary_run_id: u64,
+        rewrite_generation: u64,
+    },
+    Aside {
+        admission: WireAsideAdmission,
+    },
+    Goal {
+        admission: WireGoalAdmission,
+    },
+    GoalCleared {
+        condition: Option<String>,
+    },
+    Autopilot {
+        engaged: bool,
+        goal: Option<WireGoalAdmission>,
+    },
+    TaskGuided {
+        task_id: String,
+        state: WireTaskGuideState,
+    },
+    TaskSwitched {
+        switched: WireTaskSwitched,
+    },
+    Cancel {
+        outcome: WireCancelOutcome,
+    },
+    QueueAdmission {
+        outcome: WireQueueOutcome,
+        sequence: u64,
+    },
+    QueueWithdrawal {
+        revision: u64,
+        removed: Vec<WireQueueRemoval>,
+    },
+    QueueDraft {
+        draft: Option<WireDraft>,
+    },
+    QueueRemoved {
+        removed: Option<WireQueueRemoval>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireOperationStatus {
+    Settled {
+        result: Box<WireResult>,
+    },
+    /// The host holds no record of it: it never arrived, or was settled so long ago that the
+    /// host forgot it.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSessionModel {
+    pub spec: String,
+    pub thinking: String,
+    pub fast: bool,
+}
+
+impl From<SessionModel> for WireSessionModel {
+    fn from(model: SessionModel) -> Self {
+        let SessionModel {
+            model,
+            thinking,
+            fast,
+        } = model;
+        Self {
+            spec: model.spec(),
+            thinking: thinking.to_string(),
+            fast,
+        }
+    }
+}
+
+impl From<ModeSelected> for WireOutcome {
+    fn from(selected: ModeSelected) -> Self {
+        let ModeSelected { mode, model } = selected;
+        Self::ModeSelected {
+            mode: SelectedMode::from(&mode).project(),
+            model: model.into(),
+        }
+    }
+}
+
+/// A restore's answer, with what it left for the controller that asked to follow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireRestored {
+    pub outcome: WireRestoreOutcome,
+    pub report: Option<WireRestoreReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireRestoreOutcome {
+    Applied,
+    Rewound { before: WireBeforePrompt },
+    Preview,
+    Unchanged,
+    Refused { refusal: WireRestoreRefusal },
+}
+
+impl From<RestoreOutcome> for WireRestoreOutcome {
+    fn from(outcome: RestoreOutcome) -> Self {
+        match outcome {
+            RestoreOutcome::Applied => Self::Applied,
+            RestoreOutcome::Rewound(before) => Self::Rewound {
+                before: (*before).into(),
+            },
+            RestoreOutcome::Preview => Self::Preview,
+            RestoreOutcome::Unchanged => Self::Unchanged,
+            RestoreOutcome::Refused(refusal) => Self::Refused {
+                refusal: refusal.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireBeforePrompt {
+    pub message: CaudraId,
+    pub head: Option<CaudraId>,
+    pub first: CaudraId,
+    pub text: String,
+    pub images: Vec<ImageSource>,
+    pub documents: Vec<DocumentSource>,
+}
+
+impl From<BeforePrompt> for WireBeforePrompt {
+    fn from(before: BeforePrompt) -> Self {
+        let BeforePrompt {
+            message,
+            head,
+            first,
+            text,
+            images,
+            documents,
+        } = before;
+        Self {
+            message,
+            head,
+            first,
+            text,
+            images,
+            documents,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireRestoreRefusal {
+    Busy,
+    Target { detail: String },
+    Files { detail: String },
+    Unsettled { detail: String },
+    History { detail: String },
+}
+
+impl From<RestoreRefusal> for WireRestoreRefusal {
+    fn from(refusal: RestoreRefusal) -> Self {
+        match refusal {
+            RestoreRefusal::Busy => Self::Busy,
+            RestoreRefusal::Target(detail) => Self::Target { detail },
+            RestoreRefusal::Files(detail) => Self::Files { detail },
+            RestoreRefusal::Unsettled(detail) => Self::Unsettled { detail },
+            RestoreRefusal::History(detail) => Self::History { detail },
+        }
+    }
+}
+
+/// What a restore left for the controller that asked for it to follow: where the conversation
+/// stands, the revert it stands in, and what the person is told.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireRestoreReport {
+    pub notice: Option<String>,
+    pub files_moved: bool,
+    pub history_head: Option<CaudraId>,
+    pub pending_revert: Option<PendingConversationRevert>,
+    pub conversation: Option<WireConversationMove>,
+}
+
+impl From<RestoreReport> for WireRestoreReport {
+    fn from(report: RestoreReport) -> Self {
+        let RestoreReport {
+            notice,
+            files_moved,
+            history_head,
+            pending_revert,
+            conversation,
+        } = report;
+        Self {
+            notice,
+            files_moved,
+            history_head,
+            pending_revert,
+            conversation: conversation.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireConversationMove {
+    pub head: Option<CaudraId>,
+    pub pending: Option<PendingConversationRevert>,
+    pub draft: Option<WireDraft>,
+}
+
+impl From<ConversationMove> for WireConversationMove {
+    fn from(moved: ConversationMove) -> Self {
+        let ConversationMove {
+            head,
+            pending,
+            draft,
+        } = moved;
+        Self {
+            head,
+            pending,
+            draft: draft.map(|(text, images)| WireDraft {
+                text,
+                images,
+                paste_ranges: Vec::new(),
+            }),
+        }
+    }
+}
+
+/// A prompt handed back to the composer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireDraft {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+    pub paste_ranges: Vec<Range<usize>>,
+}
+
+impl From<ForkDraft> for WireDraft {
+    fn from(draft: ForkDraft) -> Self {
+        let ForkDraft { text, images } = draft;
+        Self {
+            text,
+            images,
+            paste_ranges: Vec::new(),
+        }
+    }
+}
+
+impl From<QueueDraft> for WireDraft {
+    fn from(draft: QueueDraft) -> Self {
+        let QueueDraft {
+            text,
+            images,
+            paste_ranges,
+        } = draft;
+        Self {
+            text,
+            images,
+            paste_ranges,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireAsideAdmission {
+    /// The answer streams as the session's aside events for `run_id`.
+    Started {
+        run_id: u64,
+    },
+    Busy,
+    Unready,
+    Refused {
+        refusal: WireAsideRefusal,
+    },
+}
+
+impl From<AsideAdmission> for WireAsideAdmission {
+    fn from(admission: AsideAdmission) -> Self {
+        match admission {
+            AsideAdmission::Started { run_id, .. } => Self::Started { run_id },
+            AsideAdmission::Busy => Self::Busy,
+            AsideAdmission::Unready => Self::Unready,
+            AsideAdmission::Refused(refusal) => Self::Refused {
+                refusal: refusal.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireAsideRefusal {
+    NoConversation,
+    Unreadable { detail: String },
+    NothingToCatchUp,
+    FrontEndOnly,
+}
+
+impl From<AsideRefusal> for WireAsideRefusal {
+    fn from(refusal: AsideRefusal) -> Self {
+        match refusal {
+            AsideRefusal::NoConversation => Self::NoConversation,
+            AsideRefusal::Unreadable(detail) => Self::Unreadable { detail },
+            AsideRefusal::NothingToCatchUp => Self::NothingToCatchUp,
+            AsideRefusal::FrontEndOnly => Self::FrontEndOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireGoalAdmission {
+    Started { run_id: u64 },
+    Pending,
+    Refused { refusal: WireQueueRefusal },
+}
+
+impl From<GoalAdmission> for WireGoalAdmission {
+    fn from(admission: GoalAdmission) -> Self {
+        match admission {
+            GoalAdmission::Started { run_id } => Self::Started { run_id },
+            GoalAdmission::Pending => Self::Pending,
+            GoalAdmission::Refused(refusal) => Self::Refused {
+                refusal: refusal.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireQueueRefusal {
+    PlanChoice,
+    Closed,
+    Held,
+    Busy,
+    AdmissionBlocked { reason: String },
+}
+
+impl From<QueueRefusal> for WireQueueRefusal {
+    fn from(refusal: QueueRefusal) -> Self {
+        match refusal {
+            QueueRefusal::PlanChoice => Self::PlanChoice,
+            QueueRefusal::Closed => Self::Closed,
+            QueueRefusal::Held => Self::Held,
+            QueueRefusal::Busy => Self::Busy,
+            QueueRefusal::AdmissionBlocked(reason) => Self::AdmissionBlocked { reason },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireQueueOutcome {
+    Started { id: QueueItemId, run_id: u64 },
+    Queued { id: QueueItemId, position: usize },
+    Steered { id: QueueItemId, position: usize },
+    Replaced { id: QueueItemId, run_id: u64 },
+    Refused { refusal: WireQueueRefusal },
+}
+
+impl From<QueueOutcome> for WireQueueOutcome {
+    fn from(outcome: QueueOutcome) -> Self {
+        match outcome {
+            QueueOutcome::Started { id, run_id } => Self::Started { id, run_id },
+            QueueOutcome::Queued(QueueReceipt { id, position }) => Self::Queued { id, position },
+            QueueOutcome::Steered(QueueReceipt { id, position }) => Self::Steered { id, position },
+            QueueOutcome::Replaced { id, run_id } => Self::Replaced { id, run_id },
+            QueueOutcome::Refused(refusal) => Self::Refused {
+                refusal: refusal.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireQueueRemoval {
+    pub id: QueueItemId,
+    pub message_id: Option<CaudraId>,
+}
+
+impl From<QueueRemoval> for WireQueueRemoval {
+    fn from(removal: QueueRemoval) -> Self {
+        let QueueRemoval { id, message_id } = removal;
+        Self { id, message_id }
+    }
+}
+
+impl From<QueueWithdrawal> for WireOutcome {
+    fn from(withdrawal: QueueWithdrawal) -> Self {
+        let QueueWithdrawal { revision, removed } = withdrawal;
+        Self::QueueWithdrawal {
+            revision,
+            removed: removed.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireTaskGuideState {
+    Managed {
+        state: String,
+    },
+    LiveSubagent,
+    /// The guidance continues a stopped task under `call_id`, its admission settled.
+    Continuing {
+        call_id: String,
+        admitted: Result<Box<TaskCard>, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireTaskSwitched {
+    Live,
+    Retargeted { spec: Box<StoredSubagentTaskSpec> },
+}
+
+impl From<TaskSwitched> for WireTaskSwitched {
+    fn from(switched: TaskSwitched) -> Self {
+        match switched {
+            TaskSwitched::Live => Self::Live,
+            TaskSwitched::Retargeted(spec) => Self::Retargeted {
+                spec: Box::new(spec),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireCancelOutcome {
+    Cancelled { run_id: u64 },
+    Stale { current: Option<u64> },
+    NotIssued,
+    Idle,
+}
+
+impl From<CancelOutcome> for WireCancelOutcome {
+    fn from(outcome: CancelOutcome) -> Self {
+        match outcome {
+            CancelOutcome::Cancelled { run_id } => Self::Cancelled { run_id },
+            CancelOutcome::Stale { current } => Self::Stale { current },
+            CancelOutcome::NotIssued => Self::NotIssued,
+            CancelOutcome::Idle => Self::Idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireControlError {
+    #[error("The session has ended")]
+    Closed,
+    #[error("This session runtime cannot {capability}")]
+    Unsupported { capability: String },
+    #[error("A session request is already being handled")]
+    Reentrant,
+    #[error("session {session_id} has active or queued work")]
+    Busy { session_id: CaudraId },
+    #[error("The worktree this session works in is being removed")]
+    BeingRemoved,
+    #[error("The session changed before task control began")]
+    StaleTask,
+    #[error("The queue changed from revision {expected} to {actual}")]
+    StaleQueue { expected: u64, actual: u64 },
+    #[error("Queued prompt {id} is being edited")]
+    QueueEditing { id: QueueItemId },
+    #[error("{message}")]
+    Failed { message: String },
+    /// The host refused the request before the session saw it.
+    #[error("{message}")]
+    Refused { message: String },
+    /// The request reused an id the host already took, so it did not run again.
+    #[error("operation {} was already taken", op.0)]
+    Duplicate { op: OperationId },
+}
+
+impl From<ControlError> for WireControlError {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::Closed => Self::Closed,
+            ControlError::Unsupported(capability) => Self::Unsupported {
+                capability: capability.to_string(),
+            },
+            ControlError::Reentrant => Self::Reentrant,
+            ControlError::Busy { session_id } => Self::Busy { session_id },
+            ControlError::BeingRemoved => Self::BeingRemoved,
+            ControlError::StaleTask => Self::StaleTask,
+            ControlError::StaleQueue { expected, actual } => Self::StaleQueue { expected, actual },
+            ControlError::QueueEditing { id } => Self::QueueEditing { id },
+            error @ (ControlError::Failed(_)
+            | ControlError::Title(_)
+            | ControlError::Guide(_)
+            | ControlError::Rewind(_)
+            | ControlError::Workflow(_)
+            | ControlError::Automation(_)) => Self::Failed {
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const NOTICE: &str = "Reverted 2 files";
+    const DRAFT: &str = "the prompt handed back";
+
+    fn pending() -> PendingConversationRevert {
+        PendingConversationRevert {
+            original_head: Some(CaudraId::generate()),
+            target_head: Some(CaudraId::generate()),
+            file_status: Some(json!({ "pending": 1 })),
+        }
+    }
+
+    /// Every field of a restore report reaches the wire, and reads back as sent.
+    #[test]
+    fn a_restore_report_projects_every_field() {
+        let (head, moved_head) = (CaudraId::generate(), CaudraId::generate());
+        let report = RestoreReport {
+            notice: Some(NOTICE.into()),
+            files_moved: true,
+            history_head: Some(head),
+            pending_revert: Some(pending()),
+            conversation: Some(ConversationMove {
+                head: Some(moved_head),
+                pending: Some(pending()),
+                draft: Some((DRAFT.into(), Vec::new())),
+            }),
+        };
+        let expected = WireRestoreReport {
+            notice: report.notice.clone(),
+            files_moved: true,
+            history_head: Some(head),
+            pending_revert: report.pending_revert.clone(),
+            conversation: Some(WireConversationMove {
+                head: Some(moved_head),
+                pending: report
+                    .conversation
+                    .as_ref()
+                    .and_then(|moved| moved.pending.clone()),
+                draft: Some(WireDraft {
+                    text: DRAFT.into(),
+                    images: Vec::new(),
+                    paste_ranges: Vec::new(),
+                }),
+            }),
+        };
+
+        let wire = WireRestoreReport::from(report);
+        assert_eq!(wire, expected);
+        let sent = serde_json::to_vec(&wire).expect("a report serializes");
+        let read: WireRestoreReport = serde_json::from_slice(&sent).expect("a report decodes");
+        assert_eq!(read, expected);
+    }
+}
