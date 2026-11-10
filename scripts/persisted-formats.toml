@@ -323,6 +323,11 @@ const = "PRE_PID_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_CHANGED_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
 path = "src/cmd/node/e2e.rs"
 const = "PROTOCOL_VERSION"
 reason = "Test harness, compiled only under cfg(test)"
