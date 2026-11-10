@@ -1,10 +1,11 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test"
 import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import type { CommitRequest, GitRefs, GitStatus } from "../schema"
 import { CHANGES_VIEW } from "./file-view"
+import { SPLIT_LAYOUT } from "."
 import { mountSourceControl, unmountAll } from "./testing"
 
 const STATUS: GitStatus = {
@@ -22,8 +23,15 @@ const COMMAND = { stdout: "", stderr: "", truncated: false }
 const MESSAGE = "fix: the thing"
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const RENAME = { path: "src/b.ts", from: "src/a.ts", status: "R" as const }
+const DISCARD_TITLE = "Discard changes from disk?"
+const STORED_SPLIT = `react-resizable-panels:${SPLIT_LAYOUT}`
+const SAVED_CHANGES_SIZE = 30
+const VIEWPORT_PX = 600
+const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 
+beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => VIEWPORT_PX }) })
 afterEach(() => { unmountAll(); localStorage.clear() })
+afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
 async function mount(status: GitStatus) {
   const client = {
@@ -31,6 +39,7 @@ async function mount(status: GitStatus) {
     graph: () => new Promise(() => undefined),
     stashes: async () => ({ stashes: [] }),
     stage: mock(async (_paths: string[]) => undefined),
+    unstage: mock(async (_paths: string[]) => undefined),
     commit: mock(async (_request: CommitRequest) => COMMAND),
     createBranch: mock(async (_name: string, _from?: string) => COMMAND),
   }
@@ -41,6 +50,23 @@ const region = (name: string) => document.querySelector<HTMLElement>(`section[ar
 const button = (name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)
 const commitButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("button[type=submit]")].find(element => element.textContent === label)!
 const option = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(element => element.textContent?.startsWith(label))!
+
+/** The focused row by its label, its title, or else its text. */
+function focused(): string | null {
+  const element = document.activeElement!
+  return element.getAttribute("aria-label") ?? element.getAttribute("title") ?? element.textContent
+}
+
+async function press(key: string, init: KeyboardEventInit = {}) {
+  await act(async () => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, ...init }))
+    await new Promise(resolve => requestAnimationFrame(resolve))
+  })
+}
+
+async function focusFirstRow() {
+  await act(async () => document.querySelector<HTMLElement>('[data-row][tabindex="0"]')!.focus())
+}
 
 function type(text: string) {
   const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Commit message"]')!
@@ -166,4 +192,93 @@ test("Create new branch from… picks a tag, then names the branch", async () =>
   await act(async () => name.form!.requestSubmit())
 
   expect(client.createBranch).toHaveBeenCalledWith(BRANCH, TAG)
+})
+
+test("one row takes Tab, and arrows, Home and End move it through headers, folders and files", async () => {
+  await mount(STATUS)
+  expect(document.querySelectorAll('[data-row][tabindex="0"]')).toHaveLength(1)
+  await focusFirstRow()
+  expect(focused()).toBe("Staged Changes")
+
+  await press("ArrowDown")
+  expect(focused()).toBe("Git status M a.ts")
+  await press("End")
+  expect(focused()).toBe("Git status U notes.txt")
+  await press("ArrowUp")
+  expect(focused()).toBe("Git status M src/app/main.ts")
+  await press("Home")
+  expect(focused()).toBe("Staged Changes")
+  expect(document.querySelectorAll('[data-row][tabindex="0"]')).toHaveLength(1)
+})
+
+test("Left folds a folder or group and moves from a file to its parent; Right unfolds, then moves in", async () => {
+  await mount(STATUS)
+  await focusFirstRow()
+  await press("End")
+  await press("ArrowUp")
+
+  await press("ArrowLeft")
+  expect(focused()).toBe("src/app")
+  await press("ArrowLeft")
+  expect(button("Git status M src/app/main.ts")).toBeNull()
+  await press("ArrowRight")
+  expect(button("Git status M src/app/main.ts")).not.toBeNull()
+  await press("ArrowRight")
+  expect(focused()).toBe("Git status M src/app/main.ts")
+
+  await press("ArrowLeft")
+  await press("ArrowLeft")
+  await press("ArrowLeft")
+  expect(focused()).toBe("Changes")
+  await press("ArrowLeft")
+  expect(button("Git status U notes.txt")).toBeNull()
+})
+
+test("Enter opens a file's diff and Alt+Enter opens the file and reveals it", async () => {
+  const { store } = await mount(STATUS)
+  await focusFirstRow()
+  await press("ArrowDown")
+
+  await press("Enter")
+  const diff = { kind: "diff" as const, ...WORKTREE, path: "a.ts", target: "staged" as const }
+  expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+
+  await press("Enter", { altKey: true })
+  const file = { kind: "file" as const, ...WORKTREE, path: "a.ts" }
+  expect(store.getState().center.tabs[tabId(file)]).toEqual(file)
+  expect(store.getState().revealPath[worktreeKey(WORKTREE)]?.path).toBe("a.ts")
+})
+
+test("Space stages a file or a whole group and unstages a staged file", async () => {
+  const { client } = await mount(STATUS)
+  await focusFirstRow()
+
+  await press("ArrowDown")
+  await press(" ")
+  expect(client.unstage).toHaveBeenCalledWith(["a.ts"])
+  await press("ArrowDown")
+  await press(" ")
+  expect(client.stage).toHaveBeenCalledWith(["src/app/main.ts", "notes.txt"])
+  await press("End")
+  await press(" ")
+  expect(client.stage).toHaveBeenLastCalledWith(["notes.txt"])
+})
+
+test("Delete asks before discarding a change, and leaves a staged one alone", async () => {
+  await mount(STATUS)
+  await focusFirstRow()
+
+  await press("ArrowDown")
+  await press("Delete")
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  await press("End")
+  await press("Delete")
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain(DISCARD_TITLE)
+})
+
+test("the split between Changes and the Graph comes back as it was saved", async () => {
+  localStorage.setItem(STORED_SPLIT, JSON.stringify({ changes: SAVED_CHANGES_SIZE, graph: 100 - SAVED_CHANGES_SIZE }))
+  await mount(STATUS)
+
+  expect(document.querySelector<HTMLElement>('[data-panel][id="changes"]')!.style.flexGrow).toBe(String(SAVED_CHANGES_SIZE))
 })

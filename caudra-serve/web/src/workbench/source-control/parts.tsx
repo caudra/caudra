@@ -4,6 +4,7 @@ import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useTouchTargets } from "@/hooks/use-mobile"
 import type { ChangeRow, Status } from "./model"
 import type { GitRunner } from "./use-git"
 
@@ -14,6 +15,11 @@ export const ON_HOVER = "flex shrink-0 items-center [@media(hover:hover)]:opacit
 export const ROW = "group/row flex min-h-[22px] items-center pr-1 hover:bg-accent focus-within:bg-accent"
 /** How far each level of a file tree indents its rows, in pixels. */
 export const INDENT = 8
+/** The height of a file tree row, which its 24px action buttons set. */
+const ROW_HEIGHT = 24
+/** Rows where `index.css` makes every button at least 44px tall. */
+const TOUCH_ROW_HEIGHT = 44
+const TREE_MOVES = new Map<string, number | "first" | "last">([["ArrowDown", 1], ["ArrowUp", -1], ["Home", "first"], ["End", "last"]])
 
 const STATUS_TONE: Record<Status, string> = {
   M: "text-(--git-modified)",
@@ -34,6 +40,17 @@ export function Action({ label, reason, children, className, disabled, ...props 
     </TooltipTrigger>
     <TooltipContent>{reason ?? label}</TooltipContent>
   </Tooltip>
+}
+
+/** The height of a virtualized file tree's rows, taller on touch screens. */
+export function useRowHeight(): number {
+  return useTouchTargets() ? TOUCH_ROW_HEIGHT : ROW_HEIGHT
+}
+
+/** Where an arrow, Home or End key moves focus from row `index` of `count`, or null for another key. */
+export function treeMove(key: string, index: number, count: number): number | null {
+  const move = TREE_MOVES.get(key)
+  return move === undefined ? null : move === "first" ? 0 : move === "last" ? count - 1 : index + move
 }
 
 export function StatusLetter({ status }: { status: Status }) {

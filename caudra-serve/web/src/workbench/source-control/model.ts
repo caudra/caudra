@@ -52,6 +52,42 @@ export function changeRows(entries: readonly GitEntry[], tree: boolean, closed: 
   return rows
 }
 
+export type ChangeLine =
+  | { kind: "group"; key: string; group: GroupKey; label: string; entries: GitEntry[]; paths: string[]; open: boolean }
+  | { kind: "change"; key: string; group: GroupKey; row: ChangeRow }
+
+/** The Changes list: each group's header, with its rows under it while it is
+ * open. Merge Changes and Staged Changes show only when they have files. */
+export function changeLines(status: GitStatus, tree: boolean, collapsed: ReadonlySet<GroupKey>, closed: Partial<Record<GroupKey, ReadonlySet<string>>>): ChangeLine[] {
+  return GROUPS.flatMap(({ key: group, label }): ChangeLine[] => {
+    const entries = groupEntries(status, group)
+    if (group !== "unstaged" && entries.length === 0) return []
+    const open = !collapsed.has(group)
+    const rows = open ? changeRows(entries, tree, closed[group] ?? new Set()) : []
+    return [
+      { kind: "group", key: group, group, label, entries, paths: entries.flatMap(changePaths), open },
+      ...rows.map(row => ({ kind: "change" as const, key: `${group}:${row.kind}:${row.path}`, group, row })),
+    ]
+  })
+}
+
+/** The paths a line stages, unstages or discards. */
+export function linePaths(line: ChangeLine): string[] {
+  if (line.kind === "group") return line.paths
+  return line.row.kind === "file" ? changePaths(line.row) : line.row.paths
+}
+
+/** The line holding `lines[index]`: its folder or its group's header, or -1 for a header. */
+export function parentLine(lines: readonly ChangeLine[], index: number): number {
+  const depth = lineDepth(lines[index]!)
+  for (let at = index - 1; at >= 0; at--) if (lineDepth(lines[at]!) < depth) return at
+  return -1
+}
+
+function lineDepth(line: ChangeLine): number {
+  return line.kind === "group" ? 0 : line.row.depth + 1
+}
+
 function fileRow(entry: GitEntry, name: string, directory: string, depth: number): ChangeRow {
   return { kind: "file", path: entry.path, from: entry.from, name, directory, depth, status: entry.status }
 }

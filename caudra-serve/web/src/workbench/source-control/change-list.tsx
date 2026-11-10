@@ -1,0 +1,208 @@
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react"
+import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual"
+import { cn } from "cn"
+import { FileIcon, MinusIcon, PlusIcon, Undo2Icon } from "lucide-react"
+
+import type { WorktreeRef } from "@/center/model"
+import { FileTypeIcon } from "@/components/file-icon"
+import { Badge } from "@/components/ui/badge"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
+import { useOpenInTab } from "../open"
+import type { GitStatus } from "../schema"
+import { copy } from "./graph/actions"
+import { changeLines, changeTitle, GROUPS, linePaths, parentLine, STATUS_NAMES, type ChangeLine, type GroupKey } from "./model"
+import { Action, Chevron, FileName, INDENT, ON_HOVER, ROW, StatusLetter, treeMove, useRowHeight } from "./parts"
+
+const OVERSCAN = 8
+const LINE = "absolute left-0 w-full"
+const DISCARD_KEYS = new Set(["Delete", "Backspace"])
+
+type GroupLine = Extract<ChangeLine, { kind: "group" }>
+type ChangeItemLine = Extract<ChangeLine, { kind: "change" }>
+
+type ChangeListProps = {
+  status: GitStatus | null
+  tree: boolean
+  busy: boolean
+  worktree: WorktreeRef
+  /** Stages `paths`, or unstages them from Staged Changes. */
+  stage: (group: GroupKey, paths: string[]) => void
+  /** Asks to discard `paths`, which the confirmation calls `name`. */
+  discard: (paths: string[], name: string) => void
+  /** What scrolls above the rows. */
+  head: ReactNode
+}
+
+/** Merge Changes, Staged Changes and Changes as one virtualized list with a
+ * single tab stop. Arrows, Home and End move; Left and Right fold; Enter opens
+ * the diff and Alt+Enter the file; Space stages or unstages; Delete discards. */
+export function ChangeList({ status, tree, busy, worktree, stage, discard, head }: ChangeListProps) {
+  const openInTab = useOpenInTab()
+  const rowHeight = useRowHeight()
+  const [collapsed, setCollapsed] = useState<ReadonlySet<GroupKey>>(new Set())
+  const [closed, setClosed] = useState<Partial<Record<GroupKey, ReadonlySet<string>>>>({})
+  const lines = useMemo(() => status ? changeLines(status, tree, collapsed, closed) : [], [status, tree, collapsed, closed])
+  const scroll = useRef<HTMLDivElement>(null)
+  const top = useRef<HTMLDivElement>(null)
+  const [margin, setMargin] = useState(0)
+  useEffect(() => {
+    const element = top.current!
+    const observer = new ResizeObserver(() => setMargin(element.offsetHeight))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+  const virtualizer = useVirtualizer({ count: lines.length, getScrollElement: () => scroll.current, estimateSize: () => rowHeight, overscan: OVERSCAN, scrollMargin: margin, getItemKey: index => lines[index]!.key })
+  useEffect(() => virtualizer.measure(), [rowHeight])
+  const [active, setActive] = useState<string | null>(null)
+  const activeIndex = Math.max(0, lines.findIndex(line => line.key === active))
+  const items = virtualizer.getVirtualItems()
+  const activeShown = items.some(item => item.index === activeIndex)
+  const refocus = useRef<string[] | null>(null)
+
+  const focusRow = (index: number) => {
+    const target = Math.max(0, Math.min(lines.length - 1, index))
+    if (!lines[target]) return
+    setActive(lines[target].key)
+    virtualizer.scrollToIndex(target)
+    requestAnimationFrame(() => scroll.current?.querySelector<HTMLElement>(`[data-row="${target}"]`)?.focus())
+  }
+  useEffect(() => {
+    const keys = refocus.current
+    if (!keys || document.activeElement !== document.body) return
+    refocus.current = null
+    const key = keys.find(key => lines.some(line => line.key === key))
+    focusRow(lines.findIndex(line => line.key === key))
+  })
+
+  const toggle = (line: ChangeLine) => {
+    if (line.kind === "group") setCollapsed(previous => toggled(previous, line.group))
+    else setClosed(previous => ({ ...previous, [line.group]: toggled(previous[line.group] ?? new Set(), line.row.path) }))
+  }
+  const openDiff = (line: ChangeItemLine, pin = false) => {
+    if (line.row.kind === "file") openInTab.diff(worktree, line.row.path, line.group === "staged" ? "staged" : "working", { pin, from: line.row.from })
+  }
+  const reveal = (line: ChangeItemLine) => openInTab.reveal(worktree, line.row.path)
+  const stageLine = (line: ChangeLine) => stage(line.group, linePaths(line))
+  const discardLine = (line: ChangeLine) => discard(linePaths(line), line.kind === "change" ? line.row.path : line.entries.length === 1 ? line.entries[0]!.path : `${line.entries.length} files`)
+  const keepFocus = (index: number) => { refocus.current = [lines[index]!.key, lines[index + 1]?.key, lines[index - 1]?.key].filter(key => key !== undefined) }
+
+  const onKeyDown = (event: KeyboardEvent, index: number) => {
+    const line = lines[index]!
+    const expanded = line.kind === "group" ? line.open : line.row.kind === "folder" ? line.row.open : undefined
+    const file = line.kind === "change" && line.row.kind === "file" ? line : null
+    const deleted = file?.row.kind === "file" && file.row.status === "D"
+    const move = treeMove(event.key, index, lines.length)
+    const ready = !busy && linePaths(line).length > 0
+    let action: (() => void) | null = null
+    if (move !== null) action = () => focusRow(move)
+    else if (event.key === "ArrowRight" && expanded !== undefined) action = () => { if (expanded) focusRow(index + 1); else toggle(line) }
+    else if (event.key === "ArrowLeft") action = () => { const parent = parentLine(lines, index); if (expanded) toggle(line); else if (parent >= 0) focusRow(parent) }
+    else if (event.key === "Enter" && file) action = () => { if (!event.altKey) openDiff(file); else if (!deleted) reveal(file) }
+    else if (event.key === " ") action = () => { if (ready) { keepFocus(index); stageLine(line) } }
+    else if (DISCARD_KEYS.has(event.key) && line.group === "unstaged") action = () => { if (ready) { keepFocus(index); discardLine(line) } }
+    if (!action) return
+    event.preventDefault()
+    action()
+  }
+
+  const sections: { group: GroupKey; items: VirtualItem[] }[] = []
+  for (const item of items) {
+    const { group } = lines[item.index]!
+    const last = sections.at(-1)
+    if (last?.group === group) last.items.push(item)
+    else sections.push({ group, items: [item] })
+  }
+
+  return <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" data-testid="workbench-changes">
+    <div ref={top}>{head}</div>
+    <div className="relative" style={{ height: virtualizer.getTotalSize() }} tabIndex={activeShown || lines.length === 0 ? undefined : 0}
+      onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}>
+      {sections.map(({ group, items }) => <section key={group} aria-label={GROUPS.find(({ key }) => key === group)!.label}>
+        {items.map(item => {
+          const line = lines[item.index]!
+          const row = {
+            index: item.index, style: { top: item.start - margin, height: rowHeight }, tabbable: item.index === activeIndex, busy,
+            onKeyDown: (event: KeyboardEvent) => onKeyDown(event, item.index), onFocus: () => setActive(line.key),
+            toggle: () => toggle(line), stage: () => stageLine(line), discard: () => discardLine(line),
+          }
+          return line.kind === "group"
+            ? <GroupHeader key={line.key} line={line} {...row} />
+            : <ChangeItem key={line.key} line={line} {...row} open={(pin?: boolean) => openDiff(line, pin)} openFile={() => reveal(line)} />
+        })}
+      </section>)}
+    </div>
+  </div>
+}
+
+function toggled<T>(set: ReadonlySet<T>, value: T): ReadonlySet<T> {
+  const next = new Set(set)
+  if (!next.delete(value)) next.add(value)
+  return next
+}
+
+type RowProps = {
+  index: number
+  style: CSSProperties
+  tabbable: boolean
+  busy: boolean
+  onKeyDown: (event: KeyboardEvent) => void
+  onFocus: () => void
+  toggle: () => void
+  stage: () => void
+  discard: () => void
+}
+
+function GroupHeader({ line, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard }: RowProps & { line: GroupLine }) {
+  const { group, label, entries, open } = line
+  return <div className={cn(ROW, LINE)} style={style}>
+    <button data-row={index} tabIndex={tabbable ? 0 : -1} aria-expanded={open} className="flex h-full min-w-0 flex-1 items-center gap-0.5 text-left text-xs font-semibold"
+      onClick={toggle} onKeyDown={onKeyDown} onFocus={onFocus}>
+      <Chevron open={open} /><span className="truncate">{label}</span>
+    </button>
+    <span className={ON_HOVER}>
+      {group === "unstaged" && <Action label="Discard All Changes" tabIndex={-1} disabled={busy || entries.length === 0} onClick={discard}><Undo2Icon /></Action>}
+      {group === "staged"
+        ? <Action label="Unstage All Changes" tabIndex={-1} disabled={busy} onClick={stage}><MinusIcon /></Action>
+        : <Action label={`Stage All ${label}`} tabIndex={-1} disabled={busy || entries.length === 0} onClick={stage}><PlusIcon /></Action>}
+    </span>
+    <Badge variant="secondary" className="ml-1 h-4 min-w-4 rounded-full px-1 text-[10px] tabular-nums">{entries.length}</Badge>
+  </div>
+}
+
+function ChangeItem({ line, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard, open, openFile }: RowProps & { line: ChangeItemLine; open: (pin?: boolean) => void; openFile: () => void }) {
+  const { row, group } = line
+  const staged = group === "staged"
+  const discardable = group === "unstaged"
+  const file = row.kind === "file"
+  const missing = file && row.status === "D"
+  const focus = { "data-row": index, tabIndex: tabbable ? 0 : -1, onKeyDown, onFocus }
+  return <ContextMenu>
+    <ContextMenuTrigger asChild>
+      <div className={cn(ROW, LINE)} style={{ ...style, paddingLeft: INDENT + row.depth * INDENT }}>
+        {file
+          ? <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+            <FileTypeIcon path={row.path} />
+            <FileName row={row} />
+          </button>
+          : <button {...focus} aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
+            <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
+          </button>}
+        <span className={ON_HOVER}>
+          {file && <Action label={`Open File ${row.path}`} tabIndex={-1} disabled={missing} onClick={openFile}><FileIcon /></Action>}
+          {discardable && <Action label={`Discard ${row.path}`} tabIndex={-1} disabled={busy} onClick={discard}><Undo2Icon /></Action>}
+          <Action label={`${staged ? "Unstage" : "Stage"} ${row.path}`} tabIndex={-1} disabled={busy} onClick={stage}>{staged ? <MinusIcon /> : <PlusIcon />}</Action>
+        </span>
+        {file && <StatusLetter status={row.status} />}
+      </div>
+    </ContextMenuTrigger>
+    <ContextMenuContent className="w-48">
+      {file && <ContextMenuItem onSelect={() => open(true)}>Open Changes</ContextMenuItem>}
+      {file && <ContextMenuItem disabled={missing} onSelect={openFile}>Open File</ContextMenuItem>}
+      {file && <ContextMenuSeparator />}
+      <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : group === "conflicts" ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>
+      {discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
+      <ContextMenuSeparator />
+      <ContextMenuItem onSelect={() => copy(row.path, "Path")}>Copy Path</ContextMenuItem>
+    </ContextMenuContent>
+  </ContextMenu>
+}

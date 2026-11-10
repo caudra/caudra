@@ -1,11 +1,8 @@
 import { useState } from "react"
-import { CheckIcon, FileIcon, GitBranchIcon, MinusIcon, PlusIcon, RefreshCwIcon, Undo2Icon } from "lucide-react"
+import { CheckIcon, GitBranchIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { FileTypeIcon } from "@/components/file-icon"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { WorkbenchDialog, type ActionDialog } from "../dialogs"
 import type { HostedWorkbench } from "../editors"
 import { dirty } from "../model"
@@ -13,14 +10,11 @@ import { useOpenInTab } from "../open"
 import type { GitRefs } from "../schema"
 import { worktreeRefOf } from "../use-worktree"
 import { BranchPicker, type BranchChoice } from "./branch-picker"
+import { ChangeList } from "./change-list"
 import { CommitBox } from "./commit-box"
 import { CHANGES_VIEW, useFileView } from "./file-view"
-import { copy } from "./graph/actions"
-import {
-  changePaths, changeRows, changeTitle, commitBlocker, commitLabel, groupEntries, GROUPS, primaryCommit, STATUS_NAMES, syncState,
-  type ChangeRow, type CommitMode, type GroupKey,
-} from "./model"
-import { Action, Chevron, FileName, GitOutputPanel, INDENT, ON_HOVER, ROW, Section, StatusLetter } from "./parts"
+import { commitBlocker, commitLabel, primaryCommit, syncState, type CommitMode } from "./model"
+import { Action, GitOutputPanel, Section } from "./parts"
 import { MoreMenu, SyncButton } from "./toolbar"
 import { joined, remoteActions, type GitRunner } from "./use-git"
 
@@ -39,8 +33,6 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const [picking, setPicking] = useState(false)
   const [tree, setTree] = useFileView(CHANGES_VIEW)
-  const [collapsed, setCollapsed] = useState<ReadonlySet<GroupKey>>(new Set())
-  const [closed, setClosed] = useState<Partial<Record<GroupKey, ReadonlySet<string>>>>({})
   const sync = syncState(refs)
   const actions = remoteActions(client, git.run, sync)
   const branch = refs?.current ?? status?.branch ?? null
@@ -83,97 +75,24 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
     <Action label="Refresh" disabled={!!git.running} onClick={() => { void git.run("Refresh", async () => { await workbench.refresh() }) }}><RefreshCwIcon /></Action>
     <MoreMenu client={client} git={git} sync={sync} actions={actions} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} />
   </>}>
-    <div className="min-h-0 flex-1 overflow-auto overscroll-contain" data-testid="workbench-changes">
-      <div className="flex min-h-7 items-center gap-1 px-2">
-        <Button variant="ghost" size="xs" className="min-w-0 justify-start rounded-sm font-normal" aria-label={`Branch ${branch ?? "detached HEAD"}, switch branch`} disabled={!!git.running} onClick={() => setPicking(true)}>
-          <GitBranchIcon /><span className="truncate">{branch ?? "Detached HEAD"}</span>
-        </Button>
-        <span className="flex-1" />
-        {git.running && <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>}
-        <SyncButton sync={sync} git={git} actions={actions} confirm={setDialog} />
-      </div>
-      <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
-        undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
-      {drafts && <p className="px-2 pb-2 text-xs text-muted-foreground">Unsaved editor drafts are not included. Stage reads files from disk.</p>}
-      {status?.truncated && <p className="wb-empty">Status is truncated. Group actions affect only the files shown.</p>}
-      {!status && <p className="wb-empty">Loading changes…</p>}
-      {status && GROUPS.map(({ key, label }) => {
-        const entries = groupEntries(status, key)
-        if (key !== "unstaged" && entries.length === 0) return null
-        const shown = !collapsed.has(key)
-        const paths = entries.flatMap(changePaths)
-        const toggleGroup = () => setCollapsed(previous => { const next = new Set(previous); if (!next.delete(key)) next.add(key); return next })
-        const toggleFolder = (path: string) => setClosed(previous => { const next = new Set(previous[key]); if (!next.delete(path)) next.add(path); return { ...previous, [key]: next } })
-        return <section key={key} aria-label={label}>
-          <div className={ROW}>
-            <button aria-expanded={shown} className="flex h-full min-w-0 flex-1 items-center gap-0.5 text-left text-xs font-semibold" onClick={toggleGroup}><Chevron open={shown} /><span className="truncate">{label}</span></button>
-            <span className={ON_HOVER}>
-              {key === "unstaged" && <Action label="Discard All Changes" disabled={!!git.running || entries.length === 0} onClick={() => discard(paths, entries.length === 1 ? entries[0]!.path : `${entries.length} files`)}><Undo2Icon /></Action>}
-              {key === "staged"
-                ? <Action label="Unstage All Changes" disabled={!!git.running} onClick={() => { void mutate("Unstage", "unstage", paths) }}><MinusIcon /></Action>
-                : <Action label={`Stage All ${label}`} disabled={!!git.running || entries.length === 0} onClick={() => { void mutate("Stage", "stage", paths) }}><PlusIcon /></Action>}
-            </span>
-            <Badge variant="secondary" className="ml-1 h-4 min-w-4 rounded-full px-1 text-[10px] tabular-nums">{entries.length}</Badge>
-          </div>
-          {shown && changeRows(entries, tree, closed[key] ?? new Set()).map(row => <ChangeItem key={`${row.kind}:${row.path}`} row={row} group={key} busy={!!git.running}
-            open={(pin = false) => openInTab.diff(worktreeRefOf(worktree), row.path, key === "staged" ? "staged" : "working", { pin, from: row.kind === "file" ? row.from : undefined })}
-            openFile={() => openInTab.reveal(worktreeRefOf(worktree), row.path)}
-            toggle={() => toggleFolder(row.path)}
-            stage={() => { void mutate(key === "staged" ? "Unstage" : "Stage", key === "staged" ? "unstage" : "stage", row.kind === "file" ? changePaths(row) : row.paths) }}
-            discard={() => discard(row.kind === "file" ? changePaths(row) : row.paths, row.path)} />)}
-        </section>
-      })}
-    </div>
+    <ChangeList status={status} tree={tree} busy={!!git.running} worktree={worktreeRefOf(worktree)} discard={discard}
+      stage={(group, paths) => { void mutate(group === "staged" ? "Unstage" : "Stage", group === "staged" ? "unstage" : "stage", paths) }} head={<>
+        <div className="flex min-h-7 items-center gap-1 px-2">
+          <Button variant="ghost" size="xs" className="min-w-0 justify-start rounded-sm font-normal" aria-label={`Branch ${branch ?? "detached HEAD"}, switch branch`} disabled={!!git.running} onClick={() => setPicking(true)}>
+            <GitBranchIcon /><span className="truncate">{branch ?? "Detached HEAD"}</span>
+          </Button>
+          <span className="flex-1" />
+          {git.running && <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>}
+          <SyncButton sync={sync} git={git} actions={actions} confirm={setDialog} />
+        </div>
+        <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
+          undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
+        {drafts && <p className="px-2 pb-2 text-xs text-muted-foreground">Unsaved editor drafts are not included. Stage reads files from disk.</p>}
+        {status?.truncated && <p className="wb-empty">Status is truncated. Group actions affect only the files shown.</p>}
+        {!status && <p className="wb-empty">Loading changes…</p>}
+      </>} />
     <GitOutputPanel git={git} />
     {picking && <BranchPicker refs={refs} close={() => setPicking(false)} choose={choose} />}
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
   </Section>
-}
-
-type ChangeItemProps = {
-  row: ChangeRow
-  group: GroupKey
-  busy: boolean
-  open: (pin?: boolean) => void
-  openFile: () => void
-  toggle: () => void
-  stage: () => void
-  discard: () => void
-}
-
-function ChangeItem({ row, group, busy, open, openFile, toggle, stage, discard }: ChangeItemProps) {
-  const staged = group === "staged"
-  const stageLabel = `${staged ? "Unstage" : "Stage"} ${row.path}`
-  const discardable = group === "unstaged"
-  const file = row.kind === "file"
-  const missing = file && row.status === "D"
-  return <ContextMenu>
-    <ContextMenuTrigger asChild>
-      <div className={ROW} style={{ paddingLeft: INDENT + row.depth * INDENT }}>
-        {file
-          ? <button className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
-            <FileTypeIcon path={row.path} />
-            <FileName row={row} />
-          </button>
-          : <button aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
-            <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
-          </button>}
-        <span className={ON_HOVER}>
-          {file && <Action label={`Open File ${row.path}`} disabled={missing} onClick={openFile}><FileIcon /></Action>}
-          {discardable && <Action label={`Discard ${row.path}`} disabled={busy} onClick={discard}><Undo2Icon /></Action>}
-          <Action label={stageLabel} disabled={busy} onClick={stage}>{staged ? <MinusIcon /> : <PlusIcon />}</Action>
-        </span>
-        {file && <StatusLetter status={row.status} />}
-      </div>
-    </ContextMenuTrigger>
-    <ContextMenuContent className="w-48">
-      {file && <ContextMenuItem onSelect={() => open(true)}>Open Changes</ContextMenuItem>}
-      {file && <ContextMenuItem disabled={missing} onSelect={openFile}>Open File</ContextMenuItem>}
-      {file && <ContextMenuSeparator />}
-      <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : group === "conflicts" ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>
-      {discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
-      <ContextMenuSeparator />
-      <ContextMenuItem onSelect={() => copy(row.path, "Path")}>Copy Path</ContextMenuItem>
-    </ContextMenuContent>
-  </ContextMenu>
 }

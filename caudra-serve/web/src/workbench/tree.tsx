@@ -7,7 +7,7 @@ import { toast } from "sonner"
 import { CHAT_TAB, worktreeKey } from "@/center/model"
 import { worktreeFileMention, type Attachment } from "@/composer/draft"
 import { FileTypeIcon } from "@/components/file-icon"
-import { usePhoneLayout, useTouchTargets } from "@/hooks/use-mobile"
+import { usePhoneLayout } from "@/hooks/use-mobile"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
@@ -15,15 +15,9 @@ import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { dirty, projectTree, statusDecorations, type TreeRow } from "./model"
 import { useOpenInTab } from "./open"
-import { Action, Chevron, INDENT, ON_HOVER, ROW, StatusLetter } from "./source-control/parts"
+import { Action, Chevron, INDENT, ON_HOVER, ROW, StatusLetter, treeMove, useRowHeight } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
 import { copyText } from "@/lib/clipboard"
-
-/** The height of a Changes row, which its 24px action buttons set. */
-const ROW_HEIGHT = 24
-/** Rows where `index.css` makes every button at least 44px tall. */
-const TOUCH_ROW_HEIGHT = 44
-const TREE_MOVES = new Map<string, number | "first" | "last">([["ArrowDown", 1], ["ArrowUp", -1], ["Home", "first"], ["End", "last"]])
 
 /** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds.
  * A reveal request expands the folders above its file, then selects and scrolls to it once the tree is `shown`. */
@@ -32,7 +26,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
   const phone = usePhoneLayout()
-  const rowHeight = useTouchTargets() ? TOUCH_ROW_HEIGHT : ROW_HEIGHT
+  const rowHeight = useRowHeight()
   const { sessionId, setPanel } = usePanel()
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd : undefined)
   const addAttachments = useApp(state => state.addAttachments)
@@ -125,8 +119,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
               onClick={() => { setActive(row.path); if (row.kind === "directory") toggle(row); else open(row.path) }}
               onDoubleClick={() => { if (row.kind !== "directory") open(row.path, true) }}
               onKeyDown={event => {
-                const move = TREE_MOVES.get(event.key)
-                if (move !== undefined) { event.preventDefault(); focusRow(move === "first" ? 0 : move === "last" ? rows.length - 1 : item.index + move) }
+                const move = treeMove(event.key, item.index, rows.length)
+                if (move !== null) { event.preventDefault(); focusRow(move) }
                 else if (event.key === "ArrowRight" && row.kind === "directory") { event.preventDefault(); if (row.expanded) focusRow(item.index + 1); else toggle(row) }
                 else if (event.key === "ArrowLeft" && row.expanded) { event.preventDefault(); toggle(row) }
                 else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenu(row) }
