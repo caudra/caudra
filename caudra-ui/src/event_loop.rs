@@ -10439,7 +10439,8 @@ mod tests {
 
     const RESTORE_HOLD_STALLED: &str =
         "a restore its runtime runs must not wait on the loop for the tabs it holds";
-    const RESTORE_HOLD_UNANSWERED: &str = "the runtime never heard its hold once the tabs were held";
+    const RESTORE_HOLD_UNANSWERED: &str =
+        "the runtime never heard its hold once the tabs were held";
     const KEY_UNTAKEN_WHILE_HOLDING: &str =
         "a key pressed while a runtime's restore holds the tabs is taken";
 
