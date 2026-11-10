@@ -345,8 +345,7 @@
 }
 .browser-devtools {
   flex: 1;
-  min-height: 200px;
-  border-top: 1px solid var(--border);
+  min-height: 0;
   background: white;
 }
 .browser-downloads {
@@ -420,10 +419,9 @@
 }
 .browser-console {
   display: flex;
+  flex: 1;
   flex-direction: column;
-  flex-shrink: 0;
-  max-height: 40dvh;
-  border-top: 1px solid var(--border);
+  min-height: 0;
 }
 .browser-console-sheet {
   max-height: 80dvh;

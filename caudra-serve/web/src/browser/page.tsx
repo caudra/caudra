@@ -15,12 +15,13 @@ import {
 import { CHAT_TAB, type CenterTab, type TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { usePhoneLayout } from "@/hooks/use-mobile"
 import { useOpenSession } from "@/router"
 import { useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import type { ConnectionState } from "./connection"
-import { consoleContext } from "./console"
-import { ConsoleButton, ConsoleDrawer } from "./console-drawer"
+import { consoleContext, type ConsoleLine } from "./console"
+import { ConsoleButton, ConsolePanel, ConsoleSheet } from "./console-drawer"
 import { Control } from "./control"
 import { MENU_ITEM } from "./dom-menu"
 import { fallbackText } from "./dom-messages"
@@ -31,6 +32,7 @@ import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "./schema"
 import { receiveScreenshot } from "./screenshot"
 import { useSendTarget } from "./send-to"
+import { BrowserSplit } from "./split"
 import type { TargetSession } from "./target"
 import { useBrowserPage, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
@@ -125,6 +127,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const [devtoolsLoading, setDevtoolsLoading] = useState(false)
   const [consoleOpen, setConsoleOpen] = useState(false)
   const consoleId = useId()
+  const phone = usePhoneLayout()
   const { current, send, status } = browser
   const live = browser.connection === "live" && browser.visible
   const devtoolsOpen = !!devtools && devtools.tab === current?.id && live
@@ -195,6 +198,12 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     } finally {
       setPortsLoading(false)
     }
+  }
+  const consoleProps = current && {
+    lines: browser.consoleLines,
+    clear: browser.clearConsole,
+    cite: (line: ConsoleLine) => cite(consoleContext(line, current.url)),
+    citeBlocked: target ? null : NO_SESSION
   }
   const menuActions: MenuAction[] = [
     ...(current && !controlled
@@ -383,52 +392,54 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               the browser menu.
             </p>
           )}
-          <div className="browser-viewport">
-            {current && live ? (
-              <BrowserView
-                key={`${current.id}:${browser.connection}:${browser.kind}`}
-                kind={browser.kind}
-                subscribe={browser.subscribe}
-                send={send}
-                ack={browser.rawSend}
-                enabled={!controlled}
-                cursor={browser.cursor?.tab === current.id ? browser.cursor : null}
-                selection={browser.selection}
-                dom={browser.dom}
-                grab={browser.grab}
-                area={browser.area}
-                quote={quote}
-              />
-            ) : (
-              <div className="browser-empty">
-                <GlobeIcon />
-                <p>{live ? "Opening the tab…" : "Connecting to the project's browser…"}</p>
+          <BrowserSplit
+            page={
+              <div className="browser-viewport">
+                {current && live ? (
+                  <BrowserView
+                    key={`${current.id}:${browser.connection}:${browser.kind}`}
+                    kind={browser.kind}
+                    subscribe={browser.subscribe}
+                    send={send}
+                    ack={browser.rawSend}
+                    enabled={!controlled}
+                    cursor={browser.cursor?.tab === current.id ? browser.cursor : null}
+                    selection={browser.selection}
+                    dom={browser.dom}
+                    grab={browser.grab}
+                    area={browser.area}
+                    quote={quote}
+                  />
+                ) : (
+                  <div className="browser-empty">
+                    <GlobeIcon />
+                    <p>{live ? "Opening the tab…" : "Connecting to the project's browser…"}</p>
+                  </div>
+                )}
+                {picking && (
+                  <p className="browser-stage-hint" role="status">
+                    {grabbing ? GRABBING : SELECTING}
+                  </p>
+                )}
               </div>
-            )}
-            {picking && (
-              <p className="browser-stage-hint" role="status">
-                {grabbing ? GRABBING : SELECTING}
-              </p>
-            )}
-          </div>
-          {current && (
-            <ConsoleDrawer
-              id={consoleId}
-              open={consoleOpen}
-              setOpen={setConsoleOpen}
-              lines={browser.consoleLines}
-              clear={browser.clearConsole}
-              cite={(line) => cite(consoleContext(line, current.url))}
-              citeBlocked={target ? null : NO_SESSION}
-            />
-          )}
-          {devtools && devtoolsOpen && (
-            <iframe
-              className="browser-devtools"
-              title="Browser DevTools"
-              src={devtools.url}
-              sandbox="allow-scripts allow-popups allow-modals allow-downloads"
-            />
+            }
+            console={
+              consoleProps && consoleOpen && !phone && <ConsolePanel id={consoleId} {...consoleProps} />
+            }
+            devtools={
+              devtools &&
+              devtoolsOpen && (
+                <iframe
+                  className="browser-devtools"
+                  title="Browser DevTools"
+                  src={devtools.url}
+                  sandbox="allow-scripts allow-popups allow-modals allow-downloads"
+                />
+              )
+            }
+          />
+          {consoleProps && phone && (
+            <ConsoleSheet open={consoleOpen} setOpen={setConsoleOpen} {...consoleProps} />
           )}
           {!!browser.downloads.length && (
             <details className="browser-downloads">

@@ -100,6 +100,14 @@ test("browser grabs an element into the composer and shows the page console", as
     await expect(messages.locator('li[data-level="info"]')).toContainText(INFO)
     await expect(messages.locator('li[data-level="warning"]')).toContainText(WARNING)
     await expect(messages.locator('li[data-level="error"]')).toContainText(ERROR)
+    if (!phone) {
+      const drawer = page.getByRole("region", { name: "Console" })
+      const before = (await drawer.boundingBox())!.height
+      const handle = page.getByRole("separator", { name: "Resize console" })
+      await handle.focus()
+      await handle.press("ArrowUp")
+      await expect.poll(async () => (await drawer.boundingBox())!.height).toBeGreaterThan(before)
+    }
     await page.getByRole("group", { name: "Console level" }).getByRole("button", { name: "Errors", exact: true }).click()
     await expect(messages.locator("li")).toHaveCount(1)
     await shot(page, `${info.project.name}-w8a-console`)

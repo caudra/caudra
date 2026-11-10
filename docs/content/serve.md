@@ -547,7 +547,7 @@ Choose **Grab**, then click or tap an element in the page to add it to the compo
 
 In the DOM view, right-click an element to add it or the selected text to the composer, or to copy its text or the address of the link it is in.
 
-**Console** in the toolbar counts the tab's errors and warnings. It opens a list below the page, or a sheet on a phone, of the tab's console messages and uncaught exceptions. Filter it by level, clear it, or choose **Cite** to add a message to the composer. It keeps the newest 300 messages logged while the page's tab shows.
+**Console** in the toolbar counts the tab's errors and warnings. It opens a list below the page, or a sheet on a phone, of the tab's console messages and uncaught exceptions. Filter it by level, clear it, or choose **Cite** to add a message to the composer. It keeps the newest 300 messages logged while the page's tab shows. Drag the edge above the console or DevTools to resize it, and the page remembers the size on this device.
 
 **Send to** in the browser menu names the session that Grab, Screenshot, Cite, and the DOM view's menu add to. It follows the open chat when that session works in the tab's project, and otherwise uses the project's most recent session. Its menu lists the project's eight most recent sessions, worktrees included, with the number of attachments in each draft. Choose one to keep adding to it while you switch chats, **Open chat** to follow the open chat again, or **New session in** the project to start a session and add to it. Each browser tab keeps its own choice. Every confirmation names the session and offers **Open chat**, which opens that session's chat. While another tab shows, the **Chat** tab counts the attachments waiting in the open chat's draft.
 

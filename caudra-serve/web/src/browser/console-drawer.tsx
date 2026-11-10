@@ -60,25 +60,25 @@ export function ConsoleButton({ lines, id, open, setOpen }: Pick<Props, "lines">
   )
 }
 
-/** The console's messages: a drawer below the page, or a bottom sheet on a phone. */
-export function ConsoleDrawer({ id, open, setOpen, ...props }: Props & Toggle) {
-  const phone = usePhoneLayout()
-  if (phone)
-    return (
-      <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent side="bottom" className="browser-console-sheet">
-          <SheetTitle className="px-3 pt-3">Console</SheetTitle>
-          <SheetDescription className="px-3">{SCOPE_NOTE}</SheetDescription>
-          <ConsoleBody {...props} />
-        </SheetContent>
-      </Sheet>
-    )
+/** The console's messages on a phone, as a bottom sheet. */
+export function ConsoleSheet({ open, setOpen, ...props }: Props & Omit<Toggle, "id">) {
   return (
-    open && (
-      <section id={id} className="browser-console" aria-label="Console">
-        <ConsoleBody {...props} note />
-      </section>
-    )
+    <Sheet open={open} onOpenChange={setOpen}>
+      <SheetContent side="bottom" className="browser-console-sheet">
+        <SheetTitle className="px-3 pt-3">Console</SheetTitle>
+        <SheetDescription className="px-3">{SCOPE_NOTE}</SheetDescription>
+        <ConsoleBody {...props} />
+      </SheetContent>
+    </Sheet>
+  )
+}
+
+/** The console's messages below the page. */
+export function ConsolePanel({ id, ...props }: Props & Pick<Toggle, "id">) {
+  return (
+    <section id={id} className="browser-console" aria-label="Console">
+      <ConsoleBody {...props} note />
+    </section>
   )
 }
 
