@@ -17,7 +17,7 @@ import { gitMoved, remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { commitActions, fileCommands } from "./actions"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, rowGraph, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, Lanes, type LaneLines } from "./row"
+import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, inHoverCard, Lanes, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
 import { OVERSCAN, useGraph, type GraphItem } from "./use-graph"
 
@@ -45,6 +45,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const [closed, setClosed] = useState<Record<string, ReadonlySet<string>>>({})
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
+  const [card, setCard] = useState<string | null>(null)
   const requested = useRef(new Set<string>())
   const scroll = useRef<HTMLDivElement>(null)
   const actions = remoteActions(client, git.run, syncState(refs))
@@ -96,6 +97,12 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
     if (!next.delete(path)) next.add(path)
     return { ...previous, [commit]: next }
   })
+  useEffect(() => {
+    const close = () => setCard(null)
+    window.addEventListener("blur", close)
+    return () => window.removeEventListener("blur", close)
+  }, [])
+  const cardFor = (id: string) => (open: boolean) => setCard(current => open ? id : current === id ? null : current)
   const goToCurrent = () => {
     const index = lines.findIndex(line => line.kind === "commit" && line.item.commit?.id === graph.head)
     if (index < 0) return
@@ -114,7 +121,9 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
     <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon /></Action>
     <FileViewAction tree={tree} setTree={setTree} />
   </>}>
-    <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain">
+    <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" onScroll={() => setCard(null)}
+      onPointerLeave={event => { if (!inHoverCard(event.relatedTarget)) setCard(null) }}
+      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget) && !inHoverCard(event.relatedTarget)) setCard(null) }}>
       {graph.error && <p role="alert" className="wb-error">{graph.error}</p>}
       {graph.loading && graph.items.length === 0 && <p className="wb-empty">Loading history…</p>}
       {!graph.loading && !graph.error && graph.items.length === 0 && <p className="wb-empty">No commits yet.</p>}
@@ -124,6 +133,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
           return <div key={line.key} className="absolute left-0 w-full" style={{ top: virtual.start, height: ROW_HEIGHT }}>
             {line.kind === "commit" ? <CommitRow item={line.item} graph={line.graph} label={markerLabel(line.item)}
               expanded={line.item.commit ? expanded.has(line.item.commit.id) : undefined} toggle={line.item.commit ? () => toggleCommit(line.item.commit!.id) : undefined}
+              card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cardFor(line.item.commit.id) : undefined}
               detail={line.item.commit ? detailOf(details[line.item.commit.id]) : undefined} loadDetail={() => { if (line.item.commit) loadDetail(line.item.commit.id) }}
               actions={line.item.commit ? commitActions(line.item.commit, client, git, setDialog, () => openInTab.graph(worktreeRefOf(worktree), line.item.commit!.id)) : undefined} />
               : line.kind === "change" ? line.row.kind === "file"

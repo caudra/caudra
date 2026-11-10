@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, jest, mock, test } from "bun:test"
 import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
@@ -34,6 +34,7 @@ const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symli
 const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [entry("src/a.ts", "file")], truncated: false } }
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 
+const HOVER_DELAY_MS = 500
 const VIEWPORT_PX = 600
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 
@@ -122,4 +123,32 @@ test("a commit file's menu opens the file as that commit left it", async () => {
 
   const tab = { kind: "diff" as const, ...WORKTREE, path: "src/a.ts", target: "revision" as const, revision: "c2" }
   expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
+})
+
+test("one commit's hover card shows at a time, and leaving the graph or the window closes it", async () => {
+  jest.useFakeTimers()
+  try {
+    await mount()
+    const cards = () => [...document.querySelectorAll<HTMLElement>('[data-slot="hover-card-content"]')].map(card => card.textContent)
+    const hover = (name: string) => act(async () => {
+      row(name).dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+      jest.advanceTimersByTime(HOVER_DELAY_MS)
+    })
+
+    await hover(MERGE)
+    expect(cards()).toEqual([expect.stringContaining(MERGE)])
+    await hover("feature work")
+    expect(cards()).toEqual([expect.stringContaining("feature work")])
+
+    const list = row(MERGE).closest<HTMLElement>(".overflow-auto")!
+    await act(async () => { list.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse", relatedTarget: document.body })) })
+    expect(cards()).toEqual([])
+
+    await hover(MERGE)
+    expect(cards()).toHaveLength(1)
+    await act(async () => { window.dispatchEvent(new Event("blur")) })
+    expect(cards()).toEqual([])
+  } finally {
+    jest.useRealTimers()
+  }
 })

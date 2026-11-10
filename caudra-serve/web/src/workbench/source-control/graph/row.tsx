@@ -69,11 +69,19 @@ type CommitRowProps = {
   detail?: CommitDetail
   loadDetail: () => void
   actions?: CommitActions
+  /** Whether this row's hover card is the graph's one open card. */
+  card?: boolean
+  setCard?: (open: boolean) => void
+}
+
+/** Whether `target` sits in a hover card, which the page renders outside the graph. */
+export function inHoverCard(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest('[data-slot="hover-card-content"]') !== null
 }
 
 /** A commit, or the incoming or outgoing changes, on the graph. A commit
  * shows its details on hover and its commands on right-click. */
-export function CommitRow({ item: { row, commit }, graph, label, expanded, toggle, detail, loadDetail, actions }: CommitRowProps) {
+export function CommitRow({ item: { row, commit }, graph, label, expanded, toggle, detail, loadDetail, actions, card, setCard }: CommitRowProps) {
   const color = paint(row.color)
   const summary = commit?.summary ?? label
   const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
@@ -88,9 +96,9 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, toggl
   </div>
   if (!commit || !actions) return line
   return <ContextMenu>
-    <HoverCard openDelay={HOVER_DELAY} closeDelay={0} onOpenChange={open => { if (open) loadDetail() }}>
+    <HoverCard open={card} openDelay={HOVER_DELAY} closeDelay={0} onOpenChange={open => { if (open) loadDetail(); setCard?.(open) }}>
       <ContextMenuTrigger asChild><HoverCardTrigger asChild>{line}</HoverCardTrigger></ContextMenuTrigger>
-      <HoverCardContent side="right" align="start" className="w-80 space-y-2 text-xs">
+      <HoverCardContent side="right" align="start" className="w-80 space-y-2 text-xs data-closed:animate-none">
         <p className="font-medium break-words whitespace-pre-wrap">{commitMessage(commit)}</p>
         <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
         <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
