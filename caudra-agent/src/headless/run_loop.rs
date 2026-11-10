@@ -1,4 +1,5 @@
 use std::iter;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,42 +12,47 @@ use async_lock::Mutex;
 use caudra_automation::event::StartedBy;
 use caudra_automation::request::{OutboxClaim, SessionSignal};
 use caudra_automation::snapshot::SettleBlocker;
-use caudra_config::{Feature, ModelPolicy};
+use caudra_config::{Feature, ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{CacheKey, Message, RequestOptions, Timeouts, TokenUsage};
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::WorkflowEvent;
-use smol::Timer;
+use flume::{Receiver, Sender, WeakSender};
+use smol::{Task, Timer};
 use tracing::{error, info, warn};
 
 #[cfg(test)]
 use super::IdleWatch;
 use super::handle::InteractiveHandle;
-use super::next_input::{NextInput, QueuedRun, next_claim};
+use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
-    AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery, CloseAnswers, FileScope,
-    GoalDeferral, InteractiveModeRoute, InteractiveModelRoute, InteractiveRun,
-    InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel,
-    OwedRuntimes, PERSIST_FAILED, PendingAutomations, PlanHandoff, PreparedInteractive,
-    RECOVERED_WAKES, RESTORE_FAILED, RemoteWorkspaceState, RevertAction, RewindError, RunEndHold,
-    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SelectionNews, SessionChoices, SessionShares,
-    SessionSwaps, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop,
-    acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host, automatic_input,
-    cancel_on_stop, cancel_session_run, completion_messages, count_autopilot_continuation,
-    goal_kickoff_input, implement_message, lock_selected, messaging_eligible, owe_save, peer_name,
-    prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
-    record_subagent_autopilot_spend, record_subagent_goal_usage, report_restore,
-    resting_continuation, restored_cost, routed_mode, serve_host_events, session_permissions,
-    session_save, session_title, session_vars, settle_saved_delivery, start_background,
-    start_interrupted, store_run, stored_selection, until_due,
+    AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery, ClientImplement,
+    CloseAnswers, FileScope, GoalDeferral, InteractiveModeRoute, InteractiveModelRoute,
+    InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta,
+    LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED, PendingAutomations, PlanHandoff,
+    PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState,
+    RevertAction, RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun,
+    Saving, SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
+    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
+    WorkStop, acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host,
+    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
+    count_autopilot_continuation, goal_kickoff_input, implement_message, lock_selected,
+    messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    publish_stored_permissions, record_aside_spend, record_keeper, record_subagent_autopilot_spend,
+    record_subagent_goal_usage, report_restore, resting_continuation, restored_cost, routed_mode,
+    serve_host_events, session_permissions, session_save, session_title, session_vars,
+    settle_saved_delivery, start_background, start_interrupted, store_run, stored_selection,
+    until_due,
 };
 #[cfg(debug_assertions)]
-use super::{Refusable, refused};
+use super::{PickHold, Refusable, refused};
 use crate::agent::aside::{AsideSource, SessionAsides};
+use crate::agent::change_recording::RecorderSlot;
 use crate::agent::task_runner::{
-    HostExtras, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
+    HostExtras, ModeResolver, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
 };
 use crate::agent::{self, History};
 use crate::automation::frontend::{run_end as run_outcome, wake_origin};
@@ -60,15 +66,17 @@ use crate::code::resume as interrupted_code;
 use crate::context::{ContextKey, ContextStore};
 use crate::memory::compactor::Ledger;
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
+use crate::permissions::PermissionManager;
 use crate::prompt::profile::BUILTIN_PROFILE_NAME;
 use crate::restart::{self, HeldNotice, Interruption, RestoredInterruption, RestoredWork};
 use crate::secrets::SecretVaults;
+use crate::session::changes::{ChangeStores, RestoreReport, SessionChanges};
 use crate::session::control::{
     CancelTarget, ControlError, QueueRemoval, RemoteDirectoryChange, Transition,
     UnsupportedControl, WorkspaceRebindTarget,
 };
 use crate::session::peer_steward::{PeerRegistrar, PeerSlot};
-use crate::session::queue::queue;
+use crate::session::queue::{QueueReceiver, QueueSender, queue};
 use crate::session::scheduler::{
     AutomaticInput, DeliveryRetry, SESSION_STOP, SessionFacts, Verdict, WAKES_SUPPRESSED_RUN_ERROR,
     WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression, suppression_after_done,
@@ -80,6 +88,7 @@ use crate::session::turn::{
     ModelSlot, RunKind, SessionCwd, TurnAssembler, TurnSession, TurnWiring, is_automatic_input,
     run_inputs, spawn_mcp_oauth,
 };
+use crate::session::{ArmedRun, ClientAutomations, EnvelopeSender, PreparedTurn};
 use crate::session::{
     Compaction, HeldAutomationEvents, LiveSettings, PrefixPublisher, RunCancels, SaveResponder,
     Selection, SessionAutomations, SessionEvents, SessionGoal, SessionReadResources,
@@ -89,11 +98,11 @@ use crate::session::{
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter};
 use crate::types::{BACKGROUND_EVENT_RUN_ID, CompactOutcome};
-use crate::workflow::{RuntimeDeps, WorkspaceRebind};
+use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
 use crate::{
-    AgentError, AgentEvent, AgentMode, AgentParams, AnswerBroker, DoneReason, Envelope,
-    EventSender, HistorySnapshot, InterruptSource, McpSession, SessionMailbox, SharedHistory,
-    ThinkingConfig,
+    AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker, CancelToken,
+    DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, InterruptSource, McpHandle,
+    McpSession, QueueItemId, SessionMailbox, SharedHistory, ThinkingConfig,
 };
 
 /// Puts the model a host picked in force, reusing the provider already routed
@@ -166,7 +175,7 @@ pub(super) async fn spawn_prepared_session(
         model,
         provider,
         mut store,
-        mut changes,
+        changes,
     } = prepared;
     let background_enabled = background_enabled && !params.tab.without_background;
     let session_ref = params.session_id.clone();
@@ -195,7 +204,7 @@ pub(super) async fn spawn_prepared_session(
     let restored_interruption = RestoredInterruption::new(restored.clone(), dangling.clone());
     let conversation: SharedHistory =
         Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(Vec::new())));
-    let (restored_history, mut restore_error) = match History::restored(items) {
+    let (restored_history, restore_error) = match History::restored(items) {
         Ok(history) => (history, None),
         Err(error) if params.tab.open_on_restore_error => {
             error!(%error, "failed to restore history");
@@ -221,7 +230,7 @@ pub(super) async fn spawn_prepared_session(
         params.workflow_mode.is_some() && params.config.features.enabled(Feature::Workflows);
     let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
 
-    let mut code = CodeSession::new(history.as_slice());
+    let code = CodeSession::new(history.as_slice());
     let mcp = params.mcp_handle.clone().map(|h| {
         McpSession::new(h)
             .with_disabled_tools(&params.config.disabled_tools)
@@ -359,7 +368,7 @@ pub(super) async fn spawn_prepared_session(
 
     let permissions = session_permissions(&mut params, &mut store, autopilot.as_ref())?;
     // A resumed engagement owes an active goal one check-in, which is autopilot's.
-    let mut resumed_checkin =
+    let resumed_checkin =
         autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged) && goal.snapshot().is_some();
     let plan_handoff = Arc::new(PlanHandoff::default());
     let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
@@ -854,13 +863,13 @@ pub(super) async fn spawn_prepared_session(
         let events = events.clone();
         let permissions = Arc::clone(&permissions);
         let saved_run = saved_run.clone();
-        let mut workflow = workflow.clone();
+        let workflow = workflow.clone();
         let work = work.clone();
-        let mut background = background.clone();
+        let background = background.clone();
         let live_model = Arc::clone(&live_model);
         let remote_workspace = remote_workspace.clone();
         let goal = goal.clone();
-        let mut automations = automations.clone();
+        let automations = automations.clone();
         let live_mcp = live_mcp.clone();
         let autopilot = autopilot.clone();
         let host_events = host_events.clone();
@@ -974,1866 +983,108 @@ pub(super) async fn spawn_prepared_session(
                     automation_wake_tx,
                 ))
             });
-            let client_plan = params.tab.client_plan.clone();
-            let client_mode = params.tab.client_mode.clone();
-            let client_implement = params.tab.client_implement.clone();
-            let client_automations = params.tab.client_automations.clone();
-            let client_goal_mode = || {
-                client_mode
-                    .as_ref()
-                    .and_then(|mode| mode.load_full())
-                    .map(|mode| (*mode).clone())
-            };
-            // A client that names the mode its goal runs draft in holds them until it did.
-            let goal_mode_ready = || {
-                client_mode
-                    .as_ref()
-                    .is_none_or(|mode| mode.load().is_some())
-            };
-            let run_refusal = || work_stop.latch.refusal();
-            let mut run_id: u64 = 0;
-            let mut continuation: Option<(AgentMode, ThinkingConfig, bool)> = None;
-            // The control epoch the last run started under: a stop, an
-            // interrupt or a mode change since then calls its check-in off,
-            // as stopping work does in the TUI.
-            let mut run_epoch = 0;
-            let mut retry = DeliveryRetry::default();
-            // The run whose save failed after it took deliveries, and the workflow
-            // completions it took, acknowledged once a save goes through.
-            let mut owed_save: Option<(u64, Vec<Message>)> = None;
-            // The run id the loop last started from, and the last run that ended since the
-            // queue was last seen empty.
-            let mut drain_mark = run_id;
-            let mut owed_drain: Option<u64> = None;
-            // The last run that started. An automatic pick that ran nothing still handed its id
-            // out, so a boundary can move `run_id` past it and `run_id - 1` need not be that run.
-            let mut last_run: Option<u64> = None;
-
-            loop {
-                if let Some(message) = restore_error.take() {
-                    let _ = EventSender::new(agent_tx.clone(), cancels.min_run_id())
-                        .send(AgentEvent::Error { message });
-                    break;
-                }
-                if run_id > drain_mark {
-                    owed_drain = Some(run_id - 1);
-                }
-                run_id = run_id.max(cancels.min_run_id());
-                drain_mark = run_id;
-                if params.tab.announce_drain
-                    && let Some(drained) = owed_drain
-                    && queue_rx.publish_if_empty(|| {
-                        EventSender::new(agent_tx.clone(), drained)
-                            .try_send(AgentEvent::QueueDrained);
-                    })
-                {
-                    owed_drain = None;
-                }
-                cancels.retire_below(run_id);
-                if mode_route.adoption().is_some() {
-                    let _admission = mode_route.admission.lock().await;
-                    let _turn = mode_route.turn.lock().await;
-                    adopt_mode(&mode_route, &cancels, &permissions, &work, &host_events).await;
-                }
-                if background_enabled && closed.is_disconnected() {
-                    break;
-                }
-                // What the scheduler weighs between runs: none is running, and
-                // none waits on a person.
-                let admitted = |input: AutomaticInput| {
-                    let work = SessionWork::capture(
-                        background.as_ref(),
-                        workflow.as_ref(),
-                        subagent_cancels.active_count(),
-                    );
-                    let facts = SessionFacts {
-                        // A prompt that waits for its controller to let the turn go starts after
-                        // the wakes that settle what holds it.
-                        prompt_waiting: queue_rx.has_priority_input()
-                            || (!queue_rx.is_empty() && !session_queue.turn_held()),
-                        quiescent: !work.pending(),
-                        admission_blocked: session_queue.automatic_held()
-                            || run_refusal().is_some(),
-                        paused: queue_tx.controller_paused(),
-                        suppressed: held_wakes.suppressed(),
-                        retry_pending: owed_save.is_some(),
-                        tasks_running: background
-                            .as_ref()
-                            .is_some_and(|tasks| tasks.active_count() > 0),
-                        ..SessionFacts::default()
-                    };
-                    // A removal deciding whether the session leaves holds it, never refuses it.
-                    !session_queue.vacating() && input.admits(&facts) == Verdict::Start
-                };
-                // The TUI's check-in rule: the last run deferred its goal
-                // evaluation, a resumed engagement owes one, or the goal's
-                // wait on an outside change is over, the goal is still active,
-                // nothing stopped the session since, and the scheduler admits it.
-                let checkin_due = || {
-                    (resumed_checkin
-                        || goal.wait_over()
-                        || last_run.is_some_and(|last| goal_deferral.deferred(last)))
-                        && cancels.epoch() == run_epoch
-                        && goal_mode_ready()
-                        && (client_mode.is_some()
-                            || continuation.is_some()
-                            || resumed_checkin
-                            || (goal.wait_over() && wait_fallback.is_some()))
-                        && goal.snapshot().is_some()
-                        && admitted(AutomaticInput::GoalCheckin)
-                };
-                // The first run a goal set while the session was busy owes, gated as its
-                // check-in is.
-                let kickoff_due = || {
-                    goal.kickoff_pending()
-                        && goal_mode_ready()
-                        && admitted(AutomaticInput::GoalCheckin)
-                };
-                let goal_waits = || {
-                    goal.wait_left().is_some_and(|left| !left.is_zero())
-                        && cancels.epoch() == run_epoch
-                };
-                // The plan the last run's review chose to implement, while
-                // autopilot is still engaged, nothing stopped the session
-                // since, and the scheduler admits it.
-                let implement_due = || {
-                    autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged)
-                        && last_run.is_some_and(|last| plan_handoff.chosen_by(last))
-                        && client_implement.as_ref().is_none_or(|decided| {
-                            decided.load().as_ref().map(|decided| decided.chosen_by) == last_run
-                        })
-                        && cancels.epoch() == run_epoch
-                        && continuation.is_some()
-                        && admitted(AutomaticInput::Implement)
-                };
-                let wake_due = || admitted(AutomaticInput::Wake);
-                let mailbox_due = || {
-                    mailbox.as_ref().is_some_and(SessionMailbox::wake_pending)
-                        && admitted(AutomaticInput::Wake)
-                };
-                let resume_due = || held_resume.resume_owed() && admitted(AutomaticInput::Resume);
-                let peer_pending = || peer.current().is_some_and(|peer| peer.has_pending());
-                let peer_due = || {
-                    peer.steward().is_some_and(|steward| {
-                        steward.peer().has_pending() && steward.takes_turns()
-                    }) && admitted(AutomaticInput::Peer)
-                };
-                // What keeps the session from settling, as its automations see it. Completions
-                // keep the session busy and wait ahead of them while a wake may deliver them, and
-                // while wakes are suppressed the next run carries them, whoever starts it.
-                let settle_blockers = |automations: &SessionAutomations| {
-                    let work = SessionWork::capture(
-                        background.as_ref(),
-                        workflow.as_ref(),
-                        subagent_cancels.active_count(),
-                    );
-                    let completions = background
-                        .as_ref()
-                        .is_some_and(BackgroundTasks::has_pending)
-                        || workflow
-                            .as_ref()
-                            .is_some_and(|workflow| workflow.pending_completions() > 0);
-                    let wakes_deliver = background_enabled && !held_wakes.suppressed();
-                    automations.blockers(
-                        work.running
-                            || work.unavailable
-                            || (work.settling && (wakes_deliver || !completions)),
-                        [
-                            (!queue_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
-                            peer_pending().then_some(SettleBlocker::PeerMessages),
-                            ((wakes_deliver && completions)
-                                || mailbox.as_ref().is_some_and(SessionMailbox::wake_pending))
-                            .then_some(SettleBlocker::MailboxWake),
-                            (kickoff_due()
-                                || ((background_enabled || resumed_checkin) && checkin_due()))
-                            .then_some(SettleBlocker::GoalCheckin),
-                            (background_enabled && goal_waits())
-                                .then_some(SettleBlocker::GoalWaiting),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect(),
-                    )
-                };
-                // A removal's hold keeps owed starts from counting as blockers, so the
-                // automations hear nothing new until the session stays.
-                if let Some(automations) = &automations
-                    && client_automations.is_none()
-                    && !session_queue.vacating()
-                {
-                    let title = session_title(&store).await;
-                    automations.observe(&title, &goal, settle_blockers(&automations.shared));
-                }
-                // Each resolves once the scheduler admits its input, earlier ones first.
-                // A prompt ends the backoff, so a save still owed after it retries at once.
-                let retry_save = async {
-                    if owed_save.is_none() {
-                        return futures_lite::future::pending().await;
-                    }
-                    if let Some(at) = retry.retry_at() {
-                        Timer::at(at).await;
-                    }
-                    NextInput::RetrySave
-                };
-                let background_wake = async {
-                    match &background {
-                        Some(tasks) => {
-                            until_due(
-                                || tasks.has_pending() && wake_due(),
-                                &goal_deferral,
-                                &goal,
-                                Some(tasks),
-                                &subagent_cancels,
-                            )
-                            .await;
-                            NextInput::Background
-                        }
-                        _ => futures_lite::future::pending().await,
-                    }
-                };
-                let workflow_wake = async {
-                    if !background_enabled || workflow_wake_rx.recv_async().await.is_err() {
-                        futures_lite::future::pending::<()>().await;
-                    }
-                    until_due(
-                        wake_due,
-                        &goal_deferral,
-                        &goal,
-                        background.as_ref(),
-                        &subagent_cancels,
-                    )
-                    .await;
-                    NextInput::Workflow
-                };
-                let mailbox_wake = async {
-                    let Some(mailbox) = &mailbox else {
-                        return futures_lite::future::pending().await;
-                    };
-                    loop {
-                        mailbox.woken().await;
-                        until_due(
-                            || mailbox_due() || !mailbox.wake_pending(),
-                            &goal_deferral,
-                            &goal,
-                            background.as_ref(),
-                            &subagent_cancels,
-                        )
-                        .await;
-                        if mailbox_due() {
-                            break NextInput::Mailbox;
-                        }
-                    }
-                };
-                let peer_wake = async {
-                    loop {
-                        let moved = peer.changed();
-                        let Some(steward) = peer.steward() else {
-                            moved.await;
-                            continue;
-                        };
-                        let changed = steward.peer().notified();
-                        let held = steward.changed();
-                        steward.sync();
-                        steward.offer_work(admitted(AutomaticInput::Peer));
-                        if peer_due() {
-                            break NextInput::Peer;
-                        }
-                        let polled = async {
-                            if steward.peer().in_groups() {
-                                Timer::after(WORK_POLL).await;
-                            } else {
-                                futures_lite::future::pending().await
-                            }
-                        };
-                        futures_lite::future::or(
-                            futures_lite::future::or(
-                                moved,
-                                futures_lite::future::or(changed, held),
-                            ),
-                            futures_lite::future::or(
-                                polled,
-                                until_due(
-                                    peer_due,
-                                    &goal_deferral,
-                                    &goal,
-                                    background.as_ref(),
-                                    &subagent_cancels,
-                                ),
-                            ),
-                        )
-                        .await;
-                    }
-                };
-                let resume = async {
-                    if !held_resume.resume_owed() {
-                        return futures_lite::future::pending().await;
-                    }
-                    until_due(
-                        resume_due,
-                        &goal_deferral,
-                        &goal,
-                        background.as_ref(),
-                        &subagent_cancels,
-                    )
-                    .await;
-                    NextInput::Resume
-                };
-                let goal_turn = async {
-                    until_due(
-                        || {
-                            kickoff_due()
-                                || implement_due()
-                                || ((background_enabled || resumed_checkin) && checkin_due())
-                        },
-                        &goal_deferral,
-                        &goal,
-                        background.as_ref(),
-                        &subagent_cancels,
-                    )
-                    .await;
-                    if kickoff_due() {
-                        NextInput::GoalKickoff
-                    } else if implement_due() {
-                        NextInput::Implement
-                    } else {
-                        NextInput::GoalCheckin
-                    }
-                };
-                let automation = async {
-                    let Some(automations) = automations.as_ref() else {
-                        return futures_lite::future::pending().await;
-                    };
-                    if let Some(client) = &client_automations {
-                        // The client observes the session, so its word and runtime news say
-                        // when an item may take its turn.
-                        loop {
-                            let changed = client.listen();
-                            if client.ready()
-                                && !session_queue.vacating()
-                                && queue_rx.is_empty()
-                                && automations.shared.due()
-                            {
-                                return NextInput::Automation;
-                            }
-                            futures_lite::future::or(changed, async {
-                                if automation_wake_rx.recv_async().await.is_err() {
-                                    futures_lite::future::pending::<()>().await;
-                                }
-                            })
-                            .await;
-                        }
-                    }
-                    // Runtime news, or blockers the runtime has not heard. While a removal holds
-                    // the session, the news waits for the run after it stays.
-                    futures_lite::future::or(
-                        async {
-                            if automation_wake_rx.recv_async().await.is_err() {
-                                futures_lite::future::pending::<()>().await;
-                            }
-                            if session_queue.vacating() {
-                                let _ = automation_rewake.try_send(());
-                                futures_lite::future::pending::<()>().await;
-                            }
-                        },
-                        until_due(
-                            || {
-                                !session_queue.vacating()
-                                    && automations
-                                        .shared
-                                        .changes(&settle_blockers(&automations.shared))
-                            },
-                            &goal_deferral,
-                            &goal,
-                            background.as_ref(),
-                            &subagent_cancels,
-                        ),
-                    )
-                    .await;
-                    NextInput::Automation
-                };
-                let scheduled = futures_lite::future::or(
-                    futures_lite::future::or(
-                        background_wake,
-                        futures_lite::future::or(
-                            workflow_wake,
-                            futures_lite::future::or(mailbox_wake, peer_wake),
-                        ),
-                    ),
-                    futures_lite::future::or(
-                        resume,
-                        futures_lite::future::or(goal_turn, automation),
-                    ),
-                );
-                // The id the run picked next takes, held as it is picked and let go when
-                // nothing is.
-                let reserved = AtomicU64::new(run_id);
-                let reserve = || {
-                    cancels
-                        .reserve_claim(run_id, events.first_run_id())
-                        .inspect(|claimed| reserved.store(*claimed, Ordering::Relaxed))
-                        .is_some()
-                };
-                let release = || {
-                    cancels.release_claim();
-                    reserved.store(run_id, Ordering::Relaxed);
-                };
-                // Picked and armed under the queue's dispatch lock, so a goal admitted
-                // meanwhile finds the picked run current instead of naming the id it takes.
-                let automatic_run = async {
-                    let mut retry_save = pin!(retry_save);
-                    let mut scheduled = pin!(scheduled);
-                    futures_lite::future::poll_fn(|cx| {
-                        let _dispatch = queue_tx.lock_dispatch();
-                        let polled = match retry_save.as_mut().poll(cx) {
-                            // The swap behind the boundary opened last is taken up first, and a
-                            // boundary opened before the picked run is armed comes after it.
-                            Poll::Pending if reserve() => scheduled.as_mut().poll(cx),
-                            polled => polled,
-                        };
-                        match polled {
-                            Poll::Ready(next) if next.starts_run() => {
-                                queue_rx.mark_picked_run_locked();
-                                #[cfg(debug_assertions)]
-                                pick_hold.hold();
-                                let armed = cancels
-                                    .arm_as(reserved.load(Ordering::Relaxed), next.is_automatic());
-                                Poll::Ready((next, Some(armed)))
-                            }
-                            polled => {
-                                release();
-                                // Polled last, so pending here leaves the loop nothing to take up.
-                                #[cfg(test)]
-                                if polled.is_pending() {
-                                    idle_watch.waiting();
-                                }
-                                polled.map(|next| (next, None))
-                            }
-                        }
-                    })
-                    .await
-                };
-                let (next, armed) = futures_lite::future::or(
-                    async {
-                        if cancel_rx.recv_async().await.is_err() {
-                            futures_lite::future::pending::<()>().await;
-                        }
-                        (NextInput::Stop, None)
+            RunLoop {
+                queue_rx,
+                _render_host,
+                _swaps_ended,
+                _answers,
+                client_plan: params.tab.client_plan,
+                client_mode: params.tab.client_mode,
+                client_implement: params.tab.client_implement,
+                client_automations: params.tab.client_automations,
+                answer_rx,
+                agent_tx,
+                assembler,
+                automation_rewake,
+                automation_wake_rx,
+                automations,
+                autopilot,
+                autopilot_fallback,
+                background,
+                background_enabled,
+                cancel_rx,
+                cancels,
+                changes,
+                closed,
+                code,
+                events,
+                generations,
+                goal,
+                goal_deferral,
+                held_resume,
+                held_wakes,
+                history,
+                host_events,
+                #[cfg(test)]
+                idle_watch,
+                live_mcp,
+                live_model,
+                mailbox,
+                mode_route,
+                model_rx,
+                owed,
+                params: LoopParams {
+                    change_stores: params.change_stores,
+                    host_cwd: params.host_cwd,
+                    initial_wd: params.initial_wd,
+                    mcp_handle: params.mcp_handle,
+                    mcp_start: params.mcp_start,
+                    model_policy: params.model_policy,
+                    remote_environment: params.remote_environment,
+                    session_id: params.session_id,
+                    snapshots: params.snapshots,
+                    thinking: params.thinking,
+                    timeouts: params.timeouts,
+                    tab: LoopTab {
+                        announce_drain: params.tab.announce_drain,
+                        changes: params.tab.changes,
+                        model: params.tab.model,
+                        peer_checkpoint: params.tab.peer_checkpoint,
+                        restore_reports: params.tab.restore_reports,
+                        shares_mcp: params.tab.shares_mcp,
                     },
-                    async {
-                        // What follows a run reaches the runtime after the run's end does.
-                        if let Some(automations) = &automations {
-                            until_due(
-                                || !automations.shared.running(),
-                                &goal_deferral,
-                                &goal,
-                                background.as_ref(),
-                                &subagent_cancels,
-                            )
-                            .await;
-                        }
-                        futures_lite::future::or(
-                            async {
-                                let claimed = next_claim(
-                                    &queue_rx,
-                                    &session_queue,
-                                    &closed,
-                                    || queue_tx.controller_paused(),
-                                    // A goal's run also waits for the client to name its mode.
-                                    || session_queue.automatic_held() || !goal_mode_ready(),
-                                    // Until the swap behind the boundary the client opened last
-                                    // is taken up, no run starts, and a boundary opened before
-                                    // the claimed run is armed comes after it.
-                                    || reserve().then(|| generations.current()),
-                                    release,
-                                )
-                                .await;
-                                (claimed, None)
-                            },
-                            futures_lite::future::or(
-                                async {
-                                    match transition_rx.recv_async().await {
-                                        Ok(request) => (NextInput::Transition(request), None),
-                                        Err(_) => futures_lite::future::pending().await,
-                                    }
-                                },
-                                automatic_run,
-                            ),
-                        )
-                        .await
-                    },
-                )
-                .await;
-                // A wake for a settled workflow waited on its signal, which a pick that starts no
-                // run takes with it, so it is sent again.
-                if !next.starts_run()
-                    && background_enabled
-                    && workflow
-                        .as_ref()
-                        .is_some_and(|workflow| workflow.pending_completions() > 0)
-                {
-                    let _ = workflow_wake_tx.try_send(());
-                }
-                // The run takes the id held for it as it was picked, which a boundary opened
-                // meanwhile comes after.
-                if next.starts_run() {
-                    run_id = reserved.into_inner();
-                } else {
-                    cancels.release_claim();
-                }
-                // Armed before anything awaits: a cancel naming the run that
-                // just ended stays stale, and one for the current run reaches
-                // this one even before it is announced.
-                let armed = armed.or_else(|| {
-                    next.starts_run().then(|| {
-                        #[cfg(debug_assertions)]
-                        pick_hold.hold();
-                        cancels.arm_as(run_id, next.is_automatic())
-                    })
-                });
-                let mut queued_run = next
-                    .starts_run()
-                    .then(|| QueuedRun::start(&queue_rx, &next, generations.run_started()));
-                // Bound after `queued_run`, so it is dropped first: a pick that runs nothing lets
-                // its run go before the queue shows the session idle.
-                let armed = armed;
-                let admission = mode_route.admission.lock().await;
-                let _turn = mode_route.turn.lock().await;
-                adopt_mode(&mode_route, &cancels, &permissions, &work, &host_events).await;
-                let automatic = next.is_automatic();
-                let keeps_route = next.keeps_route();
-                let autopilots_run = match next {
-                    NextInput::GoalCheckin => resumed_checkin,
-                    NextInput::Implement => true,
-                    _ => false,
-                };
-                let origin = match &next {
-                    NextInput::Prompt(_) => Some(StartedBy::User),
-                    _ if autopilots_run => Some(StartedBy::Autopilot),
-                    NextInput::GoalCheckin => Some(StartedBy::Goal),
-                    NextInput::Resume => Some(StartedBy::Resume),
-                    NextInput::Peer => Some(StartedBy::Mailbox),
-                    _ => None,
-                };
-                let woken = matches!(next, NextInput::Mailbox);
-                let resumes = matches!(next, NextInput::Resume);
-                // The run claims the peer messages itself, so it starts with nothing in hand.
-                let peer_woken = matches!(next, NextInput::Peer);
-                let delivering = matches!(next, NextInput::Automation);
-                let run_kind = match &next {
-                    NextInput::Prompt(prompts) if prompts.interrupting => RunKind::Initial,
-                    NextInput::Peer => RunKind::PeerWake,
-                    _ => RunKind::Queued,
-                };
-                let mut batched = Vec::new();
-                let mut input = match next {
-                    NextInput::Prompt(prompts) => {
-                        let mut inputs = prompts
-                            .announce(&EventSender::new(agent_tx.clone(), run_id))
-                            .into_iter();
-                        let Some(input) = inputs.next() else {
-                            continue;
-                        };
-                        batched.extend(inputs);
-                        if let Some(automations) = &automations {
-                            automations.handle().signal(SessionSignal::HumanInput);
-                        }
-                        if let Some(background) = &background
-                            && !iter::once(&input).chain(&batched).all(is_automatic_input)
-                        {
-                            background.rearm();
-                        }
-                        held_wakes.clear();
-                        retry.clear();
-                        input
-                    }
-                    NextInput::Adopt(_) if run_refusal().is_some() => {
-                        queue_rx.finish_adoption();
-                        continue;
-                    }
-                    NextInput::Adopt(input) => {
-                        let input = *input;
-                        let adopted = async {
-                            if let Some(selected) = model_rx.try_iter().last() {
-                                select_model(
-                                    &assembler,
-                                    &live_model,
-                                    selected,
-                                    (&params.model_policy, params.timeouts),
-                                )
-                                .await?;
-                            }
-                            assembler.adopt_selection(&input).await
-                        }
-                        .await;
-                        match adopted {
-                            Ok(slot) => {
-                                sidecars.publish(&assembler, &history, &slot);
-                                queue_rx.set_execution_mode(input.mode);
-                            }
-                            Err(error) => warn!(
-                                %error,
-                                planning = input.mode.is_planning(),
-                                model = %assembler.model_slot().load().model.spec(),
-                                "failed to adopt the settled selection"
-                            ),
-                        }
-                        queue_rx.finish_adoption();
-                        continue;
-                    }
-                    NextInput::Closed => break,
-                    NextInput::PauseLifted => continue,
-                    NextInput::GoalKickoff => {
-                        let _dispatch = queue_tx.lock_dispatch();
-                        if let Some(active) =
-                            goal.snapshot().filter(|active| active.kickoff_pending)
-                        {
-                            let mut kickoff = goal_kickoff_input(&active.condition);
-                            if let Some(mode) = client_goal_mode() {
-                                kickoff.mode = mode;
-                                kickoff.plan = client_plan
-                                    .as_ref()
-                                    .and_then(|plan| plan.load_full())
-                                    .map(|plan| (*plan).clone());
-                            }
-                            // A removal that fenced the queue since leaves the kickoff owed for
-                            // when the session stays.
-                            if !matches!(
-                                session_queue.prompt(kickoff),
-                                Err(ControlError::BeingRemoved)
-                            ) {
-                                goal.take_kickoff();
-                            }
-                        }
-                        continue;
-                    }
-                    NextInput::Stop => {
-                        cancels.bump_epoch();
-                        goal.end_wait();
-                        held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
-                        let barrier = store.lock().await.as_mut().map(|store| {
-                            held_wakes.save(&mut store.session.meta);
-                            store.barrier()
-                        });
-                        if let Some(barrier) = barrier
-                            && let Err(error) = barrier.acked().await
-                        {
-                            let _ =
-                                EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
-                                    message: format!("{PERSIST_FAILED}: {error}"),
-                                });
-                        }
-                        work_stop.stop(background.as_ref(), workflow.as_ref()).await;
-                        if let Some(steward) = peer.steward() {
-                            steward.rest(&session_title(&store).await, true);
-                        }
-                        continue;
-                    }
-                    NextInput::RetrySave => {
-                        let Some((owed_run, owed_workflow)) = owed_save.take() else {
-                            continue;
-                        };
-                        let staged = store.lock().await.as_mut().map(|store| {
-                            store.stage_run(
-                                &saved_run,
-                                &history,
-                                assembler.model_slot().load().model.spec(),
-                                &permissions,
-                            )
-                        });
-                        let saved = match staged {
-                            Some(staged) => store_run(staged, owed_run)
-                                .await
-                                .map_err(|error| error.to_string()),
-                            None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
-                        };
-                        match saved {
-                            Ok(()) => {
-                                settle_saved_delivery(
-                                    background.as_ref(),
-                                    workflow.as_ref(),
-                                    peer.current().as_ref(),
-                                    &history,
-                                    &owed_workflow,
-                                    &mut retry,
-                                    &EventSender::new(raw_tx.clone(), owed_run),
-                                    &work_stop,
-                                )
-                                .await;
-                            }
-                            Err(error) => {
-                                owe_save(&mut retry, &error, work_stop.reports.as_ref());
-                                owed_save = Some((owed_run, owed_workflow));
-                            }
-                        }
-                        continue;
-                    }
-                    NextInput::Compact { id, message_id, .. } => {
-                        let compaction_run = run_id;
-                        let event_tx = EventSender::new(agent_tx.clone(), run_id);
-                        last_run = Some(run_id);
-                        run_id += 1;
-                        assembler.adopt_settings();
-                        if let Some(selected) = model_rx.try_iter().last()
-                            && let Err(error) = select_model(
-                                &assembler,
-                                &live_model,
-                                selected,
-                                (&params.model_policy, params.timeouts),
-                            )
-                            .await
-                        {
-                            let _ = event_tx.send(AgentEvent::Error {
-                                message: error.user_message(),
-                            });
-                            continue;
-                        }
-                        let (stored_mode, stored_plan) = stored_selection(&store).await;
-                        let mode = mode_route
-                            .mode
-                            .load_full()
-                            .map(|mode| (*mode).clone())
-                            .or_else(|| continuation.as_ref().map(|(mode, _, _)| mode.clone()))
-                            .or_else(|| wait_fallback.as_ref().map(|(mode, _)| mode()))
-                            .or(stored_mode)
-                            .unwrap_or(AgentMode::Build);
-                        let (thinking, fast) = match &continuation {
-                            Some((_, thinking, fast)) => (thinking.clone(), *fast),
-                            None => {
-                                let selected = lock_selected(&selected);
-                                (selected.reasoning.thinking.clone(), selected.reasoning.fast)
-                            }
-                        };
-                        let options = RequestOptions {
-                            thinking,
-                            fast,
-                            ..Default::default()
-                        };
-                        let plan = mode.plan_target().or(stored_plan);
-                        // A client that hands over its model slot holds its pick there until a
-                        // run of its own takes it up, so a compaction stays on the route in force.
-                        let route = if params.tab.model.is_some() {
-                            Ok(Selection::settled(&assembler).route)
-                        } else {
-                            assembler.route(&mode, false).await
-                        };
-                        let route = match route {
-                            Ok(route) => route,
-                            Err(error) => {
-                                let _ = event_tx.send(AgentEvent::Error {
-                                    message: error.user_message(),
-                                });
-                                continue;
-                            }
-                        };
-                        let Some(compaction) = armed else {
-                            continue;
-                        };
-                        if let Some(message_id) = message_id {
-                            let _ =
-                                event_tx.send(AgentEvent::QueueCompactStarted { id, message_id });
-                        }
-                        let stop = cancel_on_stop(&cancels, &compaction, &cancel_rx);
-                        let cache_warmer = sidecars.cache_warmer();
-                        let compacted = compact_between_runs(
-                            &mut assembler,
-                            &mut history,
-                            Compaction {
-                                event_tx: &event_tx,
-                                goal: &goal,
-                                retry_now: &cancels.control().retry_now,
-                                cache_warmer: &cache_warmer,
-                                selection: Selection {
-                                    route,
-                                    mode,
-                                    plan,
-                                    options,
-                                },
-                            },
-                            compaction.token(),
-                        )
-                        .await;
-                        stop.cancel().await;
-                        compaction.finish();
-                        let (usage, compacted) = match compacted {
-                            Ok(usage) => (usage, Ok(())),
-                            Err(error) => (TokenUsage::default(), Err(error)),
-                        };
-                        if let Some(message_id) = message_id {
-                            let _ = event_tx.send(AgentEvent::QueueCompactFinished {
-                                id,
-                                message_id,
-                                outcome: CompactOutcome::of(&compacted),
-                            });
-                        }
-                        if let Err(error) = compacted {
-                            if matches!(error, AgentError::Cancelled) {
-                                let _ = event_tx.send(AgentEvent::Done {
-                                    usage,
-                                    num_turns: 1,
-                                    reason: DoneReason::Cancelled,
-                                });
-                            } else {
-                                queued_run
-                                    .iter_mut()
-                                    .for_each(|run| run.fail(&session_queue));
-                                error!(%error, "compaction failed");
-                                let _ = event_tx.send(AgentEvent::Error {
-                                    message: error.user_message(),
-                                });
-                            }
-                            cancel_rx.drain();
-                            work_stop.stop(background.as_ref(), workflow.as_ref()).await;
-                            continue;
-                        }
-                        sidecars.after_compaction(&assembler, &history);
-                        let staged = store.lock().await.as_mut().map(|store| {
-                            store.stage_run(
-                                &saved_run,
-                                &history,
-                                assembler.model_slot().load().model.spec(),
-                                &permissions,
-                            )
-                        });
-                        if let Some(staged) = staged
-                            && let Err(error) = store_run(staged, compaction_run).await
-                        {
-                            let _ = event_tx.send(AgentEvent::Error {
-                                message: format!("{PERSIST_FAILED}: {error}"),
-                            });
-                            continue;
-                        }
-                        let _ = event_tx.send(AgentEvent::Done {
-                            usage,
-                            num_turns: 1,
-                            reason: DoneReason::EndTurn,
-                        });
-                        continue;
-                    }
-                    NextInput::Background | NextInput::Workflow => {
-                        let continuation = match &continuation {
-                            Some(continuation) => continuation.clone(),
-                            None => resting_continuation(&store, &selected).await,
-                        };
-                        let Some(background) = &background else {
-                            continue;
-                        };
-                        match background.workflow_admission().await {
-                            Ok(permit) => drop(permit),
-                            Err(_) => continue,
-                        }
-                        automatic_input(&continuation, Vec::new())
-                    }
-                    NextInput::Mailbox | NextInput::Resume => {
-                        let continuation = match &continuation {
-                            Some(continuation) => continuation.clone(),
-                            None => resting_continuation(&store, &selected).await,
-                        };
-                        let woken = mailbox
-                            .as_ref()
-                            .map(SessionMailbox::claim_wake)
-                            .unwrap_or_default();
-                        automatic_input(&continuation, woken)
-                    }
-                    NextInput::Peer => {
-                        let continuation = match &continuation {
-                            Some(continuation) => continuation.clone(),
-                            None => resting_continuation(&store, &selected).await,
-                        };
-                        automatic_input(&continuation, Vec::new())
-                    }
-                    NextInput::GoalCheckin => {
-                        let deferred = last_run.is_some_and(|last| goal_deferral.deferred(last));
-                        let waited = goal.wait_over() && !deferred;
-                        let resumed = autopilot_fallback
-                            .as_ref()
-                            .filter(|_| autopilots_run)
-                            .or(wait_fallback.as_ref().filter(|_| waited))
-                            .map(|(mode, fast)| (mode(), params.thinking.clone(), *fast));
-                        let drafted = client_goal_mode()
-                            .map(|mode| (mode, params.thinking.clone(), false))
-                            .or_else(|| continuation.clone())
-                            .or(resumed);
-                        let (Some(continuation), Some(active)) = (drafted, goal.snapshot()) else {
-                            continue;
-                        };
-                        let checkin = if waited {
-                            agent::goal_wait_message(&active.condition)
-                        } else {
-                            agent::goal_checkin_message(&active.condition)
-                        };
-                        automatic_input(&continuation, vec![Message::synthetic(checkin)])
-                    }
-                    NextInput::Implement => {
-                        let chosen = last_run.and_then(|last| plan_handoff.take(last));
-                        // The client leaves plan mode as the run starts, so the session's mode stays its own.
-                        if let Some(decided) = &client_implement {
-                            let opening = decided
-                                .swap(None)
-                                .and_then(|decided| decided.opening.clone());
-                            let (Some(continuation), Some(opening)) = (&continuation, opening)
-                            else {
-                                continue;
-                            };
-                            let mut input = automatic_input(continuation, vec![opening]);
-                            input.mode = AgentMode::Build;
-                            input
-                        } else {
-                            let (Some(continuation), Some((seq, plan))) = (&continuation, chosen)
-                            else {
-                                continue;
-                            };
-                            let before = selection_news.selection();
-                            mode_route.mode.store(Some(Arc::new(AgentMode::Build)));
-                            selection_news.announce_change(&before);
-                            automatic_input(continuation, vec![implement_message(seq, &plan)])
-                        }
-                    }
-                    NextInput::Automation => {
-                        let Some(automations) = &automations else {
-                            continue;
-                        };
-                        if !queue_rx.is_empty()
-                            || !automations.shared.due()
-                            || client_automations
-                                .as_ref()
-                                .is_some_and(|client| !client.ready())
-                        {
-                            continue;
-                        }
-                        match &continuation {
-                            Some(continuation) => automatic_input(continuation, Vec::new()),
-                            None => {
-                                automatic_input(&automations.fallback(&params.thinking), Vec::new())
-                            }
-                        }
-                    }
-                    NextInput::Transition(request) => {
-                        let handed = match &request {
-                            TransitionRequest::Swap(handed) => Some(match &handed.swap {
-                                Swap::Local { cwd, .. } => (true, Some(cwd.clone())),
-                                Swap::Profile(_) => (false, None),
-                                Swap::History { .. } | Swap::Remote(_) => (true, None),
-                            }),
-                            _ => None,
-                        };
-                        if let Some((moves_on, moved_to)) = handed {
-                            // A client's swap moves on from the conversation or the workspace a
-                            // revert was previewed in, as the runtime's own transitions do.
-                            if moves_on {
-                                changes.release_preview().await;
-                            }
-                            // A client that moved the session itself leaves its record to the
-                            // runtime.
-                            if let Some(cwd) = moved_to {
-                                let moved = match &mut *store.lock().await {
-                                    Some(store) => Some(
-                                        store
-                                            .move_local(
-                                                &cwd,
-                                                &params.change_stores,
-                                                &params.snapshots,
-                                            )
-                                            .await,
-                                    ),
-                                    None => None,
-                                };
-                                match moved {
-                                    Some(Ok(moved)) => changes = moved,
-                                    Some(Err(error)) => {
-                                        let _ = EventSender::new(agent_tx.clone(), run_id).send(
-                                            AgentEvent::Error {
-                                                message: format!("{PERSIST_FAILED}: {error}"),
-                                            },
-                                        );
-                                    }
-                                    None => {}
-                                }
-                            }
-                        }
-                        let owed_at = match &request {
-                            TransitionRequest::Swap(handed) => {
-                                let relocated = match &handed.swap {
-                                    Swap::Local { cwd, .. } => {
-                                        params.initial_wd.clone_from(cwd);
-                                        // What the boundary starts works where the session moves.
-                                        assembler.rebind_local(cwd, None);
-                                        peer.relocate(cwd);
-                                        true
-                                    }
-                                    Swap::Remote(_) => {
-                                        peer.close();
-                                        false
-                                    }
-                                    _ => false,
-                                };
-                                handed.runtimes.is_none().then_some(relocated)
-                            }
-                            _ => Some(false),
-                        };
-                        if let Some(relocated) = owed_at {
-                            owed.start(
-                                &mut assembler,
-                                &mut background,
-                                &mut workflow,
-                                params.initial_wd.clone(),
-                                relocated,
-                            )
-                            .await;
-                            owed.restart_automations(
-                                &mut automations,
-                                peer.current().as_ref(),
-                                params.initial_wd.clone(),
-                            )
-                            .await;
-                        }
-                        let mut live = LiveSession {
-                            session_id: Some(params.session_id.id()),
-                            assembler: &mut assembler,
-                            sidecars: &mut sidecars,
-                            history: &mut history,
-                            code: &mut code,
-                            cancels: &cancels,
-                            events: &events,
-                            errors: agent_tx.clone().into(),
-                        };
-                        let (transition, reply) = match request {
-                            TransitionRequest::Rewind { message, response } => {
-                                let saving = Saving {
-                                    model_spec: live.assembler.model_slot().load().model.spec(),
-                                    permissions: &permissions,
-                                };
-                                let rewound = if !queue_rx.is_empty() {
-                                    Err(RewindError::PromptsWaiting)
-                                } else if let Some(store) = &mut *store.lock().await {
-                                    changes.release_preview().await;
-                                    store.rewind_before(live.history, message, saving).await
-                                } else {
-                                    Err(RewindError::Unstored)
-                                };
-                                let rewound = match rewound {
-                                    Ok((before, history, report)) => {
-                                        live.transition(Swap::History {
-                                            history,
-                                            model: None,
-                                        })
-                                        .await;
-                                        report_restore(params.tab.restore_reports.as_ref(), report);
-                                        Ok(before)
-                                    }
-                                    Err(error) => Err(error),
-                                };
-                                let _ = response.send(rewound);
-                                continue;
-                            }
-                            TransitionRequest::Revert { action, response } => {
-                                let restored = if !queue_rx.is_empty() {
-                                    Err(RewindError::PromptsWaiting)
-                                } else if let Some(store) = &mut *store.lock().await {
-                                    let files = FileScope {
-                                        workspace: live.assembler.base().workspace_session.as_ref(),
-                                        config: &params.snapshots,
-                                    };
-                                    let saving = Saving {
-                                        model_spec: live.assembler.model_slot().load().model.spec(),
-                                        permissions: &permissions,
-                                    };
-                                    match action {
-                                        RevertAction::Revert { item_id, mode } => {
-                                            store
-                                                .revert(&mut changes, files, item_id, mode, saving)
-                                                .await
-                                        }
-                                        RevertAction::Unrevert => {
-                                            store.unrevert(&mut changes, files, saving).await
-                                        }
-                                    }
-                                } else {
-                                    Err(RewindError::Unstored)
-                                };
-                                let restored = match restored {
-                                    Ok((outcome, history, report)) => {
-                                        if let Some(history) = history {
-                                            live.transition(Swap::History {
-                                                history,
-                                                model: None,
-                                            })
-                                            .await;
-                                        }
-                                        report_restore(params.tab.restore_reports.as_ref(), report);
-                                        Ok(outcome)
-                                    }
-                                    Err(error) => Err(error),
-                                };
-                                let _ = response.send(restored);
-                                continue;
-                            }
-                            TransitionRequest::Apply { transition, reply } => (transition, reply),
-                            TransitionRequest::Swap(swap) => {
-                                Box::pin(live.take_up(*swap)).await;
-                                swap_ledger.took_up();
-                                continue;
-                            }
-                        };
-                        match transition {
-                            Transition::Restore {
-                                history: items,
-                                rewrite_generation,
-                                model,
-                            } => {
-                                let model_spec = model.as_ref().map_or_else(
-                                    || live.assembler.model_slot().load().model.spec(),
-                                    |slot| slot.model.spec(),
-                                );
-                                changes.release_preview().await;
-                                let restored = match History::restored(items) {
-                                    Ok(restored) => match &mut *store.lock().await {
-                                        Some(store) => store
-                                            .restore(
-                                                restored,
-                                                rewrite_generation,
-                                                None,
-                                                Saving {
-                                                    model_spec,
-                                                    permissions: &permissions,
-                                                },
-                                            )
-                                            .await
-                                            .map_err(|error| {
-                                                ControlError::Failed(format!(
-                                                    "{PERSIST_FAILED}: {error}"
-                                                ))
-                                            }),
-                                        None => Err(ControlError::Failed(
-                                            SESSION_DATABASE_UNAVAILABLE.to_owned(),
-                                        )),
-                                    },
-                                    Err(error) => Err(ControlError::Failed(error.to_string())),
-                                };
-                                let receipt = match restored {
-                                    Ok(history) => {
-                                        if let Some(slot) = &model {
-                                            live_model.store(Arc::new((
-                                                Arc::clone(&slot.provider),
-                                                Arc::new(slot.model.clone()),
-                                            )));
-                                        }
-                                        Ok(live.transition(Swap::History { history, model }).await)
-                                    }
-                                    Err(error) => Err(error),
-                                };
-                                reply.send(receipt);
-                            }
-                            Transition::Profile { name, profile } => {
-                                let saved = match &mut *store.lock().await {
-                                    Some(store) => {
-                                        store.save_profile(&name).await.map_err(|error| {
-                                            ControlError::Failed(format!(
-                                                "{PERSIST_FAILED}: {error}"
-                                            ))
-                                        })
-                                    }
-                                    None => Err(ControlError::Failed(
-                                        SESSION_DATABASE_UNAVAILABLE.to_owned(),
-                                    )),
-                                };
-                                let receipt = match saved {
-                                    Ok(()) => Ok(live.transition(Swap::Profile(profile)).await),
-                                    Err(error) => Err(error),
-                                };
-                                reply.send(receipt);
-                            }
-                            Transition::Rebind(target) => {
-                                let (previous, change) = match *target {
-                                    WorkspaceRebindTarget::Remote { previous, change } => {
-                                        (previous, change)
-                                    }
-                                    WorkspaceRebindTarget::Local {
-                                        cwd,
-                                        permissions: config,
-                                    } => {
-                                        if live.assembler.base().workspace_session.is_some()
-                                            || params.host_cwd.is_some()
-                                        {
-                                            reply.send(Err(ControlError::Unsupported(
-                                                UnsupportedControl::LocalWorkspace,
-                                            )));
-                                            continue;
-                                        }
-                                        if !queue_rx.is_empty()
-                                            || subagent_cancels.active_count() > 0
-                                            || workflow
-                                                .as_ref()
-                                                .is_some_and(|workflow| workflow.active_count() > 0)
-                                        {
-                                            reply.send(Err(ControlError::Failed(
-                                                LOCAL_CD_BUSY.into(),
-                                            )));
-                                            continue;
-                                        }
-                                        // Boxed: inline, these futures grow the session loop's future
-                                        // past an ACP session thread's stack.
-                                        let moved = Box::pin(async {
-                                            let _background =
-                                                prepare_background_transition(background.as_ref())
-                                                    .await
-                                                    .map_err(ControlError::Failed)?;
-                                            let moved = match &mut *store.lock().await {
-                                                Some(store)
-                                                    if store
-                                                        .session
-                                                        .meta
-                                                        .pending_revert
-                                                        .is_some() =>
-                                                {
-                                                    Err(LOCAL_CD_REVERT_PENDING.to_owned())
-                                                }
-                                                Some(store) => store
-                                                    .move_local(
-                                                        &cwd,
-                                                        &params.change_stores,
-                                                        &params.snapshots,
-                                                    )
-                                                    .await
-                                                    .map_err(|error| {
-                                                        format!("{PERSIST_FAILED}: {error}")
-                                                    }),
-                                                None => {
-                                                    Err(SESSION_DATABASE_UNAVAILABLE.to_owned())
-                                                }
-                                            }
-                                            .map_err(ControlError::Failed)?;
-                                            changes.release_preview().await;
-                                            changes = moved;
-                                            permissions.set_project_with_config(&cwd, config);
-                                            params.initial_wd.clone_from(&cwd);
-                                            peer.relocate(&cwd);
-                                            live.assembler.base_mut().changes =
-                                                changes.recorder.clone();
-                                            let mcp = match &params.mcp_start {
-                                                Some(start) => Some(start(cwd.clone()).await),
-                                                None => None,
-                                            };
-                                            let receipt = live
-                                                .transition(Swap::Local {
-                                                    cwd: cwd.clone(),
-                                                    mcp: mcp.clone(),
-                                                })
-                                                .await;
-                                            if let Some(mcp) = mcp {
-                                                live_mcp.replace(mcp.clone());
-                                                if let Some(previous) =
-                                                    std::mem::replace(&mut params.mcp_handle, mcp)
-                                                    && !params.tab.shares_mcp
-                                                {
-                                                    previous.shutdown().await;
-                                                }
-                                            }
-                                            owed.start(
-                                                live.assembler,
-                                                &mut background,
-                                                &mut workflow,
-                                                cwd.clone(),
-                                                true,
-                                            )
-                                            .await;
-                                            owed.restart_automations(
-                                                &mut automations,
-                                                peer.current().as_ref(),
-                                                cwd,
-                                            )
-                                            .await;
-                                            Ok(receipt)
-                                        })
-                                        .await;
-                                        reply.send(moved);
-                                        continue;
-                                    }
-                                };
-                                let RemoteDirectoryChange {
-                                    workspace,
-                                    binding,
-                                    context,
-                                    display_path: cwd,
-                                } = *change;
-                                if !queue_rx.is_empty()
-                                    || background.as_ref().is_some_and(|tasks| {
-                                        tasks.active_count() > 0 || tasks.has_pending()
-                                    })
-                                    || live
-                                        .assembler
-                                        .base()
-                                        .workspace_session
-                                        .as_ref()
-                                        .is_none_or(|current| current.cursor() != &previous)
-                                {
-                                    reply.send(Err(ControlError::Failed(
-                                        "cd: session has queued work or its cursor changed".into(),
-                                    )));
-                                    continue;
-                                }
-                                let rebind = || WorkspaceRebind {
-                                    workspace: workspace.clone(),
-                                    context: Arc::clone(&context),
-                                    cwd: cwd.clone(),
-                                };
-                                let reservation = match WorkspaceReservation::hold(
-                                    background.as_ref(),
-                                    workflow.as_ref(),
-                                    subagent_cancels.active_count(),
-                                    rebind(),
-                                )
-                                .await
-                                {
-                                    Ok(reservation) => reservation,
-                                    Err(error) => {
-                                        reply.send(Err(ControlError::Failed(error)));
-                                        continue;
-                                    }
-                                };
-                                let persisted = if permissions
-                                    .replace_remote_permission_asset(context.permissions())
-                                    .is_err()
-                                {
-                                    Err("cd: remote permission policy could not be refreshed"
-                                        .to_owned())
-                                } else if let Some(store) = &mut *store.lock().await {
-                                    let previous = store.session.clone();
-                                    let result = match store
-                                        .session
-                                        .replace_workspace_cursor(binding.clone())
-                                    {
-                                        Ok(()) => {
-                                            store.session.set_cwd(cwd.clone());
-                                            store.record_kept().await
-                                        }
-                                        Err(error) => Err(error),
-                                    };
-                                    if result.is_err() {
-                                        store.session = previous;
-                                    }
-                                    result.map_err(|_| {
-                                        "cd: remote workspace cursor could not be persisted"
-                                            .to_owned()
-                                    })
-                                } else {
-                                    Err("cd: session persistence is unavailable".to_owned())
-                                };
-                                let fatal = persisted.is_ok();
-                                let receipt = match persisted {
-                                    Ok(()) => {
-                                        changes.release_preview().await;
-                                        if let Some(environment) = &mut params.remote_environment {
-                                            environment.cwd = cwd.clone();
-                                        }
-                                        let receipt = live.transition(Swap::Remote(rebind())).await;
-                                        reservation.commit().await.map(|()| receipt)
-                                    }
-                                    Err(error) => Err(error),
-                                };
-                                if receipt.is_ok() {
-                                    if let Some(state) = &remote_workspace {
-                                        let Ok(mut state) = state.lock() else {
-                                            permissions.invalidate_remote_permission_asset();
-                                            reply.send(Err(ControlError::Failed(
-                                                "remote workspace state is unavailable".into(),
-                                            )));
-                                            break;
-                                        };
-                                        state.session = workspace;
-                                        state.binding = binding;
-                                        state.cwd = cwd;
-                                    }
-                                } else {
-                                    permissions.invalidate_remote_permission_asset();
-                                }
-                                let fatal = fatal && receipt.is_err();
-                                reply.send(receipt.map_err(ControlError::Failed));
-                                if fatal {
-                                    break;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                };
-                if let Some(mode) = mode_route.mode.load_full() {
-                    input.mode = (*mode).clone();
-                }
-                {
-                    let selected = lock_selected(&selected);
-                    input.thinking.clone_from(&selected.reasoning.thinking);
-                    input.fast = selected.reasoning.fast;
-                }
-                // A client that holds the plan names it in every input it sends, and publishes
-                // it for the runs it sends none for.
-                if input.plan.is_none() {
-                    match &client_plan {
-                        Some(plan) if automatic => {
-                            input.plan = plan.load_full().map(|plan| (*plan).clone());
-                        }
-                        Some(_) => {}
-                        None => {
-                            if let Some(store) = &*store.lock().await {
-                                input.plan = store
-                                    .session
-                                    .meta
-                                    .plan_target
-                                    .as_ref()
-                                    .map(PlanTarget::from);
-                            }
-                        }
-                    }
-                }
-                if !automatic {
-                    continuation = Some((input.mode.clone(), input.thinking.clone(), input.fast));
-                    prompted_plan.store(input.plan.clone().map(Arc::new));
-                }
-                for queued in &mut batched {
-                    queued.mode.clone_from(&input.mode);
-                    queued.thinking.clone_from(&input.thinking);
-                    queued.fast = input.fast;
-                }
-                if let Some(queued_run) = &queued_run {
-                    queued_run.steer_in(input.mode.clone());
-                }
-                let started = Instant::now();
-                let workflow_delivery = match &workflow {
-                    Some(workflow) => match completion_messages(workflow).await {
-                        Ok(messages) => messages,
-                        Err(message) => {
-                            let _ = EventSender::new(agent_tx.clone(), run_id)
-                                .send(AgentEvent::Error { message });
-                            work_stop.stop(background.as_ref(), Some(workflow)).await;
-                            if let Some(run) = armed {
-                                run.finish();
-                            }
-                            last_run = Some(run_id);
-                            run_id += 1;
-                            continue;
-                        }
-                    },
-                    None => Vec::new(),
-                };
-                let mut delivery = match &background {
-                    Some(tasks) => match tasks.claim_messages() {
-                        Ok(messages) => Some(BackgroundDelivery {
-                            tasks: tasks.clone(),
-                            messages,
-                        }),
-                        Err(message) => {
-                            let _ = EventSender::new(agent_tx.clone(), run_id)
-                                .send(AgentEvent::Error { message });
-                            if let Err(error) = tasks.stop().await {
-                                warn!(%error, "background stop failed");
-                            }
-                            if let Some(run) = armed {
-                                run.finish();
-                            }
-                            last_run = Some(run_id);
-                            run_id += 1;
-                            continue;
-                        }
-                    },
-                    None => None,
-                };
-                // The runtime records an item delivered as it hands it over, so the claim comes
-                // after everything that could still call this turn off.
-                let claim = match &automations {
-                    Some(automations) if delivering && queue_rx.is_empty() => {
-                        automations.shared.claim().await
-                    }
-                    _ => None,
-                };
-                if let (Some(automations), Some(claim)) = (&automations, &claim) {
-                    let before = goal.snapshot().as_ref().map(SessionGoal::from);
-                    automations.set_goal(&goal, claim);
-                    let after = goal.snapshot();
-                    if after.as_ref().map(SessionGoal::from) != before {
-                        announce_goal(&host_events, after.as_ref());
-                    }
-                    if let Some(store) = &mut *store.lock().await {
-                        store.write_goal_log();
-                    }
-                    input.preamble.push(claim_message(claim));
-                }
-                if automatic
-                    && !resumes
-                    && !peer_woken
-                    && input.preamble.is_empty()
-                    && workflow_delivery.is_empty()
-                    && delivery
-                        .as_ref()
-                        .is_none_or(|delivery| delivery.messages.is_empty())
-                {
-                    continue;
-                }
-                resumed_checkin = false;
-                if autopilots_run && let Some(autopilot) = &autopilot {
-                    count_autopilot_continuation(autopilot, &host_events);
-                }
-                continuation.get_or_insert_with(|| {
-                    (input.mode.clone(), input.thinking.clone(), input.fast)
-                });
-                run_epoch = cancels.epoch();
-                let background_messages = delivery
-                    .as_ref()
-                    .map_or(0, |delivery| delivery.messages.len());
-                if let Some(delivery) = &delivery {
-                    input
-                        .preamble
-                        .splice(0..0, delivery.messages.iter().cloned());
-                }
-                input.preamble.extend(workflow_delivery.iter().cloned());
-                let closes_interruption = run_notice.close();
-                let resumed = held_resume.take_reminder().is_some_and(|(nudge, resume)| {
-                    input.preamble.insert(0, nudge);
-                    input.resume |= resume;
-                    resume
-                });
-                let opened = match &mut *store.lock().await {
-                    Some(store) => {
-                        if let Err(error) = changes
-                            .run_started(
-                                &store.session,
-                                assembler.base().workspace_session.as_ref(),
-                            )
-                            .await
-                        {
-                            warn!(%error, "reverted files not settled");
-                        }
-                        Some(store.open_run(resumed))
-                    }
-                    None => None,
-                };
-                if let Some(opened) = opened {
-                    match opened.acked().await {
-                        Err(error) => warn!(%error, "open run not recorded"),
-                        Ok(()) if !permissions.is_published() => {
-                            publish_stored_permissions(&store, &permissions).await;
-                        }
-                        Ok(()) => {}
-                    }
-                }
-                let started_by = match claim {
-                    Some(OutboxClaim {
-                        automation,
-                        fire_id,
-                        ..
-                    }) => StartedBy::Automation {
-                        automation,
-                        fire_id,
-                    },
-                    None => origin.unwrap_or_else(|| {
-                        wake_origin(woken, workflow_delivery.len(), background_messages)
-                    }),
-                };
-                let started_run = InteractiveRun {
-                    run_id,
-                    started,
-                    automatic,
-                    started_by: Some(started_by.clone()),
-                    closes_interruption,
-                    task_event_ids: input
-                        .preamble
-                        .iter()
-                        .filter_map(|message| {
-                            message
-                                .task_event
-                                .as_ref()
-                                .map(|origin| origin.event_id.clone())
-                        })
-                        .collect(),
-                    workflow_events: workflow_delivery
-                        .iter()
-                        .filter_map(|message| message.workflow_event.clone())
-                        .collect(),
-                    automation_events: input
-                        .preamble
-                        .iter()
-                        .filter_map(|message| message.automation_event.clone())
-                        .collect(),
-                };
-                session_queue.hold_automatic_runs(run_id);
-                run_starts.publish(&started_run);
-                if let Some(steward) = peer.steward() {
-                    steward.started(run_kind == RunKind::PeerWake, held_wakes.suppressed());
-                }
-                if background_enabled {
-                    let _ = run_tx.send(started_run);
-                }
-                match (&automations, &client_automations) {
-                    (Some(automations), Some(_)) => {
-                        automations.shared.run_started(
-                            run_id,
-                            started_by,
-                            automations.shared.cost(),
-                        );
-                    }
-                    (Some(automations), None) => {
-                        let title = session_title(&store).await;
-                        automations.run_started(run_id, started_by, &title, &goal);
-                    }
-                    (None, _) => {}
-                }
-                let input_mode = input.mode.clone();
-                let input_reasoning = (input.thinking.clone(), input.fast);
-                let session_plan = input.session_plan();
-                let Some(run) = armed else {
-                    continue;
-                };
-                let stop = cancel_on_stop(&cancels, &run, &cancel_rx);
-                let cancel = run.token().clone();
-                drop(admission);
-
-                assembler.mcp_ready(&cancel).await;
-
-                let event_tx = EventSender::new(agent_tx.clone(), run_id);
-                let error_tx = event_tx.clone();
-                assembler.adopt_settings();
-                let prepared = async {
-                    if let Some(message) = run_refusal() {
-                        return Err(AgentError::Tool {
-                            tool: SESSION_STOP.into(),
-                            message: message.into(),
-                        });
-                    }
-                    if let Some(selected) = model_rx.try_iter().last() {
-                        select_model(
-                            &assembler,
-                            &live_model,
-                            selected,
-                            (&params.model_policy, params.timeouts),
-                        )
-                        .await?;
-                    }
-                    let route = assembler.route(&input_mode, keeps_route).await?;
-                    batched.insert(0, input);
-                    assembler.prepare(&history, &mut batched, route).await
-                }
-                .await;
-                let turn = match prepared {
-                    Ok(turn) => turn,
-                    Err(error) => {
-                        error!(%error, "failed to prepare turn");
-                        let _ = error_tx.send(AgentEvent::Error {
-                            message: error.user_message(),
-                        });
-                        queued_run
-                            .iter_mut()
-                            .for_each(|run| run.fail(&session_queue));
-                        stop.cancel().await;
-                        run.finish();
-                        cancel_rx.drain();
-                        work_stop.stop(background.as_ref(), workflow.as_ref()).await;
-                        last_run = Some(run_id);
-                        run_id += 1;
-                        continue;
-                    }
-                };
-                // A client that hands over its model slot records every pick there, so a switch
-                // still pending as a run starts was meant for one that ended.
-                if params.tab.model.is_some() {
-                    drop(cancels.control().live.take_pending());
-                }
-                let wiring = TurnWiring {
-                    event_tx,
-                    answers: Some(Arc::clone(&answer_rx)),
-                    interrupts: Some(Arc::clone(&queue_rx) as Arc<dyn InterruptSource>),
-                    cancel: cancel.clone(),
-                    goal: goal.clone(),
-                    code: code.clone(),
-                    cache_warmer: sidecars.cache_warmer(),
-                    autopilot: autopilot.clone(),
-                    retry_now: Some(cancels.control().retry_now.clone()),
-                    live: Some(cancels.control().live.clone()),
-                    peer_checkpoint: params.tab.peer_checkpoint || peer.current().is_some(),
-                };
-
-                sidecars.before_turn(&assembler, &turn).await;
-                if let Some(slot) = &params.tab.changes {
-                    changes.share(slot);
-                    assembler.base_mut().changes = changes.recorder.clone();
-                }
-                let mut agent = assembler.build_agent(&mut history, turn, wiring);
-                run_end.arm(run_id);
-                let result = run_inputs(&mut agent, batched, run_kind).await;
-                let route = agent.conversation_route();
-                drop(agent);
-                // A client that hands over its model slot picks there, also while a run streams,
-                // so the route the run ended on never overwrites its pick.
-                if params.tab.model.is_none() {
-                    adopt_conversation_route(&assembler, &live_model, route);
-                }
-                assembler.finish_turn();
-                // A stop that lands as the run ends is still a stop.
-                let stopped = stop.cancel().await.unwrap_or_default();
-                let cancelled = stopped || cancel.is_cancelled();
-                run.finish();
-                sidecars.after_turn(&assembler);
-
-                if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
-                    cancels.bump_epoch();
-                    cancel_rx.drain();
-                    work_stop.stop(background.as_ref(), workflow.as_ref()).await;
-                }
-
-                if let Err(ref e) = result {
-                    error!(error = %e, "agent error");
-                    let _ = error_tx.send(AgentEvent::Error {
-                        message: e.user_message(),
-                    });
-                    queued_run
-                        .iter_mut()
-                        .for_each(|run| run.fail(&session_queue));
-                }
-
-                let ended_badly = match &result {
-                    _ if cancelled => Some(WAKES_SUPPRESSED_STOP_REQUESTED),
-                    Ok(reason) => suppression_after_done(*reason),
-                    Err(_) => Some(WAKES_SUPPRESSED_RUN_ERROR),
-                };
-                if let Some(reason) = ended_badly {
-                    held_wakes.suppress(reason);
-                }
-
-                let staged = if let Some(store) = &mut *store.lock().await {
-                    store.set_mode(&input_mode);
-                    store.set_reasoning(&input_reasoning.0, input_reasoning.1);
-                    if let Some(plan) = session_plan {
-                        store.bind_plan(plan);
-                    }
-                    if matches!(result, Ok(DoneReason::Cancelled)) {
-                        store.kill_unfinished_subagents();
-                    }
-                    store.settle_open_run(
-                        background
-                            .as_ref()
-                            .is_some_and(BackgroundTasks::interrupting),
-                    );
-                    held_wakes.save(&mut store.session.meta);
-                    Some(store.stage_run(
-                        &saved_run,
-                        &history,
-                        assembler.model_slot().load().model.spec(),
-                        &permissions,
-                    ))
-                } else {
-                    None
-                };
-                // `None` without a store to save to, else whether the save went through.
-                let mut saved = None;
-                if let Some(staged) = staged {
-                    let stored = store_run(staged, run_id).await;
-                    if let Err(error) = &stored {
-                        let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
-                            message: format!("{PERSIST_FAILED}: {error}"),
-                        });
-                        owe_save(&mut retry, &error.to_string(), work_stop.reports.as_ref());
-                    }
-                    saved = Some(stored.is_ok());
-                }
-                for done in run_end.release() {
-                    let _ = raw_tx.send_async(done).await;
-                }
-                match saved {
-                    Some(true) => {
-                        let mut claimed =
-                            owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
-                        claimed.extend(workflow_delivery);
-                        settle_saved_delivery(
-                            background.as_ref(),
-                            workflow.as_ref(),
-                            peer.current().as_ref(),
-                            &history,
-                            &claimed,
-                            &mut retry,
-                            &error_tx,
-                            &work_stop,
-                        )
-                        .await;
-                    }
-                    // What the run took stays claimed for the save's retry.
-                    Some(false) => {
-                        if let Some(delivery) = &mut delivery {
-                            delivery.messages.clear();
-                        }
-                        let mut owed = owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
-                        owed.extend(workflow_delivery);
-                        owed_save = Some((run_id, owed));
-                    }
-                    None => {
-                        if let Some(tasks) = &background {
-                            if let Err(error) = tasks.finalize_messages(&[]).await {
-                                warn!(%error, "background claim reconciliation after failed save failed");
-                            }
-                            let _ = error_tx.send(AgentEvent::Error {
-                                message: SESSION_DATABASE_UNAVAILABLE.to_owned(),
-                            });
-                            work_stop.stop(background.as_ref(), workflow.as_ref()).await;
-                        }
-                        if let Some(workflow) = &workflow
-                            && let Err(message) =
-                                acknowledge_workflow_messages(workflow, &workflow_delivery).await
-                        {
-                            let _ = error_tx.send(AgentEvent::Error { message });
-                            work_stop.stop(background.as_ref(), Some(workflow)).await;
-                        }
-                    }
-                }
-                if background_enabled
-                    && workflow
-                        .as_ref()
-                        .is_some_and(|workflow| workflow.pending_completions() > 0)
-                {
-                    let _ = workflow_wake_tx.try_send(());
-                }
-                if let Some(steward) = peer.steward() {
-                    steward.rest(&session_title(&store).await, held_wakes.suppressed());
-                }
-                last_run = Some(run_id);
-                run_id += 1;
+                },
+                peer,
+                permissions,
+                #[cfg(debug_assertions)]
+                pick_hold,
+                plan_handoff,
+                prompted_plan,
+                queue_tx,
+                raw_tx,
+                remote_workspace,
+                restore_error,
+                resumed_checkin,
+                run_end,
+                run_notice,
+                run_starts,
+                run_tx,
+                saved_run,
+                selected,
+                selection_news,
+                session_queue,
+                sidecars,
+                store,
+                subagent_cancels,
+                swap_ledger,
+                transition_rx,
+                wait_fallback,
+                work,
+                work_stop,
+                workflow,
+                workflow_wake_rx,
+                workflow_wake_tx,
+                run_id: 0,
+                continuation: None,
+                run_epoch: 0,
+                retry: DeliveryRetry::default(),
+                owed_save: None,
+                drain_mark: 0,
+                owed_drain: None,
+                last_run: None,
             }
-
-            // Automations stop first, so no firing outlives the work it may have started, and
-            // the final save keeps the stopped runtime's last controls. Active runs are
-            // interrupted and their agents drained before the session is saved, so nothing
-            // writes to it afterwards.
-            let stopped = work.shutdown(|| subagent_cancels.cancel_all()).await;
-            changes.release_preview().await;
-            if let Some(relay) = host_relay {
-                relay.await;
-            }
-            if let Err(message) = stopped {
-                let _ =
-                    EventSender::new(agent_tx.clone(), run_id).send(AgentEvent::Error { message });
-            }
-            drop(assembler);
-            // Its warmer holds a sender for its last episode, which it emits
-            // on drop.
-            drop(sidecars);
-            drop(agent_tx);
-            event_forwarder.await;
-            if let Some(store) = &mut *store.lock().await {
-                store.sync_permissions(&permissions);
-                // A stop sent as the session closed still holds wakes on the next load.
-                if cancel_rx.drain().count() > 0 {
-                    held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
-                    held_wakes.save(&mut store.session.meta);
-                }
-                if let Some(controls) = peer.controls() {
-                    store.session.meta.peer_controls = Some(controls);
-                }
-                if let Err(error) = store.barrier().acked().await {
-                    let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
-                        message: format!("{PERSIST_FAILED}: {error}"),
-                    });
-                }
-            }
-
-            peer.shut();
-            if let Some(handle) = params.mcp_handle.filter(|_| !params.tab.shares_mcp) {
-                handle.shutdown().await;
-            }
+            .run(event_forwarder, host_relay)
+            .await;
         }
     });
 
@@ -2896,6 +1147,2427 @@ pub(super) async fn spawn_prepared_session(
         idle_watch: host_idle_watch,
         task,
     })
+}
+
+/// Where the loop goes from a turn that ends before a run does.
+#[derive(PartialEq)]
+enum Cut {
+    NextTurn,
+    Close,
+}
+
+/// What the loop keeps of the session's parameters.
+struct LoopParams {
+    change_stores: ChangeStores,
+    host_cwd: Option<PathBuf>,
+    initial_wd: PathBuf,
+    mcp_handle: Option<McpHandle>,
+    mcp_start: Option<McpStart>,
+    model_policy: Arc<ModelPolicy>,
+    remote_environment: Option<RemoteEnvironment>,
+    session_id: SessionRef,
+    snapshots: SnapshotsConfig,
+    thinking: ThinkingConfig,
+    timeouts: Timeouts,
+    tab: LoopTab,
+}
+
+/// What the loop keeps of its tab's runtime.
+struct LoopTab {
+    announce_drain: bool,
+    changes: Option<RecorderSlot>,
+    model: Option<Arc<ArcSwap<ModelSlot>>>,
+    peer_checkpoint: bool,
+    restore_reports: Option<Sender<RestoreReport>>,
+    shares_mcp: bool,
+}
+
+/// What a pick says about the run it starts.
+struct Picked {
+    automatic: bool,
+    keeps_route: bool,
+    autopilots_run: bool,
+    origin: Option<StartedBy>,
+    woken: bool,
+    resumes: bool,
+    peer_woken: bool,
+    delivering: bool,
+    run_kind: RunKind,
+}
+
+impl Picked {
+    fn new(next: &NextInput, resumed_checkin: bool) -> Self {
+        let automatic = next.is_automatic();
+        let keeps_route = next.keeps_route();
+        let autopilots_run = match next {
+            NextInput::GoalCheckin => resumed_checkin,
+            NextInput::Implement => true,
+            _ => false,
+        };
+        let origin = match next {
+            NextInput::Prompt(_) => Some(StartedBy::User),
+            _ if autopilots_run => Some(StartedBy::Autopilot),
+            NextInput::GoalCheckin => Some(StartedBy::Goal),
+            NextInput::Resume => Some(StartedBy::Resume),
+            NextInput::Peer => Some(StartedBy::Mailbox),
+            _ => None,
+        };
+        let woken = matches!(next, NextInput::Mailbox);
+        let resumes = matches!(next, NextInput::Resume);
+        // The run claims the peer messages itself, so it starts with nothing in hand.
+        let peer_woken = matches!(next, NextInput::Peer);
+        let delivering = matches!(next, NextInput::Automation);
+        let run_kind = match next {
+            NextInput::Prompt(prompts) if prompts.interrupting => RunKind::Initial,
+            NextInput::Peer => RunKind::PeerWake,
+            _ => RunKind::Queued,
+        };
+        Self {
+            automatic,
+            keeps_route,
+            autopilots_run,
+            origin,
+            woken,
+            resumes,
+            peer_woken,
+            delivering,
+            run_kind,
+        }
+    }
+}
+
+/// What a run takes up beside its input: workflow completions, background task messages, and
+/// the automation item it claimed.
+struct Deliveries {
+    workflow_delivery: Vec<Message>,
+    delivery: Option<BackgroundDelivery>,
+    claim: Option<OutboxClaim>,
+}
+
+/// A session's loop: between runs it picks what the session takes up next, then runs it.
+///
+/// Fields drop in order, as the loop's locals did: the queue receiver, the render host, the
+/// swaps and the answers first.
+struct RunLoop<StartAt> {
+    queue_rx: Arc<QueueReceiver>,
+    _render_host: Option<RenderHost>,
+    _swaps_ended: SwapsEnded,
+    _answers: CloseAnswers,
+    client_plan: Option<Arc<ArcSwapOption<PlanTarget>>>,
+    client_mode: Option<Arc<ArcSwapOption<AgentMode>>>,
+    client_implement: Option<Arc<ArcSwapOption<ClientImplement>>>,
+    client_automations: Option<Arc<ClientAutomations>>,
+    answer_rx: Arc<AnswerBroker>,
+    agent_tx: Sender<Envelope>,
+    assembler: TurnAssembler,
+    automation_rewake: Sender<()>,
+    automation_wake_rx: Receiver<()>,
+    automations: Option<Arc<SdkAutomations>>,
+    autopilot: Option<AutopilotHandle>,
+    autopilot_fallback: Option<(ModeResolver, bool)>,
+    background: Option<BackgroundTasks>,
+    background_enabled: bool,
+    cancel_rx: Receiver<()>,
+    cancels: Arc<RunCancels>,
+    changes: SessionChanges,
+    closed: Receiver<()>,
+    code: CodeSession,
+    events: SessionEvents,
+    generations: Arc<QueueGenerations>,
+    goal: GoalHandle,
+    goal_deferral: Arc<GoalDeferral>,
+    held_resume: RestoredInterruption,
+    held_wakes: WakeSuppression,
+    history: History,
+    host_events: WeakSender<Envelope>,
+    #[cfg(test)]
+    idle_watch: Arc<IdleWatch>,
+    live_mcp: Live<McpHandle>,
+    live_model: Arc<ArcSwap<LiveModel>>,
+    mailbox: Option<SessionMailbox>,
+    mode_route: Arc<InteractiveModeRoute>,
+    model_rx: Receiver<Model>,
+    owed: OwedRuntimes<StartAt>,
+    params: LoopParams,
+    peer: PeerSlot,
+    permissions: Arc<PermissionManager>,
+    #[cfg(debug_assertions)]
+    pick_hold: Arc<PickHold>,
+    plan_handoff: Arc<PlanHandoff>,
+    prompted_plan: Arc<ArcSwapOption<PlanTarget>>,
+    queue_tx: QueueSender,
+    raw_tx: EnvelopeSender,
+    remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
+    restore_error: Option<String>,
+    resumed_checkin: bool,
+    run_end: Arc<RunEndHold>,
+    run_notice: HeldNotice,
+    run_starts: RunStarts,
+    run_tx: Sender<InteractiveRun>,
+    saved_run: SavedRun,
+    selected: Arc<StdMutex<Selected>>,
+    selection_news: SelectionNews,
+    session_queue: SessionQueue,
+    sidecars: SessionSidecars,
+    store: Arc<Mutex<Option<SessionStore>>>,
+    subagent_cancels: Arc<CancelMap<String>>,
+    swap_ledger: Arc<SwapLedger>,
+    transition_rx: Receiver<TransitionRequest>,
+    wait_fallback: Option<(ModeResolver, bool)>,
+    work: SessionRuntimes,
+    work_stop: WorkStop,
+    workflow: Option<WorkflowHandle>,
+    workflow_wake_rx: Receiver<()>,
+    workflow_wake_tx: Sender<()>,
+    run_id: u64,
+    continuation: Option<(AgentMode, ThinkingConfig, bool)>,
+    /// The control epoch the last run started under: a stop, an interrupt or a mode change
+    /// since then calls its check-in off, as stopping work does in the TUI.
+    run_epoch: u64,
+    retry: DeliveryRetry,
+    /// The run whose save failed after it took deliveries, and the workflow completions it
+    /// took, acknowledged once a save goes through.
+    owed_save: Option<(u64, Vec<Message>)>,
+    /// The run id the loop last started from.
+    drain_mark: u64,
+    /// The last run that ended since the queue was last seen empty.
+    owed_drain: Option<u64>,
+    /// The last run that started. An automatic pick that ran nothing still handed its id out,
+    /// so a boundary can move `run_id` past it and `run_id - 1` need not be that run.
+    last_run: Option<u64>,
+}
+
+impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<StartAt> {
+    /// Takes turns until the session closes, then stops its work and saves it.
+    async fn run(mut self, event_forwarder: Task<()>, host_relay: Option<Task<()>>) {
+        while self.turn().await != ControlFlow::Break(Cut::Close) {}
+        self.shut_down(event_forwarder, host_relay).await;
+    }
+
+    /// Picks what the session takes up next and takes it up.
+    async fn turn(&mut self) -> ControlFlow<Cut> {
+        self.open_turn().await?;
+        let (next, armed) = self.pick().await;
+        let queue_rx = Arc::clone(&self.queue_rx);
+        let mut queued_run = next
+            .starts_run()
+            .then(|| QueuedRun::start(&queue_rx, &next, self.generations.run_started()));
+        // Bound after `queued_run`, so it is dropped first: a pick that runs nothing lets
+        // its run go before the queue shows the session idle.
+        let mut armed = armed;
+        let mode_route = Arc::clone(&self.mode_route);
+        let admission = mode_route.admission.lock().await;
+        let _turn = mode_route.turn.lock().await;
+        adopt_mode(
+            &mode_route,
+            &self.cancels,
+            &self.permissions,
+            &self.work,
+            &self.host_events,
+        )
+        .await;
+        let picked = Picked::new(&next, self.resumed_checkin);
+        let mut batched = Vec::new();
+        let mut input = match next {
+            NextInput::Prompt(prompts) => self.prompted(prompts, &mut batched)?,
+            NextInput::Adopt(_) if self.work_stop.latch.refusal().is_some() => {
+                self.queue_rx.finish_adoption();
+                return ControlFlow::Break(Cut::NextTurn);
+            }
+            NextInput::Adopt(input) => {
+                self.adopt(*input).await;
+                return ControlFlow::Break(Cut::NextTurn);
+            }
+            NextInput::Closed => return ControlFlow::Break(Cut::Close),
+            NextInput::PauseLifted => return ControlFlow::Break(Cut::NextTurn),
+            NextInput::GoalKickoff => {
+                self.kick_off_goal();
+                return ControlFlow::Break(Cut::NextTurn);
+            }
+            NextInput::Stop => {
+                self.stop().await;
+                return ControlFlow::Break(Cut::NextTurn);
+            }
+            NextInput::RetrySave => {
+                self.retry_save().await;
+                return ControlFlow::Break(Cut::NextTurn);
+            }
+            NextInput::Compact { id, message_id, .. } => {
+                self.compact(id, message_id, &mut armed, &mut queued_run)
+                    .await;
+                return ControlFlow::Break(Cut::NextTurn);
+            }
+            NextInput::Background | NextInput::Workflow => {
+                let continuation = self.continued().await;
+                let Some(background) = &self.background else {
+                    return ControlFlow::Break(Cut::NextTurn);
+                };
+                match background.workflow_admission().await {
+                    Ok(permit) => drop(permit),
+                    Err(_) => return ControlFlow::Break(Cut::NextTurn),
+                }
+                automatic_input(&continuation, Vec::new())
+            }
+            NextInput::Mailbox | NextInput::Resume => {
+                let continuation = self.continued().await;
+                let woken = self
+                    .mailbox
+                    .as_ref()
+                    .map(SessionMailbox::claim_wake)
+                    .unwrap_or_default();
+                automatic_input(&continuation, woken)
+            }
+            NextInput::Peer => automatic_input(&self.continued().await, Vec::new()),
+            NextInput::GoalCheckin => self.check_in(picked.autopilots_run)?,
+            NextInput::Implement => self.implement()?,
+            NextInput::Automation => self.automation_input()?,
+            NextInput::Transition(request) => {
+                return ControlFlow::Break(self.transition(request).await);
+            }
+        };
+        self.settle_input(&mut input, &mut batched, picked.automatic)
+            .await;
+        if let Some(queued_run) = &queued_run {
+            queued_run.steer_in(input.mode.clone());
+        }
+        let started = Instant::now();
+        let mut deliveries = self
+            .take_deliveries(&mut input, &mut armed, picked.delivering)
+            .await?;
+        if picked.automatic
+            && !picked.resumes
+            && !picked.peer_woken
+            && input.preamble.is_empty()
+            && deliveries.workflow_delivery.is_empty()
+            && deliveries
+                .delivery
+                .as_ref()
+                .is_none_or(|delivery| delivery.messages.is_empty())
+        {
+            return ControlFlow::Break(Cut::NextTurn);
+        }
+        let (keeps_route, run_kind) = (picked.keeps_route, picked.run_kind);
+        self.begin_run(&mut input, picked, started, &mut deliveries)
+            .await;
+        let input_mode = input.mode.clone();
+        let input_reasoning = (input.thinking.clone(), input.fast);
+        let session_plan = input.session_plan();
+        let Some(run) = armed else {
+            return ControlFlow::Break(Cut::NextTurn);
+        };
+        let stop = cancel_on_stop(&self.cancels, &run, &self.cancel_rx);
+        let cancel = run.token().clone();
+        drop(admission);
+
+        self.assembler.mcp_ready(&cancel).await;
+
+        let event_tx = EventSender::new(self.agent_tx.clone(), self.run_id);
+        let error_tx = event_tx.clone();
+        self.assembler.adopt_settings();
+        let prepared = self
+            .prepare_turn(input, &mut batched, &input_mode, keeps_route)
+            .await;
+        let turn = match prepared {
+            Ok(turn) => turn,
+            Err(error) => {
+                error!(%error, "failed to prepare turn");
+                let _ = error_tx.send(AgentEvent::Error {
+                    message: error.user_message(),
+                });
+                queued_run
+                    .iter_mut()
+                    .for_each(|run| run.fail(&self.session_queue));
+                stop.cancel().await;
+                run.finish();
+                self.cancel_rx.drain();
+                self.work_stop
+                    .stop(self.background.as_ref(), self.workflow.as_ref())
+                    .await;
+                self.last_run = Some(self.run_id);
+                self.run_id += 1;
+                return ControlFlow::Break(Cut::NextTurn);
+            }
+        };
+        let result = self
+            .run_turn(turn, batched, event_tx, &cancel, run_kind)
+            .await;
+        let cancelled = self.end_turn(run, stop, &cancel, &result).await;
+
+        if let Err(ref e) = result {
+            error!(error = %e, "agent error");
+            let _ = error_tx.send(AgentEvent::Error {
+                message: e.user_message(),
+            });
+            queued_run
+                .iter_mut()
+                .for_each(|run| run.fail(&self.session_queue));
+        }
+
+        let ended_badly = match &result {
+            _ if cancelled => Some(WAKES_SUPPRESSED_STOP_REQUESTED),
+            Ok(reason) => suppression_after_done(*reason),
+            Err(_) => Some(WAKES_SUPPRESSED_RUN_ERROR),
+        };
+        if let Some(reason) = ended_badly {
+            self.held_wakes.suppress(reason);
+        }
+
+        self.save_run(
+            &result,
+            input_mode,
+            input_reasoning,
+            session_plan,
+            deliveries,
+            &error_tx,
+        )
+        .await;
+        ControlFlow::Continue(())
+    }
+
+    /// Settles what changed since the last turn ended, or closes the loop.
+    async fn open_turn(&mut self) -> ControlFlow<Cut> {
+        if let Some(message) = self.restore_error.take() {
+            let _ = EventSender::new(self.agent_tx.clone(), self.cancels.min_run_id())
+                .send(AgentEvent::Error { message });
+            return ControlFlow::Break(Cut::Close);
+        }
+        if self.run_id > self.drain_mark {
+            self.owed_drain = Some(self.run_id - 1);
+        }
+        self.run_id = self.run_id.max(self.cancels.min_run_id());
+        self.drain_mark = self.run_id;
+        if self.params.tab.announce_drain
+            && let Some(drained) = self.owed_drain
+            && self.queue_rx.publish_if_empty(|| {
+                EventSender::new(self.agent_tx.clone(), drained).try_send(AgentEvent::QueueDrained);
+            })
+        {
+            self.owed_drain = None;
+        }
+        self.cancels.retire_below(self.run_id);
+        if self.mode_route.adoption().is_some() {
+            let _admission = self.mode_route.admission.lock().await;
+            let _turn = self.mode_route.turn.lock().await;
+            adopt_mode(
+                &self.mode_route,
+                &self.cancels,
+                &self.permissions,
+                &self.work,
+                &self.host_events,
+            )
+            .await;
+        }
+        if self.background_enabled && self.closed.is_disconnected() {
+            return ControlFlow::Break(Cut::Close);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Picks what the session takes up next, and arms the run it starts before anything
+    /// awaits.
+    async fn pick(&mut self) -> (NextInput, Option<ArmedRun>) {
+        let (next, armed, reserved) = self.wait_for_pick().await;
+        // A wake for a settled workflow waited on its signal, which a pick that starts no
+        // run takes with it, so it is sent again.
+        if !next.starts_run()
+            && self.background_enabled
+            && self
+                .workflow
+                .as_ref()
+                .is_some_and(|workflow| workflow.pending_completions() > 0)
+        {
+            let _ = self.workflow_wake_tx.try_send(());
+        }
+        // The run takes the id held for it as it was picked, which a boundary opened
+        // meanwhile comes after.
+        if next.starts_run() {
+            self.run_id = reserved;
+        } else {
+            self.cancels.release_claim();
+        }
+        // Armed before anything awaits: a cancel naming the run that
+        // just ended stays stale, and one for the current run reaches
+        // this one even before it is announced.
+        let armed = armed.or_else(|| {
+            next.starts_run().then(|| {
+                #[cfg(debug_assertions)]
+                self.pick_hold.hold();
+                self.cancels.arm_as(self.run_id, next.is_automatic())
+            })
+        });
+        (next, armed)
+    }
+
+    /// Waits for the input the scheduler admits next, with the run it armed and the id held
+    /// for that run.
+    async fn wait_for_pick(&self) -> (NextInput, Option<ArmedRun>, u64) {
+        let Self {
+            queue_rx,
+            client_mode,
+            client_implement,
+            client_automations,
+            automation_rewake,
+            automation_wake_rx,
+            automations,
+            autopilot,
+            background,
+            background_enabled,
+            cancel_rx,
+            cancels,
+            closed,
+            events,
+            generations,
+            goal,
+            goal_deferral,
+            held_resume,
+            held_wakes,
+            #[cfg(test)]
+            idle_watch,
+            mailbox,
+            peer,
+            #[cfg(debug_assertions)]
+            pick_hold,
+            plan_handoff,
+            queue_tx,
+            resumed_checkin,
+            session_queue,
+            store,
+            subagent_cancels,
+            transition_rx,
+            wait_fallback,
+            work_stop,
+            workflow,
+            workflow_wake_rx,
+            run_id,
+            continuation,
+            run_epoch,
+            retry,
+            owed_save,
+            last_run,
+            ..
+        } = self;
+        // A client that names the mode its goal runs draft in holds them until it did.
+        let goal_mode_ready = || {
+            client_mode
+                .as_ref()
+                .is_none_or(|mode| mode.load().is_some())
+        };
+        // What the scheduler weighs between runs: none is running, and
+        // none waits on a person.
+        let admitted = |input: AutomaticInput| {
+            let work = SessionWork::capture(
+                background.as_ref(),
+                workflow.as_ref(),
+                subagent_cancels.active_count(),
+            );
+            let facts = SessionFacts {
+                // A prompt that waits for its controller to let the turn go starts after
+                // the wakes that settle what holds it.
+                prompt_waiting: queue_rx.has_priority_input()
+                    || (!queue_rx.is_empty() && !session_queue.turn_held()),
+                quiescent: !work.pending(),
+                admission_blocked: session_queue.automatic_held()
+                    || work_stop.latch.refusal().is_some(),
+                paused: queue_tx.controller_paused(),
+                suppressed: held_wakes.suppressed(),
+                retry_pending: owed_save.is_some(),
+                tasks_running: background
+                    .as_ref()
+                    .is_some_and(|tasks| tasks.active_count() > 0),
+                ..SessionFacts::default()
+            };
+            // A removal deciding whether the session leaves holds it, never refuses it.
+            !session_queue.vacating() && input.admits(&facts) == Verdict::Start
+        };
+        // The TUI's check-in rule: the last run deferred its goal
+        // evaluation, a resumed engagement owes one, or the goal's
+        // wait on an outside change is over, the goal is still active,
+        // nothing stopped the session since, and the scheduler admits it.
+        let checkin_due = || {
+            (*resumed_checkin
+                || goal.wait_over()
+                || last_run.is_some_and(|last| goal_deferral.deferred(last)))
+                && cancels.epoch() == *run_epoch
+                && goal_mode_ready()
+                && (client_mode.is_some()
+                    || continuation.is_some()
+                    || *resumed_checkin
+                    || (goal.wait_over() && wait_fallback.is_some()))
+                && goal.snapshot().is_some()
+                && admitted(AutomaticInput::GoalCheckin)
+        };
+        // The first run a goal set while the session was busy owes, gated as its
+        // check-in is.
+        let kickoff_due =
+            || goal.kickoff_pending() && goal_mode_ready() && admitted(AutomaticInput::GoalCheckin);
+        let goal_waits = || {
+            goal.wait_left().is_some_and(|left| !left.is_zero()) && cancels.epoch() == *run_epoch
+        };
+        // The plan the last run's review chose to implement, while
+        // autopilot is still engaged, nothing stopped the session
+        // since, and the scheduler admits it.
+        let implement_due = || {
+            autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged)
+                && last_run.is_some_and(|last| plan_handoff.chosen_by(last))
+                && client_implement.as_ref().is_none_or(|decided| {
+                    decided.load().as_ref().map(|decided| decided.chosen_by) == *last_run
+                })
+                && cancels.epoch() == *run_epoch
+                && continuation.is_some()
+                && admitted(AutomaticInput::Implement)
+        };
+        let wake_due = || admitted(AutomaticInput::Wake);
+        let mailbox_due = || {
+            mailbox.as_ref().is_some_and(SessionMailbox::wake_pending)
+                && admitted(AutomaticInput::Wake)
+        };
+        let resume_due = || held_resume.resume_owed() && admitted(AutomaticInput::Resume);
+        let peer_pending = || peer.current().is_some_and(|peer| peer.has_pending());
+        let peer_due = || {
+            peer.steward()
+                .is_some_and(|steward| steward.peer().has_pending() && steward.takes_turns())
+                && admitted(AutomaticInput::Peer)
+        };
+        // What keeps the session from settling, as its automations see it. Completions
+        // keep the session busy and wait ahead of them while a wake may deliver them, and
+        // while wakes are suppressed the next run carries them, whoever starts it.
+        let settle_blockers = |automations: &SessionAutomations| {
+            let work = SessionWork::capture(
+                background.as_ref(),
+                workflow.as_ref(),
+                subagent_cancels.active_count(),
+            );
+            let completions = background
+                .as_ref()
+                .is_some_and(BackgroundTasks::has_pending)
+                || workflow
+                    .as_ref()
+                    .is_some_and(|workflow| workflow.pending_completions() > 0);
+            let wakes_deliver = *background_enabled && !held_wakes.suppressed();
+            automations.blockers(
+                work.running
+                    || work.unavailable
+                    || (work.settling && (wakes_deliver || !completions)),
+                [
+                    (!queue_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
+                    peer_pending().then_some(SettleBlocker::PeerMessages),
+                    ((wakes_deliver && completions)
+                        || mailbox.as_ref().is_some_and(SessionMailbox::wake_pending))
+                    .then_some(SettleBlocker::MailboxWake),
+                    (kickoff_due() || ((*background_enabled || *resumed_checkin) && checkin_due()))
+                        .then_some(SettleBlocker::GoalCheckin),
+                    (*background_enabled && goal_waits()).then_some(SettleBlocker::GoalWaiting),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            )
+        };
+        // A removal's hold keeps owed starts from counting as blockers, so the
+        // automations hear nothing new until the session stays.
+        if let Some(automations) = &automations
+            && client_automations.is_none()
+            && !session_queue.vacating()
+        {
+            let title = session_title(store).await;
+            automations.observe(&title, goal, settle_blockers(&automations.shared));
+        }
+        // Each resolves once the scheduler admits its input, earlier ones first.
+        // A prompt ends the backoff, so a save still owed after it retries at once.
+        let retry_save = async {
+            if owed_save.is_none() {
+                return futures_lite::future::pending().await;
+            }
+            if let Some(at) = retry.retry_at() {
+                Timer::at(at).await;
+            }
+            NextInput::RetrySave
+        };
+        let background_wake = async {
+            match &background {
+                Some(tasks) => {
+                    until_due(
+                        || tasks.has_pending() && wake_due(),
+                        goal_deferral,
+                        goal,
+                        Some(tasks),
+                        subagent_cancels,
+                    )
+                    .await;
+                    NextInput::Background
+                }
+                _ => futures_lite::future::pending().await,
+            }
+        };
+        let workflow_wake = async {
+            if !background_enabled || workflow_wake_rx.recv_async().await.is_err() {
+                futures_lite::future::pending::<()>().await;
+            }
+            until_due(
+                wake_due,
+                goal_deferral,
+                goal,
+                background.as_ref(),
+                subagent_cancels,
+            )
+            .await;
+            NextInput::Workflow
+        };
+        let mailbox_wake = async {
+            let Some(mailbox) = &mailbox else {
+                return futures_lite::future::pending().await;
+            };
+            loop {
+                mailbox.woken().await;
+                until_due(
+                    || mailbox_due() || !mailbox.wake_pending(),
+                    goal_deferral,
+                    goal,
+                    background.as_ref(),
+                    subagent_cancels,
+                )
+                .await;
+                if mailbox_due() {
+                    break NextInput::Mailbox;
+                }
+            }
+        };
+        let peer_wake = async {
+            loop {
+                let moved = peer.changed();
+                let Some(steward) = peer.steward() else {
+                    moved.await;
+                    continue;
+                };
+                let changed = steward.peer().notified();
+                let held = steward.changed();
+                steward.sync();
+                steward.offer_work(admitted(AutomaticInput::Peer));
+                if peer_due() {
+                    break NextInput::Peer;
+                }
+                let polled = async {
+                    if steward.peer().in_groups() {
+                        Timer::after(WORK_POLL).await;
+                    } else {
+                        futures_lite::future::pending().await
+                    }
+                };
+                futures_lite::future::or(
+                    futures_lite::future::or(moved, futures_lite::future::or(changed, held)),
+                    futures_lite::future::or(
+                        polled,
+                        until_due(
+                            peer_due,
+                            goal_deferral,
+                            goal,
+                            background.as_ref(),
+                            subagent_cancels,
+                        ),
+                    ),
+                )
+                .await;
+            }
+        };
+        let resume = async {
+            if !held_resume.resume_owed() {
+                return futures_lite::future::pending().await;
+            }
+            until_due(
+                resume_due,
+                goal_deferral,
+                goal,
+                background.as_ref(),
+                subagent_cancels,
+            )
+            .await;
+            NextInput::Resume
+        };
+        let goal_turn = async {
+            until_due(
+                || {
+                    kickoff_due()
+                        || implement_due()
+                        || ((*background_enabled || *resumed_checkin) && checkin_due())
+                },
+                goal_deferral,
+                goal,
+                background.as_ref(),
+                subagent_cancels,
+            )
+            .await;
+            if kickoff_due() {
+                NextInput::GoalKickoff
+            } else if implement_due() {
+                NextInput::Implement
+            } else {
+                NextInput::GoalCheckin
+            }
+        };
+        let automation = async {
+            let Some(automations) = automations.as_ref() else {
+                return futures_lite::future::pending().await;
+            };
+            if let Some(client) = &client_automations {
+                // The client observes the session, so its word and runtime news say
+                // when an item may take its turn.
+                loop {
+                    let changed = client.listen();
+                    if client.ready()
+                        && !session_queue.vacating()
+                        && queue_rx.is_empty()
+                        && automations.shared.due()
+                    {
+                        return NextInput::Automation;
+                    }
+                    futures_lite::future::or(changed, async {
+                        if automation_wake_rx.recv_async().await.is_err() {
+                            futures_lite::future::pending::<()>().await;
+                        }
+                    })
+                    .await;
+                }
+            }
+            // Runtime news, or blockers the runtime has not heard. While a removal holds
+            // the session, the news waits for the run after it stays.
+            futures_lite::future::or(
+                async {
+                    if automation_wake_rx.recv_async().await.is_err() {
+                        futures_lite::future::pending::<()>().await;
+                    }
+                    if session_queue.vacating() {
+                        let _ = automation_rewake.try_send(());
+                        futures_lite::future::pending::<()>().await;
+                    }
+                },
+                until_due(
+                    || {
+                        !session_queue.vacating()
+                            && automations
+                                .shared
+                                .changes(&settle_blockers(&automations.shared))
+                    },
+                    goal_deferral,
+                    goal,
+                    background.as_ref(),
+                    subagent_cancels,
+                ),
+            )
+            .await;
+            NextInput::Automation
+        };
+        let scheduled = futures_lite::future::or(
+            futures_lite::future::or(
+                background_wake,
+                futures_lite::future::or(
+                    workflow_wake,
+                    futures_lite::future::or(mailbox_wake, peer_wake),
+                ),
+            ),
+            futures_lite::future::or(resume, futures_lite::future::or(goal_turn, automation)),
+        );
+        // The id the run picked next takes, held as it is picked and let go when
+        // nothing is.
+        let reserved = AtomicU64::new(*run_id);
+        let reserve = || {
+            cancels
+                .reserve_claim(*run_id, events.first_run_id())
+                .inspect(|claimed| reserved.store(*claimed, Ordering::Relaxed))
+                .is_some()
+        };
+        let release = || {
+            cancels.release_claim();
+            reserved.store(*run_id, Ordering::Relaxed);
+        };
+        // Picked and armed under the queue's dispatch lock, so a goal admitted
+        // meanwhile finds the picked run current instead of naming the id it takes.
+        let automatic_run = async {
+            let mut retry_save = pin!(retry_save);
+            let mut scheduled = pin!(scheduled);
+            futures_lite::future::poll_fn(|cx| {
+                let _dispatch = queue_tx.lock_dispatch();
+                let polled = match retry_save.as_mut().poll(cx) {
+                    // The swap behind the boundary opened last is taken up first, and a
+                    // boundary opened before the picked run is armed comes after it.
+                    Poll::Pending if reserve() => scheduled.as_mut().poll(cx),
+                    polled => polled,
+                };
+                match polled {
+                    Poll::Ready(next) if next.starts_run() => {
+                        queue_rx.mark_picked_run_locked();
+                        #[cfg(debug_assertions)]
+                        pick_hold.hold();
+                        let armed =
+                            cancels.arm_as(reserved.load(Ordering::Relaxed), next.is_automatic());
+                        Poll::Ready((next, Some(armed)))
+                    }
+                    polled => {
+                        release();
+                        // Polled last, so pending here leaves the loop nothing to take up.
+                        #[cfg(test)]
+                        if polled.is_pending() {
+                            idle_watch.waiting();
+                        }
+                        polled.map(|next| (next, None))
+                    }
+                }
+            })
+            .await
+        };
+        let (next, armed) = futures_lite::future::or(
+            async {
+                if cancel_rx.recv_async().await.is_err() {
+                    futures_lite::future::pending::<()>().await;
+                }
+                (NextInput::Stop, None)
+            },
+            async {
+                // What follows a run reaches the runtime after the run's end does.
+                if let Some(automations) = &automations {
+                    until_due(
+                        || !automations.shared.running(),
+                        goal_deferral,
+                        goal,
+                        background.as_ref(),
+                        subagent_cancels,
+                    )
+                    .await;
+                }
+                futures_lite::future::or(
+                    async {
+                        let claimed = next_claim(
+                            queue_rx,
+                            session_queue,
+                            closed,
+                            || queue_tx.controller_paused(),
+                            // A goal's run also waits for the client to name its mode.
+                            || session_queue.automatic_held() || !goal_mode_ready(),
+                            // Until the swap behind the boundary the client opened last
+                            // is taken up, no run starts, and a boundary opened before
+                            // the claimed run is armed comes after it.
+                            || reserve().then(|| generations.current()),
+                            release,
+                        )
+                        .await;
+                        (claimed, None)
+                    },
+                    futures_lite::future::or(
+                        async {
+                            match transition_rx.recv_async().await {
+                                Ok(request) => (NextInput::Transition(request), None),
+                                Err(_) => futures_lite::future::pending().await,
+                            }
+                        },
+                        automatic_run,
+                    ),
+                )
+                .await
+            },
+        )
+        .await;
+        (next, armed, reserved.into_inner())
+    }
+
+    /// The first of the prompts the queue handed over, with the rest batched behind it.
+    fn prompted(
+        &mut self,
+        prompts: QueuedPrompts,
+        batched: &mut Vec<AgentInput>,
+    ) -> ControlFlow<Cut, AgentInput> {
+        let mut inputs = prompts
+            .announce(&EventSender::new(self.agent_tx.clone(), self.run_id))
+            .into_iter();
+        let Some(input) = inputs.next() else {
+            return ControlFlow::Break(Cut::NextTurn);
+        };
+        batched.extend(inputs);
+        if let Some(automations) = &self.automations {
+            automations.handle().signal(SessionSignal::HumanInput);
+        }
+        if let Some(background) = &self.background
+            && !iter::once(&input)
+                .chain(batched.iter())
+                .all(is_automatic_input)
+        {
+            background.rearm();
+        }
+        self.held_wakes.clear();
+        self.retry.clear();
+        ControlFlow::Continue(input)
+    }
+
+    /// Puts the selection a client settled on in force without a run.
+    async fn adopt(&mut self, input: AgentInput) {
+        let Self {
+            queue_rx,
+            assembler,
+            history,
+            live_model,
+            model_rx,
+            params,
+            sidecars,
+            ..
+        } = self;
+        let adopted = async {
+            if let Some(selected) = model_rx.try_iter().last() {
+                select_model(
+                    assembler,
+                    live_model,
+                    selected,
+                    (&params.model_policy, params.timeouts),
+                )
+                .await?;
+            }
+            assembler.adopt_selection(&input).await
+        }
+        .await;
+        match adopted {
+            Ok(slot) => {
+                sidecars.publish(assembler, history, &slot);
+                queue_rx.set_execution_mode(input.mode);
+            }
+            Err(error) => warn!(
+                %error,
+                planning = input.mode.is_planning(),
+                model = %assembler.model_slot().load().model.spec(),
+                "failed to adopt the settled selection"
+            ),
+        }
+        queue_rx.finish_adoption();
+    }
+
+    /// Queues the first run a goal set while the session was busy owes.
+    fn kick_off_goal(&self) {
+        let _dispatch = self.queue_tx.lock_dispatch();
+        if let Some(active) = self.goal.snapshot().filter(|active| active.kickoff_pending) {
+            let mut kickoff = goal_kickoff_input(&active.condition);
+            if let Some(mode) = self.client_goal_mode() {
+                kickoff.mode = mode;
+                kickoff.plan = self
+                    .client_plan
+                    .as_ref()
+                    .and_then(|plan| plan.load_full())
+                    .map(|plan| (*plan).clone());
+            }
+            // A removal that fenced the queue since leaves the kickoff owed for
+            // when the session stays.
+            if !matches!(
+                self.session_queue.prompt(kickoff),
+                Err(ControlError::BeingRemoved)
+            ) {
+                self.goal.take_kickoff();
+            }
+        }
+    }
+
+    /// Stops the session's work between runs, and holds its wakes.
+    async fn stop(&mut self) {
+        let Self {
+            background,
+            cancels,
+            goal,
+            held_wakes,
+            peer,
+            raw_tx,
+            store,
+            work_stop,
+            workflow,
+            run_id,
+            ..
+        } = self;
+        cancels.bump_epoch();
+        goal.end_wait();
+        held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+        let barrier = store.lock().await.as_mut().map(|store| {
+            held_wakes.save(&mut store.session.meta);
+            store.barrier()
+        });
+        if let Some(barrier) = barrier
+            && let Err(error) = barrier.acked().await
+        {
+            let _ = EventSender::new(raw_tx.clone(), *run_id).send(AgentEvent::Error {
+                message: format!("{PERSIST_FAILED}: {error}"),
+            });
+        }
+        work_stop.stop(background.as_ref(), workflow.as_ref()).await;
+        if let Some(steward) = peer.steward() {
+            steward.rest(&session_title(store).await, true);
+        }
+    }
+
+    /// Retries the save a run owes.
+    async fn retry_save(&mut self) {
+        let Self {
+            assembler,
+            background,
+            history,
+            peer,
+            permissions,
+            raw_tx,
+            saved_run,
+            store,
+            work_stop,
+            workflow,
+            retry,
+            owed_save,
+            ..
+        } = self;
+        let Some((owed_run, owed_workflow)) = owed_save.take() else {
+            return;
+        };
+        let staged = store.lock().await.as_mut().map(|store| {
+            store.stage_run(
+                saved_run,
+                history,
+                assembler.model_slot().load().model.spec(),
+                permissions,
+            )
+        });
+        let saved = match staged {
+            Some(staged) => store_run(staged, owed_run)
+                .await
+                .map_err(|error| error.to_string()),
+            None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
+        };
+        match saved {
+            Ok(()) => {
+                settle_saved_delivery(
+                    background.as_ref(),
+                    workflow.as_ref(),
+                    peer.current().as_ref(),
+                    history,
+                    &owed_workflow,
+                    retry,
+                    &EventSender::new(raw_tx.clone(), owed_run),
+                    work_stop,
+                )
+                .await;
+            }
+            Err(error) => {
+                owe_save(retry, &error, work_stop.reports.as_ref());
+                *owed_save = Some((owed_run, owed_workflow));
+            }
+        }
+    }
+
+    /// Compacts the conversation between runs, as the queue item `id` asked.
+    async fn compact(
+        &mut self,
+        id: QueueItemId,
+        message_id: Option<CaudraId>,
+        armed: &mut Option<ArmedRun>,
+        queued_run: &mut Option<QueuedRun<'_>>,
+    ) {
+        let Self {
+            agent_tx,
+            assembler,
+            background,
+            cancel_rx,
+            cancels,
+            goal,
+            history,
+            live_model,
+            mode_route,
+            model_rx,
+            params,
+            permissions,
+            saved_run,
+            selected,
+            session_queue,
+            sidecars,
+            store,
+            wait_fallback,
+            work_stop,
+            workflow,
+            run_id,
+            continuation,
+            last_run,
+            ..
+        } = self;
+        let compaction_run = *run_id;
+        let event_tx = EventSender::new(agent_tx.clone(), *run_id);
+        *last_run = Some(*run_id);
+        *run_id += 1;
+        assembler.adopt_settings();
+        if let Some(selected) = model_rx.try_iter().last()
+            && let Err(error) = select_model(
+                assembler,
+                live_model,
+                selected,
+                (&params.model_policy, params.timeouts),
+            )
+            .await
+        {
+            let _ = event_tx.send(AgentEvent::Error {
+                message: error.user_message(),
+            });
+            return;
+        }
+        let (stored_mode, stored_plan) = stored_selection(store).await;
+        let mode = mode_route
+            .mode
+            .load_full()
+            .map(|mode| (*mode).clone())
+            .or_else(|| continuation.as_ref().map(|(mode, _, _)| mode.clone()))
+            .or_else(|| wait_fallback.as_ref().map(|(mode, _)| mode()))
+            .or(stored_mode)
+            .unwrap_or(AgentMode::Build);
+        let (thinking, fast) = match &continuation {
+            Some((_, thinking, fast)) => (thinking.clone(), *fast),
+            None => {
+                let selected = lock_selected(selected);
+                (selected.reasoning.thinking.clone(), selected.reasoning.fast)
+            }
+        };
+        let options = RequestOptions {
+            thinking,
+            fast,
+            ..Default::default()
+        };
+        let plan = mode.plan_target().or(stored_plan);
+        // A client that hands over its model slot holds its pick there until a
+        // run of its own takes it up, so a compaction stays on the route in force.
+        let route = if params.tab.model.is_some() {
+            Ok(Selection::settled(assembler).route)
+        } else {
+            assembler.route(&mode, false).await
+        };
+        let route = match route {
+            Ok(route) => route,
+            Err(error) => {
+                let _ = event_tx.send(AgentEvent::Error {
+                    message: error.user_message(),
+                });
+                return;
+            }
+        };
+        let Some(compaction) = armed.take() else {
+            return;
+        };
+        if let Some(message_id) = message_id {
+            let _ = event_tx.send(AgentEvent::QueueCompactStarted { id, message_id });
+        }
+        let stop = cancel_on_stop(cancels, &compaction, cancel_rx);
+        let cache_warmer = sidecars.cache_warmer();
+        let compacted = compact_between_runs(
+            assembler,
+            history,
+            Compaction {
+                event_tx: &event_tx,
+                goal,
+                retry_now: &cancels.control().retry_now,
+                cache_warmer: &cache_warmer,
+                selection: Selection {
+                    route,
+                    mode,
+                    plan,
+                    options,
+                },
+            },
+            compaction.token(),
+        )
+        .await;
+        stop.cancel().await;
+        compaction.finish();
+        let (usage, compacted) = match compacted {
+            Ok(usage) => (usage, Ok(())),
+            Err(error) => (TokenUsage::default(), Err(error)),
+        };
+        if let Some(message_id) = message_id {
+            let _ = event_tx.send(AgentEvent::QueueCompactFinished {
+                id,
+                message_id,
+                outcome: CompactOutcome::of(&compacted),
+            });
+        }
+        if let Err(error) = compacted {
+            if matches!(error, AgentError::Cancelled) {
+                let _ = event_tx.send(AgentEvent::Done {
+                    usage,
+                    num_turns: 1,
+                    reason: DoneReason::Cancelled,
+                });
+            } else {
+                queued_run
+                    .iter_mut()
+                    .for_each(|run| run.fail(session_queue));
+                error!(%error, "compaction failed");
+                let _ = event_tx.send(AgentEvent::Error {
+                    message: error.user_message(),
+                });
+            }
+            cancel_rx.drain();
+            work_stop.stop(background.as_ref(), workflow.as_ref()).await;
+            return;
+        }
+        sidecars.after_compaction(assembler, history);
+        let staged = store.lock().await.as_mut().map(|store| {
+            store.stage_run(
+                saved_run,
+                history,
+                assembler.model_slot().load().model.spec(),
+                permissions,
+            )
+        });
+        if let Some(staged) = staged
+            && let Err(error) = store_run(staged, compaction_run).await
+        {
+            let _ = event_tx.send(AgentEvent::Error {
+                message: format!("{PERSIST_FAILED}: {error}"),
+            });
+            return;
+        }
+        let _ = event_tx.send(AgentEvent::Done {
+            usage,
+            num_turns: 1,
+            reason: DoneReason::EndTurn,
+        });
+    }
+
+    /// The mode and reasoning the last prompted run set, else the session's resting ones.
+    async fn continued(&self) -> (AgentMode, ThinkingConfig, bool) {
+        match &self.continuation {
+            Some(continuation) => continuation.clone(),
+            None => resting_continuation(&self.store, &self.selected).await,
+        }
+    }
+
+    /// The input of a goal's check-in.
+    fn check_in(&self, autopilots_run: bool) -> ControlFlow<Cut, AgentInput> {
+        let Self {
+            autopilot_fallback,
+            goal,
+            goal_deferral,
+            params,
+            wait_fallback,
+            continuation,
+            last_run,
+            ..
+        } = self;
+        let deferred = last_run.is_some_and(|last| goal_deferral.deferred(last));
+        let waited = goal.wait_over() && !deferred;
+        let resumed = autopilot_fallback
+            .as_ref()
+            .filter(|_| autopilots_run)
+            .or(wait_fallback.as_ref().filter(|_| waited))
+            .map(|(mode, fast)| (mode(), params.thinking.clone(), *fast));
+        let drafted = self
+            .client_goal_mode()
+            .map(|mode| (mode, params.thinking.clone(), false))
+            .or_else(|| continuation.clone())
+            .or(resumed);
+        let (Some(continuation), Some(active)) = (drafted, goal.snapshot()) else {
+            return ControlFlow::Break(Cut::NextTurn);
+        };
+        let checkin = if waited {
+            agent::goal_wait_message(&active.condition)
+        } else {
+            agent::goal_checkin_message(&active.condition)
+        };
+        ControlFlow::Continue(automatic_input(
+            &continuation,
+            vec![Message::synthetic(checkin)],
+        ))
+    }
+
+    /// The input of the run that implements the plan the last run's review chose.
+    fn implement(&self) -> ControlFlow<Cut, AgentInput> {
+        let Self {
+            client_implement,
+            mode_route,
+            plan_handoff,
+            selection_news,
+            continuation,
+            last_run,
+            ..
+        } = self;
+        let chosen = last_run.and_then(|last| plan_handoff.take(last));
+        // The client leaves plan mode as the run starts, so the session's mode stays its own.
+        let input = if let Some(decided) = &client_implement {
+            let opening = decided
+                .swap(None)
+                .and_then(|decided| decided.opening.clone());
+            let (Some(continuation), Some(opening)) = (&continuation, opening) else {
+                return ControlFlow::Break(Cut::NextTurn);
+            };
+            let mut input = automatic_input(continuation, vec![opening]);
+            input.mode = AgentMode::Build;
+            input
+        } else {
+            let (Some(continuation), Some((seq, plan))) = (&continuation, chosen) else {
+                return ControlFlow::Break(Cut::NextTurn);
+            };
+            let before = selection_news.selection();
+            mode_route.mode.store(Some(Arc::new(AgentMode::Build)));
+            selection_news.announce_change(&before);
+            automatic_input(continuation, vec![implement_message(seq, &plan)])
+        };
+        ControlFlow::Continue(input)
+    }
+
+    /// The input of the run that takes the session's due automation item.
+    fn automation_input(&self) -> ControlFlow<Cut, AgentInput> {
+        let Self {
+            queue_rx,
+            client_automations,
+            automations,
+            params,
+            continuation,
+            ..
+        } = self;
+        let Some(automations) = &automations else {
+            return ControlFlow::Break(Cut::NextTurn);
+        };
+        if !queue_rx.is_empty()
+            || !automations.shared.due()
+            || client_automations
+                .as_ref()
+                .is_some_and(|client| !client.ready())
+        {
+            return ControlFlow::Break(Cut::NextTurn);
+        }
+        ControlFlow::Continue(match &continuation {
+            Some(continuation) => automatic_input(continuation, Vec::new()),
+            None => automatic_input(&automations.fallback(&params.thinking), Vec::new()),
+        })
+    }
+
+    /// Takes up a transition a client or the runtime asked for between runs.
+    async fn transition(&mut self, request: TransitionRequest) -> Cut {
+        let Self {
+            queue_rx,
+            agent_tx,
+            assembler,
+            automations,
+            background,
+            cancels,
+            changes,
+            code,
+            events,
+            history,
+            live_mcp,
+            live_model,
+            owed,
+            params,
+            peer,
+            permissions,
+            remote_workspace,
+            sidecars,
+            store,
+            subagent_cancels,
+            swap_ledger,
+            workflow,
+            run_id,
+            ..
+        } = self;
+        let handed = match &request {
+            TransitionRequest::Swap(handed) => Some(match &handed.swap {
+                Swap::Local { cwd, .. } => (true, Some(cwd.clone())),
+                Swap::Profile(_) => (false, None),
+                Swap::History { .. } | Swap::Remote(_) => (true, None),
+            }),
+            _ => None,
+        };
+        if let Some((moves_on, moved_to)) = handed {
+            // A client's swap moves on from the conversation or the workspace a
+            // revert was previewed in, as the runtime's own transitions do.
+            if moves_on {
+                changes.release_preview().await;
+            }
+            // A client that moved the session itself leaves its record to the
+            // runtime.
+            if let Some(cwd) = moved_to {
+                let moved = match &mut *store.lock().await {
+                    Some(store) => Some(
+                        store
+                            .move_local(&cwd, &params.change_stores, &params.snapshots)
+                            .await,
+                    ),
+                    None => None,
+                };
+                match moved {
+                    Some(Ok(moved)) => *changes = moved,
+                    Some(Err(error)) => {
+                        let _ =
+                            EventSender::new(agent_tx.clone(), *run_id).send(AgentEvent::Error {
+                                message: format!("{PERSIST_FAILED}: {error}"),
+                            });
+                    }
+                    None => {}
+                }
+            }
+        }
+        let owed_at = match &request {
+            TransitionRequest::Swap(handed) => {
+                let relocated = match &handed.swap {
+                    Swap::Local { cwd, .. } => {
+                        params.initial_wd.clone_from(cwd);
+                        // What the boundary starts works where the session moves.
+                        assembler.rebind_local(cwd, None);
+                        peer.relocate(cwd);
+                        true
+                    }
+                    Swap::Remote(_) => {
+                        peer.close();
+                        false
+                    }
+                    _ => false,
+                };
+                handed.runtimes.is_none().then_some(relocated)
+            }
+            _ => Some(false),
+        };
+        if let Some(relocated) = owed_at {
+            owed.start(
+                assembler,
+                background,
+                workflow,
+                params.initial_wd.clone(),
+                relocated,
+            )
+            .await;
+            owed.restart_automations(
+                automations,
+                peer.current().as_ref(),
+                params.initial_wd.clone(),
+            )
+            .await;
+        }
+        let mut live = LiveSession {
+            session_id: Some(params.session_id.id()),
+            assembler,
+            sidecars,
+            history,
+            code,
+            cancels,
+            events,
+            errors: agent_tx.clone().into(),
+        };
+        let (transition, reply) = match request {
+            TransitionRequest::Rewind { message, response } => {
+                let saving = Saving {
+                    model_spec: live.assembler.model_slot().load().model.spec(),
+                    permissions,
+                };
+                let rewound = if !queue_rx.is_empty() {
+                    Err(RewindError::PromptsWaiting)
+                } else if let Some(store) = &mut *store.lock().await {
+                    changes.release_preview().await;
+                    store.rewind_before(live.history, message, saving).await
+                } else {
+                    Err(RewindError::Unstored)
+                };
+                let rewound = match rewound {
+                    Ok((before, history, report)) => {
+                        live.transition(Swap::History {
+                            history,
+                            model: None,
+                        })
+                        .await;
+                        report_restore(params.tab.restore_reports.as_ref(), report);
+                        Ok(before)
+                    }
+                    Err(error) => Err(error),
+                };
+                let _ = response.send(rewound);
+                return Cut::NextTurn;
+            }
+            TransitionRequest::Revert { action, response } => {
+                let restored = if !queue_rx.is_empty() {
+                    Err(RewindError::PromptsWaiting)
+                } else if let Some(store) = &mut *store.lock().await {
+                    let files = FileScope {
+                        workspace: live.assembler.base().workspace_session.as_ref(),
+                        config: &params.snapshots,
+                    };
+                    let saving = Saving {
+                        model_spec: live.assembler.model_slot().load().model.spec(),
+                        permissions,
+                    };
+                    match action {
+                        RevertAction::Revert { item_id, mode } => {
+                            store.revert(changes, files, item_id, mode, saving).await
+                        }
+                        RevertAction::Unrevert => store.unrevert(changes, files, saving).await,
+                    }
+                } else {
+                    Err(RewindError::Unstored)
+                };
+                let restored = match restored {
+                    Ok((outcome, history, report)) => {
+                        if let Some(history) = history {
+                            live.transition(Swap::History {
+                                history,
+                                model: None,
+                            })
+                            .await;
+                        }
+                        report_restore(params.tab.restore_reports.as_ref(), report);
+                        Ok(outcome)
+                    }
+                    Err(error) => Err(error),
+                };
+                let _ = response.send(restored);
+                return Cut::NextTurn;
+            }
+            TransitionRequest::Apply { transition, reply } => (transition, reply),
+            TransitionRequest::Swap(swap) => {
+                Box::pin(live.take_up(*swap)).await;
+                swap_ledger.took_up();
+                return Cut::NextTurn;
+            }
+        };
+        match transition {
+            Transition::Restore {
+                history: items,
+                rewrite_generation,
+                model,
+            } => {
+                let model_spec = model.as_ref().map_or_else(
+                    || live.assembler.model_slot().load().model.spec(),
+                    |slot| slot.model.spec(),
+                );
+                changes.release_preview().await;
+                let restored = match History::restored(items) {
+                    Ok(restored) => match &mut *store.lock().await {
+                        Some(store) => store
+                            .restore(
+                                restored,
+                                rewrite_generation,
+                                None,
+                                Saving {
+                                    model_spec,
+                                    permissions,
+                                },
+                            )
+                            .await
+                            .map_err(|error| {
+                                ControlError::Failed(format!("{PERSIST_FAILED}: {error}"))
+                            }),
+                        None => Err(ControlError::Failed(
+                            SESSION_DATABASE_UNAVAILABLE.to_owned(),
+                        )),
+                    },
+                    Err(error) => Err(ControlError::Failed(error.to_string())),
+                };
+                let receipt = match restored {
+                    Ok(history) => {
+                        if let Some(slot) = &model {
+                            live_model.store(Arc::new((
+                                Arc::clone(&slot.provider),
+                                Arc::new(slot.model.clone()),
+                            )));
+                        }
+                        Ok(live.transition(Swap::History { history, model }).await)
+                    }
+                    Err(error) => Err(error),
+                };
+                reply.send(receipt);
+            }
+            Transition::Profile { name, profile } => {
+                let saved = match &mut *store.lock().await {
+                    Some(store) => store.save_profile(&name).await.map_err(|error| {
+                        ControlError::Failed(format!("{PERSIST_FAILED}: {error}"))
+                    }),
+                    None => Err(ControlError::Failed(
+                        SESSION_DATABASE_UNAVAILABLE.to_owned(),
+                    )),
+                };
+                let receipt = match saved {
+                    Ok(()) => Ok(live.transition(Swap::Profile(profile)).await),
+                    Err(error) => Err(error),
+                };
+                reply.send(receipt);
+            }
+            Transition::Rebind(target) => {
+                let (previous, change) = match *target {
+                    WorkspaceRebindTarget::Remote { previous, change } => (previous, change),
+                    WorkspaceRebindTarget::Local {
+                        cwd,
+                        permissions: config,
+                    } => {
+                        if live.assembler.base().workspace_session.is_some()
+                            || params.host_cwd.is_some()
+                        {
+                            reply.send(Err(ControlError::Unsupported(
+                                UnsupportedControl::LocalWorkspace,
+                            )));
+                            return Cut::NextTurn;
+                        }
+                        if !queue_rx.is_empty()
+                            || subagent_cancels.active_count() > 0
+                            || workflow
+                                .as_ref()
+                                .is_some_and(|workflow| workflow.active_count() > 0)
+                        {
+                            reply.send(Err(ControlError::Failed(LOCAL_CD_BUSY.into())));
+                            return Cut::NextTurn;
+                        }
+                        // Boxed: inline, these futures grow the session loop's future
+                        // past an ACP session thread's stack.
+                        let moved = Box::pin(async {
+                            let _background = prepare_background_transition(background.as_ref())
+                                .await
+                                .map_err(ControlError::Failed)?;
+                            let moved = match &mut *store.lock().await {
+                                Some(store) if store.session.meta.pending_revert.is_some() => {
+                                    Err(LOCAL_CD_REVERT_PENDING.to_owned())
+                                }
+                                Some(store) => store
+                                    .move_local(&cwd, &params.change_stores, &params.snapshots)
+                                    .await
+                                    .map_err(|error| format!("{PERSIST_FAILED}: {error}")),
+                                None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
+                            }
+                            .map_err(ControlError::Failed)?;
+                            changes.release_preview().await;
+                            *changes = moved;
+                            permissions.set_project_with_config(&cwd, config);
+                            params.initial_wd.clone_from(&cwd);
+                            peer.relocate(&cwd);
+                            live.assembler.base_mut().changes = changes.recorder.clone();
+                            let mcp = match &params.mcp_start {
+                                Some(start) => Some(start(cwd.clone()).await),
+                                None => None,
+                            };
+                            let receipt = live
+                                .transition(Swap::Local {
+                                    cwd: cwd.clone(),
+                                    mcp: mcp.clone(),
+                                })
+                                .await;
+                            if let Some(mcp) = mcp {
+                                live_mcp.replace(mcp.clone());
+                                if let Some(previous) =
+                                    std::mem::replace(&mut params.mcp_handle, mcp)
+                                    && !params.tab.shares_mcp
+                                {
+                                    previous.shutdown().await;
+                                }
+                            }
+                            owed.start(live.assembler, background, workflow, cwd.clone(), true)
+                                .await;
+                            owed.restart_automations(automations, peer.current().as_ref(), cwd)
+                                .await;
+                            Ok(receipt)
+                        })
+                        .await;
+                        reply.send(moved);
+                        return Cut::NextTurn;
+                    }
+                };
+                let RemoteDirectoryChange {
+                    workspace,
+                    binding,
+                    context,
+                    display_path: cwd,
+                } = *change;
+                if !queue_rx.is_empty()
+                    || background
+                        .as_ref()
+                        .is_some_and(|tasks| tasks.active_count() > 0 || tasks.has_pending())
+                    || live
+                        .assembler
+                        .base()
+                        .workspace_session
+                        .as_ref()
+                        .is_none_or(|current| current.cursor() != &previous)
+                {
+                    reply.send(Err(ControlError::Failed(
+                        "cd: session has queued work or its cursor changed".into(),
+                    )));
+                    return Cut::NextTurn;
+                }
+                let rebind = || WorkspaceRebind {
+                    workspace: workspace.clone(),
+                    context: Arc::clone(&context),
+                    cwd: cwd.clone(),
+                };
+                let reservation = match WorkspaceReservation::hold(
+                    background.as_ref(),
+                    workflow.as_ref(),
+                    subagent_cancels.active_count(),
+                    rebind(),
+                )
+                .await
+                {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        reply.send(Err(ControlError::Failed(error)));
+                        return Cut::NextTurn;
+                    }
+                };
+                let persisted = if permissions
+                    .replace_remote_permission_asset(context.permissions())
+                    .is_err()
+                {
+                    Err("cd: remote permission policy could not be refreshed".to_owned())
+                } else if let Some(store) = &mut *store.lock().await {
+                    let previous = store.session.clone();
+                    let result = match store.session.replace_workspace_cursor(binding.clone()) {
+                        Ok(()) => {
+                            store.session.set_cwd(cwd.clone());
+                            store.record_kept().await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if result.is_err() {
+                        store.session = previous;
+                    }
+                    result.map_err(|_| {
+                        "cd: remote workspace cursor could not be persisted".to_owned()
+                    })
+                } else {
+                    Err("cd: session persistence is unavailable".to_owned())
+                };
+                let fatal = persisted.is_ok();
+                let receipt = match persisted {
+                    Ok(()) => {
+                        changes.release_preview().await;
+                        if let Some(environment) = &mut params.remote_environment {
+                            environment.cwd = cwd.clone();
+                        }
+                        let receipt = live.transition(Swap::Remote(rebind())).await;
+                        reservation.commit().await.map(|()| receipt)
+                    }
+                    Err(error) => Err(error),
+                };
+                if receipt.is_ok() {
+                    if let Some(state) = &remote_workspace {
+                        let Ok(mut state) = state.lock() else {
+                            permissions.invalidate_remote_permission_asset();
+                            reply.send(Err(ControlError::Failed(
+                                "remote workspace state is unavailable".into(),
+                            )));
+                            return Cut::Close;
+                        };
+                        state.session = workspace;
+                        state.binding = binding;
+                        state.cwd = cwd;
+                    }
+                } else {
+                    permissions.invalidate_remote_permission_asset();
+                }
+                let fatal = fatal && receipt.is_err();
+                reply.send(receipt.map_err(ControlError::Failed));
+                if fatal {
+                    return Cut::Close;
+                }
+            }
+        }
+        Cut::NextTurn
+    }
+
+    /// Puts the session's mode, reasoning and plan on the run's input.
+    async fn settle_input(
+        &mut self,
+        input: &mut AgentInput,
+        batched: &mut [AgentInput],
+        automatic: bool,
+    ) {
+        let Self {
+            client_plan,
+            mode_route,
+            prompted_plan,
+            selected,
+            store,
+            continuation,
+            ..
+        } = self;
+        if let Some(mode) = mode_route.mode.load_full() {
+            input.mode = (*mode).clone();
+        }
+        {
+            let selected = lock_selected(selected);
+            input.thinking.clone_from(&selected.reasoning.thinking);
+            input.fast = selected.reasoning.fast;
+        }
+        // A client that holds the plan names it in every input it sends, and publishes
+        // it for the runs it sends none for.
+        if input.plan.is_none() {
+            match &client_plan {
+                Some(plan) if automatic => {
+                    input.plan = plan.load_full().map(|plan| (*plan).clone());
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(store) = &*store.lock().await {
+                        input.plan = store
+                            .session
+                            .meta
+                            .plan_target
+                            .as_ref()
+                            .map(PlanTarget::from);
+                    }
+                }
+            }
+        }
+        if !automatic {
+            *continuation = Some((input.mode.clone(), input.thinking.clone(), input.fast));
+            prompted_plan.store(input.plan.clone().map(Arc::new));
+        }
+        for queued in batched.iter_mut() {
+            queued.mode.clone_from(&input.mode);
+            queued.thinking.clone_from(&input.thinking);
+            queued.fast = input.fast;
+        }
+    }
+
+    /// Claims what the run delivers beside its input.
+    async fn take_deliveries(
+        &mut self,
+        input: &mut AgentInput,
+        armed: &mut Option<ArmedRun>,
+        delivering: bool,
+    ) -> ControlFlow<Cut, Deliveries> {
+        let Self {
+            queue_rx,
+            agent_tx,
+            automations,
+            background,
+            goal,
+            host_events,
+            store,
+            work_stop,
+            workflow,
+            run_id,
+            last_run,
+            ..
+        } = self;
+        let workflow_delivery = match &workflow {
+            Some(workflow) => match completion_messages(workflow).await {
+                Ok(messages) => messages,
+                Err(message) => {
+                    let _ = EventSender::new(agent_tx.clone(), *run_id)
+                        .send(AgentEvent::Error { message });
+                    work_stop.stop(background.as_ref(), Some(workflow)).await;
+                    if let Some(run) = armed.take() {
+                        run.finish();
+                    }
+                    *last_run = Some(*run_id);
+                    *run_id += 1;
+                    return ControlFlow::Break(Cut::NextTurn);
+                }
+            },
+            None => Vec::new(),
+        };
+        let delivery = match &background {
+            Some(tasks) => match tasks.claim_messages() {
+                Ok(messages) => Some(BackgroundDelivery {
+                    tasks: tasks.clone(),
+                    messages,
+                }),
+                Err(message) => {
+                    let _ = EventSender::new(agent_tx.clone(), *run_id)
+                        .send(AgentEvent::Error { message });
+                    if let Err(error) = tasks.stop().await {
+                        warn!(%error, "background stop failed");
+                    }
+                    if let Some(run) = armed.take() {
+                        run.finish();
+                    }
+                    *last_run = Some(*run_id);
+                    *run_id += 1;
+                    return ControlFlow::Break(Cut::NextTurn);
+                }
+            },
+            None => None,
+        };
+        // The runtime records an item delivered as it hands it over, so the claim comes
+        // after everything that could still call this turn off.
+        let claim = match &automations {
+            Some(automations) if delivering && queue_rx.is_empty() => {
+                automations.shared.claim().await
+            }
+            _ => None,
+        };
+        if let (Some(automations), Some(claim)) = (&automations, &claim) {
+            let before = goal.snapshot().as_ref().map(SessionGoal::from);
+            automations.set_goal(goal, claim);
+            let after = goal.snapshot();
+            if after.as_ref().map(SessionGoal::from) != before {
+                announce_goal(host_events, after.as_ref());
+            }
+            if let Some(store) = &mut *store.lock().await {
+                store.write_goal_log();
+            }
+            input.preamble.push(claim_message(claim));
+        }
+        ControlFlow::Continue(Deliveries {
+            workflow_delivery,
+            delivery,
+            claim,
+        })
+    }
+
+    /// Records the run's start and announces it.
+    async fn begin_run(
+        &mut self,
+        input: &mut AgentInput,
+        picked: Picked,
+        started: Instant,
+        deliveries: &mut Deliveries,
+    ) {
+        let Self {
+            client_automations,
+            assembler,
+            automations,
+            autopilot,
+            background_enabled,
+            cancels,
+            changes,
+            goal,
+            held_resume,
+            held_wakes,
+            host_events,
+            peer,
+            permissions,
+            resumed_checkin,
+            run_notice,
+            run_starts,
+            run_tx,
+            session_queue,
+            store,
+            run_id,
+            continuation,
+            run_epoch,
+            ..
+        } = self;
+        let Picked {
+            automatic,
+            autopilots_run,
+            origin,
+            woken,
+            run_kind,
+            ..
+        } = picked;
+        let Deliveries {
+            workflow_delivery,
+            delivery,
+            claim,
+        } = deliveries;
+        *resumed_checkin = false;
+        if autopilots_run && let Some(autopilot) = &autopilot {
+            count_autopilot_continuation(autopilot, host_events);
+        }
+        continuation
+            .get_or_insert_with(|| (input.mode.clone(), input.thinking.clone(), input.fast));
+        *run_epoch = cancels.epoch();
+        let background_messages = delivery
+            .as_ref()
+            .map_or(0, |delivery| delivery.messages.len());
+        if let Some(delivery) = &delivery {
+            input
+                .preamble
+                .splice(0..0, delivery.messages.iter().cloned());
+        }
+        input.preamble.extend(workflow_delivery.iter().cloned());
+        let closes_interruption = run_notice.close();
+        let resumed = held_resume.take_reminder().is_some_and(|(nudge, resume)| {
+            input.preamble.insert(0, nudge);
+            input.resume |= resume;
+            resume
+        });
+        let opened = match &mut *store.lock().await {
+            Some(store) => {
+                if let Err(error) = changes
+                    .run_started(&store.session, assembler.base().workspace_session.as_ref())
+                    .await
+                {
+                    warn!(%error, "reverted files not settled");
+                }
+                Some(store.open_run(resumed))
+            }
+            None => None,
+        };
+        if let Some(opened) = opened {
+            match opened.acked().await {
+                Err(error) => warn!(%error, "open run not recorded"),
+                Ok(()) if !permissions.is_published() => {
+                    publish_stored_permissions(store, permissions).await;
+                }
+                Ok(()) => {}
+            }
+        }
+        let started_by = match claim.take() {
+            Some(OutboxClaim {
+                automation,
+                fire_id,
+                ..
+            }) => StartedBy::Automation {
+                automation,
+                fire_id,
+            },
+            None => origin.unwrap_or_else(|| {
+                wake_origin(woken, workflow_delivery.len(), background_messages)
+            }),
+        };
+        let started_run = InteractiveRun {
+            run_id: *run_id,
+            started,
+            automatic,
+            started_by: Some(started_by.clone()),
+            closes_interruption,
+            task_event_ids: input
+                .preamble
+                .iter()
+                .filter_map(|message| {
+                    message
+                        .task_event
+                        .as_ref()
+                        .map(|origin| origin.event_id.clone())
+                })
+                .collect(),
+            workflow_events: workflow_delivery
+                .iter()
+                .filter_map(|message| message.workflow_event.clone())
+                .collect(),
+            automation_events: input
+                .preamble
+                .iter()
+                .filter_map(|message| message.automation_event.clone())
+                .collect(),
+        };
+        session_queue.hold_automatic_runs(*run_id);
+        run_starts.publish(&started_run);
+        if let Some(steward) = peer.steward() {
+            steward.started(run_kind == RunKind::PeerWake, held_wakes.suppressed());
+        }
+        if *background_enabled {
+            let _ = run_tx.send(started_run);
+        }
+        match (&automations, &client_automations) {
+            (Some(automations), Some(_)) => {
+                automations
+                    .shared
+                    .run_started(*run_id, started_by, automations.shared.cost());
+            }
+            (Some(automations), None) => {
+                let title = session_title(store).await;
+                automations.run_started(*run_id, started_by, &title, goal);
+            }
+            (None, _) => {}
+        }
+    }
+
+    /// Readies the turn the run's input starts.
+    async fn prepare_turn(
+        &mut self,
+        input: AgentInput,
+        batched: &mut Vec<AgentInput>,
+        input_mode: &AgentMode,
+        keeps_route: bool,
+    ) -> Result<PreparedTurn, AgentError> {
+        if let Some(message) = self.work_stop.latch.refusal() {
+            return Err(AgentError::Tool {
+                tool: SESSION_STOP.into(),
+                message: message.into(),
+            });
+        }
+        if let Some(selected) = self.model_rx.try_iter().last() {
+            select_model(
+                &self.assembler,
+                &self.live_model,
+                selected,
+                (&self.params.model_policy, self.params.timeouts),
+            )
+            .await?;
+        }
+        let route = self.assembler.route(input_mode, keeps_route).await?;
+        batched.insert(0, input);
+        self.assembler.prepare(&self.history, batched, route).await
+    }
+
+    /// Runs the agent through the prepared turn.
+    async fn run_turn(
+        &mut self,
+        turn: PreparedTurn,
+        batched: Vec<AgentInput>,
+        event_tx: EventSender,
+        cancel: &CancelToken,
+        run_kind: RunKind,
+    ) -> Result<DoneReason, AgentError> {
+        let Self {
+            queue_rx,
+            answer_rx,
+            assembler,
+            autopilot,
+            cancels,
+            changes,
+            code,
+            goal,
+            history,
+            live_model,
+            params,
+            peer,
+            run_end,
+            sidecars,
+            run_id,
+            ..
+        } = self;
+        // A client that hands over its model slot records every pick there, so a switch
+        // still pending as a run starts was meant for one that ended.
+        if params.tab.model.is_some() {
+            drop(cancels.control().live.take_pending());
+        }
+        let wiring = TurnWiring {
+            event_tx,
+            answers: Some(Arc::clone(answer_rx)),
+            interrupts: Some(Arc::clone(queue_rx) as Arc<dyn InterruptSource>),
+            cancel: cancel.clone(),
+            goal: goal.clone(),
+            code: code.clone(),
+            cache_warmer: sidecars.cache_warmer(),
+            autopilot: autopilot.clone(),
+            retry_now: Some(cancels.control().retry_now.clone()),
+            live: Some(cancels.control().live.clone()),
+            peer_checkpoint: params.tab.peer_checkpoint || peer.current().is_some(),
+        };
+
+        sidecars.before_turn(assembler, &turn).await;
+        if let Some(slot) = &params.tab.changes {
+            changes.share(slot);
+            assembler.base_mut().changes = changes.recorder.clone();
+        }
+        let mut agent = assembler.build_agent(history, turn, wiring);
+        run_end.arm(*run_id);
+        let result = run_inputs(&mut agent, batched, run_kind).await;
+        let route = agent.conversation_route();
+        drop(agent);
+        // A client that hands over its model slot picks there, also while a run streams,
+        // so the route the run ended on never overwrites its pick.
+        if params.tab.model.is_none() {
+            adopt_conversation_route(assembler, live_model, route);
+        }
+        assembler.finish_turn();
+        result
+    }
+
+    /// Ends the run, and stops the session's work when the run did not end its turn. Whether
+    /// the run was cancelled.
+    async fn end_turn(
+        &mut self,
+        run: ArmedRun,
+        stop: Task<bool>,
+        cancel: &CancelToken,
+        result: &Result<DoneReason, AgentError>,
+    ) -> bool {
+        let Self {
+            assembler,
+            background,
+            cancel_rx,
+            cancels,
+            sidecars,
+            work_stop,
+            workflow,
+            ..
+        } = self;
+        // A stop that lands as the run ends is still a stop.
+        let stopped = stop.cancel().await.unwrap_or_default();
+        let cancelled = stopped || cancel.is_cancelled();
+        run.finish();
+        sidecars.after_turn(assembler);
+
+        if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
+            cancels.bump_epoch();
+            cancel_rx.drain();
+            work_stop.stop(background.as_ref(), workflow.as_ref()).await;
+        }
+        cancelled
+    }
+
+    /// Saves the run, and settles or owes what it delivered.
+    async fn save_run(
+        &mut self,
+        result: &Result<DoneReason, AgentError>,
+        input_mode: AgentMode,
+        input_reasoning: (ThinkingConfig, bool),
+        session_plan: Option<PlanTarget>,
+        deliveries: Deliveries,
+        error_tx: &EventSender,
+    ) {
+        let Self {
+            assembler,
+            background,
+            background_enabled,
+            held_wakes,
+            history,
+            peer,
+            permissions,
+            raw_tx,
+            run_end,
+            saved_run,
+            store,
+            work_stop,
+            workflow,
+            workflow_wake_tx,
+            run_id,
+            retry,
+            owed_save,
+            last_run,
+            ..
+        } = self;
+        let Deliveries {
+            workflow_delivery,
+            mut delivery,
+            ..
+        } = deliveries;
+        let staged = if let Some(store) = &mut *store.lock().await {
+            store.set_mode(&input_mode);
+            store.set_reasoning(&input_reasoning.0, input_reasoning.1);
+            if let Some(plan) = session_plan {
+                store.bind_plan(plan);
+            }
+            if matches!(result, Ok(DoneReason::Cancelled)) {
+                store.kill_unfinished_subagents();
+            }
+            store.settle_open_run(
+                background
+                    .as_ref()
+                    .is_some_and(BackgroundTasks::interrupting),
+            );
+            held_wakes.save(&mut store.session.meta);
+            Some(store.stage_run(
+                saved_run,
+                history,
+                assembler.model_slot().load().model.spec(),
+                permissions,
+            ))
+        } else {
+            None
+        };
+        // `None` without a store to save to, else whether the save went through.
+        let mut saved = None;
+        if let Some(staged) = staged {
+            let stored = store_run(staged, *run_id).await;
+            if let Err(error) = &stored {
+                let _ = EventSender::new(raw_tx.clone(), *run_id).send(AgentEvent::Error {
+                    message: format!("{PERSIST_FAILED}: {error}"),
+                });
+                owe_save(retry, &error.to_string(), work_stop.reports.as_ref());
+            }
+            saved = Some(stored.is_ok());
+        }
+        for done in run_end.release() {
+            let _ = raw_tx.send_async(done).await;
+        }
+        match saved {
+            Some(true) => {
+                let mut claimed = owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
+                claimed.extend(workflow_delivery);
+                settle_saved_delivery(
+                    background.as_ref(),
+                    workflow.as_ref(),
+                    peer.current().as_ref(),
+                    history,
+                    &claimed,
+                    retry,
+                    error_tx,
+                    work_stop,
+                )
+                .await;
+            }
+            // What the run took stays claimed for the save's retry.
+            Some(false) => {
+                if let Some(delivery) = &mut delivery {
+                    delivery.messages.clear();
+                }
+                let mut owed = owed_save.take().map(|(_, owed)| owed).unwrap_or_default();
+                owed.extend(workflow_delivery);
+                *owed_save = Some((*run_id, owed));
+            }
+            None => {
+                if let Some(tasks) = &background {
+                    if let Err(error) = tasks.finalize_messages(&[]).await {
+                        warn!(%error, "background claim reconciliation after failed save failed");
+                    }
+                    let _ = error_tx.send(AgentEvent::Error {
+                        message: SESSION_DATABASE_UNAVAILABLE.to_owned(),
+                    });
+                    work_stop.stop(background.as_ref(), workflow.as_ref()).await;
+                }
+                if let Some(workflow) = &workflow
+                    && let Err(message) =
+                        acknowledge_workflow_messages(workflow, &workflow_delivery).await
+                {
+                    let _ = error_tx.send(AgentEvent::Error { message });
+                    work_stop.stop(background.as_ref(), Some(workflow)).await;
+                }
+            }
+        }
+        if *background_enabled
+            && workflow
+                .as_ref()
+                .is_some_and(|workflow| workflow.pending_completions() > 0)
+        {
+            let _ = workflow_wake_tx.try_send(());
+        }
+        if let Some(steward) = peer.steward() {
+            steward.rest(&session_title(store).await, held_wakes.suppressed());
+        }
+        *last_run = Some(*run_id);
+        *run_id += 1;
+    }
+
+    /// A client's mode for its goal's runs.
+    fn client_goal_mode(&self) -> Option<AgentMode> {
+        self.client_mode
+            .as_ref()
+            .and_then(|mode| mode.load_full())
+            .map(|mode| (*mode).clone())
+    }
+
+    /// Stops the session's work, drains its agents and saves the session for the last time.
+    async fn shut_down(mut self, event_forwarder: Task<()>, host_relay: Option<Task<()>>) {
+        // Automations stop first, so no firing outlives the work it may have started, and
+        // the final save keeps the stopped runtime's last controls. Active runs are
+        // interrupted and their agents drained before the session is saved, so nothing
+        // writes to it afterwards.
+        let stopped = self
+            .work
+            .shutdown(|| self.subagent_cancels.cancel_all())
+            .await;
+        self.changes.release_preview().await;
+        if let Some(relay) = host_relay {
+            relay.await;
+        }
+        if let Err(message) = stopped {
+            let _ = EventSender::new(self.agent_tx.clone(), self.run_id)
+                .send(AgentEvent::Error { message });
+        }
+        drop(self.assembler);
+        // Its warmer holds a sender for its last episode, which it emits
+        // on drop.
+        drop(self.sidecars);
+        drop(self.agent_tx);
+        event_forwarder.await;
+        if let Some(store) = &mut *self.store.lock().await {
+            store.sync_permissions(&self.permissions);
+            // A stop sent as the session closed still holds wakes on the next load.
+            if self.cancel_rx.drain().count() > 0 {
+                self.held_wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+                self.held_wakes.save(&mut store.session.meta);
+            }
+            if let Some(controls) = self.peer.controls() {
+                store.session.meta.peer_controls = Some(controls);
+            }
+            if let Err(error) = store.barrier().acked().await {
+                let _ =
+                    EventSender::new(self.raw_tx.clone(), self.run_id).send(AgentEvent::Error {
+                        message: format!("{PERSIST_FAILED}: {error}"),
+                    });
+            }
+        }
+
+        self.peer.shut();
+        if let Some(handle) = self
+            .params
+            .mcp_handle
+            .filter(|_| !self.params.tab.shares_mcp)
+        {
+            handle.shutdown().await;
+        }
+    }
 }
 
 #[cfg(test)]
