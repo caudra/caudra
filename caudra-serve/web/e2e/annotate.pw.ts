@@ -4,7 +4,7 @@ import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { SAVE_BUTTON, grabFixture, openBrowserTab, shot } from "./grab-page"
+import { SAVE_BUTTON, grabFixture, openBrowserMenu, openBrowserTab, shot } from "./grab-page"
 import { UNSCRIPTED_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -13,6 +13,7 @@ const AROUND_SAVE = { x: 135, y: 28 }
 const MARKS = "Marks the user drew on image"
 const RED = [239, 68, 68]
 const CHANNEL_TOLERANCE = 40
+const sessionOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("/")[2] ?? "")
 
 type Point = { x: number; y: number }
 type Block = { type: string; text?: string; data?: string; mimeType?: string; resource?: { uri: string; text?: string } }
@@ -87,8 +88,11 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
   }))
   try {
     await startSession(page, `annotate-${info.project.name}`)
+    const session = sessionOf(page.url())
     await openBrowserTab(page, app.url)
     await expect(page.frameLocator('iframe[title="DOM browser page"]').locator("#save")).toBeVisible()
+    await (await openBrowserMenu(page)).getByRole("menuitem", { name: /^Send to / }).click()
+    await page.locator(`[role="menuitemradio"][data-session-id="${session}"]`).click()
 
     await page.getByRole("button", { name: "Screenshot", exact: true }).click()
     await page.getByRole("menuitem", { name: "Visible page" }).click()
@@ -113,6 +117,7 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
     await expect(added).toBeVisible()
     await added.getByRole("button", { name: "Open chat" }).click()
+    await expect.poll(() => sessionOf(page.url())).toBe(session)
     await expect(page.getByTestId("attachment-chip").filter({ hasText: "with marks" })).toHaveCount(1)
 
     const prompt = await send(page, prompts, "Look at the box I drew.")
