@@ -2258,6 +2258,7 @@ mod tests {
                 .map(|relative| CommitPath {
                     relative: (*relative).to_owned(),
                     mark: GitMark::Modified,
+                    stats: None,
                 })
                 .collect(),
             truncated: false,

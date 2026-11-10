@@ -2997,6 +2997,7 @@ mod tests {
         let file = CommitPath {
             relative: TREE_NAME.to_owned(),
             mark: GitMark::Modified,
+            stats: None,
         };
 
         let (line, _) = commit_file_row(

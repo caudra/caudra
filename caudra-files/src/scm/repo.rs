@@ -5,23 +5,41 @@
 //! unstaging points it back at `HEAD`, and both drop the cached tree extension
 //! so the next reader rebuilds it rather than trusting a stale one.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
 use gix::Repository;
 use gix::bstr::{BStr, ByteSlice};
+use gix::diff::blob::Platform as DiffCache;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
+use gix::object::Kind;
 use gix::object::tree::diff::{Action, Change as TreeChange};
+use gix::refs::{FullNameRef, TargetRef};
+use gix::remote::Direction;
+use gix::revision::walk::Sorting;
 use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::tree_index::TrackRenames;
+use gix::traverse::commit::ParentIds;
+use gix::traverse::commit::simple::CommitTimeOrder;
 use serde::Serialize;
+use tracing::{debug, warn};
 
 use crate::fs::confined::MAX_FILE_BYTES;
 use crate::fs::tree::GitMark;
 
 const LOG_LIMIT: usize = 200;
 const ID_LENGTH: usize = 7;
+/// How many commits one history walk reads before it stops. The view pages
+/// through what the walk found, so this bounds the work behind every page.
+pub const HISTORY_WALK_LIMIT: usize = 10_000;
+/// The most commits one history page returns, whatever the caller asked for.
+pub const HISTORY_PAGE_LIMIT: usize = 500;
+/// What a detached `HEAD` is called among the refs of its commit.
+const DETACHED_HEAD: &str = "HEAD";
 /// How many paths of one commit are diffed. A merge or a formatting sweep can
 /// touch thousands, and a tab nobody can scroll to the end of is worse than one
 /// that says where it stopped.
@@ -42,6 +60,8 @@ pub enum ScmError {
     Untracked(String),
     #[error("Git file exceeds the 8 MiB limit")]
     TooLarge,
+    #[error("no branch, remote branch or tag is named {0}")]
+    UnknownRef(String),
 }
 
 /// One path the repository has something to say about. A path modified both in
@@ -111,6 +131,112 @@ pub struct ConflictSides {
 pub struct CommitPath {
     pub relative: String,
     pub mark: GitMark,
+    /// Lines the commit added to and removed from the path. `None` for a
+    /// binary file, which has no lines to count.
+    pub stats: Option<LineStats>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LineStats {
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+/// The tips a history walk starts from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistorySource {
+    /// `HEAD` and the branch the checked-out branch tracks, if any.
+    Auto,
+    /// Every local branch, remote-tracking branch and tag, and `HEAD`.
+    All,
+    /// One branch, remote-tracking branch or tag, by short or full name.
+    Ref(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefKind {
+    /// The checked-out branch, or `HEAD` itself when it is detached.
+    Head,
+    Branch,
+    Remote,
+    Tag,
+}
+
+/// A name pointing at a commit. Ordered by kind first, so a commit lists the
+/// checked-out branch before its other branches, remotes and tags.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Ref {
+    pub kind: RefKind,
+    /// Short form: `main`, `origin/main`, `v1.0`, or `HEAD` when detached.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryCommit {
+    #[serde(flatten)]
+    pub commit: Commit,
+    pub refs: Vec<Ref>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HistoryPage {
+    /// Children always before their parents, the newer commit first among
+    /// those that could go next.
+    pub commits: Vec<HistoryCommit>,
+    /// Where the next page starts, or `None` once this page reached the end
+    /// of the walk, which stops at [`HISTORY_WALK_LIMIT`] commits.
+    pub next: Option<usize>,
+    /// The commit `HEAD` points at; `None` before the first commit.
+    pub head: Option<String>,
+}
+
+/// The branch the checked-out branch tracks, and how the two have moved apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Upstream {
+    /// Short form, such as `origin/main`.
+    pub name: String,
+    /// The commit the tracking branch points at; `None` when it is gone.
+    pub tip: Option<String>,
+    /// Commits on the branch the upstream does not have.
+    pub ahead: usize,
+    /// Commits on the upstream the branch does not have.
+    pub behind: usize,
+    pub merge_base: Option<String>,
+    /// The branch names an upstream whose tracking branch no longer exists,
+    /// as after the remote branch was deleted and pruned.
+    pub gone: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefTarget {
+    pub name: String,
+    /// The commit the ref points at, an annotated tag peeled to it.
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Refs {
+    pub branches: Vec<RefTarget>,
+    pub remotes: Vec<RefTarget>,
+    pub tags: Vec<RefTarget>,
+    /// The checked-out branch, also before its first commit.
+    pub current: Option<String>,
+    pub detached: bool,
+}
+
+/// One commit of a walk, as much as ordering it needs.
+struct Node {
+    id: ObjectId,
+    parents: ParentIds,
+    time: i64,
+}
+
+/// A walk in topological order, with every ref pointing into the repository.
+struct Topology {
+    nodes: Vec<Node>,
+    refs: HashMap<ObjectId, Vec<Ref>>,
+    head: Option<ObjectId>,
 }
 
 pub struct Repo {
@@ -207,39 +333,106 @@ impl Repo {
             .all()
             .map_err(|error| ScmError::Read(error.to_string()))?;
 
-        let mut log = Vec::new();
-        for info in walk.skip(offset).take(limit.min(LOG_LIMIT)) {
-            let info = info.map_err(|error| ScmError::Read(error.to_string()))?;
-            let commit = repo
-                .find_commit(info.id)
-                .map_err(|error| ScmError::Read(error.to_string()))?;
-            let message = commit
-                .message()
-                .map_err(|error| ScmError::Read(error.to_string()))?;
-            let author = commit.author().ok();
-            log.push(Commit {
-                id: info.id.to_string(),
-                summary: message.summary().to_str_lossy().into_owned(),
-                // The raw remainder rather than `body()`, which parses trailers
-                // off the end: a `Signed-off-by` is part of what a reader came
-                // to read.
-                body: message.body.map(|body| body.to_str_lossy().into_owned()),
-                author: author
-                    .map(|author| author.name.to_str_lossy().into_owned())
-                    .unwrap_or_default(),
-                email: author
-                    .map(|author| author.email.to_str_lossy().into_owned())
-                    .unwrap_or_default(),
-                committed: author.map(|author| author.seconds()).unwrap_or_default(),
-                parents: commit.parent_ids().map(|id| id.to_string()).collect(),
-            });
-        }
-        Ok(log)
+        walk.skip(offset)
+            .take(limit.min(LOG_LIMIT))
+            .map(|info| commit_of(&repo, info.map_err(read_error)?.id))
+            .collect()
     }
 
-    /// Every path a commit changed against its first parent, and how. No blob
-    /// is read: the graph lists these under the commit, and only the one a
-    /// reader opens is ever fetched.
+    /// One page of the history `source` reaches, in topological order, each
+    /// commit with the refs that point at it whichever source asked.
+    pub fn history(
+        &self,
+        source: &HistorySource,
+        offset: usize,
+        limit: usize,
+    ) -> Result<HistoryPage, ScmError> {
+        let repo = self.open()?;
+        let Topology {
+            nodes,
+            mut refs,
+            head,
+        } = topology(&repo, source)?;
+        let end = offset
+            .saturating_add(limit.min(HISTORY_PAGE_LIMIT))
+            .min(nodes.len());
+        let commits = nodes
+            .get(offset..end)
+            .unwrap_or_default()
+            .iter()
+            .map(|node| {
+                Ok(HistoryCommit {
+                    commit: commit_of(&repo, node.id)?,
+                    refs: refs.remove(&node.id).unwrap_or_default(),
+                })
+            })
+            .collect::<Result<_, ScmError>>()?;
+        Ok(HistoryPage {
+            commits,
+            next: (end < nodes.len()).then_some(end),
+            head: head.map(|id| id.to_string()),
+        })
+    }
+
+    /// The branch the checked-out branch tracks. `None` when `HEAD` is
+    /// detached or the branch tracks nothing.
+    pub fn upstream(&self) -> Result<Option<Upstream>, ScmError> {
+        let repo = self.open()?;
+        let Some(branch) = repo.head_name().map_err(read_error)? else {
+            return Ok(None);
+        };
+        let Some((name, tip)) = tracking(&repo, branch.as_ref()) else {
+            return Ok(None);
+        };
+        let head = repo.head_id().ok().map(|id| id.detach());
+        let (Some(tip), Some(head)) = (tip, head) else {
+            return Ok(Some(Upstream {
+                name,
+                tip: tip.map(|tip| tip.to_string()),
+                ahead: 0,
+                behind: 0,
+                merge_base: None,
+                gone: tip.is_none(),
+            }));
+        };
+        Ok(Some(Upstream {
+            name,
+            tip: Some(tip.to_string()),
+            ahead: count_hiding(&repo, head, tip)?,
+            behind: count_hiding(&repo, tip, head)?,
+            merge_base: repo
+                .merge_base(head, tip)
+                .map_err(read_error)?
+                .map(|id| id.to_string()),
+            gone: false,
+        }))
+    }
+
+    pub fn refs(&self) -> Result<Refs, ScmError> {
+        let repo = self.open()?;
+        let current = repo.head_name().map_err(read_error)?;
+        let mut refs = Refs {
+            current: current.as_ref().map(|name| name.shorten().to_string()),
+            detached: current.is_none(),
+            ..Refs::default()
+        };
+        for (reference, id) in named_refs(&repo)? {
+            let target = RefTarget {
+                name: reference.name,
+                target: id.to_string(),
+            };
+            match reference.kind {
+                RefKind::Head | RefKind::Branch => refs.branches.push(target),
+                RefKind::Remote => refs.remotes.push(target),
+                RefKind::Tag => refs.tags.push(target),
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Every path a commit changed against its first parent, how, and by how
+    /// many lines. The blobs are read only to count those lines: the text a
+    /// reader sees is fetched for the one path they open.
     ///
     /// A root commit is read against the empty tree, so the first commit of a
     /// repository lists its files rather than failing.
@@ -247,6 +440,9 @@ impl Repo {
         let repo = self.open()?;
         let (tree, parent) = self.sides_of(&repo, id)?;
 
+        let mut cache = repo
+            .diff_resource_cache_for_tree_diff()
+            .map_err(read_error)?;
         let mut files = Vec::new();
         let mut truncated = false;
         parent
@@ -273,7 +469,12 @@ impl Repo {
                     }
                     _ => return Ok(Action::Continue(())),
                 };
-                files.push(CommitPath { relative, mark });
+                let stats = line_stats(&change, &mut cache)?;
+                files.push(CommitPath {
+                    relative,
+                    mark,
+                    stats,
+                });
                 Ok(Action::Continue(()))
             })
             .map_err(|error| ScmError::Read(error.to_string()))?;
@@ -681,6 +882,228 @@ fn head_label(repo: &Repository) -> Option<String> {
     }
 }
 
+fn read_error(error: impl Display) -> ScmError {
+    ScmError::Read(error.to_string())
+}
+
+fn commit_of(repo: &Repository, id: ObjectId) -> Result<Commit, ScmError> {
+    let commit = repo.find_commit(id).map_err(read_error)?;
+    let message = commit.message().map_err(read_error)?;
+    let author = commit.author().ok();
+    Ok(Commit {
+        id: id.to_string(),
+        summary: message.summary().to_str_lossy().into_owned(),
+        // The raw remainder rather than `body()`, which parses trailers off the
+        // end: a `Signed-off-by` is part of what a reader came to read.
+        body: message.body.map(|body| body.to_str_lossy().into_owned()),
+        author: author
+            .map(|author| author.name.to_str_lossy().into_owned())
+            .unwrap_or_default(),
+        email: author
+            .map(|author| author.email.to_str_lossy().into_owned())
+            .unwrap_or_default(),
+        committed: author.map(|author| author.seconds()).unwrap_or_default(),
+        parents: commit.parent_ids().map(|id| id.to_string()).collect(),
+    })
+}
+
+/// Walks `source` and orders what it found, and gathers the refs that name
+/// commits, the checked-out branch marked as `HEAD`'s.
+fn topology(repo: &Repository, source: &HistorySource) -> Result<Topology, ScmError> {
+    let head = repo.head_id().ok().map(|id| id.detach());
+    let current = repo.head_name().map_err(read_error)?;
+    let named = named_refs(repo)?;
+    let tips = match source {
+        HistorySource::Auto => head
+            .into_iter()
+            .chain(
+                current
+                    .as_ref()
+                    .and_then(|branch| tracking(repo, branch.as_ref())?.1),
+            )
+            .collect(),
+        HistorySource::All => head
+            .into_iter()
+            .chain(named.iter().map(|(_, id)| *id))
+            .collect(),
+        HistorySource::Ref(name) => vec![resolve(repo, name)?],
+    };
+    let nodes = topological(walk(repo, tips)?);
+
+    let current = current.map(|name| name.shorten().to_string());
+    let mut refs: HashMap<ObjectId, Vec<Ref>> = HashMap::new();
+    for (mut reference, id) in named {
+        if reference.kind == RefKind::Branch && current.as_deref() == Some(&reference.name) {
+            reference.kind = RefKind::Head;
+        }
+        refs.entry(id).or_default().push(reference);
+    }
+    if let (None, Some(head)) = (&current, head) {
+        refs.entry(head).or_default().push(Ref {
+            kind: RefKind::Head,
+            name: DETACHED_HEAD.to_owned(),
+        });
+    }
+    for named in refs.values_mut() {
+        named.sort();
+    }
+    Ok(Topology { nodes, refs, head })
+}
+
+/// Every local branch, remote-tracking branch and tag with the commit it
+/// names. A remote's symbolic `HEAD` only repeats one of its branches, and a
+/// ref whose commit is missing, as past a shallow clone's edge, names nothing
+/// the history can show.
+fn named_refs(repo: &Repository) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
+    let platform = repo.references().map_err(read_error)?;
+    let mut named = Vec::new();
+    for (kind, references) in [
+        (RefKind::Branch, platform.local_branches()),
+        (RefKind::Remote, platform.remote_branches()),
+        (RefKind::Tag, platform.tags()),
+    ] {
+        for reference in references.map_err(read_error)? {
+            let mut reference = reference.map_err(read_error)?;
+            if matches!(reference.target(), TargetRef::Symbolic(_)) {
+                continue;
+            }
+            let name = reference.name().shorten().to_string();
+            let id = match reference.peel_to_id() {
+                Ok(id) => id.detach(),
+                Err(error) => {
+                    debug!(reference = %name, %error, "skipping a ref that does not peel");
+                    continue;
+                }
+            };
+            if !is_commit(repo, id) {
+                continue;
+            }
+            named.push((Ref { kind, name }, id));
+        }
+    }
+    Ok(named)
+}
+
+fn is_commit(repo: &Repository, id: ObjectId) -> bool {
+    repo.find_header(id)
+        .is_ok_and(|header| header.kind() == Kind::Commit)
+}
+
+/// The short name of the branch `branch` tracks and the commit it points at,
+/// which is `None` when the tracking branch is gone. A branch whose upstream
+/// cannot be worked out, such as one naming a remote that was removed, tracks
+/// nothing.
+fn tracking(repo: &Repository, branch: &FullNameRef) -> Option<(String, Option<ObjectId>)> {
+    let tracking = match repo.branch_remote_tracking_ref_name(branch, Direction::Fetch)? {
+        Ok(tracking) => tracking,
+        Err(error) => {
+            warn!(branch = %branch.as_bstr(), %error, "cannot work out the upstream");
+            return None;
+        }
+    };
+    let tip = repo
+        .try_find_reference(tracking.as_ref())
+        .ok()
+        .flatten()
+        .and_then(|mut reference| reference.peel_to_id().ok())
+        .map(|id| id.detach());
+    Some((tracking.shorten().to_string(), tip))
+}
+
+fn resolve(repo: &Repository, name: &str) -> Result<ObjectId, ScmError> {
+    let mut reference = repo
+        .try_find_reference(name)
+        .map_err(|_| ScmError::UnknownRef(name.to_owned()))?
+        .ok_or_else(|| ScmError::UnknownRef(name.to_owned()))?;
+    Ok(reference.peel_to_id().map_err(read_error)?.detach())
+}
+
+/// The commits reachable from `tips`, newest commit first, up to
+/// [`HISTORY_WALK_LIMIT`]. The walk honours a shallow clone's edge, so its
+/// missing parents end the history rather than failing it.
+fn walk(repo: &Repository, tips: Vec<ObjectId>) -> Result<Vec<Node>, ScmError> {
+    let tips: Vec<ObjectId> = tips.into_iter().filter(|id| repo.has_object(id)).collect();
+    if tips.is_empty() {
+        return Ok(Vec::new());
+    }
+    repo.rev_walk(tips)
+        .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
+        .all()
+        .map_err(read_error)?
+        .take(HISTORY_WALK_LIMIT)
+        .map(|info| {
+            let info = info.map_err(read_error)?;
+            Ok(Node {
+                id: info.id,
+                time: info.commit_time.unwrap_or_default(),
+                parents: info.parent_ids,
+            })
+        })
+        .collect()
+}
+
+/// Orders `nodes` so every commit comes before its parents, taking the newest
+/// commit among those whose children have all been placed. Parents outside
+/// the walk impose nothing.
+fn topological(nodes: Vec<Node>) -> Vec<Node> {
+    let index: HashMap<ObjectId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(position, node)| (node.id, position))
+        .collect();
+    let mut children = vec![0_usize; nodes.len()];
+    for parent in nodes.iter().flat_map(|node| node.parents.iter()) {
+        if let Some(&position) = index.get(parent) {
+            children[position] += 1;
+        }
+    }
+    let mut ready: BinaryHeap<(i64, Reverse<usize>)> = children
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count == 0)
+        .map(|(position, _)| (nodes[position].time, Reverse(position)))
+        .collect();
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some((_, Reverse(position))) = ready.pop() {
+        order.push(position);
+        for parent in &nodes[position].parents {
+            if let Some(&parent) = index.get(parent) {
+                children[parent] -= 1;
+                if children[parent] == 0 {
+                    ready.push((nodes[parent].time, Reverse(parent)));
+                }
+            }
+        }
+    }
+    let mut slots: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|position| slots[position].take())
+        .collect()
+}
+
+/// How many commits `from` reaches that `hidden` does not.
+fn count_hiding(repo: &Repository, from: ObjectId, hidden: ObjectId) -> Result<usize, ScmError> {
+    repo.rev_walk([from])
+        .with_hidden([hidden])
+        .all()
+        .map_err(read_error)?
+        .try_fold(0, |count, info| info.map(|_| count + 1))
+        .map_err(read_error)
+}
+
+fn line_stats(
+    change: &TreeChange<'_, '_, '_>,
+    cache: &mut DiffCache,
+) -> gix::Result<Option<LineStats>> {
+    let counts = change.diff(cache)?.line_counts()?;
+    cache.clear_resource_cache_keep_allocation();
+    Ok(counts.map(|counts| LineStats {
+        additions: counts.insertions,
+        deletions: counts.removals,
+    }))
+}
+
 /// The branch whose tip is the commit a merge, rebase or cherry-pick is
 /// bringing in, or that commit's short hash when no branch points at it.
 fn merging_label(repo: &Repository) -> Option<String> {
@@ -801,10 +1224,14 @@ fn worktree_mark(item: &WorktreeItem) -> Option<GitMark> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConflictSides, GitMark, ID_LENGTH, Repo, ScmError};
+    use super::{
+        ConflictSides, GitMark, HistorySource, ID_LENGTH, LineStats, Ref, RefKind, RefTarget, Repo,
+        ScmError, Upstream,
+    };
     use gix::bstr::BString;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -830,6 +1257,19 @@ mod tests {
     const THEIRS_TEXT: &str = "one\ntheirs\n";
     const MARKED_TEXT: &str = "one\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n";
     const ALL_STAGES: [Option<&str>; 3] = [Some(BASE_TEXT), Some(OURS_TEXT), Some(THEIRS_TEXT)];
+    const OUT_OF_ORDER: &str = "the history is not in the order expected";
+    const WRONG_REFS: &str = "the commit does not carry the refs that point at it";
+    const WRONG_UPSTREAM: &str = "the upstream does not describe how the branches diverged";
+    const WRONG_STATS: &str = "the line counts do not match what the commit changed";
+    const MAIN: &str = "main";
+    const SIDE: &str = "side";
+    const ORIGIN: &str = "origin";
+    const CLONE: &str = "clone";
+    const ORIGIN_MAIN: &str = "origin/main";
+    /// Read as an absent file, which keeps the developer's own git settings,
+    /// such as commit signing, out of the fixtures.
+    const NO_GLOBAL_CONFIG: &str = "no-global-gitconfig";
+    const PAGE: usize = 50;
 
     /// A repository with one committed file, so both `HEAD` and the index have
     /// something to say.
@@ -1247,6 +1687,397 @@ mod tests {
         let label = repo.head_label().expect("a branch");
         assert!(!label.is_empty(), "{NOT_LISTED}");
         assert_eq!(BString::from(label.as_str()).to_string(), label);
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        git_at(dir, args, TEST_SECONDS)
+    }
+
+    /// Runs git in `dir` as the test identity, with its clock at `seconds`.
+    fn git_at(dir: &Path, args: &[&str], seconds: i64) -> String {
+        let date = format!("{seconds} +0000");
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", dir.join(NO_GLOBAL_CONFIG))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", TEST_AUTHOR)
+            .env("GIT_AUTHOR_EMAIL", TEST_EMAIL)
+            .env("GIT_COMMITTER_NAME", TEST_AUTHOR)
+            .env("GIT_COMMITTER_EMAIL", TEST_EMAIL)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Commits whatever is staged, or nothing, at `seconds`, and returns the
+    /// new commit's id.
+    fn commit_at(dir: &Path, message: &str, seconds: i64) -> String {
+        git_at(
+            dir,
+            &["commit", "-q", "--allow-empty", "-m", message],
+            seconds,
+        );
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Commits `messages` one second apart, starting at [`TEST_SECONDS`].
+    fn commit_all(dir: &Path, messages: &[&str]) -> Vec<String> {
+        (TEST_SECONDS..)
+            .zip(messages)
+            .map(|(seconds, message)| commit_at(dir, message, seconds))
+            .collect()
+    }
+
+    fn git_repo(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", MAIN]);
+        dir
+    }
+
+    /// `origin` holding `messages` on `main`, and a clone of it tracking it.
+    fn cloned(messages: &[&str]) -> (TempDir, PathBuf, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let origin = git_repo(tmp.path(), ORIGIN);
+        commit_all(&origin, messages);
+        git(tmp.path(), &["clone", "-q", ORIGIN, CLONE]);
+        let clone = tmp.path().join(CLONE);
+        (tmp, origin, clone)
+    }
+
+    fn summaries(repo: &Repo, source: &HistorySource) -> Vec<String> {
+        repo.history(source, 0, PAGE)
+            .unwrap()
+            .commits
+            .into_iter()
+            .map(|commit| commit.commit.summary)
+            .collect()
+    }
+
+    #[test]
+    fn history_reads_a_chain_newest_first() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        let mut ids = commit_all(&dir, &["one", "two", "three"]);
+
+        let page = Repo::discover(&dir)
+            .unwrap()
+            .history(&HistorySource::Auto, 0, PAGE)
+            .unwrap();
+
+        let listed: Vec<String> = page.commits.iter().map(|c| c.commit.id.clone()).collect();
+        assert_eq!(
+            page.commits[0].commit.parents,
+            vec![ids[1].clone()],
+            "{NO_PARENT}"
+        );
+        assert_eq!(page.head.as_ref(), Some(&ids[2]), "{WRONG_REFS}");
+        assert_eq!(page.next, None, "{OUT_OF_ORDER}");
+        ids.reverse();
+        assert_eq!(listed, ids, "{OUT_OF_ORDER}");
+    }
+
+    /// `side1` is newer than everything on `main`, yet its child `side2` has
+    /// to come first, and `main1` is the newest commit ready after the merge.
+    #[test]
+    fn history_puts_children_before_parents_against_the_clock() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        commit_at(&dir, "base", TEST_SECONDS);
+        git(&dir, &["checkout", "-q", "-b", SIDE]);
+        commit_at(&dir, "side1", TEST_SECONDS + 10);
+        commit_at(&dir, "side2", TEST_SECONDS + 1);
+        git(&dir, &["checkout", "-q", MAIN]);
+        commit_at(&dir, "main1", TEST_SECONDS + 5);
+        git_at(
+            &dir,
+            &["merge", "-q", "--no-ff", "-m", "merge", SIDE],
+            TEST_SECONDS + 11,
+        );
+
+        assert_eq!(
+            summaries(&Repo::discover(&dir).unwrap(), &HistorySource::Auto),
+            ["merge", "main1", "side2", "side1", "base"],
+            "{OUT_OF_ORDER}"
+        );
+    }
+
+    #[test_case(HistorySource::Auto, &["main1", "base"] ; "auto follows head")]
+    #[test_case(HistorySource::All, &["side1", "main1", "base"] ; "all follows every branch")]
+    #[test_case(HistorySource::Ref(SIDE.to_owned()), &["side1", "base"] ; "a branch by short name")]
+    #[test_case(HistorySource::Ref("refs/heads/side".to_owned()), &["side1", "base"] ; "a branch by full name")]
+    fn history_walks_from_the_source_tips(source: HistorySource, expected: &[&str]) {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        commit_at(&dir, "base", TEST_SECONDS);
+        commit_at(&dir, "main1", TEST_SECONDS + 1);
+        git(&dir, &["checkout", "-q", "-b", SIDE, "HEAD~1"]);
+        commit_at(&dir, "side1", TEST_SECONDS + 2);
+        git(&dir, &["checkout", "-q", MAIN]);
+
+        assert_eq!(
+            summaries(&Repo::discover(&dir).unwrap(), &source),
+            expected,
+            "{OUT_OF_ORDER}"
+        );
+    }
+
+    #[test]
+    fn history_refuses_a_ref_that_does_not_exist() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        commit_all(&dir, &["one"]);
+
+        let refused =
+            Repo::discover(&dir)
+                .unwrap()
+                .history(&HistorySource::Ref(SIDE.to_owned()), 0, PAGE);
+
+        assert!(matches!(refused, Err(ScmError::UnknownRef(name)) if name == SIDE));
+    }
+
+    #[test]
+    fn history_pages_through_the_walk() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        commit_all(&dir, &["one", "two", "three", "four", "five"]);
+        let repo = Repo::discover(&dir).unwrap();
+        let page = |offset, limit| {
+            let page = repo.history(&HistorySource::Auto, offset, limit).unwrap();
+            let listed: Vec<String> = page.commits.into_iter().map(|c| c.commit.summary).collect();
+            (listed, page.next)
+        };
+
+        assert_eq!(page(1, 2), (vec!["four".into(), "three".into()], Some(3)));
+        assert_eq!(page(4, 2), (vec!["one".into()], None));
+        assert_eq!(page(PAGE, 2), (Vec::new(), None));
+    }
+
+    #[test]
+    fn history_names_the_refs_on_each_commit() {
+        let (_tmp, origin, clone) = cloned(&["first", "second"]);
+        git(&origin, &["tag", "v1", "HEAD~1"]);
+        git(&origin, &["tag", "-a", "v2", "-m", "release"]);
+        git(&clone, &["fetch", "-q", "--tags"]);
+
+        let page = Repo::discover(&clone)
+            .unwrap()
+            .history(&HistorySource::All, 0, PAGE)
+            .unwrap();
+
+        let refs: Vec<Vec<Ref>> = page.commits.into_iter().map(|c| c.refs).collect();
+        let named = |kind, name: &str| Ref {
+            kind,
+            name: name.to_owned(),
+        };
+        assert_eq!(
+            refs,
+            [
+                vec![
+                    named(RefKind::Head, MAIN),
+                    named(RefKind::Remote, ORIGIN_MAIN),
+                    named(RefKind::Tag, "v2"),
+                ],
+                vec![named(RefKind::Tag, "v1")],
+            ],
+            "{WRONG_REFS}"
+        );
+    }
+
+    #[test]
+    fn a_detached_head_is_marked_beside_the_branches() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        git(&clone, &["checkout", "-q", "--detach"]);
+
+        let page = Repo::discover(&clone)
+            .unwrap()
+            .history(&HistorySource::Auto, 0, PAGE)
+            .unwrap();
+
+        assert_eq!(
+            page.commits[0].refs,
+            [
+                Ref {
+                    kind: RefKind::Head,
+                    name: "HEAD".to_owned()
+                },
+                Ref {
+                    kind: RefKind::Branch,
+                    name: MAIN.to_owned()
+                },
+                Ref {
+                    kind: RefKind::Remote,
+                    name: ORIGIN_MAIN.to_owned()
+                },
+            ],
+            "{WRONG_REFS}"
+        );
+    }
+
+    /// The clone made two commits of its own and fetched one the origin made
+    /// after it cloned.
+    fn diverged() -> (TempDir, PathBuf, String, String) {
+        let (tmp, origin, clone) = cloned(&["first", "second"]);
+        let base = git(&origin, &["rev-parse", "HEAD"]);
+        let theirs = commit_at(&origin, "theirs", TEST_SECONDS + 5);
+        commit_at(&clone, "mine1", TEST_SECONDS + 10);
+        commit_at(&clone, "mine2", TEST_SECONDS + 11);
+        git(&clone, &["fetch", "-q"]);
+        (tmp, clone, base, theirs)
+    }
+
+    #[test]
+    fn the_upstream_counts_what_each_side_has_that_the_other_lacks() {
+        let (_tmp, clone, base, theirs) = diverged();
+
+        assert_eq!(
+            Repo::discover(&clone).unwrap().upstream().unwrap(),
+            Some(Upstream {
+                name: ORIGIN_MAIN.to_owned(),
+                tip: Some(theirs),
+                ahead: 2,
+                behind: 1,
+                merge_base: Some(base),
+                gone: false,
+            }),
+            "{WRONG_UPSTREAM}"
+        );
+    }
+
+    #[test_case(HistorySource::Auto, &["mine2", "mine1", "theirs", "second", "first"] ; "auto takes in the upstream")]
+    #[test_case(HistorySource::Ref(MAIN.to_owned()), &["mine2", "mine1", "second", "first"] ; "the branch alone leaves it out")]
+    fn the_automatic_history_follows_the_upstream_too(source: HistorySource, expected: &[&str]) {
+        let (_tmp, clone, _, _) = diverged();
+        assert_eq!(
+            summaries(&Repo::discover(&clone).unwrap(), &source),
+            expected,
+            "{OUT_OF_ORDER}"
+        );
+    }
+
+    #[test]
+    fn an_upstream_whose_branch_was_deleted_is_gone() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        git(&clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+
+        assert_eq!(
+            Repo::discover(&clone).unwrap().upstream().unwrap(),
+            Some(Upstream {
+                name: ORIGIN_MAIN.to_owned(),
+                tip: None,
+                ahead: 0,
+                behind: 0,
+                merge_base: None,
+                gone: true,
+            }),
+            "{WRONG_UPSTREAM}"
+        );
+    }
+
+    #[test_case(&[] ; "a branch that tracks nothing")]
+    #[test_case(&["checkout", "-q", "--detach"] ; "a detached head")]
+    fn there_is_no_upstream_without_a_tracking_branch(args: &[&str]) {
+        let (tmp, _origin, clone) = cloned(&["first"]);
+        let dir = if args.is_empty() {
+            tmp.path().join(ORIGIN)
+        } else {
+            git(&clone, args);
+            clone
+        };
+        assert_eq!(
+            Repo::discover(&dir).unwrap().upstream().unwrap(),
+            None,
+            "{WRONG_UPSTREAM}"
+        );
+    }
+
+    #[test]
+    fn a_shallow_clone_ends_its_history_at_the_edge() {
+        let tmp = TempDir::new().unwrap();
+        let origin = git_repo(tmp.path(), ORIGIN);
+        commit_all(&origin, &["one", "two", "three", "four"]);
+        let url = format!("file://{}", origin.display());
+        git(tmp.path(), &["clone", "-q", "--depth", "2", &url, CLONE]);
+        let repo = Repo::discover(&tmp.path().join(CLONE)).unwrap();
+
+        assert_eq!(
+            summaries(&repo, &HistorySource::All),
+            ["four", "three"],
+            "{OUT_OF_ORDER}"
+        );
+        let upstream = repo.upstream().unwrap().expect("the clone tracks origin");
+        assert_eq!(
+            (upstream.ahead, upstream.behind),
+            (0, 0),
+            "{WRONG_UPSTREAM}"
+        );
+    }
+
+    #[test]
+    fn the_refs_list_every_branch_remote_and_tag() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        git(&clone, &["branch", SIDE]);
+        git(&clone, &["tag", "v1"]);
+        let head = git(&clone, &["rev-parse", "HEAD"]);
+        let at_head = |name: &str| RefTarget {
+            name: name.to_owned(),
+            target: head.clone(),
+        };
+
+        let refs = Repo::discover(&clone).unwrap().refs().unwrap();
+
+        assert_eq!(
+            refs.branches,
+            [at_head(MAIN), at_head(SIDE)],
+            "{WRONG_REFS}"
+        );
+        assert_eq!(refs.remotes, [at_head(ORIGIN_MAIN)], "{WRONG_REFS}");
+        assert_eq!(refs.tags, [at_head("v1")], "{WRONG_REFS}");
+        assert_eq!(refs.current.as_deref(), Some(MAIN), "{WRONG_REFS}");
+        assert!(!refs.detached, "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn commit_files_count_the_lines_of_text_and_not_of_binaries() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        fs::write(dir.join("text.txt"), "a\nb\nc\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        commit_at(&dir, "first", TEST_SECONDS);
+        fs::write(dir.join("text.txt"), "a\nB\nc\nd\n").unwrap();
+        fs::write(dir.join("blob.bin"), [0_u8, 1, 2, 0]).unwrap();
+        git(&dir, &["add", "-A"]);
+        let id = commit_at(&dir, "second", TEST_SECONDS + 1);
+
+        let listed = Repo::discover(&dir).unwrap().commit_files(&id).unwrap();
+
+        let stats: Vec<(&str, Option<LineStats>)> = listed
+            .files
+            .iter()
+            .map(|file| (file.relative.as_str(), file.stats.clone()))
+            .collect();
+        assert_eq!(
+            stats,
+            [
+                ("blob.bin", None),
+                (
+                    "text.txt",
+                    Some(LineStats {
+                        additions: 2,
+                        deletions: 1
+                    })
+                ),
+            ],
+            "{WRONG_STATS}"
+        );
     }
 
     #[test]

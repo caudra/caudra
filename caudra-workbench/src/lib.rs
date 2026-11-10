@@ -4245,7 +4245,11 @@ impl Workbench {
         let files = scm::repo::CommitFiles {
             files: paths
                 .into_iter()
-                .map(|(relative, mark)| scm::repo::CommitPath { relative, mark })
+                .map(|(relative, mark)| scm::repo::CommitPath {
+                    relative,
+                    mark,
+                    stats: None,
+                })
                 .collect(),
             truncated: result.truncated || result.incomplete,
         };

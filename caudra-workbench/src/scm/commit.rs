@@ -143,6 +143,7 @@ mod tests {
                 .map(|index| CommitPath {
                     relative: format!("{FILE}{index}"),
                     mark: GitMark::Modified,
+                    stats: None,
                 })
                 .collect(),
             truncated,
