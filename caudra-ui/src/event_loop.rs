@@ -6477,6 +6477,25 @@ impl<'t> EventLoop<'t> {
         drained
     }
 
+    /// Hands each runtime its tab's last client state before the close, and waits until each
+    /// stored it: the runtime's last save takes the state offered last, and a draft emptied
+    /// since then would leave the row it wrote.
+    fn offer_final_states(&mut self) {
+        let offers: Vec<_> = self
+            .sessions
+            .iter_mut()
+            .filter_map(|runtime| runtime.app.offer_final_state())
+            .collect();
+        let deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
+        for offer in offers {
+            match offer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(%error, "a tab's last state was not stored before exit"),
+                Err(error) => warn!(%error, "a tab's last state was not stored before exit"),
+            }
+        }
+    }
+
     fn shutdown(mut self, state: PaneState) -> Result<ShutdownReport> {
         // An open still waiting saves nothing, as one that failed.
         self.pending_opens.clear();
@@ -6510,6 +6529,12 @@ impl<'t> EventLoop<'t> {
         for rt in &mut self.sessions {
             rt.close_peer();
             rt.app.prepare_shutdown();
+        }
+        // A relocation stored every tab with its row already, for the process taking them.
+        if !relocating {
+            self.offer_final_states();
+        }
+        for rt in &mut self.sessions {
             rt.handles.begin_close();
         }
         let kill_mcp_ms = lap();

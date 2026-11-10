@@ -3397,6 +3397,35 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
+    /// A draft wrote the tab's row, and the tab emptied it a moment before the exit, sooner
+    /// than any checkpoint offered the runtime the empty draft. The exit leaves no row behind.
+    #[test]
+    fn a_tab_emptied_just_before_exit_leaves_no_row() {
+        const EMPTIED_ROW_LEFT: &str = "a tab emptied just before exit left its row behind";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let id = runtime.id();
+        let storage = ctx.storage.clone();
+        runtime.app.input_box.set_input(GUARDED_DRAFT.into());
+        runtime.app.checkpoint_now();
+        runtime.app.offer_answered().recv().unwrap().unwrap();
+        assert!(
+            crate::load_app_session(id, &storage).is_ok(),
+            "{DRAFT_NOT_STORED}"
+        );
+        runtime.app.input_box.set_input(String::new());
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let exited = event_loop.shutdown(PaneState::Idle);
+
+        assert!(exited.is_ok(), "{:?}", exited.err());
+        assert!(
+            crate::load_app_session(id, &storage).is_err(),
+            "{EMPTIED_ROW_LEFT}"
+        );
+    }
+
     #[test]
     fn saves_no_workspace_change_waits_on_any_more_let_the_tabs_turns_go() {
         let (runtime, ctx) = idle_runtime_with_context();
