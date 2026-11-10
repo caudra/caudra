@@ -1,15 +1,12 @@
-import { MoreHorizontalIcon } from "lucide-react"
 import { DropdownMenu } from "radix-ui"
 import { useState, type ReactNode } from "react"
 import { toast } from "sonner"
 
-import { Button } from "@/components/ui/button"
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
 import { pinOrder } from "@/sessions/organization"
 import RenameSession from "@/sessions/rename-form"
-import { actionFailed, PIN_DRAG_TYPE } from "@/sessions/session-row"
-import { SessionSubagents } from "@/status/session-status"
+import { actionFailed, ActionsTrigger, OpenSubagents, PIN_DRAG_TYPE } from "@/sessions/session-row"
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
@@ -91,18 +88,11 @@ export default function SessionActions({
           <div className="flex min-w-0 items-center">
             {children}
             <DropdownMenu.Trigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-11 shrink-0 sm:size-8"
-                aria-label={`Actions for ${title}`}
-              >
-                <MoreHorizontalIcon />
-              </Button>
+              <ActionsTrigger title={title} />
             </DropdownMenu.Trigger>
           </div>
         )}
-        <SessionSubagents id={session.id} />
+        <OpenSubagents id={session.id} />
         <DropdownMenu.Portal>
           <DropdownMenu.Content
             align="end"

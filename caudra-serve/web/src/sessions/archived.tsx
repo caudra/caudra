@@ -28,7 +28,7 @@ export default function ArchivedSessions() {
       {rows?.length === 0 && <Note text="No archived sessions." />}
       <SidebarMenu>
         {rows?.map((row) => (
-          <SessionRow key={row.id} session={row} showProject />
+          <SessionRow key={row.id} session={row} />
         ))}
       </SidebarMenu>
       {loading && <Note text="Loading archived sessions…" />}

@@ -51,6 +51,7 @@ test("controls show a hand, menus and list rows an arrow, disabled actions refus
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
 
+  await page.getByTestId("scope").filter({ visible: true }).click()
   const project = page.getByTestId("project").filter({ hasText: name, visible: true })
   await expect(project).toHaveCSS("cursor", POINTER)
   await project.click()

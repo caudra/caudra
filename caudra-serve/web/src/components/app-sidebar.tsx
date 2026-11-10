@@ -9,7 +9,7 @@ import {
 import { DevicesPanel } from "@/devices/devices-panel"
 import { serverVersion } from "@/lib/server-status"
 import { NodesPanel } from "@/nodes/nodes-panel"
-import { ProjectTree } from "@/projects/project-tree"
+import { ScopePicker } from "@/projects/scope-picker"
 import { SearchBox, SessionList } from "@/sessions/session-list"
 import { useApp } from "@/store"
 
@@ -48,11 +48,10 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   return (
     <Sidebar {...props}>
       <SidebarHeader className="gap-2 px-3 py-3">
-        <span className="px-1 text-sm font-semibold">Caudra</span>
         <SearchBox />
+        <ScopePicker />
       </SidebarHeader>
       <SidebarContent>
-        <ProjectTree />
         <SessionList />
       </SidebarContent>
       <SidebarFooter className="gap-1 px-2 py-3">

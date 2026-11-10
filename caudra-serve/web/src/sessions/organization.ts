@@ -1,24 +1,24 @@
 import type { ChatSession } from "@/chat/types"
-import type { Project } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import type { SessionStatus } from "@/events/stream"
 
-export type Attention = "approval" | "input" | "working" | "failed" | "plan" | "unseen"
+export type Attention = "approval" | "input" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
-  approval: "Approval needed",
-  input: "Input needed",
-  working: "Working",
+  approval: "Approval",
+  input: "Input",
   failed: "Failed",
-  plan: "Plan ready",
-  unseen: "Finished · unread",
+  working: "Working",
+  unseen: "Done",
 }
 
+/** What a session wants of the user, the most pressing first. A holder that
+ * went offline says nothing of what its session does now. */
 export function attention(
   status?: SessionStatus,
   session?: ChatSession,
   unseen = false
 ): Attention | null {
-  const state = status?.state
+  const state = status?.offline ? null : status?.state
   const blocked = state && typeof state === "object" ? state.blocked : null
   if (blocked === "permission" || session?.asks.some((ask) => ask.kind === "permission"))
     return "approval"
@@ -30,40 +30,40 @@ export function attention(
     return "input"
   if (state === "working" || session?.turn) return "working"
   if (state === "error" || session?.failure) return "failed"
-  if (session?.plan.some((entry) => entry.status !== "completed")) return "plan"
   return unseen ? "unseen" : null
 }
 
-export type Section = "needs" | "working" | "pinned" | "recent" | "archived"
+export type Section = "needs" | "pinned" | "recent" | "working" | "archived"
+/** Where a row lists. A pin keeps its place while its session works. */
 export function section(row: ListedSession, pill: Attention | null): Section {
   if (row.archivedAt != null) return "archived"
-  if (pill === "approval" || pill === "input") return "needs"
-  if (pill === "working") return "working"
-  return row.pinned ? "pinned" : "recent"
+  if (pill === "approval" || pill === "input" || pill === "failed") return "needs"
+  if (row.pinned) return "pinned"
+  return pill === "working" ? "working" : "recent"
 }
 
 export function pinOrder(a: ListedSession, b: ListedSession): number {
   return (a.pinOrder ?? Number.MAX_SAFE_INTEGER) - (b.pinOrder ?? Number.MAX_SAFE_INTEGER)
 }
 
-export function recentGroups(rows: ListedSession[], projects: Project[]) {
-  const groups = new Map<string, { label: string; root: string; rows: ListedSession[] }>()
-  const candidates = projects
-    .flatMap((project) => [
-      { root: project.root, label: project.name },
-      ...(project.worktrees ?? []).map((tree) => ({
-        root: tree.root,
-        label: `${project.name} / ${tree.branch ?? "Detached HEAD"}`,
-      })),
-    ])
-    .sort((a, b) => b.root.length - a.root.length)
-  for (const row of rows) {
-    const group = candidates.find(
-      (group) => row.cwd === group.root || row.cwd.startsWith(`${group.root}/`)
-    ) ?? { root: row.cwd, label: row.cwd.split("/").filter(Boolean).at(-1) ?? row.cwd }
-    const existing = groups.get(group.root)
-    if (existing) existing.rows.push(row)
-    else groups.set(group.root, { ...group, rows: [row] })
-  }
-  return [...groups.values()]
+const MINUTE = 60
+const HOUR = 60 * MINUTE
+const DAY = 24 * HOUR
+const WEEK = 7 * DAY
+const YEAR = 365 * DAY
+const AGES: [number, string][] = [
+  [YEAR, "y"],
+  [WEEK, "w"],
+  [DAY, "d"],
+  [HOUR, "h"],
+  [MINUTE, "m"],
+]
+export const JUST_NOW = "now"
+
+/** How long before `now` the ISO time `updatedAt` was, such as "3h". */
+export function age(updatedAt: string, now: number): string | null {
+  const seconds = (now - Date.parse(updatedAt)) / 1000
+  if (Number.isNaN(seconds)) return null
+  const [size, unit] = AGES.find(([size]) => seconds >= size) ?? [0, ""]
+  return size === 0 ? JUST_NOW : `${Math.floor(seconds / size)}${unit}`
 }

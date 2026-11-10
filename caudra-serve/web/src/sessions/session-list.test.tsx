@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import type { SessionGroup } from "@/projects/api"
+import { PLACE_SEPARATOR, type Project, type SessionGroup } from "@/projects/api"
 import {
   heldPath,
   searchPath,
@@ -13,16 +13,17 @@ import {
   type SessionMatch,
   type SessionPage,
 } from "@/sessions/api"
+import { ATTENTION_LABELS } from "@/sessions/organization"
 import {
-  IN_A_TERMINAL,
   INDEXING,
   NO_SESSIONS,
   noMatches,
   SEARCH_LABEL,
   SessionList,
-  SESSIONS_LABEL,
   SHOW_MORE,
 } from "@/sessions/session-list"
+import { IN_TERMINAL, STOPPING, subagentsLabel } from "@/status/session-status"
+import type { SessionStatus } from "@/events/stream"
 import { createAppStore, SESSIONS_SETTLE_MS, StoreContext, type AppStore } from "@/store"
 
 const HELD_PATH = heldPath()
@@ -174,7 +175,7 @@ async function landed() {
 const rowIds = (container: HTMLElement) =>
   [...container.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id"))
 
-test("recent sessions group by project, keep newest-first order within groups and mark held sessions", async () => {
+test("sessions list newest first across projects and mark the held ones", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
 
   await store.getState().refreshSessions()
@@ -187,11 +188,105 @@ test("recent sessions group by project, keep newest-first order within groups an
   )
   expect(rows).toEqual([
     ["s3", "false"],
-    ["s1", "false"],
     ["s2", "true"],
+    ["s1", "false"],
   ])
-  expect(markup.split(IN_A_TERMINAL).length - 1).toBe(1)
+  expect(markup.split(IN_TERMINAL).length - 1).toBe(1)
   expect(markup).not.toContain(SHOW_MORE)
+})
+
+const statusOf = (session: string, state: SessionStatus["state"], more = 0): SessionStatus => ({
+  session,
+  state,
+  holder: "server",
+  subagents: [],
+  more,
+})
+const sectionsOf = (container: HTMLElement) =>
+  [...container.querySelectorAll("[data-section]")].map((section) => [
+    section.getAttribute("data-section"),
+    [...section.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id")),
+  ])
+
+test("what needs the user lists first, pins keep their place while they work, and working sessions list last", async () => {
+  const rows = ["idle", "busy", "asks", "failed", "pin"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 4), { ...rows[4]!, pinned: true }]))
+  await store.getState().refreshSessions()
+  store.setState({
+    statuses: {
+      busy: statusOf("busy", "working"),
+      asks: statusOf("asks", { blocked: "permission" }),
+      failed: statusOf("failed", "error"),
+      pin: statusOf("pin", "working"),
+    },
+  })
+
+  const container = mount(store, <SessionList />)
+
+  expect(sectionsOf(container)).toEqual([
+    ["needs", ["asks", "failed"]],
+    ["pinned", ["pin"]],
+    ["recent", ["idle"]],
+    ["working", ["busy"]],
+  ])
+})
+
+test("the working shelf stays folded as the user left it", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { busy: statusOf("busy", "working") } })
+  const shelf = (container: HTMLElement) => container.querySelector<HTMLDetailsElement>('details[data-section="working"]')!
+  const first = mount(store, <SessionList />)
+  expect(shelf(first).open).toBe(true)
+
+  act(() => {
+    shelf(first).open = false
+    shelf(first).dispatchEvent(new Event("toggle"))
+  })
+
+  try {
+    expect(shelf(mount(store, <SessionList />)).open).toBe(false)
+  } finally {
+    localStorage.clear()
+  }
+})
+
+const WORKTREE = `${APP}/linked`
+const PROJECTS: Project[] = [
+  {
+    id: "app",
+    name: "App",
+    root: APP,
+    sessions: [],
+    worktrees: [{ id: "linked", root: WORKTREE, branch: "feature", main: false, sessions: [] }],
+  },
+]
+const SUBAGENTS = 2
+
+test("a row says where its session works, what it does in a word, and how many subagents it runs", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", `${WORKTREE}/src`), listedIn("ending", APP)]))
+  await store.getState().refreshSessions()
+  store.setState({
+    projectTree: PROJECTS,
+    statuses: {
+      busy: statusOf("busy", "working", SUBAGENTS),
+      ending: { ...statusOf("ending", "working"), stopping: true },
+    },
+  })
+
+  const container = mount(store, <SessionList />)
+  const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
+
+  expect(row("busy").querySelector('[data-testid="session-place"]')?.textContent).toBe(`App${PLACE_SEPARATOR}feature`)
+  expect(row("busy").querySelector('[data-testid="attention-pill"]')?.textContent).toBe(ATTENTION_LABELS.working)
+  expect(row("busy").querySelector('[data-testid="subagent-count"]')?.textContent).toBe(subagentsLabel(SUBAGENTS))
+  expect(row("ending").querySelector('[data-testid="session-place"]')?.textContent).toBe("App")
+  expect(row("ending").querySelector('[data-testid="attention-pill"]')?.textContent).toBe(STOPPING)
+
+  act(() => store.setState({ group: { root: WORKTREE, sessions: APP_GROUP.sessions } }))
+
+  expect(row("busy").querySelector('[data-testid="session-place"]')).toBeNull()
+  expect(row("ending").querySelector('[data-testid="session-place"]')?.textContent).toBe("App")
 })
 
 test("a session whose id an object's prototype answers to is not held", async () => {
@@ -343,7 +438,7 @@ test("a search's matches show under their own label, and clearing it lists again
   const { store } = sessionsStore(answering([MATCH]), async () => onePage(NEWEST_FIRST))
   await store.getState().refreshSessions()
   const container = mount(store, <SessionList />)
-  expect(container.querySelector(GROUP_LABEL)?.textContent).toBe(SESSIONS_LABEL)
+  expect(container.querySelector(GROUP_LABEL)).toBeNull()
 
   await act(() => store.getState().searchSessions("build"))
   expect(container.querySelector(GROUP_LABEL)?.textContent).toBe(SEARCH_LABEL)
@@ -351,8 +446,8 @@ test("a search's matches show under their own label, and clearing it lists again
   act(() => store.getState().clearSearch())
 
   expect(store.getState().search).toBeNull()
-  expect(container.querySelector(GROUP_LABEL)?.textContent).toBe(SESSIONS_LABEL)
-  expect(rowIds(container)).toEqual(["s3", "s1", "s2"])
+  expect(container.querySelector(GROUP_LABEL)).toBeNull()
+  expect(rowIds(container)).toEqual(["s3", "s2", "s1"])
 })
 
 test("clicking a listed session or a search match opens it in the directory it runs in", async () => {

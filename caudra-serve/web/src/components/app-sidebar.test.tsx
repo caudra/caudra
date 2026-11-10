@@ -8,7 +8,8 @@ import { AppSidebar } from "@/components/app-sidebar"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { EVENTS_PATH } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
-import { NO_PROJECTS } from "@/projects/project-tree"
+import { ALL_PROJECTS } from "@/projects/project-tree"
+import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "@/router"
 import { NO_SESSIONS } from "@/sessions/session-list"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -20,7 +21,17 @@ const PAGE = 100
 const PAST_A_PAGE = PAGE + PAGE / 2
 const FIRST_CURSOR = String(PAGE)
 const SHOW_MORE_BUTTON = '[data-testid="show-more-sessions"]'
-const REFRESH_BUTTON = '[data-testid="refresh-sessions"]'
+const SCOPE = '[data-testid="scope"]'
+const SCOPE_LABEL = '[data-testid="scope-label"]'
+const SCOPE_PROJECTS = '[data-testid="scope-projects"]'
+const MAIN = "main"
+const PROJECT: Project = {
+  id: "app",
+  name: "App",
+  root: APP,
+  sessions: [],
+  worktrees: [{ id: "app", root: APP, branch: MAIN, main: true, sessions: [] }],
+}
 const SESSION_ROW = '[data-testid="session-row"]'
 /** A session the list has not held. */
 const NEW_SESSION = "fresh"
@@ -153,14 +164,29 @@ function sidebarWith(listed: ListedSession[] | null): string {
   return renderToStaticMarkup(sidebar(store))
 }
 
-test("the sidebar says there are no projects or sessions only once an empty list arrives", () => {
+test("the sidebar says there are no sessions only once an empty list arrives", () => {
   expect(sidebarWith([])).toContain(NO_SESSIONS)
-  expect(sidebarWith([])).toContain(NO_PROJECTS)
   for (const listed of [null, [LISTED]]) {
     expect(sidebarWith(listed)).not.toContain(NO_SESSIONS)
-    expect(sidebarWith(listed)).not.toContain(NO_PROJECTS)
   }
   expect(sidebarWith([LISTED])).toContain(LISTED.name)
+})
+
+test("the scope names whose sessions list, shows the projects only when opened, and closes on a pick", async () => {
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]), projectTree: [PROJECT], pickProject: (group) => store.setState({ group }) })
+  const container = mountSidebar(store)
+  await settle()
+  expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(ALL_PROJECTS)
+  expect(document.querySelector(SCOPE_PROJECTS)).toBeNull()
+
+  click(container, SCOPE)
+  click(document.body, `${SCOPE_PROJECTS} [data-testid="project"]`)
+  await settle()
+
+  expect(store.getState().group).toEqual(projectGroup(PROJECT))
+  expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(`${PROJECT.name}${PLACE_SEPARATOR}${MAIN}`)
+  expect(document.querySelector(SCOPE_PROJECTS)).toBeNull()
 })
 
 test("Show more keeps the pages it found when the open session is on the second", async () => {
@@ -192,8 +218,8 @@ test("opening a session the list does not hold lists again", async () => {
   expect(listSessions.mock.calls).toEqual([[undefined], [undefined]])
 })
 
-const listAgain: [string, "open" | "reconnecting", (store: AppStore, container: HTMLElement) => void][] = [
-  ["the refresh button", "open", (_, container) => click(container, REFRESH_BUTTON)],
+const listAgain: [string, "open" | "reconnecting", (store: AppStore) => void][] = [
+  ["the sidebar", "open", (store) => void store.getState().refreshSessions()],
 ]
 
 test.each(listAgain)("a page asked for before %s lists again leaves the new list as it is", async (_, chat, again) => {
@@ -203,7 +229,7 @@ test.each(listAgain)("a page asked for before %s lists again leaves the new list
   await asked[0]!.answer({ sessions: run("a", 0, PAGE), nextCursor: FIRST_CURSOR })
 
   click(container, SHOW_MORE_BUTTON)
-  again(store, container)
+  again(store)
   const [, page, list] = asked
   await list!.answer({ sessions: run("b", 0, PAGE), nextCursor: FIRST_CURSOR })
   await page!.answer({ sessions: run("a", PAGE, PAST_A_PAGE), nextCursor: null })
@@ -219,7 +245,7 @@ test.each(listAgain)("Show more while %s lists again asks for nothing until the 
   const container = mountSidebar(store)
   await asked[0]!.answer({ sessions: run("a", 0, PAGE), nextCursor: FIRST_CURSOR })
 
-  again(store, container)
+  again(store)
   click(container, SHOW_MORE_BUTTON)
   const [, list, page] = asked
   await list!.answer({ sessions: run("b", 0, PAGE), nextCursor: FIRST_CURSOR })
@@ -227,21 +253,6 @@ test.each(listAgain)("Show more while %s lists again asks for nothing until the 
 
   expect(asked).toHaveLength(2)
   expect(rowIds(container)).toEqual(ids(run("b", 0, PAGE)))
-})
-
-test("the refresh button lists the projects again too, so a worktree made elsewhere shows", async () => {
-  const store = onlineStore()
-  const listSessions = paged([LISTED])
-  const refreshProjects = mock(async () => undefined)
-  store.setState({ listSessions, refreshProjects })
-  const container = mountSidebar(store)
-  await settle()
-  refreshProjects.mockClear()
-
-  click(container, REFRESH_BUTTON)
-  await settle()
-
-  expect(refreshProjects.mock.calls).toHaveLength(1)
 })
 
 test("a page that starts with sessions already listed adds only the new ones", async () => {

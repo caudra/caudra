@@ -1,7 +1,10 @@
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { baseName } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
+
+export const PLACE_SEPARATOR = " · "
 
 export function projectsPath(node?: NodeId): string {
   return `${nodePrefix(node)}/projects`
@@ -68,6 +71,27 @@ export interface Project {
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
   instance?: string
+}
+
+export function worktreeName(worktree: Worktree): string {
+  return worktree.branch ?? baseName(worktree.root)
+}
+
+/** The project that holds `cwd` and its checkout's branch, by the longest
+ * root that holds it, else the directory's own name. */
+export function placeLabel(cwd: string, projects: Project[]): string {
+  let found: { root: string; label: string } | null = null
+  for (const project of projects) {
+    const places = [
+      { root: project.root, label: project.name },
+      ...(project.worktrees ?? []).map((tree) => ({ root: tree.root, label: `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}` })),
+    ]
+    for (const place of places) {
+      const holds = cwd === place.root || cwd.startsWith(`${place.root}/`)
+      if (holds && place.root.length >= (found?.root.length ?? 0)) found = place
+    }
+  }
+  return found?.label ?? baseName(cwd)
 }
 
 /** Whether a listed checkout, or a project outside git, holds `cwd`. */

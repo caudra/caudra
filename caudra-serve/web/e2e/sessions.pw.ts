@@ -134,6 +134,19 @@ test("manage conversations, search messages, fork and finish a background turn",
       await expect(page.getByRole("dialog", { name: "Sidebar", exact: true })).not.toBeVisible()
     }
   }
+  const pickProject = async () => {
+    await page.getByTestId("scope").filter({ visible: true }).click()
+    await expect(page.getByTestId("scope-projects")).toBeVisible()
+    await page.screenshot({
+      path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-scope.png`),
+      animations: "disabled",
+    })
+    await page
+      .getByTestId("project")
+      .filter({ hasText: `sessions-${info.project.name}` })
+      .click()
+    await expect(page.getByTestId("scope-projects")).not.toBeVisible()
+  }
   const row = (id: string) => page.locator(`[data-testid="session-row"][data-session-id="${id}"]`)
   const action = async (id: string, label: string) => {
     await row(id)
@@ -143,10 +156,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     await page.getByRole("menuitem", { name: label, exact: true }).click()
   }
   await sidebar()
-  await page
-    .getByTestId("project")
-    .filter({ hasText: `sessions-${info.project.name}` })
-    .click()
+  await pickProject()
   await expect(row(first)).toBeVisible()
   await action(first, "Rename")
   const title = `Research ${info.project.name}`
@@ -210,10 +220,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   expect(forks[0]?.sessionId).toBe(first)
   expect(forks[0]?.messageId).toBeTruthy()
   await sidebar()
-  await page
-    .getByTestId("project")
-    .filter({ hasText: `sessions-${info.project.name}` })
-    .click()
+  await pickProject()
   await row(first).click()
   await input.fill(HOLD_PROMPT)
   await input.press("Enter")

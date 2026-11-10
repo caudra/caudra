@@ -105,6 +105,17 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     if (phone && await sidebar.isVisible()) await page.keyboard.press("Escape")
     await expect(sidebar).not.toBeVisible()
   }
+  const scope = page.getByTestId("scope").filter({ visible: true })
+  const showProjects = async () => {
+    await showSidebar()
+    await scope.click()
+    await expect(page.getByTestId("scope-projects")).toBeVisible()
+  }
+  const hideProjects = async () => {
+    await page.keyboard.press("Escape")
+    await expect(page.getByTestId("scope-projects")).not.toBeVisible()
+    await hideSidebar()
+  }
   const sheet = page.getByRole("dialog", { name: "Nodes", exact: true })
   const panels = page.getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
   const showPanel = async (name: string) => {
@@ -139,7 +150,9 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       id = (await ours.getAttribute("data-node-id"))!
       await page.keyboard.press("Escape")
       await expect(sheet).not.toBeVisible()
+      await showProjects()
       await expect(page.locator(`[data-testid="machine-projects"][data-node="${id}"]`).filter({ visible: true })).toContainText(label)
+      await hideProjects()
     })
 
     const projects = page.locator(`[data-testid="machine-projects"][data-node="${id}"]`).filter({ visible: true })
@@ -154,9 +167,9 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await flow.getByTestId("new-session").click()
       await expect(page.getByTestId("prompt")).toBeVisible()
       await expect(page.getByTestId("node-chip").filter({ visible: true }).first()).toContainText(label)
-      await showSidebar()
+      await showProjects()
       await expect(projects.getByTestId("project")).toHaveText(basename(machine.root))
-      await hideSidebar()
+      await hideProjects()
 
       await page.getByTestId("prompt").fill(NODE_PROMPT)
       await page.getByTestId("send").click()
@@ -175,7 +188,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(tree.getByRole("treeitem", { name: new RegExp(`^${NODE_NOTE.replace(".", "\\.")}`) })).toBeVisible()
       await expect(page.getByTestId("panel-machine").filter({ visible: true }).first()).toContainText(label)
 
-      await showSidebar()
+      await showProjects()
       await projects.getByTestId("add-project").click()
       await projects.getByRole("textbox", { name: "Add project", exact: true }).fill(machine.dir)
       await projects.getByRole("button", { name: "Add project", exact: true }).click()
@@ -183,7 +196,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(refusal).toContainText(OUTSIDE_ROOTS)
       await refusal.getByRole("button", { name: "Dismiss", exact: true }).click()
       await projects.getByRole("button", { name: "Cancel", exact: true }).click()
-      await hideSidebar()
+      await hideProjects()
 
       const addressed = await page.evaluate(async ({ id, path, tokenKey }) => {
         const headers = { Authorization: `Bearer ${localStorage.getItem(tokenKey)}`, "Content-Type": "application/json" }
@@ -224,8 +237,9 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(ours.getByTestId("revoke-node")).toHaveCount(0)
       await page.keyboard.press("Escape")
       await expect(sheet).not.toBeVisible()
+      await showProjects()
       await expect(page.locator(`[data-testid="machine-projects"][data-node="${id}"]`)).toHaveCount(0)
-      await hideSidebar()
+      await hideProjects()
 
       await expect(page.locator(`[data-testid="terminal-tab"][data-node="${id}"]`)).toHaveCount(0)
       if (phone) await panels.getByRole("button", { name: "Chat", exact: true }).click()

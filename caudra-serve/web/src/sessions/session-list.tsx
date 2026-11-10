@@ -1,10 +1,10 @@
-import { RefreshCwIcon, SearchIcon, XIcon } from "lucide-react"
-import { lazy, Suspense, useState, type FormEvent } from "react"
+import { SearchIcon, XIcon } from "lucide-react"
+import { cn } from "cn"
+import { lazy, Suspense, useState, type FormEvent, type ReactNode } from "react"
 
 import { Input } from "@/components/ui/input"
 import {
   SidebarGroup,
-  SidebarGroupAction,
   SidebarGroupContent,
   SidebarGroupLabel,
   SidebarMenu,
@@ -12,17 +12,23 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
-import { attention, pinOrder, recentGroups, section, type Section } from "@/sessions/organization"
+import { attention, pinOrder, section, type Section } from "@/sessions/organization"
 import { SessionRow, PIN_DRAG_TYPE, actionFailed } from "@/sessions/session-row"
 import { useApp } from "@/store"
 
-export { IN_A_TERMINAL } from "@/status/session-status"
 const ArchivedRows = lazy(() => import("@/sessions/archived"))
 
 export const NO_SESSIONS = "No sessions yet."
 export const SHOW_MORE = "Show more"
 export const SEARCH_LABEL = "Search"
-export const SESSIONS_LABEL = "Sessions"
+export const NEEDS_YOU = "Needs you"
+export const PINNED = "Pinned"
+export const RECENT = "Recent"
+export const WORKING = "Working"
+const ARCHIVED = "Archived"
+const HEADING = "flex items-center gap-1 px-2 py-1 text-xs font-medium text-muted-foreground"
+const SHELF_KEY = "caudra-sidebar-shelf-"
+const SHELF_CLOSED = "closed"
 const SEARCHING = "Searching…"
 export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
@@ -155,23 +161,70 @@ function ShowMore() {
   )
 }
 
-function OrganizedSessions({
-  listed,
-  showProject,
+function Rows({ items }: { items: ListedSession[] }) {
+  return (
+    <SidebarMenu>
+      {items.map((row) => (
+        <SessionRow key={row.id} session={row} />
+      ))}
+    </SidebarMenu>
+  )
+}
+
+function SectionHeading({ label, count }: { label: string; count: number }) {
+  return (
+    <>
+      {label} <span className="tabular-nums opacity-70">{count}</span>
+    </>
+  )
+}
+
+/** A section that folds to its heading, and stays as the user left it. */
+function Shelf({
+  name,
+  label,
+  count,
+  children,
 }: {
-  listed: ListedSession[]
-  showProject: boolean
+  name: Section
+  label: string
+  count: number
+  children: ReactNode
 }) {
+  const key = `${SHELF_KEY}${name}`
+  const [open, setOpen] = useState(() => localStorage.getItem(key) !== SHELF_CLOSED)
+  return (
+    <details
+      open={open}
+      aria-label={label}
+      data-section={name}
+      onToggle={(event) => {
+        const next = event.currentTarget.open
+        setOpen(next)
+        if (next) localStorage.removeItem(key)
+        else localStorage.setItem(key, SHELF_CLOSED)
+      }}
+    >
+      <summary className={cn(HEADING, "min-h-8 cursor-default")}>
+        <SectionHeading label={label} count={count} />
+      </summary>
+      {children}
+    </details>
+  )
+}
+
+/** What needs the user first, then pins in their order, the rest newest
+ * first, and last the sessions that work and need nobody. */
+function OrganizedSessions({ listed }: { listed: ListedSession[] }) {
   const statuses = useApp((state) => state.statuses)
   const sessions = useApp((state) => state.sessions)
   const unseen = useApp((state) => state.unseenSessions)
-  const projects = useApp((state) => state.projectTree)
   const reorder = useApp((state) => state.reorderPin)
   const buckets: Record<Section, ListedSession[]> = {
     needs: [],
-    working: [],
     pinned: [],
     recent: [],
+    working: [],
     archived: [],
   }
   for (const row of listed)
@@ -186,64 +239,45 @@ function OrganizedSessions({
       )
     ].push(row)
   buckets.pinned.sort(pinOrder)
-  const rows = (items: ListedSession[]) => (
-    <SidebarMenu>
-      {items.map((row) => (
-        <SessionRow key={row.id} session={row} showProject={showProject} />
-      ))}
-    </SidebarMenu>
-  )
   return (
     <div data-testid="sessions" className="space-y-3">
-      {(
-        [
-          ["needs", "Needs you"],
-          ["working", "Working"],
-          ["pinned", "Pinned"],
-        ] as const
-      ).map(
-        ([key, label]) =>
-          buckets[key].length > 0 && (
-            <section
-              key={key}
-              aria-label={label}
-              data-section={key}
-              onDragOver={(event) => {
-                if (key === "pinned" && event.dataTransfer.types.includes(PIN_DRAG_TYPE))
-                  event.preventDefault()
-              }}
-              onDrop={(event) => {
-                const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
-                if (key === "pinned" && id) {
-                  event.preventDefault()
-                  void reorder(id, null).catch(actionFailed)
-                }
-              }}
-            >
-              <h3 className="px-2 py-1 text-xs font-medium text-muted-foreground">
-                {label} <span className="tabular-nums">{buckets[key].length}</span>
-              </h3>
-              {rows(buckets[key])}
-            </section>
-          )
+      {buckets.needs.length > 0 && (
+        <section aria-label={NEEDS_YOU} data-section="needs">
+          <h3 className={HEADING}>
+            <SectionHeading label={NEEDS_YOU} count={buckets.needs.length} />
+          </h3>
+          <Rows items={buckets.needs} />
+        </section>
+      )}
+      {buckets.pinned.length > 0 && (
+        <section
+          aria-label={PINNED}
+          data-section="pinned"
+          onDragOver={(event) => {
+            if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
+          }}
+          onDrop={(event) => {
+            const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
+            if (id) {
+              event.preventDefault()
+              void reorder(id, null).catch(actionFailed)
+            }
+          }}
+        >
+          <h3 className={HEADING}>{PINNED}</h3>
+          <Rows items={buckets.pinned} />
+        </section>
       )}
       {buckets.recent.length > 0 && (
-        <section aria-label="Recent" data-section="recent">
-          <h3 className="px-2 py-1 text-xs font-medium text-muted-foreground">Recent</h3>
-          {showProject
-            ? recentGroups(buckets.recent, projects ?? []).map((group) => (
-                <details key={group.root} open className="group" data-testid="session-group">
-                  <summary
-                    className="min-h-9 truncate px-2 py-2 text-xs text-muted-foreground"
-                    title={group.root}
-                  >
-                    {group.label} <span className="tabular-nums">{group.rows.length}</span>
-                  </summary>
-                  {rows(group.rows)}
-                </details>
-              ))
-            : rows(buckets.recent)}
+        <section aria-label={RECENT} data-section="recent">
+          <h3 className={HEADING}>{RECENT}</h3>
+          <Rows items={buckets.recent} />
         </section>
+      )}
+      {buckets.working.length > 0 && (
+        <Shelf name="working" label={WORKING} count={buckets.working.length}>
+          <Rows items={buckets.working} />
+        </Shelf>
       )}
     </div>
   )
@@ -253,9 +287,7 @@ function ArchivedSessions() {
   const [expanded, setExpanded] = useState(false)
   return (
     <details className="mt-3" onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary className="min-h-11 px-2 py-3 text-xs font-medium text-muted-foreground">
-        Archived
-      </summary>
+      <summary className={cn(HEADING, "min-h-8 cursor-default")}>{ARCHIVED}</summary>
       {expanded && (
         <Suspense fallback={<Note text="Loading archived sessions…" />}>
           <ArchivedRows />
@@ -265,29 +297,18 @@ function ArchivedSessions() {
   )
 }
 
-/** The newest sessions of the picked row, a page at a time, or what a
- * search found. A page can hold none of the project's sessions and still
+/** The newest sessions of the picked scope, a page at a time, or what a
+ * search found. A page can hold none of the scope's sessions and still
  * not be the last, so the list is empty only once no page is left. */
 export function SessionList() {
   const listed = useApp((state) => state.listed)
-  const allProjects = useApp((state) => state.group === null)
   const group = useApp((state) => state.group?.root ?? "all")
   const searching = useApp((state) => state.search !== null)
   const listError = useApp((state) => state.listError)
   const more = useApp((state) => state.nextCursor !== null)
-  const refreshSessions = useApp((state) => state.refreshSessions)
-  const refreshProjects = useApp((state) => state.refreshProjects)
-  const refresh = () => {
-    void refreshSessions()
-    void refreshProjects()
-  }
   return (
     <SidebarGroup>
-      <SidebarGroupLabel>{searching ? SEARCH_LABEL : SESSIONS_LABEL}</SidebarGroupLabel>
-      <SidebarGroupAction title="Refresh the list" onClick={refresh} data-testid="refresh-sessions">
-        <RefreshCwIcon />
-        <span className="sr-only">Refresh the list</span>
-      </SidebarGroupAction>
+      {searching && <SidebarGroupLabel>{SEARCH_LABEL}</SidebarGroupLabel>}
       <SidebarGroupContent>
         {searching ? (
           <Matches />
@@ -299,7 +320,7 @@ export function SessionList() {
           <Note text={NO_SESSIONS} />
         ) : (
           <>
-            <OrganizedSessions listed={listed} showProject={allProjects} />
+            <OrganizedSessions listed={listed} />
             {more && (
               <SidebarMenu>
                 <ShowMore />

@@ -3,23 +3,18 @@ import type { ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
-import { nodeIdSchema } from "@/lib/node"
-import { OFFLINE } from "@/nodes/nodes-panel"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import {
-  IDLE,
-  IN_A_TERMINAL,
   IN_TERMINAL,
   moreSubagents,
-  SessionStatus,
+  SessionHolder,
   SessionSubagents,
-  STOPPING,
-  WORKING,
+  subagentsLabel,
 } from "@/status/session-status"
 import type { PaneState, SessionStatus as Status } from "@/events/stream"
-import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 
 const ID = "s1"
-const SPINNER = 'data-testid="status-spinner"'
 const MARKUP_NAME = "<b>explore</b>"
 const STATUS_LINE = 'data-testid="session-status"'
 const SUBAGENTS = 'data-testid="subagents"'
@@ -55,47 +50,28 @@ const status = (state: PaneState | null, holder: Status["holder"], subagents: St
   [ID]: { session: ID, state, subagents, more, holder },
 })
 
-test.each([
-  ["working", WORKING, true],
-  [{ blocked: "permission" }, "Blocked: permission", false],
-  [{ blocked: "question" }, "Blocked: question", false],
-  ["idle", IDLE, false],
-  ["done", IDLE, false],
-] as const)("a server session doing %p reads %p", (state, label, spinning) => {
-  const markup = render(store(status(state, "server")), <SessionStatus id={ID} />)
-
-  expect(markup).toContain(label)
-  expect(markup.includes(SPINNER)).toBe(spinning)
-  expect(markup).not.toContain(IN_TERMINAL)
-})
-
-test("a server session still stopping reads stopping, whatever it last did", () => {
-  const markup = render(
-    store({ [ID]: { session: ID, state: "working", subagents: [], more: 0, holder: "server", stopping: true } }),
-    <SessionStatus id={ID} />
-  )
-
-  expect(markup).toContain(STOPPING)
-  expect(markup).not.toContain(WORKING)
-  expect(markup).not.toContain(SPINNER)
-})
+test.each(["working", { blocked: "permission" }, "idle", "done"] as const)(
+  "a session only this server holds, doing %p, says nothing of where it is",
+  (state) => {
+    expect(render(store(status(state, "server")), <SessionHolder id={ID} node={SELF_NODE} />)).not.toContain(STATUS_LINE)
+  }
+)
 
 test("a terminal's session is marked in terminal", () => {
-  const markup = render(store(status("working", "terminal")), <SessionStatus id={ID} />)
+  const markup = render(store(status("working", "terminal")), <SessionHolder id={ID} node={SELF_NODE} />)
 
-  expect(markup).toContain(WORKING)
+  expect(markup).toContain(IN_TERMINAL)
+  expect(markup).toContain('data-holder="terminal"')
+})
+
+test("a session held where nothing says what it does is in a terminal", () => {
+  const markup = render(store({}, { [ID]: null }), <SessionHolder id={ID} node={SELF_NODE} />)
+
   expect(markup).toContain(IN_TERMINAL)
 })
 
-test("a session held where nothing says what it does shows only where it is open", () => {
-  const markup = render(store({}, { [ID]: null }), <SessionStatus id={ID} />)
-
-  expect(markup).toContain(IN_A_TERMINAL)
-  expect(markup).not.toContain('data-testid="status-label"')
-})
-
 test("a live stream that says a held session closed outweighs the held list", () => {
-  const markup = render(store({}, { [ID]: null }, true), <SessionStatus id={ID} />)
+  const markup = render(store({}, { [ID]: null }, true), <SessionHolder id={ID} node={SELF_NODE} />)
 
   expect(markup).not.toContain(STATUS_LINE)
 })
@@ -114,30 +90,38 @@ const heldOnNode = (state: PaneState | null, kind: "tui" | "headless", offline =
 })
 
 test("a session a linked node holds names that node until the hub lists its label", () => {
-  const markup = render(store(heldOnNode("working", "tui")), <SessionStatus id={ID} />)
+  const markup = render(store(heldOnNode("working", "tui")), <SessionHolder id={ID} node={SELF_NODE} />)
 
-  expect(markup).toContain(WORKING)
   expect(markup).toContain(IN_TERMINAL)
   expect(markup).toContain(NODE_NAME)
   expect(markup).toContain(NODE_SHORT)
 })
 
 test("a linked node's session whose holder went offline says only that", () => {
-  const markup = render(store(heldOnNode("working", "headless", true)), <SessionStatus id={ID} />)
+  const markup = render(store(heldOnNode("working", "tui", true)), <SessionHolder id={ID} node={SELF_NODE} />)
 
   expect(markup).toContain(OFFLINE)
   expect(markup).toContain('data-offline="true"')
   expect(markup).toContain(NODE_NAME)
-  expect(markup).not.toContain(WORKING)
-  expect(markup).not.toContain(SPINNER)
+  expect(markup).not.toContain(IN_TERMINAL)
 })
 
-test("a session the server's own node holds names no node", () => {
-  expect(render(store(status("working", "server")), <SessionStatus id={ID} />)).not.toContain(NODE_NAME)
+test("a session a linked node lists names that node though it is open nowhere", () => {
+  const markup = render(store({}), <SessionHolder id={ID} node={NODE} />)
+
+  expect(markup).toContain(NODE_SHORT)
+  expect(markup).not.toContain(IN_TERMINAL)
 })
 
-test("a session open nowhere shows no status", () => {
-  expect(render(store({}), <SessionStatus id={ID} />)).not.toContain(STATUS_LINE)
+test("a session open nowhere on this server says nothing of where it is", () => {
+  expect(render(store({}), <SessionHolder id={ID} node={SELF_NODE} />)).not.toContain(STATUS_LINE)
+})
+
+test.each([
+  [1, "1 subagent"],
+  [NOT_LISTED, `${NOT_LISTED} subagents`],
+])("%p running read as %p", (count, label) => {
+  expect(subagentsLabel(count)).toBe(label)
 })
 
 test("subagents list by name as text, and the ones not listed are counted", () => {

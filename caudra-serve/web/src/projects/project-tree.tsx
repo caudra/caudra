@@ -1,5 +1,6 @@
-import { FolderIcon, GitBranchIcon, MessageSquarePlusIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react"
-import { useState, type FormEvent } from "react"
+import { FolderIcon, GitBranchIcon, GitBranchPlusIcon, MessageSquarePlusIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react"
+import { cn } from "cn"
+import { createContext, useContext, useState, type ComponentProps, type FormEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { ServerText } from "@/components/server-text"
@@ -11,7 +12,6 @@ import {
   SidebarGroupContent,
   SidebarGroupLabel,
   SidebarMenu,
-  SidebarMenuAction,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarMenuSub,
@@ -19,10 +19,9 @@ import {
   SidebarMenuSubItem,
 } from "@/components/ui/sidebar"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { baseName } from "@/lib/paths"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
-import { projectGroup, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { useLeaveSession } from "@/router"
 import { Note } from "@/sessions/session-list"
 import {
@@ -50,9 +49,11 @@ const BRANCH_NAME = "Branch, or empty for a new name"
 const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
 
-export function worktreeName(worktree: Worktree): string {
-  return worktree.branch ?? baseName(worktree.root)
-}
+/** Shows a row's actions once a pointer or the keyboard reaches the row; a small screen always shows them. */
+const ON_ROW = "md:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+
+/** What a pick also does where the tree is shown, as closing what holds it. */
+export const PickedContext = createContext<() => void>(() => undefined)
 
 export function removalQuestion(worktree: Worktree): string {
   return `Remove ${worktreeName(worktree)}? Its branch stays, and its sessions move to the main checkout.`
@@ -67,10 +68,30 @@ function usePicked(row: { root: string; node?: NodeId; instance?: string }): boo
 function usePick(): (group: SessionGroup | null) => void {
   const pickProject = useApp((state) => state.pickProject)
   const leaveSession = useLeaveSession()
+  const picked = useContext(PickedContext)
   return (group) => {
     pickProject(group)
     leaveSession()
+    picked()
   }
+}
+
+function RowAction({
+  label,
+  testId,
+  ...props
+}: { label: string; testId: string } & Pick<ComponentProps<typeof Button>, "disabled" | "onClick" | "children">) {
+  return (
+    <Button
+      size="icon"
+      variant="ghost"
+      className={cn("size-6 shrink-0", ON_ROW)}
+      title={label}
+      aria-label={label}
+      data-testid={testId}
+      {...props}
+    />
+  )
 }
 
 /** What a node refused for `row`, until dismissed. */
@@ -156,37 +177,29 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
   }
   return (
     <SidebarMenuSubItem data-testid="worktree" data-worktree-id={worktree.id}>
-      <div className="flex items-center">
+      <div className="group/row flex items-center">
         <SidebarMenuSubButton asChild isActive={picked} className="min-w-0 flex-1">
           <button type="button" onClick={() => pick(worktreeGroup(worktree))} title={worktree.root}>
             <GitBranchIcon />
             <span>{worktreeName(worktree)}</span>
           </button>
         </SidebarMenuSubButton>
-        <Button
-          size="icon"
-          variant="ghost"
-          className="size-6"
-          title={NEW_CHAT}
-          aria-label={`${NEW_CHAT} in ${worktreeName(worktree)}`}
-          disabled={!reachable}
-          onClick={() => void chatIn(worktreeGroup(worktree))}
-          data-testid="worktree-new-chat"
-        >
-          <MessageSquarePlusIcon />
-        </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          className="size-6"
-          title={`${REMOVE} ${worktreeName(worktree)}`}
-          aria-label={`${REMOVE} ${worktreeName(worktree)}`}
+        <RowAction
+          label={`${REMOVE} ${worktreeName(worktree)}`}
+          testId="remove-worktree"
           disabled={!reachable}
           onClick={() => setConfirming(true)}
-          data-testid="remove-worktree"
         >
           <Trash2Icon />
-        </Button>
+        </RowAction>
+        <RowAction
+          label={`${NEW_CHAT} in ${worktreeName(worktree)}`}
+          testId="worktree-new-chat"
+          disabled={!reachable}
+          onClick={() => void chatIn(worktreeGroup(worktree))}
+        >
+          <MessageSquarePlusIcon />
+        </RowAction>
       </div>
       {confirming && reachable && (
         <div className="flex flex-col gap-1 px-2 py-1 text-xs" data-testid="confirm-removal">
@@ -206,70 +219,71 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
   )
 }
 
-/** The linked worktrees of a repository's project, and a new one. The main
- * checkout is the project's own row. */
-function Worktrees({ project, worktrees, reachable }: { project: Project; worktrees: Worktree[]; reachable: boolean }) {
-  const createWorktree = useApp((state) => state.createWorktree)
-  const [creating, setCreating] = useState(false)
-  return (
-    <SidebarMenuSub data-testid="worktrees">
-      {worktrees
-        .filter((worktree) => !worktree.main)
-        .map((worktree) => (
-          <WorktreeRow key={worktree.id} worktree={worktree} reachable={reachable} />
-        ))}
-      <SidebarMenuSubItem>
-        {creating && reachable ? (
-          <InlineForm
-            label={`${NEW_WORKTREE} of ${project.name}`}
-            placeholder={BRANCH_NAME}
-            action={NEW_WORKTREE}
-            testId="new-worktree-form"
-            required={false}
-            submit={(branch) => createWorktree(project.id, branch, nodeOf(project), project.instance)}
-            close={() => setCreating(false)}
-          />
-        ) : (
-          <SidebarMenuSubButton asChild size="sm" aria-disabled={!reachable}>
-            <button type="button" disabled={!reachable} onClick={() => setCreating(true)} data-testid="new-worktree">
-              <PlusIcon />
-              <span>{NEW_WORKTREE}</span>
-            </button>
-          </SidebarMenuSubButton>
-        )}
-        <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} />
-      </SidebarMenuSubItem>
-    </SidebarMenuSub>
-  )
-}
-
+/** A project, the main checkout of its repository, and its linked
+ * worktrees under it. */
 function ProjectRow({ project, reachable }: { project: Project; reachable: boolean }) {
   const picked = usePicked(project)
   const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
+  const createWorktree = useApp((state) => state.createWorktree)
+  const [creating, setCreating] = useState(false)
+  const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
+  const forming = creating && reachable
   return (
     <SidebarMenuItem data-testid="project-item">
-      <SidebarMenuButton
-        size="sm"
-        isActive={picked}
-        onClick={() => pick(projectGroup(project))}
-        title={project.root}
-        data-testid="project"
-        data-project-id={project.id}
-      >
-        <FolderIcon />
-        <span>{project.name}</span>
-      </SidebarMenuButton>
-      <SidebarMenuAction
-        title={`${NEW_CHAT} in ${project.name}`}
-        disabled={!reachable}
-        onClick={() => void chatIn(projectGroup(project))}
-        data-testid="project-new-chat"
-      >
-        <MessageSquarePlusIcon />
-        <span className="sr-only">{`${NEW_CHAT} in ${project.name}`}</span>
-      </SidebarMenuAction>
-      {project.worktrees !== null && <Worktrees project={project} worktrees={project.worktrees} reachable={reachable} />}
+      <div className="group/row flex items-center">
+        <SidebarMenuButton
+          size="sm"
+          isActive={picked}
+          onClick={() => pick(projectGroup(project))}
+          title={project.root}
+          className="min-w-0 flex-1"
+          data-testid="project"
+          data-project-id={project.id}
+        >
+          <FolderIcon />
+          <span>{project.name}</span>
+        </SidebarMenuButton>
+        {project.worktrees !== null && (
+          <RowAction
+            label={`${NEW_WORKTREE} of ${project.name}`}
+            testId="new-worktree"
+            disabled={!reachable}
+            onClick={() => setCreating(true)}
+          >
+            <GitBranchPlusIcon />
+          </RowAction>
+        )}
+        <RowAction
+          label={`${NEW_CHAT} in ${project.name}`}
+          testId="project-new-chat"
+          disabled={!reachable}
+          onClick={() => void chatIn(projectGroup(project))}
+        >
+          <MessageSquarePlusIcon />
+        </RowAction>
+      </div>
+      {(linked.length > 0 || forming) && (
+        <SidebarMenuSub data-testid="worktrees">
+          {linked.map((worktree) => (
+            <WorktreeRow key={worktree.id} worktree={worktree} reachable={reachable} />
+          ))}
+          {forming && (
+            <SidebarMenuSubItem>
+              <InlineForm
+                label={`${NEW_WORKTREE} of ${project.name}`}
+                placeholder={BRANCH_NAME}
+                action={NEW_WORKTREE}
+                testId="new-worktree-form"
+                required={false}
+                submit={(branch) => createWorktree(project.id, branch, nodeOf(project), project.instance)}
+                close={() => setCreating(false)}
+              />
+            </SidebarMenuSubItem>
+          )}
+        </SidebarMenuSub>
+      )}
+      <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} />
     </SidebarMenuItem>
   )
 }
@@ -344,7 +358,7 @@ function MachineProjects({ node, alone }: { node: NodeId; alone: boolean }) {
 }
 
 /** Every machine's projects, the server's own first, then each paired
- * machine's. Picking a row lists below every session it groups, in its
+ * machine's. Picking a row lists every session it groups, in its
  * directory or any below it. */
 export function ProjectTree() {
   const machines = useApp(useShallow((state) => remoteMachines(state).map((node) => node.id)))
