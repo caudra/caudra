@@ -17,8 +17,8 @@ use caudra_agent::agent::aside::{AsideThread, message_text};
 pub(super) use caudra_agent::agent::aside::{CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT};
 use caudra_agent::context::{ContextKey, RequestPrefix};
 use caudra_agent::session::control::{
-    AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest, ControlError, Controller,
-    SessionCommand,
+    AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest, ControlError, ControlReply,
+    Controller, SessionCommand,
 };
 use caudra_providers::{CacheKey, ImageSource, format_tokens};
 use caudra_storage::id::SessionRef;
@@ -593,13 +593,15 @@ impl App {
     /// Tells the session's runtime to drop the thread `owner` names, which
     /// stops its run if one is answering.
     fn forget_btw_thread(&self, owner: RunOwner) {
-        let _ = self.ask_runtime(|reply| {
-            SessionCommand::Aside(AsideRequest::Forget {
+        if let Some(runtime) = &self.session_runtime {
+            let (reply, _) = ControlReply::channel();
+            let forget = SessionCommand::Aside(AsideRequest::Forget {
                 task_id: owner.task,
                 clarifying: owner.clarifying,
                 reply,
-            })
-        });
+            });
+            let _ = runtime.request(forget.into());
+        }
     }
 
     /// The window closed itself. A clarification stays behind its form,
@@ -1522,11 +1524,15 @@ impl App {
         let Some(run_id) = self.btw.run.as_ref().map(|run| run.id) else {
             return;
         };
-        let stopped =
-            self.ask_runtime(|reply| SessionCommand::Aside(AsideRequest::Stop { run_id, reply }));
-        if !matches!(stopped, Some(Ok(false))) {
-            self.settle_stopped_run();
-        }
+        self.ask_runtime_then(
+            |reply| SessionCommand::Aside(AsideRequest::Stop { run_id, reply }),
+            move |app, stopped| {
+                let running = app.btw.run.as_ref().is_some_and(|run| run.id == run_id);
+                if running && !matches!(stopped, Ok(false)) {
+                    app.settle_stopped_run();
+                }
+            },
+        );
     }
 
     /// Takes a run's approvals off the prompt as the run goes. Stopping the

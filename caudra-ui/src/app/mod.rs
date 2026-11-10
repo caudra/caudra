@@ -5,6 +5,7 @@
 //! `AgentHandles::respawn`. Everything else only reads it.
 
 mod accounts;
+mod answers;
 pub(crate) mod automation;
 pub(crate) mod autopilot;
 pub(crate) mod background_delivery;
@@ -116,7 +117,7 @@ use crate::components::document_view::COPIED_SELECTION;
 use crate::components::env_modal::EnvModal;
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::goal_panel::{
-    GoalPanel, cleared_after_error_row, evaluation_failed_row, finished_row, not_met_row,
+    GoalPanel, NO_GOAL, cleared_after_error_row, evaluation_failed_row, finished_row, not_met_row,
 };
 use crate::components::help_modal::HelpModal;
 use crate::components::image_viewer::{ImageViewer, ImageViewerAction};
@@ -753,6 +754,8 @@ pub struct App {
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     /// The tab's session runtime, which continues a stopped task for it.
     pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
+    /// The answers the tab asked the session's runtime for and has yet to have.
+    pending_answers: Vec<answers::PendingAnswer>,
     task_continuation: Option<tasks::TaskContinuation>,
     /// Work Caudra stopping cut off that `/continue` resumes, until it is resumed or a new turn
     /// supersedes it.
@@ -1186,6 +1189,7 @@ impl App {
             background: None,
             task_host: None,
             session_runtime: None,
+            pending_answers: Vec::new(),
             task_continuation: None,
             interrupted: None,
             session_reminder: None,
@@ -7111,39 +7115,53 @@ impl App {
     }
 
     fn clear_goal(&mut self) -> Vec<Action> {
-        if let Err(error) = self.clear_goal_state() {
-            self.flash(error.to_string());
-        }
+        self.clear_goal_state(|app, cleared| {
+            if let Err(error) = cleared {
+                app.flash(error.to_string());
+            }
+        });
         vec![]
     }
 
     /// Clears the goal through the session's runtime, which tells every controller, the tab
-    /// among them, and logs what it cleared, as the app writes the session's log.
-    pub(crate) fn clear_goal_state(&mut self) -> Result<Option<String>, ControlError> {
-        let (cleared, announced) =
-            match self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Clear { reply })) {
-                Some(cleared) => (cleared?, true),
-                None => {
-                    self.state.autopilot.drop_goal_ownership();
-                    let cleared = self
-                        .state
-                        .goal
-                        .clear()
-                        .map(|goal| goal.condition.to_string());
-                    (cleared, false)
+    /// among them, and logs what it cleared, as the app writes the session's log. `then` hears
+    /// what it cleared once it did.
+    pub(crate) fn clear_goal_state(
+        &mut self,
+        then: impl FnOnce(&mut App, Result<Option<String>, ControlError>) + Send + 'static,
+    ) {
+        if self.session_runtime.is_none() {
+            self.state.autopilot.drop_goal_ownership();
+            let cleared = self
+                .state
+                .goal
+                .clear()
+                .map(|goal| goal.condition.to_string());
+            self.goal_cleared(cleared.as_deref(), false);
+            return then(self, Ok(cleared));
+        }
+        self.ask_runtime_then(
+            |reply| SessionCommand::Goal(GoalRequest::Clear { reply }),
+            |app, cleared| {
+                if let Ok(cleared) = &cleared {
+                    app.goal_cleared(cleared.as_deref(), true);
                 }
-            };
+                then(app, cleared);
+            },
+        );
+    }
+
+    fn goal_cleared(&mut self, cleared: Option<&str>, announced: bool) {
         self.flush_goal_log();
-        match &cleared {
-            None => self.flash("No goal set".into()),
+        match cleared {
+            None => self.flash(NO_GOAL.into()),
             Some(condition) => {
-                self.shown_goal = Some(condition.clone());
+                self.shown_goal = Some(condition.into());
                 if !announced {
                     self.show_goal_cleared();
                 }
             }
         }
-        Ok(cleared)
     }
 
     /// Sets the goal's continuation limit through the session's runtime, which answers `reply`,

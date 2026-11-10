@@ -43,17 +43,41 @@ impl PendingReplies {
             Err(TryRecvError::Disconnected) => return land(runtime, Err(ControlError::Closed)),
             Err(TryRecvError::Empty) => {}
         }
-        let (tab, attachment) = (runtime.id(), runtime.handles.attachment());
-        let sent = self.sent.clone();
-        smol::spawn(async move {
+        self.land_when(runtime, async move {
             let answered = answer
                 .recv_async()
                 .await
                 .unwrap_or(Err(ControlError::Closed));
+            Box::new(move |runtime: &mut SessionRuntime| land(runtime, answered)) as Land
+        });
+    }
+
+    /// Waits off the loop for the answers `runtime`'s tab asked its session for, each landing
+    /// on the tab as it comes.
+    pub(super) fn await_answers(&self, runtime: &mut SessionRuntime) {
+        for answer in runtime.app.take_pending_answers() {
+            self.land_when(runtime, async move {
+                let landing = answer.await;
+                Box::new(move |runtime: &mut SessionRuntime| landing(&mut runtime.app)) as Land
+            });
+        }
+    }
+
+    /// Lands what `landing` comes to on `runtime` once it comes, while the tab keeps the
+    /// attachment it has now.
+    fn land_when(
+        &self,
+        runtime: &SessionRuntime,
+        landing: impl Future<Output = Land> + Send + 'static,
+    ) {
+        let (tab, attachment) = (runtime.id(), runtime.handles.attachment());
+        let sent = self.sent.clone();
+        smol::spawn(async move {
+            let land = landing.await;
             let _ = sent.send(TabReply {
                 tab,
                 attachment,
-                land: Box::new(move |runtime| land(runtime, answered)),
+                land,
             });
         })
         .detach();

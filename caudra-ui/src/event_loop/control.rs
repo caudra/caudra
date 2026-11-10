@@ -1125,7 +1125,9 @@ impl SessionRuntime {
                 let outcome = self.app.admit_goal(condition.trim());
                 reply.send(Ok(self.finish_goal_submission(outcome)));
             }
-            GoalRequest::Clear { reply } => reply.send(self.app.clear_goal_state()),
+            GoalRequest::Clear { reply } => self
+                .app
+                .clear_goal_state(move |_, cleared| reply.send(cleared)),
             GoalRequest::SetContinuationLimit { limit, reply } => {
                 self.app.set_goal_continuation_limit(limit, reply);
             }
@@ -1778,6 +1780,7 @@ mod tests {
     use crate::app::{
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
     };
+    use crate::components::goal_panel::NO_GOAL;
     use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, DisplaySource, Status, key};
     use crate::event_loop::config_reload::tests::tab_roots_only;
@@ -3460,6 +3463,98 @@ mod tests {
             "{TITLE_UNLANDED}"
         );
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const GOAL_CLEAR_COMMAND: &str = "/goal clear";
+    const ANSWER_STALLED: &str = "the tab must not wait on the loop for its session's answer";
+    const KEY_UNTAKEN_WHILE_ANSWERING: &str =
+        "a key pressed while the tab waits on its session's answer is taken";
+    const ANSWER_UNLANDED: &str = "the tab never showed the answer its session gave late";
+
+    fn goal_clears(request: &SessionRequest) -> bool {
+        matches!(
+            request,
+            SessionRequest::Command(SessionCommand::Goal(GoalRequest::Clear { .. }))
+        )
+    }
+
+    /// The session of a tab answers what the tab asked of it late: meanwhile the loop paints
+    /// and takes keys, and the tab shows the answer once it came.
+    #[test]
+    fn an_answer_its_session_gives_late_never_waits_on_the_loop() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (release, gate) = flume::bounded::<()>(0);
+        let held = runtime.app.session_runtime.take().map(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: goal_clears,
+            }) as Arc<dyn SessionControl>
+        });
+        runtime.app.session_runtime = held;
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (answered, watchdog) = release_after(release);
+
+        let actions = event_loop.sessions[0]
+            .app
+            .run_cmdline(GOAL_CLEAR_COMMAND, 0)
+            .unwrap();
+        event_loop.dispatch(0, actions);
+        event_loop
+            .ctx
+            .replies
+            .await_answers(&mut event_loop.sessions[0]);
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let taken = event_loop.input.receiver().is_empty();
+        let _ = answered.send(());
+
+        assert!(!watchdog.join().unwrap(), "{ANSWER_STALLED}");
+        assert!(taken, "{KEY_UNTAKEN_WHILE_ANSWERING}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].app.status_bar.flash_text() != Some(NO_GOAL)
+        });
+        assert_eq!(
+            event_loop.sessions[0].app.status_bar.flash_text(),
+            Some(NO_GOAL),
+            "{ANSWER_UNLANDED}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const NO_SESSION_RUNTIME: &str = "the tab runs no session runtime";
+
+    /// The tab waits on an answer only from the runtime it runs: one a runtime it ran before
+    /// owes lands nowhere.
+    #[test_case(false, 1; "same_runtime")]
+    #[test_case(true, 0; "runtime_replaced")]
+    fn an_answer_lands_only_from_the_runtime_the_tab_runs(replaced: bool, awaited: usize) {
+        let (mut runtime, _ctx) = idle_runtime_with_context();
+        let (release, gate) = flume::bounded::<()>(0);
+        let session_runtime = runtime
+            .app
+            .session_runtime
+            .take()
+            .expect(NO_SESSION_RUNTIME);
+        runtime.app.session_runtime = Some(Arc::new(Gated {
+            runtime: Arc::clone(&session_runtime),
+            gate,
+            held: goal_clears,
+        }));
+
+        runtime.app.run_cmdline(GOAL_CLEAR_COMMAND, 0).unwrap();
+        if replaced {
+            runtime.app.session_runtime = Some(session_runtime);
+        }
+
+        assert_eq!(runtime.app.take_pending_answers().len(), awaited);
+        drop(release);
+        runtime.handles.cancel();
     }
 
     #[test]

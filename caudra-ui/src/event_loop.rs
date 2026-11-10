@@ -3265,6 +3265,7 @@ impl<'t> EventLoop<'t> {
             }
             for runtime in &mut self.sessions {
                 runtime.handles.follow_background();
+                self.ctx.replies.await_answers(runtime);
             }
             match self.next_wake(timeout) {
                 // Any event can change the screen, so paint after handling it
