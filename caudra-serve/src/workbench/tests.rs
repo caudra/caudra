@@ -10,9 +10,9 @@ use std::time::Duration;
 use caudra_files::fs::confined::EntryKind;
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
-    BRANCH_EXISTS, DETACHED, GitOutput, INVALID_BRANCH, INVALID_ID, INVALID_TAG, MESSAGE_REQUIRED,
-    NO_REMOTE, NO_SUCH_STASH, NOTHING_STAGED, NOTHING_TRACKED, ROOT_COMMIT, STASH_CHANGED,
-    STASH_EXCLUSIVE, UNRESOLVED, Undone,
+    BRANCH_EXISTS, CURRENT_BRANCH, DETACHED, GitOutput, INVALID_BRANCH, INVALID_ID, INVALID_TAG,
+    MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOTHING_STAGED, NOTHING_TRACKED,
+    ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE, UNMERGED, UNRESOLVED, Undone,
 };
 use caudra_files::scm::repo::{
     Commit, GraphPage, HistoryCommit, HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash,
@@ -1120,6 +1120,44 @@ fn branches_tags_detached_heads_and_picks(_: ()) {
             .status,
         StatusCode::NOT_FOUND
     );
+}
+
+#[test_case((); "delete_refs")]
+fn branches_and_tags_delete_unless_checked_out_or_unmerged(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    git(root, &["branch", FROM_INITIAL]);
+    git(root, &["switch", "-qc", FEATURE]);
+    fixture.commit_file(CHANGED, SECOND);
+    git(root, &["switch", "-q", MAIN]);
+    git(root, &["tag", TAG]);
+
+    fixture.refused(
+        "git/branch/delete",
+        json!({"name": MAIN}),
+        StatusCode::CONFLICT,
+        CURRENT_BRANCH,
+    );
+    fixture.refused(
+        "git/branch/delete",
+        json!({"name": FEATURE}),
+        StatusCode::CONFLICT,
+        UNMERGED,
+    );
+    fixture.ok("git/branch/delete", json!({"name": FROM_INITIAL}));
+    fixture.ok("git/branch/delete", json!({"name": FEATURE, "force": true}));
+    fixture.ok("git/tag/delete", json!({"name": TAG}));
+    fixture.refused(
+        "git/tag/delete",
+        json!({"name": TAG}),
+        StatusCode::NOT_FOUND,
+        NO_SUCH_TAG,
+    );
+
+    let refs = fixture.json("git/refs");
+    assert_eq!(refs["branches"].as_array().unwrap().len(), 1);
+    assert_eq!(refs["branches"][0]["name"], MAIN);
+    assert_eq!(refs["tags"], json!([]));
 }
 
 #[test_case((); "stash_lifecycle")]

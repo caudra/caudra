@@ -48,6 +48,10 @@ pub const CHOOSE_REMOTE: &str = "Choose a remote among";
 pub const NO_SUCH_BRANCH: &str = "No branch or remote branch is named";
 pub const BRANCH_EXISTS: &str = "A branch already has the name";
 pub const TAG_EXISTS: &str = "A tag already has the name";
+pub const NO_SUCH_TAG: &str = "No tag is named";
+pub const CURRENT_BRANCH: &str =
+    "The checked-out branch cannot be deleted; switch to another branch first";
+pub const UNMERGED: &str = "is not fully merged; force the delete to drop its unmerged commits";
 pub const NO_SUCH_STASH: &str = "The stash has no entry at index";
 pub const STASH_CHANGED: &str = "The stash changed since it was listed; reload it and try again";
 pub const STASH_EXCLUSIVE: &str =
@@ -75,6 +79,12 @@ pub enum OpsError {
     NoSuchBranch(String),
     #[error("{NO_SUCH_STASH} {0}")]
     NoSuchStash(usize),
+    #[error("{NO_SUCH_TAG} {0}")]
+    NoSuchTag(String),
+    #[error("{CURRENT_BRANCH}")]
+    CurrentBranch,
+    #[error("{0} {UNMERGED}")]
+    Unmerged(String),
     #[error("{UNRESOLVED}")]
     Unresolved,
     #[error("{NOTHING_TO_AMEND}")]
@@ -141,6 +151,7 @@ impl OpsError {
             Self::NoSuchRemote(_)
             | Self::NoSuchBranch(_)
             | Self::NoSuchStash(_)
+            | Self::NoSuchTag(_)
             | Self::Scm(ScmError::UnknownRef(_) | ScmError::UnknownCommit(_)) => Refusal::Missing,
             Self::Unresolved
             | Self::NothingToAmend
@@ -153,6 +164,8 @@ impl OpsError {
             | Self::ChooseRemote(_)
             | Self::BranchExists(_)
             | Self::TagExists(_)
+            | Self::CurrentBranch
+            | Self::Unmerged(_)
             | Self::StashChanged => Refusal::Conflict,
             Self::Run(_) | Self::Failed { .. } | Self::Scm(_) => Refusal::Failed,
         }
@@ -241,6 +254,19 @@ pub struct BranchRequest {
     pub name: String,
     /// A branch, remote branch or tag by short name, or a commit id.
     pub from: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteBranchRequest {
+    pub name: String,
+    /// Deletes it even when its commits are in no upstream or `HEAD`.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteTagRequest {
+    pub name: String,
 }
 
 #[derive(Deserialize)]
@@ -482,7 +508,8 @@ pub fn pull(repo: &Repo, runner: &dyn Runner, request: PullRequest) -> Result<Gi
     git(repo, runner, &command)
 }
 
-/// Switches to a branch, or to a new one tracking a remote branch.
+/// Switches to a branch. A remote branch switches to the local branch of its
+/// name, or to a new one tracking it.
 pub fn switch(
     repo: &Repo,
     runner: &dyn Runner,
@@ -493,11 +520,25 @@ pub fn switch(
     let command = if named(&refs.branches) {
         args(&["switch", &request.branch])
     } else if named(&refs.remotes) {
-        args(&["switch", "--track", &request.branch])
+        match local_branch_of(repo, &refs, &request.branch)? {
+            Some(local) => args(&["switch", &local]),
+            None => args(&["switch", "--track", &request.branch]),
+        }
     } else {
         return Err(OpsError::NoSuchBranch(request.branch));
     };
     git(repo, runner, &command)
+}
+
+/// The local branch that `git switch --track` would create for the remote
+/// branch `remote`, when one of that name already exists.
+fn local_branch_of(repo: &Repo, refs: &Refs, remote: &str) -> Result<Option<String>, OpsError> {
+    Ok(repo
+        .remote_names()?
+        .iter()
+        .find_map(|name| remote.strip_prefix(name.as_str())?.strip_prefix('/'))
+        .filter(|local| refs.branches.iter().any(|branch| branch.name == *local))
+        .map(str::to_owned))
 }
 
 /// Creates a branch at `from`, or at `HEAD`, and switches to it. It starts at
@@ -539,6 +580,48 @@ fn start_point(repo: &Repo, refs: &Refs, from: String) -> Result<String, OpsErro
         return Err(ScmError::UnknownRef(from).into());
     }
     Ok(repo.commit(&from)?.id)
+}
+
+/// Deletes a local branch other than the checked-out one, refusing one whose
+/// commits would be lost unless the request forces it.
+pub fn delete_branch(
+    repo: &Repo,
+    runner: &dyn Runner,
+    request: DeleteBranchRequest,
+) -> Result<GitOutput, OpsError> {
+    if !valid_branch_name(&request.name) {
+        return Err(OpsError::InvalidBranch);
+    }
+    let refs = repo.refs()?;
+    if !refs
+        .branches
+        .iter()
+        .any(|branch| branch.name == request.name)
+    {
+        return Err(OpsError::NoSuchBranch(request.name));
+    }
+    if refs.current.as_deref() == Some(&request.name) {
+        return Err(OpsError::CurrentBranch);
+    }
+    if !request.force && !repo.branch_merged(&request.name)? {
+        return Err(OpsError::Unmerged(request.name));
+    }
+    let flag = if request.force { "-D" } else { "-d" };
+    git(repo, runner, &args(&["branch", flag, &request.name]))
+}
+
+pub fn delete_tag(
+    repo: &Repo,
+    runner: &dyn Runner,
+    request: DeleteTagRequest,
+) -> Result<GitOutput, OpsError> {
+    if !valid_tag_name(&request.name) {
+        return Err(OpsError::InvalidTag);
+    }
+    if !repo.refs()?.tags.iter().any(|tag| tag.name == request.name) {
+        return Err(OpsError::NoSuchTag(request.name));
+    }
+    git(repo, runner, &args(&["tag", "-d", &request.name]))
 }
 
 pub fn checkout_detached(
@@ -652,6 +735,9 @@ mod tests {
     const BRANCH: &str = "topic";
     const TAG: &str = "v1";
     const REMOTE_BRANCH: &str = "origin/topic";
+    const MAIN: &str = "main";
+    const MERGED: &str = "merged";
+    const ORIGIN_MAIN: &str = "origin/main";
 
     /// Runs git as asked, without bounds, and keeps what it was asked to run.
     #[derive(Default)]
@@ -734,6 +820,13 @@ mod tests {
         }
     }
 
+    fn delete(name: &str, force: bool) -> DeleteBranchRequest {
+        DeleteBranchRequest {
+            name: name.to_owned(),
+            force,
+        }
+    }
+
     fn branch_from(from: &str) -> BranchRequest {
         BranchRequest {
             name: BRANCH.to_owned(),
@@ -778,6 +871,9 @@ mod tests {
     #[test_case(|repo, git| branch(repo, git, branch_from("--orphan")), Refusal::Missing ; "branch_from_option")]
     #[test_case(|repo, git| branch(repo, git, branch_from(&"f".repeat(MAX_ID))), Refusal::Missing ; "branch_from_unknown_id")]
     #[test_case(|repo, git| commit(repo, git, tracked(SECOND)), Refusal::Conflict ; "nothing_tracked")]
+    #[test_case(|repo, git| delete_branch(repo, git, delete(MAIN, true)), Refusal::Conflict ; "delete_current_branch")]
+    #[test_case(|repo, git| delete_branch(repo, git, delete(BRANCH, true)), Refusal::Missing ; "delete_unknown_branch")]
+    #[test_case(|repo, git| delete_tag(repo, git, DeleteTagRequest { name: TAG.to_owned() }), Refusal::Missing ; "delete_unknown_tag")]
     #[test_case(|repo, git| tag(repo, git, TagRequest { name: "v1".to_owned(), id: "HEAD".to_owned(), message: None }), Refusal::Invalid ; "tag_symbolic_id")]
     #[test_case(|repo, git| cherry_pick(repo, git, RevisionRequest { id: "-n".to_owned() }), Refusal::Invalid ; "id_option")]
     #[test_case(|repo, git| switch(repo, git, SwitchRequest { branch: "gone".to_owned() }), Refusal::Missing ; "unknown_branch")]
@@ -858,6 +954,59 @@ mod tests {
         assert_eq!(repo.current_branch().unwrap().as_deref(), Some(BRANCH));
         assert_eq!(run_git(tmp.path(), &["rev-parse", "HEAD"]), first);
         assert_eq!(repo.upstream().unwrap(), None);
+    }
+
+    #[test_case(true, &["switch", MAIN] ; "to_the_local_branch_of_its_name")]
+    #[test_case(false, &["switch", "--track", ORIGIN_MAIN] ; "to_a_new_branch_tracking_it")]
+    fn switching_to_a_remote_branch_goes(local: bool, expected: &[&str]) {
+        let (tmp, repo) = repository();
+        let first = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+        run_git(tmp.path(), &["remote", "add", ORIGIN, REMOTE_URL]);
+        run_git(
+            tmp.path(),
+            &["update-ref", &format!("refs/remotes/{ORIGIN_MAIN}"), &first],
+        );
+        run_git(tmp.path(), &["switch", "-qc", BRANCH]);
+        if !local {
+            run_git(tmp.path(), &["branch", "-D", MAIN]);
+        }
+        let runner = Recording::default();
+
+        let request = SwitchRequest {
+            branch: ORIGIN_MAIN.to_owned(),
+        };
+        switch(&repo, &runner, request).unwrap();
+
+        assert_eq!(runner.ran.borrow()[0].args, expected);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some(MAIN));
+    }
+
+    #[test]
+    fn a_branch_with_commits_nothing_else_has_is_deleted_only_by_force() {
+        let (tmp, repo) = repository();
+        run_git(tmp.path(), &["branch", MERGED]);
+        run_git(tmp.path(), &["switch", "-qc", BRANCH]);
+        fs::write(tmp.path().join(FILE), SECOND).unwrap();
+        run_git(tmp.path(), &["commit", "-qam", SECOND]);
+        run_git(tmp.path(), &["switch", "-q", MAIN]);
+        let runner = Recording::default();
+
+        let error = delete_branch(&repo, &runner, delete(BRANCH, false)).unwrap_err();
+        assert!(matches!(error, OpsError::Unmerged(_)), "{error}");
+        delete_branch(&repo, &runner, delete(MERGED, false)).unwrap();
+        delete_branch(&repo, &runner, delete(BRANCH, true)).unwrap();
+
+        let ran: Vec<_> = runner
+            .ran
+            .borrow()
+            .iter()
+            .map(|asked| asked.args.clone())
+            .collect();
+        assert_eq!(ran, [["branch", "-d", MERGED], ["branch", "-D", BRANCH]]);
+        assert_eq!(
+            run_git(tmp.path(), &["branch", "--format=%(refname:short)"]),
+            MAIN
+        );
     }
 
     #[test]

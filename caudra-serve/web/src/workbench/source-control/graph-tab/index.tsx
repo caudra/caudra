@@ -185,6 +185,6 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
           select={commit => setPending(commit)} commands={commands} />
       </ResizablePanel>
     </ResizablePanelGroup>
-    {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
+    {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}
   </div>
 }

@@ -528,6 +528,26 @@ impl Repo {
             .is_some())
     }
 
+    /// Whether every commit of the local branch `name` is in its upstream, or
+    /// in `HEAD` when it tracks nothing that exists, which is when
+    /// `git branch -d` deletes it.
+    pub fn branch_merged(&self, name: &str) -> Result<bool, ScmError> {
+        let repo = self.open()?;
+        let full = format!("{BRANCH_PREFIX}{name}");
+        let reference = repo
+            .try_find_reference(full.as_str())
+            .map_err(read_error)?
+            .ok_or_else(|| ScmError::UnknownRef(name.to_owned()))?;
+        let tip = resolve(&repo, &full)?;
+        let Some(into) = tracking(&repo, reference.name())
+            .and_then(|(_, tip)| tip)
+            .or_else(|| repo.head_id().ok().map(|id| id.detach()))
+        else {
+            return Ok(false);
+        };
+        Ok(count_hiding(&repo, tip, into)? == 0)
+    }
+
     /// The stash, newest first, as `stash@{index}` numbers it.
     pub fn stashes(&self) -> Result<Vec<Stash>, ScmError> {
         let repo = self.open()?;

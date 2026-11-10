@@ -1,9 +1,16 @@
-import type { ReactNode } from "react"
+import { useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
 import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, TagIcon } from "lucide-react"
 
 import { FileTypeIcon } from "@/components/file-icon"
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
+import {
+  ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent,
+  ContextMenuSubTrigger, ContextMenuTrigger,
+} from "@/components/ui/context-menu"
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent,
+  DropdownMenuSubTrigger, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { SHORT_HASH } from "../../model"
@@ -11,7 +18,7 @@ import type { RangeFiles } from "../../schema"
 import { changeTitle, type ChangeRow, type Status } from "../model"
 import { Action, Chevron, FileName, ON_HOVER, StatusLetter } from "../parts"
 import { NOT_IN_WORKTREE } from "../working-tree"
-import { commitMessage, copy, type CommitActions, type FileCommands } from "./actions"
+import { commitMessage, copy, type CommitActions, type FileCommands, type RefActions } from "./actions"
 import { badgeRefs, relativeTime, type Ref } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphItem } from "./use-graph"
@@ -47,17 +54,54 @@ export function Summary({ refs, className, children }: { refs: readonly Ref[]; c
   return <span className={cn("min-w-0 shrink-0 truncate", !shown ? "max-w-full" : hidden.length > 0 ? "max-w-[calc(100%-4.5rem)]" : "max-w-[calc(100%-2.75rem)]", className)}>{children}</span>
 }
 
-/** The first ref and a count of the rest, which narrow before the `Summary` beside them does. */
-export function RefBadges({ refs, color }: { refs: readonly Ref[]; color: string }) {
+/** The first ref and a count of the rest, which narrow before the `Summary`
+ * beside them does. With `actions`, a click on the count or a right-click on
+ * either opens the menu of every ref. */
+export function RefBadges({ refs, color, actions, onMenu }: { refs: readonly Ref[]; color: string; actions?: CommitActions; onMenu?: () => void }) {
+  const [menu, setMenu] = useState(false)
   const { shown, hidden } = badgeRefs(refs)
   if (!shown) return null
-  return <span className={cn("flex shrink items-center gap-1", hidden.length > 0 ? "min-w-16" : "min-w-9")}>
+  const open = actions && ((event: MouseEvent) => { event.preventDefault(); event.stopPropagation(); onMenu?.(); setMenu(true) })
+  const badges = <span className={cn("flex shrink items-center gap-1", hidden.length > 0 ? "min-w-16" : "min-w-9")} onContextMenu={open}>
     <Badge reference={shown} color={color} className="max-w-40" />
     {hidden.length > 0 && <Tooltip>
-      <TooltipTrigger asChild><span className="h-4 shrink-0 rounded-full border px-1.5 text-[11px] leading-[14px]" style={{ borderColor: color }}>+{hidden.length}</span></TooltipTrigger>
-      <TooltipContent className="flex-col items-start">{hidden.map(ref => <span key={`${ref.kind}:${ref.name}`}>{ref.name}</span>)}</TooltipContent>
+      <TooltipTrigger asChild>
+        <span role={open && "button"} aria-label={`${hidden.length} more refs`} className="h-4 shrink-0 rounded-full border px-1.5 text-[11px] leading-[14px]" style={{ borderColor: color }} onClick={open}>+{hidden.length}</span>
+      </TooltipTrigger>
+      <TooltipContent className="flex-col items-start">{hidden.map(ref => <span key={refKey(ref)}>{ref.name}</span>)}</TooltipContent>
     </Tooltip>}
   </span>
+  if (!actions) return badges
+  const stop = (event: SyntheticEvent) => event.stopPropagation()
+  return <DropdownMenu open={menu} onOpenChange={setMenu}>
+    <DropdownMenuTrigger asChild onPointerDown={event => event.preventDefault()}>{badges}</DropdownMenuTrigger>
+    <DropdownMenuContent align="start" className="w-56" onClick={stop} onKeyDown={stop} onContextMenu={stop}>
+      {hidden.length === 0
+        ? <><DropdownMenuLabel className="truncate">{shown.name}</DropdownMenuLabel><RefItems reference={shown} actions={actions.ref(shown)} /></>
+        : [shown, ...hidden].map(ref => {
+          const Icon = REF_ICON[ref.kind]
+          return <DropdownMenuSub key={refKey(ref)}>
+            <DropdownMenuSubTrigger><Icon /><span className="truncate">{ref.name}</span></DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="w-52"><RefItems reference={ref} actions={actions.ref(ref)} /></DropdownMenuSubContent>
+          </DropdownMenuSub>
+        })}
+    </DropdownMenuContent>
+  </DropdownMenu>
+}
+
+const refKey = (ref: Ref) => `${ref.kind}:${ref.name}`
+
+function RefItems({ reference, actions }: { reference: Ref; actions: RefActions }) {
+  const { checkout, remove } = actions
+  return <>
+    <DropdownMenuItem onSelect={actions.copyName}>Copy Name</DropdownMenuItem>
+    <DropdownMenuItem disabled={!checkout} onSelect={() => checkout?.()}>{reference.kind === "tag" ? "Checkout (Detached)…" : "Checkout"}</DropdownMenuItem>
+    <DropdownMenuItem onSelect={actions.branchFrom}>Create Branch From…</DropdownMenuItem>
+    {remove !== undefined && <>
+      <DropdownMenuSeparator />
+      <DropdownMenuItem variant="destructive" disabled={!remove} onSelect={() => remove?.()}>{reference.kind === "tag" ? "Delete Tag…" : "Delete Branch…"}</DropdownMenuItem>
+    </>}
+  </>
 }
 
 type CommitRowProps = {
@@ -91,7 +135,7 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, toggl
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
       <Summary refs={commit.refs}>{summary}</Summary>
       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>
-      <RefBadges refs={commit.refs} color={color} />
+      <RefBadges refs={commit.refs} color={color} actions={actions} onMenu={() => setCard?.(false)} />
     </span> : <span className="min-w-0 flex-1 truncate text-muted-foreground italic">{summary}</span>}
   </div>
   if (!commit || !actions) return line
@@ -121,6 +165,12 @@ export function CommitMenuItems({ id, actions }: { id: string; actions: CommitAc
     {actions.showInGraph && <ContextMenuItem onSelect={actions.showInGraph}>Show in Graph</ContextMenuItem>}
     <ContextMenuItem onSelect={actions.copyId}>Copy Commit ID</ContextMenuItem>
     <ContextMenuItem onSelect={actions.copyMessage}>Copy Message</ContextMenuItem>
+    {actions.tags.length > 1
+      ? <ContextMenuSub>
+        <ContextMenuSubTrigger>Copy Tag</ContextMenuSubTrigger>
+        <ContextMenuSubContent className="max-w-80">{actions.tags.map(tag => <ContextMenuItem key={tag} onSelect={() => copy(tag, "Tag")}><span className="truncate">{tag}</span></ContextMenuItem>)}</ContextMenuSubContent>
+      </ContextMenuSub>
+      : <ContextMenuItem disabled={!actions.tags.length} onSelect={() => copy(actions.tags[0]!, "Tag")}>Copy Tag</ContextMenuItem>}
     <ContextMenuSeparator />
     <ContextMenuItem onSelect={actions.checkout}>Checkout (Detached)…</ContextMenuItem>
     <ContextMenuItem onSelect={actions.branch}>Create Branch…</ContextMenuItem>

@@ -111,6 +111,8 @@ export function workbenchClient(id: string, options: Options) {
     pull: (request: PullRequest = {}) => command("pull", request),
     switchBranch: (branch: string) => command("switch", { branch }),
     createBranch: (name: string, from?: string) => command("branch", { name, from }),
+    deleteBranch: (name: string, force = false) => command("branch/delete", { name, force }),
+    deleteTag: (name: string) => command("tag/delete", { name }),
     checkoutDetached: (commitId: string) => command("checkout-detached", { id: commitId }),
     tag: (request: TagRequest) => command("tag", request),
     cherryPick: (commitId: string) => command("cherry-pick", { id: commitId }),

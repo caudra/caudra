@@ -2,13 +2,18 @@ import { toast } from "sonner"
 
 import type { WorktreeRef } from "@/center/model"
 import { copyText } from "@/lib/clipboard"
-import type { workbenchClient } from "../../client"
+import { WorkbenchError, type workbenchClient } from "../../client"
 import type { ActionDialog } from "../../dialogs"
 import { SHORT_HASH } from "../../model"
 import type { useOpenInTab } from "../../open"
 import type { RangeFiles } from "../../schema"
 import type { GitRunner } from "../use-git"
+import type { Ref } from "./format"
 import type { GraphCommit, GraphItem, GraphState } from "./use-graph"
+
+const CONFLICT = 409
+
+type Client = ReturnType<typeof workbenchClient>
 
 export type CommitActions = {
   copyId: () => void
@@ -17,8 +22,22 @@ export type CommitActions = {
   branch: () => void
   tag: () => void
   cherryPick: () => void
+  /** The commit's tags, each of which Copy Tag copies. */
+  tags: string[]
+  /** What the ref menu does to each ref on the commit. */
+  ref: (ref: Ref) => RefActions
   /** Opens the graph tab at the commit, from where the graph tab is not. */
   showInGraph?: () => void
+}
+
+/** What the ref menu offers for one ref. Checkout and delete are null where
+ * they cannot apply, as on the checked-out branch, and delete is absent for a
+ * remote branch. */
+export type RefActions = {
+  copyName: () => void
+  checkout: (() => void) | null
+  branchFrom: () => void
+  remove?: (() => void) | null
 }
 
 /** What an expanded graph row lists: one commit's files, or, with a `base`,
@@ -68,18 +87,27 @@ export function commitMessage(commit: Pick<GraphCommit, "summary" | "body">): st
 }
 
 /** What the commit menu does to `commit`, asking through `confirm` first where it changes the repository. */
-export function commitActions(commit: GraphCommit, client: ReturnType<typeof workbenchClient>, git: GitRunner, confirm: (dialog: ActionDialog) => void, showInGraph?: () => void): CommitActions {
+export function commitActions(commit: GraphCommit, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void, showInGraph?: () => void): CommitActions {
   const short = commit.id.slice(0, SHORT_HASH)
+  const checkout = () => confirm({
+    title: `Check out ${short}?`, description: "HEAD moves to this commit, detached from any branch. Commits made there belong to no branch until you create one.", action: "Checkout",
+    run: async () => { await git.run(`Checkout ${short}`, () => client.checkoutDetached(commit.id)) },
+  })
+  const branchFrom = (from: string, label = from) => confirm({
+    title: "Create branch", description: `The new branch starts at ${label} and becomes the checked-out branch.`, action: "Create Branch", initial: "", label: "Branch name",
+    run: async name => { await git.run(`Create branch ${name}`, () => client.createBranch(name, from)) },
+  })
   return {
     copyId: () => copy(commit.id, "Commit ID"),
     copyMessage: () => copy(commitMessage(commit), "Message"),
-    checkout: () => confirm({
-      title: `Check out ${short}?`, description: "HEAD moves to this commit, detached from any branch. Commits made there belong to no branch until you create one.", action: "Checkout",
-      run: async () => { await git.run(`Checkout ${short}`, () => client.checkoutDetached(commit.id)) },
-    }),
-    branch: () => confirm({
-      title: "Create branch", description: `The new branch starts at ${short} and becomes the checked-out branch.`, action: "Create Branch", initial: "", label: "Branch name",
-      run: async name => { await git.run(`Create branch ${name}`, () => client.createBranch(name, commit.id)) },
+    checkout,
+    branch: () => branchFrom(commit.id, short),
+    tags: commit.refs.filter(ref => ref.kind === "tag").map(ref => ref.name),
+    ref: ref => ({
+      copyName: () => copy(ref.name, "Name"),
+      checkout: ref.kind === "head" ? null : ref.kind === "tag" ? checkout : () => { void git.run(`Switch to ${ref.name}`, () => client.switchBranch(ref.name)) },
+      branchFrom: () => branchFrom(ref.name),
+      ...ref.kind === "remote" ? {} : { remove: ref.kind === "head" ? null : ref.kind === "tag" ? () => deleteTag(ref.name, client, git, confirm) : () => deleteBranch(ref.name, false, client, git, confirm) },
     }),
     tag: () => confirm({
       title: "Create tag", description: `The tag names ${short}. With a message, it is an annotated tag.`, action: "Create Tag", initial: "", label: "Tag name", note: "Tag message (optional)",
@@ -91,4 +119,29 @@ export function commitActions(commit: GraphCommit, client: ReturnType<typeof wor
     }),
     ...showInGraph ? { showInGraph } : {},
   }
+}
+
+/** Deletes a branch once confirmed. One whose commits nothing else has asks
+ * again before it is forced. */
+function deleteBranch(name: string, force: boolean, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void) {
+  confirm({
+    title: force ? `Force delete branch ${name}?` : `Delete branch ${name}?`,
+    description: force ? `${name} has commits that no upstream or HEAD has. Deleting it anyway loses them unless another ref reaches them.` : `${name} is deleted. Its commits stay where other branches and tags reach them.`,
+    action: force ? "Force Delete" : "Delete Branch", destructive: true,
+    run: async () => {
+      let unmerged = false
+      await git.run(`Delete branch ${name}`, () => client.deleteBranch(name, force).catch(error => {
+        if (force || !(error instanceof WorkbenchError) || error.status !== CONFLICT) throw error
+        unmerged = true
+      }))
+      if (unmerged) deleteBranch(name, true, client, git, confirm)
+    },
+  })
+}
+
+function deleteTag(name: string, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void) {
+  confirm({
+    title: `Delete tag ${name}?`, description: `${name} is deleted from this repository. A remote that has it keeps it.`, action: "Delete Tag", destructive: true,
+    run: async () => { await git.run(`Delete tag ${name}`, () => client.deleteTag(name)) },
+  })
 }

@@ -18,6 +18,8 @@ const SELECTED = "[--row-bg:color-mix(in_oklab,var(--graph-current)_20%,var(--ba
 const SELECTED_UNFOCUSED = "[--row-bg:var(--muted)]"
 const CELL = "min-w-0 truncate px-2"
 const PAGE_FRACTION = 2
+/** Mod and this key copy the selected commit's hash; with Shift, its message. */
+const COPY_KEY = "c"
 
 type CommitTableProps = {
   label: string
@@ -41,7 +43,7 @@ type CommitTableProps = {
 
 /** The commits as rows of columns, one selected, which the arrow keys move. */
 export function CommitTable(props: CommitTableProps) {
-  const { label, items, graphs, graphWidth, columns, setColumns, selected, select, activate, scroll, virtualizer, rowId, status } = props
+  const { label, items, graphs, graphWidth, columns, setColumns, selected, select, activate, actions, scroll, virtualizer, rowId, status } = props
   const [focused, setFocused] = useState(false)
   const [tableWidth, setTableWidth] = useState(0)
   const table = useRef<HTMLDivElement>(null)
@@ -67,7 +69,13 @@ export function CommitTable(props: CommitTableProps) {
       PageUp: Math.max(0, from - page),
     }[event.key]
     if (target !== undefined && last >= 0) { event.preventDefault(); select(target); return }
-    if (event.key === "Enter" && selected !== null) { event.preventDefault(); activate(selected) }
+    const commit = selected === null ? undefined : items[selected]?.commit
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === COPY_KEY && commit && !getSelection()?.toString()) {
+      event.preventDefault()
+      const { copyId, copyMessage } = actions(commit)
+      if (event.shiftKey) copyMessage(); else copyId()
+    }
+    else if (event.key === "Enter" && selected !== null) { event.preventDefault(); activate(selected) }
     else if (event.key === "Escape" && selected !== null) { event.preventDefault(); select(null) }
   }
   return <div ref={table} role="grid" aria-label={label} aria-rowcount={items.length + 1} tabIndex={0} aria-activedescendant={selected === null ? undefined : rowId(selected)}
@@ -130,7 +138,7 @@ function CommitTableRow({ index, item, graph, top, template, visible, focused, s
     switch (id) {
       case "graph": return <div key={id} role="gridcell" className="h-full min-w-0 overflow-hidden"><Lanes {...graph} /></div>
       case "message": return <div key={id} role="gridcell" className="flex min-w-0 items-center gap-1.5 px-2">
-        {commit ? <><RefBadges refs={commit.refs} color={paint(row.color)} /><Summary refs={commit.refs}>{text(commit.summary)}</Summary></>
+        {commit ? <><RefBadges refs={commit.refs} color={paint(row.color)} actions={actions(commit)} /><Summary refs={commit.refs}>{text(commit.summary)}</Summary></>
           : <span className="truncate text-muted-foreground italic">{markerLabel(item)}</span>}
       </div>
       case "author": return <div key={id} role="gridcell" className={cn(CELL, !current && "text-muted-foreground")}>{commit && text(commit.author)}</div>

@@ -3,6 +3,7 @@ import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
+import { WorkbenchError } from "../../client"
 import type { CommitDetail, GitGraph, GitStatus, Tree } from "../../schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
@@ -11,10 +12,13 @@ const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged:
 const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000 }
 const UPSTREAM = { name: "origin/main", tip: "c3", ahead: 1, behind: 1, merge_base: "c1" }
 const MERGE = "merge feature"
+const FEATURE = "feature"
+const COMMAND = { stdout: "", stderr: "", truncated: false }
+const CONFLICT = 409
 const GRAPH: GitGraph = {
   commits: [
     { ...COMMIT, id: "c2", summary: MERGE, parents: ["c1", "f1"], refs: [{ kind: "head", name: "main" }, { kind: "tag", name: "v2" }, { kind: "tag", name: "v2.1" }] },
-    { ...COMMIT, id: "f1", summary: "feature work", parents: ["c1"], refs: [] },
+    { ...COMMIT, id: "f1", summary: "feature work", parents: ["c1"], refs: [{ kind: "branch", name: FEATURE }] },
   ],
   next: null,
   head: "c2",
@@ -49,6 +53,11 @@ async function mount(children = WORKTREE_FILES) {
     graph: mock(async () => GRAPH),
     commitDetail: mock(async (_id: string) => DETAIL),
     range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false })),
+    deleteTag: mock(async (_name: string) => COMMAND),
+    deleteBranch: mock(async (_name: string, force?: boolean) => {
+      if (!force) throw new WorkbenchError(CONFLICT, `${FEATURE} is not fully merged`)
+      return COMMAND
+    }),
   }
   return { client, ...await mountSourceControl(client, STATUS, children) }
 }
@@ -150,6 +159,63 @@ test("a commit file's menu opens the file as that commit left it", async () => {
 
   const tab = { kind: "diff" as const, ...WORKTREE, path: "src/a.ts", target: "revision" as const, revision: "c2" }
   expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
+})
+
+const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)!
+const dialogButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(element => element.textContent === label)!
+
+test("the +N chip lists every ref on the commit, and a tag's Delete Tag deletes it once confirmed", async () => {
+  const { client } = await mount()
+
+  await act(async () => row(MERGE).querySelector<HTMLElement>('[aria-label="2 more refs"]')!.click())
+  expect(row(MERGE).getAttribute("aria-expanded")).toBe("false")
+  expect([...document.querySelectorAll('[role="menu"] [aria-haspopup="menu"]')].map(trigger => trigger.textContent)).toEqual(["main", "v2", "v2.1"])
+  await act(async () => menuItem("v2.1").click())
+  expect(menuItem("Checkout (Detached)…")).toBeDefined()
+  await act(async () => menuItem("Delete Tag…").click())
+  await act(async () => dialogButton("Delete Tag").click())
+
+  expect(client.deleteTag).toHaveBeenCalledWith("v2.1")
+})
+
+test("the checked-out branch can be neither checked out nor deleted from its ref menu", async () => {
+  await mount()
+  await act(async () => { row(MERGE).querySelector('[title="main"]')!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => menuItem("main").click())
+
+  expect(menuItem("Checkout").hasAttribute("data-disabled")).toBe(true)
+  expect(menuItem("Delete Branch…").hasAttribute("data-disabled")).toBe(true)
+})
+
+test("deleting a branch with unmerged commits asks again before forcing it", async () => {
+  const { client } = await mount()
+  await act(async () => { row("feature work").querySelector(`[title="${FEATURE}"]`)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  expect(document.querySelector('[role="menu"]')!.textContent).toContain(FEATURE)
+
+  await act(async () => menuItem("Delete Branch…").click())
+  await act(async () => dialogButton("Delete Branch").click())
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain(`Force delete branch ${FEATURE}?`)
+  await act(async () => dialogButton("Force Delete").click())
+
+  expect(client.deleteBranch.mock.calls).toEqual([[FEATURE, false], [FEATURE, true]])
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+})
+
+test("Copy Tag offers each of a commit's tags", async () => {
+  const copied: string[] = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } })
+  try {
+    await mount()
+    await act(async () => { row(MERGE).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+    await act(async () => menuItem("Copy Tag").click())
+    await act(async () => menuItem("v2.1").click())
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+    else delete (navigator as { clipboard?: Clipboard }).clipboard
+  }
+
+  expect(copied).toEqual(["v2.1"])
 })
 
 test("one commit's hover card shows at a time, and leaving the graph or the window closes it", async () => {

@@ -148,7 +148,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
         })}
       </div>
     </div>
-    {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
+    {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}
   </Section>
 }
 

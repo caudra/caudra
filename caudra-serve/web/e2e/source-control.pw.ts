@@ -12,6 +12,8 @@ const NESTED = "src/app/main.ts"
 const NESTED_COMMIT = "Add main"
 const RENAMED = "renamed.ts"
 const TRACKED = "Edit the readme"
+const RELEASE = "v1.0"
+const PATCH = "v1.0.1"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -149,6 +151,14 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   await message.locator("xpath=ancestor::form").getByRole("button", { name: "Commit Tracked", exact: true }).click()
   await expect.poll(() => git("log", "-1", "--format=%s"), { timeout: GIT_TIMEOUT }).toBe(TRACKED)
   expect(await git("status", "--porcelain")).toBe("")
+
+  await git("tag", RELEASE)
+  await git("tag", PATCH)
+  await sidebarGraph.getByRole("treeitem", { name: TRACKED, exact: true }).getByRole("button", { name: "2 more refs", exact: true }).click()
+  await page.getByRole("menuitem", { name: PATCH, exact: true }).click()
+  await page.getByRole("menuitem", { name: "Delete Tag…", exact: true }).click()
+  await page.getByRole("dialog", { name: `Delete tag ${PATCH}?`, exact: true }).getByRole("button", { name: "Delete Tag", exact: true }).click()
+  await expect.poll(() => git("tag", "--list"), { timeout: GIT_TIMEOUT }).toBe(RELEASE)
   await sidebarGraph.getByRole("treeitem", { name: "Add a", exact: true }).click({ button: "right" })
   await page.getByRole("menuitem", { name: "Show in Graph", exact: true }).click()
   await expect(row("Add a")).toHaveAttribute("aria-selected", "true")

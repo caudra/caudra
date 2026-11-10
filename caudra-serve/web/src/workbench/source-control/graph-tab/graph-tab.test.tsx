@@ -191,6 +191,26 @@ test("a commit's file in the details opens as it is now, unless the working tree
   expect(store.getState().revealPath[KEY]?.path).toBe("a.ts")
 })
 
+test("Mod+C copies the selected commit's full hash, and Mod+Shift+C its message", async () => {
+  const copied: string[] = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } })
+  const copy = (key: string, shiftKey: boolean) => act(async () => { grid().dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey: true, shiftKey, bubbles: true })) })
+  try {
+    await mount()
+    await copy("c", false)
+    await press("ArrowDown")
+    await press("ArrowDown")
+    await copy("c", false)
+    await copy("C", true)
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+    else delete (navigator as { clipboard?: Clipboard }).clipboard
+  }
+
+  expect(copied).toEqual([C2, `Add logout\n\n${BODY}`])
+})
+
 test("Enter on a selected commit opens its first file's diff", async () => {
   const { store } = await mount()
   await press("ArrowDown")

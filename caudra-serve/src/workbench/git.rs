@@ -11,9 +11,9 @@ use axum::{Extension, Json};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
-    self, BranchRequest, CommitRequest, FetchRequest, GitOutput, OpsError, PullRequest,
-    PushRequest, Ran, RevisionRequest, Runner, StashAction, StashEntryRequest, StashRequest,
-    SwitchRequest, TagRequest, Undone,
+    self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteTagRequest, FetchRequest,
+    GitOutput, OpsError, PullRequest, PushRequest, Ran, RevisionRequest, Runner, StashAction,
+    StashEntryRequest, StashRequest, SwitchRequest, TagRequest, Undone,
 };
 use caudra_files::scm::repo::{
     Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, IndexKind, IndexedFile,
@@ -647,6 +647,30 @@ pub(super) async fn branch(
 ) -> Result<Json<GitOutput>, ApiError> {
     git_command(state, lifetime, id, move |repo, runner| {
         ops::branch(repo, runner, request)
+    })
+    .await
+}
+
+pub(super) async fn delete_branch(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+    Json(request): Json<DeleteBranchRequest>,
+) -> Result<Json<GitOutput>, ApiError> {
+    git_command(state, lifetime, id, move |repo, runner| {
+        ops::delete_branch(repo, runner, request)
+    })
+    .await
+}
+
+pub(super) async fn delete_tag(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+    Json(request): Json<DeleteTagRequest>,
+) -> Result<Json<GitOutput>, ApiError> {
+    git_command(state, lifetime, id, move |repo, runner| {
+        ops::delete_tag(repo, runner, request)
     })
     .await
 }
