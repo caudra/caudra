@@ -85,6 +85,7 @@ use crate::permissions::PermissionManager;
 use crate::prompt::AUTOMATIONS_MARKER;
 use crate::restart::is_resume_nudge;
 use crate::secrets::SessionSecrets;
+use crate::session::persist::turn_usage;
 use crate::template::Vars;
 use crate::tools::ToolFilter;
 use crate::tools::native::peers::WORK_NAME;
@@ -118,7 +119,7 @@ use caudra_storage::memory_journal::MemoryJournalError;
 use caudra_storage::memory_nudges::NudgeEvent;
 use caudra_storage::now_epoch;
 use caudra_storage::tool_outputs::ToolOutputStore;
-use caudra_storage::usage_ledger::LedgerPurpose;
+use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
 use caudra_workspace::WorkspaceSession;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
@@ -1177,7 +1178,7 @@ impl<'h> Agent<'h> {
         }
 
         if self.should_generate_title(&message) {
-            self.spawn_title(message);
+            self.spawn_title(message).detach();
         }
 
         // Every frontend enters here, so busy time is measured here; a turn
@@ -1306,31 +1307,49 @@ impl<'h> Agent<'h> {
     ///
     /// Nor does the title keep the session's events open: a session that
     /// stops before its title answers stops without waiting, and keeps no
-    /// generated title.
-    fn spawn_title(&self, prompt: String) {
+    /// generated title. The request was billed all the same, so its spend
+    /// goes to the usage ledger of the session's state directory instead.
+    fn spawn_title(&self, prompt: String) -> smol::Task<()> {
         let provider = Arc::clone(&self.provider);
         let model = Arc::clone(&self.model);
         let timeouts = self.timeouts;
         let model_policy = Arc::clone(&self.model_policy);
         let cancel = CancelToken::none();
         let events = self.event_tx.downgrade();
+        let ledger = self.tool_output_store.as_ref().map(|store| {
+            (
+                store.state_dir().clone(),
+                self.task_environment.apply(CWD_VAR).into_owned(),
+            )
+        });
         smol::spawn(async move {
-            if let Ok((resolved, outcome)) =
+            let Ok((resolved, outcome)) =
                 title::for_prompt(&provider, &model, timeouts, &model_policy, &prompt, &cancel)
                     .await
-                && let Some(event_tx) = events.upgrade()
+            else {
+                return;
+            };
+            let title = AgentEvent::SessionTitle {
+                title: outcome.title,
+                usage: outcome.usage,
+                cost: resolved.model.billed_cost(&outcome.usage, false),
+                billing: resolved.model.billing,
+                model: resolved.model.id.clone(),
+                provider: resolved.model.provider.to_string(),
+            };
+            let undelivered = match events.upgrade() {
+                Some(event_tx) => event_tx.send(title.clone()).err().map(|_| title),
+                None => Some(title),
+            };
+            if let Some(title) = undelivered
+                && let Some((state, cwd)) = ledger
+                && let Some(turn) = turn_usage(&title, &cwd, "")
+                && let Err(error) =
+                    smol::unblock(move || UsageLedger::open(&state)?.record(&turn)).await
             {
-                event_tx.try_send(AgentEvent::SessionTitle {
-                    title: outcome.title,
-                    usage: outcome.usage,
-                    cost: resolved.model.billed_cost(&outcome.usage, false),
-                    billing: resolved.model.billing,
-                    model: resolved.model.id.clone(),
-                    provider: resolved.model.provider.to_string(),
-                });
+                warn!(%error, "a late session title's spend was not recorded in the usage ledger");
             }
         })
-        .detach();
     }
 
     /// A resume adds no turn of its own, so the request still has to end
@@ -12097,7 +12116,7 @@ mod tests {
             // The turn is over before the detached title ever reaches the wire.
             trigger.cancel();
 
-            agent.spawn_title(TITLE_PROMPT.into());
+            agent.spawn_title(TITLE_PROMPT.into()).detach();
 
             let envelope = futures_lite::future::race(event_rx.recv_async(), async {
                 smol::Timer::after(TITLE_EVENT_TIMEOUT).await;
@@ -12111,6 +12130,85 @@ mod tests {
                     if named == MODEL_TITLE),
                 "{TITLE_MUST_SURVIVE}"
             );
+        });
+    }
+
+    /// Answers once the test lets it, so a title can outlive its session.
+    struct GatedProvider {
+        gate: flume::Receiver<()>,
+        response: Mutex<Option<StreamResponse>>,
+    }
+
+    impl Provider for GatedProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a flume::Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async {
+                self.gate
+                    .recv_async()
+                    .await
+                    .map_err(|_| AgentError::Channel)?;
+                self.response
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or(AgentError::Channel)
+            })
+        }
+
+        fn list_models(
+            &self,
+        ) -> BoxFuture<'_, Result<Vec<caudra_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    /// The provider bills a title whose session stopped before it answered, so its spend
+    /// reaches the usage ledger though no event can carry it any more.
+    #[test]
+    fn a_title_answering_after_its_session_stopped_still_ledgers_its_spend() {
+        const TITLE_INPUT_TOKENS: u64 = 321;
+        const LATE_TITLE_UNLEDGERED: &str =
+            "a title that answered after its session stopped left no spend in the usage ledger";
+        smol::block_on(async {
+            let state = tempfile::tempdir().unwrap();
+            let state_dir = StateDir::from_path(state.path().into());
+            let (answer, gate) = flume::bounded(1);
+            let mut response = title_response();
+            response.usage.input = TITLE_INPUT_TOKENS;
+            let mut history = History::default();
+            let (mut agent, event_rx) = make_agent_with_output_store(
+                GatedProvider {
+                    gate,
+                    response: Mutex::new(Some(response)),
+                },
+                &mut history,
+                Some(Arc::new(ToolOutputStore::new(state_dir.clone()))),
+            );
+            agent.session_id = Some(SessionRef::from_id(CaudraId::generate()));
+
+            let title = agent.spawn_title(TITLE_PROMPT.into());
+            drop(agent);
+            drop(event_rx);
+            answer.send(()).unwrap();
+            title.await;
+
+            let titles: u64 = UsageLedger::open(&state_dir)
+                .unwrap()
+                .buckets(None)
+                .unwrap()
+                .iter()
+                .filter(|bucket| bucket.purpose == LedgerPurpose::Title.storage_name())
+                .map(|bucket| bucket.input)
+                .sum();
+            assert_eq!(titles, TITLE_INPUT_TOKENS, "{LATE_TITLE_UNLEDGERED}");
         });
     }
 
