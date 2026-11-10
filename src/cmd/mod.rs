@@ -7,6 +7,7 @@ mod link;
 mod logs;
 mod message;
 mod node;
+mod open;
 mod permissions;
 mod restart;
 mod sandbox;
@@ -647,6 +648,7 @@ pub fn dispatch(
                 },
             }
         }
+        Some(Command::Open { files }) => return open::run(&files).map(Finish::Exit),
         Some(Command::Index { path }) => {
             subcmd::index(&cli, &path)?;
         }

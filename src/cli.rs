@@ -613,6 +613,13 @@ pub enum Command {
     },
     /// Run the index tool on a file to see how it looks like
     Index { path: String },
+    /// Open files as tabs of the page, from a terminal of the Caudra web UI
+    Open {
+        /// A file to open, relative to the working directory, optionally at
+        /// a line and column. Repeat for more
+        #[arg(value_name = "PATH[:LINE[:COLUMN]]", required = true)]
+        files: Vec<String>,
+    },
     /// Inspect or recover the selected remote workspace without running a model
     Remote {
         /// status, pending, reconnect, reconcile, or acknowledge ID --accept-possible-effects
@@ -797,12 +804,16 @@ pub enum Command {
 
 impl Command {
     /// Commands that never read settings, so a broken global caudra.toml
-    /// cannot stop an update, a rollback, a look at the logs, or the settings
-    /// reference that helps fix it.
+    /// cannot stop an update, a rollback, a look at the logs, the settings
+    /// reference that helps fix it, or a file opened from a web terminal.
     pub fn runs_without_config(&self) -> bool {
         matches!(
             self,
-            Self::Update { .. } | Self::Rollback | Self::Logs { .. } | Self::Config { .. }
+            Self::Update { .. }
+                | Self::Rollback
+                | Self::Logs { .. }
+                | Self::Config { .. }
+                | Self::Open { .. }
         )
     }
 
