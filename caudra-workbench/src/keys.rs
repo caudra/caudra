@@ -179,6 +179,15 @@ pub const OPEN_DIFF: Bind = bind!(KeyCode::Char('d'), NONE, "D");
 pub const OPEN_FILE: Bind = bind!(KeyCode::Char('o'), NONE, "O");
 pub const DISCARD: Bind = bind!(KeyCode::Char('x'), NONE, "X");
 pub const TOGGLE_TREE: Bind = bind!(KeyCode::Char('t'), NONE, "T");
+/// Vim's search and its two steps, read anywhere in the pane and acting on
+/// the graph.
+pub const GRAPH_SEARCH: Bind = bind!(KeyCode::Char('/'), NONE, "/");
+pub const SEARCH_NEXT: Bind = bind!(KeyCode::Char('n'), NONE, "N");
+pub const SEARCH_PREVIOUS: Bind = bind!(KeyCode::Char('N'), KeyModifiers::SHIFT, "Shift+N");
+pub const GRAPH_SOURCE: Bind = bind!(KeyCode::Char('b'), NONE, "B");
+pub const FETCH: Bind = bind!(KeyCode::Char('f'), NONE, "F");
+pub const PULL: Bind = bind!(KeyCode::Char('p'), NONE, "P");
+pub const PUSH: Bind = bind!(KeyCode::Char('P'), KeyModifiers::SHIFT, "Shift+P");
 
 pub const COLLAPSE_ALL: Bind = bind!(KeyCode::Char('c'), NONE, "C");
 
@@ -275,7 +284,20 @@ const TEXT_BINDS: &[Bind] = &[
 /// they are checked against the global set too: a collision there would take
 /// the key away from every other pane.
 #[cfg(test)]
-const SOURCE_CONTROL_BINDS: &[Bind] = &[STAGE_TOGGLE, OPEN_DIFF, OPEN_FILE, DISCARD, TOGGLE_TREE];
+const SOURCE_CONTROL_BINDS: &[Bind] = &[
+    STAGE_TOGGLE,
+    OPEN_DIFF,
+    OPEN_FILE,
+    DISCARD,
+    TOGGLE_TREE,
+    GRAPH_SEARCH,
+    SEARCH_NEXT,
+    SEARCH_PREVIOUS,
+    GRAPH_SOURCE,
+    FETCH,
+    PULL,
+    PUSH,
+];
 
 /// Binds that only reach the explorer, checked the same way and for the same
 /// reason as the source control set.

@@ -13,6 +13,7 @@ caudra-diff = { workspace = true }
 caudra-files = { workspace = true }
 caudra-grab = { workspace = true }
 caudra-highlight = { workspace = true }
+caudra-terminal-host = { workspace = true }
 caudra-workspace = { workspace = true }
 crossterm = { workspace = true }
 gix = { workspace = true }

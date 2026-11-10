@@ -1695,6 +1695,7 @@ dependencies = [
  "caudra-files",
  "caudra-grab",
  "caudra-highlight",
+ "caudra-terminal-host",
  "caudra-workspace",
  "crossterm",
  "gix",

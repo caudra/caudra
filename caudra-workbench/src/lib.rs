@@ -69,6 +69,7 @@ use scm::backend::{
 };
 use scm::diff::DiffSides;
 use scm::graph::Range;
+use scm::remote::{RemoteOp, RemoteOps};
 use scm::repo::Commit;
 use scm::syntax_diffs::SyntaxDiffs;
 use scm::{MIN_SECTION_ROWS, Scm, Section};
@@ -114,6 +115,8 @@ const WATCH_WARNING: &str = "Remote live updates are unavailable; manual refresh
 const LISTING_INCOMPLETE: &str =
     "Remote file listing is incomplete; keeping previously loaded entries";
 const MAX_REMOTE_READS: usize = 8;
+const LOCAL_REMOTE_OPS: &str = "Fetch, pull and push need a repository on this machine";
+const LOCAL_GRAPH_SOURCE: &str = "Only a repository on this machine can switch the graph's history";
 /// Where a workspace session files the tabs it synthesises from the repository,
 /// which name no path the workspace itself would serve.
 const SCM_SYNTHETIC_ROOT: &str = ".caudra-scm";
@@ -405,6 +408,7 @@ enum FocusedField {
     Goto,
     Find,
     Search,
+    GraphFind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,6 +569,7 @@ pub struct Workbench {
     palette: QuickOpen,
     scm: Scm,
     syntax_diffs: SyntaxDiffs,
+    remote_ops: RemoteOps,
     search: Search,
     remote_backend: Option<BackendDriver>,
     remote_scm: Option<ScmDriver>,
@@ -612,6 +617,8 @@ pub struct Workbench {
     /// cannot read the system clipboard back, so paste comes from here.
     clipboard: String,
     goto: Option<TextField>,
+    /// What `/` is asking the graph to look for, while it is being typed.
+    graph_find: Option<TextField>,
     /// The question standing over everything else, if there is one. What it is
     /// about is not kept: whatever raised it selected its target first, and the
     /// dialog is modal, so nothing can move the cursor underneath it.
@@ -660,6 +667,7 @@ impl Workbench {
             palette: QuickOpen::default(),
             scm: Scm::default(),
             syntax_diffs: SyntaxDiffs::default(),
+            remote_ops: RemoteOps::default(),
             search: Search::default(),
             remote_backend: None,
             remote_scm: None,
@@ -682,6 +690,7 @@ impl Workbench {
             hover: None,
             clipboard: String::new(),
             goto: None,
+            graph_find: None,
             confirm: None,
             menu: None,
             input: None,
@@ -1159,7 +1168,9 @@ impl Workbench {
     /// Whether a background worker owes an answer, so the host knows to look
     /// again rather than sleeping until the next key.
     pub fn is_busy(&self) -> bool {
-        self.transfer.connection_active() || self.backend_busy()
+        self.transfer.connection_active()
+            || self.backend_busy()
+            || self.remote_ops.running().is_some()
     }
 
     /// Whether a diff on screen still waits for its syntax rows. Apart from
@@ -1225,10 +1236,62 @@ impl Workbench {
         let searched = self.search.tick();
         let scrolled = self.edge_scroll();
         let diffed = self.land_syntax_diffs();
+        let synced = self.land_remote_op();
         (
-            remote || remote_scm || watched || host_watched || searched || scrolled || diffed,
+            remote
+                || remote_scm
+                || watched
+                || host_watched
+                || searched
+                || scrolled
+                || diffed
+                || synced,
             self.flash.take(),
         )
+    }
+
+    /// Reports a fetch, pull or push that finished, and reads what it moved.
+    fn land_remote_op(&mut self) -> bool {
+        let Some(report) = self.remote_ops.landed() else {
+            return false;
+        };
+        self.flash = Some(report);
+        self.reread();
+        true
+    }
+
+    fn start_remote_op(&mut self, op: RemoteOp) {
+        if self.remote_scm.is_some() {
+            self.flash = Some(LOCAL_REMOTE_OPS.to_owned());
+            return;
+        }
+        let Some(workdir) = self.scm.workdir() else {
+            return;
+        };
+        if let Err(refused) = self.remote_ops.start(op, workdir.to_path_buf()) {
+            self.flash = Some(refused);
+        }
+    }
+
+    /// The menu of histories the graph can walk, opened at `at`.
+    fn open_source_menu(&mut self, at: (u16, u16)) {
+        if self.remote_scm.is_some() {
+            self.flash = Some(LOCAL_GRAPH_SOURCE.to_owned());
+            return;
+        }
+        match self.scm.branches() {
+            Ok(branches) => {
+                self.menu = Some(Menu::for_source(at, branches, self.scm.source()));
+            }
+            Err(error) => self.flash = Some(error.to_string()),
+        }
+    }
+
+    /// Where a menu the keyboard opens over the pane hangs from: the graph's
+    /// header, which is what its items act on.
+    fn graph_corner(&self) -> (u16, u16) {
+        let header = self.panes.sections[Section::Graph.index()].header;
+        (header.x, header.y)
     }
 
     fn drain_remote_scm(&mut self) -> bool {
@@ -2418,8 +2481,18 @@ impl Workbench {
                 .map(|tab| Menu::for_tab(tab, hit.index, at, self.renders(tab)));
             return;
         }
-        if self.sidebar == SidebarView::Explorer {
-            self.explorer_menu_at(at);
+        match self.sidebar {
+            SidebarView::Explorer => self.explorer_menu_at(at),
+            SidebarView::SourceControl
+                if self
+                    .panes
+                    .sidebar
+                    .is_some_and(|rect| rect.contains(position)) =>
+            {
+                self.focus = Focus::Sidebar;
+                self.menu = Some(Menu::for_scm(at));
+            }
+            _ => {}
         }
     }
 
@@ -2432,6 +2505,9 @@ impl Workbench {
         }
         match self.focus {
             Focus::Sidebar if self.sidebar == SidebarView::Explorer => self.explorer_menu(),
+            Focus::Sidebar if self.sidebar == SidebarView::SourceControl => {
+                self.menu = Some(Menu::for_scm(self.graph_corner()));
+            }
             Focus::Editor => {
                 let index = self.editor.active_index();
                 let at = (self.panes.tabs.x, self.panes.tabs.y);
@@ -2485,6 +2561,24 @@ impl Workbench {
             Target::Row(path) => self.run_on_row(action, path.clone()),
             Target::Tab(index) => self.run_on_tab(action, *index),
             Target::Header => self.run_on_header(action),
+            Target::Scm => {
+                match action {
+                    MenuAction::Fetch => self.start_remote_op(RemoteOp::Fetch),
+                    MenuAction::Pull => self.start_remote_op(RemoteOp::Pull),
+                    MenuAction::Push => self.start_remote_op(RemoteOp::Push),
+                    MenuAction::GraphSource => self.open_source_menu(self.graph_corner()),
+                    _ => {}
+                }
+                WorkbenchAction::Consumed
+            }
+            Target::Source(sources) => {
+                if let MenuAction::Source(index) = action
+                    && let Some(source) = sources.get(index)
+                {
+                    self.scm.set_source(source.clone());
+                }
+                WorkbenchAction::Consumed
+            }
         }
     }
 
@@ -2747,7 +2841,7 @@ impl Workbench {
             let control = self.header_control(at, section, index);
             self.disarm_unless_revert(control);
             if let Some(control) = control {
-                self.run_scm_control(control);
+                self.run_scm_control(control, at);
                 return true;
             }
             // Armed rather than acted on: the same press starts a resize, and
@@ -2764,7 +2858,7 @@ impl Workbench {
         self.scm.select(section, Some(row));
         self.disarm_unless_revert(control);
         if let Some(control) = control {
-            self.run_scm_control(control);
+            self.run_scm_control(control, at);
             return true;
         }
         let cursor = self.scm.cursor();
@@ -2828,11 +2922,15 @@ impl Workbench {
 
     /// Runs a control against whatever the pane's cursor now points at, which
     /// the press has already moved onto the row that was clicked.
-    fn run_scm_control(&mut self, control: Control) {
+    fn run_scm_control(&mut self, control: Control, at: (u16, u16)) {
         match control {
             Control::Stage => self.stage_selected(),
             Control::Revert => self.revert_selected(),
             Control::Open => self.open_selected_file(),
+            Control::Source => self.open_source_menu(at),
+            Control::Fetch => self.start_remote_op(RemoteOp::Fetch),
+            Control::Pull => self.start_remote_op(RemoteOp::Pull),
+            Control::Push => self.start_remote_op(RemoteOp::Push),
         }
     }
 
@@ -3193,6 +3291,9 @@ impl Workbench {
         if let Some(action) = self.goto_key(key) {
             return action;
         }
+        if let Some(action) = self.graph_find_key(key) {
+            return action;
+        }
         if let Some(action) = self.find_key(key) {
             return action;
         }
@@ -3213,6 +3314,12 @@ impl Workbench {
                 .is_some_and(ScmDriver::cancel_mutation)
             {
                 self.flash = Some("Cancelling remote source control operation…".to_owned());
+                return Some(WorkbenchAction::Consumed);
+            }
+            if self.focus == Focus::Sidebar
+                && self.sidebar == SidebarView::SourceControl
+                && self.scm.clear_search()
+            {
                 return Some(WorkbenchAction::Consumed);
             }
             // Everything else that owns `Esc` has already been offered it, so
@@ -3280,6 +3387,7 @@ impl Workbench {
         // staying on screen over a workbench that has moved on.
         self.palette.close();
         self.goto = None;
+        self.graph_find = None;
         for (bind, view) in [
             (keys::VIEW_EXPLORER, SidebarView::Explorer),
             (keys::VIEW_SOURCE_CONTROL, SidebarView::SourceControl),
@@ -3610,6 +3718,21 @@ impl Workbench {
         Some(WorkbenchAction::Consumed)
     }
 
+    /// The graph search prompt is modal while it is up, like the go-to-line
+    /// one. `Enter` searches and lands on the first match.
+    fn graph_find_key(&mut self, key: KeyEvent) -> Option<WorkbenchAction> {
+        self.graph_find.as_ref()?;
+        match key.code {
+            KeyCode::Esc => self.graph_find = None,
+            KeyCode::Enter => {
+                let query = self.graph_find.take()?.text();
+                self.scm.search(&query);
+            }
+            _ => return self.modal_field_key(FocusedField::GraphFind, key),
+        }
+        Some(WorkbenchAction::Consumed)
+    }
+
     /// The find bar owns typing while it is open, and hands the buffer back on
     /// Esc. The workbench's chords still answer, so saving works, but a key
     /// its one-line field declines never reaches the document keymap behind
@@ -3667,6 +3790,9 @@ impl Workbench {
         if self.goto.is_some() {
             return Some(FocusedField::Goto);
         }
+        if self.graph_find.is_some() {
+            return Some(FocusedField::GraphFind);
+        }
         match self.focus {
             Focus::Editor => self
                 .editor
@@ -3682,6 +3808,7 @@ impl Workbench {
             FocusedField::Name => self.input.as_ref().map(|input| &input.value),
             FocusedField::Palette => Some(self.palette.query()),
             FocusedField::Goto => self.goto.as_ref(),
+            FocusedField::GraphFind => self.graph_find.as_ref(),
             FocusedField::Find => self.editor.active().map(|tab| tab.find.query()),
             FocusedField::Search => Some(self.search.input(self.search.field())),
         }
@@ -3692,6 +3819,7 @@ impl Workbench {
             FocusedField::Name => self.input.as_mut().map(|input| &mut input.value),
             FocusedField::Palette => Some(self.palette.query_mut()),
             FocusedField::Goto => self.goto.as_mut(),
+            FocusedField::GraphFind => self.graph_find.as_mut(),
             FocusedField::Find => self.editor.active_mut().map(|tab| tab.find.query_mut()),
             FocusedField::Search => {
                 let typing = self.search.field();
@@ -3723,7 +3851,10 @@ impl Workbench {
             match field {
                 FocusedField::Palette => self.palette.rescan(),
                 FocusedField::Find => self.find_again(),
-                FocusedField::Name | FocusedField::Goto | FocusedField::Search => {}
+                FocusedField::Name
+                | FocusedField::Goto
+                | FocusedField::Search
+                | FocusedField::GraphFind => {}
             }
         }
         match typed {
@@ -3755,6 +3886,31 @@ impl Workbench {
             return;
         }
         self.scm.disarm();
+        if keys::GRAPH_SEARCH.matches(key) {
+            let query = self.scm.search_query().unwrap_or_default();
+            self.graph_find = Some(TextField::with_text(FieldKind::Line, query));
+            return;
+        }
+        for (bind, forward) in [(keys::SEARCH_NEXT, true), (keys::SEARCH_PREVIOUS, false)] {
+            if bind.matches(key) {
+                self.scm.search_step(forward);
+                return;
+            }
+        }
+        if keys::GRAPH_SOURCE.matches(key) {
+            self.open_source_menu(self.graph_corner());
+            return;
+        }
+        for (bind, op) in [
+            (keys::FETCH, RemoteOp::Fetch),
+            (keys::PULL, RemoteOp::Pull),
+            (keys::PUSH, RemoteOp::Push),
+        ] {
+            if bind.matches(key) {
+                self.start_remote_op(op);
+                return;
+            }
+        }
         if keys::STAGE_TOGGLE.matches(key) {
             self.stage_selected();
             return;
@@ -4106,7 +4262,7 @@ impl Workbench {
         self.drag = Drag::None;
         self.editor.push(Tab::synthetic_backend(
             path,
-            format!("{}{}", scm::commit::TITLE, commit.id),
+            format!("{}{}", scm::commit::TITLE, scm::graph::short_id(&commit.id)),
             rendered.rows,
             self.theme_generation,
         ));
@@ -5050,12 +5206,12 @@ mod tests {
     use super::{
         Ask, Choice, Confirm, Cursor, DEFAULT_SIDEBAR_WIDTH, DISCARD_LABEL, DocumentKey, Drag,
         EDGE_SCROLL_LINES, ExplorerSection, Focus, HOST_FILE_UNMENTIONABLE, Input, InputKind,
-        Layout, LocalSourceError, MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS,
-        MIN_SIDEBAR_WIDTH, MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE,
-        PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout,
-        Section, SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench,
-        WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections,
-        remote_change_sides, scm,
+        LOCAL_GRAPH_SOURCE, LOCAL_REMOTE_OPS, Layout, LocalSourceError, MAX_SIDEBAR_WIDTH,
+        MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MenuAction, NEW_FILE_PROMPT,
+        NO_RENDERED_VIEW, NOT_IN_WORKTREE, PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY,
+        RemoteOp, RemoteOps, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section, SectionRect,
+        SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench, WorkbenchAction,
+        WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections, remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
     use crate::editor::{DiffKind, VisualRow, buffer::Buffer, render};
@@ -5067,6 +5223,7 @@ mod tests {
     use crate::fs::tree::GitMark;
     use crate::menu::Item as MenuItem;
     use crate::scm::backend::{DiffResult, Snapshot};
+    use crate::scm::remote::STILL_RUNNING;
     use crate::scm::repo::{Commit, Repo};
     use crate::scroll::SCROLLBAR_THUMB;
     use crate::search;
@@ -5077,6 +5234,7 @@ mod tests {
         tab_at, toggle_at, visible_range,
     };
     use crate::{ResourceEntry, SearchMatch, SearchResult};
+    use caudra_files::scm::ops::{Ran, Runner};
     use caudra_workspace::{
         ResourceId, ResourceKind, ScmChangeKind, ScmCommit, ScmDiffTarget, ScmRepository,
         ScmRepositoryRevisions, ScmRevision, ScmSide, ScmStatusEntry, WorkspaceError,
@@ -5098,7 +5256,13 @@ mod tests {
     use std::ops::RangeInclusive;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitStatus};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
     use tempfile::TempDir;
@@ -5204,6 +5368,24 @@ mod tests {
     const MESSAGE_NOT_SHOWN: &str = "the commit tab does not say what the commit says";
     const CLICK_REOPENED: &str = "a click on an open commit must close it, not show it again";
     const INITIAL_MESSAGE: &str = "initial";
+    const FOUND_MESSAGE: &str = "needle in the log";
+    const ONE_MATCH: &str = "1 of 1";
+    const REMOTE_COMMIT: &str = "what the remote had";
+    const GIT_SAID: &str = "Already up to date.";
+    const GIT_REFUSED: &str = "fatal: the remote hung up";
+    #[cfg(unix)]
+    const GIT_FAILED: i32 = 1 << 8;
+    #[cfg(windows)]
+    const GIT_FAILED: u32 = 1;
+    const ORIGIN_REMOTE: &str = "[remote \"origin\"]\n\turl = .\n";
+    const PULL_COMMAND: &str = "pull";
+    const SET_UPSTREAM: &str = "--set-upstream";
+    const NOT_BUSY: &str = "a fetch, pull or push says it runs exactly while it does";
+    const NOT_REPORTED: &str = "the status row did not say what git said";
+    const WRONG_GIT: &str = "git was not asked what the key or the menu stands for";
+    const NOT_REREAD: &str = "the graph was not read again once git landed";
+    const NOT_SEARCHED: &str = "the graph search did not land, count or clear as asked";
+    const NOT_SWITCHED: &str = "the graph does not walk the history the menu picked";
     const WATCH_TIMEOUT: Duration = Duration::from_secs(10);
     const WATCH_NOT_LIVE: &str = "the filesystem watcher did not finish registering";
     const WATCH_NOT_RECONCILED: &str = "watch registration did not reconcile source control";
@@ -7323,6 +7505,251 @@ mod tests {
         repo.commit_as(who, who, "HEAD", message, id, repo.head_id().ok())
             .expect("a commit")
             .to_string()
+    }
+
+    /// Answers every git command it is handed without running it, and keeps
+    /// what it was asked. One that succeeds commits first, as a pull would,
+    /// so the graph has something new to read once it lands.
+    struct FakeGit {
+        succeeds: bool,
+        asked: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeGit {
+        fn answering(succeeds: bool) -> Arc<Self> {
+            Arc::new(Self {
+                succeeds,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<Vec<String>> {
+            self.asked.lock().expect("the record").clone()
+        }
+    }
+
+    impl Runner for FakeGit {
+        fn run(&self, command: Command, _: Duration) -> Result<Ran, String> {
+            self.asked.lock().expect("the record").push(
+                command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            );
+            let (status, stdout, stderr) = match self.succeeds {
+                true => {
+                    write_commit(
+                        command.get_current_dir().expect("a worktree"),
+                        REMOTE_COMMIT,
+                    );
+                    (0, GIT_SAID, "")
+                }
+                false => (GIT_FAILED, "", GIT_REFUSED),
+            };
+            Ok(Ran {
+                status: ExitStatus::from_raw(status),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                stderr_tail: stderr.into(),
+                truncated: false,
+            })
+        }
+    }
+
+    /// A repository with a commit and a remote, whose git commands `git`
+    /// answers.
+    fn published(git: &Arc<FakeGit>) -> (TempDir, Workbench) {
+        let (dir, mut workbench) = repository();
+        commit_all(&mut workbench);
+        let config = dir.path().join(".git").join("config");
+        let mut text = fs::read_to_string(&config).expect("a config");
+        text.push_str(ORIGIN_REMOTE);
+        fs::write(&config, text).expect("a config written");
+        workbench.remote_ops =
+            RemoteOps::with_runner(Arc::clone(git) as Arc<dyn Runner + Send + Sync>);
+        (dir, workbench)
+    }
+
+    /// What the status row said once the running fetch, pull or push landed.
+    fn landed_report(workbench: &mut Workbench) -> String {
+        let deadline = Instant::now() + WATCH_TIMEOUT;
+        loop {
+            let (_, said) = workbench.tick();
+            if workbench.remote_ops.running().is_none() {
+                return said.expect(NOT_REPORTED);
+            }
+            assert!(Instant::now() < deadline, "{NOT_REPORTED}");
+            thread::yield_now();
+        }
+    }
+
+    #[test_case(keys::FETCH, RemoteOp::Fetch, "fetch" ; "fetch")]
+    #[test_case(keys::PULL, RemoteOp::Pull, "pull" ; "pull")]
+    #[test_case(keys::PUSH, RemoteOp::Push, "push" ; "push")]
+    fn a_remote_key_runs_git_apart_and_reports_what_it_said(
+        bind: keys::Bind,
+        op: RemoteOp,
+        subcommand: &str,
+    ) {
+        let git = FakeGit::answering(true);
+        let (_dir, mut workbench) = published(&git);
+
+        workbench.handle_key(press(bind));
+
+        assert!(workbench.is_busy(), "{NOT_BUSY}");
+        assert!(
+            workbench.graph_detail().contains(op.running()),
+            "{NOT_BUSY}"
+        );
+        let report = landed_report(&mut workbench);
+        assert!(report.contains(GIT_SAID), "{NOT_REPORTED}: {report}");
+        assert_eq!(
+            git.asked()
+                .first()
+                .and_then(|args| args.first())
+                .map(String::as_str),
+            Some(subcommand),
+            "{WRONG_GIT}"
+        );
+        assert_eq!(
+            workbench
+                .scm
+                .log()
+                .first()
+                .map(|commit| commit.summary.as_str()),
+            Some(REMOTE_COMMIT),
+            "{NOT_REREAD}"
+        );
+        assert!(!workbench.is_busy(), "{NOT_BUSY}");
+    }
+
+    #[test]
+    fn a_click_on_the_graph_header_fetches() {
+        let git = FakeGit::answering(true);
+        let (_dir, mut workbench) = published(&git);
+        draw(&mut workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT);
+
+        let at = control_on_header(&workbench, Section::Graph, Control::Fetch);
+        workbench.handle_mouse(click(at.0, at.1));
+
+        assert_eq!(
+            workbench.remote_ops.running(),
+            Some(RemoteOp::Fetch),
+            "{WRONG_GIT}"
+        );
+        landed_report(&mut workbench);
+    }
+
+    #[test]
+    fn a_failed_push_reports_why() {
+        let git = FakeGit::answering(false);
+        let (_dir, mut workbench) = published(&git);
+
+        workbench.handle_key(press(keys::PUSH));
+
+        let report = landed_report(&mut workbench);
+        assert!(report.contains(GIT_REFUSED), "{NOT_REPORTED}: {report}");
+        assert!(
+            git.asked()[0].contains(&SET_UPSTREAM.to_owned()),
+            "an unpublished branch is pushed by publishing it"
+        );
+    }
+
+    #[test]
+    fn a_second_remote_operation_waits_for_the_first() {
+        let git = FakeGit::answering(true);
+        let (_dir, mut workbench) = published(&git);
+        workbench.handle_key(press(keys::FETCH));
+
+        workbench.handle_key(press(keys::PULL));
+
+        assert_eq!(
+            workbench.flash.as_deref(),
+            Some(format!("{}{STILL_RUNNING}", RemoteOp::Fetch.label()).as_str()),
+            "{WRONG_GIT}"
+        );
+        landed_report(&mut workbench);
+        assert_eq!(git.asked().len(), 1, "{WRONG_GIT}");
+    }
+
+    #[test]
+    fn the_pane_menu_offers_what_reaches_the_remote() {
+        let git = FakeGit::answering(true);
+        let (_dir, mut workbench) = published(&git);
+
+        workbench.handle_leader(press(keys::MENU));
+        menu_action(&mut workbench, MenuAction::Pull);
+
+        landed_report(&mut workbench);
+        assert_eq!(git.asked()[0][0], PULL_COMMAND, "{WRONG_GIT}");
+    }
+
+    #[test_case(keys::FETCH, LOCAL_REMOTE_OPS ; "fetch")]
+    #[test_case(keys::GRAPH_SOURCE, LOCAL_GRAPH_SOURCE ; "the graph's source")]
+    fn a_workspace_session_says_what_only_a_local_repository_does(bind: keys::Bind, said: &str) {
+        let (session, _control) = crate::fs::backend::tests::widget_fixture();
+        let mut workbench = Workbench::new(WorkbenchStyles::default());
+        workbench.bind_workspace(session).unwrap();
+        settle_remote(&mut workbench, |workbench| !workbench.scm_refreshing());
+        workbench.sidebar = SidebarView::SourceControl;
+        workbench.focus = Focus::Sidebar;
+
+        workbench.handle_key(press(bind));
+
+        assert_eq!(workbench.flash.as_deref(), Some(said), "{WRONG_GIT}");
+        assert_eq!(workbench.remote_ops.running(), None, "{WRONG_GIT}");
+        assert!(workbench.menu.is_none(), "{WRONG_GIT}");
+    }
+
+    #[test]
+    fn slash_searches_the_graph_and_escape_clears_it() {
+        let (_dir, mut workbench) = repository();
+        for message in [FOUND_MESSAGE, INITIAL_MESSAGE] {
+            commit_message(&mut workbench, message);
+        }
+
+        workbench.handle_key(press(keys::GRAPH_SEARCH));
+        workbench.handle_text(FOUND_MESSAGE, false);
+        workbench.handle_key(key(KeyCode::Enter));
+
+        assert_eq!(
+            workbench
+                .scm
+                .selected_commit()
+                .map(|commit| commit.summary.as_str()),
+            Some(FOUND_MESSAGE),
+            "{NOT_SEARCHED}"
+        );
+        assert!(
+            workbench.graph_detail().contains(ONE_MATCH),
+            "{NOT_SEARCHED}"
+        );
+        assert_eq!(
+            workbench.handle_key(key(KeyCode::Esc)),
+            WorkbenchAction::Consumed,
+            "{NOT_SEARCHED}"
+        );
+        assert_eq!(workbench.scm.search_status(), None, "{NOT_SEARCHED}");
+    }
+
+    #[test]
+    fn the_source_menu_switches_the_history_the_graph_walks() {
+        let (_dir, mut workbench) = repository();
+        commit_all(&mut workbench);
+
+        workbench.handle_key(press(keys::GRAPH_SOURCE));
+        workbench.handle_key(key(KeyCode::Down));
+        workbench.handle_key(key(KeyCode::Enter));
+
+        assert_eq!(
+            workbench.scm.source(),
+            &scm::repo::HistorySource::All,
+            "{NOT_SWITCHED}"
+        );
+        assert!(
+            workbench.graph_detail().starts_with(scm::ALL_SOURCE),
+            "{NOT_SWITCHED}"
+        );
     }
 
     fn linked_worktree(common: &Path) -> TempDir {

@@ -2173,7 +2173,7 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single(wb::MENU.label),
-        description: "Open the context menu for the row or tab under the cursor",
+        description: "Open the context menu for the row, tab or pane under the cursor",
         context: KeybindContext::Workbench,
     },
     Keybind {
@@ -2269,6 +2269,36 @@ pub const KEYBINDS: &[Keybind] = &[
     Keybind {
         label: KeyLabel::Single(wb::TOGGLE_TREE.label),
         description: "Switch the change sections between tree and flat",
+        context: KeybindContext::WorkbenchSourceControl,
+    },
+    Keybind {
+        label: KeyLabel::Single(wb::GRAPH_SEARCH.label),
+        description: "Search the graph's commits by message, author or hash",
+        context: KeybindContext::WorkbenchSourceControl,
+    },
+    Keybind {
+        label: KeyLabel::Alt(wb::SEARCH_NEXT.label, wb::SEARCH_PREVIOUS.label),
+        description: "Next / previous graph match, reading more history as needed",
+        context: KeybindContext::WorkbenchSourceControl,
+    },
+    Keybind {
+        label: KeyLabel::Single(wb::GRAPH_SOURCE.label),
+        description: "Choose the history the graph shows: auto, all, or one branch",
+        context: KeybindContext::WorkbenchSourceControl,
+    },
+    Keybind {
+        label: KeyLabel::Single(wb::FETCH.label),
+        description: "Fetch from the remote",
+        context: KeybindContext::WorkbenchSourceControl,
+    },
+    Keybind {
+        label: KeyLabel::Single(wb::PULL.label),
+        description: "Pull the upstream, fast-forward only",
+        context: KeybindContext::WorkbenchSourceControl,
+    },
+    Keybind {
+        label: KeyLabel::Single(wb::PUSH.label),
+        description: "Push, publishing a branch that has no upstream",
         context: KeybindContext::WorkbenchSourceControl,
     },
     Keybind {

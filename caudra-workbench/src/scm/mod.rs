@@ -15,6 +15,7 @@ pub mod commit;
 pub mod conflict;
 pub mod diff;
 pub mod graph;
+pub(crate) mod remote;
 pub(crate) mod syntax_diffs;
 pub mod tree;
 
@@ -61,6 +62,17 @@ const GRAPH_PAGE: usize = 200;
 /// How close to the end of the loaded graph the cursor or the scroll gets
 /// before the next page is read.
 const GRAPH_PREFETCH: usize = 20;
+/// How many more pages one step of a graph search reads looking for the next
+/// match before it wraps around to the first.
+const SEARCH_PAGES: usize = 10;
+/// The shortest query also read as the start of a commit id. Fewer hex
+/// digits than this name most commits of any history.
+const MIN_ID_PREFIX: usize = 4;
+const NO_MATCH: &str = "no match";
+/// Stands for the match number while the cursor is on none of them.
+const OFF_MATCH: &str = "?";
+pub const AUTO_SOURCE: &str = "Auto";
+pub const ALL_SOURCE: &str = "All";
 
 /// One band of the pane. The declaration order is the order they are stacked,
 /// which is the order [`Section::ALL`] and every layout pass walk them in.
@@ -184,6 +196,29 @@ impl Default for SectionState {
     }
 }
 
+/// What the reader asked of the graph: whose history it walks, and what `/`
+/// looked for in it.
+struct GraphView {
+    source: HistorySource,
+    search: Option<GraphSearch>,
+}
+
+impl Default for GraphView {
+    fn default() -> Self {
+        Self {
+            source: HistorySource::Auto,
+            search: None,
+        }
+    }
+}
+
+struct GraphSearch {
+    /// Lowercased, which is how every field it is matched against is read.
+    needle: String,
+    /// The loaded commits that answer to it, by index into the log.
+    matches: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct Scm {
     repo: Option<Repo>,
@@ -191,6 +226,7 @@ pub struct Scm {
     workspace_status: Vec<ScmStatusEntry>,
     changes: Vec<Change>,
     history: History,
+    view: GraphView,
     sections: [SectionState; Section::COUNT],
     cursor: Cursor,
     /// Folders the reader closed, keyed on the repository-relative path. Shared
@@ -360,7 +396,7 @@ impl Scm {
         if graph && !self.sections[Section::Graph.index()].collapsed {
             // As many commits as were showing, so a refresh never takes back
             // the pages the reader scrolled into.
-            match read_history(repo, self.history.len().max(GRAPH_PAGE)) {
+            match read_history(repo, &self.view.source, self.history.len().max(GRAPH_PAGE)) {
                 Ok(history) => self.history = history,
                 Err(error) => {
                     self.history = History::default();
@@ -393,18 +429,189 @@ impl Scm {
         if state.collapsed || reach.saturating_add(GRAPH_PREFETCH) < state.rows.len() {
             return;
         }
+        self.read_page();
+    }
+
+    /// Reads the next page of a local graph. Answers whether there was one.
+    fn read_page(&mut self) -> bool {
         let (Some(repo), Some(next)) = (&self.repo, self.history.next()) else {
-            return;
+            return false;
         };
-        match repo.graph(&HistorySource::Auto, next, GRAPH_PAGE) {
+        match repo.graph(&self.view.source, next, GRAPH_PAGE) {
             Ok(page) => self.history.extend(page),
             Err(error) => {
                 self.error = Some(error.to_string());
-                return;
+                return false;
             }
         }
         let previous = self.anchor();
         self.rebuild(previous);
+        true
+    }
+
+    pub fn source(&self) -> &HistorySource {
+        &self.view.source
+    }
+
+    /// Walks another history, read again from its first page.
+    pub fn set_source(&mut self, source: HistorySource) {
+        if self.repo.is_none() || self.view.source == source {
+            return;
+        }
+        self.view.source = source;
+        self.history = History::default();
+        self.refresh();
+    }
+
+    /// The local branches the graph can walk on their own.
+    pub fn branches(&self) -> Result<Vec<String>, ScmError> {
+        let Some(repo) = &self.repo else {
+            return Ok(Vec::new());
+        };
+        Ok(repo
+            .refs()?
+            .branches
+            .into_iter()
+            .map(|branch| branch.name)
+            .collect())
+    }
+
+    /// Looks for `query` in the loaded commits' messages and authors, and at
+    /// the start of their ids, then lands on the first match from the cursor
+    /// down. An empty query ends the search.
+    pub fn search(&mut self, query: &str) -> bool {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.view.search = None;
+            return false;
+        }
+        self.view.search = Some(GraphSearch {
+            needle,
+            matches: Vec::new(),
+        });
+        self.match_search();
+        let after = self
+            .cursor_commit()
+            .and_then(|commit| commit.checked_sub(1));
+        self.land_match(after, true)
+    }
+
+    /// Lands on the next match below the cursor, or the previous one above
+    /// it, wrapping around at either end.
+    pub fn search_step(&mut self, forward: bool) -> bool {
+        if self.view.search.is_none() {
+            return false;
+        }
+        self.land_match(self.cursor_commit(), forward)
+    }
+
+    pub fn search_query(&self) -> Option<&str> {
+        self.view
+            .search
+            .as_ref()
+            .map(|search| search.needle.as_str())
+    }
+
+    /// Ends the search. Answers whether there was one.
+    pub fn clear_search(&mut self) -> bool {
+        self.view.search.take().is_some()
+    }
+
+    /// Which match the cursor is on out of how many, or that none matched.
+    pub fn search_status(&self) -> Option<String> {
+        let matches = &self.view.search.as_ref()?.matches;
+        if matches.is_empty() {
+            return Some(NO_MATCH.to_owned());
+        }
+        let at = self
+            .cursor_commit()
+            .and_then(|commit| matches.iter().position(|found| *found == commit))
+            .map_or_else(|| OFF_MATCH.to_owned(), |at| (at + 1).to_string());
+        Some(format!("{at} of {}", matches.len()))
+    }
+
+    fn matches(&self) -> &[usize] {
+        self.view
+            .search
+            .as_ref()
+            .map_or(&[], |search| search.matches.as_slice())
+    }
+
+    fn match_search(&mut self) {
+        let Some(search) = &mut self.view.search else {
+            return;
+        };
+        let by_id = search.needle.len() >= MIN_ID_PREFIX
+            && search.needle.bytes().all(|byte| byte.is_ascii_hexdigit());
+        search.matches = self
+            .history
+            .commits()
+            .iter()
+            .enumerate()
+            .filter(|(_, commit)| answers(commit, &search.needle, by_id))
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    fn land_match(&mut self, from: Option<usize>, forward: bool) -> bool {
+        let found = match forward {
+            true => self.next_match(from),
+            false => self
+                .matches()
+                .iter()
+                .rev()
+                .copied()
+                .find(|found| from.is_none_or(|from| *found < from))
+                .or_else(|| self.matches().last().copied()),
+        };
+        found.is_some_and(|commit| self.land_on_commit(commit))
+    }
+
+    /// The first match below `after`, reading up to [`SEARCH_PAGES`] more
+    /// pages for one, and else the first match of all.
+    fn next_match(&mut self, after: Option<usize>) -> Option<usize> {
+        let below = |matches: &[usize]| {
+            matches
+                .iter()
+                .copied()
+                .find(|found| after.is_none_or(|after| *found > after))
+        };
+        for _ in 0..SEARCH_PAGES {
+            if below(self.matches()).is_some() || !self.read_page() {
+                break;
+            }
+        }
+        below(self.matches()).or_else(|| self.matches().first().copied())
+    }
+
+    fn land_on_commit(&mut self, commit: usize) -> bool {
+        if self.is_collapsed(Section::Graph) {
+            self.set_collapsed(Section::Graph, false);
+        }
+        let Some(row) = self
+            .rows(Section::Graph)
+            .iter()
+            .position(|row| *row == Row::Commit(commit))
+        else {
+            return false;
+        };
+        self.cursor = Cursor {
+            section: Section::Graph,
+            row: Some(row),
+        };
+        self.follow_cursor();
+        true
+    }
+
+    /// The commit the graph cursor is on or listed under.
+    fn cursor_commit(&self) -> Option<usize> {
+        let row = self
+            .cursor
+            .row
+            .filter(|_| self.cursor.section == Section::Graph)?;
+        (0..=row)
+            .rev()
+            .find_map(|candidate| self.commit_at(Section::Graph, candidate))
     }
 
     pub fn is_repository(&self) -> bool {
@@ -1230,6 +1437,7 @@ impl Scm {
     }
 
     fn rebuild(&mut self, previous: Option<Anchor>) {
+        self.match_search();
         for section in [Section::Staged, Section::Unstaged] {
             let staged = section == Section::Staged;
             let paths: Vec<(usize, &str)> = self
@@ -1517,17 +1725,41 @@ impl Scm {
     }
 }
 
-/// The first `count` commits of the history of `HEAD` and its upstream, or all
-/// of it when it is shorter, read a page at a time.
-fn read_history(repo: &Repo, count: usize) -> Result<History, ScmError> {
+/// The first `count` commits of the history `source` names, or all of it when
+/// it is shorter, read a page at a time.
+fn read_history(repo: &Repo, source: &HistorySource, count: usize) -> Result<History, ScmError> {
     let mut history = History::default();
-    history.extend(repo.graph(&HistorySource::Auto, 0, count)?);
+    history.extend(repo.graph(source, 0, count)?);
     while let Some(next) = history.next()
         && history.len() < count
     {
-        history.extend(repo.graph(&HistorySource::Auto, next, count - history.len())?);
+        history.extend(repo.graph(source, next, count - history.len())?);
     }
     Ok(history)
+}
+
+/// Whether `commit` answers to a search for `needle`: in its message or its
+/// author's name, whatever the case, or, when `by_id`, at the start of its id.
+/// A local log keeps short ids, so a longer hash answers by starting with one.
+fn answers(commit: &Commit, needle: &str, by_id: bool) -> bool {
+    (by_id && (commit.id.starts_with(needle) || needle.starts_with(commit.id.as_str())))
+        || [
+            Some(&commit.summary),
+            commit.body.as_ref(),
+            Some(&commit.author),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| field.to_lowercase().contains(needle))
+}
+
+/// What the graph header and the source menu call a history.
+pub fn source_label(source: &HistorySource) -> &str {
+    match source {
+        HistorySource::Auto => AUTO_SOURCE,
+        HistorySource::All => ALL_SOURCE,
+        HistorySource::Ref(name) => name,
+    }
 }
 
 fn ref_kind(kind: ScmRefKind) -> RefKind {
@@ -1639,8 +1871,20 @@ mod tests {
 
     use super::{
         CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GRAPH_PAGE,
-        GitMark, History, HistoryCommit, Row, Scm, Section, Upstream,
+        GitMark, History, HistoryCommit, HistorySource, MIN_ID_PREFIX, NO_MATCH, Row, Scm, Section,
+        Upstream,
     };
+
+    /// Oldest first. Two answer to [`FIX`], whatever the case.
+    const SEARCHED: [&str; 3] = ["alpha fix", "beta", "gamma FIX"];
+    const FIX: &str = "fix";
+    const NOTHING_LIKE_IT: &str = "zeta";
+    const PAGED_MESSAGE: &str = "commit ";
+    const TOPIC: &str = "topic";
+    const TOPIC_WORK: &str = "topic work";
+    const FOUND: &str = "the search did not land on the commit that answers to it";
+    const WRONG_STATUS: &str = "the search does not count its matches the way it should";
+    const WRONG_SOURCE: &str = "the graph does not walk the history it was asked for";
 
     const MINE: &str = "mine";
     const THEIRS: &str = "theirs";
@@ -2625,6 +2869,173 @@ mod tests {
 
         scm.refresh();
         assert_eq!(scm.log().len(), PAGED_COMMITS, "{WRONG_PAGES}");
+    }
+
+    fn signature() -> SignatureRef<'static> {
+        SignatureRef {
+            name: "Workbench Test".into(),
+            email: "test@example.invalid".into(),
+            time: "1700000000 +0000",
+        }
+    }
+
+    /// A repository with one empty commit on `HEAD` for each of `messages`,
+    /// the first one oldest, and their ids in that order.
+    fn committed(messages: impl IntoIterator<Item = String>) -> (TempDir, Vec<String>) {
+        let dir = TempDir::new().expect("a directory");
+        let repo = gix::init(dir.path()).expect("a repository");
+        let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
+        let mut ids: Vec<gix::ObjectId> = Vec::new();
+        for message in messages {
+            let id = repo
+                .commit_as(
+                    signature(),
+                    signature(),
+                    "HEAD",
+                    message,
+                    tree,
+                    ids.last().copied(),
+                )
+                .expect("a commit")
+                .detach();
+            ids.push(id);
+        }
+        (dir, ids.iter().map(ToString::to_string).collect())
+    }
+
+    /// [`SEARCHED`] committed, oldest first, with the pane open on them.
+    fn searched() -> (TempDir, Vec<String>, Scm) {
+        let (dir, ids) = committed(SEARCHED.map(str::to_owned));
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        (dir, ids, scm)
+    }
+
+    fn selected_summary(scm: &Scm) -> Option<String> {
+        scm.selected_commit().map(|commit| commit.summary.clone())
+    }
+
+    #[test]
+    fn a_search_lands_on_the_newest_match_and_counts_them() {
+        let (_dir, _, mut scm) = searched();
+
+        assert!(scm.search(FIX), "{FOUND}");
+
+        assert_eq!(
+            selected_summary(&scm).as_deref(),
+            Some(SEARCHED[2]),
+            "{FOUND}"
+        );
+        assert_eq!(
+            scm.search_status().as_deref(),
+            Some("1 of 2"),
+            "{WRONG_STATUS}"
+        );
+    }
+
+    #[test_case(&[true] => SEARCHED[0] ; "next steps down to the older match")]
+    #[test_case(&[true, true] => SEARCHED[2] ; "next wraps past the last match")]
+    #[test_case(&[false] => SEARCHED[0] ; "previous wraps past the first match")]
+    #[test_case(&[true, false] => SEARCHED[2] ; "previous steps back up")]
+    fn stepping_a_search_lands_on_the_neighbouring_match(steps: &[bool]) -> &'static str {
+        let (_dir, _, mut scm) = searched();
+        scm.search(FIX);
+
+        for forward in steps {
+            assert!(scm.search_step(*forward), "{FOUND}");
+        }
+
+        let landed = selected_summary(&scm).expect("a commit");
+        SEARCHED
+            .into_iter()
+            .find(|message| *message == landed)
+            .expect("a searched commit")
+    }
+
+    #[test]
+    fn a_search_that_matches_nothing_says_so_and_leaves_the_cursor() {
+        let (_dir, _, mut scm) = searched();
+        let before = scm.cursor();
+
+        assert!(!scm.search(NOTHING_LIKE_IT), "{FOUND}");
+
+        assert_eq!(scm.cursor(), before, "{CURSOR_MOVED}");
+        assert_eq!(
+            scm.search_status().as_deref(),
+            Some(NO_MATCH),
+            "{WRONG_STATUS}"
+        );
+    }
+
+    #[test_case(None ; "a whole hash")]
+    #[test_case(Some(MIN_ID_PREFIX) ; "its shortest prefix")]
+    fn a_search_finds_a_commit_by_its_hash(length: Option<usize>) {
+        let (_dir, ids, mut scm) = searched();
+        let id = &ids[1];
+
+        assert!(scm.search(&id[..length.unwrap_or(id.len())]), "{FOUND}");
+
+        assert_eq!(
+            selected_summary(&scm).as_deref(),
+            Some(SEARCHED[1]),
+            "{FOUND}"
+        );
+    }
+
+    #[test]
+    fn a_search_reads_further_pages_for_a_match() {
+        let (dir, _) = committed((0..PAGED_COMMITS).map(|index| format!("{PAGED_MESSAGE}{index}")));
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        let oldest = format!("{PAGED_MESSAGE}0");
+
+        assert!(scm.search(&oldest), "{FOUND}");
+
+        assert_eq!(scm.log().len(), PAGED_COMMITS, "{WRONG_PAGES}");
+        assert_eq!(selected_summary(&scm), Some(oldest), "{FOUND}");
+    }
+
+    #[test]
+    fn clearing_a_search_stops_counting() {
+        let (_dir, _, mut scm) = searched();
+        scm.search(FIX);
+
+        assert!(scm.clear_search(), "{WRONG_STATUS}");
+
+        assert_eq!(scm.search_status(), None, "{WRONG_STATUS}");
+        assert!(!scm.search_step(true), "{WRONG_STATUS}");
+    }
+
+    #[test_case(HistorySource::Auto => false ; "its own history leaves the branch out")]
+    #[test_case(HistorySource::All => true ; "every branch takes it in")]
+    #[test_case(HistorySource::Ref(TOPIC.to_owned()) => true ; "the branch on its own")]
+    fn the_source_decides_whose_commits_the_graph_lists(source: HistorySource) -> bool {
+        let (dir, ids) = committed([BASE.to_owned()]);
+        let repo = gix::open(dir.path()).expect("a repository");
+        let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
+        let base: gix::ObjectId = ids[0].parse().expect("an id");
+        repo.commit_as(
+            signature(),
+            signature(),
+            format!("refs/heads/{TOPIC}"),
+            TOPIC_WORK,
+            tree,
+            [base],
+        )
+        .expect("a commit");
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        assert!(
+            scm.branches()
+                .expect("the branches")
+                .contains(&TOPIC.to_owned()),
+            "{WRONG_SOURCE}"
+        );
+
+        scm.set_source(source.clone());
+
+        assert_eq!(scm.source(), &source, "{WRONG_SOURCE}");
+        scm.log().iter().any(|commit| commit.summary == TOPIC_WORK)
     }
 
     /// A graph of two commits, each having touched the same folder, with

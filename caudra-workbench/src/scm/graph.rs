@@ -194,6 +194,12 @@ impl History {
     }
 }
 
+/// The part of `id` a row or a tab title shows. A workspace log keeps whole
+/// ids, which every request it makes needs, so they are cut only here.
+pub fn short_id(id: &str) -> &str {
+    id.get(..ID_LENGTH).unwrap_or(id)
+}
+
 /// The graph column of `row`, [`LANE_WIDTH`] cells per lane.
 ///
 /// A lane that runs on keeps its line, and one whose index drops turns left

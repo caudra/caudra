@@ -28,7 +28,7 @@ use crate::scm::diff::DiffRow;
 use crate::scm::graph::{self, History, LANE_WIDTH, Stroke};
 use crate::scm::repo::{Change, CommitPath, Ref, RefKind};
 use crate::scm::tree::{Dir, SEPARATOR};
-use crate::scm::{RENAMED_FROM, Row as ScmRow, Scm, Section};
+use crate::scm::{RENAMED_FROM, Row as ScmRow, Scm, Section, source_label};
 use crate::scroll::ScrollHint;
 use crate::search::engine::Hit;
 use crate::search::{Field as SearchField, Row as SearchRow, Search};
@@ -115,6 +115,13 @@ pub(crate) const STAGE_MARK: &str = "+";
 pub(crate) const UNSTAGE_MARK: &str = "-";
 pub(crate) const OPEN_MARK: &str = "\u{2197}";
 pub(crate) const REVERT_MARK: &str = "\u{21ba}";
+pub(crate) const SOURCE_MARK: &str = "\u{2387}";
+pub(crate) const FETCH_MARK: &str = "\u{21e3}";
+pub(crate) const PULL_MARK: &str = "\u{2193}";
+pub(crate) const PUSH_MARK: &str = "\u{2191}";
+/// Between the parts of what the graph header says after its title.
+const DETAIL_GAP: &str = " \u{b7} ";
+const GRAPH_FIND_PROMPT: &str = "Search graph: ";
 const CONTROL_GAP: &str = " ";
 /// A control and the column of air either side of it, which is the step both
 /// the painted strip and [`control_at`] take. Every column of it answers to the
@@ -129,6 +136,12 @@ const STAGE_ONLY: [Control; 1] = [Control::Stage];
 const OPEN_AND_STAGE: [Control; 2] = [Control::Open, Control::Stage];
 const REVERT_AND_STAGE: [Control; 2] = [Control::Revert, Control::Stage];
 const OPEN_REVERT_AND_STAGE: [Control; 3] = [Control::Open, Control::Revert, Control::Stage];
+const GRAPH_CONTROLS: [Control; 4] = [
+    Control::Source,
+    Control::Fetch,
+    Control::Pull,
+    Control::Push,
+];
 const SCROLLBAR_WIDTH: u16 = 1;
 /// Narrower than this and the bar would be all there is left of the pane.
 const SCROLLBAR_MIN_WIDTH: u16 = 2;
@@ -170,6 +183,7 @@ pub(crate) const NAME_HINTS: [Hint; 2] = [(keys::ACCEPT, "confirm"), (keys::CLOS
 pub(crate) const PALETTE_HINTS: [Hint; 2] = [(keys::ACCEPT, "open"), (keys::CLOSE, "close")];
 pub(crate) const GOTO_HINTS: [Hint; 2] = [(keys::ACCEPT, "go"), (keys::CLOSE, "cancel")];
 pub(crate) const FIND_HINTS: [Hint; 2] = [(keys::ACCEPT, "next"), (keys::CLOSE, "close")];
+pub(crate) const GRAPH_FIND_HINTS: [Hint; 2] = [(keys::ACCEPT, "search"), (keys::CLOSE, "cancel")];
 
 /// A key the status row offers, and what pressing it does. The key travels
 /// with its label, so a click on a hint presses exactly the key it reads.
@@ -259,7 +273,7 @@ impl Workbench {
                     }
                     chrome::status_line(
                         vec![Span::styled(
-                            format!("{MENU_GAP}{}", chrome::fit(action.label(), inner)),
+                            format!("{MENU_GAP}{}", chrome::fit(menu.label(*action), inner)),
                             style,
                         )],
                         Vec::new(),
@@ -497,10 +511,14 @@ impl Workbench {
             let rects = self.panes.sections[index];
             let chosen = cursor.section == section && cursor.row.is_none();
             let pointer = self.hovering(rects.header);
+            let detail = match section {
+                Section::Graph => self.graph_detail(),
+                _ => String::new(),
+            };
             let line = section_header(
+                &self.scm,
                 section,
-                self.scm.count(section),
-                self.scm.is_collapsed(section),
+                &detail,
                 chosen,
                 self.scm_strip(pointer, rects.header, section, None),
                 &self.styles,
@@ -520,6 +538,15 @@ impl Workbench {
             };
             placeholder(buf, notice, NO_CHANGES, self.styles.dim);
         }
+    }
+
+    /// What the graph header says after its title: the history it walks, how
+    /// a search is going, and the fetch, pull or push running.
+    pub(crate) fn graph_detail(&self) -> String {
+        let mut parts = vec![source_label(self.scm.source()).to_owned()];
+        parts.extend(self.scm.search_status());
+        parts.extend(self.remote_ops.running().map(|op| op.running().to_owned()));
+        parts.join(DETAIL_GAP)
     }
 
     /// Reports the rows it drew into, which is the section's body less
@@ -1213,10 +1240,35 @@ impl Workbench {
             Some(FocusedField::Palette) => Some(PALETTE_HINTS),
             Some(FocusedField::Goto) => Some(GOTO_HINTS),
             Some(FocusedField::Find) => Some(FIND_HINTS),
+            Some(FocusedField::GraphFind) => Some(GRAPH_FIND_HINTS),
             Some(FocusedField::Search) | None => None,
         };
         if let Some(standing) = standing {
             return standing.to_vec();
+        }
+        if self.focus == Focus::Sidebar
+            && self.sidebar == SidebarView::SourceControl
+            && self.scm.cursor().section == Section::Graph
+        {
+            let mut offered = vec![(keys::OPEN_DIFF, "show"), (keys::GRAPH_SEARCH, "search")];
+            let back = match self.scm.search_query() {
+                Some(_) => {
+                    offered.extend([
+                        (keys::SEARCH_NEXT, "next"),
+                        (keys::SEARCH_PREVIOUS, "previous"),
+                    ]);
+                    "clear"
+                }
+                None => "back",
+            };
+            offered.extend([
+                (keys::GRAPH_SOURCE, "source"),
+                (keys::FETCH, "fetch"),
+                (keys::PULL, "pull"),
+                (keys::PUSH, "push"),
+                (keys::CLOSE, back),
+            ]);
+            return offered;
         }
         if self.focus == Focus::Sidebar && self.sidebar == SidebarView::SourceControl {
             let other = match self.scm.is_flat() {
@@ -1279,6 +1331,13 @@ impl Workbench {
         }
         if let Some(line) = &self.goto {
             return Some((GOTO_PROMPT, line, focused == Some(FocusedField::Goto)));
+        }
+        if let Some(line) = &self.graph_find {
+            return Some((
+                GRAPH_FIND_PROMPT,
+                line,
+                focused == Some(FocusedField::GraphFind),
+            ));
         }
         let find = &self.editor.active()?.find;
         find.is_open().then(|| {
@@ -1423,6 +1482,11 @@ pub(crate) enum Control {
     /// Throws the working tree's edits away, which only an unstaged change has
     /// to throw.
     Revert,
+    /// Opens the menu of histories the graph can walk.
+    Source,
+    Fetch,
+    Pull,
+    Push,
 }
 
 /// The controls a row offers, left to right, and the only description of them.
@@ -1432,7 +1496,10 @@ pub(crate) enum Control {
 /// edits to throw away, at whatever width the row covers.
 pub(crate) fn scm_controls(section: Section, row: Option<ScmRow>) -> &'static [Control] {
     if !section.is_changes() {
-        return &[];
+        return match row {
+            None => &GRAPH_CONTROLS,
+            Some(_) => &[],
+        };
     }
     match row {
         Some(ScmRow::Commit(_)) => &[],
@@ -1502,6 +1569,10 @@ fn control_spans(staged: bool, strip: Strip, styles: &WorkbenchStyles) -> Vec<Sp
                 Control::Revert => REVERT_MARK,
                 Control::Stage if staged => UNSTAGE_MARK,
                 Control::Stage => STAGE_MARK,
+                Control::Source => SOURCE_MARK,
+                Control::Fetch => FETCH_MARK,
+                Control::Pull => PULL_MARK,
+                Control::Push => PUSH_MARK,
             };
             let style = match strip.pointed == Some(*control) {
                 true => styles.accent,
@@ -1728,18 +1799,18 @@ fn tree_style(row: &TreeRow, selected: bool, styles: &WorkbenchStyles) -> Style 
     }
 }
 
-/// A section's pinned title: the fold marker, the name, and how many paths or
-/// commits are behind it.
+/// A section's pinned title: the fold marker, the name, what else it has to
+/// say, and how many paths or commits are behind it.
 fn section_header(
+    scm: &Scm,
     section: Section,
-    count: usize,
-    collapsed: bool,
+    detail: &str,
     selected: bool,
     strip: Strip,
     styles: &WorkbenchStyles,
     width: u16,
 ) -> Line<'static> {
-    let marker = match collapsed {
+    let marker = match scm.is_collapsed(section) {
         true => COLLAPSED_MARK,
         false => EXPANDED_MARK,
     };
@@ -1748,12 +1819,17 @@ fn section_header(
         false => styles.title,
     };
     let label = format!("{marker}{}", section.title());
-    let count = header_count(count);
-    let reserved = count.width() + control_reserve(strip);
-    let left = vec![Span::styled(
-        chrome::fit(&label, (width as usize).saturating_sub(reserved)),
-        style,
-    )];
+    let count = header_count(scm.count(section));
+    let room = (width as usize).saturating_sub(count.width() + control_reserve(strip));
+    let label = chrome::fit(&label, room);
+    let detail = match detail.is_empty() {
+        true => String::new(),
+        false => chrome::fit(
+            &format!("{DETAIL_GAP}{detail}"),
+            room.saturating_sub(label.width()),
+        ),
+    };
+    let left = vec![Span::styled(label, style), Span::styled(detail, styles.dim)];
     let mut right = control_spans(section == Section::Staged, strip, styles);
     right.push(Span::styled(count, styles.dim));
     chrome::status_line(left, right, width, styles.background)
@@ -2037,12 +2113,9 @@ fn commit_row(
         styles,
         width,
     );
+    let id = graph::short_id(&commit.id);
     let room = (width as usize).saturating_sub(
-        chrome::spans_width(&left)
-            + fold.width()
-            + commit.id.width()
-            + SUMMARY_GAP.len()
-            + body.width(),
+        chrome::spans_width(&left) + fold.width() + id.width() + SUMMARY_GAP.len() + body.width(),
     );
     let badge_room = room
         .saturating_sub(commit.summary.width())
@@ -2054,7 +2127,7 @@ fn commit_row(
     );
     left.extend([
         Span::styled(fold, styles.dim),
-        Span::styled(commit.id.clone(), styles.accent),
+        Span::styled(id.to_owned(), styles.accent),
         Span::styled(format!("{SUMMARY_GAP}{summary}"), style),
         Span::styled(body, styles.dim),
     ]);
@@ -2761,6 +2834,9 @@ mod tests {
     const TREE_NAME: &str = "a.rs";
     const TREE_WIDTH: u16 = 40;
     const COMMIT_ID: &str = "abc1234";
+    const FULL_ID: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SHORT_ID: usize = 7;
+    const WRONG_ID: &str = "a row shows a short id while the log keeps the whole one";
     const COMMIT_SUMMARY: &str = "did a thing";
     const COMMIT_AUTHOR: &str = "Tester";
     const UPSTREAM: &str = "origin/main";
@@ -3114,7 +3190,7 @@ mod tests {
     #[test_case(Section::Unstaged, Some(FOLDER) => vec![Control::Revert, Control::Stage] ; "an unstaged folder reverts everything under it")]
     #[test_case(Section::Staged, Some(CHANGE) => vec![Control::Open, Control::Stage] ; "a staged file also opens")]
     #[test_case(Section::Staged, Some(FOLDER) => vec![Control::Stage] ; "a folder never opens, having no file to open")]
-    #[test_case(Section::Graph, None => Vec::<Control>::new() ; "the graph stages nothing")]
+    #[test_case(Section::Graph, None => vec![Control::Source, Control::Fetch, Control::Pull, Control::Push] ; "the graph header picks its history and reaches the remote")]
     #[test_case(Section::Graph, Some(ScmRow::Commit(0)) => Vec::<Control>::new() ; "a commit stages nothing")]
     fn a_row_offers_the_controls_it_can_act_on(
         section: Section,
@@ -3570,6 +3646,26 @@ mod tests {
         });
 
         assert_eq!(painted_graph(scm.history()), SAMPLE, "{WRONG_LANES}");
+    }
+
+    /// A workspace log carries whole ids, which every request about a commit
+    /// needs, so only the painted row cuts them.
+    #[test]
+    fn a_workspace_row_shows_a_short_id_and_keeps_the_whole_one() {
+        let entry = HistoryCommit {
+            commit: a_commit(FULL_ID, &[]),
+            refs: Vec::new(),
+        };
+
+        let history = History::laid_out(vec![entry], Some(FULL_ID), None);
+
+        let row = &painted_graph(&history)[0];
+        assert!(
+            row.contains(&format!("{} {COMMIT_SUMMARY}", &FULL_ID[..SHORT_ID])),
+            "{WRONG_ID}: {row}"
+        );
+        assert!(!row.contains(FULL_ID), "{WRONG_ID}: {row}");
+        assert_eq!(history.commits()[0].id, FULL_ID, "{WRONG_ID}");
     }
 
     fn sample_upstream() -> Upstream {

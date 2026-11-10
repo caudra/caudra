@@ -8,10 +8,15 @@ use unicode_width::UnicodeWidthStr;
 use crate::editor::Tab;
 use crate::fs::backend::WorkbenchPath;
 use crate::fs::tree::Row;
+use crate::scm::repo::HistorySource;
+use crate::scm::source_label;
 
 /// Room for the widest list either target builds, so opening a menu is one
 /// allocation.
 const ITEMS: usize = 13;
+/// The branches a source menu lists after its two fixed choices. The panel
+/// does not scroll, so a long list would run off the frame.
+const MAX_SOURCE_BRANCHES: usize = 16;
 
 /// One thing a menu can do. What it does is read from the target the menu was
 /// opened on, so the same action covers a row and a tab where they agree.
@@ -37,11 +42,19 @@ pub(crate) enum Action {
     ShowRendered,
     ShowSource,
     RevealInExplorer,
+    Fetch,
+    Pull,
+    Push,
+    /// Opens the menu of histories the graph can walk.
+    GraphSource,
+    /// Walks the history at this index of the ones the menu lists.
+    Source(usize),
 }
 
 impl Action {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
+    /// `None` for an item that reads as what the menu was opened on lists.
+    const fn fixed_label(self) -> Option<&'static str> {
+        Some(match self {
             Self::Open => "Open",
             Self::NewFile => "New File",
             Self::NewFolder => "New Folder",
@@ -62,7 +75,12 @@ impl Action {
             Self::ShowRendered => "Show Rendered",
             Self::ShowSource => "Show Source",
             Self::RevealInExplorer => "Reveal in Explorer",
-        }
+            Self::Fetch => "Fetch",
+            Self::Pull => "Pull",
+            Self::Push => "Push",
+            Self::GraphSource => "Graph Source\u{2026}",
+            Self::Source(_) => return None,
+        })
     }
 }
 
@@ -106,6 +124,10 @@ pub(crate) enum Target {
     Tab(usize),
     /// An explorer section's header, which stands for the explorer itself.
     Header,
+    /// The source control pane, which offers what reaches the remote.
+    Scm,
+    /// The histories the graph can walk, in the order listed.
+    Source(Vec<HistorySource>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +222,47 @@ impl Menu {
         Self::new(vec![Item::Action(Action::AddFolder)], at, Target::Header)
     }
 
+    /// The menu for the source control pane.
+    pub(crate) fn for_scm(at: (u16, u16)) -> Self {
+        let items = vec![
+            Item::Action(Action::Fetch),
+            Item::Action(Action::Pull),
+            Item::Action(Action::Push),
+            Item::Separator,
+            Item::Action(Action::GraphSource),
+        ];
+        Self::new(items, at, Target::Scm)
+    }
+
+    /// The histories the graph can walk: its own and everything, then the
+    /// first [`MAX_SOURCE_BRANCHES`] of `branches`. The one walked now is
+    /// where the cursor starts.
+    pub(crate) fn for_source(
+        at: (u16, u16),
+        branches: Vec<String>,
+        current: &HistorySource,
+    ) -> Self {
+        let mut sources = vec![HistorySource::Auto, HistorySource::All];
+        sources.extend(
+            branches
+                .into_iter()
+                .take(MAX_SOURCE_BRANCHES)
+                .map(HistorySource::Ref),
+        );
+        let mut items: Vec<Item> = (0..sources.len())
+            .map(|index| Item::Action(Action::Source(index)))
+            .collect();
+        if sources.len() > 2 {
+            items.insert(2, Item::Separator);
+        }
+        let chosen = sources.iter().position(|source| source == current);
+        let mut menu = Self::new(items, at, Target::Source(sources));
+        if let Some(chosen) = chosen {
+            menu.selected = menu.stops()[chosen];
+        }
+        menu
+    }
+
     fn new(items: Vec<Item>, at: (u16, u16), target: Target) -> Self {
         let mut menu = Self {
             items,
@@ -258,12 +321,23 @@ impl Menu {
         self.selected = self.stops().last().copied().unwrap_or_default();
     }
 
+    /// What `action` reads as on this menu.
+    pub(crate) fn label(&self, action: Action) -> &str {
+        match (action.fixed_label(), action, &self.target) {
+            (Some(label), _, _) => label,
+            (None, Action::Source(index), Target::Source(sources)) => {
+                sources.get(index).map_or("", source_label)
+            }
+            (None, _, _) => "",
+        }
+    }
+
     /// The widest label, which is what the panel is drawn and measured from.
     pub(crate) fn width(&self) -> usize {
         self.items
             .iter()
             .filter_map(|item| match item {
-                Item::Action(action) => Some(action.label().width()),
+                Item::Action(action) => Some(self.label(*action).width()),
                 Item::Separator => None,
             })
             .max()
@@ -283,10 +357,12 @@ impl Menu {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Item, Menu, RowOffer, Target};
+    use super::{Action, Item, MAX_SOURCE_BRANCHES, Menu, RowOffer, Target};
     use crate::editor::Tab;
     use crate::fs::backend::WorkbenchPath;
     use crate::fs::tree::{EntryKind, Row};
+    use crate::scm::repo::HistorySource;
+    use crate::scm::{ALL_SOURCE, AUTO_SOURCE};
     use std::fs;
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
@@ -299,6 +375,7 @@ mod tests {
     const FILE_NAME: &str = "a.rs";
     const MARKDOWN_NAME: &str = "a.md";
     const MARKDOWN_TEXT: &str = "# one\n";
+    const BRANCH: &str = "topic";
 
     fn row(kind: EntryKind) -> Row {
         Row {
@@ -514,8 +591,33 @@ mod tests {
 
         assert_eq!(
             menu.width(),
-            Action::CopyRelative.label().len(),
+            menu.label(Action::CopyRelative).len(),
             "{WRONG_WIDTH}"
+        );
+    }
+
+    #[test_case(HistorySource::Auto, AUTO_SOURCE ; "its own history")]
+    #[test_case(HistorySource::All, ALL_SOURCE ; "every branch")]
+    #[test_case(HistorySource::Ref(BRANCH.to_owned()), BRANCH ; "one branch")]
+    fn a_source_menu_starts_on_the_history_the_graph_walks(current: HistorySource, expected: &str) {
+        let menu = Menu::for_source(ANYWHERE, vec![BRANCH.to_owned()], &current);
+
+        let chosen = menu.selected().expect(RULE_PICKED);
+        assert_eq!(menu.label(chosen), expected, "{WRONG_ITEMS}");
+    }
+
+    #[test]
+    fn a_source_menu_lists_only_so_many_branches() {
+        let branches = (0..MAX_SOURCE_BRANCHES * 2)
+            .map(|index| format!("{BRANCH}{index}"))
+            .collect();
+
+        let menu = Menu::for_source(ANYWHERE, branches, &HistorySource::Auto);
+
+        assert_eq!(
+            actions(&menu).len(),
+            MAX_SOURCE_BRANCHES + 2,
+            "{WRONG_ITEMS}"
         );
     }
 }
