@@ -9,6 +9,7 @@ import { getNonce } from "get-nonce"
 import { watchEditorSelection } from "@/chat/cite-source"
 import { minimap, minimapHighlight } from "./minimap"
 import { useMinimap } from "./minimap-setting"
+import { stickyScroll } from "./sticky-scroll"
 
 const minimapSlot = new Compartment()
 
@@ -69,7 +70,7 @@ export default function CodeEditor(props: Props) {
           ".cm-cursor": { borderLeftColor: "var(--foreground)" },
           "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
           "&.cm-focused": { outline: "none" },
-        }), syntax.of([]), minimapSlot.of([]),
+        }), syntax.of([]), minimapSlot.of([]), stickyScroll,
       ],
     }) })
     view.current = editor

@@ -14,6 +14,9 @@ const DISK_TIMEOUT = 20_000
 const TREE_ROW_HEIGHT = 24
 const TOUCH_ROW_HEIGHT = 44
 const LONG_FILE_LINES = 400
+const STICKY_BODY_LINES = 120
+const STICKY_GAP_LINES = 10
+const STICKY_HEADERS = ["mod outer {", "impl Thing {", "fn method(&self) {"]
 const exec = promisify(execFile)
 
 test("edit, watch, resolve a conflict, search, stage, commit with hooks, and review diffs", async ({ page }, info) => {
@@ -28,6 +31,8 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await writeFile(join(root, "ignored.txt"), "hidden by default\n")
   await writeFile(join(root, "image.bin"), new Uint8Array([0, 1, 2, 3]))
   await writeFile(join(root, "long.ts"), Array.from({ length: LONG_FILE_LINES }, (_, index) => `export const line${index + 1} = ${index + 1}`).join("\n"))
+  const indented = (indent: string, count: number, line: (index: number) => string) => Array.from({ length: count }, (_, index) => `${indent}${line(index + 1)}\n`).join("")
+  await writeFile(join(root, "sticky.rs"), `mod outer {\n${indented("    ", STICKY_GAP_LINES, index => `// outer ${index}`)}    impl Thing {\n${indented("        ", STICKY_GAP_LINES, index => `// thing ${index}`)}        fn method(&self) {\n${indented("            ", STICKY_BODY_LINES, index => `work(${index});`)}        }\n    }\n}\n`)
   await git("init", "-b", "workbench-test")
   await git("config", "user.name", "Workbench test")
   await git("config", "user.email", "workbench@example.invalid")
@@ -195,6 +200,41 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
     await expect(minimap).toHaveCount(0)
     await toggle.click()
     await expect(minimap).toBeVisible()
+  }
+  await page.goto(`${session}?panel=files&file=sticky.rs:100`)
+  const stickyEditor = page.getByRole("textbox", { name: "Editor for sticky.rs", exact: true })
+  await expect(stickyEditor.locator(".cm-activeLine")).toContainText("work(77)")
+  const stickyView = page.locator(".cm-editor", { has: stickyEditor })
+  const band = stickyView.locator(".cm-sticky-band")
+  const pinned = band.locator(".cm-sticky-text")
+  await expect(pinned).toHaveText(STICKY_HEADERS)
+  await expect(pinned.first().locator("span[class]").first()).toHaveText("mod")
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-workbench-sticky.png`), animations: "disabled" })
+  const stickyScroller = stickyView.locator(".cm-scroller")
+  const belowBand = () => stickyView.evaluate(view => {
+    const line = view.querySelector(".cm-activeLine")!.getBoundingClientRect()
+    const pinnedBand = view.querySelector(".cm-sticky-band")!
+    const bottom = pinnedBand.hasAttribute("hidden") ? view.querySelector(".cm-scroller")!.getBoundingClientRect().top : pinnedBand.getBoundingClientRect().bottom
+    return line.top >= bottom - 1
+  })
+  await pinned.nth(1).click()
+  await expect(stickyEditor.locator(".cm-activeLine")).toHaveText(STICKY_HEADERS[1])
+  await expect(pinned).toHaveText(STICKY_HEADERS.slice(0, 1))
+  await expect.poll(belowBand).toBe(true)
+  await page.goto(`${session}?panel=files&file=sticky.rs:100`)
+  await expect(pinned).toHaveText(STICKY_HEADERS)
+  await pinned.nth(2).click()
+  await expect(stickyEditor.locator(".cm-activeLine")).toHaveText(STICKY_HEADERS[2])
+  await expect(pinned).toHaveText(STICKY_HEADERS.slice(0, 2))
+  await page.keyboard.press("ArrowUp")
+  await expect(stickyEditor.locator(".cm-activeLine")).toHaveText(`// thing ${STICKY_GAP_LINES}`)
+  await expect.poll(belowBand).toBe(true)
+  if (!phone) {
+    const before = await stickyScroller.evaluate(element => element.scrollTop)
+    const pinnedBox = (await band.boundingBox())!
+    await page.mouse.move(pinnedBox.x + pinnedBox.width / 2, pinnedBox.y + pinnedBox.height / 2)
+    await page.mouse.wheel(0, pinnedBox.height * 4)
+    await expect.poll(() => stickyScroller.evaluate(element => element.scrollTop)).toBeGreaterThan(before)
   }
   await showFiles()
   await tree.getByRole("treeitem", { name: "image.bin", exact: true }).click()

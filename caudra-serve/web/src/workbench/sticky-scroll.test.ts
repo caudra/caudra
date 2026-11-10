@@ -1,0 +1,82 @@
+import { expect, test } from "bun:test"
+import { ensureSyntaxTree } from "@codemirror/language"
+import { css } from "@codemirror/lang-css"
+import { javascript } from "@codemirror/lang-javascript"
+import { json } from "@codemirror/lang-json"
+import { markdown } from "@codemirror/lang-markdown"
+import { python } from "@codemirror/lang-python"
+import { rust } from "@codemirror/lang-rust"
+import { EditorState, type Extension } from "@codemirror/state"
+
+import { maxStickyLines, scopes, stickyLayout, type Placement, type Scope } from "./sticky-scroll"
+
+const PARSE_TIMEOUT_MS = 5_000
+const LINE_HEIGHT = 10
+const NESTED_RUST = "mod outer {\n    impl Thing {\n        fn method(&self) {\n            work();\n        }\n    }\n}\nfn one() {}\n"
+const NESTED: Scope[] = [{ line: 1, end: 30, depth: 0 }, { line: 2, end: 20, depth: 1 }, { line: 3, end: 10, depth: 2 }]
+
+function parsed(doc: string, language: Extension): EditorState {
+  const state = EditorState.create({ doc, extensions: language })
+  ensureSyntaxTree(state, state.doc.length, PARSE_TIMEOUT_MS)
+  return state
+}
+
+function lineRange(state: EditorState, first: number, last: number): [number, number] {
+  return [state.doc.line(first).from, state.doc.line(last).to]
+}
+
+test.each<[string, string, Extension, Scope[]]>([
+  ["nested rust items, leaving out a one-line function", NESTED_RUST, rust(),
+    [{ line: 1, end: 6, depth: 0 }, { line: 2, end: 5, depth: 1 }, { line: 3, end: 4, depth: 2 }]],
+  ["a typescript class method, a const arrow function and an interface, but not a plain object",
+    "export class Shape {\n  area(): number {\n    return 1\n  }\n}\nconst handler = () => {\n  run()\n}\ninterface Point {\n  x: number\n}\nconst plain = {\n  a: 1,\n}\n",
+    javascript({ typescript: true }),
+    [{ line: 1, end: 4, depth: 0 }, { line: 2, end: 3, depth: 1 }, { line: 6, end: 7, depth: 0 }, { line: 9, end: 10, depth: 0 }]],
+  ["an object method passed to a call", "view({ handle(event) {\n    run(event)\n  },\n})\n", javascript(),
+    [{ line: 1, end: 2, depth: 0 }]],
+  ["a decorated python method pinned on its def line", "class Shape:\n    @cached\n    def area(self):\n        return 1\n", python(),
+    [{ line: 1, end: 4, depth: 0 }, { line: 3, end: 4, depth: 1 }]],
+  ["a css rule inside a media query", "@media (min-width: 1px) {\n  .a {\n    color: red;\n  }\n}\n", css(),
+    [{ line: 1, end: 4, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
+  ["nested multi-line json keys", "{\n  \"outer\": {\n    \"inner\": [\n      1\n    ]\n  },\n  \"flat\": 1\n}\n", json(),
+    [{ line: 2, end: 5, depth: 0 }, { line: 3, end: 4, depth: 1 }]],
+  ["markdown sections closed by a sibling heading", "# One\n\n## Two\n\n### Three\ntext\n## Four\ntext\n", markdown(),
+    [{ line: 1, end: 9, depth: 0 }, { line: 3, end: 6, depth: 1 }, { line: 5, end: 6, depth: 2 }, { line: 7, end: 9, depth: 1 }]],
+  ["a definition on its parent's line, whose children move up", "mod a { impl B {\n    fn f() {\n        x();\n    }\n} }\n", rust(),
+    [{ line: 1, end: 4, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
+  ["plain text", "fn f() {\n    x();\n}\n", [], []],
+])("scopes of %s", (_, doc, language, expected) => {
+  const state = parsed(doc, language)
+  expect(scopes(state, 0, state.doc.length)).toEqual(expected)
+})
+
+test.each<[string, string, Extension, [number, number], number[]]>([
+  ["rust inside the innermost function", NESTED_RUST, rust(), [4, 4], [1, 2, 3]],
+  ["rust below every definition", NESTED_RUST, rust(), [8, 9], []],
+  ["markdown inside a nested section", "# One\n\n## Two\n\n### Three\ntext\n## Four\ntext\n", markdown(), [6, 6], [1, 3, 5]],
+])("scopes overlapping a range of %s include its enclosing scopes", (_, doc, language, [first, last], lines) => {
+  const state = parsed(doc, language)
+  expect(scopes(state, ...lineRange(state, first, last)).map(scope => scope.line)).toEqual(lines)
+})
+
+const geometry = (top: number) => ({ top, lineHeight: LINE_HEIGHT, lineTop: (line: number) => (line - 1) * LINE_HEIGHT, lineBottom: (line: number) => line * LINE_HEIGHT })
+
+test.each<[string, Scope[], number, number, Placement]>([
+  ["nothing before anything scrolls", NESTED, 0, 5, { lines: [], shift: 0 }],
+  ["one header scrolled off", [{ line: 1, end: 20, depth: 0 }, { line: 10, end: 15, depth: 1 }], 10, 5, { lines: [1], shift: 0 }],
+  ["three nested headers", NESTED, 15, 5, { lines: [1, 2, 3], shift: 0 }],
+  ["no more headers than the cap", NESTED, 15, 2, { lines: [1, 2], shift: 0 }],
+  ["a scope ending inside its slot slides up", NESTED, 75, 5, { lines: [1, 2, 3], shift: -5 }],
+  ["a scope ending exactly at its slot's bottom", NESTED, 70, 5, { lines: [1, 2, 3], shift: 0 }],
+  ["a scope whose end passed its slot", NESTED, 91, 5, { lines: [1, 2], shift: 0 }],
+])("the band pins %s", (_, candidates, top, max, expected) => {
+  expect(stickyLayout(candidates, geometry(top), max)).toEqual(expected)
+})
+
+test.each<[string, number, number]>([
+  ["a tall editor", 600, 5],
+  ["a short editor, to a third of its height", 90, 3],
+  ["an editor shorter than three lines", 20, 0],
+])("%s pins up to its cap", (_, height, max) => {
+  expect(maxStickyLines(height, LINE_HEIGHT)).toBe(max)
+})

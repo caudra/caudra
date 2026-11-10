@@ -1,0 +1,287 @@
+import type { EditorState, Extension } from "@codemirror/state"
+import { EditorView, ViewPlugin, type PluginValue, type ViewUpdate } from "@codemirror/view"
+import { highlightingFor, language, syntaxTree } from "@codemirror/language"
+import type { SyntaxNode } from "@lezer/common"
+import { highlightTree } from "@lezer/highlight"
+
+const MAX_STICKY_LINES = 5
+/** The band never covers more than this share of the editor's height. */
+const MAX_BAND_SHARE = 1 / 3
+/** A last line holding only closing brackets ends the scope on the line before it, as in VS Code. */
+const CLOSING_LINE = /^[\s)\]}>;,]*$/
+const HEADING = /^(?:ATX|Setext)Heading(\d)$/
+const INDENT = /^\s*/
+/** A header must scroll this far above its slot to pin, so a line placed exactly at its slot
+ * does not pin on a fractional scroll position. */
+const SUBPIXEL = 1
+
+/** A definition or section: its 1-based header line, the last line it keeps its header pinned
+ * through, and how many definitions enclose it. */
+export type Scope = { line: number; end: number; depth: number }
+/** The header lines pinned at the top, outermost first, and how far the last one has slid up. */
+export type Placement = { lines: number[]; shift: number }
+/** Heights in document coordinates. `top` is the document height at the top of the editor. */
+export type Geometry = { top: number; lineHeight: number; lineTop: (line: number) => number; lineBottom: (line: number) => number }
+
+type Rule = (node: SyntaxNode) => boolean
+
+const FUNCTION_VALUES = new Set(["ArrowFunction", "FunctionExpression", "ClassExpression", "ParamList"])
+const always: Rule = () => true
+const holdsFunction: Rule = node => {
+  for (let child = node.firstChild; child; child = child.nextSibling) if (FUNCTION_VALUES.has(child.name)) return true
+  return false
+}
+const rules = (rule: Rule, ...names: string[]) => names.map(name => [name, rule] as const)
+
+const SCRIPT = new Map([
+  ...rules(always, "FunctionDeclaration", "ClassDeclaration", "MethodDeclaration", "InterfaceDeclaration", "EnumDeclaration", "NamespaceDeclaration", "TypeAliasDeclaration"),
+  ...rules(holdsFunction, "VariableDeclaration", "PropertyDeclaration", "Property"),
+])
+/** The syntax nodes that pin their first line, by the name of the editor's language. */
+const DEFINITIONS: ReadonlyMap<string, ReadonlyMap<string, Rule>> = new Map([
+  ["javascript", SCRIPT],
+  ["typescript", SCRIPT],
+  ["rust", new Map(rules(always, "FunctionItem", "ImplItem", "TraitItem", "StructItem", "EnumItem", "UnionItem", "ModItem"))],
+  ["python", new Map(rules(always, "FunctionDefinition", "ClassDefinition"))],
+  ["css", new Map(rules(always, "RuleSet", "MediaStatement", "SupportsStatement", "KeyframesStatement"))],
+  ["json", new Map(rules(always, "Property"))],
+])
+
+/** The scopes that overlap positions `from` to `to`, in document order. A scope must span more
+ * than one line, and one that starts on its parent's line is left out. */
+export function scopes(state: EditorState, from: number, to: number): Scope[] {
+  const name = state.facet(language)?.name
+  if (name === "markdown") return sections(state, from, to)
+  const definitions = name === undefined ? undefined : DEFINITIONS.get(name)
+  if (!definitions) return []
+  const { doc } = state
+  const found: Scope[] = []
+  const open: { to: number; line: number }[] = []
+  syntaxTree(state).iterate({ from, to, enter: node => {
+    if (!definitions.get(node.name)?.(node.node)) return
+    while (open.length && open[open.length - 1].to <= node.from) open.pop()
+    const line = doc.lineAt(node.from).number
+    const last = doc.lineAt(Math.max(node.from, node.to - 1)).number
+    if (last <= line || open.at(-1)?.line === line) return
+    found.push({ line, end: CLOSING_LINE.test(doc.line(last).text) ? last - 1 : last, depth: open.length })
+    open.push({ to: node.to, line })
+  } })
+  return found
+}
+
+/** Markdown sections: each heading runs to the line before the next heading of its level or
+ * higher, and nests under the headings of lower levels before it. */
+function sections(state: EditorState, from: number, to: number): Scope[] {
+  const { doc } = state
+  const first = doc.lineAt(from).number
+  const last = doc.lineAt(to).number
+  const all: Scope[] = []
+  const open: { level: number; scope: Scope }[] = []
+  for (let node = syntaxTree(state).topNode.firstChild; node; node = node.nextSibling) {
+    const level = HEADING.exec(node.name)?.[1]
+    if (!level) continue
+    const line = doc.lineAt(node.from).number
+    while (open.length && open[open.length - 1].level >= Number(level)) open.pop()!.scope.end = line - 1
+    const scope = { line, end: doc.lines, depth: open.length }
+    all.push(scope)
+    open.push({ level: Number(level), scope })
+  }
+  return all.filter(scope => scope.end > scope.line && scope.line <= last && scope.end >= first)
+}
+
+/** Which candidates stick, following VS Code: the scope at depth `d` takes the slot `d` lines
+ * below the top once its header has scrolled above that slot, until its end passes it. A scope
+ * ending inside its slot slides the last line up. */
+export function stickyLayout(candidates: readonly Scope[], geometry: Geometry, max: number): Placement {
+  const { top, lineHeight, lineTop, lineBottom } = geometry
+  const lines: number[] = []
+  let shift = 0
+  for (const scope of candidates) {
+    if (lines.length >= max) break
+    const slot = top + scope.depth * lineHeight
+    const endBottom = lineBottom(scope.end)
+    if (slot - lineTop(scope.line) < SUBPIXEL || slot > endBottom) continue
+    lines.push(scope.line)
+    if (slot + lineHeight > endBottom) shift = endBottom - slot - lineHeight
+  }
+  return { lines, shift }
+}
+
+/** How many headers may pin in an editor `height` pixels tall. */
+export function maxStickyLines(height: number, lineHeight: number): number {
+  return Math.min(MAX_STICKY_LINES, Math.floor(height * MAX_BAND_SHARE / lineHeight))
+}
+
+type Measured = { placement: Placement; lineHeight: number; gutter: number; indent: number; width: number }
+
+class StickyScroll implements PluginValue {
+  readonly view: EditorView
+  readonly dom = document.createElement("div")
+  readonly band = document.createElement("div")
+  readonly measure = { key: this, read: () => this.read(), write: (measured: Measured | null) => this.write(measured) }
+  shown: number[] = []
+  height = 0
+  lineHeight = 0
+  dirty = true
+  jump: { anchor: number; slot: number } | null = null
+
+  constructor(view: EditorView) {
+    this.view = view
+    this.dom.className = "cm-sticky-scroll"
+    this.dom.setAttribute("aria-hidden", "true")
+    this.band.className = "cm-sticky-band"
+    this.band.hidden = true
+    this.dom.append(this.band)
+    this.band.addEventListener("mousedown", this.press)
+    view.scrollDOM.addEventListener("scroll", this.schedule, { passive: true })
+    view.scrollDOM.prepend(this.dom)
+    this.schedule()
+  }
+
+  update(update: ViewUpdate) {
+    if (update.docChanged || update.transactions.some(transaction => transaction.reconfigured)
+      || syntaxTree(update.state) !== syntaxTree(update.startState)) this.dirty = true
+    this.schedule()
+  }
+
+  destroy() {
+    this.view.scrollDOM.removeEventListener("scroll", this.schedule)
+    this.dom.remove()
+  }
+
+  schedule = () => this.view.requestMeasure(this.measure)
+
+  /** The document height at the top of the editor. */
+  visibleTop(): number {
+    return this.view.scrollDOM.getBoundingClientRect().top - this.view.documentTop
+  }
+
+  read(): Measured | null {
+    const { view } = this
+    const scroller = view.scrollDOM
+    const lineHeight = view.defaultLineHeight
+    if (!scroller.clientHeight || !lineHeight) return null
+    const top = this.visibleTop()
+    const max = maxStickyLines(scroller.clientHeight, lineHeight)
+    const { doc } = view.state
+    const block = (line: number) => view.lineBlockAt(doc.line(line).from)
+    const candidates = scopes(view.state, view.lineBlockAtHeight(top).from, view.lineBlockAtHeight(top + max * lineHeight).to)
+    const placement = stickyLayout(candidates, { top, lineHeight, lineTop: line => block(line).top, lineBottom: line => block(line).bottom }, max)
+    const line = view.contentDOM.querySelector(".cm-line")
+    return {
+      placement, lineHeight,
+      gutter: scroller.querySelector<HTMLElement>(":scope > .cm-gutters")?.offsetWidth ?? 0,
+      indent: view.contentDOM.getBoundingClientRect().left - scroller.getBoundingClientRect().left + (line ? parseFloat(getComputedStyle(line).paddingLeft) : 0),
+      width: scroller.clientWidth,
+    }
+  }
+
+  write(measured: Measured | null) {
+    if (!measured) return
+    const { placement: { lines, shift }, lineHeight, gutter, indent, width } = measured
+    this.lineHeight = lineHeight
+    this.height = lines.length ? lines.length * lineHeight + shift : 0
+    this.band.hidden = !lines.length
+    this.band.style.width = `${width}px`
+    this.band.style.height = `${this.height}px`
+    if (this.dirty || lines.join(" ") !== this.shown.join(" ")) {
+      this.dirty = false
+      this.shown = lines
+      this.band.replaceChildren(...lines.map(line => this.row(line)))
+    }
+    const rows = [...this.band.children] as HTMLElement[]
+    rows.forEach((row, index) => {
+      const [number, text] = row.children as HTMLCollectionOf<HTMLElement>
+      row.style.height = `${lineHeight}px`
+      row.style.zIndex = String(rows.length - index)
+      row.style.transform = index === rows.length - 1 && shift ? `translateY(${shift}px)` : ""
+      number.style.width = `${gutter}px`
+      text.style.paddingLeft = `${Math.max(indent - gutter, 0)}px`
+    })
+  }
+
+  /** A pinned header: its line number, then its text in the editor's syntax colors. */
+  row(number: number): HTMLElement {
+    const { state } = this.view
+    const line = state.doc.line(number)
+    const row = document.createElement("div")
+    row.className = "cm-sticky-line"
+    row.dataset.line = String(number)
+    const gutter = document.createElement("div")
+    gutter.className = "cm-sticky-gutter"
+    gutter.textContent = String(number)
+    const text = document.createElement("div")
+    text.className = "cm-sticky-text"
+    text.style.tabSize = String(state.tabSize)
+    let at = line.from
+    const put = (to: number, classes: string) => {
+      if (to <= at) return
+      const piece = state.doc.sliceString(at, to)
+      if (classes) {
+        const span = document.createElement("span")
+        span.className = classes
+        span.textContent = piece
+        text.append(span)
+      } else text.append(piece)
+      at = to
+    }
+    highlightTree(syntaxTree(state), { style: tags => highlightingFor(state, tags) }, (from, to, classes) => {
+      put(from, "")
+      put(Math.min(to, line.to), classes)
+    }, line.from, line.to)
+    put(line.to, "")
+    row.append(gutter, text)
+    return row
+  }
+
+  /** Shows the header's line just below the headers that still pin above it, and puts the
+   * cursor at its first character. */
+  press = (event: MouseEvent) => {
+    const row = event.target instanceof Element ? event.target.closest<HTMLElement>(".cm-sticky-line") : null
+    if (event.button !== 0 || !row) return
+    event.preventDefault()
+    const { view } = this
+    const number = Number(row.dataset.line)
+    const line = view.state.doc.line(number)
+    const anchor = line.from + INDENT.exec(line.text)![0].length
+    this.jump = { anchor, slot: this.shown.indexOf(number) }
+    view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: "start" }) })
+    view.focus()
+  }
+
+  /** Scrolls a pressed header's line to its slot once the editor has laid it out, which a
+   * scroll by the cursor's coordinates would miss by the space above the text in its line. */
+  reveal(head: number): boolean {
+    const jump = this.jump
+    this.jump = null
+    if (jump?.anchor !== head) return false
+    const { scrollDOM } = this.view
+    scrollDOM.scrollTop += this.view.lineBlockAt(head).top - this.visibleTop() - jump.slot * this.lineHeight
+    return true
+  }
+}
+
+const plugin = ViewPlugin.fromClass(StickyScroll)
+
+const theme = EditorView.theme({
+  ".cm-sticky-scroll": { position: "sticky", top: 0, left: 0, width: 0, height: 0, flex: "none", alignSelf: "flex-start", zIndex: 300 },
+  ".cm-sticky-band": {
+    position: "absolute", top: 0, left: 0, overflow: "hidden", cursor: "pointer",
+    boxShadow: "0 1px 0 var(--border), 0 4px 6px -4px color-mix(in srgb, var(--foreground) 30%, transparent)",
+  },
+  ".cm-sticky-line": { position: "relative", display: "flex", backgroundColor: "var(--background)" },
+  ".cm-sticky-gutter": {
+    flex: "none", boxSizing: "border-box", padding: "0 3px 0 5px", textAlign: "right",
+    color: "var(--muted-foreground)", backgroundColor: "var(--muted)",
+  },
+  ".cm-sticky-text": { flex: "1", minWidth: 0, whiteSpace: "pre", overflow: "hidden", textOverflow: "ellipsis" },
+  "@media (hover: hover)": { ".cm-sticky-line:hover .cm-sticky-text": { backgroundColor: "var(--accent)" } },
+})
+
+/** Pins the headers of the definitions and Markdown sections around the top of the editor, as
+ * VS Code's sticky scroll does. Clicking a header shows its line. */
+export const stickyScroll: Extension = [
+  plugin, theme,
+  EditorView.scrollMargins.of(view => ({ top: view.plugin(plugin)?.height ?? 0 })),
+  EditorView.scrollHandler.of((view, range) => view.plugin(plugin)?.reveal(range.head) ?? false),
+]
