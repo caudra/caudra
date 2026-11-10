@@ -1417,6 +1417,7 @@ mod background_runtime {
     use crate::app::mode::PlanState;
     use crate::app::queue::GOAL_SET;
     use crate::app::queue::{MODE_DECISION_PENDING, SubmissionEffect};
+    use crate::app::restart::INTERRUPTED_NOTICE;
     use crate::app::tasks::TaskActivity;
     use crate::chat::Chat;
     use crate::components::goal_panel::{PanelAction, PanelCommand};
@@ -3648,7 +3649,19 @@ mod background_runtime {
         (app, handles, request, resumed, tab)
     }
 
+    const ONE_NOTICE: &str =
+        "a turn the session resumed on its own shows no second interruption to continue";
     const RESUMED_TURN_UNSTOPPED: &str = "Esc stops a turn the session resumed on its own";
+
+    #[test]
+    fn a_turn_the_session_resumed_leaves_nothing_to_continue() {
+        smol::block_on(bounded(async {
+            let (mut app, _handles, _request, _resumed, _tab) = reopened_resuming().await;
+
+            assert!(!shown(&mut app, INTERRUPTED_NOTICE), "{ONE_NOTICE}");
+            assert!(app.interrupted.is_none(), "{ONE_NOTICE}");
+        }));
+    }
 
     #[test]
     fn esc_stops_a_turn_the_session_resumed() {
