@@ -9,6 +9,7 @@ const EDGE_INSET = 12
 const LINES = ["export const one = 1", "export const two = 2", "export const three = 3", ""].join("\n")
 const THIRD_LINE = "export const three = 3"
 const FIRST_CELL = { x: 4, y: 4 }
+const PRINTED_PATH = "a.ts:3"
 const exec = promisify(execFile)
 
 interface Runtime {
@@ -110,7 +111,8 @@ test("caudra open and a ctrl-clicked path open the file beside the terminal at i
   await expect(fileTab(page, "a.ts")).toHaveCount(0)
 
   await page.locator(".xterm-helper-textarea").focus()
-  await run(page, "clear; printf 'a.ts:3\\n'")
+  await run(page, `clear; printf '${PRINTED_PATH}\\n'`)
+  await expect(page.locator(".xterm-rows > div").first()).toHaveText(PRINTED_PATH)
   const screen = (await page.getByTestId("terminal-screen").locator(".xterm-screen").boundingBox())!
   await page.keyboard.down("Control")
   await page.mouse.move(screen.x + FIRST_CELL.x, screen.y + FIRST_CELL.y)
