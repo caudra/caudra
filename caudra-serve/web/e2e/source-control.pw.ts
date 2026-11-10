@@ -19,6 +19,8 @@ const HOSTED_REMOTE = "https://github.com/example/demo.git"
 const OPEN_ON_HOST = "Open on github.com"
 const SHALLOW_DEPTH = "2"
 const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
+const EDGE_COMMIT = "Add b"
+const NOT_CLONED = "(not in this shallow clone)"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -80,6 +82,7 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   const staged = page.getByRole("region", { name: "Staged Changes", exact: true })
   await changes.getByRole("button", { name: "Stage c.ts", exact: true }).click()
   await expect(staged.getByRole("button", { name: "Unstage c.ts", exact: true })).toBeVisible()
+  await expect(staged).toBeVisible()
   await message.fill(COMMITTED)
   await message.press("Control+Enter")
   await expect.poll(() => git("log", "-1", "--format=%s"), { timeout: GIT_TIMEOUT }).toBe(COMMITTED)
@@ -250,16 +253,25 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   expect(errors).toEqual([])
 })
 
-test("a shallow clone notes where its history ends, and Fetch More brings the rest", async ({ page }, info) => {
+test("a shallow clone notes where its history ends, its edge commit links no parent, and Fetch More brings the rest", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`scm-origin-${info.project.name}`)
   const clone = `${root}-shallow`
   await exec("git", ["clone", "-q", "--depth", SHALLOW_DEPTH, `file://${root}`, clone], { env: runtime.env })
   const session = await signIn(page, runtime, clone)
-  await page.goto(`${session}?panel=changes`)
 
+  const commits = await openGraph(page, session)
+  await commits.getByRole("row", { name: EDGE_COMMIT, exact: true }).click()
+  await commits.focus()
+  await page.keyboard.press("Enter")
+  await expect(page.getByTestId("commit-tab").filter({ hasText: EDGE_COMMIT })).toHaveAttribute("aria-selected", "true")
+  const header = page.locator('header[aria-label="Commit"]').filter({ visible: true })
+  await expect(header).toContainText(NOT_CLONED)
+  await expect(header.getByRole("button", { name: /^Open parent / })).toHaveCount(0)
+
+  await page.goto(`${session}?panel=changes`)
   const sidebarGraph = page.getByRole("tree", { name: "Commit graph" })
-  const notice = page.getByRole("note").filter({ hasText: SHALLOW_NOTICE })
+  const notice = page.getByRole("note").filter({ hasText: SHALLOW_NOTICE }).filter({ visible: true })
   await expect(notice).toBeVisible()
   await expect(sidebarGraph.getByRole("treeitem", { name: "Initial commit", exact: true })).toHaveCount(0)
   await notice.getByRole("button", { name: "Fetch More", exact: true }).click()

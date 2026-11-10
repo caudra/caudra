@@ -324,6 +324,14 @@ impl Repo {
         self.open()?.is_shallow().map_err(read_error)
     }
 
+    /// Whether commit `id` sits at a shallow clone's edge, its parents never
+    /// fetched.
+    pub fn boundary(&self, id: &str) -> Result<bool, ScmError> {
+        let id = ObjectId::from_hex(id.as_bytes()).map_err(read_error)?;
+        let edge = self.open()?.shallow_commits().map_err(read_error)?;
+        Ok(edge.is_some_and(|edge| edge.contains(&id)))
+    }
+
     pub fn head_label(&self) -> Option<String> {
         head_label(&self.open().ok()?)
     }

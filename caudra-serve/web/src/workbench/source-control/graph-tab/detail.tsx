@@ -17,6 +17,8 @@ import { Badge, CommitFileMenu, OpenFileAction, sum } from "../graph/row"
 import type { GraphItem } from "../graph/use-graph"
 
 const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
+/** What a parent past a shallow clone's edge reads, in place of a link. */
+export const NOT_CLONED = "(not in this shallow clone)"
 
 type Detail = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; detail: RangeFiles }
 
@@ -106,10 +108,7 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
         </dd>
         {commit.parents.length > 0 && <>
           <dt className="text-muted-foreground">{commit.parents.length === 1 ? "Parent" : "Parents"}</dt>
-          <dd className="flex flex-wrap items-center gap-1">{commit.boundary
-            ? <>{commit.parents.map(parent => <code key={parent} className="font-mono text-muted-foreground" title={parent}>{parent.slice(0, SHORT_HASH)}</code>)}
-              <span className="text-muted-foreground">(not in this shallow clone)</span></>
-            : commit.parents.map(parent => <button key={parent} className="rounded font-mono text-primary hover:underline" aria-label={`Select parent ${parent.slice(0, SHORT_HASH)}`} onClick={() => select(parent)}>{parent.slice(0, SHORT_HASH)}</button>)}</dd>
+          <dd className="flex flex-wrap items-center gap-1"><Parents parents={commit.parents} boundary={commit.boundary} verb="Select" go={select} /></dd>
         </>}
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
@@ -117,6 +116,17 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
       {files}
     </div>
   </section>
+}
+
+type ParentsProps = { parents: string[]; boundary: boolean; verb: string; go: (id: string) => void }
+
+/** A commit's parents as links, or as plain hashes past a shallow clone's edge. */
+export function Parents({ parents, boundary, verb, go }: ParentsProps) {
+  if (boundary) return <>
+    {parents.map(parent => <code key={parent} className="font-mono text-muted-foreground" title={parent}>{parent.slice(0, SHORT_HASH)}</code>)}
+    <span className="text-muted-foreground">{NOT_CLONED}</span>
+  </>
+  return parents.map(parent => <button key={parent} className="rounded font-mono text-primary hover:underline" aria-label={`${verb} parent ${parent.slice(0, SHORT_HASH)}`} title={parent} onClick={() => go(parent)}>{parent.slice(0, SHORT_HASH)}</button>)
 }
 
 export function FileStats({ stats }: { stats: RangeFiles["files"][number]["stats"] }) {

@@ -12,6 +12,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, GitGraph, GitStatus } from "../../schema"
 import { mountSourceControl, unmountAll } from "../testing"
+import { NOT_CLONED } from "./detail"
 import GraphTab, { GRAPH_SPLIT } from "."
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -181,7 +182,7 @@ test("a shallow history ends in a notice, and its edge commit's parent reads as 
 
   expect(grid().querySelector('[role="note"]')!.textContent).toContain("History is shallow: older commits were not cloned")
   await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
-  expect(details()!.textContent).toContain("(not in this shallow clone)")
+  expect(details()!.textContent).toContain(NOT_CLONED)
   expect(details()!.querySelector('[aria-label^="Select parent"]')).toBeNull()
 })
 

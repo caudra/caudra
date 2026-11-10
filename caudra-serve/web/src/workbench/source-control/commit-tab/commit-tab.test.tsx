@@ -12,6 +12,7 @@ import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "../../schema"
+import { NOT_CLONED } from "../graph-tab/detail"
 import CommitTab from "."
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -37,6 +38,7 @@ const DETAIL: CommitDetail = {
   ],
   truncated: false,
   web_url: PAGE,
+  boundary: false,
 }
 const RENAME_TITLE = "src/old.ts → src/new.ts"
 
@@ -146,6 +148,13 @@ test("a parent opens in a commit tab of its own", async () => {
 
   const parent = { kind: "commit" as const, ...WORKTREE, id: PARENT }
   expect(store.getState().center.tabs[tabId(parent)]).toEqual(parent)
+})
+
+test("a parent past a shallow clone's edge is no link and says so", async () => {
+  await mount({ ...DETAIL, boundary: true })
+
+  expect(header().querySelector(`button[aria-label="Open parent ${PARENT.slice(0, 7)}"]`)).toBeNull()
+  expect(header().textContent).toContain(NOT_CLONED)
 })
 
 test("Open on the code host opens the commit's page in a new window", async () => {

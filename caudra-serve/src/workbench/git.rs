@@ -117,6 +117,9 @@ pub(super) struct CommitDetail {
     pub truncated: bool,
     /// The commit's page on the code host the upstream remote lives on.
     pub web_url: Option<String>,
+    /// Whether the commit sits at a shallow clone's edge, its parents never
+    /// fetched.
+    pub boundary: bool,
 }
 
 #[derive(Deserialize)]
@@ -304,6 +307,7 @@ pub(super) async fn commit_detail(
             files: commit_files(listed.files),
             truncated: listed.truncated,
             web_url: repo.web_remote()?.map(|web| web.commit_url(&commit.id)),
+            boundary: repo.boundary(&commit.id)?,
             commit,
         }))
     })

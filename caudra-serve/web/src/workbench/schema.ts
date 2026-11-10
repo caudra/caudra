@@ -55,7 +55,7 @@ const changedFiles = {
   })),
   truncated: z.boolean(),
 }
-export const commitDetailSchema = z.strictObject({ ...commitFields, refs: z.array(refSchema), ...changedFiles, web_url: z.string().nullable() })
+export const commitDetailSchema = z.strictObject({ ...commitFields, refs: z.array(refSchema), ...changedFiles, web_url: z.string().nullable(), boundary: z.boolean() })
 export const rangeSchema = z.strictObject(changedFiles)
 export const stashesSchema = z.strictObject({
   stashes: z.array(z.strictObject({

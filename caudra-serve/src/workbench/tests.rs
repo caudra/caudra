@@ -1099,8 +1099,17 @@ fn a_shallow_clone_fetches_its_history_a_few_commits_or_all_at_once(_: ()) {
         (graph["shallow"].as_bool().unwrap(), boundaries)
     };
 
+    let head = fixture.head();
+    let commit_boundary = || {
+        fixture.json(&format!("git/commit?id={head}"))["boundary"]
+            .as_bool()
+            .unwrap()
+    };
+
     assert_eq!(edge(&fixture.json("git/graph")), (true, vec![true]));
+    assert!(commit_boundary());
     fixture.ok("git/fetch", json!({"deepen": 2}));
+    assert!(!commit_boundary());
     assert_eq!(
         edge(&fixture.json("git/graph")),
         (true, vec![false, false, true])
@@ -2039,7 +2048,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
             upstream: Some(upstream.clone()),
         },
         "refs": RefsReply { refs: Refs { branches: vec![RefTarget { name: MAIN.to_owned(), target: commit.id.clone() }], remotes: vec![RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }], tags: vec![], current: Some(MAIN.to_owned()) }, upstream: Some(upstream), remote_names: vec![ORIGIN.to_owned()] },
-        "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false, web_url: Some(format!("{HOSTED_COMMITS}{}", "a".repeat(40))) },
+        "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false, web_url: Some(format!("{HOSTED_COMMITS}{}", "a".repeat(40))), boundary: true },
         "range": RangeReply { files: vec![CommitFile { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 1, deletions: 1 }) }], truncated: true },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
         "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, unified: None },

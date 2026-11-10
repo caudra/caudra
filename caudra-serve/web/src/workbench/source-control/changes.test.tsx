@@ -85,6 +85,19 @@ test("staged files, then changes with untracked files among them; an empty merge
   expect(changes.querySelector('[aria-label="Discard notes.txt"]')).not.toBeNull()
 })
 
+test("each group's region is a box as tall as its rows, below the one before it", async () => {
+  await mount(STATUS)
+
+  const px = (element: Element, property: "top" | "height") => parseFloat((element as HTMLElement).style[property])
+  const [staged, changes] = [region("Staged Changes")!, region("Changes")!]
+  for (const section of [staged, changes]) {
+    const rows = [...section.children]
+    expect(px(section, "height")).toBe(rows.reduce((sum, row) => sum + px(row, "height"), 0))
+    expect(px(rows[0]!, "top")).toBe(0)
+  }
+  expect(px(changes, "top")).toBe(px(staged, "top") + px(staged, "height"))
+})
+
 test("changes show in folders unless the stored view is a list", async () => {
   const folder = () => region("Changes")!.querySelector('button[aria-expanded][title="src/app"]')
   await mount(STATUS)

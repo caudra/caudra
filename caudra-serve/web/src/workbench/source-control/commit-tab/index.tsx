@@ -8,7 +8,6 @@ import { Button } from "@/components/ui/button"
 import { DiffBody, useFileDiff } from "../../diff-body"
 import type { HostedWorkbench } from "../../editors"
 import { HostedTab } from "../../hosted-tab"
-import { SHORT_HASH } from "../../model"
 import { useOpenInTab } from "../../open"
 import type { CommitDetail } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
@@ -20,7 +19,7 @@ import { copy, fileCommands, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
 import { Badge, sum } from "../graph/row"
-import { FileStats, Linked } from "../graph-tab/detail"
+import { FileStats, Linked, Parents } from "../graph-tab/detail"
 
 /** The height a file's diff holds before it renders, per changed line, up to `MAX_PLACEHOLDER_LINES`. */
 const LINE_PX = 20
@@ -77,8 +76,7 @@ function CommitHeader({ detail, openParent, showInGraph }: { detail: CommitDetai
       </dd>
       {detail.parents.length > 0 && <>
         <dt className="text-muted-foreground">{detail.parents.length === 1 ? "Parent" : "Parents"}</dt>
-        <dd className="flex flex-wrap items-center gap-2">{detail.parents.map(parent =>
-          <button key={parent} className="rounded font-mono text-primary hover:underline" aria-label={`Open parent ${parent.slice(0, SHORT_HASH)}`} title={parent} onClick={() => openParent(parent)}>{parent.slice(0, SHORT_HASH)}</button>)}</dd>
+        <dd className="flex flex-wrap items-center gap-2"><Parents parents={detail.parents} boundary={detail.boundary} verb="Open" go={openParent} /></dd>
       </>}
     </dl>
     {detail.refs.length > 0 && <div className="flex flex-wrap gap-1">{detail.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={paint("current")} />)}</div>}

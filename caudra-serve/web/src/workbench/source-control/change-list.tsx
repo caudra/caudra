@@ -117,19 +117,22 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
     <div ref={top}>{head}</div>
     <div className="relative" style={{ height: virtualizer.getTotalSize() }} tabIndex={activeShown || lines.length === 0 ? undefined : 0}
       onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}>
-      {sections.map(({ group, items }) => <section key={group} aria-label={GROUPS.find(({ key }) => key === group)!.label}>
-        {items.map(item => {
-          const line = lines[item.index]!
-          const row = {
-            index: item.index, style: { top: item.start - margin, height: rowHeight }, tabbable: item.index === activeIndex, busy,
-            onKeyDown: (event: KeyboardEvent) => onKeyDown(event, item.index), onFocus: () => setActive(line.key),
-            toggle: () => toggle(line), stage: () => stageLine(line), discard: () => discardLine(line),
-          }
-          return line.kind === "group"
-            ? <GroupHeader key={line.key} line={line} {...row} />
-            : <ChangeItem key={line.key} line={line} {...row} open={(pin?: boolean) => openDiff(line, pin)} openFile={() => reveal(line)} />
-        })}
-      </section>)}
+      {sections.map(({ group, items }) => {
+        const start = items[0]!.start
+        return <section key={group} aria-label={GROUPS.find(({ key }) => key === group)!.label} className={LINE} style={{ top: start - margin, height: items.at(-1)!.end - start }}>
+          {items.map(item => {
+            const line = lines[item.index]!
+            const row = {
+              index: item.index, style: { top: item.start - start, height: rowHeight }, tabbable: item.index === activeIndex, busy,
+              onKeyDown: (event: KeyboardEvent) => onKeyDown(event, item.index), onFocus: () => setActive(line.key),
+              toggle: () => toggle(line), stage: () => stageLine(line), discard: () => discardLine(line),
+            }
+            return line.kind === "group"
+              ? <GroupHeader key={line.key} line={line} {...row} />
+              : <ChangeItem key={line.key} line={line} {...row} open={(pin?: boolean) => openDiff(line, pin)} openFile={() => reveal(line)} />
+          })}
+        </section>
+      })}
     </div>
   </div>
 }
