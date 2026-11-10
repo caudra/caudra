@@ -306,8 +306,8 @@ pub(crate) async fn close_attached(state: SessionState, release: LeaseRelease) {
 }
 
 /// Stops the session a tab's slot runs, letting go of its lease as `release` says, and tells
-/// the server how it went. `closed` goes once the server was told the slot closed, or once
-/// `within` passed while it still stops.
+/// the server how it went. `closed` goes once the server was told the slot closed, or, unless
+/// the close awaits the lease, once `within` passed while it still stops.
 pub(crate) fn spawn_tab_close(
     events: Sender<Incoming>,
     state: SessionState,
@@ -316,13 +316,14 @@ pub(crate) fn spawn_tab_close(
     incarnation: Incarnation,
     closed: Sender<()>,
 ) {
+    let awaited = matches!(release, LeaseRelease::Awaited);
     smol::spawn(async move {
         let of = CloseOf {
             session: state.id(),
             incarnation,
         };
         match close_releasing(state, within, release).await {
-            outcome @ Closed::StillStopping(_) => {
+            outcome @ Closed::StillStopping(_) if !awaited => {
                 drop(closed);
                 report_closed(events, of, outcome).await;
             }

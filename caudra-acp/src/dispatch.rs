@@ -527,11 +527,10 @@ impl Server {
                     Reopen::Load => {
                         return self.replay_active(caller, sid, cwd);
                     }
-                    Reopen::Resume => {
-                        let unsent = state.outbound.join(connection);
+                    Reopen::Resume => state.outbound.join_served(connection).map(|unsent| {
                         cancel_unsent(state, &unsent);
-                        Ok(resume_for(leaves_notice)(state, self.model_specs.get()))
-                    }
+                        resume_for(leaves_notice)(state, self.model_specs.get())
+                    }),
                 };
                 let reopened = result.is_ok();
                 connection.respond(caller.request, result);
@@ -683,10 +682,7 @@ impl Server {
                 if reading.belongs_to(&state.outbound) && !self.stopping =>
             {
                 result.and_then(|ReplaySnapshot { updates, through }| {
-                    let unsent =
-                        state
-                            .outbound
-                            .attach_snapshot(&connection, &session, updates, through)?;
+                    let unsent = reading.attach(&connection, &session, updates, through)?;
                     cancel_unsent(state, &unsent);
                     let mut response = load_response(state, self.model_specs.get());
                     if let Some(queue) = queue
