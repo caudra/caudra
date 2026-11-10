@@ -2292,6 +2292,11 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::WorkbenchSourceControl,
     },
     Keybind {
+        label: KeyLabel::Single(wb::FETCH_MORE.label),
+        description: "Fetch older history a shallow clone is missing",
+        context: KeybindContext::WorkbenchSourceControl,
+    },
+    Keybind {
         label: KeyLabel::Single(wb::PULL.label),
         description: "Pull the upstream, fast-forward only",
         context: KeybindContext::WorkbenchSourceControl,

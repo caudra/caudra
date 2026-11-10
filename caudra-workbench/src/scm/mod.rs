@@ -57,6 +57,8 @@ const MAX_WARNINGS: usize = 4;
 const EMPTY_COMMIT: &str = "no files changed";
 /// What an expanded commit says when its walk hit the per-commit cap.
 const CUT_SHORT: &str = "more files not listed";
+/// What the graph says after the last commit of a shallow clone's history.
+const SHALLOW: &str = "history is shallow: older commits were not cloned";
 /// Commits a local graph reads at a time.
 const GRAPH_PAGE: usize = 200;
 /// How close to the end of the loaded graph the cursor or the scroll gets
@@ -1518,6 +1520,9 @@ impl Scm {
                 }
             });
         }
+        if self.history.ends_shallow() {
+            rows.push(Row::Note(SHALLOW));
+        }
         (rows, dirs)
     }
 
@@ -1857,6 +1862,7 @@ fn commit_scope(id: &str) -> String {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
 
     use gix::actor::SignatureRef;
     use gix::objs::Tree;
@@ -1872,8 +1878,8 @@ mod tests {
 
     use super::{
         CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GRAPH_PAGE,
-        GitMark, History, HistoryCommit, HistorySource, MIN_ID_PREFIX, NO_MATCH, Row, Scm, Section,
-        Upstream,
+        GitMark, History, HistoryCommit, HistorySource, MIN_ID_PREFIX, NO_MATCH, Row, SHALLOW, Scm,
+        Section, Upstream,
     };
 
     /// Oldest first. Two answer to [`FIX`], whatever the case.
@@ -3038,6 +3044,29 @@ mod tests {
 
         assert_eq!(scm.source(), &source, "{WRONG_SOURCE}");
         scm.log().iter().any(|commit| commit.summary == TOPIC_WORK)
+    }
+
+    #[test_case(Some("1") => Some(Row::Note(SHALLOW)) ; "a shallow clone says where its history ends")]
+    #[test_case(None => Some(Row::Commit(1)) ; "a full clone ends at its first commit")]
+    fn the_graph_ends_with_a_note_at_a_shallow_edge(depth: Option<&str>) -> Option<Row> {
+        let (origin, _) = committed([BASE.to_owned(), MINE.to_owned()]);
+        let clone = TempDir::new().expect("a directory");
+        let url = format!("file://{}", origin.path().display());
+        let mut args = vec!["clone", "-q", url.as_str(), "."];
+        if let Some(depth) = depth {
+            args.extend(["--depth", depth]);
+        }
+        let cloned = Command::new("git")
+            .args(&args)
+            .current_dir(clone.path())
+            .status()
+            .expect("git runs");
+        assert!(cloned.success(), "{GRAPH_SHAPE}");
+        let mut scm = Scm::default();
+
+        scm.open(clone.path());
+
+        scm.rows(Section::Graph).last().copied()
     }
 
     /// A graph of two commits, each having touched the same folder, with

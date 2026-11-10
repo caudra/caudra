@@ -2,6 +2,7 @@
 //! to [`ops`] on a thread of its own, and what git said lands for the next
 //! tick to report.
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -24,10 +25,14 @@ const FAILED: &str = " failed: ";
 /// Between what an operation did and the last line git wrote about it.
 const SAID: &str = ": ";
 const WORKER_GONE: &str = "the worker stopped before git answered";
+/// How many more commits Fetch More brings in behind a shallow clone's edge.
+const FETCH_MORE_COMMITS: NonZeroU32 = NonZeroU32::new(100).unwrap();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteOp {
     Fetch,
+    /// Fetches older history past a shallow clone's edge.
+    FetchMore,
     Pull,
     Push,
 }
@@ -36,6 +41,7 @@ impl RemoteOp {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Fetch => "Fetch",
+            Self::FetchMore => "Fetch More",
             Self::Pull => "Pull",
             Self::Push => "Push",
         }
@@ -45,6 +51,7 @@ impl RemoteOp {
     pub const fn running(self) -> &'static str {
         match self {
             Self::Fetch => "Fetching\u{2026}",
+            Self::FetchMore => "Fetching older history\u{2026}",
             Self::Pull => "Pulling\u{2026}",
             Self::Push => "Pushing\u{2026}",
         }
@@ -53,6 +60,7 @@ impl RemoteOp {
     const fn done(self) -> &'static str {
         match self {
             Self::Fetch => "Fetched",
+            Self::FetchMore => "Fetched older history",
             Self::Pull => "Pulled",
             Self::Push => "Pushed",
         }
@@ -63,6 +71,14 @@ impl RemoteOp {
     fn run(self, repo: &Repo, runner: &dyn Runner) -> Result<GitOutput, OpsError> {
         match self {
             Self::Fetch => ops::fetch(repo, runner, FetchRequest::default()),
+            Self::FetchMore => ops::fetch(
+                repo,
+                runner,
+                FetchRequest {
+                    deepen: Some(FETCH_MORE_COMMITS),
+                    ..FetchRequest::default()
+                },
+            ),
             Self::Pull => ops::pull(
                 repo,
                 runner,

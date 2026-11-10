@@ -186,6 +186,7 @@ pub const SEARCH_NEXT: Bind = bind!(KeyCode::Char('n'), NONE, "N");
 pub const SEARCH_PREVIOUS: Bind = bind!(KeyCode::Char('N'), KeyModifiers::SHIFT, "Shift+N");
 pub const GRAPH_SOURCE: Bind = bind!(KeyCode::Char('b'), NONE, "B");
 pub const FETCH: Bind = bind!(KeyCode::Char('f'), NONE, "F");
+pub const FETCH_MORE: Bind = bind!(KeyCode::Char('F'), KeyModifiers::SHIFT, "Shift+F");
 pub const PULL: Bind = bind!(KeyCode::Char('p'), NONE, "P");
 pub const PUSH: Bind = bind!(KeyCode::Char('P'), KeyModifiers::SHIFT, "Shift+P");
 
@@ -295,6 +296,7 @@ const SOURCE_CONTROL_BINDS: &[Bind] = &[
     SEARCH_PREVIOUS,
     GRAPH_SOURCE,
     FETCH,
+    FETCH_MORE,
     PULL,
     PUSH,
 ];

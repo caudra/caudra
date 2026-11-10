@@ -1261,6 +1261,9 @@ impl Workbench {
                 }
                 None => "back",
             };
+            if self.scm.history().ends_shallow() {
+                offered.push((keys::FETCH_MORE, "fetch more"));
+            }
             offered.extend([
                 (keys::GRAPH_SOURCE, "source"),
                 (keys::FETCH, "fetch"),

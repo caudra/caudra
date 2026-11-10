@@ -3903,6 +3903,7 @@ impl Workbench {
         }
         for (bind, op) in [
             (keys::FETCH, RemoteOp::Fetch),
+            (keys::FETCH_MORE, RemoteOp::FetchMore),
             (keys::PULL, RemoteOp::Pull),
             (keys::PUSH, RemoteOp::Push),
         ] {
@@ -5234,7 +5235,7 @@ mod tests {
         tab_at, toggle_at, visible_range,
     };
     use crate::{ResourceEntry, SearchMatch, SearchResult};
-    use caudra_files::scm::ops::{Ran, Runner};
+    use caudra_files::scm::ops::{NOT_SHALLOW, Ran, Runner};
     use caudra_workspace::{
         ResourceId, ResourceKind, ScmChangeKind, ScmCommit, ScmDiffTarget, ScmRepository,
         ScmRepositoryRevisions, ScmRevision, ScmSide, ScmStatusEntry, WorkspaceError,
@@ -7653,6 +7654,18 @@ mod tests {
             git.asked()[0].contains(&SET_UPSTREAM.to_owned()),
             "an unpublished branch is pushed by publishing it"
         );
+    }
+
+    #[test]
+    fn fetch_more_on_a_complete_history_says_so_without_running_git() {
+        let git = FakeGit::answering(true);
+        let (_dir, mut workbench) = published(&git);
+
+        workbench.handle_key(press(keys::FETCH_MORE));
+
+        let report = landed_report(&mut workbench);
+        assert!(report.contains(NOT_SHALLOW), "{NOT_REPORTED}: {report}");
+        assert!(git.asked().is_empty(), "{WRONG_GIT}");
     }
 
     #[test]

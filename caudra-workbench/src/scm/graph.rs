@@ -70,6 +70,9 @@ pub struct History {
     upstream: Option<Upstream>,
     /// Where the next page of a local history starts.
     next: Option<usize>,
+    /// Whether the repository is a shallow clone, its history cut off at the
+    /// clone's edge.
+    shallow: bool,
 }
 
 impl History {
@@ -112,6 +115,7 @@ impl History {
     pub fn extend(&mut self, page: GraphPage) {
         self.upstream = page.upstream;
         self.next = page.history.next;
+        self.shallow = page.history.shallow;
         for entry in page.history.commits {
             let mut commit = entry.commit;
             commit.id.truncate(ID_LENGTH);
@@ -140,6 +144,12 @@ impl History {
 
     pub fn len(&self) -> usize {
         self.commits.len()
+    }
+
+    /// Whether every page is loaded and the last one ends at a shallow
+    /// clone's edge, the older commits never fetched.
+    pub fn ends_shallow(&self) -> bool {
+        self.shallow && self.next.is_none()
     }
 
     pub fn refs(&self, commit: usize) -> &[Ref] {
