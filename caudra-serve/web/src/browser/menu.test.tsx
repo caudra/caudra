@@ -10,7 +10,9 @@ import type { Project } from "@/projects/api"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, useApp, type AppStore } from "@/store"
 import type { BrowserTab } from "./page"
-import { SendTo, useSendTarget } from "./send-to"
+import { BROWSER_MENU, BrowserMenu, type MenuAction } from "./menu"
+import type { ViewerKind } from "./schema"
+import { useSendTarget } from "./send-to"
 import { attachmentsWaiting } from "./target"
 
 const ROOT = "/work/app"
@@ -30,16 +32,26 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
+  for (const spy of [chooseView, findPorts, openDevtools]) spy.mockClear()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
+
+const NO_DEVTOOLS = "DevTools is unavailable here."
+const chooseView = mock((_kind: ViewerKind) => undefined)
+const findPorts = mock(() => undefined)
+const openDevtools = mock(() => undefined)
+const ACTIONS: MenuAction[] = [
+  { label: "Local ports…", unavailable: null, run: findPorts },
+  { label: "DevTools", unavailable: NO_DEVTOOLS, run: openDevtools }
+]
 
 function Harness() {
   const tab = useApp((state) => state.center.tabs[ID]) as BrowserTab
   const sendTarget = useSendTarget(tab)
   return (
     <>
-      <SendTo id={ID} tab={tab} {...sendTarget} />
+      <BrowserMenu id={ID} tab={tab} sendTarget={sendTarget} view="dom" chooseView={chooseView} actions={ACTIONS} />
       <output>{sendTarget.target?.id}</output>
     </>
   )
@@ -76,20 +88,41 @@ async function mount() {
   return { store, newSession, target: () => container.querySelector("output")!.textContent }
 }
 
-async function choose(name: string) {
-  const trigger = document.querySelector<HTMLElement>('[aria-label^="Send to"]')!
-  await act(async () => trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
-  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitem"]')].find(
+const sendTo = () => document.querySelector<HTMLElement>('[aria-label^="Send to"]')!
+
+async function openMenu() {
+  const menu = document.querySelector<HTMLElement>(`[aria-label="${BROWSER_MENU}"]`)!
+  await act(async () => menu.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
+}
+
+function menuItem(name: string) {
+  return [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitem"]')].find(
     (node) => node.getAttribute("aria-label") === name || node.textContent?.startsWith(name)
   )
+}
+
+async function select(item: HTMLElement) {
+  await act(async () => item.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })))
+}
+
+async function openSendTo() {
+  await openMenu()
+  await act(async () => sendTo().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowRight" })))
+}
+
+async function choose(name: string) {
+  await openSendTo()
+  const item = menuItem(name)
   expect(item).toBeDefined()
-  await act(async () => item!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })))
+  await select(item!)
 }
 
 test("a browser tab follows the open chat until a session is chosen for it", async () => {
   const { store, target } = await mount()
   expect(target()).toBe(OPEN.id)
-  expect(document.querySelector('[aria-label^="Send to"]')!.getAttribute("aria-label")).toBe(`Send to ${OPEN.title}`)
+  await openSendTo()
+  expect(sendTo().getAttribute("aria-label")).toBe(`Send to ${OPEN.title}`)
+  await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" })))
 
   await choose(OTHER.title)
   expect(target()).toBe(OTHER.id)
@@ -124,4 +157,25 @@ test("New session starts a chat in the project and follows it", async () => {
   await choose(`New session in ${PROJECT.name}`)
   expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined]])
   expect(store.getState().center.tabs[ID]).toEqual(TAB)
+})
+
+test("the browser menu switches the view", async () => {
+  await mount()
+  await openMenu()
+  expect(menuItem("DOM view")!.getAttribute("aria-checked")).toBe("true")
+  await select(menuItem("Screencast")!)
+  expect(chooseView.mock.calls).toEqual([["screencast"]])
+})
+
+test("a menu action runs, and one that cannot act names why instead", async () => {
+  await mount()
+  await openMenu()
+  const devtools = menuItem("DevTools")!
+  expect(devtools.getAttribute("aria-disabled")).toBe("true")
+  expect(document.getElementById(devtools.getAttribute("aria-describedby")!)!.textContent).toBe(NO_DEVTOOLS)
+  await select(devtools)
+  expect(openDevtools).not.toHaveBeenCalled()
+  await openMenu()
+  await select(menuItem("Local ports…")!)
+  expect(findPorts).toHaveBeenCalledTimes(1)
 })

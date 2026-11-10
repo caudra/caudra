@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
+import { KeyboardIcon } from "lucide-react"
+import { useTouchTargets } from "@/hooks/use-mobile"
 import { AreaSelect, type AreaControl } from "./area-select"
 import type { Frame } from "./client"
 import {
@@ -55,6 +57,7 @@ export default function Screencast({
   area
 }: BrowserViewProps) {
   const grabbing = grab?.on ?? false
+  const touch = useTouchTargets()
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const keyboard = useRef<HTMLTextAreaElement>(null)
@@ -278,26 +281,6 @@ export default function Screencast({
         event.clipboardData.setData("text/plain", selectionRef.current)
       }}
     >
-      <div className="browser-view-tools">
-        <span>
-          {focused
-            ? "Keyboard captured. Press Escape twice to release it."
-            : "Click the page to interact"}
-        </span>
-        <button
-          className="browser-button"
-          disabled={!enabled}
-          onClick={() => {
-            flushSync(() => setMobileKeyboard(true))
-            keyboard.current?.focus({ preventScroll: true })
-          }}
-        >
-          Keyboard
-        </button>
-        <button className="browser-button" disabled={!focused} onClick={release}>
-          Release keyboard
-        </button>
-      </div>
       <div ref={stage} className="browser-stage">
         <canvas
           ref={canvas}
@@ -325,6 +308,31 @@ export default function Screencast({
               }
             }
           />
+        )}
+        {focused && (
+          <p className="browser-stage-hint browser-keyboard-hint" role="status">
+            Keyboard captured. Press Escape twice to release it.
+            <button
+              className="browser-button"
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={release}
+            >
+              Release keyboard
+            </button>
+          </p>
+        )}
+        {touch && !mobileKeyboard && (
+          <button
+            className="browser-button browser-keyboard-button"
+            disabled={!enabled}
+            onClick={() => {
+              flushSync(() => setMobileKeyboard(true))
+              keyboard.current?.focus({ preventScroll: true })
+            }}
+          >
+            <KeyboardIcon />
+            Keyboard
+          </button>
         )}
         {cursor && (
           <div className="browser-agent-action" role="status">

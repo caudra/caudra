@@ -1,0 +1,94 @@
+import { useId } from "react"
+import { EllipsisVerticalIcon } from "lucide-react"
+import type { TabId } from "@/center/model"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from "@/components/ui/dropdown-menu"
+import { MachineName } from "@/nodes/machine"
+import { sayUnavailable } from "./control"
+import type { BrowserTab } from "./page"
+import type { ViewerKind } from "./schema"
+import { SendToMenu, type SendTarget } from "./send-to"
+
+export const BROWSER_MENU = "Browser menu"
+const VIEWS: [ViewerKind, string][] = [
+  ["dom", "DOM view"],
+  ["screencast", "Screencast"]
+]
+
+/** A menu entry that cannot always act. */
+export type MenuAction = { label: string; unavailable: string | null; run: () => void }
+
+type Props = {
+  id: TabId
+  tab: BrowserTab
+  sendTarget: SendTarget
+  view: ViewerKind
+  chooseView: (kind: ViewerKind) => void
+  actions: MenuAction[]
+}
+
+/** The browser tab's ⋮ menu: where Grab and Screenshot send, the view, and the less used tools. */
+export function BrowserMenu({ id, tab, sendTarget, view, chooseView, actions }: Props) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger className="browser-button" aria-label={BROWSER_MENU} title={BROWSER_MENU}>
+        <EllipsisVerticalIcon />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-64">
+        <DropdownMenuLabel className="flex min-w-0 items-center gap-1">
+          <span className="truncate">{sendTarget.project?.name ?? tab.project}</span>
+          <MachineName node={tab.node} />
+          <span className="ml-auto shrink-0">Experimental</span>
+        </DropdownMenuLabel>
+        <SendToMenu id={id} tab={tab} {...sendTarget} />
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel>View</DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={view}
+          onValueChange={(value) => chooseView(value === "screencast" ? "screencast" : "dom")}
+        >
+          {VIEWS.map(([kind, label]) => (
+            <DropdownMenuRadioItem key={kind} value={kind}>
+              {label}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        {actions.map((action) => (
+          <ActionItem key={action.label} {...action} />
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+/** A menu item that stays focusable while it cannot act and says why when chosen, like `Control`. */
+function ActionItem({ label, unavailable, run }: MenuAction) {
+  const reason = useId()
+  return (
+    <>
+      <DropdownMenuItem
+        className="aria-disabled:opacity-50"
+        aria-disabled={unavailable ? true : undefined}
+        aria-describedby={unavailable ? reason : undefined}
+        title={unavailable ?? undefined}
+        onSelect={() => (unavailable ? sayUnavailable(unavailable) : run())}
+      >
+        {label}
+      </DropdownMenuItem>
+      {unavailable && (
+        <span id={reason} hidden>
+          {unavailable}
+        </span>
+      )}
+    </>
+  )
+}

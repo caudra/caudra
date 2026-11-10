@@ -132,6 +132,7 @@ test("page shortcuts never reach the app, while toolbar keys retain native behav
   const view = mount()
   const appKey = mock(() => {})
   window.addEventListener("keydown", appKey)
+  act(() => view.canvas.focus())
   try {
     act(() =>
       view.keyboard.dispatchEvent(
@@ -284,12 +285,34 @@ test("a second quick click sends a double click, and a drag names its held butto
   ])
 })
 
-test("keyboard controls stay mounted when focus leaves the page", () => {
+const RELEASE = "Release keyboard"
+const KEYBOARD = "Keyboard"
+const buttonNamed = (view: ReturnType<typeof mount>, name: string) =>
+  [...view.container.querySelectorAll("button")].find((button) => button.textContent === name)
+
+test("Release keyboard shows while the page holds the keyboard and takes no focus when pressed", () => {
   const view = mount()
-  const buttons = [...view.container.querySelectorAll("button")]
+  expect(buttonNamed(view, RELEASE)).toBeUndefined()
   act(() => view.canvas.focus())
-  expect([...view.container.querySelectorAll("button")]).toEqual(buttons)
-  act(() => view.canvas.blur())
-  expect([...view.container.querySelectorAll("button")]).toEqual(buttons)
-  expect(buttons.map((button) => button.textContent)).toEqual(["Keyboard", "Release keyboard"])
+  const release = buttonNamed(view, RELEASE)!
+  const press = new PointerEvent("pointerdown", { bubbles: true, cancelable: true })
+  act(() => release.dispatchEvent(press))
+  expect(press.defaultPrevented).toBe(true)
+  act(() => release.click())
+  expect(document.activeElement).not.toBe(view.canvas)
+  expect(buttonNamed(view, RELEASE)).toBeUndefined()
+})
+
+test.each([
+  [false, undefined],
+  [true, KEYBOARD]
+])("a touch screen gets a Keyboard button: %p", (touch, shown) => {
+  const media = spyOn(window, "matchMedia").mockImplementation(
+    (query) => ({ matches: touch, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList
+  )
+  try {
+    expect(buttonNamed(mount(), KEYBOARD)?.textContent).toBe(shown)
+  } finally {
+    media.mockRestore()
+  }
 })

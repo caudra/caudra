@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { ERROR, INFO, LOG_BUTTON, SAVE_BUTTON, WARNING, canvasClick, dragArea, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
+import { ERROR, INFO, LOG_BUTTON, SAVE_BUTTON, WARNING, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -211,16 +211,19 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     const first = sessionOf(page.url())
 
     await openBrowserTab(page, app.url)
-    const sendTo = page.getByRole("button", { name: /^Send to / })
-    await sendTo.click()
+    const browserTab = await page.getByRole("tab", { name: /Grab fixture/, selected: true }).locator("..").getAttribute("data-tab-id")
+    const sendTo = async () => {
+      await (await openBrowserMenu(page)).getByRole("menuitem", { name: /^Send to / }).click()
+    }
+    await sendTo()
     await page.getByRole("menuitem", { name: /^New session in / }).click()
     await expect.poll(() => sessionOf(page.url())).not.toBe(first)
     const second = sessionOf(page.url())
 
-    await sendTo.click()
+    await sendTo()
     await expect(page.getByRole("menuitemradio", { name: /^Open chat/ })).toHaveAttribute("aria-checked", "true")
     await page.locator(`[role="menuitemradio"][data-session-id="${first}"]`).click()
-    await sendTo.click()
+    await sendTo()
     await expect(page.locator(`[role="menuitemradio"][data-session-id="${first}"]`)).toHaveAttribute("aria-checked", "true")
     await page.keyboard.press("Escape")
     expect(sessionOf(page.url())).toBe(second)
@@ -236,7 +239,7 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     await expect(page.getByTestId("attachment-chip").filter({ hasText: "Screenshot of" })).toHaveCount(1)
     await expect(page.getByTestId("context-chip").filter({ hasText: "Screenshot elements" })).toHaveCount(1)
 
-    await page.getByRole("tab", { name: /Grab fixture/ }).click()
+    await page.locator(`[data-tab-id="${browserTab}"] [role="tab"]`).click()
     await expect(page.getByRole("tab", { name: WAITING })).toBeVisible()
     await shot(page, `${info.project.name}-w8a-chat-waiting`)
     await page.goBack()

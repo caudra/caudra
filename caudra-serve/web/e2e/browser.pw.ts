@@ -5,7 +5,7 @@ import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { showScreencast } from "./grab-page"
+import { openBrowserMenu, showScreencast } from "./grab-page"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
 const AGENT_PROTOCOL_VERSION = 2
@@ -22,6 +22,8 @@ const LINE_START = SELECT_LINE_INDENT + 4
 /** Past the line's text and inside its box, so a drag there selects to the end. */
 const LINE_END = SELECT_LINE_INDENT + SELECT_LINE_WIDTH - 10
 const DRAG_STEPS = 5
+/** The desktop toolbar is one row, so the page starts this close below the toolbar's top edge. */
+const TOOLBAR_HEIGHT_LIMIT = 56
 
 interface Runtime {
   binary: string
@@ -191,6 +193,12 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     await address.fill(app.url)
     await address.press("Enter")
     await expect(page.getByRole("tab", { name: /Browser fixture/ })).toBeVisible()
+    if (!phone) {
+      const panel = page.getByRole("region", { name: "Built-in browser" })
+      const top = (await panel.locator(".browser-toolbar").boundingBox())!.y
+      const stage = (await panel.locator(".browser-viewport").boundingBox())!.y
+      expect(stage - top).toBeLessThanOrEqual(TOOLBAR_HEIGHT_LIMIT)
+    }
     await showScreencast(page)
     const canvas = page.getByTestId("browser-canvas")
     await canvasClick(page, 40, 80, phone)
@@ -253,23 +261,26 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
         await touch.detach()
       }
     }
-    await page.getByRole("button", { name: "Local ports", exact: true }).click()
+    await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Local ports…", exact: true }).click()
     await expect(page.getByRole("dialog", { name: "Open a local dev server" })).toContainText(
       `:${new URL(app.url).port}/`
     )
     await page.getByRole("button", { name: "Close", exact: true }).click()
-    await page.getByRole("button", { name: "Hand back to agent" }).click()
+    await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Hand back to agent" }).click()
     const opened = await agent(runtime, { action: "open", url: `${app.url}/agent` })
     const agentTab = page.getByRole("tab", { name: /Browser fixture.*Agent/ })
     await expect(agentTab).toBeVisible()
     await agentTab.click()
     await expect(agentTab).toHaveAttribute("aria-selected", "true")
-    await expect(page.getByText("Agent is using this tab", { exact: true })).toBeVisible()
+    const owner = page.getByTestId("browser-owner")
+    await expect(owner).toHaveText("Agent")
+    await expect(owner).toHaveAttribute("title", "Agent is using this tab")
     await expect(address).toBeDisabled()
     await page.getByRole("button", { name: "Take over", exact: true }).click()
     await expect(address).toBeEnabled()
-    await expect(page.getByText("You control this tab", { exact: true })).toBeVisible()
-    await page.getByRole("button", { name: "Hand back to agent" }).click()
+    await expect(owner).toHaveText("You")
+    await expect(owner).toHaveAttribute("title", "You control this tab")
+    await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Hand back to agent" }).click()
     await agent(runtime, {
       action: "evaluate",
       tab: opened.tab,
@@ -315,8 +326,8 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     })
     await showChat(page)
     await changedTab.click()
-    const devtools = page.getByRole("button", { name: "DevTools", exact: true })
-    await expect(devtools).toBeDisabled()
+    const devtools = (await openBrowserMenu(page)).getByRole("menuitem", { name: "DevTools", exact: true })
+    await expect(devtools).toHaveAttribute("aria-disabled", "true")
     await expect(devtools).toHaveAccessibleDescription(/DevTools is unavailable with headless shell/)
     await devtools.click({ force: true })
     await expect(
@@ -383,8 +394,9 @@ test("full browser DevTools loads inside its opaque sandbox", async ({ page }, i
   await address.fill("data:text/html,<title>DevTools fixture</title>")
   await address.press("Enter")
   await expect(page.getByRole("tab", { name: /DevTools fixture/, selected: true })).toBeVisible()
-  await expect(page.getByRole("button", { name: "DevTools", exact: true })).toBeEnabled()
-  await page.getByRole("button", { name: "DevTools", exact: true }).click()
+  const devtools = (await openBrowserMenu(page)).getByRole("menuitem", { name: "DevTools", exact: true })
+  await expect(devtools).not.toHaveAttribute("aria-disabled", "true")
+  await devtools.click()
   const iframe = page.getByTitle("Browser DevTools")
   await expect(iframe).toHaveAttribute(
     "sandbox",
@@ -404,7 +416,7 @@ test("full browser DevTools loads inside its opaque sandbox", async ({ page }, i
     path: join(process.env.E2E_ARTIFACTS!, `browser-devtools-${info.project.name}.png`),
     animations: "disabled"
   })
-  await page.getByRole("button", { name: "Close DevTools", exact: true }).click()
+  await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Close DevTools", exact: true }).click()
 })
 
 test("a browser running without Chromium's sandbox keeps a warning in the panel", async ({
@@ -501,12 +513,17 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
     await showChat(page)
     await page.locator(`[data-tab-id="${fixtureId}"] [role="tab"]`).click()
     await expect(copy.getByRole("button", { name: "Clicked 1", exact: true })).toBeVisible()
-    await expect(page.getByRole("tab", { name: "DOM (experimental)", exact: true })).toHaveAttribute("aria-selected", "true")
+    const viewChecked = async (name: string) => {
+      await expect((await openBrowserMenu(page)).getByRole("menuitemradio", { name, exact: true })).toBeChecked()
+      await page.keyboard.press("Escape")
+      await expect(page.getByRole("menu", { name: "Browser menu" })).toBeHidden()
+    }
+    await viewChecked("DOM view")
     await address.fill(`${app.url}/not-html`)
     await address.press("Enter")
     await expect(page.getByText("This page is not an HTML document.", { exact: false })).toBeVisible()
     await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-frame", /\d+/)
-    await expect(page.getByRole("tab", { name: "Screencast", exact: true })).toHaveAttribute("aria-selected", "true")
+    await viewChecked("Screencast")
     expect(errors).toEqual([])
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `browser-dom-fallback-${info.project.name}.png`), animations: "disabled" })
   } finally { await app.close() }

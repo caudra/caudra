@@ -3,6 +3,9 @@ import { toast } from "sonner"
 
 const UNAVAILABLE_TOAST = "browser-unavailable"
 
+/** Says why a control cannot act, replacing the reason shown for an earlier press. */
+export const sayUnavailable = (reason: string) => toast(reason, { id: UNAVAILABLE_TOAST })
+
 /** A button that stays focusable while it cannot act, names the reason in its tooltip and
  * description, and says it again when pressed, so a touch user learns it too. */
 export function Control({
@@ -25,7 +28,7 @@ export function Control({
         onClick={(event) => {
           if (!unavailable) return onClick?.(event)
           event.preventDefault()
-          toast(unavailable, { id: UNAVAILABLE_TOAST })
+          sayUnavailable(unavailable)
         }}
       >
         {children}

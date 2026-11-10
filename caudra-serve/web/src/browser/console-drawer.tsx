@@ -1,5 +1,5 @@
-import { useId, useLayoutEffect, useRef, useState } from "react"
-import { ChevronDownIcon, ChevronUpIcon, TerminalIcon } from "lucide-react"
+import { useLayoutEffect, useRef, useState } from "react"
+import { TerminalIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
 import { usePhoneLayout } from "@/hooks/use-mobile"
@@ -29,46 +29,56 @@ type Props = {
   citeBlocked: string | null
 }
 
-export function ConsoleDrawer(props: Props) {
+type Toggle = {
+  /** The id of the drawer the button opens below the page. */
+  id: string
+  open: boolean
+  setOpen: (open: boolean) => void
+}
+
+/** The toolbar button that opens the console, counting its errors and warnings. */
+export function ConsoleButton({ lines, id, open, setOpen }: Pick<Props, "lines"> & Toggle) {
   const phone = usePhoneLayout()
-  const [open, setOpen] = useState(false)
-  const body = useId()
-  const counts = levelCounts(props.lines)
+  const counts = levelCounts(lines)
   const problems = counts.error + counts.warning
   return (
-    <section className="browser-console" aria-label="Console">
-      <button
-        className="browser-console-toggle"
-        aria-expanded={open}
-        aria-controls={open && !phone ? body : undefined}
-        aria-label={`Console, ${plural(counts.error, "error")}, ${plural(counts.warning, "warning")}`}
-        onClick={() => setOpen(!open)}
-      >
-        <TerminalIcon />
-        Console
-        {!!problems && (
-          <Badge variant={counts.error ? "destructive" : "secondary"} data-testid="console-badge">
-            {problems}
-          </Badge>
-        )}
-        {open && !phone ? <ChevronDownIcon /> : <ChevronUpIcon />}
-      </button>
-      {phone ? (
-        <Sheet open={open} onOpenChange={setOpen}>
-          <SheetContent side="bottom" className="browser-console-sheet">
-            <SheetTitle className="px-3 pt-3">Console</SheetTitle>
-            <SheetDescription className="px-3">{SCOPE_NOTE}</SheetDescription>
-            <ConsoleBody {...props} />
-          </SheetContent>
-        </Sheet>
-      ) : (
-        open && (
-          <div id={body} className="browser-console-body">
-            <ConsoleBody {...props} note />
-          </div>
-        )
+    <button
+      className="browser-button"
+      title="Console"
+      aria-expanded={open}
+      aria-controls={open && !phone ? id : undefined}
+      aria-label={`Console, ${plural(counts.error, "error")}, ${plural(counts.warning, "warning")}`}
+      onClick={() => setOpen(!open)}
+    >
+      <TerminalIcon />
+      {!!problems && (
+        <Badge variant={counts.error ? "destructive" : "secondary"} data-testid="console-badge">
+          {problems}
+        </Badge>
       )}
-    </section>
+    </button>
+  )
+}
+
+/** The console's messages: a drawer below the page, or a bottom sheet on a phone. */
+export function ConsoleDrawer({ id, open, setOpen, ...props }: Props & Toggle) {
+  const phone = usePhoneLayout()
+  if (phone)
+    return (
+      <Sheet open={open} onOpenChange={setOpen}>
+        <SheetContent side="bottom" className="browser-console-sheet">
+          <SheetTitle className="px-3 pt-3">Console</SheetTitle>
+          <SheetDescription className="px-3">{SCOPE_NOTE}</SheetDescription>
+          <ConsoleBody {...props} />
+        </SheetContent>
+      </Sheet>
+    )
+  return (
+    open && (
+      <section id={id} className="browser-console" aria-label="Console">
+        <ConsoleBody {...props} note />
+      </section>
+    )
   )
 }
 

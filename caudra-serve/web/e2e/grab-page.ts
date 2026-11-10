@@ -53,9 +53,17 @@ export async function grabFixture() {
   }
 }
 
+/** Opens the browser tab's ⋮ menu and returns it. */
+export async function openBrowserMenu(page: Page) {
+  await page.getByRole("button", { name: "Browser menu", exact: true }).click()
+  const menu = page.getByRole("menu", { name: "Browser menu" })
+  await expect(menu).toBeVisible()
+  return menu
+}
+
 /** Switches the browser tab from the default DOM view to the screencast and waits for a frame. */
 export async function showScreencast(page: Page) {
-  await page.getByRole("tab", { name: "Screencast", exact: true }).click()
+  await (await openBrowserMenu(page)).getByRole("menuitemradio", { name: "Screencast", exact: true }).click()
   await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-frame", /\d+/)
 }
 
