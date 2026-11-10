@@ -1365,7 +1365,7 @@ fn innermost(members: &[CheckoutMember], cwd: &Path) -> Option<usize> {
 
 /// An ID that names a listed path without being one, so an ID can only
 /// select what the listing holds.
-fn path_id(path: &Path) -> String {
+pub(crate) fn path_id(path: &Path) -> String {
     let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
     URL_SAFE_NO_PAD.encode(&digest[..ID_BYTES])
 }

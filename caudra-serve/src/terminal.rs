@@ -41,6 +41,7 @@ use caudra_config::LinkService;
 use caudra_storage::id::CaudraId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
 use caudra_terminal_host::host_pane_variables;
+use caudra_terminal_host::open_file::{OpenFile, TOKEN_VARIABLE};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
@@ -61,7 +62,7 @@ use crate::acp_socket::{
     Handshake, SocketLimits, TOO_MANY_SOCKETS, TicketReply, accept, close_with, refusal_code, send,
     unless_stopped,
 };
-use crate::auth::Principal;
+use crate::auth::{Principal, random_token};
 use crate::link::{ChannelPolicy, PolicyAdmission, spawn_blocking};
 use crate::node::{NodeChanges, NodeState};
 use crate::removals::{Working, judged};
@@ -69,12 +70,15 @@ use crate::roots::Roots;
 
 mod acks;
 mod boundary;
+mod open;
 mod screen;
 
 use acks::{
     Hello, InputSource, InputSources, MAX_CLIENT_ID, Mode, PageControl, PageLink, QUEUED_PONGS,
 };
 use boundary::Boundaries;
+pub(crate) use open::TERMINALS_OFF;
+use open::{Opens, QUEUED_ASKS, Scanner};
 use screen::{Poll, Screen, Syncing};
 
 pub(crate) const TERMINALS_PATH: &str = "/terminals";
@@ -356,6 +360,8 @@ impl RingBuffer {
 struct Output {
     ring: RingBuffer,
     boundaries: Boundaries,
+    /// Reads the requests to open a file, in a terminal a page started.
+    scanner: Option<Scanner>,
     exited: bool,
 }
 
@@ -439,6 +445,7 @@ impl Shared {
             output: Mutex::new(Output {
                 ring: RingBuffer::new(RING_BYTES),
                 boundaries: Boundaries::default(),
+                scanner: None,
                 exited: false,
             }),
             screen: Mutex::new(Drawing {
@@ -470,6 +477,9 @@ impl Shared {
             let mut held = self.output();
             held.ring.push(output);
             held.boundaries.feed(output);
+            if let Some(scanner) = &mut held.scanner {
+                scanner.feed(output);
+            }
             let start = held.ring.start_offset();
             held.boundaries.forget_before(start);
             held.ring.end_offset()
@@ -710,6 +720,11 @@ pub(crate) struct Terminal {
     input: Mutex<Option<mpsc::Sender<Input>>>,
     /// The pages that typed into it.
     sources: InputSources,
+    /// Which of its pages open the files its programs ask for.
+    opens: Arc<Opens>,
+    /// The requests to open a file read from its output, taken by the task
+    /// that resolves them.
+    asks: Mutex<Option<mpsc::Receiver<OpenFile>>>,
     process: Process,
     /// Taken as the terminal closes, which ends the threads that read its
     /// output and write its input: a process that left the terminal's
@@ -745,18 +760,26 @@ impl Terminal {
             pair.master.take_writer().map_err(TerminalRefusal::start)?,
         );
         program.cwd(&cwd);
-        for_a_page(&mut program)?;
+        let token = random_token().map_err(TerminalRefusal::start)?;
+        for_a_page(&mut program, &token)?;
         let shell = pair
             .slave
             .spawn_command(program)
             .map_err(TerminalRefusal::start)?;
         drop(pair.slave);
         let master = Arc::new(Mutex::new(Some(pair.master)));
-        let shared = Arc::new(Shared {
+        let (asks, asked) = mpsc::channel(QUEUED_ASKS);
+        let mut shared = Shared {
             master: Arc::downgrade(&master),
             node,
             ..Shared::new()
-        });
+        };
+        shared
+            .output
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scanner = Some(Scanner::new(token, asks));
+        let shared = Arc::new(shared);
         let (input, inputs) = mpsc::channel(QUEUED_INPUT);
         #[cfg(windows)]
         let process = Process::of(shell.as_ref(), &shared);
@@ -771,6 +794,8 @@ impl Terminal {
             master,
             input: Mutex::new(Some(input)),
             sources: InputSources::default(),
+            opens: Arc::new(Opens::new()),
+            asks: Mutex::new(Some(asked)),
             #[cfg(unix)]
             workers: Mutex::default(),
             closed: AtomicBool::new(false),
@@ -1036,11 +1061,12 @@ fn caudra_resuming(caudra: &FsPath, session: CaudraId) -> CommandBuilder {
     program
 }
 
-/// Sets the terminal type a page draws and the namespace the server
-/// resolved, so a Caudra started there uses the server's directories, and
-/// drops what tells a program it runs in the terminal the server was started
-/// from, which a page is not.
-fn for_a_page(program: &mut CommandBuilder) -> Result<(), TerminalRefusal> {
+/// Sets the terminal type a page draws, the `token` its programs ask the
+/// page to open files with, and the namespace the server resolved, so a
+/// Caudra started there uses the server's directories, and drops what tells
+/// a program it runs in the terminal the server was started from, which a
+/// page is not.
+fn for_a_page(program: &mut CommandBuilder, token: &str) -> Result<(), TerminalRefusal> {
     let environment: Vec<(OsString, OsString)> = env::vars_os()
         .map(|(name, _)| name)
         .chain(program.iter_full_env_as_str().map(|(name, _)| name.into()))
@@ -1055,6 +1081,7 @@ fn for_a_page(program: &mut CommandBuilder) -> Result<(), TerminalRefusal> {
     program.env(TERM_VARIABLE, TERM_VALUE);
     program.env(COLORTERM_VARIABLE, COLORTERM_VALUE);
     program.env(WEB_TERMINAL_VARIABLE, WEB_TERMINAL_ON);
+    program.env(TOKEN_VARIABLE, token);
     program.env(
         NAMESPACE_ENV,
         active_app_dir_name().map_err(TerminalRefusal::start)?,
@@ -1954,6 +1981,9 @@ pub(crate) struct Terminals {
     roots: Option<Arc<Roots>>,
     /// Told as a terminal starts, exits or closes.
     changes: NodeChanges,
+    /// The roots of files outside every listed worktree that terminals
+    /// opened, by the id each was opened by, the newest last.
+    opened_roots: Mutex<VecDeque<(String, PathBuf)>>,
     #[cfg(unix)]
     reaper: Reaper,
     #[cfg(unix)]
@@ -1974,6 +2004,7 @@ impl Default for Terminals {
             caudra: own_executable(),
             roots: None,
             changes: NodeChanges::default(),
+            opened_roots: Mutex::default(),
             #[cfg(unix)]
             reaper: Reaper::default(),
             #[cfg(unix)]
@@ -2332,6 +2363,12 @@ pub(crate) async fn open(
 ) -> Result<(StatusCode, Json<TerminalInfo>), TerminalRefusal> {
     let terminals = Arc::clone(&state.terminals);
     let info = spawn_blocking(move || terminals.start(request)).await??;
+    if let Ok(terminal) = state.terminals.get(info.id)
+        && let Some(asks) = lock(&terminal.asks).take()
+    {
+        let terminal = Arc::downgrade(&terminal);
+        task::spawn(open::serve(Arc::clone(&state), terminal, asks));
+    }
     Ok((StatusCode::CREATED, Json(info)))
 }
 
@@ -2461,8 +2498,9 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     let (pongs, heard) = mpsc::channel(QUEUED_PONGS);
     let (acks, mut acked) = watch::channel((0, Instant::now()));
     let source = terminal.sources.source(&hello.client);
-    let mut link = PageLink::new(&source, heard);
+    let mut link = PageLink::new(&source, heard, terminal.opens.attach(&hello.client));
     let mut typing = Typing {
+        client: hello.client,
         source,
         next: hello.seq,
         pongs,
@@ -2787,6 +2825,7 @@ async fn deliver<S: SocketRead + SocketWrite + Unpin>(
 /// A page's inputs on one socket: the page, and the
 /// number of its next input.
 struct Typing {
+    client: String,
     source: Arc<InputSource>,
     next: u64,
     pongs: mpsc::Sender<f64>,
@@ -2856,6 +2895,7 @@ async fn listen<S: SocketRead + SocketWrite + Unpin>(
                     Ok(None) => continue,
                     Err(()) => return Some(CloseCode::Unsupported),
                 };
+                terminal.opens.typed(&typing.client);
                 let Some(queue) = lock(&terminal.input).clone() else {
                     tracing::debug!(
                         terminal = terminal.id.0,
@@ -3259,6 +3299,8 @@ mod tests {
     use tokio_tungstenite::tungstenite::Error as SocketError;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use caudra_terminal_host::PANE_ENVIRONMENT;
     use portable_pty::ChildKiller;
 
@@ -3310,6 +3352,9 @@ mod tests {
     /// A page the tests name themselves, which no rig socket takes.
     const NAMED_PAGE: &str = "named-page";
     const PING_CLOCK: f64 = 12.5;
+    const OPENED_FILE: &str = "opened.ts";
+    const OPEN_FIELD: &str = "open";
+    const UNKNOWN_WORKTREE: &str = "unknown";
     /// The field only the control frame that says where live output starts has.
     const RESUMED_FIELD: &str = "cursor";
     const UNKNOWN_MODE: &str = "fast";
@@ -4109,7 +4154,7 @@ mod tests {
             };
             let source = InputSources::default().source(NAMED_PAGE);
             let (_pongs, heard) = mpsc::channel(QUEUED_PONGS);
-            let mut link = PageLink::new(&source, heard);
+            let mut link = PageLink::new(&source, heard, Arc::new(Opens::new()).attach(NAMED_PAGE));
             let (_, page) = tokio::join!(
                 pump(
                     &mut sink,
@@ -4236,6 +4281,68 @@ mod tests {
 
         assert!(page.resumed.is_some());
         assert!(page.heard(&json!({ "inputAck": 1 })));
+    }
+
+    /// A program asks with the token its terminal got, once the page that
+    /// typed into it last typed, and only that page opens the file.
+    #[test]
+    fn a_file_a_program_asks_for_opens_in_the_page_that_typed_last() {
+        let rig = Rig::start();
+        fs::write(rig.dir.path().join(OPENED_FILE), "").unwrap();
+        let path = rig
+            .dir
+            .path()
+            .join(OPENED_FILE)
+            .to_string_lossy()
+            .into_owned();
+        let asks = format!(
+            r#"read line; printf '\033]7520;open:token=%s:path=%s:line=3\007' "${TOKEN_VARIABLE}" "{}"; exec cat"#,
+            STANDARD.encode(path)
+        );
+        let id = rig.open(Some(&asks));
+        let mut watching = rig.connect(id, 0);
+        let mut typist = rig.connect(id, 0);
+        rig.type_in(&mut typist, FIRST_LINE);
+        let mut typed = Page::default();
+
+        rig.read_until(&mut typist, &mut typed, |page| {
+            page.notices
+                .iter()
+                .any(|(notice, _)| notice.get(OPEN_FIELD).is_some())
+        });
+        let mut watched = Page::default();
+        for clock in [PING_CLOCK, PING_CLOCK + 1.0] {
+            rig.control(&mut watching, json!({ "ping": clock }));
+            rig.read_until(&mut watching, &mut watched, |page| {
+                page.heard(&json!({ "pong": clock }))
+            });
+        }
+
+        let (opened, _) = typed
+            .notices
+            .iter()
+            .find(|(notice, _)| notice.get(OPEN_FIELD).is_some())
+            .unwrap();
+        assert_eq!(opened[OPEN_FIELD]["path"], OPENED_FILE);
+        assert_eq!(opened[OPEN_FIELD]["loose"], true);
+        assert_eq!(opened[OPEN_FIELD]["line"], 3);
+        assert!(
+            !watched
+                .notices
+                .iter()
+                .any(|(notice, _)| notice.get(OPEN_FIELD).is_some())
+        );
+        let worktree = opened[OPEN_FIELD]["worktree"].as_str().unwrap();
+        let read = format!("/worktrees/{worktree}/read?path={OPENED_FILE}");
+        let unknown = format!("/worktrees/{UNKNOWN_WORKTREE}/read?path={OPENED_FILE}");
+        assert_eq!(
+            rig.api(Method::GET, &self_path(&read), None).status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            rig.api(Method::GET, &self_path(&unknown), None).status,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test]

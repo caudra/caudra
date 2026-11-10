@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::future;
+use std::iter;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::time;
+
+use super::open::{OpenFeed, OpenRefused, OpenTarget};
 
 /// Pages a terminal remembers the inputs of, so a page that reconnects
 /// resends only what the shell did not get.
@@ -62,7 +65,7 @@ pub(super) struct Hello {
 }
 
 /// What the server tells a page beside output.
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Notice {
     /// The last input the shell got.
@@ -71,6 +74,9 @@ pub(super) enum Notice {
     /// input went to the page before this notice.
     EchoAck(u64),
     Pong(f64),
+    /// A program in the terminal asked the page to open this file.
+    Open(OpenTarget),
+    OpenRefused(OpenRefused),
 }
 
 /// When the shell got one page's input.
@@ -186,16 +192,21 @@ pub(super) struct PageLink {
     heard: Vec<f64>,
     /// [`Self::wake`] saw `written` change, which marks it seen.
     fresh: bool,
+    opens: OpenFeed,
+    /// The open [`Self::wake`] took off `opens` for [`Self::due`] to tell.
+    opened: Option<Notice>,
 }
 
 impl PageLink {
-    pub(super) fn new(source: &InputSource, pongs: mpsc::Receiver<f64>) -> Self {
+    pub(super) fn new(source: &InputSource, pongs: mpsc::Receiver<f64>, opens: OpenFeed) -> Self {
         Self {
             written: source.subscribe(),
             echoes: Echoes::default(),
             pongs,
             heard: Vec::new(),
             fresh: false,
+            opens,
+            opened: None,
         }
     }
 
@@ -212,6 +223,8 @@ impl PageLink {
             self.echoes.wrote(written);
         }
         notices.extend(self.echoes.due(now, cursor, end).map(Notice::EchoAck));
+        notices.extend(self.opened.take());
+        notices.extend(iter::from_fn(|| self.opens.try_next()));
         notices
     }
 
@@ -224,6 +237,7 @@ impl PageLink {
                 Err(_) => future::pending().await,
             },
             Some(clock) = self.pongs.recv() => self.heard.push(clock),
+            opened = self.opens.next(), if self.opened.is_none() => self.opened = Some(opened),
             () = async {
                 match deadline {
                     Some(deadline) => time::sleep_until(deadline.into()).await,
@@ -240,6 +254,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::terminal::open::Opens;
 
     const CLIENT: &str = "page-1";
     const OUTPUT_THEN: u64 = 100;
@@ -309,7 +324,7 @@ mod tests {
     fn a_link_acks_the_last_written_input_once_and_answers_pings() {
         let source = InputSource::new();
         let (pongs, heard) = mpsc::channel(QUEUED_PONGS);
-        let mut link = PageLink::new(&source, heard);
+        let mut link = PageLink::new(&source, heard, Arc::new(Opens::new()).attach(CLIENT));
         source.wrote(1);
         source.wrote(2);
         pongs.try_send(CLOCK).unwrap();

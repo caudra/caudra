@@ -6,12 +6,14 @@ mod streams;
 mod tests;
 
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use caudra_config::LinkService;
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::read::SaveError;
 use caudra_files::scm::ops::{OpsError, Refusal};
@@ -24,6 +26,7 @@ use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::{Change, ProjectError, Projects};
 use crate::removals::{Access, Using};
+use crate::terminal::TERMINALS_OFF;
 
 pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
 pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";
@@ -146,22 +149,38 @@ async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admi
         .start()
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STOPPING))?;
     let removals = state.projects.removals();
-    let (_, worktree) = spawn_blocking(move || state.projects.worktree(&id))
+    let root = spawn_blocking(move || worktree_root(&state, &id))
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
     let claim = removals
-        .use_worktree(&worktree.root, access)
+        .use_worktree(&root, access)
         .await
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, BUSY))?;
     spawn_blocking(move || {
         Ok(Admission {
-            root: Root::new(&worktree.root)?,
+            root: Root::new(&root)?,
             _claim: claim,
             _change: change,
         })
     })
     .await
     .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+}
+
+/// The root of the listed worktree `id`, else of the directory a terminal
+/// opened a file in by that id, while the node serves terminals. Blocks.
+fn worktree_root(state: &NodeState, id: &str) -> Result<PathBuf, ApiError> {
+    match state.projects.worktree(id) {
+        Ok((_, worktree)) => Ok(worktree.root),
+        Err(error @ ProjectError::UnknownWorktree(_)) => match state.terminals.opened_root(id) {
+            Some(_) if !state.serves(LinkService::Terminal) => {
+                Err(ApiError::new(StatusCode::FORBIDDEN, TERMINALS_OFF))
+            }
+            Some(root) => Ok(root),
+            None => Err(error.into()),
+        },
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn run<T: Send + 'static>(

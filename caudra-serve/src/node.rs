@@ -225,6 +225,18 @@ pub(crate) struct NodeState {
     pub policy: Option<LiveNodePolicy>,
 }
 
+impl NodeState {
+    pub(crate) fn serves(&self, service: LinkService) -> bool {
+        serves(self.policy.as_ref(), service)
+    }
+}
+
+/// Whether a hub may use `service` now. A node without a policy is the
+/// hub's own, which serves everything.
+fn serves(policy: Option<&LiveNodePolicy>, service: LinkService) -> bool {
+    policy.is_none_or(|policy| policy.in_effect().policy.services.contains(&service))
+}
+
 /// A node in the hub's process: its ACP host and the services over it.
 pub(crate) struct LocalNode {
     host: Arc<dyn AcpConnector>,
@@ -267,10 +279,7 @@ fn services(state: Arc<NodeState>) -> Router {
     let serving = |service: LinkService, routes: Router<Arc<NodeState>>| {
         let policy = state.policy.clone();
         routes.route_layer(middleware::from_fn(move |request: Request, next: Next| {
-            let served = policy
-                .as_ref()
-                .is_none_or(|policy| policy.in_effect().policy.services.contains(&service));
-            served_only(served, service, request, next)
+            served_only(serves(policy.as_ref(), service), service, request, next)
         }))
     };
     let command_line = browser::command_line_routes().route_layer(middleware::from_fn(require_cli));

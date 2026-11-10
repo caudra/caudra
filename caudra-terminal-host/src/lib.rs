@@ -9,6 +9,7 @@ pub mod error;
 pub mod herdr;
 pub mod host;
 pub mod mux;
+pub mod open_file;
 pub mod orca;
 pub mod osc7501;
 pub mod reporter;
