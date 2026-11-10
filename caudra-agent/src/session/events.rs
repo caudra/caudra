@@ -22,6 +22,10 @@ pub const TAB_BACKLOG: BacklogLimits = BacklogLimits {
     ceiling: 1_048_576,
 };
 
+/// What a remote subscriber's link may hold encoded and not yet written, as an ACP connection
+/// may hold unread, before the hub cuts it to a resync.
+pub const NETWORK_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
 /// How many events a native subscription may hold unread before its reader is told it fell
 /// behind, and before the hub stops sending to it so the reader reloads instead.
 #[derive(Debug, Clone)]
@@ -114,11 +118,27 @@ pub enum RemoteEvent {
     Resync { sequence: u64 },
 }
 
+/// An encoded event, whose bytes count against its subscriber's budget until the link wrote
+/// them: until this and every clone of it is dropped.
 #[derive(Debug, Clone)]
 pub struct RemoteEnvelope {
     pub sequence: u64,
     pub epoch: u64,
     pub bytes: Arc<[u8]>,
+    _unwritten: Arc<Unwritten>,
+}
+
+/// Bytes a remote subscriber's link has not written, given back to its budget on drop.
+#[derive(Debug)]
+struct Unwritten {
+    pending: Arc<Mutex<usize>>,
+    bytes: usize,
+}
+
+impl Drop for Unwritten {
+    fn drop(&mut self) {
+        *lock(&self.pending) -= self.bytes;
+    }
 }
 
 /// Writes a nonempty caller-owned wire projection inside the publication boundary.
@@ -240,27 +260,21 @@ impl NativeSubscription {
     }
 }
 
+/// A link's subscription to a session's encoded events. What the link took and has not written
+/// still counts against its budget, so a link that stalls on the network is cut as one that
+/// stops reading is.
 pub struct RemoteSubscription {
     pub snapshot: SessionSnapshot,
-    receiver: Receiver<(RemoteEvent, usize)>,
-    pending_bytes: Arc<Mutex<usize>>,
+    receiver: Receiver<RemoteEvent>,
 }
 
 impl RemoteSubscription {
     pub async fn recv_async(&self) -> Result<RemoteEvent, RecvError> {
-        self.receiver
-            .recv_async()
-            .await
-            .map(|entry| self.received(entry))
+        self.receiver.recv_async().await
     }
 
     pub fn try_recv(&self) -> Result<RemoteEvent, TryRecvError> {
-        self.receiver.try_recv().map(|entry| self.received(entry))
-    }
-
-    fn received(&self, (event, bytes): (RemoteEvent, usize)) -> RemoteEvent {
-        *lock(&self.pending_bytes) -= bytes;
-        event
+        self.receiver.try_recv()
     }
 }
 
@@ -273,7 +287,7 @@ enum Subscriber {
         backlog: Arc<Backlog>,
     },
     Remote {
-        sender: Sender<(RemoteEvent, usize)>,
+        sender: Sender<RemoteEvent>,
         pending_bytes: Arc<Mutex<usize>>,
         budget: usize,
         encoder: Arc<dyn EventEncoder>,
@@ -481,11 +495,10 @@ impl SessionEvents {
         let mut state = lock(&self.0);
         state.prune();
         let (sender, receiver) = flume::unbounded();
-        let pending_bytes = Arc::new(Mutex::new(0));
         if !state.closed {
             state.subscribers.push(Subscriber::Remote {
                 sender,
-                pending_bytes: Arc::clone(&pending_bytes),
+                pending_bytes: Arc::default(),
                 budget: byte_budget,
                 encoder,
             });
@@ -493,7 +506,6 @@ impl SessionEvents {
         RemoteSubscription {
             snapshot: state.snapshot(),
             receiver,
-            pending_bytes,
         }
     }
 
@@ -659,28 +671,31 @@ impl State {
                 if sender.is_disconnected() {
                     return false;
                 }
-                let mut pending = lock(pending_bytes);
-                let Some(bytes) = encode(encoder.as_ref(), &event, budget.saturating_sub(*pending))
-                else {
-                    let _ = sender.send((
-                        RemoteEvent::Resync {
-                            sequence: event.sequence(),
-                        },
-                        0,
-                    ));
+                let encoded = {
+                    let mut pending = lock(pending_bytes);
+                    let encoded = encode(encoder.as_ref(), &event, budget.saturating_sub(*pending));
+                    if let Some(bytes) = &encoded {
+                        *pending += bytes.len();
+                    }
+                    encoded
+                };
+                let Some(bytes) = encoded else {
+                    let _ = sender.send(RemoteEvent::Resync {
+                        sequence: event.sequence(),
+                    });
                     return false;
                 };
-                let len = bytes.len();
-                *pending += len;
+                let unwritten = Arc::new(Unwritten {
+                    pending: Arc::clone(pending_bytes),
+                    bytes: bytes.len(),
+                });
                 sender
-                    .send((
-                        RemoteEvent::Envelope(RemoteEnvelope {
-                            sequence: event.sequence(),
-                            epoch: event.epoch(),
-                            bytes: bytes.into(),
-                        }),
-                        len,
-                    ))
+                    .send(RemoteEvent::Envelope(RemoteEnvelope {
+                        sequence: event.sequence(),
+                        epoch: event.epoch(),
+                        bytes: bytes.into(),
+                        _unwritten: unwritten,
+                    }))
                     .is_ok()
             }
         });
@@ -757,6 +772,11 @@ mod tests {
     const CUT_BELOW_CEILING: &str = "a reader below its ceiling must keep its subscription";
     const LIMITS_LOST: &str = "a resubscription must keep the limits of the one it replaces";
     const BOUNDARY_MISSED: &str = "the snapshot must keep where the main run last ended";
+    /// Room for the longer sequences of later events beside the first event's encoding.
+    const DIGIT_SLACK: usize = 8;
+    const WRITER_CUT: &str = "a link that writes every event it takes must never be cut";
+    const STALLED_LINK_KEPT: &str =
+        "a link holding its budget unwritten must be cut to a resync at the next event";
 
     #[test]
     fn queue_revision_follows_mutations_claims_and_replacement() {
@@ -831,6 +851,14 @@ mod tests {
         Json.encode(&SessionEvent::Envelope(event.clone()), &mut bytes)
             .unwrap();
         bytes.len()
+    }
+
+    fn encoded_len_at(sequence: u64) -> usize {
+        encoded_len(&SequencedEnvelope {
+            sequence,
+            epoch: 0,
+            envelope: Arc::new(envelope(FIRST_RUN)),
+        })
     }
 
     fn envelope(run_id: u64) -> Envelope {
@@ -1120,6 +1148,53 @@ mod tests {
                 RemoteEvent::Envelope(_)
             ));
         }
+    }
+
+    /// A link that takes each event and writes it before the next keeps its whole stream within
+    /// a budget of about one event.
+    #[test]
+    fn a_link_that_writes_what_it_takes_loses_nothing() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let remote = hub.subscribe_remote(encoded_len_at(1) + DIGIT_SLACK, Arc::new(Json));
+        let mut written = Vec::new();
+        for _ in 0..EVENT_COUNT {
+            hub.publish(envelope(FIRST_RUN)).unwrap();
+            match remote.try_recv().unwrap() {
+                RemoteEvent::Envelope(event) => written.push(event.sequence),
+                RemoteEvent::Resync { sequence } => panic!("{WRITER_CUT} at {sequence}"),
+            }
+        }
+        assert_eq!(
+            written,
+            (1..=EVENT_COUNT).collect::<Vec<_>>(),
+            "{WRITER_CUT}"
+        );
+    }
+
+    /// A link that takes events but never writes them, as one stalled on the network, is cut
+    /// to a resync once what it holds unwritten reaches its budget, as a link that stopped
+    /// reading is.
+    #[test]
+    fn a_link_that_never_writes_what_it_takes_is_cut_to_a_resync() {
+        let held = 2;
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let remote = hub.subscribe_remote(encoded_len_at(1) * held + DIGIT_SLACK, Arc::new(Json));
+        let mut unwritten = Vec::new();
+        for _ in 0..=held {
+            hub.publish(envelope(FIRST_RUN)).unwrap();
+            unwritten.push(remote.try_recv().unwrap());
+        }
+        let cut = unwritten.pop();
+        assert!(
+            matches!(cut, Some(RemoteEvent::Resync { sequence }) if sequence == held as u64 + 1),
+            "{STALLED_LINK_KEPT}: {cut:?}"
+        );
+        assert!(
+            unwritten
+                .iter()
+                .all(|event| matches!(event, RemoteEvent::Envelope(_))),
+            "{STALLED_LINK_KEPT}"
+        );
     }
 
     #[test]
