@@ -1,0 +1,143 @@
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import AnnotateEditor from "./editor"
+import type { Mark } from "./marks"
+
+const IMAGE = { mimeType: "image/png", data: "iVBORw0KGgo=" }
+const BITMAP = { width: 1280, height: 800 }
+/** The canvas shows the image at half size, 20 px from the window's top left. */
+const SHOWN = { left: 20, top: 20, width: 640, height: 400 } as DOMRect
+const bitmapDescriptor = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap")
+const roots: Root[] = []
+let context: ReturnType<typeof spyOn>
+
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const noop = () => {}
+  context = spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((() =>
+    new Proxy({ measureText: () => ({ width: 10 }) }, { get: (target, key) => Reflect.get(target, key) ?? noop })) as unknown as HTMLCanvasElement["getContext"])
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    writable: true,
+    value: async () => ({ ...BITMAP, close: noop })
+  })
+})
+
+afterEach(() => {
+  for (const root of roots.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+  context.mockRestore()
+  if (bitmapDescriptor) Object.defineProperty(globalThis, "createImageBitmap", bitmapDescriptor)
+  else Reflect.deleteProperty(globalThis, "createImageBitmap")
+})
+
+async function mount(initial: Mark[] = []) {
+  const confirm = mock((_list: Mark[]) => {})
+  const cancel = mock(() => {})
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  roots.push(root)
+  await act(async () =>
+    root.render(
+      <AnnotateEditor
+        title="Screenshot"
+        image={IMAGE}
+        initial={initial}
+        confirmLabel="Add"
+        onConfirm={confirm}
+        onCancel={cancel}
+      />
+    )
+  )
+  const canvas = document.querySelector<HTMLCanvasElement>("[data-testid=annotate-canvas]")!
+  canvas.getBoundingClientRect = () => SHOWN
+  canvas.setPointerCapture = () => {}
+  const button = (name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!
+  const click = (element: HTMLElement) => act(() => element.click())
+  const pointer = (type: string, [clientX, clientY]: [number, number]) =>
+    act(() => {
+      canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientX, clientY, bubbles: true }))
+    })
+  const drag = (...points: [number, number][]) => {
+    pointer("pointerdown", points[0])
+    for (const point of points.slice(1)) pointer("pointermove", point)
+    pointer("pointerup", points.at(-1)!)
+  }
+  const key = (target: Element, init: KeyboardEventInit) =>
+    act(() => {
+      target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }))
+    })
+  const confirmed = () => {
+    click([...document.querySelectorAll("button")].find((element) => element.textContent === "Add")!)
+    return confirm.mock.calls.at(-1)?.[0]
+  }
+  return { canvas, button, click, pointer, drag, key, confirmed, cancel }
+}
+
+test("a drag on the half-size image draws in image pixels", async () => {
+  const view = await mount()
+  view.click(view.button("Rectangle"))
+  view.drag([120, 70], [70, 120])
+  view.click(view.button("Blue"))
+  view.click(view.button("Arrow"))
+  view.drag([20, 20], [700, 500])
+  expect(view.confirmed()).toEqual([
+    { kind: "rect", color: "red", x: 100, y: 100, width: 100, height: 100 },
+    { kind: "arrow", color: "blue", from: { x: 0, y: 0 }, to: { x: 1280, y: 800 } }
+  ])
+})
+
+test("the pen records its path and a click alone draws no arrow", async () => {
+  const view = await mount()
+  view.drag([30, 30], [30, 30])
+  view.click(view.button("Pen"))
+  view.drag([30, 30], [40, 30], [40, 40])
+  expect(view.confirmed()).toEqual([
+    { kind: "pen", color: "red", points: [{ x: 20, y: 20 }, { x: 40, y: 20 }, { x: 40, y: 40 }] }
+  ])
+})
+
+test("markers count up with each click", async () => {
+  const view = await mount()
+  view.click(view.button("Numbered marker"))
+  for (const x of [30, 40, 50]) view.pointer("pointerdown", [x, 30])
+  expect(view.confirmed()?.map((mark) => (mark.kind === "marker" ? mark.n : 0))).toEqual([1, 2, 3])
+})
+
+test("a label commits on Enter and is dropped on Escape", async () => {
+  const view = await mount()
+  view.click(view.button("Label"))
+  const type = (at: [number, number], text: string, key: string) => {
+    view.pointer("pointerdown", at)
+    const input = document.querySelector<HTMLInputElement>("input[aria-label='Label text']")!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text)
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    view.key(input, { key })
+  }
+  type([70, 70], "too wide", "Enter")
+  type([90, 90], "never mind", "Escape")
+  expect(view.cancel).not.toHaveBeenCalled()
+  expect(document.querySelector("input[aria-label='Label text']")).toBeNull()
+  expect(view.confirmed()).toEqual([{ kind: "text", color: "red", at: { x: 100, y: 100 }, text: "too wide" }])
+})
+
+test("undo takes back the last mark, and clear takes them all", async () => {
+  const marker = (n: number): Mark => ({ kind: "marker", color: "red", at: { x: n, y: n }, n })
+  const view = await mount([marker(1), marker(2), marker(3)])
+  view.click(view.button("Undo"))
+  view.key(view.canvas, { key: "z", ctrlKey: true })
+  expect(view.confirmed()).toEqual([marker(1)])
+  view.click(view.button("Clear marks"))
+  expect(view.confirmed()).toEqual([])
+})
+
+test("cancel leaves without confirming", async () => {
+  const view = await mount()
+  view.click([...document.querySelectorAll("button")].find((element) => element.textContent === "Cancel")!)
+  expect(view.cancel).toHaveBeenCalledTimes(1)
+})

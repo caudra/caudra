@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { MAX_CONTEXT_BYTES, type Context } from "@/composer/draft"
+import { clip, clipBytes, oneLine } from "@/lib/clip"
 
 export const GRAB_UNREADABLE = "Could not read the element the page returned. Try another element."
 export const MAX_GRAB_LABEL_CHARS = 60
@@ -9,9 +10,7 @@ const MAX_STYLES_CHARS = 600
 const MAX_HTML_CHARS = 2000
 export const MAX_URL_CHARS = 2048
 const MIN_FENCE = 3
-const ELLIPSIS = "…"
 const NO_BORDER = /^0px none\b/
-const UNPRINTABLE = /[\s\p{Cc}\p{Cf}]+/gu
 const BOX_STYLES = new Set(["width", "height"])
 const DEFAULT_STYLES: Record<string, string> = {
   display: "inline",
@@ -51,26 +50,6 @@ export const grabPayloadSchema = z.object({
     .nullable()
 })
 export type GrabPayload = z.input<typeof grabPayloadSchema>
-
-const encoder = new TextEncoder()
-const decoder = new TextDecoder()
-
-export function clip(text: string, max: number) {
-  return text.length > max
-    ? text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "") + ELLIPSIS
-    : text
-}
-
-export function oneLine(text: string, max: number) {
-  return clip(text.replace(UNPRINTABLE, " ").trim(), max)
-}
-
-export function clipBytes(text: string, max: number) {
-  const bytes = encoder.encode(text)
-  if (bytes.length <= max) return text
-  const kept = bytes.subarray(0, max - encoder.encode(ELLIPSIS).length)
-  return decoder.decode(kept).replace(/\uFFFD$/, "") + ELLIPSIS
-}
 
 function fence(code: string) {
   const longest = Math.max(0, ...Array.from(code.matchAll(/`+/g), (run) => run[0].length))

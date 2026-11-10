@@ -1,5 +1,5 @@
 import { MAX_CONTEXT_BYTES, type Context } from "@/composer/draft"
-import { clip, clipBytes, oneLine } from "./grab"
+import { clip, clipBytes, oneLine } from "@/lib/clip"
 import type { ServerMessage } from "./schema"
 
 export const MAX_CONSOLE_ENTRIES = 300

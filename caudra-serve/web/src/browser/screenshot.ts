@@ -1,16 +1,14 @@
 import { z } from "zod"
 import { MAX_CONTEXT_BYTES, contextAttachment, type Attachment, type Context } from "@/composer/draft"
 import { randomId } from "@/lib/random-id"
+import { clip, clipBytes, oneLine } from "@/lib/clip"
 import {
   MAX_FIELD_CHARS,
   MAX_GRAB_LABEL_CHARS,
   MAX_NAME_CHARS,
   MAX_URL_CHARS,
-  clip,
-  clipBytes,
   grabLines,
   grabPayloadSchema,
-  oneLine,
   sourceText
 } from "./grab"
 import type { ScreenshotMessage, ShotArea } from "./schema"
