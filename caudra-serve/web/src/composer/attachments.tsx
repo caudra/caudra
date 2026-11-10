@@ -1,13 +1,13 @@
-import { FileTextIcon, GlobeIcon, LinkIcon, TextQuoteIcon, XIcon } from "lucide-react"
+import { FileTextIcon, GlobeIcon, LinkIcon, PencilIcon, TextQuoteIcon, XIcon } from "lucide-react"
 import { useEffect, useRef } from "react"
 
-import type { Attachment } from "@/composer/draft"
+import { WITH_MARKS, type Attachment, type ImageAttachment } from "@/composer/draft"
 import { Button } from "@/components/ui/button"
 
 const THUMBNAIL_SIZE = 40
 const QUOTE_PREVIEW_CHARS = 120
 
-function Thumbnail({ attachment }: { attachment: Extract<Attachment, { kind: "image" }> }) {
+function Thumbnail({ attachment }: { attachment: ImageAttachment }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
     let cancelled = false
@@ -43,10 +43,12 @@ function Thumbnail({ attachment }: { attachment: Extract<Attachment, { kind: "im
 
 export function Attachments({
   attachments,
-  remove
+  remove,
+  annotate
 }: {
   attachments: Attachment[]
   remove: (id: string) => void
+  annotate: (image: ImageAttachment) => void
 }) {
   if (!attachments.length) return null
   return (
@@ -87,9 +89,22 @@ export function Attachments({
                 {attachment.kind === "resource" && attachment.block.type === "resource_link"
                   ? "File mention"
                   : `${Math.max(1, Math.round(attachment.size / 1024))} KiB`}
+                {attachment.kind === "image" && attachment.marks?.list.length ? WITH_MARKS : ""}
               </span>
             )}
           </span>
+          {attachment.kind === "image" && (
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="size-11 shrink-0"
+              aria-label={`Annotate ${attachment.name}`}
+              onClick={() => annotate(attachment)}
+            >
+              <PencilIcon />
+            </Button>
+          )}
           <Button
             type="button"
             size="icon"

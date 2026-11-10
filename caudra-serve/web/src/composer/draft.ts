@@ -1,6 +1,7 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { NEWER_SERVER } from "@/acp/composer"
 import type { QueuedDelivery } from "@/acp/controls"
+import { describeMarks, type Mark, type ShotElement } from "@/annotate/marks"
 import { randomId } from "@/lib/random-id"
 
 export const LARGE_PASTE_BYTES = 32 * 1024
@@ -23,6 +24,7 @@ export const MAX_CONTEXT_TOTAL_BYTES = 64 * 1024
 export const CONTEXT_TOO_LARGE = "Each quote must be 16 KiB or smaller. Select less text."
 export const CONTEXTS_TOO_LARGE = "Keep quotes under 64 KiB in total. Remove one first."
 const CONTEXT_SCHEME = "context:"
+export const WITH_MARKS = ", with marks"
 const ATTACHMENT_LABELS: Record<Attachment["kind"], string> = {
   image: "Image",
   resource: "File",
@@ -40,13 +42,21 @@ export interface Context {
   text: string
   source?: ContextSource
 }
+/** The marks drawn on an image, and the image as it was before them. */
+export interface Annotation {
+  original: { mimeType: string; data: string; size: number }
+  list: Mark[]
+  width: number
+  height: number
+}
 export type Attachment = { id: string; name: string; size: number } & (
-  | { kind: "image"; mimeType: string; data: string }
+  | { kind: "image"; mimeType: string; data: string; elements?: ShotElement[]; marks?: Annotation }
   | { kind: "text"; text: string }
   | { kind: "context"; text: string; source?: ContextSource }
   | { kind: "resource"; block: Exclude<ContentBlock, { type: "text" | "image" }> }
 )
 export type ContextAttachment = Extract<Attachment, { kind: "context" }>
+export type ImageAttachment = Extract<Attachment, { kind: "image" }>
 export interface Draft {
   text: string
   attachments: Attachment[]
@@ -77,7 +87,9 @@ export function draftRefusal(draft: Draft): string | null {
         item.kind === "context" ||
         (item.kind === "resource" && item.block.type === "resource" && "text" in item.block.resource)
           ? item.size
-          : 0),
+          : item.kind === "image"
+            ? byteLength(marksText(item) ?? "")
+            : 0),
       0
     )
   if (textBytes > MAX_TEXT_BYTES) return TEXT_TOO_LARGE
@@ -98,27 +110,43 @@ export function hasPrompt(draft: Draft): boolean {
   return draft.text.trim() !== "" || draft.attachments.length > 0
 }
 
+/** What the model reads about the marks on `image`, or null when it has none. */
+export function marksText(image: ImageAttachment): string | null {
+  const { marks } = image
+  return marks?.list.length
+    ? describeMarks(marks.list, { name: image.name, width: marks.width, height: marks.height }, image.elements)
+    : null
+}
+
 export function promptBlocks(draft: Draft): ContentBlock[] {
   return [
     ...(draft.text.trim() ? [{ type: "text" as const, text: draft.text }] : []),
-    ...draft.attachments.map((attachment): ContentBlock =>
-      attachment.kind === "resource"
-        ? attachment.block
-        : attachment.kind === "image"
-          ? { type: "image", mimeType: attachment.mimeType, data: attachment.data }
-          : {
-              type: "resource",
-              resource: {
-                uri:
-                  attachment.kind === "context"
-                    ? contextUri(attachment)
-                    : `attachment:${attachment.id}/${encodeURIComponent(attachment.name)}`,
-                mimeType: "text/plain",
-                text: attachment.text
-              }
-            }
-    )
+    ...draft.attachments.flatMap((attachment): ContentBlock[] => {
+      switch (attachment.kind) {
+        case "resource":
+          return [attachment.block]
+        case "context":
+          return [textResource(contextUri(attachment), attachment.text)]
+        case "text":
+          return [textResource(attachmentUri(attachment.id, attachment.name), attachment.text)]
+        case "image": {
+          const marks = marksText(attachment)
+          return [
+            { type: "image", mimeType: attachment.mimeType, data: attachment.data },
+            ...(marks ? [textResource(attachmentUri(attachment.id, `Marks on ${attachment.name}`), marks)] : [])
+          ]
+        }
+      }
+    })
   ]
+}
+
+function attachmentUri(id: string, name: string) {
+  return `attachment:${id}/${encodeURIComponent(name)}`
+}
+
+function textResource(uri: string, text: string): ContentBlock {
+  return { type: "resource", resource: { uri, mimeType: "text/plain", text } }
 }
 
 export function contextUri({ name, source }: ContextAttachment): string {
@@ -131,7 +159,13 @@ export function contextAttachment({ label, text, source }: Context): ContextAtta
 }
 
 export function promptLabel(draft: Draft): string {
-  return [draft.text, ...draft.attachments.map((item) => `[${ATTACHMENT_LABELS[item.kind]}: ${item.name}]`)]
+  return [
+    draft.text,
+    ...draft.attachments.map(
+      (item) =>
+        `[${ATTACHMENT_LABELS[item.kind]}: ${item.name}${item.kind === "image" && item.marks?.list.length ? WITH_MARKS : ""}]`
+    )
+  ]
     .filter(Boolean)
     .join("\n")
 }
@@ -172,7 +206,7 @@ export async function readAttachment(file: File, pdf: boolean): Promise<Attachme
     block: {
       type: "resource",
       resource: {
-        uri: `attachment:${id}/${encodeURIComponent(file.name)}`,
+        uri: attachmentUri(id, file.name),
         mimeType: "application/pdf",
         blob: await fileBase64(file)
       }

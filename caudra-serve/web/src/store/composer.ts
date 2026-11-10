@@ -67,6 +67,8 @@ export interface ComposerState {
   addContext: (sessionId: string, context: Context) => boolean
   /** Adds every one of `attachments` to the draft, or none when the draft would be refused. */
   addAttachments: (sessionId: string, attachments: Attachment[]) => boolean
+  /** Replaces the attachment with `attachment`'s id, unless the draft would be refused or no longer has it. */
+  updateAttachment: (sessionId: string, attachment: Attachment) => boolean
   submitDraft: (sessionId: string, draft: Draft, delivery: Delivery) => boolean
   setDelivery: (delivery: Delivery) => void
 }
@@ -134,6 +136,16 @@ export function createComposerSlice(
       }
     }
 
+    function accept(sessionId: string, next: Draft) {
+      const refusal = draftRefusal(next)
+      if (refusal) {
+        toast.error(refusal)
+        return false
+      }
+      get().setDraft(sessionId, next)
+      return true
+    }
+
     return {
       drafts: Object.fromEntries(
         Object.entries(saved).map(([id, entry]) => [
@@ -168,14 +180,15 @@ export function createComposerSlice(
       },
       addAttachments: (sessionId, attachments) => {
         const draft = get().drafts[sessionId] ?? EMPTY_DRAFT
-        const next = { ...draft, attachments: [...draft.attachments, ...attachments] }
-        const refusal = draftRefusal(next)
-        if (refusal) {
-          toast.error(refusal)
-          return false
-        }
-        get().setDraft(sessionId, next)
-        return true
+        return accept(sessionId, { ...draft, attachments: [...draft.attachments, ...attachments] })
+      },
+      updateAttachment: (sessionId, attachment) => {
+        const draft = get().drafts[sessionId] ?? EMPTY_DRAFT
+        if (!draft.attachments.some((item) => item.id === attachment.id)) return false
+        return accept(sessionId, {
+          ...draft,
+          attachments: draft.attachments.map((item) => (item.id === attachment.id ? attachment : item))
+        })
       },
       submitDraft: (sessionId, draft, delivery) => {
         const state = get()

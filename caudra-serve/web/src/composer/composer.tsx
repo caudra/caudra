@@ -18,6 +18,7 @@ import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { BTW_FEATURE } from "@/acp/btw"
 import { QUEUE_LANES_FEATURE } from "@/acp/controls"
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
+import { Annotator } from "@/annotate/annotator"
 import { Attachments } from "@/composer/attachments"
 import {
   ATTACHMENTS_TOO_LARGE,
@@ -33,7 +34,8 @@ import {
   largePaste,
   textAttachment,
   type Attachment,
-  type Delivery
+  type Delivery,
+  type ImageAttachment
 } from "@/composer/draft"
 import { OwnerQueue } from "@/composer/owner-queue"
 import { Pickers } from "@/composer/pickers"
@@ -127,6 +129,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const mcp = useApp((state) => sessionFeatures(state, session.id).includes(MCP_RESOURCES_FEATURE))
   const mcpRead = useApp((state) => state.mcpRead)
   const addContext = useApp((state) => state.addContext)
+  const updateAttachment = useApp((state) => state.updateAttachment)
+  const [annotating, setAnnotating] = useState<ImageAttachment | null>(null)
   const [mcpOpen, setMcpOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -468,7 +472,17 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         remove={(id) =>
           setDraft(session.id, { ...draft, attachments: draft.attachments.filter((item) => item.id !== id) })
         }
+        annotate={setAnnotating}
       />
+      {annotating && (
+        <Annotator
+          image={annotating}
+          title={`Annotate ${annotating.name}`}
+          confirmLabel="Save"
+          save={(image) => updateAttachment(session.id, image)}
+          close={() => setAnnotating(null)}
+        />
+      )}
       <form
         className="p-3"
         onSubmit={(event) => {

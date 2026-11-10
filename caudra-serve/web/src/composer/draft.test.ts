@@ -29,7 +29,9 @@ import {
   MAX_PDF_BYTES,
   PDF_TOO_LARGE,
   textAttachment,
-  type Attachment
+  marksText,
+  promptLabel,
+  type ImageAttachment
 } from "@/composer/draft"
 import { readCatalog, modelGroups } from "@/composer/catalog"
 import {
@@ -50,7 +52,7 @@ import {
 import { Refused } from "@/lib/api"
 import { UUID_V4, insecureOrigin } from "@/test/insecure"
 
-const IMAGE: Attachment = {
+const IMAGE: ImageAttachment = {
   id: "image",
   kind: "image",
   name: "sample.png",
@@ -307,4 +309,42 @@ test.each([
 test("quotes do not count against the file attachment limit", () => {
   const quotes = Array.from({ length: 2 }, () => contextAttachment({ label: "Reply", text: QUOTE }))
   expect(draftRefusal({ text: "", attachments: [...Array(MAX_ATTACHMENTS).fill(IMAGE), ...quotes] })).toBeNull()
+})
+
+const MARKED: ImageAttachment = {
+  ...IMAGE,
+  data: "bWFya2Vk",
+  marks: {
+    original: { mimeType: IMAGE.mimeType, data: IMAGE.data, size: IMAGE.size },
+    list: [{ kind: "marker", color: "red", at: { x: 4, y: 5 }, n: 1 }],
+    width: 640,
+    height: 480
+  }
+}
+
+test("an image with marks sends the marked image, then what the marks are", () => {
+  const plain = { ...IMAGE, id: "plain" }
+  expect(promptBlocks({ text: "", attachments: [MARKED, plain] })).toEqual([
+    { type: "image", mimeType: "image/png", data: "bWFya2Vk" },
+    {
+      type: "resource",
+      resource: {
+        uri: "attachment:image/Marks%20on%20sample.png",
+        mimeType: "text/plain",
+        text: 'Marks the user drew on image "sample.png" (640×480 px), positions in its pixels from the top left:\n- red marker 1 at (4, 5)'
+      }
+    },
+    { type: "image", mimeType: "image/png", data: "YWJj" }
+  ])
+  expect(promptLabel({ text: "", attachments: [MARKED, plain] })).toBe(
+    "[Image: sample.png, with marks]\n[Image: sample.png]"
+  )
+})
+
+test("the text about marks counts toward the message's text limit", () => {
+  const text = marksText(MARKED)!
+  const filler = "x".repeat(MAX_TEXT_BYTES - byteLength(text))
+  expect(draftRefusal({ text: filler, attachments: [IMAGE] })).toBeNull()
+  expect(draftRefusal({ text: filler, attachments: [MARKED] })).toBeNull()
+  expect(draftRefusal({ text: `${filler}x`, attachments: [MARKED] })).toBe(TEXT_TOO_LARGE)
 })

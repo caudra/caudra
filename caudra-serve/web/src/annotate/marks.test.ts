@@ -26,10 +26,10 @@ const marker = (n: number): Mark => ({ kind: "marker", color: "red", at: { x: n,
 
 describe("arrowhead", () => {
   test.each([
-    [{ x: 0, y: 0 }, { x: 100, y: 0 }],
-    [{ x: 0, y: 0 }, { x: 0, y: 100 }],
-    [{ x: 50, y: 50 }, { x: 10, y: 90 }]
-  ])("the head from %p to %p sits behind the tip, symmetric about the shaft", (from, to) => {
+    ["right", { x: 0, y: 0 }, { x: 100, y: 0 }],
+    ["down", { x: 0, y: 0 }, { x: 0, y: 100 }],
+    ["down and left", { x: 50, y: 50 }, { x: 10, y: 90 }]
+  ])("the head of an arrow pointing %s sits behind the tip, symmetric about the shaft", (_, from, to) => {
     const head = 20
     const [left, right] = arrowHead(from, to, head)
     const shaft = Math.atan2(to.y - from.y, to.x - from.x)

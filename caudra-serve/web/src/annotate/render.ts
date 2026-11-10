@@ -1,3 +1,4 @@
+import { MAX_IMAGE_BYTES, type ImageAttachment } from "@/composer/draft"
 import { MARK_COLORS, arrowHead, markSize, type Mark } from "./marks"
 
 export const MARKS_FAILED = "Could not draw the marks on the image. Try again."
@@ -103,11 +104,7 @@ function blobBase64(blob: Blob) {
 }
 
 /** `original` with `list` drawn in, as a PNG, or a JPEG when the PNG is over `maxBytes`. */
-export async function renderMarked(
-  original: Picture,
-  list: Mark[],
-  maxBytes: number
-): Promise<Picture & { size: number }> {
+async function renderMarked(original: Picture, list: Mark[], maxBytes: number) {
   const bitmap = await Promise.resolve()
     .then(() => createImageBitmap(pictureBlob(original)))
     .catch(() => null)
@@ -124,7 +121,17 @@ export async function renderMarked(
   for (const [type, quality] of [[PNG], [JPEG, JPEG_QUALITY]] as const) {
     const blob = await canvasBlob(canvas, type, quality)
     if (!blob) throw new Error(MARKS_FAILED)
-    if (blob.size <= maxBytes) return { mimeType: type, data: await blobBase64(blob), size: blob.size }
+    if (blob.size <= maxBytes)
+      return { mimeType: type, data: await blobBase64(blob), size: blob.size, width: canvas.width, height: canvas.height }
   }
   throw new Error(MARKED_IMAGE_TOO_LARGE)
+}
+
+/** `image` with `list` drawn on its original. With no marks it is the original again. */
+export async function withMarks(image: ImageAttachment, list: Mark[]): Promise<ImageAttachment> {
+  const { marks, ...rest } = image
+  const original = marks?.original ?? { mimeType: image.mimeType, data: image.data, size: image.size }
+  if (!list.length) return { ...rest, ...original }
+  const { width, height, ...marked } = await renderMarked(original, list, MAX_IMAGE_BYTES)
+  return { ...rest, ...marked, marks: { original, list, width, height } }
 }

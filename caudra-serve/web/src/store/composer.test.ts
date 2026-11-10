@@ -156,6 +156,19 @@ test("attachments added together join the draft together or not at all", () => {
   expect(names()).toEqual(["held.png", "shot.png"])
 })
 
+test("an attachment is replaced in place, unless the draft would be refused or no longer has it", () => {
+  const { store } = fixture()
+  const image = (id: string, size: number) =>
+    ({ id, kind: "image", name: `${id}.png`, size, mimeType: "image/png", data: "YWJj" }) as const
+  store.getState().setDraft(SESSION, { text: "", attachments: [image("first", 10), image("second", 10)] })
+  const sizes = () => store.getState().drafts[SESSION].attachments.map((item) => [item.id, item.size])
+  expect(store.getState().updateAttachment(SESSION, image("first", 20))).toBe(true)
+  expect(sizes()).toEqual([["first", 20], ["second", 10]])
+  expect(store.getState().updateAttachment(SESSION, image("first", MAX_ATTACHMENT_BYTES))).toBe(false)
+  expect(store.getState().updateAttachment(SESSION, image("gone", 5))).toBe(false)
+  expect(sizes()).toEqual([["first", 20], ["second", 10]])
+})
+
 test("history deduplicates, bounds entries and recalls in both directions", () => {
   expect(remember([FIRST, FOLLOWUP], FOLLOWUP)).toEqual([FOLLOWUP, FIRST])
   expect(
