@@ -1,5 +1,11 @@
 import { z } from "zod"
-import { MAX_CONTEXT_BYTES, contextAttachment, type Attachment, type Context } from "@/composer/draft"
+import {
+  MAX_CONTEXT_BYTES,
+  contextAttachment,
+  type Context,
+  type ContextAttachment,
+  type ImageAttachment
+} from "@/composer/draft"
 import { randomId } from "@/lib/random-id"
 import { clip, clipBytes, oneLine } from "@/lib/clip"
 import {
@@ -103,34 +109,47 @@ export function shotContext(
   }
 }
 
-export type ShotOutcome = { added: string; warning: string | null } | { error: string } | null
+/** A screenshot for the user to mark before adding it: the image, which keeps its elements in
+ * image pixels, and the chip that describes them. */
+export type ReceivedShot = {
+  image: ImageAttachment
+  context: ContextAttachment | null
+  added: string
+  warning: string | null
+}
 
-/** The page `url` titled `title` was shown when the screenshot was taken. Null when the composer
- * refused the attachments, since it already said why. */
+/** The page `url` titled `title` was shown when the screenshot was taken. */
 export function receiveScreenshot(
   message: ScreenshotMessage,
   url: string,
-  title: string,
-  add: (attachments: Attachment[]) => boolean
-): ShotOutcome {
+  title: string
+): ReceivedShot | { error: string } {
   const { shot, area } = message
   if (message.error || !shot) return { error: message.error ?? SHOT_FAILED }
   const name = `Screenshot of ${hostOf(url)}, ${AREA_NAMES[area.kind]}`
-  const image: Attachment = {
+  const parsed = shotContextSchema.safeParse(message.context)
+  const pixels = (css: number) => css * shot.scale
+  const image: ImageAttachment = {
     id: randomId(),
     kind: "image",
     name,
     size: base64Bytes(shot.data),
     mimeType: shot.mime,
-    data: shot.data
+    data: shot.data,
+    elements: (parsed.data?.elements ?? []).slice(0, MAX_ELEMENTS).map(({ tag, selector, text, rect }) => ({
+      tag,
+      selector,
+      text,
+      box: { x: pixels(rect.x), y: pixels(rect.y), width: pixels(rect.width), height: pixels(rect.height) }
+    }))
   }
-  const parsed = shotContextSchema.safeParse(message.context)
   const context =
     parsed.success && (parsed.data.match || parsed.data.elements.length)
       ? contextAttachment(shotContext(parsed.data, shot, area, url, title))
       : null
-  if (!add(context ? [image, context] : [image])) return null
   return {
+    image,
+    context,
     added: context ? `${name} with its elements` : name,
     warning: parsed.success ? null : SHOT_WITHOUT_ELEMENTS
   }

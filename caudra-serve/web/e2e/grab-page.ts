@@ -40,6 +40,14 @@ export async function dragArea(page: Page, from: Point, to: Point) {
   await page.mouse.up()
 }
 
+/** Adds the screenshot the editor opened with, without marks. */
+export async function addScreenshot(page: Page) {
+  await expect(page.getByTestId("annotate-canvas")).toHaveAttribute("width", /\d+/)
+  const editor = page.getByRole("dialog")
+  await editor.getByRole("button", { name: "Add", exact: true }).click()
+  await expect(editor).toHaveCount(0)
+}
+
 /** A page with a Log messages button and a Save changes button, served on loopback. */
 export async function grabFixture() {
   const server = createServer((_, response) => {

@@ -12,6 +12,7 @@ import {
   SquareIcon,
   XIcon
 } from "lucide-react"
+import { Annotator } from "@/annotate/annotator"
 import { CHAT_TAB, type CenterTab, type TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
@@ -30,7 +31,7 @@ import { BrowserMenu, type MenuAction } from "./menu"
 import { installing } from "./model"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "./schema"
-import { receiveScreenshot } from "./screenshot"
+import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { useSendTarget } from "./send-to"
 import { BrowserSplit } from "./split"
 import type { TargetSession } from "./target"
@@ -109,17 +110,13 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     (message) => {
       const shown = browser.current
       if (!target || !shown) return
-      const outcome = receiveScreenshot(message, shown.url, shown.title, (attachments) =>
-        addAttachments(target.id, attachments)
-      )
-      if (outcome && "error" in outcome) toast.error(outcome.error)
-      else if (outcome) {
-        added(outcome.added, target)
-        if (outcome.warning) toast.warning(outcome.warning)
-      }
+      const received = receiveScreenshot(message, shown.url, shown.title)
+      if ("error" in received) toast.error(received.error)
+      else setShot(received)
     },
     (page) => bindTab(id, { kind: "browser", node, project, page })
   )
+  const [shot, setShot] = useState<ReceivedShot | null>(null)
   const [url, setUrl] = useState("")
   const [ports, setPorts] = useState<ListeningPort[] | null>(null)
   const [portsLoading, setPortsLoading] = useState(false)
@@ -538,6 +535,21 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         <p className="browser-empty" role="status">
           The page is asking for files. File upload is not available in this tab yet.
         </p>
+      )}
+      {shot && (
+        <Annotator
+          image={shot.image}
+          title={shot.image.name}
+          confirmLabel="Add"
+          close={() => setShot(null)}
+          save={(image) => {
+            if (!target || !addAttachments(target.id, shot.context ? [image, shot.context] : [image]))
+              return false
+            added(shot.added, target)
+            if (shot.warning) toast.warning(shot.warning)
+            return true
+          }}
+        />
       )}
     </section>
   )

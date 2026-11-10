@@ -1,5 +1,5 @@
-import { describe, expect, mock, test } from "bun:test"
-import { MAX_CONTEXT_BYTES, byteLength, type Attachment } from "@/composer/draft"
+import { describe, expect, test } from "bun:test"
+import { MAX_CONTEXT_BYTES, byteLength } from "@/composer/draft"
 import { MAX_GRAB_LABEL_CHARS, type GrabPayload } from "./grab"
 import type { ScreenshotMessage } from "./schema"
 import { SHOT_FAILED, SHOT_WITHOUT_ELEMENTS, receiveScreenshot, shotContext, type ShotContext } from "./screenshot"
@@ -88,38 +88,36 @@ describe("screenshot elements chip", () => {
 })
 
 describe("screenshot reply", () => {
-  test("adds the image and the elements chip together", () => {
-    const add = mock((_: Attachment[]) => true)
-    expect(receiveScreenshot(message(), PAGE, TITLE, add)).toEqual({
-      added: "Screenshot of 127.0.0.1:5173, selected area with its elements",
-      warning: null
-    })
-    const [[image, chip]] = add.mock.calls[0]
-    expect(image).toMatchObject({ kind: "image", mimeType: "image/png", data: PNG_DATA, size: 8 })
-    expect(chip).toMatchObject({ kind: "context", name: "Screenshot elements: 127.0.0.1:5173" })
+  test("keeps the image, its elements in image pixels, and the elements chip", () => {
+    const received = receiveScreenshot(message(), PAGE, TITLE)
+    if ("error" in received) throw new Error(received.error)
+    expect(received.added).toBe("Screenshot of 127.0.0.1:5173, selected area with its elements")
+    expect(received.warning).toBeNull()
+    expect(received.image).toMatchObject({ kind: "image", mimeType: "image/png", data: PNG_DATA, size: 8 })
+    expect(received.image.elements).toEqual([
+      { tag: "button", selector: "#save", text: "Save", box: { x: 40, y: 60, width: 160, height: 48 } }
+    ])
+    expect(received.context).toMatchObject({ kind: "context", name: "Screenshot elements: 127.0.0.1:5173" })
   })
 
   test.each([
     ["a payload of the wrong shape", { elements: "#save" }, SHOT_WITHOUT_ELEMENTS],
     ["no payload", null, SHOT_WITHOUT_ELEMENTS],
     ["a page with no elements in the area", { match: null, elements: [], truncated: false }, null]
-  ])("adds only the image for %s", (_, context, warning) => {
-    const add = mock((_: Attachment[]) => true)
-    const outcome = receiveScreenshot(message({ context }), PAGE, TITLE, add)
-    expect(outcome).toEqual({ added: "Screenshot of 127.0.0.1:5173, selected area", warning })
-    expect(add.mock.calls[0][0].map((attachment) => attachment.kind)).toEqual(["image"])
+  ])("keeps only the image for %s", (_, context, warning) => {
+    const received = receiveScreenshot(message({ context }), PAGE, TITLE)
+    expect(received).toMatchObject({
+      image: { elements: [] },
+      context: null,
+      added: "Screenshot of 127.0.0.1:5173, selected area",
+      warning
+    })
   })
 
   test.each([
     ["a server error", { shot: null, error: SERVER_ERROR }, SERVER_ERROR],
     ["no image", { shot: null }, SHOT_FAILED]
-  ])("explains %s without adding anything", (_, overrides, error) => {
-    const add = mock((_: Attachment[]) => true)
-    expect(receiveScreenshot(message(overrides), PAGE, TITLE, add)).toEqual({ error })
-    expect(add).not.toHaveBeenCalled()
-  })
-
-  test("returns nothing when the composer refuses the attachments", () => {
-    expect(receiveScreenshot(message(), PAGE, TITLE, () => false)).toBeNull()
+  ])("explains %s", (_, overrides, error) => {
+    expect(receiveScreenshot(message(overrides), PAGE, TITLE)).toEqual({ error })
   })
 })

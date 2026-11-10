@@ -4,7 +4,7 @@ import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { SAVE_BUTTON, canvasClick, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
+import { SAVE_BUTTON, addScreenshot, canvasClick, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { CITE_LABEL, CITE_REPLY as CITE_REPLY_LABEL } from "../src/chat/cite-source"
 
@@ -45,6 +45,7 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to / })).toBeVisible()
     await page.getByRole("button", { name: "Screenshot", exact: true }).click()
     await page.getByRole("menuitem", { name: "Visible page" }).click()
+    await addScreenshot(page)
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
     await expect(added).toBeVisible()
     await added.getByRole("button", { name: "Open chat" }).click()

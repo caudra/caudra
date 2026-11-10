@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { ERROR, INFO, LOG_BUTTON, SAVE_BUTTON, WARNING, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, shot, showScreencast } from "./grab-page"
+import { ERROR, INFO, LOG_BUTTON, SAVE_BUTTON, WARNING, addScreenshot, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -144,6 +144,7 @@ test("browser grabs an element into the composer and shows the page console", as
     const screenshot = page.getByRole("button", { name: "Screenshot", exact: true })
     await screenshot.click()
     await page.getByRole("menuitem", { name: "Visible page" }).click()
+    await addScreenshot(page)
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })).toBeVisible()
     await expect.poll(() => shots.map((taken) => taken.kind)).toEqual(["visible"])
     expect(shots[0].selectors).toContain("#save")
@@ -156,6 +157,7 @@ test("browser grabs an element into the composer and shows the page console", as
     await screenshot.click()
     await page.getByRole("menuitem", { name: "Select area" }).click()
     await dragArea(page, { x: SAVE_BUTTON.x - SAVE_MARGIN.x, y: SAVE_BUTTON.y - SAVE_MARGIN.y }, { x: SAVE_BUTTON.x + SAVE_MARGIN.x, y: SAVE_BUTTON.y + SAVE_MARGIN.y })
+    await addScreenshot(page)
     const area = page.locator("[data-sonner-toast]").filter({ hasText: "selected area with its elements" })
     await expect(area).toBeVisible()
     await expect.poll(() => shots.map((taken) => taken.kind)).toEqual(["visible", "region"])
@@ -238,6 +240,7 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
 
     await page.getByRole("button", { name: "Screenshot", exact: true }).click()
     await page.getByRole("menuitem", { name: "Visible page" }).click()
+    await addScreenshot(page)
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
     await expect(added).toBeVisible()
     await shot(page, `${info.project.name}-w8a-send-to`)
