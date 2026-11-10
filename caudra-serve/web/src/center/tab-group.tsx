@@ -397,7 +397,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
 export function TabGroupView({ group }: { group: GroupId | null }) {
   const { host } = useCenter()
   const tabs = useApp(useShallow((state) => (group === null ? flatTabs(state.center) : (state.center.groups[group]?.tabs ?? []))))
-  const pinnedCount = useApp((state) => (group === null ? 0 : (state.center.groups[group]?.pinned ?? 0)))
+  const pinnedCount = useApp((state) => state.center.groups[group ?? groupOrder(state.center.root)[0]!]?.pinned ?? 0)
   const shown = useApp((state) => (group === null ? activeTab(state.center) : state.center.groups[group]?.active))
   const ownGroup = useApp((state) => group ?? state.center.activeGroup)
   const panes = useApp(useShallow((state) => groupOrder(state.center.root)))

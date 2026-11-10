@@ -181,3 +181,13 @@ test("a narrow screen shows every pane's tabs in one", async () => {
   expect(panes).toHaveLength(1)
   expect(tabNames(panes[0]!)).toEqual(["Chat", "Terminal", "Terminal"])
 })
+
+test("a narrow screen keeps the first pane's pinned tabs in view", async () => {
+  const store = signedOutStore()
+  store.getState().pinCenterTab(tabId(SECOND))
+  store.getState().splitCenterTab(tabId(FIRST), "main", "bottom")
+  await mount(store, true)
+
+  expect(tabNames(document.querySelector(PINNED)!)).toEqual(["Terminal"])
+  expect(tabNames(document.querySelector(PANE)!)).toHaveLength(3)
+})
