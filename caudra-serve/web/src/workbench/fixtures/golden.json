@@ -28,6 +28,11 @@
       {
         "path": "hello.txt",
         "status": "M"
+      },
+      {
+        "path": "renamed.txt",
+        "from": "new.txt",
+        "status": "R"
       }
     ],
     "unstaged": [],
@@ -157,6 +162,15 @@
         "path": "image.png",
         "status": "M",
         "stats": null
+      },
+      {
+        "path": "renamed.txt",
+        "from": "new.txt",
+        "status": "R",
+        "stats": {
+          "additions": 0,
+          "deletions": 0
+        }
       }
     ],
     "truncated": false
@@ -173,7 +187,8 @@
     ]
   },
   "diff": {
-    "path": "hello.txt",
+    "path": "renamed.txt",
+    "from": "hello.txt",
     "old": "hello workbench\n",
     "new": "edited workbench\n",
     "binary": false,

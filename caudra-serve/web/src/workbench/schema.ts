@@ -9,8 +9,8 @@ export const treeSchema = z.strictObject({
 })
 export const hashSchema = z.strictObject({ hash })
 export const quickOpenSchema = z.array(z.string())
-const statusLetter = z.enum(["M", "A", "D", "U", "!"])
-const statusEntry = z.strictObject({ path: z.string(), status: statusLetter })
+const statusLetter = z.enum(["M", "A", "D", "R", "U", "!"])
+const statusEntry = z.strictObject({ path: z.string(), from: z.string().optional(), status: statusLetter })
 export const statusSchema = z.strictObject({
   branch: z.string().nullable(),
   conflicts: z.array(statusEntry),
@@ -52,7 +52,7 @@ export const commitDetailSchema = z.strictObject({
   ...commitFields,
   refs: z.array(refSchema),
   files: z.array(z.strictObject({
-    path: z.string(), status: statusLetter, stats: z.strictObject({ additions: natural, deletions: natural }).nullable(),
+    path: z.string(), from: z.string().optional(), status: statusLetter, stats: z.strictObject({ additions: natural, deletions: natural }).nullable(),
   })),
   truncated: z.boolean(),
 })
@@ -62,7 +62,7 @@ export const stashesSchema = z.strictObject({
   })),
 })
 export const diffSchema = z.strictObject({
-  path: z.string(), old: z.string(), new: z.string(), binary: z.boolean(), unified: z.string().nullable(),
+  path: z.string(), from: z.string().optional(), old: z.string(), new: z.string(), binary: z.boolean(), unified: z.string().nullable(),
 })
 const commandFields = { stdout: z.string(), stderr: z.string(), truncated: z.boolean() }
 export const commandSchema = z.strictObject(commandFields)
@@ -127,6 +127,8 @@ export type ReplacePreview = z.infer<typeof replacePreviewSchema>
 export type ReplaceApply = z.infer<typeof replaceApplySchema>
 export type DiffQuery = {
   path: string
+  /** Where a rename moved the file from, which is where its old side is read. */
+  from?: string
   unified?: boolean
 } & (
   | { target?: "working" | "staged" }

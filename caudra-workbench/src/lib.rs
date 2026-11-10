@@ -96,6 +96,8 @@ const SECTION_STEP: i16 = 1;
 const STAGED: &str = "index";
 const WORKING: &str = "worktree";
 const CONFLICT: &str = "conflict";
+/// Between the path a rename left and the one it made, in a diff tab's title.
+const RENAMED_TO: &str = " \u{2192} ";
 const SAVE_LABEL: &str = "Save";
 const DISCARD_LABEL: &str = "Don't Save";
 const REVERT_LABEL: &str = "Discard";
@@ -4017,7 +4019,11 @@ impl Workbench {
             (DiffSides::Change { .. }, true) => STAGED,
             (DiffSides::Change { .. }, false) => WORKING,
         };
-        let title = format!("{} \u{2194} {side}", self.relative(&change.path).display());
+        let name = self.relative(&change.path).display().to_string();
+        let title = format!(
+            "{} \u{2194} {side}",
+            diff_name(name, change.from.as_deref())
+        );
         self.push_diff_tab(&change.path, &change.relative, title, sides);
         self.focus = Focus::Editor;
         // A diff names a real file, so the explorer has somewhere to go even
@@ -4106,7 +4112,11 @@ impl Workbench {
         let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
             return;
         };
-        let title = format!("{} \u{2194} {}", file.relative, commit.id);
+        let title = format!(
+            "{} \u{2194} {}",
+            diff_name(file.relative.clone(), file.from.as_deref()),
+            commit.id
+        );
         let path = workdir.join(&commit.id).join(&file.relative);
         self.push_diff_tab(&path, &file.relative, title, DiffSides::Change { old, new });
         self.focus = Focus::Editor;
@@ -4268,6 +4278,7 @@ impl Workbench {
                 .into_iter()
                 .map(|(relative, mark)| scm::repo::CommitPath {
                     relative,
+                    from: None,
                     mark,
                     stats: None,
                 })
@@ -4842,6 +4853,14 @@ fn opaque_path_component(value: &str) -> String {
     encoded
 }
 
+/// What a diff tab calls `name`, led by the path a rename moved it from.
+fn diff_name(name: String, from: Option<&str>) -> String {
+    match from {
+        Some(from) => format!("{from}{RENAMED_TO}{name}"),
+        None => name,
+    }
+}
+
 /// What a workspace change is diffed as, and the two sides read to colour it.
 /// A conflicted path has no index entry of its own to read, so what is on disk
 /// is read against `HEAD`, our side of the merge.
@@ -4950,9 +4969,10 @@ mod tests {
         EDGE_SCROLL_LINES, ExplorerSection, Focus, HOST_FILE_UNMENTIONABLE, Input, InputKind,
         Layout, LocalSourceError, MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS,
         MIN_SIDEBAR_WIDTH, MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, PaintedMarkdown,
-        RENDERED_READ_ONLY, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section, SectionRect,
-        SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench, WorkbenchAction,
-        WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections, remote_change_sides, scm,
+        RENAMED_TO, RENDERED_READ_ONLY, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section,
+        SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench,
+        WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections,
+        remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
     use crate::editor::{DiffKind, VisualRow, buffer::Buffer, render};
@@ -5248,6 +5268,8 @@ mod tests {
     const NESTED_DIR: &str = "sub";
     const NESTED_FILE: &str = "b.txt";
     const RENAMED_FILE: &str = "renamed.txt";
+    const MOVED_LINE: &str = "four\n";
+    const RENAME_LOST: &str = "a moved file must be one change, read against the path it left";
     const RENAMED_DIR: &str = "moved";
     const MADE_NAME: &str = "made.txt";
     /// One keystroke of unsaved work, which is what makes a close ask.
@@ -8618,6 +8640,94 @@ mod tests {
 
         let tab = workbench.editor.active().expect("a commit file tab");
         assert!(tab.title.starts_with(OPENED_FILE), "{COMMIT_NOT_LISTED}");
+    }
+
+    /// [`OPENED_FILE`] committed, then moved on disk to [`RENAMED_FILE`] with
+    /// one more line.
+    fn renamed_on_disk() -> (TempDir, Workbench) {
+        let (dir, mut workbench) = repository();
+        workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+        commit_all(&mut workbench);
+        fs::remove_file(dir.path().join(OPENED_FILE)).expect("the moved file");
+        fs::write(
+            dir.path().join(RENAMED_FILE),
+            format!("{INDEXED_TEXT}{MOVED_LINE}"),
+        )
+        .expect("the file it became");
+        workbench.handle_key(key(keys::REFRESH.code));
+        workbench.scm.select(Section::Unstaged, Some(0));
+        (dir, workbench)
+    }
+
+    /// The active diff tab adds [`MOVED_LINE`] and nothing else, which only
+    /// holds when its old side was read where the file used to be.
+    fn diffs_against_the_old_path(workbench: &Workbench) -> bool {
+        let Some(tab) = workbench.editor.active() else {
+            return false;
+        };
+        let added: Vec<&str> = tab
+            .diff_rows()
+            .unwrap_or_default()
+            .iter()
+            .filter(|row| row.kind == DiffKind::Added)
+            .map(|row| row.text.as_str())
+            .collect();
+        tab.title
+            .starts_with(&format!("{OPENED_FILE}{}{RENAMED_FILE}", RENAMED_TO))
+            && added == [MOVED_LINE.trim_end()]
+    }
+
+    #[test_case(false ; "moved on disk")]
+    #[test_case(true ; "staged")]
+    fn a_moved_file_is_one_change_diffed_against_where_it_came_from(staged: bool) {
+        let (_dir, mut workbench) = renamed_on_disk();
+        let section = match staged {
+            true => Section::Staged,
+            false => Section::Unstaged,
+        };
+        if staged {
+            workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+            workbench.scm.select(section, Some(0));
+        }
+
+        let change = workbench.scm.selected_change().expect(RENAME_LOST);
+        assert_eq!(
+            (
+                change.relative.as_str(),
+                change.from.as_deref(),
+                change.mark
+            ),
+            (RENAMED_FILE, Some(OPENED_FILE), GitMark::Renamed),
+            "{RENAME_LOST}"
+        );
+        assert_eq!(
+            workbench.scm.count(Section::Staged) + workbench.scm.count(Section::Unstaged),
+            1,
+            "{RENAME_LOST}"
+        );
+        assert!(
+            draw(&mut workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT)
+                .contains(&format!("{RENAMED_FILE}{}{OPENED_FILE}", scm::RENAMED_FROM)),
+            "{RENAME_LOST}"
+        );
+
+        workbench.open_diff();
+
+        assert!(diffs_against_the_old_path(&workbench), "{RENAME_LOST}");
+    }
+
+    #[test]
+    fn a_committed_rename_opens_against_the_path_it_left() {
+        let (_dir, mut workbench) = renamed_on_disk();
+        workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+        commit_all(&mut workbench);
+        workbench.scm.select(Section::Graph, Some(0));
+        workbench.handle_key(key(KeyCode::Enter));
+        workbench.scm.select(Section::Graph, Some(1));
+
+        workbench.handle_key(key(KeyCode::Enter));
+
+        assert!(diffs_against_the_old_path(&workbench), "{RENAME_LOST}");
     }
 
     #[test]

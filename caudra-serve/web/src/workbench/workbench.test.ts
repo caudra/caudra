@@ -90,6 +90,18 @@ describe("workbench client", () => {
     if (read.status !== 304) expect(new TextDecoder().decode(read.bytes)).toBe("body")
   })
 
+  test("asks for a renamed file's old side at the path it moved from", async () => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const paths: string[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async path => {
+      paths.push(path)
+      return Response.json(golden.diff)
+    } })
+    const diff = await client.diff({ path: "b.txt", from: "a.txt", target: "staged" })
+    expect(paths).toEqual(["/api/n/self/worktrees/id/git/diff?path=b.txt&from=a.txt&target=staged"])
+    expect(diff.from).toBe(golden.diff.from)
+  })
+
   test("does not treat an HTTP refusal as a successful empty mutation", async () => {
     const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => new Response("Signed out", { status: 401 }) })
     await expect(client.stage(["a.txt"])).rejects.toMatchObject({ status: 401 })

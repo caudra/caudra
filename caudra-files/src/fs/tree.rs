@@ -33,6 +33,7 @@ pub enum GitMark {
     Modified,
     Added,
     Deleted,
+    Renamed,
     Untracked,
     Conflicted,
 }
@@ -43,6 +44,7 @@ impl GitMark {
             Self::Modified => "M",
             Self::Added => "A",
             Self::Deleted => "D",
+            Self::Renamed => "R",
             Self::Untracked => "U",
             Self::Conflicted => "!",
         }
@@ -55,9 +57,10 @@ impl GitMark {
         match self {
             Self::Untracked => 0,
             Self::Added => 1,
-            Self::Modified => 2,
-            Self::Deleted => 3,
-            Self::Conflicted => 4,
+            Self::Renamed => 2,
+            Self::Modified => 3,
+            Self::Deleted => 4,
+            Self::Conflicted => 5,
         }
     }
 }
@@ -988,10 +991,11 @@ mod tests {
     const FACT: &str = ".memory/notes/2026/fact.md";
     const OUTSIDE: &str = "elsewhere.txt";
     const NAME_PREFIX: &str = "config-old/caudra.toml";
-    const MARKS: [GitMark; 5] = [
+    const MARKS: [GitMark; 6] = [
         GitMark::Modified,
         GitMark::Added,
         GitMark::Deleted,
+        GitMark::Renamed,
         GitMark::Untracked,
         GitMark::Conflicted,
     ];

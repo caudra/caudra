@@ -17,6 +17,7 @@ export const INDENT = 8
 
 const STATUS_TONE: Record<Status, string> = {
   M: "text-(--git-modified)",
+  R: "text-(--git-modified)",
   A: "text-(--git-added)",
   U: "text-(--git-added)",
   D: "text-destructive",

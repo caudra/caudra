@@ -15,7 +15,7 @@ use jiff::{Timestamp, tz::TimeZone};
 
 use super::diff::Diff;
 use super::repo::{Commit, CommitFiles, Ref};
-use super::{CUT_SHORT, EMPTY_COMMIT};
+use super::{CUT_SHORT, EMPTY_COMMIT, RENAMED_FROM};
 use crate::editor::DiffKind;
 
 /// Heads both the first row and the tab the rows are shown in, so the title and
@@ -92,10 +92,12 @@ fn push_files(diff: &mut Diff, files: &CommitFiles) {
     };
     diff.push(changed, DiffKind::Header);
     for file in &files.files {
-        diff.push(
-            format!("{} {}", file.mark.letter(), file.relative),
-            DiffKind::Context,
-        );
+        let mut line = format!("{} {}", file.mark.letter(), file.relative);
+        if let Some(from) = &file.from {
+            line.push_str(RENAMED_FROM);
+            line.push_str(from);
+        }
+        diff.push(line, DiffKind::Context);
     }
     if files.truncated {
         diff.push(CUT_SHORT.to_owned(), DiffKind::Header);
@@ -156,6 +158,7 @@ mod tests {
             files: (0..count)
                 .map(|index| CommitPath {
                     relative: format!("{FILE}{index}"),
+                    from: None,
                     mark: GitMark::Modified,
                     stats: None,
                 })

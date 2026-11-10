@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use gix::ObjectId;
 use gix::Repository;
 use gix::bstr::{BStr, ByteSlice};
+use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::object::Kind;
@@ -68,8 +69,6 @@ pub enum ScmError {
     Read(String),
     #[error("cannot update the index: {0}")]
     Write(String),
-    #[error("{0} is not tracked and has nothing to restore")]
-    Untracked(String),
     #[error("Git file exceeds the 8 MiB limit")]
     TooLarge,
     #[error("no branch, remote branch or tag is named {0}")]
@@ -84,6 +83,9 @@ pub enum ScmError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub relative: String,
+    /// Where a rename moved the file from, which is the path its old side is
+    /// read at.
+    pub from: Option<String>,
     pub path: PathBuf,
     pub staged: bool,
     pub mark: GitMark,
@@ -144,6 +146,8 @@ pub struct ConflictSides {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitPath {
     pub relative: String,
+    /// The path a rename moved the file from, in the parent.
+    pub from: Option<String>,
     pub mark: GitMark,
     /// Lines the commit added to and removed from the path. `None` for a
     /// binary file, which has no lines to count.
@@ -316,8 +320,8 @@ impl Repo {
         let platform = repo
             .status(gix::progress::Discard)
             .map_err(|error| ScmError::Read(error.to_string()))?
-            .index_worktree_rewrites(None)
-            .tree_index_track_renames(TrackRenames::Disabled);
+            .index_worktree_rewrites(Rewrites::default())
+            .tree_index_track_renames(TrackRenames::Given(Rewrites::default()));
 
         let mut changes = Vec::new();
         for item in platform
@@ -326,16 +330,17 @@ impl Repo {
         {
             let item = item.map_err(|error| ScmError::Read(error.to_string()))?;
             let relative = item.location().to_str_lossy().into_owned();
-            let (staged, mark) = match &item {
+            let (staged, (mark, from)) = match &item {
                 gix::status::Item::TreeIndex(change) => (true, staged_mark(change)),
-                gix::status::Item::IndexWorktree(change) => (false, worktree_mark(change)),
-            };
-            let Some(mark) = mark else {
-                continue;
+                gix::status::Item::IndexWorktree(change) => match worktree_mark(change) {
+                    Some(marked) => (false, marked),
+                    None => continue,
+                },
             };
             changes.push(Change {
                 path: self.workdir.join(&relative),
                 relative,
+                from: from.map(|from| from.to_str_lossy().into_owned()),
                 staged,
                 mark,
             });
@@ -558,7 +563,7 @@ impl Repo {
             .changes()
             .map_err(|error| ScmError::Read(error.to_string()))?
             .options(|options| {
-                options.track_rewrites(None);
+                options.track_rewrites(Some(Rewrites::default()));
             })
             .for_each_to_obtain_tree(&tree, |change| {
                 if files.len() >= COMMIT_DIFF_FILES {
@@ -566,37 +571,55 @@ impl Repo {
                     return Ok(Action::Break(()));
                 }
                 let relative = change.location().to_str_lossy().into_owned();
-                let mark = match change {
+                let (mark, from) = match change {
                     TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
-                        GitMark::Added
+                        (GitMark::Added, None)
                     }
                     TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob() => {
-                        GitMark::Deleted
+                        (GitMark::Deleted, None)
                     }
                     TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob() => {
-                        GitMark::Modified
+                        (GitMark::Modified, None)
                     }
+                    TreeChange::Rewrite {
+                        source_location,
+                        entry_mode,
+                        copy: false,
+                        ..
+                    } if entry_mode.is_blob() => (
+                        GitMark::Renamed,
+                        Some(source_location.to_str_lossy().into_owned()),
+                    ),
                     _ => return Ok(Action::Continue(())),
                 };
                 let stats = line_stats(&change, &mut cache)?;
                 files.push(CommitPath {
                     relative,
+                    from,
                     mark,
                     stats,
                 });
                 Ok(Action::Continue(()))
             })
             .map_err(|error| ScmError::Read(error.to_string()))?;
+        // Rename tracking holds additions back until every deletion is seen.
+        files.sort_by(|a, b| a.relative.cmp(&b.relative));
 
         Ok(CommitFiles { files, truncated })
     }
 
     /// The two sides of one path a commit touched. A path absent from a side
-    /// reads as empty, which is what an addition and a deletion are.
-    pub fn commit_sides(&self, id: &str, relative: &str) -> Result<(String, String), ScmError> {
+    /// reads as empty, which is what an addition and a deletion are. A renamed
+    /// path's old side is read at `from`.
+    pub fn commit_sides(
+        &self,
+        id: &str,
+        relative: &str,
+        from: Option<&str>,
+    ) -> Result<(String, String), ScmError> {
         let repo = self.open()?;
         let (mut tree, mut parent) = self.sides_of(&repo, id)?;
-        let old = entry_id(&mut parent, relative)?;
+        let old = entry_id(&mut parent, from.unwrap_or(relative))?;
         let new = entry_id(&mut tree, relative)?;
         Ok((blob_text(&repo, old)?, blob_text(&repo, new)?))
     }
@@ -631,16 +654,23 @@ impl Repo {
     /// The two sides of a change, as text. `staged` picks `HEAD` against the
     /// index; otherwise it is the index against what is on disk. A conflicted
     /// path has no index entry of its own, so what is on disk is read against
-    /// `HEAD`, which is our side of the merge.
-    pub fn sides(&self, relative: &str, staged: bool) -> Result<(String, String), ScmError> {
+    /// `HEAD`, which is our side of the merge. A renamed path's old side is
+    /// read at `from`.
+    pub fn sides(
+        &self,
+        relative: &str,
+        from: Option<&str>,
+        staged: bool,
+    ) -> Result<(String, String), ScmError> {
         let repo = self.open()?;
         let path: &BStr = relative.into();
+        let before = from.unwrap_or(relative);
         if staged {
-            let old = self.head_blob(&repo, relative)?.unwrap_or_default();
+            let old = self.head_blob(&repo, before)?.unwrap_or_default();
             let new = self.index_blob(&repo, path)?.unwrap_or_default();
             return Ok((old, new));
         }
-        let old = match self.index_blob(&repo, path)? {
+        let old = match self.index_blob(&repo, before.into())? {
             Some(old) => old,
             None if is_conflicted(&repo, path)? => {
                 self.head_blob(&repo, relative)?.unwrap_or_default()
@@ -789,10 +819,11 @@ impl Repo {
         &self,
         commit: &str,
         relative: &str,
+        from: Option<&str>,
     ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
         let repo = self.open()?;
         let (mut new, mut old) = self.sides_of(&repo, commit)?;
-        let before = entry_id(&mut old, relative)?;
+        let before = entry_id(&mut old, from.unwrap_or(relative))?;
         Ok((
             bounded_blob(&repo, before)?,
             bounded_blob(&repo, entry_id(&mut new, relative)?)?,
@@ -804,40 +835,29 @@ impl Repo {
         base: &str,
         branch: &str,
         relative: &str,
+        from: Option<&str>,
     ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
         let repo = self.open()?;
         let (mut old, _) = self.sides_of(&repo, base)?;
         let (mut new, _) = self.sides_of(&repo, branch)?;
         Ok((
-            bounded_blob(&repo, entry_id(&mut old, relative)?)?,
+            bounded_blob(&repo, entry_id(&mut old, from.unwrap_or(relative))?)?,
             bounded_blob(&repo, entry_id(&mut new, relative)?)?,
         ))
     }
 
+    /// Points the index entry back at `HEAD`, putting back one a staged
+    /// deletion or rename removed, and dropping one `HEAD` never had. The stat
+    /// is zeroed so the next status re-reads the file rather than trusting a
+    /// stat that described the staged content.
     pub fn unstage(&self, relative: &str) -> Result<(), ScmError> {
         let repo = self.open()?;
-        let mut index = self.open_index(&repo)?;
         let head = self.head_entry(&repo, relative)?;
-
-        match head {
-            None => {
-                let name: &BStr = relative.into();
-                index.remove_entries(|_, entry, _| entry == name);
-            }
-            Some((id, mode)) => {
-                let Some(entry) =
-                    index.entry_mut_by_path_and_stage(relative.into(), Stage::Unconflicted)
-                else {
-                    return Err(ScmError::Untracked(relative.to_owned()));
-                };
-                entry.id = id;
-                entry.mode = mode;
-                // Zeroed so the next status re-reads the file rather than
-                // trusting a stat that described the staged content.
-                entry.stat = Stat::default();
-            }
-        }
-        write_index(&mut index)
+        self.update_index(
+            &repo,
+            relative,
+            head.map(|(id, mode)| (id, mode, Stat::default())),
+        )
     }
 
     /// Puts the indexed content back on disk, which is what makes a discarded
@@ -1388,26 +1408,42 @@ fn file_mode(metadata: &fs::Metadata) -> Mode {
     Mode::FILE
 }
 
-fn staged_mark(change: &gix::diff::index::Change) -> Option<GitMark> {
-    Some(match change {
-        gix::diff::index::Change::Addition { .. } => GitMark::Added,
-        gix::diff::index::Change::Deletion { .. } => GitMark::Deleted,
-        gix::diff::index::Change::Modification { .. }
-        | gix::diff::index::Change::Rewrite { .. } => GitMark::Modified,
-    })
+/// How the index differs from `HEAD` at one path, and where a rename moved it
+/// from.
+fn staged_mark(change: &gix::diff::index::Change) -> (GitMark, Option<&BStr>) {
+    match change {
+        gix::diff::index::Change::Addition { .. }
+        | gix::diff::index::Change::Rewrite { copy: true, .. } => (GitMark::Added, None),
+        gix::diff::index::Change::Deletion { .. } => (GitMark::Deleted, None),
+        gix::diff::index::Change::Modification { .. } => (GitMark::Modified, None),
+        gix::diff::index::Change::Rewrite {
+            source_location, ..
+        } => (GitMark::Renamed, Some(source_location.as_ref())),
+    }
 }
 
-fn worktree_mark(item: &WorktreeItem) -> Option<GitMark> {
+/// How the worktree differs from the index at one path, and where a rename
+/// moved it from. A file moved on disk is a rename from the index entry it
+/// left behind to the untracked file it became.
+fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
     use gix::status::index_worktree::iter::Summary;
 
-    Some(match item.summary()? {
+    let from = match item {
+        WorktreeItem::Rewrite {
+            source,
+            copy: false,
+            ..
+        } => Some(source.rela_path()),
+        _ => None,
+    };
+    let mark = match item.summary()? {
         Summary::Removed => GitMark::Deleted,
         Summary::Added | Summary::Copied => GitMark::Untracked,
         Summary::Conflict => GitMark::Conflicted,
-        Summary::Modified | Summary::TypeChange | Summary::Renamed | Summary::IntentToAdd => {
-            GitMark::Modified
-        }
-    })
+        Summary::Renamed => GitMark::Renamed,
+        Summary::Modified | Summary::TypeChange | Summary::IntentToAdd => GitMark::Modified,
+    };
+    Some((mark, from))
 }
 
 #[cfg(test)]
@@ -1463,6 +1499,11 @@ mod tests {
     const STASH_MESSAGE: &str = "halfway through";
     const WRONG_STASH: &str = "the stash does not list what was stashed, newest first";
     const WRONG_NAME: &str = "the name is not judged the way git judges it";
+    const NOT_RENAMED: &str = "a moved file must be listed once, as a rename from its old path";
+    const RENAME_SOURCE: &str = "before.txt";
+    const RENAME_TARGET: &str = "after.txt";
+    const BEFORE_RENAME: &str = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+    const AFTER_RENAME: &str = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n";
 
     /// A repository with one committed file, so both `HEAD` and the index have
     /// something to say.
@@ -1549,7 +1590,7 @@ mod tests {
     fn a_conflicted_worktree_change_is_read_against_head() {
         let (_tmp, repo) = merging(ALL_STAGES);
 
-        let (old, new) = repo.sides("tracked.txt", false).unwrap();
+        let (old, new) = repo.sides("tracked.txt", None, false).unwrap();
 
         assert_eq!(old, OURS_TEXT, "{NOT_OURS}");
         assert_eq!(new, MARKED_TEXT, "{WRONG_SIDE}");
@@ -1701,7 +1742,7 @@ mod tests {
         let (tmp, repo) = repository();
         fs::write(tmp.path().join("tracked.txt"), "one\nthree\n").unwrap();
 
-        let (old, new) = repo.sides("tracked.txt", false).unwrap();
+        let (old, new) = repo.sides("tracked.txt", None, false).unwrap();
 
         assert_eq!(old, "one\ntwo\n");
         assert_eq!(new, "one\nthree\n");
@@ -1713,10 +1754,97 @@ mod tests {
         fs::write(tmp.path().join("tracked.txt"), "one\nthree\n").unwrap();
         repo.stage("tracked.txt").unwrap();
 
-        let (old, new) = repo.sides("tracked.txt", true).unwrap();
+        let (old, new) = repo.sides("tracked.txt", None, true).unwrap();
 
         assert_eq!(old, "one\ntwo\n");
         assert_eq!(new, "one\nthree\n");
+    }
+
+    /// [`RENAME_SOURCE`] committed with [`BEFORE_RENAME`], then moved on disk
+    /// to [`RENAME_TARGET`] and given one more line.
+    fn renamed() -> (TempDir, Repo) {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(RENAME_SOURCE), BEFORE_RENAME).unwrap();
+        repo.stage(RENAME_SOURCE).unwrap();
+        commit(tmp.path(), "add the file to move");
+        fs::remove_file(tmp.path().join(RENAME_SOURCE)).unwrap();
+        fs::write(tmp.path().join(RENAME_TARGET), AFTER_RENAME).unwrap();
+        (tmp, repo)
+    }
+
+    fn stage_rename(repo: &Repo) {
+        repo.stage(RENAME_SOURCE).unwrap();
+        repo.stage(RENAME_TARGET).unwrap();
+    }
+
+    fn renames(repo: &Repo) -> Vec<(String, Option<String>, bool, GitMark)> {
+        repo.status()
+            .unwrap()
+            .into_iter()
+            .map(|change| (change.relative, change.from, change.staged, change.mark))
+            .collect()
+    }
+
+    fn listed_rename(staged: bool) -> Vec<(String, Option<String>, bool, GitMark)> {
+        vec![(
+            RENAME_TARGET.to_owned(),
+            Some(RENAME_SOURCE.to_owned()),
+            staged,
+            GitMark::Renamed,
+        )]
+    }
+
+    #[test_case(false ; "moved on disk")]
+    #[test_case(true ; "staged")]
+    fn a_rename_is_listed_once_and_diffed_against_its_old_path(staged: bool) {
+        let (_tmp, repo) = renamed();
+        if staged {
+            stage_rename(&repo);
+        }
+
+        assert_eq!(renames(&repo), listed_rename(staged), "{NOT_RENAMED}");
+        let (old, new) = repo
+            .sides(RENAME_TARGET, Some(RENAME_SOURCE), staged)
+            .unwrap();
+        assert_eq!(old, BEFORE_RENAME, "{WRONG_SIDE}");
+        assert_eq!(new, AFTER_RENAME, "{WRONG_SIDE}");
+    }
+
+    #[test]
+    fn unstaging_both_paths_of_a_rename_puts_it_back_on_disk_only() {
+        let (_tmp, repo) = renamed();
+        stage_rename(&repo);
+
+        repo.unstage(RENAME_TARGET).unwrap();
+        repo.unstage(RENAME_SOURCE).unwrap();
+
+        assert_eq!(renames(&repo), listed_rename(false), "{WRONG_SIDE}");
+    }
+
+    #[test]
+    fn a_committed_rename_is_listed_with_its_old_path_and_both_sides() {
+        let (tmp, repo) = renamed();
+        stage_rename(&repo);
+        commit(tmp.path(), "move the file");
+        let id = repo.log().unwrap()[0].id.clone();
+
+        let listed = repo.commit_files(&id).unwrap();
+
+        let touched: Vec<(&str, Option<&str>, GitMark)> = listed
+            .files
+            .iter()
+            .map(|file| (file.relative.as_str(), file.from.as_deref(), file.mark))
+            .collect();
+        assert_eq!(
+            touched,
+            vec![(RENAME_TARGET, Some(RENAME_SOURCE), GitMark::Renamed)],
+            "{NOT_RENAMED}"
+        );
+        let (old, new) = repo
+            .commit_sides(&id, RENAME_TARGET, Some(RENAME_SOURCE))
+            .unwrap();
+        assert_eq!(old, BEFORE_RENAME, "{WRONG_SIDE}");
+        assert_eq!(new, AFTER_RENAME, "{WRONG_SIDE}");
     }
 
     #[test]
@@ -1816,7 +1944,7 @@ mod tests {
         assert_eq!(listed.files[0].mark, GitMark::Added, "{WRONG_SIDE}");
         assert!(!listed.truncated, "{NOT_LISTED}");
 
-        let (old, new) = repo.commit_sides(&id, "tracked.txt").unwrap();
+        let (old, new) = repo.commit_sides(&id, "tracked.txt", None).unwrap();
         assert!(old.is_empty(), "{WRONG_SIDE}");
         assert_eq!(new, "one\ntwo\n", "{WRONG_SIDE}");
     }
@@ -1847,7 +1975,7 @@ mod tests {
             "{NOT_LISTED}"
         );
 
-        let (old, new) = repo.commit_sides(&id, "tracked.txt").unwrap();
+        let (old, new) = repo.commit_sides(&id, "tracked.txt", None).unwrap();
         assert_eq!(old, "one\ntwo\n", "{WRONG_SIDE}");
         assert_eq!(new, "one\nthree\n", "{WRONG_SIDE}");
     }
@@ -1863,7 +1991,7 @@ mod tests {
         let listed = repo.commit_files(&id).unwrap();
 
         assert_eq!(listed.files[0].mark, GitMark::Deleted, "{WRONG_SIDE}");
-        let (old, new) = repo.commit_sides(&id, "tracked.txt").unwrap();
+        let (old, new) = repo.commit_sides(&id, "tracked.txt", None).unwrap();
         assert_eq!(old, "one\ntwo\n", "{WRONG_SIDE}");
         assert!(new.is_empty(), "{WRONG_SIDE}");
     }

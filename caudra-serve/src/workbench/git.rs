@@ -67,6 +67,9 @@ pub(super) const STASH_EXCLUSIVE: &str =
 #[derive(Clone, Serialize, PartialEq, Eq)]
 pub(super) struct StatusEntry {
     pub path: String,
+    /// Where a rename moved the file from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     pub status: String,
 }
 
@@ -123,6 +126,8 @@ pub(super) struct CommitQuery {
 #[derive(Serialize)]
 pub(super) struct CommitFile {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     pub status: String,
     pub stats: Option<LineStats>,
 }
@@ -154,6 +159,8 @@ enum DiffTarget {
 #[derive(Deserialize)]
 pub(super) struct DiffQuery {
     path: String,
+    /// The path a rename moved the file from, where its old side is read.
+    from: Option<String>,
     #[serde(default)]
     target: DiffTarget,
     revision: Option<String>,
@@ -165,6 +172,8 @@ pub(super) struct DiffQuery {
 #[derive(Serialize)]
 pub(super) struct DiffReply {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     pub old: String,
     pub new: String,
     pub binary: bool,
@@ -335,11 +344,17 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
         truncated: changes.len() > MAX_STATUS,
     };
     for change in changes.into_iter().take(MAX_STATUS) {
-        if confined::validate(&change.relative).is_err() {
+        if confined::validate(&change.relative).is_err()
+            || change
+                .from
+                .as_deref()
+                .is_some_and(|from| confined::validate(from).is_err())
+        {
             continue;
         }
         let entry = StatusEntry {
             path: change.relative,
+            from: change.from,
             status: change.mark.letter().to_owned(),
         };
         match change.mark {
@@ -412,6 +427,7 @@ pub(super) async fn commit_detail(
                 .into_iter()
                 .map(|file| CommitFile {
                     path: file.relative,
+                    from: file.from,
                     status: file.mark.letter().to_owned(),
                     stats: file.stats,
                 })
@@ -469,11 +485,16 @@ pub(super) async fn diff(
             return Err(ApiError::bad(PATHS_REQUIRED));
         }
         root.entry_path(&query.path, true)?;
+        if let Some(from) = &query.from {
+            root.entry_path(from, true)?;
+        }
+        let from = query.from.as_deref();
+        let before = from.unwrap_or(&query.path);
         let repo = repository(root)?;
         let (old, new) = match query.target {
             DiffTarget::Working => {
                 let old = repo
-                    .indexed_file(&query.path)?
+                    .indexed_file(before)?
                     .map(|file| file.bytes)
                     .unwrap_or_default();
                 let new = working_file(root, &query.path)?
@@ -482,7 +503,7 @@ pub(super) async fn diff(
                 (old, new)
             }
             DiffTarget::Staged => (
-                repo.head_bytes(&query.path)?,
+                repo.head_bytes(before)?,
                 repo.indexed_file(&query.path)?
                     .map(|file| file.bytes)
                     .unwrap_or_default(),
@@ -493,6 +514,7 @@ pub(super) async fn diff(
                     .as_deref()
                     .ok_or_else(|| ApiError::bad("A commit revision is required"))?,
                 &query.path,
+                from,
             )?,
             DiffTarget::Branch => repo.branch_sides(
                 query
@@ -501,6 +523,7 @@ pub(super) async fn diff(
                     .ok_or_else(|| ApiError::bad("A base revision is required"))?,
                 query.revision.as_deref().unwrap_or("HEAD"),
                 &query.path,
+                from,
             )?,
         };
         if old.len() as u64 > MAX_FILE_BYTES || new.len() as u64 > MAX_FILE_BYTES {
@@ -523,6 +546,7 @@ pub(super) async fn diff(
         let unified = (query.unified && !binary)
             .then(|| caudra_diff::unified_text(&old, &new, "", &query.path));
         Ok(Json(DiffReply {
+            from: query.from,
             path: query.path,
             old,
             new,

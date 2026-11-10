@@ -89,6 +89,7 @@ const TAG: &str = "v1.0";
 const TAG_MESSAGE: &str = "first release";
 const STASH_MESSAGE: &str = "halfway through";
 const UNTRACKED: &str = "new.txt";
+const RENAMED: &str = "renamed.txt";
 const SHORT_ID: usize = 7;
 const SHA_LENGTH: usize = 40;
 const UNKNOWN_ID: &str = "f";
@@ -599,6 +600,49 @@ fn git_status_mutations_diff_graph_and_refs(_: ()) {
         fixture.json("git/diff?path=hello.txt&target=branch&base=HEAD")["old"],
         ORIGINAL
     );
+}
+
+#[test_case(false; "moved_on_disk")]
+#[test_case(true; "staged_then_committed")]
+fn a_rename_carries_its_old_path_through_status_diffs_and_commits(staged: bool) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::rename(root.join(FILE), root.join(RENAMED)).unwrap();
+    let (section, target) = match staged {
+        true => ("staged", "staged"),
+        false => ("unstaged", "working"),
+    };
+    if staged {
+        fixture.post("git/stage", json!({"paths": [FILE, RENAMED]}));
+    }
+
+    let status = fixture.json("git/status");
+    assert_eq!(
+        status[section],
+        json!([{"path": RENAMED, "from": FILE, "status": "R"}])
+    );
+    assert_eq!(status["untracked"], json!([]));
+    let diff = fixture.json(&format!(
+        "git/diff?path={RENAMED}&from={FILE}&target={target}"
+    ));
+    assert_eq!(diff["from"], FILE);
+    assert_eq!(diff["old"], ORIGINAL);
+    assert_eq!(diff["new"], ORIGINAL);
+    if !staged {
+        return;
+    }
+
+    fixture.ok("git/commit", json!({"message": SECOND}));
+    let detail = fixture.json(&format!("git/commit?id={}", fixture.head()));
+    assert_eq!(
+        detail["files"],
+        json!([{"path": RENAMED, "from": FILE, "status": "R", "stats": {"additions": 0, "deletions": 0}}])
+    );
+    let diff = fixture.json(&format!(
+        "git/diff?path={RENAMED}&from={FILE}&target=commit&revision=HEAD"
+    ));
+    assert_eq!(diff["old"], ORIGINAL);
+    assert_eq!(diff["new"], ORIGINAL);
 }
 
 #[cfg(unix)]
@@ -1802,7 +1846,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "tree": TreeReply { entries: vec![TreeEntry { path: FILE.to_owned(), kind: EntryKind::File, symlink: false, bytes: ORIGINAL.len() as u64 }], truncated: false },
         "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
         "quick": vec![FILE.to_owned()],
-        "status": StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), status: "M".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
+        "status": StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
         "graph": GraphPage {
             history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }] }], next: Some(1), head: Some(commit.id.clone()) },
             layout: GraphLayout { rows: vec![
@@ -1812,9 +1856,9 @@ fn write_and_check_web_contract_fixture(_: ()) {
             upstream: Some(upstream.clone()),
         },
         "refs": RefsReply { refs: Refs { branches: vec![RefTarget { name: MAIN.to_owned(), target: commit.id.clone() }], remotes: vec![RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }], tags: vec![], current: Some(MAIN.to_owned()) }, upstream: Some(upstream), remote_names: vec![ORIGIN.to_owned()] },
-        "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), status: "M".to_owned(), stats: None }], truncated: false },
+        "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
-        "diff": DiffReply { path: FILE.to_owned(), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, unified: None },
+        "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, unified: None },
         "command": CommandReply { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },
         "undo": UndoReply { output: CommandReply { stdout: String::new(), stderr: String::new(), truncated: false }, commit, pushed: true },
         "error": ErrorReply { error: HOOK_MESSAGE.to_owned() },
@@ -1823,7 +1867,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
             Output::Hit { id: 1, path: FILE.to_owned(), line: 1, text: ORIGINAL.to_owned(), start: 6, end: 15 },
             Output::Done { id: 1, truncated: false, cancelled: false },
             Output::Changes { sequence: 1, paths: vec![FILE.to_owned()], structural: false, git: true, resync: false },
-            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), status: "M".to_owned() }], untracked: vec![], truncated: false } },
+            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }], untracked: vec![], truncated: false } },
             Output::Error { error: HOOK_MESSAGE.to_owned() },
         ]
     });

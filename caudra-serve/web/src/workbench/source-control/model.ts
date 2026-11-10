@@ -10,7 +10,7 @@ export const GROUPS: { key: GroupKey; label: string }[] = [
   { key: "unstaged", label: "Changes" },
 ]
 
-export const STATUS_NAMES: Record<Status, string> = { M: "Modified", A: "Added", D: "Deleted", U: "Untracked", "!": "Conflict" }
+export const STATUS_NAMES: Record<Status, string> = { M: "Modified", A: "Added", D: "Deleted", R: "Renamed", U: "Untracked", "!": "Conflict" }
 
 export type ChangeRow =
   | { kind: "folder"; path: string; name: string; depth: number; paths: string[]; open: boolean }

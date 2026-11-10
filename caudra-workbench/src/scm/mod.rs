@@ -19,6 +19,7 @@ pub(crate) mod syntax_diffs;
 pub mod tree;
 
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::path::Path;
 
 use caudra_workspace::{
@@ -41,6 +42,8 @@ pub const MIN_SECTION_ROWS: u16 = 1;
 const STAGED_TITLE: &str = "STAGED CHANGES";
 const UNSTAGED_TITLE: &str = "CHANGES";
 const GRAPH_TITLE: &str = "GRAPH";
+/// Between a renamed file's name and the path it was moved from.
+pub const RENAMED_FROM: &str = " \u{2190} ";
 const MAX_WARNINGS: usize = 4;
 
 /// What an expanded commit says when the walk found no blob to list, which is a
@@ -852,6 +855,7 @@ impl Scm {
             return Ok(Discard::Nothing);
         };
         let relative = change.relative.clone();
+        let moved_from = change.from.clone().filter(|_| !change.staged);
         if self.armed.as_deref() != Some(relative.as_str()) {
             self.armed = Some(relative.clone());
             return Ok(Discard::Armed(relative));
@@ -864,6 +868,9 @@ impl Scm {
             return Ok(Discard::Nothing);
         };
         repo.discard(&relative)?;
+        if let Some(from) = moved_from {
+            repo.discard(&from)?;
+        }
         self.refresh();
         Ok(Discard::Done(relative))
     }
@@ -913,7 +920,8 @@ impl Scm {
         let sides = match conflict {
             Some(conflict) => DiffSides::Conflict(conflict),
             None => {
-                let (old, new) = repo.sides(&change.relative, change.staged)?;
+                let (old, new) =
+                    repo.sides(&change.relative, change.from.as_deref(), change.staged)?;
                 DiffSides::Change { old, new }
             }
         };
@@ -939,7 +947,7 @@ impl Scm {
         else {
             return Ok(None);
         };
-        let (old, new) = repo.commit_sides(&commit.id, &file.relative)?;
+        let (old, new) = repo.commit_sides(&commit.id, &file.relative, file.from.as_deref())?;
         Ok(Some((commit.clone(), file.clone(), old, new)))
     }
 
@@ -1024,7 +1032,8 @@ impl Scm {
     }
 
     /// The repository-relative paths the cursor covers, which is what a staging
-    /// key acts on.
+    /// key acts on. A rename covers the path it left as well as the one it
+    /// made, so the two are staged, unstaged and discarded together.
     fn scope(&self) -> Vec<String> {
         let section = self.cursor.section;
         if !section.is_changes() {
@@ -1035,26 +1044,24 @@ impl Scm {
             .changes
             .iter()
             .filter(move |change| change.staged == staged);
-        let Some(row) = self.cursor.row else {
-            return side.map(|change| change.relative.clone()).collect();
-        };
-        match self.row_at(section, row) {
-            Some(Row::Change { index, .. }) => self
-                .changes
-                .get(index)
-                .map(|change| vec![change.relative.clone()])
-                .unwrap_or_default(),
-            Some(Row::Directory(index)) => {
+        let covered: Vec<&Change> = match self.cursor.row.map(|row| self.row_at(section, row)) {
+            None => side.collect(),
+            Some(Some(Row::Change { index, .. })) => self.changes.get(index).into_iter().collect(),
+            Some(Some(Row::Directory(index))) => {
                 let Some(dir) = self.dir(section, index) else {
                     return Vec::new();
                 };
                 let prefix = format!("{}{SEPARATOR}", dir.path);
                 side.filter(|change| change.relative.starts_with(&prefix))
-                    .map(|change| change.relative.clone())
                     .collect()
             }
-            _ => Vec::new(),
-        }
+            Some(_) => Vec::new(),
+        };
+        covered
+            .into_iter()
+            .flat_map(|change| iter::once(&change.relative).chain(&change.from))
+            .cloned()
+            .collect()
     }
 
     fn row_at(&self, section: Section, row: usize) -> Option<Row> {
@@ -1345,6 +1352,7 @@ fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
         if let Some(kind) = entry.staged {
             changes.push(Change {
                 relative: entry.path.to_string(),
+                from: None,
                 path: entry.path.as_str().into(),
                 staged: true,
                 mark: change_mark(kind, entry.conflicted, false),
@@ -1356,6 +1364,7 @@ fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
         {
             changes.push(Change {
                 relative: entry.path.to_string(),
+                from: None,
                 path: entry.path.as_str().into(),
                 staged: false,
                 mark: change_mark(kind, entry.conflicted, entry.untracked),
@@ -1363,6 +1372,7 @@ fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
         } else if entry.conflicted {
             changes.push(Change {
                 relative: entry.path.to_string(),
+                from: None,
                 path: entry.path.as_str().into(),
                 staged: false,
                 mark: GitMark::Conflicted,
@@ -1590,6 +1600,7 @@ mod tests {
         Change {
             path: PathBuf::from("/repo").join(relative),
             relative: relative.to_owned(),
+            from: None,
             staged,
             mark,
         }
@@ -2351,6 +2362,7 @@ mod tests {
                 .iter()
                 .map(|relative| CommitPath {
                     relative: (*relative).to_owned(),
+                    from: None,
                     mark: GitMark::Modified,
                     stats: None,
                 })

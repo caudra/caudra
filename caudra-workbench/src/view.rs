@@ -28,7 +28,7 @@ use crate::scm::diff::DiffRow;
 use crate::scm::graph::{self, History, LANE_WIDTH, Stroke};
 use crate::scm::repo::{Change, CommitPath, Ref, RefKind};
 use crate::scm::tree::{Dir, SEPARATOR};
-use crate::scm::{Row as ScmRow, Scm, Section};
+use crate::scm::{RENAMED_FROM, Row as ScmRow, Scm, Section};
 use crate::scroll::ScrollHint;
 use crate::search::engine::Hit;
 use crate::search::{Field as SearchField, Row as SearchRow, Search};
@@ -1931,11 +1931,35 @@ fn change_row(
             )
         }
     };
-    let left = vec![Span::styled(label, style)];
+    let mut left = vec![Span::styled(label, style)];
+    left.extend(renamed_from(
+        change.from.as_deref(),
+        &left,
+        budget,
+        selected,
+        styles,
+    ));
     (
         chrome::status_line(left, right, width, styles.background),
         cut,
     )
+}
+
+/// Where a renamed file came from, dimmed after its name in whatever of
+/// `budget` the name left.
+fn renamed_from(
+    from: Option<&str>,
+    name: &[Span<'static>],
+    budget: usize,
+    selected: bool,
+    styles: &WorkbenchStyles,
+) -> Option<Span<'static>> {
+    let style = match selected {
+        true => styles.selected,
+        false => styles.dim,
+    };
+    let room = budget.saturating_sub(chrome::spans_width(name));
+    from.map(|from| Span::styled(chrome::fit(&format!("{RENAMED_FROM}{from}"), room), style))
 }
 
 /// Author on the right; lanes, fold marker, hash, summary and ref badges on
@@ -2160,7 +2184,14 @@ fn commit_file_row(
             )
         }
     };
-    let left = vec![Span::styled(label, style)];
+    let mut left = vec![Span::styled(label, style)];
+    left.extend(renamed_from(
+        file.from.as_deref(),
+        &left,
+        budget,
+        selected,
+        styles,
+    ));
     (
         chrome::status_line(left, right, width, styles.background),
         cut,
@@ -2327,7 +2358,7 @@ pub(crate) fn truncate(spans: Vec<Span<'static>>, budget: usize) -> Line<'static
 
 fn git_style(mark: GitMark, styles: &WorkbenchStyles) -> Style {
     match mark {
-        GitMark::Modified => styles.git_modified,
+        GitMark::Modified | GitMark::Renamed => styles.git_modified,
         GitMark::Added => styles.git_added,
         GitMark::Deleted => styles.git_deleted,
         GitMark::Untracked => styles.git_untracked,
@@ -3352,6 +3383,7 @@ mod tests {
         let lanes = under_lanes(&history, Some(commit), &styles, GRAPH_WIDTH);
         let file = CommitPath {
             relative: TREE_NAME.to_owned(),
+            from: None,
             mark: GitMark::Modified,
             stats: None,
         };
