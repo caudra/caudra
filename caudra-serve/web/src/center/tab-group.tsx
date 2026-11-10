@@ -215,11 +215,11 @@ function useTabFace(tab: CenterTab): TabFace {
       const document = tab.kind === "file" && documents && Object.hasOwn(documents, tab.path) ? documents[tab.path] : undefined
       const edited = document !== undefined && dirty(document)
       const elsewhere = hosted && current && keyOf(current) !== worktreeKey(tab) ? baseName(hosted.worktree.root) : null
-      const name = baseName(tab.path)
+      const name = tab.kind === "diff" && tab.from ? `${baseName(tab.from)} → ${baseName(tab.path)}` : baseName(tab.path)
       return {
         icon: <FileTypeIcon path={tab.path} className="size-3.5 shrink-0" />,
         label: tab.kind === "file" ? name : tab.target === "revision" ? `${name} @ ${tab.revision?.slice(0, SHORT_HASH)}` : `${name} (${tab.target === "commit" ? tab.revision?.slice(0, SHORT_HASH) : tab.target === "staged" ? "staged" : "diff"})`,
-        title: tab.path,
+        title: tab.kind === "diff" && tab.from ? `${tab.from} → ${tab.path}` : tab.path,
         extra: (
           <>
             {elsewhere !== null && <span className="max-w-24 truncate text-xs text-muted-foreground" data-testid="tab-worktree">{elsewhere}</span>}

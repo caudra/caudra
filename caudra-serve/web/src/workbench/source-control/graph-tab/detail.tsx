@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react"
-import { cn } from "cn"
 import { CopyIcon, XIcon } from "lucide-react"
 
 import { FileTypeIcon } from "@/components/file-icon"
@@ -8,8 +7,8 @@ import type { workbenchClient } from "../../client"
 import { errorMessage, SHORT_HASH } from "../../model"
 import type { CommitDetail } from "../../schema"
 import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
-import { changeRows } from "../model"
-import { Action, Chevron, INDENT, StatusLetter } from "../parts"
+import { changeRows, changeTitle } from "../model"
+import { Action, Chevron, FileName, INDENT, StatusLetter } from "../parts"
 import { copy, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
@@ -127,12 +126,11 @@ function Files({ detail, commands }: { detail: CommitDetail; commands: FileComma
     <div role="list" aria-label="Changed files" className="-mx-3 my-1">
       {changeRows(detail.files, tree, closed).map(row => row.kind === "file"
         ? <CommitFileMenu key={row.path} file={row} commands={commands}>
-          <div role="listitem" tabIndex={0} title={row.path} aria-label={`${row.path}, ${row.status}`} onClick={() => commands.openChanges(row.path, false)} onDoubleClick={() => commands.openChanges(row.path, true)}
-            onKeyDown={event => { if (event.key === "Enter") commands.openChanges(row.path, true) }}
+          <div role="listitem" tabIndex={0} title={changeTitle(row)} aria-label={`${row.path}, ${row.status}`} onClick={() => commands.openChanges(row, false)} onDoubleClick={() => commands.openChanges(row, true)}
+            onKeyDown={event => { if (event.key === "Enter") commands.openChanges(row, true) }}
             className="group/row flex h-[22px] w-full min-w-0 cursor-default items-center gap-1.5 pr-3 text-left outline-none hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" style={{ paddingLeft: 12 + row.depth * INDENT }}>
             <FileTypeIcon path={row.path} />
-            <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
-            {row.directory && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
+            <FileName row={row} />
             <span className="flex-1" />
             <OpenFileAction path={row.path} commands={commands} />
             <FileStats stats={stats.get(row.path) ?? null} />
@@ -146,6 +144,6 @@ function Files({ detail, commands }: { detail: CommitDetail; commands: FileComma
     </div>
     {count === 0 && <p className="text-xs text-muted-foreground">No files changed.</p>}
     {detail.truncated && <p className="text-xs text-muted-foreground">More files changed than shown.</p>}
-    {first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first.path, true)}>Open All Changes</Button>}
+    {first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first, true)}>Open All Changes</Button>}
   </div>
 }

@@ -29,7 +29,8 @@ const GRAPH: GitGraph = {
   },
   upstream: UPSTREAM,
 }
-const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }], truncated: false }
+const RENAME = { path: "src/c.ts", from: "old/c.ts", status: "R" as const, stats: { additions: 0, deletions: 0 } }
+const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false }
 const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
 const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [entry("src/a.ts", "file")], truncated: false } }
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -75,6 +76,18 @@ test("a click on a commit lists its files, and a click on a file opens its chang
   await act(async () => row("src/a.ts, M").click())
 
   const tab = { kind: "diff" as const, node: SELF_NODE, worktree: "w1", path: "src/a.ts", target: "commit" as const, revision: "c2" }
+  expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
+})
+
+test("a renamed file reads new ← old and opens its change from the old path", async () => {
+  const { store } = await mount()
+  await act(async () => row(MERGE).click())
+  const renamed = row(`${RENAME.path}, R`)
+  expect(renamed.textContent).toContain(`← ${RENAME.from}`)
+
+  await act(async () => renamed.click())
+
+  const tab = { kind: "diff" as const, ...WORKTREE, path: RENAME.path, from: RENAME.from, target: "commit" as const, revision: "c2" }
   expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
 })
 

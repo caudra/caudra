@@ -14,7 +14,18 @@ export const STATUS_NAMES: Record<Status, string> = { M: "Modified", A: "Added",
 
 export type ChangeRow =
   | { kind: "folder"; path: string; name: string; depth: number; paths: string[]; open: boolean }
-  | { kind: "file"; path: string; name: string; directory: string; depth: number; status: Status }
+  | { kind: "file"; path: string; from?: string; name: string; directory: string; depth: number; status: Status }
+
+/** The paths a change touches: its own, and the one a rename moved it from,
+ * which staging, unstaging and discarding move along with it. */
+export function changePaths(change: { path: string; from?: string }): string[] {
+  return change.from ? [change.path, change.from] : [change.path]
+}
+
+/** A changed file's full name, `old → new` for a rename. */
+export function changeTitle(change: { path: string; from?: string }): string {
+  return change.from ? `${change.from} → ${change.path}` : change.path
+}
 
 /** A group's files. Untracked files sit among the changes, as their own group would only split one list in two. */
 export function groupEntries(status: GitStatus | null, key: GroupKey): GitEntry[] {
@@ -42,11 +53,11 @@ export function changeRows(entries: readonly GitEntry[], tree: boolean, closed: 
 }
 
 function fileRow(entry: GitEntry, name: string, directory: string, depth: number): ChangeRow {
-  return { kind: "file", path: entry.path, name, directory, depth, status: entry.status }
+  return { kind: "file", path: entry.path, from: entry.from, name, directory, depth, status: entry.status }
 }
 
 function filesUnder(node: ChangeNode<GitEntry>): string[] {
-  return node.kind === "file" ? [node.path] : node.children.flatMap(filesUnder)
+  return node.kind === "file" ? changePaths(node.change) : node.children.flatMap(filesUnder)
 }
 
 /** Why Commit can't run now, the first reason that applies, or null when it can. */

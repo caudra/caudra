@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import type { GitRefs, GitStatus } from "../schema"
 import { isTree } from "./file-view"
-import { changeRows, commitBlocker, groupEntries, syncState, type Sync } from "./model"
+import { changePaths, changeRows, changeTitle, commitBlocker, groupEntries, syncState, type Sync } from "./model"
 
 const STATUS: GitStatus = {
   branch: "main",
@@ -40,6 +40,14 @@ test("a tree folds single folders, lists a folder's files, and hides a closed fo
   expect(rows[0]).toMatchObject({ path: "src/app", paths: ["src/app/main.ts", "src/app/view.ts"], open: true })
   expect(rows[1]).toMatchObject({ directory: "" })
   expect(changeRows(entries, true, new Set(["src/app"])).map(row => row.name)).toEqual(["src/app", "README.md"])
+})
+
+test("a rename sits under its new path, and its folder stages the path it left too", () => {
+  const rename = { path: "lib/new.ts", from: "src/old.ts", status: "R" as const }
+  const rows = changeRows([rename], true, new Set())
+  expect(rows).toMatchObject([{ kind: "folder", path: "lib", paths: ["lib/new.ts", "src/old.ts"] }, { kind: "file", path: "lib/new.ts", from: "src/old.ts", name: "new.ts" }])
+  expect(changePaths(rename)).toEqual(["lib/new.ts", "src/old.ts"])
+  expect(changeTitle(rename)).toBe("src/old.ts → lib/new.ts")
 })
 
 test.each<[string, Partial<GitStatus>, string, string | null, boolean, string | null]>([

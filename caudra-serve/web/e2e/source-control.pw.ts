@@ -10,6 +10,7 @@ const COMMITTED = "Add c"
 const PICKED = "Topic change"
 const NESTED = "src/app/main.ts"
 const NESTED_COMMIT = "Add main"
+const RENAMED = "renamed.ts"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -158,5 +159,17 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   const files = page.getByRole("tree", { name: "Worktree files", exact: true })
   await expect(files.getByRole("treeitem", { name: "main.ts", exact: true })).toHaveAttribute("aria-current", "true")
   await expect(files.getByRole("treeitem", { name: "src/app", exact: true })).toHaveAttribute("aria-expanded", "true")
+
+  await page.goto(`${session}?panel=changes`)
+  await git("mv", "a.ts", RENAMED)
+  const renamed = (group: typeof changes) => group.getByRole("button", { name: `Git status R ${RENAMED}`, exact: true })
+  await expect(renamed(staged)).toContainText("← a.ts")
+  await expect(page.getByRole("button", { name: "Git status D a.ts", exact: true })).toHaveCount(0)
+  await staged.getByRole("button", { name: `Unstage ${RENAMED}`, exact: true }).click()
+  await expect(renamed(changes)).toContainText("← a.ts")
+  await changes.getByRole("button", { name: `Stage ${RENAMED}`, exact: true }).click()
+  await expect.poll(() => git("status", "--porcelain"), { timeout: GIT_TIMEOUT }).toBe(`R  a.ts -> ${RENAMED}`)
+  await renamed(staged).click()
+  await expect(page.getByTestId("diff-tab").filter({ hasText: `a.ts → ${RENAMED}` })).toHaveAttribute("aria-selected", "true")
   expect(errors).toEqual([])
 })

@@ -116,6 +116,21 @@ test("closing an edited file asks first, then drops its edits and its tab", asyn
   expect(store.getState().center.tabs[FILE_ID]).toBeUndefined()
 })
 
+test("a renamed file's diff reads its old side at the path it left, and unstaging moves both paths", async () => {
+  const store = onlineStore()
+  const tab: Extract<WorktreeTab, { kind: "diff" }> = { ...STAGED, path: "b.ts", from: "a.ts" }
+  const diff = mock((_query: object) => new Promise(() => undefined))
+  const unstage = mock(async (_paths: string[]) => undefined)
+  const workbench = { documents: {}, status: { ...STATUS, staged: [{ path: "b.ts", from: "a.ts", status: "R" }] }, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  publishWorkbench(KEY, { worktree: {}, client: { worktreeId: WORKTREE.worktree, diff, unstage }, workbench } as unknown as HostedWorkbench)
+  await mount(store, <DiffTab id={tabId(tab)} tab={tab} />)
+
+  expect(diff).toHaveBeenCalledWith({ path: "b.ts", from: "a.ts", target: "staged" })
+  expect(document.body.textContent).toContain("a.ts → b.ts")
+  await act(async () => [...document.querySelectorAll("button")].find(button => button.textContent === "Unstage")!.click())
+  expect(unstage).toHaveBeenCalledWith(["b.ts", "a.ts"])
+})
+
 test("the next changed file takes the diff's place and stays a preview", async () => {
   const store = onlineStore()
   store.getState().openDiff(WORKTREE, STAGED.path, STAGED.target)

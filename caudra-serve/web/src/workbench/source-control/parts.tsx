@@ -4,7 +4,7 @@ import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import type { Status } from "./model"
+import type { ChangeRow, Status } from "./model"
 import type { GitRunner } from "./use-git"
 
 /** Shows its children only while the row or header around it is hovered or
@@ -38,6 +38,16 @@ export function Action({ label, reason, children, className, disabled, ...props 
 
 export function StatusLetter({ status }: { status: Status }) {
   return <span aria-hidden className={cn("w-4 shrink-0 text-center font-mono text-xs font-semibold", STATUS_TONE[status])}>{status}</span>
+}
+
+/** A changed file's name, struck through when deleted, its folder in a list,
+ * and `← old` when a rename moved it. */
+export function FileName({ row }: { row: Extract<ChangeRow, { kind: "file" }> }) {
+  return <>
+    <span className={cn("shrink-0 truncate", row.status === "D" && "line-through")}>{row.name}</span>
+    {row.directory && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
+    {row.from && <span className="min-w-0 truncate text-xs text-muted-foreground">← {row.from}</span>}
+  </>
 }
 
 export function Chevron({ open }: { open: boolean }) {

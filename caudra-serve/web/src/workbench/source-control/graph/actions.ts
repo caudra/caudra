@@ -24,7 +24,7 @@ export type CommitActions = {
  * file as it is now when `present` there, or the file as the commit left it. */
 export type FileCommands = {
   revision: string
-  openChanges: (path: string, pin: boolean) => void
+  openChanges: (file: { path: string; from?: string }, pin: boolean) => void
   openFile: (path: string) => void
   openAt: (path: string) => void
   present: (path: string) => boolean
@@ -33,7 +33,7 @@ export type FileCommands = {
 export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktree: WorktreeRef, revision: string, present: (path: string) => boolean): FileCommands {
   return {
     revision,
-    openChanges: (path, pin) => openInTab.diff(worktree, path, "commit", { pin, revision }),
+    openChanges: ({ path, from }, pin) => openInTab.diff(worktree, path, "commit", { pin, revision, from }),
     openFile: path => openInTab.reveal(worktree, path),
     openAt: path => openInTab.diff(worktree, path, "revision", { pin: true, revision }),
     present,

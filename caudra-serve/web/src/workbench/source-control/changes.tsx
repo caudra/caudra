@@ -1,5 +1,4 @@
 import { useState } from "react"
-import { cn } from "cn"
 import { CheckIcon, FileIcon, GitBranchIcon, MinusIcon, PlusIcon, RefreshCwIcon, Undo2Icon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -17,8 +16,8 @@ import { BranchPicker } from "./branch-picker"
 import { CommitBox, type CommitMode } from "./commit-box"
 import { CHANGES_VIEW, useFileView } from "./file-view"
 import { copy } from "./graph/actions"
-import { changeRows, commitBlocker, groupEntries, GROUPS, STATUS_NAMES, syncState, type ChangeRow, type GroupKey } from "./model"
-import { Action, Chevron, GitOutputPanel, INDENT, ON_HOVER, ROW, Section, StatusLetter } from "./parts"
+import { changePaths, changeRows, changeTitle, commitBlocker, groupEntries, GROUPS, STATUS_NAMES, syncState, type ChangeRow, type GroupKey } from "./model"
+import { Action, Chevron, FileName, GitOutputPanel, INDENT, ON_HOVER, ROW, Section, StatusLetter } from "./parts"
 import { MoreMenu, SyncButton } from "./toolbar"
 import { joined, remoteActions, type GitRunner } from "./use-git"
 
@@ -47,8 +46,8 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   const mutate = (label: string, operation: Operation, paths: string[]) => git.run(label, async () => {
     for (let offset = 0; offset < paths.length; offset += MAX_PATHS) await client[operation](paths.slice(offset, offset + MAX_PATHS))
   }, new Set(paths))
-  const discard = (paths: string[]) => setDialog({
-    title: "Discard changes from disk?", description: `Discard changes to ${paths.length === 1 ? paths[0] : `${paths.length} files`}. Tracked files return to their staged contents. Untracked files are deleted. This cannot be undone.`, action: "Discard", destructive: true,
+  const discard = (paths: string[], name: string) => setDialog({
+    title: "Discard changes from disk?", description: `Discard changes to ${name}. Tracked files return to their staged contents. Untracked files are deleted. This cannot be undone.`, action: "Discard", destructive: true,
     run: async () => { await mutate("Discard", "discard", paths) },
   })
   const commit = async (mode: CommitMode) => {
@@ -99,14 +98,14 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
         const entries = groupEntries(status, key)
         if (key !== "unstaged" && entries.length === 0) return null
         const shown = !collapsed.has(key)
-        const paths = entries.map(entry => entry.path)
+        const paths = entries.flatMap(changePaths)
         const toggleGroup = () => setCollapsed(previous => { const next = new Set(previous); if (!next.delete(key)) next.add(key); return next })
         const toggleFolder = (path: string) => setClosed(previous => { const next = new Set(previous[key]); if (!next.delete(path)) next.add(path); return { ...previous, [key]: next } })
         return <section key={key} aria-label={label}>
           <div className={ROW}>
             <button aria-expanded={shown} className="flex h-full min-w-0 flex-1 items-center gap-0.5 text-left text-xs font-semibold" onClick={toggleGroup}><Chevron open={shown} /><span className="truncate">{label}</span></button>
             <span className={ON_HOVER}>
-              {key === "unstaged" && <Action label="Discard All Changes" disabled={!!git.running || entries.length === 0} onClick={() => discard(paths)}><Undo2Icon /></Action>}
+              {key === "unstaged" && <Action label="Discard All Changes" disabled={!!git.running || entries.length === 0} onClick={() => discard(paths, entries.length === 1 ? entries[0]!.path : `${entries.length} files`)}><Undo2Icon /></Action>}
               {key === "staged"
                 ? <Action label="Unstage All Changes" disabled={!!git.running} onClick={() => { void mutate("Unstage", "unstage", paths) }}><MinusIcon /></Action>
                 : <Action label={`Stage All ${label}`} disabled={!!git.running || entries.length === 0} onClick={() => { void mutate("Stage", "stage", paths) }}><PlusIcon /></Action>}
@@ -114,11 +113,11 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
             <Badge variant="secondary" className="ml-1 h-4 min-w-4 rounded-full px-1 text-[10px] tabular-nums">{entries.length}</Badge>
           </div>
           {shown && changeRows(entries, tree, closed[key] ?? new Set()).map(row => <ChangeItem key={`${row.kind}:${row.path}`} row={row} group={key} busy={!!git.running}
-            open={(pin = false) => openInTab.diff(worktreeRefOf(worktree), row.path, key === "staged" ? "staged" : "working", { pin })}
+            open={(pin = false) => openInTab.diff(worktreeRefOf(worktree), row.path, key === "staged" ? "staged" : "working", { pin, from: row.kind === "file" ? row.from : undefined })}
             openFile={() => openInTab.reveal(worktreeRefOf(worktree), row.path)}
             toggle={() => toggleFolder(row.path)}
-            stage={() => { void mutate(key === "staged" ? "Unstage" : "Stage", key === "staged" ? "unstage" : "stage", row.kind === "file" ? [row.path] : row.paths) }}
-            discard={() => discard(row.kind === "file" ? [row.path] : row.paths)} />)}
+            stage={() => { void mutate(key === "staged" ? "Unstage" : "Stage", key === "staged" ? "unstage" : "stage", row.kind === "file" ? changePaths(row) : row.paths) }}
+            discard={() => discard(row.kind === "file" ? changePaths(row) : row.paths, row.path)} />)}
         </section>
       })}
     </div>
@@ -149,10 +148,9 @@ function ChangeItem({ row, group, busy, open, openFile, toggle, stage, discard }
     <ContextMenuTrigger asChild>
       <div className={ROW} style={{ paddingLeft: INDENT + row.depth * INDENT }}>
         {file
-          ? <button className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${row.path} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+          ? <button className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
             <FileTypeIcon path={row.path} />
-            <span className={cn("shrink-0 truncate", missing && "line-through")}>{row.name}</span>
-            {row.directory && <span className="min-w-0 truncate text-xs text-muted-foreground">{row.directory}</span>}
+            <FileName row={row} />
           </button>
           : <button aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
             <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>

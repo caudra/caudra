@@ -19,6 +19,7 @@ const REFS: GitRefs = { branches: [{ name: "main", target: "c1" }], remotes: [],
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const MESSAGE = "fix: the thing"
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
+const RENAME = { path: "src/b.ts", from: "src/a.ts", status: "R" as const }
 
 afterEach(() => { unmountAll(); localStorage.clear() })
 
@@ -89,6 +90,19 @@ test("stage sends the file's path", async () => {
   await act(async () => button("Stage src/app/main.ts")!.click())
 
   expect(client.stage).toHaveBeenCalledWith(["src/app/main.ts"])
+})
+
+test("a rename is one row reading new ← old, which stages both paths and opens its diff from the old path", async () => {
+  const { client, store } = await mount({ ...STATUS, unstaged: [RENAME] })
+  const row = region("Changes")!.querySelector<HTMLButtonElement>(`[aria-label="Git status R ${RENAME.path}"]`)!
+  expect(row.textContent).toContain(`← ${RENAME.from}`)
+
+  await act(async () => button(`Stage ${RENAME.path}`)!.click())
+  expect(client.stage).toHaveBeenCalledWith([RENAME.path, RENAME.from])
+  await act(async () => row.click())
+
+  const tab = { kind: "diff" as const, ...WORKTREE, path: RENAME.path, from: RENAME.from, target: "working" as const }
+  expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
 })
 
 test("commit waits for a message and then commits it", async () => {
