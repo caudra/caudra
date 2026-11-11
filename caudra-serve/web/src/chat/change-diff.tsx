@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react"
 
 import type { ChangeView, EditRequest } from "@/acp/changes"
 import { Button } from "@/components/ui/button"
+import { DiffPending } from "@/diff/pending"
 import { useSmallScreen } from "@/hooks/use-mobile"
 
 const DiffView = lazy(() => import("@/diff/view"))
@@ -27,7 +28,7 @@ export function ChangeDiff({ path, view }: { path: string; view: ChangeTexts }) 
         </div>
       )}
       <div className="max-h-[32rem] overflow-auto">
-        <Suspense fallback={<p className="p-2 text-xs">Loading diff…</p>}>
+        <Suspense fallback={<DiffPending compact />}>
           <DiffView
             path={path}
             old={view.before}

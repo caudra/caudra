@@ -5,6 +5,7 @@ import type { ChangeView, EditRequest } from "@/acp/changes"
 import { toolOutputSchema, type ToolOutput, type OutputPage } from "@/acp/structured"
 import { ChangeDiff, useEditView } from "@/chat/change-diff"
 import { CodeBlock } from "@/chat/code-block"
+import { DiffPending } from "@/diff/pending"
 import { MediaRow } from "@/media/row"
 import { outputMedia } from "@/media/model"
 import { Markdown, linkable } from "@/chat/markdown"
@@ -143,6 +144,7 @@ function DiffBody({ path, before = "", after = "", patch }: { path: string; befo
   const oversized = before.length + after.length + (patch?.length ?? 0) > MAX_DIFF_CHARS
   const view = useEditView(editDiff, oversized || live ? null : patch === undefined ? { path, before, after } : { patch })
   if (view) return <ChangeDiff path={path} view={view} />
+  if (view === undefined) return <DiffPending compact />
   if (oversized || patch !== undefined) return <Text text={patch ?? after} />
   return <ChangeDiff path={path} view={{ before, after }} />
 }

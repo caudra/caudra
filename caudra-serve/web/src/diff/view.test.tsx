@@ -9,7 +9,7 @@ import type { FileDiff } from "@/workbench/schema"
 import { EDIT, FOLDS, MOVES, type Fixture } from "./fixtures"
 import { PREVIEW_DELAY, useLiveStructure } from "./live"
 import type { DiffStructure, HunkRef } from "./model"
-import DiffView, { type DiffViewProps } from "./view"
+import DiffView, { UPDATING, type DiffViewProps } from "./view"
 
 const PATH = "lib.rs"
 const STALE = "stale reply"
@@ -148,7 +148,7 @@ function Live({ client, text }: { client: Client; text: string }) {
   const live = useLiveStructure(client, { path: PATH, target: "working" }, BASE, text)
   return live.structure && <>
     {live.error && <p role="alert">{live.error}</p>}
-    <DiffView path={PATH} old={BASE.old} next={text} structure={live.structure} onChange={() => undefined} />
+    <DiffView path={PATH} old={BASE.old} next={text} structure={live.structure} updating={live.updating} onChange={() => undefined} />
   </>
 }
 
@@ -187,4 +187,22 @@ test("a refused preview asks again after the delay", async () => {
   expect(previewDiff).toHaveBeenCalledTimes(2)
   expect(container.textContent).toContain(FRESH)
   expect(container.querySelector('[role="alert"]')).toBeNull()
+})
+
+test("the toolbar says the diff is updating only while the server compares a draft", async () => {
+  jest.useFakeTimers()
+  const replies: ((structure: DiffStructure) => void)[] = []
+  const client = { previewDiff: (_query: object) => new Promise<DiffStructure>(resolve => replies.push(resolve)) } as unknown as Client
+  const { container } = await mount(<Live client={client} text={`${EDIT.next}typed\n`} />)
+  const updating = () => [...container.querySelectorAll('[role="status"]')].find(status => status.textContent === UPDATING)!
+  expect(updating().classList.contains("invisible")).toBe(true)
+  await act(async () => jest.advanceTimersByTime(PREVIEW_DELAY))
+  expect(updating().classList.contains("invisible")).toBe(false)
+  await act(async () => replies[0](EDIT.structure))
+  expect(updating().classList.contains("invisible")).toBe(true)
+})
+
+test("a diff compared line by line says why", async () => {
+  const { container } = await view({ ...EDIT, structure: { ...EDIT.structure, engine: "line:diff_deadline" } }, { compact: true })
+  expect(container.querySelector('[role="note"]')?.textContent).toBe("Compared line by line: the comparison took too long.")
 })

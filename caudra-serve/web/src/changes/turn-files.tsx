@@ -3,6 +3,7 @@ import { useEffect, useState } from "react"
 import type { ChangeDiff as TurnDiff, TurnChanges } from "@/acp/changes"
 import { FileLink } from "@/chat/cards"
 import { ChangeDiff } from "@/chat/change-diff"
+import { DiffPending } from "@/diff/pending"
 import { changeTree, type ChangeNode } from "@/changes/tree"
 import { useApp } from "@/store"
 
@@ -32,7 +33,7 @@ function FileDiff({
       current = false
     }
   }, [changeDiff, sessionId, messageId, path])
-  if (diff === null) return <p className="px-2">Loading diff…</p>
+  if (diff === null) return <DiffPending compact />
   if (typeof diff === "string")
     return (
       <p className="px-2 text-destructive" role="alert">

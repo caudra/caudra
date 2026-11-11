@@ -66,7 +66,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   useEffect(() => { if (edited) keep(id) }, [edited, id, keep])
   const save = () => { keep(id); void workbench.save(path) }
   const edit = draft !== null && live.structure ? {
-    next: draft, structure: live.structure, save, onChange: (text: string) => workbench.update(path, current => ({ ...current, draft: text })),
+    next: draft, structure: live.structure, updating: live.updating, save, onChange: (text: string) => workbench.update(path, current => ({ ...current, draft: text })),
   } : undefined
   const shownDiff = diff.kind !== "ready" || diff.value.binary ? null : edit ?? (diff.value.structure && { structure: diff.value.structure, next: diff.value.new })
   const hunks = useHunkActions({

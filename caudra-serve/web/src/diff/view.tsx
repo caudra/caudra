@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
-import { ChevronDownIcon, ChevronUpIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon } from "lucide-react"
 import { Compartment, EditorState, Text } from "@codemirror/state"
 import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view"
 import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
@@ -19,6 +19,7 @@ import "./diff.css"
 
 /** Narrower than this, a diff shows unified even when split is chosen. */
 const SPLIT_MIN_WIDTH = 720
+export const UPDATING = "Updating diff"
 const LINE_BREAK = /\r?\n/
 const NO_FOLDS: ReadonlySet<string> = new Set()
 const syntaxSlot = new Compartment()
@@ -43,6 +44,8 @@ export type DiffViewProps = {
   compact?: boolean
   /** Makes the new side editable. */
   onChange?: (text: string) => void
+  /** The server is comparing an edited draft again. */
+  updating?: boolean
   save?: () => void
   /** Controls drawn in each hunk's header, on the new side. */
   hunkActions?: (hunk: HunkRef) => ReactNode
@@ -237,17 +240,24 @@ export default function DiffView(props: DiffViewProps) {
   }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt])
 
   const note = engineNote(structure.engine)
+  const noteLine = note && <p role="note" className={cn("flex items-center gap-1.5 text-xs text-muted-foreground", compact && "border-b px-2 py-1")}>
+    <InfoIcon aria-hidden className="size-3.5 shrink-0" />{note}
+  </p>
   const changes = model.changes.length
   return <div ref={root} role="region" aria-label={`Diff for ${path}`} data-layout={mode} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
     {!compact && <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b px-2 text-xs text-muted-foreground">
       {structure.badge && <span className="rounded border px-1.5 py-0.5">{structure.badge}</span>}
       <span className="font-mono"><span className="dv-stat-added">+{structure.stat.added}</span> <span className="dv-stat-removed">-{structure.stat.removed}</span></span>
-      {note && <span role="note">{note}</span>}
+      {noteLine}
       <span className="flex-1" />
+      {editable && <span role="status" className={cn("flex items-center gap-1", !props.updating && "invisible")}>
+        <LoaderCircleIcon aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" />{UPDATING}
+      </span>}
       <span aria-live="polite">{changes === 0 ? "No changes" : change < 0 ? `${changes} change${changes === 1 ? "" : "s"}` : `Change ${change + 1} of ${changes}`}</span>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous change" title="Previous change (Shift+Alt+F5)" disabled={change <= 0} onClick={() => go(-1)}><ChevronUpIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next change" title="Next change (Alt+F5)" disabled={change >= changes - 1} onClick={() => go(1)}><ChevronDownIcon /></Button>
     </div>}
+    {compact && noteLine}
     <div className={cn("dv-body", !fit && "min-h-0 flex-1 overflow-auto overscroll-contain")}>
       <div className={mode === "split" ? "dv-split" : "dv-unified"}>
         {mode === "split" && <div ref={oldHost} className="dv-side" />}
