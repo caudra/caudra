@@ -72,7 +72,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     const trigger = group.getByRole("button").first()
     if ((await trigger.getAttribute("aria-expanded")) === "false") await trigger.click()
   }
-  await expect(page.getByTestId("pierre-diff").first()).toBeVisible()
+  await expect(page.getByTestId("change-diff").first()).toBeVisible()
   expect.soft(await noPageScroll(page), "no page-level horizontal scroll").toBe(true)
   const code = page.getByTestId("code-block").filter({ hasText: "wideLine" }).last().locator("pre")
   await code.scrollIntoViewIfNeeded()
@@ -82,7 +82,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   expect.soft(await table.evaluate((element) => element.parentElement!.getBoundingClientRect().right <= innerWidth)).toBe(true)
   if (phone) expect.soft(await table.evaluate((element) => element.parentElement!.scrollWidth > element.parentElement!.clientWidth)).toBe(true)
   await shot("timeline")
-  const diff = page.getByTestId("pierre-diff").first()
+  const diff = page.getByTestId("change-diff").first()
   await diff.scrollIntoViewIfNeeded()
   await expect.soft(diff.getByRole("button", { name: "Split", exact: true })).toHaveCount(phone ? 0 : 1)
   await shot("diff")
@@ -152,7 +152,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   }
   await tabs.getByRole("button", { name: "Changes", exact: true }).click()
   await page.getByRole("button", { name: /wide\.ts/ }).first().click()
-  await expect(page.getByLabel("Diff for wide.ts")).toBeVisible()
+  await expect(page.getByLabel("Diff for wide.ts").filter({ visible: true })).toBeVisible()
   await expect.soft(page.getByTestId("center-pane").getByRole("button", { name: "Split", exact: true })).toHaveCount(phone ? 0 : 1)
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot("changes")

@@ -3,6 +3,7 @@ import { MessageSquareIcon, SquareTerminalIcon } from "lucide-react"
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 
 import { BTW_FEATURE } from "@/acp/btw"
+import type { EditRequest } from "@/acp/changes"
 import { TurnChanges, useTurnEndRefresh } from "@/changes/turn-changes"
 
 import { Composer } from "@/composer/composer"
@@ -247,6 +248,7 @@ function Session({ session }: { session: ChatSession }) {
   const ready = writable && session.readiness === "ready"
   const outputPage = useApp((state) => state.outputPage)
   const stopChild = useApp((state) => state.stopChild)
+  const editDiff = useApp((state) => state.editDiff)
   const context = useMemo(() => {
     const childTools = new Map<string, ToolItem[]>()
     for (const item of session.items) {
@@ -255,8 +257,8 @@ function Session({ session }: { session: ChatSession }) {
       tools.push(item)
       childTools.set(item.call.subagentId, tools)
     }
-    return { sessionId: session.id, outputPage: (id: string, handle: string, offset: number) => outputPage(session.id, id, handle, offset), stopChild: ready ? (id: string, kind: "subagent" | "task") => stopChild(session.id, id, kind) : undefined, childTools }
-  }, [session.id, session.items, outputPage, stopChild, ready])
+    return { sessionId: session.id, outputPage: (id: string, handle: string, offset: number) => outputPage(session.id, id, handle, offset), stopChild: ready ? (id: string, kind: "subagent" | "task") => stopChild(session.id, id, kind) : undefined, editDiff: (request: EditRequest) => editDiff(session.id, request), childTools }
+  }, [session.id, session.items, outputPage, stopChild, editDiff, ready])
   const turnFooter = useCallback(
     (messageId: string) => <TurnChanges sessionId={session.id} messageId={messageId} />,
     [session.id]

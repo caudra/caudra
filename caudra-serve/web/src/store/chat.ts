@@ -1,6 +1,7 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
 
+import { DIFF_FEATURE, type ChangeView, type EditRequest } from "@/acp/changes"
 import type { AcpChannel, AskAnswer } from "@/acp/connection"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { QUEUE_LANES_FEATURE, type QueuedDelivery } from "@/acp/controls"
@@ -52,6 +53,8 @@ export interface ChatState {
   btwCancel: AcpChannel["btwCancel"]
   sessionChanges: AcpChannel["sessionChanges"]
   changeDiff: AcpChannel["changeDiff"]
+  /** One edit's change as the server of `sessionId` diffs it, or null where it cannot. */
+  editDiff: (sessionId: string, request: EditRequest) => Promise<ChangeView | null>
   mcpResources: AcpChannel["mcpResources"]
   mcpRead: AcpChannel["mcpRead"]
   orchestrationRevision: Record<string, number>
@@ -222,6 +225,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       btwCancel: async (sessionId, runId) => explained(opened(sessionId).btwCancel(sessionId, runId)),
       sessionChanges: async (sessionId, request) => explained(opened(sessionId).sessionChanges(sessionId, request)),
       changeDiff: async (sessionId, messageId, path) => explained(opened(sessionId).changeDiff(sessionId, messageId, path)),
+      editDiff: async (sessionId, request) => {
+        const through = runtime.channelFor(sessionId)
+        return through && supports(sessionId, DIFF_FEATURE) ? explained(through.editDiff(request)) : null
+      },
       mcpResources: async (sessionId) => explained(opened(sessionId).mcpResources(sessionId)),
       mcpRead: async (sessionId, server, uri) => explained(opened(sessionId).mcpRead(sessionId, server, uri)),
       newSession: (cwd, model, node = SELF_NODE, instance) =>

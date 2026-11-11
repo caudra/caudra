@@ -52,7 +52,7 @@ import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 import { taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwStarted, type BtwUpdate } from "@/acp/btw"
-import { SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changesPageSchema, type ChangeDiff, type ChangesPage, type ChangesRequest } from "@/acp/changes"
+import { DIFF, SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changeViewSchema, changesPageSchema, type ChangeDiff, type ChangeView, type ChangesPage, type ChangesRequest, type EditRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
 import type { Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
 import {
@@ -152,6 +152,8 @@ export interface AcpChannel {
   btwCancel: (sessionId: string, runId?: number) => Promise<boolean>
   sessionChanges: (sessionId: string, request: ChangesRequest) => Promise<ChangesPage>
   changeDiff: (sessionId: string, messageId: string, path: string) => Promise<ChangeDiff>
+  /** One edit's change as the server diffs it. */
+  editDiff: (request: EditRequest) => Promise<ChangeView>
   mcpResources: (sessionId: string) => Promise<McpResources>
   mcpRead: (sessionId: string, server: string, uri: string) => Promise<McpRead>
   favoriteModel: (modelId: string, favorite: boolean) => Promise<ModelCatalog | null>
@@ -368,6 +370,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       changesPageSchema.parse(await agent.request(SESSION_CHANGES, { sessionId, ...request })),
     changeDiff: async (sessionId, messageId, path) =>
       changeDiffSchema.parse(await agent.request(SESSION_CHANGES_DIFF, { sessionId, messageId, path })),
+    editDiff: async (request) => changeViewSchema.parse(await agent.request(DIFF, request)),
     mcpResources: async (sessionId) => mcpResourcesSchema.parse(await agent.request(MCP_RESOURCES, { sessionId })),
     mcpRead: async (sessionId, server, uri) =>
       mcpReadSchema.parse(await agent.request(MCP_RESOURCE_READ, { sessionId, server, uri })),

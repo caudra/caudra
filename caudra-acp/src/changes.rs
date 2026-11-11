@@ -1,6 +1,7 @@
 //! `_caudra/session/changes` and `_caudra/session/changes/diff`: the files
 //! each turn of a session changed, as its stored transcript tells it, and
-//! what one turn did to one of them.
+//! what one turn did to one of them. `_caudra/diff` draws one edit's change
+//! the same way, from the texts or the patch a client already holds.
 //!
 //! The source is the structured result each edit tool stored. A call that
 //! may write without saying what, such as a shell command, a task or a code
@@ -13,6 +14,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
+#[cfg(not(test))]
+use caudra_agent::diff::diff;
+#[cfg(test)]
+use caudra_agent::diff::diff_untimed as diff;
+use caudra_agent::diff::patch;
+use caudra_agent::diff::wire::View;
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::{BatchToolStatus, ToolOutput};
 use caudra_providers::{HistoryItem, HistoryItemKind, UserOrigin};
@@ -29,13 +36,15 @@ use crate::server::Server;
 
 pub(crate) const SESSION_CHANGES: &str = "_caudra/session/changes";
 pub(crate) const SESSION_CHANGES_DIFF: &str = "_caudra/session/changes/diff";
+pub(crate) const DIFF: &str = "_caudra/diff";
 pub(crate) const UNKNOWN_TURN: &str = "no prompt of this session has that message id";
 pub(crate) const UNCHANGED_PATH: &str = "that turn changed no file at that path";
 pub(crate) const UNKNOWN_CURSOR: &str = "the cursor names no turn of this session";
+pub(crate) const TOO_LARGE: &str = "that change is too large to diff";
 const TURNS_PER_PAGE: usize = 50;
 const FILES_PER_TURN: usize = 500;
-const MAX_DIFF_BYTES: usize = 256 * 1024;
-const CONTEXT_LINES: usize = 3;
+/// The most text one reply diffs and carries, summed over its edits.
+pub(crate) const MAX_DIFF_BYTES: usize = 256 * 1024;
 const NO_FILE: &str = "/dev/null";
 
 #[derive(Deserialize, Serialize)]
@@ -55,6 +64,20 @@ struct DiffRequest {
     session_id: SessionId,
     message_id: CaudraId,
     path: String,
+}
+
+/// One edit's change: both texts, or the patch that is all a call reported.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EditRequest {
+    Texts {
+        path: String,
+        before: String,
+        after: String,
+    },
+    Patch {
+        patch: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -105,9 +128,18 @@ struct FileDiff {
     source: Source,
     path: String,
     kind: Kind,
-    /// Unified diffs, one per edit, in the order the edits ran.
-    patches: Vec<String>,
+    /// One per edit, in the order the edits ran.
+    edits: Vec<EditDiff>,
+    /// An edit's own result was already cut short when it ran.
     truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum EditDiff {
+    Shown(Box<View>),
+    /// Past what is left of the reply's [`MAX_DIFF_BYTES`].
+    TooLarge,
 }
 
 /// One edit a call reported, its diff left unwritten until asked for.
@@ -346,29 +378,31 @@ impl<'a> Transcript<'a> {
         let (edits, _) = self.edits(turn);
         let edits: Vec<Edit<'_>> = edits.into_iter().filter(|edit| edit.path == path).collect();
         let kind = edits.iter().map(|edit| edit.kind).reduce(merged)?;
-        let mut patches = Vec::new();
-        let mut truncated = false;
         let mut left = MAX_DIFF_BYTES;
-        for edit in &edits {
-            let (mut patch, cut) = unified(edit);
-            truncated |= cut;
-            if patch.len() > left {
-                patch.truncate(patch.floor_char_boundary(left));
-                truncated = true;
-            }
-            left -= patch.len();
-            patches.push(patch);
-            if left == 0 {
-                truncated |= patches.len() < edits.len();
-                break;
-            }
-        }
+        let shown = edits
+            .iter()
+            .map(|edit| match edit.body.bytes() {
+                bytes if bytes > left => EditDiff::TooLarge,
+                bytes => {
+                    left -= bytes;
+                    EditDiff::Shown(Box::new(edit.body.view(&edit.path)))
+                }
+            })
+            .collect();
         Some(FileDiff {
             source: Source::ToolOutputs,
             path: path.to_owned(),
             kind,
-            patches,
-            truncated,
+            edits: shown,
+            truncated: edits.iter().any(|edit| {
+                matches!(
+                    edit.body,
+                    Body::Patch {
+                        truncated: true,
+                        ..
+                    }
+                )
+            }),
         })
     }
 }
@@ -407,31 +441,52 @@ fn line_counts(before: &str, after: &str) -> (usize, usize) {
     )
 }
 
-/// `edit` as a unified diff, and whether its result was already cut short.
-fn unified(edit: &Edit<'_>) -> (String, bool) {
-    match edit.body {
-        Body::Texts { before, after } => (
-            TextDiff::from_lines(before, after)
-                .unified_diff()
-                .context_radius(CONTEXT_LINES)
-                .header(&edit.path, &edit.path)
-                .to_string(),
-            false,
-        ),
-        Body::Written(lines) => {
-            let mut patch = format!(
-                "--- {NO_FILE}\n+++ {}\n@@ -0,0 +1,{} @@\n",
-                edit.path,
-                lines.len()
-            );
-            for line in lines {
-                patch.push('+');
-                patch.push_str(line);
-                patch.push('\n');
-            }
-            (patch, false)
+impl Body<'_> {
+    /// The bytes of text the edit's view carries, near enough to bound a reply.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Texts { before, after } => before.len() + after.len(),
+            Self::Written(lines) => lines.iter().map(|line| line.len() + 1).sum(),
+            Self::Patch { patch, .. } => patch.len(),
         }
-        Body::Patch { patch, truncated } => (patch.to_owned(), truncated),
+    }
+
+    /// The edit as a client draws it, its texts named by `path`.
+    fn view(&self, path: &str) -> View {
+        let texts = |before: &str, after: String| {
+            View::new(
+                &diff(Some(Path::new(path)), before, &after),
+                before.to_owned(),
+                after,
+            )
+        };
+        match *self {
+            Self::Texts { before, after } => texts(before, after.to_owned()),
+            Self::Written(lines) => {
+                texts("", lines.iter().map(|line| format!("{line}\n")).collect())
+            }
+            Self::Patch { patch, .. } => patch::view(patch),
+        }
+    }
+}
+
+impl EditRequest {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Texts { before, after, .. } => before.len() + after.len(),
+            Self::Patch { patch } => patch.len(),
+        }
+    }
+
+    fn view(&self) -> View {
+        match self {
+            Self::Texts {
+                path,
+                before,
+                after,
+            } => Body::Texts { before, after }.view(path),
+            Self::Patch { patch } => patch::view(patch),
+        }
     }
 }
 
@@ -463,6 +518,25 @@ impl Server {
                 ),
             },
         );
+    }
+
+    pub(crate) fn edit_diff(&self, caller: Caller, raw: &Value) {
+        let request = match parse_params::<EditRequest>(raw) {
+            Ok(request) if request.bytes() > MAX_DIFF_BYTES => {
+                return self.respond(caller, Err(invalid_params(TOO_LARGE)));
+            }
+            Ok(request) => request,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let Some(connection) = self.connections.get(&caller.connection) else {
+            return;
+        };
+        let outbound = connection.outbound.clone();
+        smol::spawn(async move {
+            let view = smol::unblock(move || request.view()).await;
+            outbound.reply(caller, ext_response(&view));
+        })
+        .detach();
     }
 
     pub(crate) fn session_changes_diff(&self, caller: Caller, raw: &Value) {
@@ -542,6 +616,8 @@ mod tests {
     const READ: &str = "file_read";
     const BATCH: &str = "batch";
     const DELETION: &str = "--- a/src/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+    const SHOWN: &str = "an edit within the bound must be shown";
+    const BOUNDED: &str = "an edit past the reply's bound must be left out, and the rest shown";
     /// What the fixtures name each turn, in place of the ids a test mints.
     const FIXTURE_MESSAGE_IDS: [&str; 3] = [
         "CUhBfhm2csHNXtpwnyEjF",
@@ -714,6 +790,13 @@ mod tests {
         assert_eq!(page.next_cursor, Some(turns[TURNS_PER_PAGE - 1].message));
     }
 
+    fn shown(edit: &EditDiff) -> &View {
+        match edit {
+            EditDiff::Shown(view) => view,
+            EditDiff::TooLarge => panic!("{SHOWN}"),
+        }
+    }
+
     #[test]
     fn a_diff_shows_each_edit_of_the_path_in_order() {
         let items = history_items(&[
@@ -730,18 +813,28 @@ mod tests {
 
         let diff = transcript.diff(&turns[0], EDITED).unwrap();
 
-        assert_eq!(diff.patches.len(), 2);
-        assert!(diff.patches[0].contains("-b\n+c\n"), "{}", diff.patches[0]);
-        assert!(diff.patches[1].contains("+d\n"), "{}", diff.patches[1]);
+        let texts: Vec<_> = diff
+            .edits
+            .iter()
+            .map(|edit| (shown(edit).before.as_str(), shown(edit).after.as_str()))
+            .collect();
+        assert_eq!(texts, [("a\nb\n", "a\nc\n"), ("a\nc\n", "a\nc\nd\n")]);
+        assert_eq!(shown(&diff.edits[1]).structure.stat.added, 1);
         assert!(!diff.truncated);
         assert!(transcript.diff(&turns[0], CREATED).is_none());
     }
 
     #[test]
-    fn a_diff_past_the_bound_is_cut_short() {
-        let items = history_items(&[Message::user("grow".into()), calls(&[("e1", EDIT)])]);
+    fn an_edit_past_the_bound_is_left_out() {
+        let items = history_items(&[
+            Message::user("grow".into()),
+            calls(&[("e1", EDIT), ("e2", EDIT)]),
+        ]);
         let grown = "line\n".repeat(MAX_DIFF_BYTES);
-        let outputs = HashMap::from([("e1".into(), Arc::new(edit("", &grown)))]);
+        let outputs = HashMap::from([
+            ("e1".into(), Arc::new(edit("", &grown))),
+            ("e2".into(), Arc::new(edit("a\n", "b\n"))),
+        ]);
         let registry = registry();
         let turns = turns(&items);
 
@@ -749,8 +842,33 @@ mod tests {
             .diff(&turns[0], EDITED)
             .unwrap();
 
-        assert!(diff.truncated);
-        assert_eq!(diff.patches[0].len(), MAX_DIFF_BYTES);
+        assert!(matches!(diff.edits[0], EditDiff::TooLarge), "{BOUNDED}");
+        assert_eq!(shown(&diff.edits[1]).after, "b\n", "{BOUNDED}");
+    }
+
+    #[test_case(Body::Written(&[String::from("fn a() {}")]), "", "fn a() {}\n", None ; "written")]
+    #[test_case(Body::Patch { patch: DELETION, truncated: false }, "gone\n", "", Some(1) ; "patch")]
+    fn an_edit_is_drawn_from_what_it_reported(
+        body: Body<'_>,
+        before: &str,
+        after: &str,
+        excerpt_from: Option<usize>,
+    ) {
+        let view = body.view(EDITED);
+
+        assert_eq!((view.before.as_str(), view.after.as_str()), (before, after));
+        assert_eq!(view.excerpt.map(|excerpt| excerpt.old[0][1]), excerpt_from);
+    }
+
+    #[test_case(json!({"path": EDITED, "before": "a\n", "after": "b\n"}), "b\n" ; "texts")]
+    #[test_case(json!({"patch": "@@ -4 +4 @@\n-a\n+b\n"}), "b\n" ; "patch")]
+    fn a_client_asks_for_one_edit(request: Value, after: &str) {
+        let request: EditRequest = serde_json::from_value(request).unwrap();
+
+        let view = request.view();
+
+        assert_eq!(view.after, after);
+        assert_eq!(view.structure.stat.added, 1);
     }
 
     #[test_case(Kind::Added, Kind::Modified, Kind::Added ; "created_then_edited")]

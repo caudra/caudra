@@ -14,7 +14,7 @@ import { language } from "@/workbench/language"
 import type { HunkAction } from "@/workbench/schema"
 import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
 import { HUNK_KEYS, hunkAt } from "./hunk"
-import { diffModel, engineNote, fallbackStructure, lineCount, splitLayout, unifiedLayout, type DiffStructure, type HunkRef, type MoveLink } from "./model"
+import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
 import "./diff.css"
 
 /** Narrower than this, a diff shows unified even when split is chosen. */
@@ -33,6 +33,8 @@ export type DiffViewProps = {
    * must describe the text `next` holds when it arrives; edits before the next one only move
    * what the last one painted. */
   structure?: DiffStructure | null
+  /** Where the lines of `old` and `next` sit in the file, when they are only an excerpt of it. */
+  excerpt?: Excerpt
   /** Both sides next to each other, where the pane is wide enough. */
   split?: boolean
   /** As tall as its rows rather than scrolling on its own. */
@@ -47,6 +49,9 @@ export type DiffViewProps = {
   /** Runs a hunk action on the hunk at the cursor, from its key in `HUNK_KEYS`. */
   onHunkKey?: (action: HunkAction, hunk: HunkRef) => void
 }
+
+const numbered = (side: Side, excerpt: () => Excerpt | undefined) =>
+  lineNumbers({ formatNumber: line => String(fileLine(excerpt(), side, line)) })
 
 const darkClass = () => document.documentElement.classList.contains("dark")
 function subscribeTheme(listener: () => void) {
@@ -102,7 +107,7 @@ export default function DiffView(props: DiffViewProps) {
   const actions = hunkActions !== undefined
   const hunkKeys = props.onHunkKey !== undefined
   const structure = useMemo(() => props.structure ?? fallbackStructure(old, latest.current.next), [props.structure, old, props.structure ? null : next])
-  const model = useMemo(() => diffModel(structure, { old: lineCount(old), new: lineCount(latest.current.next) }), [structure, old])
+  const model = useMemo(() => diffModel(structure, { old: lineCount(old), new: lineCount(latest.current.next) }, props.excerpt), [structure, old, props.excerpt])
   const [expanded, setExpanded] = useState(NO_FOLDS)
   const [support, setSupport] = useState<LanguageSupport | null>(null)
   const dark = useSyncExternalStore(subscribeTheme, darkClass)
@@ -168,12 +173,12 @@ export default function DiffView(props: DiffViewProps) {
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
         doc: latest.current.old,
-        extensions: [base, lineNumbers(), EditorState.readOnly.of(true), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
+        extensions: [base, numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
       }) }) : null,
       new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
         doc: latest.current.next,
         extensions: [
-          base, mode === "unified" ? oldNumbers : [], lineNumbers(), EditorState.readOnly.of(!editable),
+          base, mode === "unified" ? oldNumbers : [], numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),
           EditorState.lineSeparator.of(latest.current.next.includes("\r\n") ? "\r\n" : "\n"),
           EditorView.contentAttributes.of({ "aria-label": `After ${path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
           editable ? [
@@ -222,9 +227,9 @@ export default function DiffView(props: DiffViewProps) {
     }
     const layout = unifiedLayout(model, expanded)
     shown.current.deleted = layout.deleted
-    const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current }
+    const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
     after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current) })
-  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable])
+  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt])
 
   const note = engineNote(structure.engine)
   const changes = model.changes.length

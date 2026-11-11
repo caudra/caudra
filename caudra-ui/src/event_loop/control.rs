@@ -7037,6 +7037,10 @@ mod tests {
                             json!({"taskId": MARKER, "question": REMOTE_PROMPT}),
                         ),
                         "session/changes" => ("_caudra/session/changes", json!({})),
+                        "diff" => (
+                            "_caudra/diff",
+                            json!({"path": FEATURE_TITLE, "before": MARKER, "after": REMOTE_PROMPT}),
+                        ),
                         "mcp/resources" => ("_caudra/mcp/resources", json!({})),
                         "goal" => (
                             "_caudra/goal/control",

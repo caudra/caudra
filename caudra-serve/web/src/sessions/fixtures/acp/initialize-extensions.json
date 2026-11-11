@@ -19,6 +19,7 @@
     "btw/shared",
     "session/changes",
     "mcp/resources",
-    "session/new/model"
+    "session/new/model",
+    "diff"
   ]
 }

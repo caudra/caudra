@@ -1291,7 +1291,9 @@ mod tests {
         script_for, stopping_slowly, titling, update_kind, updates, viewing_images, writing_files,
     };
     use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
-    use crate::changes::{SESSION_CHANGES, SESSION_CHANGES_DIFF, UNKNOWN_TURN};
+    use crate::changes::{
+        DIFF, MAX_DIFF_BYTES, SESSION_CHANGES, SESSION_CHANGES_DIFF, TOO_LARGE, UNKNOWN_TURN,
+    };
     use crate::child_work::{
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
     };
@@ -3088,6 +3090,35 @@ mod tests {
             assert_eq!(one["result"]["turns"][0]["messageId"], json!(message));
             assert_eq!(one["result"]["turns"][0]["files"], json!([]));
             assert_eq!(refused["error"]["message"], json!(UNKNOWN_TURN));
+        });
+    }
+
+    /// A client holding one edit's texts gets them back with their
+    /// structure, and one past the bound is refused.
+    #[test]
+    fn a_client_diffs_an_edit_it_holds() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (drawn, _) = answered(
+                &mut client,
+                DIFF,
+                json!({"path": "a.rs", "before": "fn a() {}\n", "after": "fn b() {}\n"}),
+            );
+            let (refused, _) = answered(
+                &mut client,
+                DIFF,
+                json!({"patch": "+".repeat(MAX_DIFF_BYTES + 1)}),
+            );
+            host.shutdown();
+
+            assert_eq!(drawn["result"]["after"], json!("fn b() {}\n"), "{drawn}");
+            assert_eq!(
+                drawn["result"]["structure"]["stat"]["added"],
+                json!(1),
+                "{drawn}"
+            );
+            assert_eq!(refused["error"]["data"], json!(TOO_LARGE), "{refused}");
         });
     }
 

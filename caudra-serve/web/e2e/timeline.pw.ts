@@ -69,7 +69,7 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
     element.scrollTop = 0
   })
   await expect(page.locator('[data-card-kind="Patch"]').first()).toBeVisible()
-  await expect(page.getByTestId("pierre-diff").first()).toBeVisible()
+  await expect(page.getByTestId("change-diff").first()).toBeVisible()
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-timeline.png`),
     animations: "disabled"

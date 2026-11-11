@@ -15,7 +15,7 @@ import { Markdown } from "@/chat/markdown"
 import { BoundedText, More } from "@/chat/show-more"
 import type { ToolItem } from "@/chat/types"
 import { cn } from "@/lib/utils"
-import { StructuredOutput } from "@/chat/cards"
+import { LiveOutput, StructuredOutput } from "@/chat/cards"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
 
@@ -116,7 +116,7 @@ export const ToolCard = memo(function ToolCard({ item }: { item: ToolItem }) {
         {command && <CodeBlock text={command} language="shellscript" />}
         {output ? "deferred" in output ? <DeferredBody key={output.handle} id={item.id} deferred={output} /> : <StructuredOutput output={output} />
           : preview && "deferred" in preview ? <DeferredBody key={preview.handle} id={item.id} deferred={preview} />
-          : preview?.patch?.length ? <StructuredOutput output={{ Patch: { files: preview.patch } }} />
+          : preview?.patch?.length ? <LiveOutput.Provider value><StructuredOutput output={{ Patch: { files: preview.patch } }} /></LiveOutput.Provider>
           : preview?.todos ? <StructuredOutput output={{ TodoList: preview.todos }} />
           : preview?.roster ? <StructuredOutput output={{ Batch: { entries: preview.roster, text: "" } }} />
           : preview?.body ? hints?.live === "markdown" ? <Markdown text={preview.body} /> : <CodeBlock text={preview.body} language={call.toolName === "code" ? "typescript" : "shellscript"} />

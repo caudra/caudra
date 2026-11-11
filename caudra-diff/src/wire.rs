@@ -10,6 +10,8 @@
 //! - A fold is `[start, end)` in 0-based row indices of its hunk.
 //! - A move's `before` and `after` are `[start, end)` line numbers of the old
 //!   and the new text.
+//! - An [`Excerpt`] entry `[line, file_line]` says the text's lines from
+//!   `line` on are the file's from `file_line` on.
 
 use std::fmt::Write;
 use std::ops::Range;
@@ -47,6 +49,26 @@ pub struct Structure {
     pub new_hash: String,
     pub moves: Vec<Move>,
     pub hunks: Vec<Hunk>,
+}
+
+/// One file's change as a client draws it: both texts, and the structure of
+/// one to the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct View {
+    pub before: String,
+    pub after: String,
+    pub structure: Structure,
+    /// Present when the texts hold only the lines around each change, as a
+    /// patch carries them, rather than the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<Excerpt>,
+}
+
+/// Where each run of an excerpt's lines sits in its file, per side.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Excerpt {
+    pub old: Vec<[usize; 2]>,
+    pub new: Vec<[usize; 2]>,
 }
 
 /// Added and removed line counts, in the units git reports.
@@ -140,6 +162,18 @@ impl Structure {
                 .zip(diff.folds())
                 .map(|(hunk, folds)| Hunk::of(hunk, &folds))
                 .collect(),
+        }
+    }
+}
+
+impl View {
+    /// The whole of `before` and `after`, as `diff` compared them.
+    pub fn new(diff: &Diff, before: String, after: String) -> Self {
+        Self {
+            structure: Structure::new(diff, &before, &after),
+            before,
+            after,
+            excerpt: None,
         }
     }
 }

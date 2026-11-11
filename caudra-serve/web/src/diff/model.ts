@@ -28,6 +28,8 @@ const LINE_REASONS: Record<string, string> = {
 }
 
 export type DiffStructure = NonNullable<FileDiff["structure"]>
+/** Where each run of an excerpt's lines sits in its file: `[line, fileLine]` per side. */
+export type Excerpt = Record<"old" | "new", [number, number][]>
 type WireHunk = DiffStructure["hunks"][number]
 type WireRow = WireHunk["rows"][number]
 type WireSpan = Extract<WireRow, { 0: "-" | "+" }>[2][number]
@@ -79,10 +81,16 @@ export function engineNote(engine: string): string | null {
   return reason ? `Compared line by line: ${reason}.` : null
 }
 
+/** The file line that line `line` of `side` stands for: itself, unless the texts are an excerpt. */
+export function fileLine(excerpt: Excerpt | undefined, side: Side, line: number): number {
+  const run = excerpt?.[side].findLast(([start]) => start <= line)
+  return run ? run[1] + line - run[0] : line
+}
+
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
 const extent = (start: number): Lines => ({ start, end: start })
 
-export function diffModel(structure: DiffStructure, counts: Record<Side, number>): DiffModel {
+export function diffModel(structure: DiffStructure, counts: Record<Side, number>, excerpt?: Excerpt): DiffModel {
   const kinds = { old: new Map<number, LineKind>(), new: new Map<number, LineKind>() }
   const marks: DiffModel["marks"] = { old: [], new: [] }
   const entries: Entry[] = []
@@ -152,8 +160,8 @@ export function diffModel(structure: DiffStructure, counts: Record<Side, number>
   })
   unchanged(Math.min(counts.old + 1 - old, counts.new + 1 - next))
   const links: DiffModel["links"] = {
-    old: structure.moves.map(move => ({ line: move.before[0], label: `Moved to L${move.after[0]}`, target: { side: "new", line: move.after[0] } })),
-    new: structure.moves.map(move => ({ line: move.after[0], label: `Moved from L${move.before[0]}`, target: { side: "old", line: move.before[0] } })),
+    old: structure.moves.map(move => ({ line: move.before[0], label: `Moved to L${fileLine(excerpt, "new", move.after[0])}`, target: { side: "new", line: move.after[0] } })),
+    new: structure.moves.map(move => ({ line: move.after[0], label: `Moved from L${fileLine(excerpt, "old", move.before[0])}`, target: { side: "old", line: move.before[0] } })),
   }
   return { entries, kinds, marks, links, hunks, changes }
 }

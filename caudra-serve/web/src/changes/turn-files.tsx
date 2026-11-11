@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { useEffect, useState } from "react"
 
-import type { ChangeDiff, TurnChanges } from "@/acp/changes"
+import type { ChangeDiff as TurnDiff, TurnChanges } from "@/acp/changes"
 import { FileLink } from "@/chat/cards"
+import { ChangeDiff } from "@/chat/change-diff"
 import { changeTree, type ChangeNode } from "@/changes/tree"
 import { useApp } from "@/store"
 
-const PierreDiff = lazy(() => import("@/chat/pierre-diff"))
 const KIND_MARKS = { added: "A", modified: "M", deleted: "D" } as const
 const ROW =
   "flex min-h-11 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left hover:bg-accent hover:text-accent-foreground"
@@ -20,7 +20,7 @@ function FileDiff({
   path: string
 }) {
   const changeDiff = useApp((state) => state.changeDiff)
-  const [diff, setDiff] = useState<ChangeDiff | string | null>(null)
+  const [diff, setDiff] = useState<TurnDiff | string | null>(null)
   useEffect(() => {
     let current = true
     changeDiff(sessionId, messageId, path).then(
@@ -41,10 +41,16 @@ function FileDiff({
     )
   return (
     <div className="flex min-w-0 flex-col gap-1 pb-2">
-      <Suspense fallback={<p className="px-2">Loading diff…</p>}>
-        <PierreDiff path={path} patch={diff.patches.join("")} />
-      </Suspense>
-      {diff.truncated && <p className="px-2">The diff stops at 256 KiB.</p>}
+      {diff.edits.map((edit, index) =>
+        edit.type === "shown" ? (
+          <ChangeDiff key={index} path={path} view={edit} />
+        ) : (
+          <p key={index} className="px-2">
+            This edit is too large to show here.
+          </p>
+        )
+      )}
+      {diff.truncated && <p className="px-2">An edit's result was cut short when it ran.</p>}
     </div>
   )
 }

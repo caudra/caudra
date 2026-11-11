@@ -286,6 +286,7 @@ impl Server {
             | tasks::TASK_TRANSCRIPT
             | changes::SESSION_CHANGES
             | changes::SESSION_CHANGES_DIFF
+            | changes::DIFF
             | mcp_resources::MCP_RESOURCES
             | mcp_resources::MCP_RESOURCE_READ => true,
             SESSION_LOAD | SESSION_RESUME => session_scope(raw).is_ok_and(|session| {
@@ -379,6 +380,7 @@ impl Server {
             btw::BTW_CANCEL => self.cancel_btw(caller, &raw),
             changes::SESSION_CHANGES => self.session_changes(caller, &raw),
             changes::SESSION_CHANGES_DIFF => self.session_changes_diff(caller, &raw),
+            changes::DIFF => self.edit_diff(caller, &raw),
             mcp_resources::MCP_RESOURCES => self.list_mcp_resources(caller, &raw),
             mcp_resources::MCP_RESOURCE_READ => self.read_mcp_resource(caller, &raw),
             AUTHENTICATE => self.authenticate(caller, &raw),

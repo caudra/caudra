@@ -21,6 +21,7 @@ use syntax::Budget;
 mod line;
 mod line_moves;
 mod merge;
+pub mod patch;
 mod syntax;
 pub mod wire;
 

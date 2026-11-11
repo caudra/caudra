@@ -42,6 +42,13 @@ const = "NATIVE_PROTOCOL_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "diff-structure"
+path = "caudra-diff/src/wire.rs"
+const = "VERSION"
+# A node's ACP sends it in turn and edit diffs to a browser another Caudra served.
+kind = "protocol"
+
+[[tracked]]
 name = "session-database"
 path = "caudra-storage/src/sessions/database.rs"
 const = "SCHEMA_VERSION"

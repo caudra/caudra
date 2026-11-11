@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { EDIT, FOLDS, MOVES, REINDENT, type Fixture } from "./fixtures"
-import { diffModel, engineNote, fallbackStructure, lineCount, splitLayout, unifiedLayout, type DiffStructure } from "./model"
+import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, type DiffStructure, type Excerpt } from "./model"
 
 const FOLD_KEY = "fold:2:3"
 const NONE: ReadonlySet<string> = new Set()
@@ -102,4 +102,15 @@ test.each<[string, string, string, DiffStructure["hunks"][number]["rows"][]]>([
   ]],
 ])("fallbackStructure: %s", (_, old, next, rows) => {
   expect(fallbackStructure(old, next).hunks.map(hunk => hunk.rows)).toEqual(rows)
+})
+
+const EXCERPT: Excerpt = { old: [[1, 40], [4, 88]], new: [[1, 40], [5, 89]] }
+
+test.each<[string, Excerpt | undefined, "old" | "new", number, number]>([
+  ["a whole text numbers itself", undefined, "new", 7, 7],
+  ["the first run starts where its hunk does", EXCERPT, "old", 2, 41],
+  ["a later run restarts at its own hunk", EXCERPT, "old", 4, 88],
+  ["each side keeps its own runs", EXCERPT, "new", 6, 90],
+])("%s", (_name, excerpt, side, line, expected) => {
+  expect(fileLine(excerpt, side, line)).toBe(expected)
 })

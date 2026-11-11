@@ -2,8 +2,60 @@
   "source": "toolOutputs",
   "path": "src/lib.rs",
   "kind": "modified",
-  "patches": [
-    "--- src/lib.rs\n+++ src/lib.rs\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
+  "edits": [
+    {
+      "type": "shown",
+      "before": "a\nb\n",
+      "after": "a\nc\n",
+      "structure": {
+        "version": 1,
+        "engine": "line:error_ratio",
+        "stat": {
+          "added": 1,
+          "removed": 1
+        },
+        "old_hash": "911169ddaaf146aff539f58c26c489af3b892dff0fe283c1c264c65ae5aa59a2",
+        "new_hash": "b72cf6d7918130f75347ff0f8b6e9fde004ee6d7fc26af90a349707207f72750",
+        "moves": [],
+        "hunks": [
+          {
+            "before_start": 1,
+            "after_start": 1,
+            "kind": "Edited",
+            "folds": [],
+            "rows": [
+              [
+                "=",
+                1,
+                1
+              ],
+              [
+                "-",
+                2,
+                [
+                  [
+                    0,
+                    1,
+                    "c"
+                  ]
+                ]
+              ],
+              [
+                "+",
+                2,
+                [
+                  [
+                    0,
+                    1,
+                    "c"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ]
+      }
+    }
   ],
   "truncated": false
 }

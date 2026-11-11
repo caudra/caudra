@@ -28,7 +28,6 @@
     "@legendapp/list": "3.7.1",
     "@lezer/common": "^1.5.5",
     "@lezer/highlight": "^1.2.5",
-    "@pierre/diffs": "1.6.2",
     "@rrweb/replay": "2.2.0",
     "@tanstack/react-router": "1.170.46",
     "@tanstack/react-virtual": "^3.14.24",

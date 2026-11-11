@@ -195,7 +195,7 @@ export function paintSide(input: SideInput, handlers: Handlers) {
 }
 
 /** The old text's lines and their syntax, for deleted lines drawn in the unified view. */
-export type OldText = { doc: Text; tree: Tree | null; highlighter: Highlighter; version: number }
+export type OldText = { doc: Text; tree: Tree | null; highlighter: Highlighter; version: number; fileLine: (line: number) => number }
 
 function oldLines(old: OldText, model: DiffModel, lines: Lines) {
   const links = new Map(model.links.old.map(link => [link.line, link]))
@@ -206,7 +206,7 @@ function oldLines(old: OldText, model: DiffModel, lines: Lines) {
     const line = old.doc.line(number)
     const styles = [...marks.get(number) ?? []]
     if (old.tree) highlightTree(old.tree, old.highlighter, (from, to, className) => styles.push({ from: from - line.from, to: to - line.from, className }), line.from, line.to)
-    return { number, text: line.text, className: `dv-line-${model.kinds.old.get(number) ?? "removed"}`, styles, link: links.get(number) }
+    return { number: old.fileLine(number), text: line.text, className: `dv-line-${model.kinds.old.get(number) ?? "removed"}`, styles, link: links.get(number) }
   })
 }
 
@@ -216,7 +216,7 @@ export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout,
   for (const { before, old: lines } of layout.deleted) {
     ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines), `${lines.start}:${lines.end}:${old.version}`, handlers), DELETED_SIDE))
   }
-  const numbers = [...layout.oldLines].filter(([line]) => line <= doc.lines).map(([line, number]) => new NumberMarker([number]).range(doc.line(line).from))
+  const numbers = [...layout.oldLines].filter(([line]) => line <= doc.lines).map(([line, number]) => new NumberMarker([old.fileLine(number)]).range(doc.line(line).from))
   return setDiff.of({ decorations: Decoration.set(ranges, true), numbers: RangeSet.of(numbers, true) })
 }
 

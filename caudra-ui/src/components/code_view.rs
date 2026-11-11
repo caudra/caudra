@@ -44,9 +44,10 @@ use caudra_agent::{
     pretty_json,
 };
 use caudra_config::ToolOutputLines;
+use caudra_diff::patch::{self, PatchHunk};
 use caudra_diff::{
-    ChangeKind, Diff, DiffHunk, DiffLine, DiffSpan, MovePair, SpanKind, counterpart, diff,
-    is_moved_line, reformatted,
+    Diff, DiffHunk, DiffLine, DiffSpan, MovePair, SpanKind, counterpart, diff, is_moved_line,
+    reformatted,
 };
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
@@ -101,18 +102,10 @@ const DIFF_CARD_LINES: usize = 60;
 const GAP_MARK: &str = "...";
 const GAP_PAD: &str = "  ";
 const GREP_SUMMARY_INDENT: &str = "  ";
-/// Past this many lines in one hunk, diffing its two sides again costs more
-/// than the grouping it buys, so the wire's own order is drawn instead. A card
-/// is rebuilt on every resize and theme change, so that cost is paid again
-/// each time.
-const MAX_REDIFF_LINES: usize = 4096;
 /// A card is drawn plain and then highlighted, and rebuilt on every resize and
 /// theme change, so each change keeps its syntax diff for the next draw
 /// instead of matching its two sides again.
 const DIFF_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-/// Opens a hunk, numbered or not: a patch streamed before it ran marks its
-/// chunks without saying where in the file they land.
-const HUNK_MARKER: &str = "@@";
 /// The columns a diff body needs before a second gutter of line numbers is
 /// worth what it takes away from the code.
 const MIN_CODE_COLUMNS: usize = 60;
@@ -918,147 +911,6 @@ fn diff_change_spans(
     }
 }
 
-/// The `-a` and `+c` of a `@@ -a,b +c,d @@` header, which is where the hunk's
-/// numbering restarts on each side. `None` for any line that is not a hunk
-/// header, and for a header whose before side does not parse; a missing after
-/// side falls back to the before one rather than losing the hunk.
-fn hunk_start(line: &str) -> Option<(usize, usize)> {
-    let mut fields = line.strip_prefix("@@ -")?.split(' ');
-    let number = |field: Option<&str>| field?.split(',').next()?.parse().ok();
-    let before: usize = number(fields.next())?;
-    Some((
-        before,
-        number(fields.next().and_then(|f| f.strip_prefix('+'))).unwrap_or(before),
-    ))
-}
-
-/// The side of the file a hunk's body line belongs to. A `\ No newline at end
-/// of file` marker belongs to neither, and a line that lost its leading space
-/// is context rather than a line whose first character is a prefix.
-enum Side<'a> {
-    Before(&'a str),
-    After(&'a str),
-    Both(&'a str),
-    Neither,
-}
-
-fn side(raw: &str) -> Side<'_> {
-    match raw.split_at_checked(1) {
-        Some(("-", text)) => Side::Before(text),
-        Some(("+", text)) => Side::After(text),
-        Some(("\\", _)) => Side::Neither,
-        Some((" ", text)) => Side::Both(text),
-        _ => Side::Both(raw),
-    }
-}
-
-/// One hunk of a unified patch: where its numbering restarts on each side,
-/// `None` for a hunk that does not say, and the body lines it describes.
-struct PatchHunk<'a> {
-    start: Option<(usize, usize)>,
-    body: Vec<&'a str>,
-}
-
-impl PatchHunk<'_> {
-    /// The last line number the hunk prints on each side, which is what the
-    /// gutter is sized against. `None` for a hunk that numbers nothing.
-    fn ends(&self) -> Option<(usize, usize)> {
-        let (before_start, after_start) = self.start?;
-        let (before, after) = self
-            .body
-            .iter()
-            .fold((0usize, 0usize), |(before, after), raw| match side(raw) {
-                Side::Before(_) => (before + 1, after),
-                Side::After(_) => (before, after + 1),
-                Side::Both(_) => (before + 1, after + 1),
-                Side::Neither => (before, after),
-            });
-        Some((
-            before_start + before.saturating_sub(1),
-            after_start + after.saturating_sub(1),
-        ))
-    }
-
-    /// The two file states the hunk describes, for the diff the card computes
-    /// itself.
-    fn sides(&self) -> (String, String) {
-        let (mut before, mut after) = (String::new(), String::new());
-        let push = |out: &mut String, text: &str| {
-            out.push_str(text);
-            out.push('\n');
-        };
-        for raw in &self.body {
-            match side(raw) {
-                Side::Before(text) => push(&mut before, text),
-                Side::After(text) => push(&mut after, text),
-                Side::Both(text) => {
-                    push(&mut before, text);
-                    push(&mut after, text);
-                }
-                Side::Neither => {}
-            }
-        }
-        (before, after)
-    }
-
-    /// Moves found within the hunk's own sides, renumbered to the file lines
-    /// its gutter counts. A hunk that does not say where it lands numbers
-    /// nothing, so the moves keep the hunk's own numbering.
-    fn placed(&self, moves: Vec<MovePair>) -> Vec<MovePair> {
-        let Some((before, after)) = self.start else {
-            return moves;
-        };
-        let place =
-            |lines: Range<usize>, start: usize| start + lines.start - 1..start + lines.end - 1;
-        moves
-            .into_iter()
-            .map(|pair| MovePair {
-                before_lines: place(pair.before_lines, before),
-                after_lines: place(pair.after_lines, after),
-                ..pair
-            })
-            .collect()
-    }
-
-    /// The hunk in the order the wire wrote it, for one too large to diff
-    /// again.
-    fn wire_lines(&self) -> Vec<DiffLine> {
-        let change = |text: &str| {
-            vec![DiffSpan {
-                text: text.to_owned(),
-                kind: SpanKind::Plain,
-            }]
-        };
-        self.body
-            .iter()
-            .filter_map(|raw| match side(raw) {
-                Side::Before(text) => Some(DiffLine::Removed(change(text))),
-                Side::After(text) => Some(DiffLine::Added(change(text))),
-                Side::Both(text) => Some(DiffLine::Unchanged(text.to_owned())),
-                Side::Neither => None,
-            })
-            .collect()
-    }
-}
-
-/// The `---`/`+++` preamble precedes the first header, so a line that starts
-/// the same way inside a hunk is content. A body line always leads with its
-/// side's mark, so a line that leads with the hunk marker opens one.
-fn patch_hunks(patch: &str) -> Vec<PatchHunk<'_>> {
-    let mut hunks: Vec<PatchHunk> = Vec::new();
-    for raw in patch.lines() {
-        if raw.starts_with(HUNK_MARKER) {
-            hunks.push(PatchHunk {
-                start: hunk_start(raw),
-                body: Vec::new(),
-            });
-        } else if let Some(hunk) = hunks.last_mut() {
-            hunk.body.push(raw);
-        }
-    }
-    hunks
-}
-
 /// A unified diff drawn the way an edit's diff is drawn: real line numbers
 /// down the left, removed and added lines in the diff colours. A patch none
 /// of whose hunks says where it lands, which is one streamed before it ran,
@@ -1078,7 +930,7 @@ fn render_unified_patch(
     syntax: Option<&'static SyntaxReference>,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let hunks = patch_hunks(patch);
+    let hunks = patch::hunks(patch);
     let gutter = hunks
         .iter()
         .filter_map(PatchHunk::ends)
@@ -1095,19 +947,12 @@ fn render_unified_patch(
         // line either way.
         let (before, after) = hunk.sides();
         let mut walkers = syntax.map(|s| (FileWalker::new(&before, s), FileWalker::new(&after, s)));
-        let (groups, moves) = if hunk.body.len() > MAX_REDIFF_LINES {
-            let wire = DiffHunk {
-                before_start: 1,
-                after_start: 1,
-                lines: hunk.wire_lines(),
-                kind: ChangeKind::Edited,
-                scope: None,
-            };
-            (vec![wire], Vec::new())
-        } else {
-            let Diff { hunks, moves, .. } = diff(None, &before, &after);
-            (hunks, hunk.placed(moves))
-        };
+        let Diff {
+            hunks: groups,
+            moves,
+            ..
+        } = hunk.diff(&before, &after);
+        let moves = hunk.placed(moves);
         for group in groups {
             if !lines.is_empty() {
                 lines.push(gap_ellipsis());
@@ -4963,6 +4808,7 @@ mod tests {
     };
     use caudra_config::UiConfig;
     use caudra_diff::Counterpart;
+    use caudra_diff::patch::MAX_REDIFF_LINES;
     use caudra_storage::media::{MediaHash, StoredMedia};
     use serde_json::json;
     use std::{slice::from_ref, time::Duration};

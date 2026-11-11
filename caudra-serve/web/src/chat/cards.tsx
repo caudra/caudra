@@ -1,7 +1,9 @@
-import { createContext, lazy, memo, Suspense, useContext, useState, type ReactNode } from "react"
+import { createContext, memo, useContext, useState, type ReactNode } from "react"
 import { useRouter } from "@tanstack/react-router"
 
+import type { ChangeView, EditRequest } from "@/acp/changes"
 import { toolOutputSchema, type ToolOutput, type OutputPage } from "@/acp/structured"
+import { ChangeDiff, useEditView } from "@/chat/change-diff"
 import { CodeBlock } from "@/chat/code-block"
 import { MediaRow } from "@/media/row"
 import { outputMedia } from "@/media/model"
@@ -41,7 +43,8 @@ export const CARD_LABELS: Partial<Record<OutputKind, string>> = {
   Mcp: "MCP",
   Code: "Code"
 }
-const PierreDiff = lazy(() => import("@/chat/pierre-diff"))
+/** Past this many characters, an edit shows as text rather than as a diff. */
+const MAX_DIFF_CHARS = 256 * 1024
 const TEXT_STYLE =
   "max-h-96 overflow-auto rounded-md bg-muted/30 p-2 font-mono text-xs whitespace-pre-wrap break-words"
 const MAX_NESTING = 8
@@ -51,8 +54,14 @@ export const CardContext = createContext<{
   sessionId?: string
   outputPage?: (id: string, handle: string, offset: number) => Promise<OutputPage>
   stopChild?: (id: string, kind: "subagent" | "task") => Promise<void>
+  /** One edit's change as the server diffs it, or null where it cannot. */
+  editDiff?: (request: EditRequest) => Promise<ChangeView | null>
   childTools?: ReadonlyMap<string, ToolItem[]>
 }>({})
+
+/** Set around a call's output while it is still being written, which the server is not asked to
+ * diff yet. */
+export const LiveOutput = createContext(false)
 
 export function FileLink({
   path,
@@ -128,12 +137,14 @@ function Entries<T>({
     </>
   )
 }
-function DiffBody(props: { path: string; before?: string; after?: string; patch?: string }) {
-  return (
-    <Suspense fallback={<Text text={props.patch ?? props.after ?? "Loading diff…"} />}>
-      <PierreDiff {...props} />
-    </Suspense>
-  )
+function DiffBody({ path, before = "", after = "", patch }: { path: string; before?: string; after?: string; patch?: string }) {
+  const { editDiff } = useContext(CardContext)
+  const live = useContext(LiveOutput)
+  const oversized = before.length + after.length + (patch?.length ?? 0) > MAX_DIFF_CHARS
+  const view = useEditView(editDiff, oversized || live ? null : patch === undefined ? { path, before, after } : { patch })
+  if (view) return <ChangeDiff path={path} view={view} />
+  if (oversized || patch !== undefined) return <Text text={patch ?? after} />
+  return <ChangeDiff path={path} view={{ before, after }} />
 }
 function Nested({ value, depth }: { value: unknown; depth: number }) {
   const parsed = toolOutputSchema.safeParse(value)
