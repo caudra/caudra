@@ -34,6 +34,12 @@ describe("file tree projection", () => {
     expect(projectTree(children, new Set())[0].path).toBe("src")
   })
 
+  test("newest first keeps folders on top as listed, then files by modified time, by path where they tie", () => {
+    const file = (path: string, modified_ms: number) => ({ ...entry(path, "file"), modified_ms })
+    const children = { "": tree(entry("drafts"), entry("archive"), file("a.md", 1), file("b.md", 3), file("c.md", 3), file("d.md", 2)) }
+    expect(projectTree(children, new Set(), "newest").map(row => row.path)).toEqual(["drafts", "archive", "b.md", "c.md", "d.md", "a.md"])
+  })
+
   test("decorates ancestors and gives the working tree status precedence", () => {
     const status: GitStatus = { ...EMPTY_STATUS, untracked: [{ path: "new.txt", status: "U" }], staged: [{ path: "src/app/main.rs", status: "A" }], unstaged: [{ path: "src/app/main.rs", status: "M" }, { path: "src/old.rs", status: "D" }] }
     expect(Object.fromEntries(statusDecorations(status))).toEqual({ "new.txt": "U", "src/app/main.rs": "M", "src/app": "M", src: "M", "src/old.rs": "D" })

@@ -33,7 +33,7 @@ export default function WorkbenchHosts({ withCurrent, surfaces }: { withCurrent:
     return [...needed]
   }, [currentKey, current, mounts, tabs])
   const mountKeys = new Set(mounts.map(keyOf))
-  const inPanel = (key: string) => key === currentKey ? surfaces.panel && !surfaces.caudra : mountKeys.has(key) && surfaces.caudra
+  const inPanel = (key: string) => key === currentKey ? surfaces.panel : mountKeys.has(key) && surfaces.caudra
   return refs.map(([key, ref]) => <WorkbenchHost key={key} hostKey={key} worktreeRef={ref} surfaces={surfaces} inPanel={inPanel(key)} />)
 }
 

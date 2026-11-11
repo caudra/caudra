@@ -12,7 +12,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import DiffTab from "./diff-tab"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
 import FileTab from "./file-tab"
-import { ADD_AS_PROJECT, LOOSE_TEXT, LOOSE_UNSERVED } from "./hosted-tab"
+import { ADD_AS_PROJECT, CONFIG_AS_TYPED, LOOSE_TEXT, LOOSE_UNSERVED } from "./hosted-tab"
 import type { Document } from "./model"
 import type { GitStatus } from "./schema"
 
@@ -27,6 +27,7 @@ const STATUS = { conflicts: [], staged: [{ path: "a.ts", status: "M" }], unstage
 const PREVIOUS = '[aria-label="Previous changed file"]'
 const NEXT = '[aria-label="Next changed file"]'
 const LOOSE_BANNER = '[data-testid="loose-banner"]'
+const CONFIG_BANNER = '[data-testid="config-banner"]'
 const LOOSE: Worktree = { id: WORKTREE.worktree, root: "/elsewhere", branch: null, main: false, sessions: [], node: SELF_NODE }
 
 declare global {
@@ -123,6 +124,25 @@ test("a file outside every project the server forgot says to open it again from 
   await mountFile(store)
 
   expect(document.querySelector(LOOSE_BANNER)?.textContent).toBe(LOOSE_UNSERVED)
+})
+
+test("a file in Caudra's config says saving writes it as typed", async () => {
+  const store = onlineStore()
+  store.getState().setCaudraMounts({ node: SELF_NODE, worktree: "main" }, [{ kind: "config", id: WORKTREE.worktree, root: "/home/me/.config/caudra" }])
+  store.getState().openFile(WORKTREE, PATH)
+  host("# Saved")
+  await mountFile(store)
+
+  expect(document.querySelector(CONFIG_BANNER)?.textContent).toBe(CONFIG_AS_TYPED)
+})
+
+test("a file in a project has no config banner", async () => {
+  const store = onlineStore()
+  store.getState().openFile(WORKTREE, PATH)
+  host("# Saved")
+  await mountFile(store)
+
+  expect(document.querySelector(CONFIG_BANNER)).toBeNull()
 })
 
 test("a renamed file's diff reads its old side at the path it left, and unstaging moves both paths", async () => {
